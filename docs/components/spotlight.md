@@ -1,29 +1,25 @@
 # Spotlight — attention-directing overlay
 
-`components/shell/spotlight.rs`. A reusable glass card that floats over the whole
-UI to direct user attention: announce a feature, gate an action, or point at a
-specific element. Used by the onboarding tutorial (one per step) and intended as
-the standard mechanism for **any first-look feature introduction**.
+`components/shell/spotlight.rs` provides the standard glass overlay for first-look
+feature introductions, action gates, and element callouts. The onboarding tutorial
+mounts one per step.
 
-> **Agentic note:** when a task is "introduce / announce / explain a new feature
-> to the user" or "make them do X before they can continue," reach for
-> `Spotlight` before hand-rolling a modal. It already owns the chrome, the dim,
-> Esc/✕ dismissal, and (for anchored callouts) live element tracking. Hand-rolled
-> modals drift from the Saturn visual system and re-solve problems this solved.
+> **Agentic note:** for tasks that introduce/explain a feature or require an action,
+> use `Spotlight` before hand-rolling a modal. It supplies Saturn chrome, dimming,
+> Esc/✕ dismissal, and live target tracking.
 
 ## Try it
 
-`dx serve`, then open `http://localhost:8080/?spotlight_demo=1` — a control strip
-launches every variant over the live UI. Source: `components/shell/spotlight_demo.rs`.
+Run `dx serve`, then open `http://localhost:8080/?spotlight_demo=1`; the control strip launches
+every variant. Source: `components/shell/spotlight_demo.rs`.
 
 ## When to use / when not
 
-**Use it for:** feature announcements, blocking gates (e.g. a key gate — the
-`Required` shape), guided-tour steps, "here's the new button" callouts.
+**Use for:** announcements, `Required` blocking gates such as a key gate, guided tours, and
+new-element callouts.
 
-**Do NOT use it for:** the `ask_user` question flow — those belong in
-`QuestionsPanel`, which stacks multiple asks and has masked-credential support.
-Routing them through Spotlight would steal focus and force-stack badly.
+**Do not use for:** `ask_user`; `QuestionsPanel` stacks asks and supports masked credentials, while
+Spotlight would steal focus and stack poorly.
 
 ## API
 
@@ -46,9 +42,8 @@ Spotlight {
 | `DismissMode` | `XButton` / `EscOnly` / `Required` / `Both` | `Required` = no dismiss; an action must be taken. |
 | `SpotlightAction` | — | Build with `::primary(label, cb)`, `::secondary(...)`, `::ghost(...)`; chain `.disabled(bool)`. `label: &'static str`. |
 
-The component is a **pure leaf**: zero context/state coupling, no Saturn
-knowledge. Its whole surface is props + `web_sys`. Mount it directly as a
-top-level overlay child — the render tree is the stack, there's no registry.
+The component is a **pure leaf** with only props and `web_sys`, no context/state or Saturn coupling.
+Mount it as a top-level overlay child; the render tree is the stack, with no registry.
 
 ## Recipe: introduce a feature (centered announcement)
 
@@ -79,12 +74,11 @@ fn IntegrationsAnnouncement() -> Element {
 }
 ```
 
-Persist "seen" yourself (localStorage via `helpers/storage`) — Spotlight is
-stateless and won't remember dismissal across reloads.
+Persist "seen" through `helpers/storage`; Spotlight is stateless across reloads.
 
 ## Recipe: point at an element (anchored callout)
 
-The target must have a stable DOM `id`. Add one to the element you're pointing at:
+The target needs a stable DOM `id`:
 
 ```rust
 use crate::components::shell::spotlight::{
@@ -109,28 +103,21 @@ Spotlight {
 }
 ```
 
-The hole + card track the target via rAF, so they follow camera pans, force-sim
-node movement, window resize, and scroll automatically — no extra wiring. The
-hole stays interactive; the dimmed area swallows clicks.
+rAF tracking follows camera pans, force-sim movement, resize, and scroll without extra wiring. The
+hole remains interactive; the dimmed area swallows clicks.
 
 ## Known boundaries (intentional, not debt)
 
-Each is a localized, additive change when a real consumer needs it — none make
-the current design painful to extend.
+Extend these localized boundaries only when a consumer requires it:
 
-1. **No stack arbitration.** Two `Spotlight`s mounted at once = two dim layers
-   (double-dark), two Esc handlers, two rAF loops. Fine for sequential consumers
-   (the tutorial replaces steps one at a time; the key gate fires before the
-   tutorial). If you need a callout that can fire *while another spotlight is
-   open*, add a small `SpotlightStack` context that lets only the top one render
-   its backdrop + own Esc. Don't build it speculatively.
-2. **Single hole.** Anchored cuts one hole around one target. Highlighting two
-   elements at once needs `target_dom_id: String` → `Vec<String>` and the
-   complement-of-N-rects generalization in `dim_rects`.
-3. **No card edge-collision.** `Anchor` is literal — `Below` always places below,
-   even if the target is near the viewport bottom (card can overflow). Pick the
-   right anchor per target; add flip/shift to `card_position_style` only if a
-   target near an edge forces it.
+1. **No stack arbitration.** Concurrent instances each render dimming, an Esc handler, and an rAF
+   loop. Sequential consumers are safe (tutorial steps replace each other; the key gate precedes the
+   tutorial). For true overlap, add `SpotlightStack` context so only the top instance owns backdrop
+   and Esc.
+2. **Single hole.** Multiple targets require `target_dom_id: String` → `Vec<String>` and
+   complement-of-N-rects logic in `dim_rects`.
+3. **No card edge collision.** Anchors are literal and may overflow. Choose per target; add
+   flip/shift in `card_position_style` only when required.
 
-Also note: no focus trap / `aria-modal` (consistent with `ModalBackdrop`), and no
-enter/exit transition. Both are cross-cutting polish, not Spotlight-specific.
+There is also no focus trap/`aria-modal` (matching `ModalBackdrop`) or enter/exit transition; both
+are cross-cutting polish.

@@ -8,25 +8,31 @@
 - **Timestamps**: Unix epoch seconds (`i64`)
 - **Optional fields**: `null` in JSON when absent
 - **Enums**: serialized as snake_case strings
-- **CORS**: allowed from `http://localhost` and `http://127.0.0.1` (any port). **Credentials are required** — clients must send the session cookie. CORS is configured with `allow_credentials: true`, so the browser will only honor cookies if the client requests with credentials enabled (`fetch(..., { credentials: 'include' })` and `new EventSource(url, { withCredentials: true })`).
+- **CORS**: `http://localhost` and `http://127.0.0.1` (any port), with credentials. Browsers must
+  enable them on `fetch` and `EventSource` as shown below.
 
 ## Authentication
 
-**Two build modes.** Hosted (default cargo features) uses a signed session cookie; open (`--no-default-features`, the selfhost image) uses a plain id cookie with no server-side session state. **All endpoints except `POST /login` require a valid identity cookie in either mode.** Without it, requests return `401 Unauthorized` with `code: "unauthorized"`.
+Saturn has two build modes. Within `/api/v1`, `POST /login`, `GET /auth/github/callback`, and
+`GET /auth/github/app/callback` are public; every other endpoint requires an identity cookie and
+otherwise returns `401 Unauthorized` with `code: "unauthorized"`. The GitHub callbacks resolve the
+session themselves and redirect rather than returning ordinary authenticated API responses.
 
-**Hosted mode:** the cookie is `__Host-saturn_session`, HTTP-only, signed with HMAC-SHA256 (key derived from `SATURN_SESSION__SECRET` on the server). The signed value is `<identity>:<nonce>` — the nonce keys a server-side session row, so logout revokes the session everywhere and sessions expire (7d idle / 30d absolute).
+- **Hosted** (default features): HTTP-only `__Host-saturn_session`, HMAC-SHA256-signed with a key
+  derived from `SATURN_SESSION__SECRET`. Its `<identity>:<nonce>` value keys a server-side session;
+  logout revokes it everywhere, with 7-day idle and 30-day absolute expiry. The `__Host-` cookie
+  needs localhost or HTTPS.
+- **Open** (`--no-default-features`; selfhost image): plain, unsigned `saturn_user=<user uuid>` with
+  `HttpOnly; SameSite=Lax; Path=/; Max-Age=34560000` (400 days), but no `Secure`, `__Host-`, session
+  rows, or revocation. User IDs are already exposed by `GET /users`, so this cookie is a name tag,
+  not a credential; the network is the trust boundary, and plain-HTTP VPN/LAN origins work.
 
-**Open mode:** the cookie is `saturn_user=<user uuid>` — plain, unsigned, `HttpOnly; SameSite=Lax; Path=/; Max-Age=34560000` (400 days), no `Secure`, no `__Host-` prefix, no session rows, no revocation. `require_auth` just looks the id up in `users`. The network is the trust boundary — user ids are already public via `GET /users`, so the cookie is a name tag, not a credential.
+The browser handles the cookie after `POST /login`; clients neither construct nor read it. Every
+`fetch` needs `credentials: 'include'`, and every `EventSource` needs `withCredentials: true`.
+Without a same-origin Caddy proxy, only `http://localhost` and `http://127.0.0.1` origins (any port)
+are CORS-allowed in either mode.
 
-Clients never construct or read either cookie directly — the browser handles it automatically once `POST /login` returns.
-
-**Visualizer / browser client requirements (both modes):**
-- All `fetch` calls to Saturn must use `credentials: 'include'`
-- All `EventSource` connections must use `withCredentials: true`
-- Cross-origin calls (no proxy in front — e.g. `dx serve` on `:8080` talking to `:3000`) are CORS-allowed only from `http://localhost` / `http://127.0.0.1` origins, in both modes. Behind Caddy the app is same-origin, so any hostname works
-- The open `saturn_user` cookie has no `Secure` flag, so plain-HTTP non-localhost origins (VPN/LAN IPs) work; the hosted `__Host-` cookie requires a secure context (localhost or HTTPS)
-
-**Example (TypeScript):**
+**TypeScript:**
 ```ts
 // login
 await fetch('/api/v1/login', {
@@ -45,14 +51,7 @@ const events = new EventSource('/api/v1/events', { withCredentials: true });
 
 ## Error Response
 
-All error responses use this shape:
-
-```json
-{
-  "error": "Human-readable message",
-  "code": "error_code"
-}
-```
+All HTTP errors use `{"error":"Human-readable message","code":"error_code"}`.
 
 | Code | Meaning |
 |------|---------|
@@ -90,11 +89,13 @@ All error responses use this shape:
 }
 ```
 
-A human participant on the canvas. Identity is persistent across Saturn restarts and agent-visible (used as message senders, `ask_user` targets, etc.).
+A persistent, agent-visible human identity on the canvas.
 
-- `display_name`: unique within the Saturn instance, ≤ 64 characters
-- `timezone`: IANA zone name (e.g. `"America/New_York"`) or `null` if the user hasn't set one. Set via `POST /login` body or `PUT /me/timezone`. Read by the `get_timezone` agent tool to convert local-time scheduling requests ("9am") into UTC cron expressions. When `null`, agents calling `get_timezone` get null time/offset fields back and are expected to `ask_user` for clarification.
-- **No color field.** Colors are visualizer-side state; the visualizer hashes `id` (or `display_name`) deterministically to assign one.
+- `display_name`: instance-unique, ≤64 characters.
+- `timezone`: IANA name (for example, `"America/New_York"`) or `null`; set via `POST /login` or `PUT
+  /me/timezone`. `get_timezone` uses it to convert local times to UTC cron expressions. With `null`,
+  the tool returns null time/offset fields and agents should ask the user.
+- There is no color field; the visualizer hashes `id` (or `display_name`) to assign one.
 
 ## Agent
 
@@ -155,9 +156,9 @@ A human participant on the canvas. Identity is persistent across Saturn restarts
 }
 ```
 
-- `x`/`y`: crop-square top-left corner in source-image pixels.
-- `zoom`: >= 1, multiplier over the minimum "cover" zoom; the crop-square side is `min(width, height) / zoom`.
-- Opaque to the runtime — persisted and echoed verbatim for the visualizer's crop editor.
+`x`/`y` are the crop square's top-left source-image pixels. `zoom` is ≥1 over minimum "cover" zoom;
+the square side is `min(width, height) / zoom`. The runtime persists and echoes this opaque
+visualizer state.
 
 ## MessageSender
 
@@ -167,13 +168,8 @@ A human participant on the canvas. Identity is persistent across Saturn restarts
 {"kind": "system"}
 ```
 
-A tagged enum identifying who sent a message. Used in both the `Message` model and `message.sent` SSE events.
-
-| Kind | `id` | Description |
-|------|------|-------------|
-| `agent` | agent UUID | Message from another agent |
-| `user` | user UUID | Message from a logged-in human user |
-| `system` | *(absent)* | System-generated message (e.g. dispatcher callback ping) |
+Tagged sender identity for `Message` and `message.sent` SSE events. `agent` and `user` carry their
+UUID; `system` omits `id` (for example, a dispatcher callback ping).
 
 ## Message
 
@@ -224,18 +220,19 @@ A tagged enum identifying who sent a message. Used in both the `Message` model a
 }
 ```
 
-**Asker side** — `asker` is a typed `MessageSender` mirroring the messages table. Exactly one variant per row, enforced by a DB CHECK (`sender_kind` IN `'agent'/'user'/'system'`; `sender_id` non-null when kind is `agent`/`user`, null when kind is `system`):
+`asker` is a typed `MessageSender`; a DB CHECK requires `sender_id` for `agent`/`user` and forbids
+it for `system`:
 
-- `{"kind": "agent", "id": "<agent_id>"}` — agent asking. Set for `ask_user`, `ask_agent`, and `spawn_agent + request_callback=true` callbacks.
-- `{"kind": "user", "id": "<user_id>"}` — user asking. Set for `POST /agents/{id}/ask` callbacks. The fork's response is delivered via SSE (`user.callback_fulfilled`) and persisted on `response_payload`, since users have no inbox.
-- `{"kind": "system"}` — system asking. Used by ephemeral-schedule fork spawn callbacks: the fork's turn output resolves the callback and terminates it; fulfillment emits `CallbackFulfilled` SSE and fires the auto-terminate hook, with no inbox delivery (system has no inbox).
+- `agent`: `ask_user`, `ask_agent`, and `spawn_agent` with `request_callback=true`.
+- `user`: `POST /agents/{id}/ask`; because users lack inboxes, the fork answer emits
+  `user.callback_fulfilled` and persists in `response_payload`.
+- `system`: ephemeral-schedule fork callbacks; turn output resolves the callback, emits
+  `CallbackFulfilled`, triggers auto-termination, and has no inbox delivery.
 
-**Responder side:**
+`to_agent` identifies the responder; it is `null` for `ask_user`. Then `target_user_id` restricts
+fulfillment to one user, or `null` allows any user.
 
-- `to_agent`: the agent that must respond; `null` for user-facing `ask_user` callbacks (paired with `target_user_id` for strict targeting).
-- `target_user_id`: if set, only this user can fulfill the callback (`ask_user` targeting); `null` means any user can answer.
-
-**Common fields:**
+**Fields:**
 
 - `expected_wait_secs`: expected response timeout in seconds; used by the dispatcher to delay the first callback ping
 - `last_pinged_at`: timestamp of the last dispatcher callback ping; `null` if never pinged
@@ -250,11 +247,9 @@ A tagged enum identifying who sent a message. Used in both the `Message` model a
 - `target_id`: the **persistent** target agent the callback was asked of — the responder fork's `ephemeral_parent_id` (or `to_agent` itself for a non-fork responder; `null` for user-facing callbacks). Lets clients filter "asks of agent X" without joining through forks. Populated on `GET /callbacks/{id}`, `GET /callbacks`, and `GET /agents/{id}/asked-questions`; `null` on the legacy `/callbacks/asked` + `/callbacks/pending` aliases.
 - `kind`: derived discriminant, evaluated in **precedence order** — `"credential"` (a `purpose` is set) → `"signal"` (system asker) → `"ask"` (carries a question) → `"spawn"` (bare request-callback). Lets clients classify a callback without reconstructing it from `asker` × `purpose` × `to_agent`.
 
-**Lifecycle invariants:**
-
-- Agents with pending obligations (`to_agent`) cannot be auto-terminated.
-- Agents with pending outbound asks (where the agent appears as `asker.kind = "agent"` with matching `asker.id`) cannot be auto-terminated.
-- When an agent terminates, its pending outgoing asks are failed (reason `asker_terminated`); ephemeral responder forks cascade down chained subtrees via `auto_terminate_after_callback`.
+**Lifecycle:** agents with pending obligations (`to_agent`) or outbound asks (matching agent
+`asker`) cannot auto-terminate. Termination fails outgoing asks with `asker_terminated`;
+`auto_terminate_after_callback` cascades through chained ephemeral responder forks.
 
 ## Integration
 
@@ -295,14 +290,12 @@ Stored in the `integrations` table; surfaced via `/agents/{id}/integrations`. Fi
 }
 ```
 
-**`auth_kind` semantics:**
-
-- `none` — unauthenticated request.
-- `bearer` — `Authorization: Bearer <decrypted>` header.
-- `bot` — `Authorization: Bot <decrypted>` header. Used by Discord and a handful of other bot-style APIs that pick this scheme over `Bearer`. Same plumbing as Bearer; only the literal prefix differs.
-- `api_key` — `Authorization: <decrypted>` header (raw, no scheme prefix).
-- `basic` — `Authorization: Basic <base64(user:pass)>` derived from a `user:password` plaintext credential.
-- `url_inline` — substitute the decrypted credential into the URL via the `{{$credential}}` placeholder; no `Authorization` header added. Used by APIs that authenticate via URL path (Telegram bot API: `https://api.telegram.org/bot{{$credential}}/sendMessage`). The URL **must** contain `{{$credential}}` when this auth_kind is set; Saturn rejects at request time if missing.
+**`auth_kind`:** `none` is unauthenticated; `bearer`, `bot`, and `api_key` set `Authorization` to
+respectively `Bearer <decrypted>`, `Bot <decrypted>` (for Discord-style APIs), or raw `<decrypted>`;
+`basic` derives `Basic <base64(user:pass)>` from a `user:password` credential. `url_inline` instead
+substitutes into a required `{{$credential}}` URL placeholder (for example, Telegram's
+`https://api.telegram.org/bot{{$credential}}/sendMessage`); a missing placeholder is rejected at
+request time.
 
 **`credential_lookup_name`** (catalog β): when set, `http_integration` resolves the credential by name lookup against the `credentials` table instead of via the FK column on the `integrations` row. Used when an HTTP integration shares a credential collected by a sibling integration — e.g., the catalog β Telegram entry's `telegram_send_message` HTTP integration reuses the watcher's `TELEGRAM_BOT_TOKEN` collection at `watcher:<watcher_id>:TELEGRAM_BOT_TOKEN`. **Mutually exclusive with the `credential_id` FK semantically — if both are set, lookup-by-name wins** so catalog-installed integrations can't fall back to a stale FK row.
 
@@ -325,39 +318,33 @@ Note: no `credential_handling` field — HTTP integrations are always Saturn-sub
 }
 ```
 
-**Status flow:**
+**Status:** `pending_credentials` means one `ask_user` per requested env var is awaiting answers;
+`connecting` is the transient child-spawn handshake; `connected` populates `available_tools`,
+exposed next turn as `mcp_<integration_name>_<tool>`; `error` records a failed handshake or crash in
+`last_error` and permits recreation with corrected inputs; `disconnected` is set by
+`supervisor.deregister` (currently only on deletion).
 
-- `pending_credentials` — agent called `create_mcp_integration` with `env_credentials`; Saturn opened one `ask_user` callback per env var and is waiting on user answers.
-- `connecting` — handshake in flight (transient; observable when credentials had been collected and Saturn is spawning the child).
-- `connected` — handshake succeeded; tool catalog populated in `available_tools`. The agent sees these tools next turn prefixed as `mcp_<integration_name>_<tool>`.
-- `error` — handshake failed or server crashed; `last_error` carries the message. Agent can call `create_mcp_integration` again with corrected args / credentials.
-- `disconnected` — set by `supervisor.deregister` (currently only on `delete_integration`).
-
-**Fields written by `create_mcp_integration`:**
-
-- `command`, `args` — the spawn target. `command` is resolved via PATH (typically `npx`).
-- `env_var_names` — the names of env vars the user is being / was asked for via `ask_user`. The values themselves never appear in the config — they live in the `credentials` table under deterministic names (`mcp:{integration_id}:{env_var}`) and are decrypted + injected into the server's env at spawn time.
-
-**Tool catalog**: `available_tools` is a snapshot of the server's tool list captured at handshake. `tools/list_changed` notifications are not yet handled; a server that adds tools after handshake won't be visible until the integration is recreated.
+`create_mcp_integration` stores the PATH-resolved spawn `command` (usually `npx`) and `args`.
+`env_var_names` contains names only; values live encrypted under `mcp:{integration_id}:{env_var}`
+and are decrypted into the child environment. `available_tools` is a handshake snapshot:
+`tools/list_changed` is unsupported, so later additions require recreation.
 
 ### `ScheduleConfig`
 
-Two flavors share the same kind. Recurring (`oneshot: false`, with `cron`) and one-shot (`oneshot: true`, with `fire_at`). Exactly one of `cron` / `fire_at` is present per row.
+Exactly one timing form appears per row.
 
-**Recurring** (most common):
+**Recurring:**
 
 ```json
 {
   "kind": "schedule",
   "oneshot": false,
   "cron": "0 0 8 * * *",
-  "message": "string sent to agent on fire",
+  "message": "prompt",
   "enabled": true,
   "ephemeral": true
 }
 ```
-
-`cron` uses the 6-field `cron` crate format: `sec min hour day-of-month month day-of-week`, evaluated in UTC. **Standard 5-field POSIX cron is NOT accepted.**
 
 **One-shot:**
 
@@ -366,12 +353,15 @@ Two flavors share the same kind. Recurring (`oneshot: false`, with `cron`) and o
   "kind": "schedule",
   "oneshot": true,
   "fire_at": 1714000000,
-  "message": "string sent to agent on fire",
+  "message": "prompt",
   "ephemeral": true
 }
 ```
 
-`fire_at` is the epoch second (UTC) at which the schedule fires once and then deletes itself (and its `agent_integrations` rows). One-shots have no `enabled` toggle — to cancel, call `delete_schedule`.
+Recurring `cron` is the UTC, six-field `cron`-crate format (`sec min hour day-of-month month
+day-of-week`), **not** five-field POSIX. One-shot `fire_at` is a UTC epoch second; after firing, the
+integration and its `agent_integrations` rows are deleted. One-shots have no `enabled`; cancel with
+`delete_schedule`.
 
 **`ephemeral`** (default `true`): each fire spawns an ephemeral fork of the target agent that processes the trigger in one turn and then terminates. The target's permanent `agent_history` is untouched. Set `ephemeral: false` only when the fire's output should land in the target's ongoing record (weekly planning, review compilations). Persistent fires create an urgent `system` message (`urgency: "priority"`) in the target's inbox and signal its interrupt channel; ephemeral fires create a fork with a system-asker spawn callback and do not signal the target. Absent from older config rows defaults to `true`.
 
@@ -388,13 +378,11 @@ Two flavors share the same kind. Recurring (`oneshot: false`, with `cron`) and o
 }
 ```
 
-**`url`** is the path-form URL (`/webhooks/<token>`); the visualizer composes the absolute URL by prefixing `window.location.origin`. The agent receives the absolute URL exactly once, when the `create_inbound_webhook` tool returns successfully. The token in the path is the secret — anyone who can read this string can fire the webhook (URL-as-capability pattern, mirroring Slack/Discord incoming webhooks). If the URL leaks, delete + recreate the integration to rotate.
-
-**`context_prefix`** is prepended to inbound payloads before the headers/body section. Optional.
-
-**`last_received_at`** is the epoch second of the most-recent inbound POST, or `null` if the webhook has never received one.
-
-There is no `shared_secret_set` field. The design is URL-as-capability — the URL token serves both routing and authentication; an additional header-based shared secret would be redundant. Visualizers using the old field should drop it.
+`url` is a path; the visualizer prefixes `window.location.origin`, while `create_inbound_webhook`
+returns the absolute URL once. Its token is the secret: anyone holding it can fire the webhook, so
+rotate a leak by deleting and recreating. Optional `context_prefix` precedes inbound headers/body;
+`last_received_at` is the latest POST epoch second or `null`. There is no `shared_secret_set`: the
+URL token supplies routing and authentication, and clients should drop the obsolete field.
 
 ### `WatcherConfig`
 
@@ -445,7 +433,7 @@ Agent-defined polling primitive. Saturn runs `poll_command` in the agent's sandb
 
 #### `CredentialRef`
 
-One env var the watcher's `poll_command` will see, sourced from the `credentials` table by name.
+One `poll_command` env var sourced by credential-table name:
 
 ```json
 {
@@ -538,9 +526,8 @@ Agents receive live GitHub identity via their system prompt — the visualizer d
 
 ### MessageType
 
-Conversation role of a message; orthogonal to `urgency` (below). The
-`priority` value was retired by migration 018 — legacy rows are folded into
-`standard` + `urgency: "priority"`.
+Conversation role, orthogonal to `urgency`. Migration 018 retired `priority`, folding legacy rows
+into `standard` plus `urgency: "priority"`.
 
 | Value | Meaning |
 |-------|---------|
@@ -553,21 +540,18 @@ Conversation role of a message; orthogonal to `urgency` (below). The
 
 ### Urgency
 
-Delivery class on every message, orthogonal to `msg_type`. Source-agnostic —
-emitted by `POST /agents/{id}/priority`, by the agent-side `send_message` tool
-with `priority: true`, and by persistent schedule fires. `MessageSender`
-distinguishes origin.
+Delivery class, orthogonal to `msg_type`; emitted by `POST /agents/{id}/priority`, agent
+`send_message` with `priority: true`, and persistent schedule fires. `MessageSender` identifies the
+origin.
 
 | Value | Meaning |
 |-------|---------|
 | `normal` | Default delivery |
 | `priority` | Sorts ahead of everything in the recipient's queue, bypasses workstream filtering, and signals the recipient's interrupt channel at send. Combined with `callback_request` it forms an urgent ask. |
 
-One urgency behavior is sender-scoped: a *user-sent* priority message also
-bypasses the dispatcher concurrency cap — an idle recipient dispatches
-immediately even when `max_concurrent` is saturated. Agent- and
-schedule-originated priority respects the cap (unbounded machine-generated
-bypass could swamp the host) but takes freed slots ahead of normal traffic.
+A *user-sent* priority message also bypasses the dispatcher concurrency cap, dispatching an idle
+recipient even when `max_concurrent` is saturated. Agent- and schedule-originated priority respects
+the cap to prevent machine-generated overload, but takes the next free slot ahead of normal traffic.
 
 ### CallbackStatus
 
@@ -579,8 +563,8 @@ bypass could swamp the host) but takes freed slots ahead of normal traffic.
 
 ## Message Ordering
 
-Messages are dequeued two-key: urgency first (`priority` beats everything),
-then class rank, then FIFO by `created_at`. Class rank (highest first):
+Messages dequeue by urgency (`priority` first), then class rank, then `created_at` FIFO. Class rank
+(highest first):
 
 1. `callback_response` (bypasses workstream filter)
 2. `callback_failed` (bypasses workstream filter)
@@ -588,6 +572,5 @@ then class rank, then FIFO by `created_at`. Class rank (highest first):
 4. `system` (bypasses workstream filter)
 5. All other types matching the agent's current workstream
 
-Urgent messages bypass the workstream filter regardless of class, so an
-urgent ask precedes an urgent standard message, which precedes any
-normal-urgency message.
+Urgency always bypasses workstream filtering: an urgent ask precedes an urgent standard message,
+then all normal-urgency messages.

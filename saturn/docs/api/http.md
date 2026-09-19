@@ -2,28 +2,32 @@
 
 All endpoints prefixed with `/api/v1`. See [models.md](models.md) for data schemas, enums, and error format.
 
-**Two build modes.** Auth is a cargo feature. **Hosted** (default features) is everything documented below unless labeled "open mode": signed `__Host-saturn_session`, revocable server-side sessions, tenant binding, auto-provisioning. **Open** (`--no-default-features`, the selfhost image) drops all of that for a plain `saturn_user=<user uuid>` id cookie (`HttpOnly; SameSite=Lax; Path=/; Max-Age=34560000`, no `Secure`, no `__Host-` prefix) — no session rows, no revocation, no tenant binding, no edge-transit proof. The network is the trust boundary in open mode; user ids are already public via `GET /users`, so the cookie is a name tag, not a credential. A cookie naming the reserved `system` id (any case) is rejected on every authed route with `403 forbidden`, and `POST /login` refuses that name. `SATURN_SESSION__SECRET` is still required in open mode — it signs the GitHub App OAuth state cookies.
+Authentication has [two documented modes](models.md#authentication). Within `/api/v1`,
+`POST /login`, `GET /auth/github/callback`, and `GET /auth/github/app/callback` are public; the callbacks
+resolve the session themselves and redirect. Every other endpoint requires `__Host-saturn_session`
+(hosted/default features) or `saturn_user` (open/`--no-default-features`) and otherwise returns
+`401 unauthorized`. Both modes reject the reserved `system` identity (case-insensitive) with
+`403 forbidden`; login also refuses the name. Open mode still requires `SATURN_SESSION__SECRET` for GitHub
+OAuth-state signing.
 
-**All endpoints except `POST /login` require a valid identity cookie (hosted: `__Host-saturn_session`; open: `saturn_user`).** Without it, requests return `401 Unauthorized` with `code: "unauthorized"`. See [models.md → Authentication](models.md#authentication) for client integration details (cookies, CORS credentials, EventSource).
+Hosted `<identity>:<nonce>` cookies key revocable session rows and fail after logout, 7 idle days,
+30 absolute days, or when using the obsolete nonce-less format. Open mode has no session rows or
+revocation; every request looks its public user ID up directly.
 
-**Hosted mode — sessions are revocable server-side.** The signed cookie value is `<identity>:<nonce>`; the nonce keys a `sessions` row tracked by the runtime. A session is rejected (`401`) once revoked by `POST /logout`, after 7 days idle, or 30 days after issue. A cookie without a nonce (pre-nonce format) is rejected — re-login mints a fresh one. Open mode has no sessions to revoke — the `saturn_user` cookie is looked up directly against `users` on every request.
+**Hosted tenant binding:** with `SATURN_TENANT__OWNER=<provider>:<sub>`, only that identity and
+provisioned users are allowed (`403 not_tenant_member`). With `SATURN_TENANT__EDGE_PROOF`, each
+request must prove edge transit through the injected header or Fly replay state
+(`403 edge_proof_required`). When both are unset (hosted local/dev), neither gate applies. Both variables
+are ignored in open mode.
 
-**Hosted mode — tenant binding:** when `SATURN_TENANT__OWNER=<provider>:<sub>` is set, only that identity (plus already-provisioned users) is authorized; any other verified identity gets `403` `code: "not_tenant_member"`. When `SATURN_TENANT__EDGE_PROOF` is set, every `/api/v1` request must additionally prove it transited the edge (injected header or fly-replay state) or it gets `403` `code: "edge_proof_required"`. Both unset (local/dev) = open behavior below. `SATURN_TENANT__*` env is ignored entirely in open mode.
-
-**Hosted mode — auto-provisioning:** when a request carries a verified `__Host-saturn_session` (HMAC matches `SATURN_SESSION__SECRET`) but no `users` row exists for its identity, the middleware creates the row on the fly using the identity as both `id` and initial `display_name` (control chars stripped, capped at 64 chars, empty fallback `"user"`). This is the edge OAuth bridge — the edge mints cookies after Google verification and Saturn trusts the HMAC. The reserved `system` id is rejected with `403 forbidden`. Clients can rename via [`PUT /me/display-name`](#put-medisplay-name) after the first request. Open mode has no auto-provisioning — users are created only via `POST /login`.
-
-**Hosted mode —** if the cookie value (after normalization) collides with an existing user's `display_name` OR an active agent's title, the middleware substitutes a salted `user-<8hex>` fallback so the client is never wedged at 500. The salt is server-side, derived from `SATURN_SESSION__SECRET`. Friends who see `user-3a7f1b2c` instead of their sub on first load can rename via `PUT /me/display-name`.
+**Hosted auto-provisioning:** a valid signed identity without a user row creates one, using the
+identity for `id` and initial `display_name` after stripping control characters, limiting to 64
+characters, and falling back to `user`. This bridges edge-verified OAuth; open mode creates users
+only through login. A normalized name collision with a user or active agent instead gets a salted
+`user-<8hex>` name derived from `SATURN_SESSION__SECRET`. Rename through
+[`PUT /me/display-name`](#put-medisplay-name).
 
 ## Auth
-
-| Method | Path | Description |
-|--------|------|-------------|
-| POST | /login | Create or look up a user by display name and start a session |
-| POST | /logout | End the current session |
-| GET | /me | Return the currently logged-in user |
-| GET | /users | List all users that have ever logged in |
-| PUT | /me/display-name | Rename the current user |
-| PUT | /me/timezone | Set or clear the current user's IANA timezone |
 
 ### POST /login
 
@@ -126,33 +130,36 @@ Returns all users that have ever logged in to this Saturn instance, ordered by `
 
 ## GitHub App
 
-Connects a single GitHub **App installation** to this Saturn canvas. All agents share it — their `gh` CLI calls and `git push`/`git clone` operations authenticate with an installation access token minted scoped to exactly the repositories the App is installed on (not an OAuth App's all-or-nothing `repo` scope), acting as the App's `{slug}[bot]` account.
+One shared GitHub **App installation** supplies on-demand agent `gh`/`git` tokens scoped to exactly
+the repositories on which the App is installed—not an OAuth App's all-or-nothing `repo` scope—and
+acts as `{slug}[bot]`. App identity and private key come from the primary manifest flow
+(`source: "manifest"`, encrypted key), which works on self-host/local/tenant deployments, or fallback
+operator `app_id`/`app_slug`/`private_key` config (`source: "config"`). Lifecycle: **not provisioned →
+(set up) → provisioned → (install) → connected**.
 
-**Two provisioning sources.** The App identity + private key come from either (a) the **manifest flow** — the instance self-provisions its own App via GitHub's App-Manifest flow and stores the returned key encrypted-at-rest (`source: "manifest"`); or (b) **operator config** — `app_id`/`app_slug`/`private_key` baked into the deployment (`source: "config"`). Manifest is the primary path (zero key handling; works on self-host/local/tenant); config is the fallback. Lifecycle: **not provisioned → (set up) → provisioned → (install) → connected**.
+**Reconcile-on-read:** Saturn has no GitHub webhook subscription. `GET /auth/github/status` uses an
+App JWT to check `GET /app` (liveness and current owner, including transfer/deletion) and then the
+authoritative installation list, cached ~60 seconds unless `?refresh=1`. It clears a vanished stored
+install, adopts a sole untracked live install—including one installed directly on github.com—or
+exposes multiple live installs as `candidates`. Clear/adopt transitions emit `github.disconnected` or
+`github.connected` with `by_user_id: null`. Only definitive answers mutate
+state: App 401/404 sets `app_unreachable` without deleting ambiguous local state; transport failure
+serves last-known state with `stale: true`.
 
-**Reconcile-on-read.** Saturn holds no webhook subscription; instead every `GET /auth/github/status` reconciles against GitHub with the App JWT (cached ~60s in-process; `?refresh=1` forces a live pass). One pass: `GET /app` (App liveness + current owner — catches transfer/deletion), then `GET /app/installations` (the authoritative list). A stored installation absent from that list is cleared (with `github.disconnected`, `by_user_id: null`); a sole live installation with none stored is **adopted** automatically (with `github.connected`, `by_user_id: null`) — so installs done directly on github.com connect without any callback; several live installations surface as `candidates` for `POST /auth/github/installation`. Only definitive GitHub answers mutate state: a 401/404 App probe sets `app_unreachable` (nothing deleted — 401 can also mean a bad key); transport errors serve last-known state with `stale: true`.
+**Origin-derived URLs:** manifest setup/callback and post-auth redirects use the request origin;
+`SATURN_GITHUB__CALLBACK_URL` and `SATURN_GITHUB__POST_AUTH_REDIRECT` are optional fallbacks used
+only when a proxy leaves no derivable origin. GitHub cannot update registered App URLs, so moving origins requires
+deprovision/reprovision, though reconcile adoption remains origin-independent.
 
-**URLs derive from the request origin.** The manifest's setup/callback URLs and all post-auth redirects follow the origin the request came in on; `SATURN_GITHUB__CALLBACK_URL` / `SATURN_GITHUB__POST_AUTH_REDIRECT` are optional pins used only when no origin is derivable (host-rewriting proxies). GitHub offers no API to update an App's registered URLs after creation, so an instance that moves origins re-provisions (Forget App → Set up) — reconcile-based adoption keeps working regardless, since it never depends on the registered URLs.
+**Advanced PAT mode:** `PUT /auth/github/pat` validates against `GET /user`, then stores the
+encrypted PAT; App and PAT coexist, and `/auth/github/mode` selects one. PAT agents act as the token
+owner (including commit attribution), bypassing canvas-pool/extras because PATs cannot be
+down-scoped; use a fine-grained PAT.
+Status probes the active PAT about every 60 seconds; a definitive 401 sets `pat_invalid` without
+clearing it.
 
-**Personal access token (advanced).** Instead of an App, agents can authenticate with a user-supplied **PAT** (`PUT /auth/github/pat`, validated live against `GET /user` before storing, encrypted at rest). App and PAT configurations coexist; `POST /auth/github/mode` picks which one agents use (`auth_mode` in status). Under PAT auth agents act **as the token owner** (commits attributed to that user), and the canvas repo pool / per-agent extras do **not** apply — a PAT can't be down-scoped, so its own scope (use a fine-grained PAT) is the only boundary. The active PAT is probed (`GET /user`, cached ~60s) on every status read; a definitive 401 sets `pat_invalid` without clearing anything.
-
-**GitHub Enterprise (GHES):** every flow is base-URL-driven. Set `github_base` (e.g. `https://ghe.example.com`) and `api_base` (e.g. `https://ghe.example.com/api/v3`) in config; the manifest/install/mint calls all target that host.
-
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | /auth/github/app/new | Self-provision an App via the manifest flow (auto-submitting form) |
-| GET | /auth/github/app/callback | Manifest redirect target (handled by Saturn; do not call from client code) |
-| POST | /auth/github/app/deprovision | Forget a self-provisioned App entirely (manifest only) |
-| GET | /auth/github/start | Initiate the App install redirect to GitHub |
-| GET | /auth/github/callback | Setup-URL callback (handled by Saturn; do not call from client code) |
-| GET | /auth/github/status | Connection state, reconciled live against GitHub (no token is ever stored or returned) |
-| POST | /auth/github/installation | Connect one of the live installations (the picker's submit) |
-| POST | /auth/github/disconnect | Uninstall the App from its account on GitHub, then clear local state |
-| GET | /auth/github/repositories | List installed repos with canvas-pool flags |
-| PUT | /auth/github/pool | Set the canvas repo pool (subset agents may use) |
-| PUT | /auth/github/pat | Store (or replace) a personal access token; validated live, activates PAT auth |
-| DELETE | /auth/github/pat | Forget the stored PAT (local-only); auth falls back to the App |
-| POST | /auth/github/mode | Pick the active credential: `"app"` or `"pat"` |
+**GHES:** set `github_base` (for example, `https://ghe.example.com`) and `api_base`
+(`https://ghe.example.com/api/v3`); manifest/install/mint calls use that host.
 
 ### Client flow
 
@@ -476,25 +483,6 @@ Rejects a config/env App (`409 no_manifest_app`) — those are operator-managed 
 
 ## Agents
 
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | /agents | List agents with optional filters |
-| POST | /agents | Create a new agent |
-| GET | /agents/{id} | Get single agent |
-| PUT | /agents/{id} | Update agent fields |
-| POST | /agents/{id}/terminate | Terminate agent |
-| POST | /agents/{id}/restore | Bring a terminated agent back to idle |
-| POST | /agents/{id}/stop | Halt current turn + fail pending obligations |
-| POST | /agents/stop-all | Canvas-wide STOP ALL |
-| POST | /agents/clear-all | Canvas-wide drain: fail all pending callbacks + clear inboxes |
-| POST | /agents/{id}/retry | Clear errored state + re-dispatch on next tick (force-truncates history after a compaction halt) |
-| POST | /agents/{id}/continue | Fork an ephemeral ask into a new persistent agent |
-| POST | /agents/{id}/duplicate | Clone a live persistent agent (config, history, attachments) |
-| POST | /agents/{id}/revert | Rewind the conversation: stop, clear inbox, delete history from a seq |
-| POST | /dispatcher/pause | Freeze the dispatcher (all per-tick steps) |
-| POST | /dispatcher/resume | Unfreeze the dispatcher |
-| GET | /dispatcher/status | Current pause state + paused_since |
-
 ### GET /agents
 
 **Query params:**
@@ -528,14 +516,10 @@ file-include markers are expanded only by the agent-side `spawn_agent` tool
 (they resolve against a spawning agent's workspace, which REST callers lack) —
 via REST they stay literal.
 
-The `model` field accepts the same value space as `POST /settings/tier-models`:
-- A built-in id from `GET /models` — a provider-recognized model name (`claude-opus-4-8`, `kimi-k3`). There are no client-side floating aliases; Anthropic's undated ids float to the newest snapshot provider-side.
-- An operator-defined `[models.*]` alias from `saturn.toml`.
-- A namespaced genai string for a model that exists — a built-in `genai_name` (`openai::kimi-k3`) or a registered custom provider's `<wire_protocol>::<model_id>`. A namespaced name with nothing behind it is rejected: it carries no endpoint or key, so it would dispatch on the adapter's BYOK slot.
-
-Stored verbatim; the dispatcher resolves the value on each turn so operator
-`[models.*]` edits flow through to existing agents without re-creating them.
-Typos are rejected synchronously on write — see the status table below.
+`model` uses the [`GET /models` value contract](#get-models): a built-in ID, operator `[models.*]`
+alias, built-in `genai_name`, or registered custom-provider name. Bare unresolved namespaces are
+rejected. Saturn stores the value verbatim but resolves it each turn, so operator alias edits reach
+existing agents; write-time validation rejects typos.
 
 **Response:** `Agent` (201)
 
@@ -574,33 +558,19 @@ Update an agent's mutable fields. Partial update — only provided fields are ch
 }
 ```
 
-The three `avatar_*` fields — like `model`, `reasoning_effort`,
-`skill_scout_model`, and `skill_scout_reasoning_effort` — are **tri-state**:
-omitted = unchanged, `null` = cleared,
-value = set (the remaining fields keep plain omitted-or-value semantics).
-`avatar_path`/`avatar_source_path` are `POST /files` upload paths;
-`avatar_transform` is opaque client crop state — see `AvatarTransform` in
-models.md. Beyond JSON shape (a malformed `avatar_transform` object rejects
-the whole request at deserialization with 422), the runtime does not validate
-the three — paths aren't checked against uploaded files.
+`model`, `reasoning_effort`, both `skill_scout_*` fields, and all three `avatar_*` fields are
+tri-state: omitted leaves unchanged, `null` clears, and a value sets. Other fields are
+omitted-or-value.
 
-The `model` field accepts the same value space as `POST /agents` — see that
-endpoint for the full model resolution contract. Typos are rejected with
-400 `unknown_model` (the previous stored value is unchanged on rejection);
-`null` clears the override back to the default tier. `reasoning_effort` is
-validated against `off`/`low`/`medium`/`high`/`xhigh`/`max`
-(400 `invalid_reasoning_effort` otherwise); `null` clears it back to inheriting
-the global `/settings/reasoning-effort` default, omitted leaves it unchanged.
-
-`skill_scout_model` overrides the model this agent's skill-scout forks run on.
-Unlike `model`, tier keywords (`cheap`/`normal`/`powerful`) are valid here —
-the scout resolver maps them at fork time — as is any concrete model value;
-anything else rejects with 400 `unknown_model`. Tri-state: omitted = unchanged,
-`null` = cleared back to `config.skills.scout.default_model`.
-
-`skill_scout_reasoning_effort` overrides the reasoning effort the scout forks
-run at, same enum + validation as `reasoning_effort`. `null` = scout inherits
-the agent's own `reasoning_effort` (and through it the global default).
+- `avatar_path`/`avatar_source_path` are upload paths; `avatar_transform` is opaque [crop
+  state](models.md#avatartransform). Malformed transforms get 422, but the runtime otherwise does
+  not validate these fields or file existence.
+- `model` follows POST `/agents`; invalid values return `unknown_model`, and null restores the default tier.
+- `reasoning_effort` accepts `off`/`low`/`medium`/`high`/`xhigh`/`max`; null inherits the global default.
+- `skill_scout_model` accepts those model values plus `cheap`/`normal`/`powerful`, resolved at fork
+  time; null restores `config.skills.scout.default_model`.
+- `skill_scout_reasoning_effort` uses the effort enum; null makes scouts inherit the agent's effort
+  and, transitively, the global default.
 
 **Response:** `Agent`
 
@@ -660,7 +630,9 @@ obligations.
 
 ### POST /agents/{id}/stop
 
-Halts the agent's current activity without terminating it. Fails the agent's pending **inbound** callback obligations (where it is the responder) with reason `responder_stopped` so askers — agents, users, ephemeral forks — get unblocked instead of waiting on a halted responder, and signals the agent's interrupt channel so any in-flight LLM round yields with a `[Turn stopped by operator...]` history entry.
+Stops current work without termination. It fails inbound callback obligations with
+`responder_stopped`, unblocking all asker kinds, and interrupts an active LLM round, which yields a
+`[Turn stopped by operator...]` history entry.
 
 **Response:**
 ```json
@@ -676,7 +648,12 @@ Halts the agent's current activity without terminating it. Fails the agent's pen
 
 **Status:** 200, 404 (`not_found`), 409 (`already_terminated`), 500
 
-**Behavior:** Emits `agent.stopped { id, was_executing }`. Each failed obligation emits `callback.failed { reason: "responder_stopped" }`; agent askers get a `callback_failed` inbox message plus an interrupt-channel signal; user-asker callbacks additionally emit `user.callback_failed`. If the agent was mid-turn, an `agent.interrupted { cause: "operator_stop" }` follows at the next interrupt-check point in the executor (pre-LLM / stream-connection / per-chunk / reconnect-backoff wait / during tool execution). Does **not** transition status — the executor's post-turn cleanup flips the mid-turn status to Idle when the interrupted turn returns. Does **not** clean up workspace or fail outgoing asks (other agents' obligations to this one stay valid).
+**Behavior:** Emits `agent.stopped { id, was_executing }`. Each failed obligation emits
+`callback.failed { reason: "responder_stopped" }`; agent askers receive a `callback_failed` inbox
+message plus an interrupt signal, and user askers also get `user.callback_failed`. A mid-turn stop
+later emits `agent.interrupted { cause: "operator_stop" }` at a pre-LLM, stream-connect, per-chunk,
+backoff, or tool checkpoint. Stop itself does not change status; executor cleanup returns it to idle.
+It preserves workspace and outgoing asks, so other agents' obligations to it remain valid.
 
 ---
 
@@ -726,9 +703,10 @@ Pairs with `POST /dispatcher/pause` for the panic-button composition — pause f
 
 ### POST /agents/{id}/retry
 
-Clears the agent's `errored` state and lets the dispatcher pick it up again on its next tick. Use after any halt (LLM error — rate limit / 5xx / auth / schema-reject — missing provider key, or safety refusal) — the agent's original un-processed message is still queued, so the next dispatch re-runs the same turn against the LLM. If the queued message itself is the problem (it keeps tripping the LLM or the refusal classifier), `DELETE /agents/{id}/inbox/{msg_id}` first, then retry.
-
-Ephemeral forks are rejected with 409 (`not_retryable`): a fork's LLM error terminates it (spawn callback failed) rather than parking it errored, so there is nothing to retry.
+Clears a persistent agent's `errored` state for next-tick dispatch. Its unprocessed message remains
+queued, so rate-limit/5xx/auth/schema, missing-key, or safety-refusal halts rerun the same turn; delete
+a repeatedly failing message first. Fork LLM errors terminate with a failed spawn callback instead of
+parking, so retry rejects them with `409 not_retryable`.
 
 **Response:**
 ```json
@@ -738,11 +716,16 @@ Ephemeral forks are rejected with 409 (`not_retryable`): a fork's LLM error term
 }
 ```
 
-When the halt came from a compaction failure, retrying as-is would re-run the same doomed summarization. The handler therefore force-truncates first: oldest history rows are dropped until the remainder fits the agent's compact threshold, replaced by a `[TRUNCATED HISTORY - N oldest messages dropped…]` marker. `history_rows_dropped` reports how many went — `0` whenever the history already fits, which is the normal case for every other halt cause. This is lossy by design and never automatic: summarization is always attempted first, and truncation only runs on an explicit operator retry.
+After a compaction halt, retry first drops oldest history until the remainder fits the compact
+threshold and inserts `[TRUNCATED HISTORY - N oldest messages dropped…]`. `history_rows_dropped`
+reports the count and is zero whenever history already fits, including the normal non-compaction
+halts. This lossy fallback is never automatic: summarization precedes it, and only explicit
+retry can truncate.
 
 **Status:** 200, 404 (`not_found`), 409 (`not_errored` | `not_retryable`), 500
 
-**Behavior:** UPDATE filtered on `status='errored'` — only errored agents can be retried (idle / executing / reconnecting / terminated all return 409). Emits `agent.status_changed { status: "idle" }`. No retry-specific event; the existing status_changed signal is enough. The `error_message` column is cleared atomically with the status transition.
+**Behavior:** an atomic update accepts only `errored`, clears `error_message`, and emits status
+`idle`; all other statuses return 409. There is no retry-specific event.
 
 ---
 
@@ -830,19 +813,25 @@ Forks the target agent into a one-turn ephemeral responder that inherits the tar
 
 **Status:** 202 (Accepted), 400 (`target_terminated` / `target_is_ephemeral_fork` / `setup_failed`), 401 (`unauthorized`), 404 (`target_not_found`), 500
 
-**Behavior:** Creates an ephemeral fork (auto-terminate on callback resolve), inserts a fork-specific system marker row in the fork's history, creates a user-asker callback (`asker = {kind: "user", id: current_user.id}`, `to_agent = fork.id`), pins it as the fork's spawn callback, and queues the question as a `CallbackRequest` message with `MessageSender::User(...)` sender. Emits `agent.spawned`, `callback.created`, `message.sent`, and `user.ask_agent` SSE events. **The fork answers with its ordinary turn output** — no tool call: when its turn ends (and it holds no callbacks of its own), the runtime takes what it wrote and resolves the ask with it, persisting it on the callback's `response_payload` column and emitting `user.callback_fulfilled`. The answer therefore streams live over `agent.stream_chunk` for the fork's id as it's written. `send_message` with a `callback_id` is rejected for forks. If the fork terminates before answering (any path), `user.callback_failed` fires.
-
-If the target is itself an ephemeral fork (`ephemeral_parent_id IS NOT NULL`), the request is rejected — forks are answer-only; ask the persistent target instead.
-
-If any post-creation setup step fails, the fork is rolled back via the standard `lifecycle::terminate` path so no orphan forks linger.
+**Behavior:** creates an auto-terminating fork with a fork-specific history marker; a callback with
+`asker = {kind: "user", id: current_user.id}` and `to_agent = fork.id`, pinned as its spawn callback;
+and a user-sent `CallbackRequest`. It emits `agent.spawned`,
+`callback.created`, `message.sent`, and `user.ask_agent`. With no own pending callbacks, ordinary turn
+output—not a tool call—resolves the ask, streams under the fork ID, persists in `response_payload`, and
+emits `user.callback_fulfilled`; forks cannot answer with `send_message(callback_id=...)`. Premature
+termination emits `user.callback_failed`. Fork targets are answer-only and rejected; ask the
+persistent target instead. Failed post-creation setup terminates through the standard lifecycle to
+avoid orphans.
 
 ---
 
 ### POST /agents/{id}/continue
 
-Forks an ephemeral ask (the `fork_id` from `POST /agents/{id}/ask` or an agent-side `ask_agent`) into a brand-new **persistent** agent that inherits the ask's full conversation — the source agent's history up to the ask snapshot, plus the question and the fork's answer. Unlike the ephemeral fork it materializes from, the new agent is an independent canvas citizen: its own id, its own owned history rows, a fresh empty workspace, no auto-terminate. Lets a one-off ask become a real agent you keep chatting with.
-
-The `{id}` here is the **fork's** id (an ephemeral agent). Works on a terminated fork too — forks auto-terminate after answering, and the soft-deleted row keeps its snapshot + history. A terminated or deleted **source** agent also doesn't block the continue: the inherited rows are read from the snapshot, which is self-contained.
+Turns an ephemeral ask fork (`{id}`, from user `POST /agents/{id}/ask` or agent `ask_agent`) into a
+persistent agent with the source history through its ask snapshot plus the question and answer. It
+owns copied history, a new ID and empty workspace, and does not auto-terminate. The endpoint works
+after the fork terminates because its soft-deleted row retains snapshot/history; a terminated or
+deleted source also does not block it because the snapshot is self-contained.
 
 **Request:**
 ```json
@@ -857,7 +846,11 @@ The `{id}` here is the **fork's** id (an ephemeral agent). Works on a terminated
 
 **Status:** 201, 400 (`not_a_fork` — `{id}` is a persistent agent, not an ask; `invalid_title`), 401 (`unauthorized`), 404 (`not_found`), 409 (`name_collision` — an explicit title is taken, or no free auto-name could be derived), 429 (`agent_cap_reached`), 500
 
-**Behavior:** Copies the fork's effective history into the new agent's own `agent_history` rows (copied rows get `message_id = NULL`). The fork's creation guidance marker is **dropped** — its "you will terminate" framing is now false; skill/scout seed rows are kept with only their one-turn sentence cut. A final `system` **continuation notice** is appended instead (so the model knows it's a full agent now). Inherits the fork's `role`, `workstream`, `system_prompt`, `model`, `reasoning_effort`, and the source's avatar. Sets `parent_id` to the source agent for lineage (the visualizer draws a spawn edge source→new). Counts against the persistent-agent cap. The source agent is untouched. Emits `agent.spawned` (with `ephemeral_parent_id: null`), followed by `agent.workstream_entered` when the inherited config includes a workstream.
+**Behavior:** copies effective history as owned rows with null `message_id`; drops fork-termination
+guidance, trims the one-turn sentence from skill/scout seeds, and adds a continuation notice. It
+inherits `role`, `workstream`, `system_prompt`, `model`, `reasoning_effort`, and the source avatar;
+sets the source as `parent_id`; counts against the persistent cap; and leaves the source untouched.
+Emits `agent.spawned { ephemeral_parent_id: null }`, then `agent.workstream_entered` when applicable.
 
 **Workspace:** A fresh **empty** workspace, same as a normal spawn / restore — inherited history may reference the source's files, which the new agent won't have (file state is not copied).
 
@@ -865,7 +858,12 @@ The `{id}` here is the **fork's** id (an ephemeral agent). Works on a terminated
 
 ### POST /agents/{id}/duplicate
 
-Clones a **live persistent** agent into a brand-new persistent agent: same config (`role`, `workstream`, `system_prompt`, `model`, `reasoning_effort`, `idle_timeout_secs`, `skill_scout_model`, `skill_scout_reasoning_effort`, avatar), its settled history copied (a trailing unanswered prompt is trimmed — the message behind it isn't copied), and its **tool** attachments (`http` + `mcp` integrations, skill loadout) cloned so the copy keeps the source's toolset. Trigger-kind attachments (`schedule`, `webhook`, `watcher`) are **not** copied — triggers fire every attached agent, so inheriting them would silently double autonomous fires. Semantically "fork + continue" without the ask: no question, no fork guidance row — just the conversation plus a final `system` **duplicate notice** telling the copy it's a persistent fork of the source.
+Clones a **live persistent** agent's config (`role`, `workstream`, `system_prompt`, `model`,
+`reasoning_effort`, `idle_timeout_secs`, `skill_scout_model`, `skill_scout_reasoning_effort`, and
+avatar), settled history, HTTP/MCP integrations, and skill loadout. It trims a trailing unanswered prompt and does not copy
+that message. Schedule/webhook/watcher attachments stay behind to avoid doubling autonomous fires.
+The copy has no question or fork guidance, only a final duplicate notice identifying it as a
+persistent fork.
 
 **Request:**
 ```json
@@ -911,20 +909,25 @@ Rewinds a live persistent agent's conversation to just before a history row: any
 
 **Status:** 200, 400 (`invalid_from_seq`; `revert_target_terminated` — restore first; `revert_target_is_ephemeral_fork`), 401 (`unauthorized`), 404 (`revert_target_not_found`), 409 (`revert_timeout` — the interrupted turn is still persisting, e.g. stuck in a long tool call; retry; `revert_anchor_changed` — compaction replaced the selected row, so refresh before retrying), 500
 
-**Behavior:** Captures the selected row's stable UUID before stopping; a missing seq below the current maximum is rejected as `revert_anchor_changed` rather than retargeting a post-compaction row. It then runs the `/stop` path (fails the agent's pending **inbound** callback obligations — even ones predating the cutoff — and signals the interrupt channel; emits `agent.stopped`) and loops settle→clear-inbox→re-check (each settle-wait up to 10s): an interrupted turn must persist its partial rows before the delete, and clearing the queued inbox before the delete removes the dispatcher's fuel — a tick that still sneaks a dispatch in between is re-interrupted and the loop repeats (max 3, then `revert_timeout`). Inbox clearing runs the per-message `message.deleted { reason: "cleared" }` cascade. After settlement, the captured UUID is resolved to its current seq and the resolve+delete is one writer transaction. This preserves the compacted prefix when compaction won the stop boundary; if compaction summarized the selected row, the endpoint returns `revert_anchor_changed` without deleting history. Clearing is not rolled back on failure: a revert that then aborts (`revert_timeout`, mid-revert terminate) has NOT deleted history, but messages already cleared stay cleared. Anchor revalidation happens under the compaction boundary before Stop, so `revert_anchor_changed` has no Stop, callback, inbox, or history side effects. After the delete, a lingering `errored` state is cleared (emitting `agent.status_changed` to `idle`) so the agent is dispatchable again. Finally emits `agent.history_reverted { from_seq, deleted }` — clients drop cached history and refetch. Live child forks whose snapshot points above the cutoff simply inherit the surviving rows; snapshots are not remapped.
+**Behavior:** under the compaction boundary, captures the selected row UUID; a missing sequence below
+the current maximum returns `revert_anchor_changed` with no side effects instead of retargeting a
+post-compaction row. It then
+runs `/stop` (including all inbound-obligation failure) and up to three settle→clear-inbox→recheck
+loops, waiting at most 10 seconds each. This lets an interrupted turn persist partial rows, removes
+dispatch fuel, and re-interrupts a tick that races in; exhaustion returns `revert_timeout`. Inbox
+clearing emits normal cleared-message cascades and is not rolled back if revert later aborts: history
+remains undeleted, but cleared messages stay cleared.
+
+After settlement, one writer transaction resolves the captured UUID's current seq and deletes from
+there. Thus a compacted prefix survives; if compaction consumed the anchor, revert returns
+`revert_anchor_changed` without deleting history. It clears any lingering error, emits
+`agent.status_changed { status: "idle" }` so the agent is dispatchable, then emits
+`agent.history_reverted`; clients refetch. Live child forks inherit surviving rows; snapshot
+bounds are not remapped.
 
 ---
 
 ## Messages
-
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | /agents/{id}/inbox | Get agent's inbox |
-| POST | /agents/{id}/inbox | Send standard message |
-| GET | /agents/{id}/outbox | Get agent's sent messages |
-| POST | /agents/{id}/priority | Send urgent message (interrupts agent) |
-| DELETE | /agents/{id}/inbox/{msg_id} | Delete unprocessed message |
-| POST | /agents/{id}/inbox/clear | Drain all unprocessed messages with cascade |
 
 ### GET /agents/{id}/inbox
 
@@ -1048,15 +1051,6 @@ Already-processed messages are not affected. A message that completes processing
 
 ## Callbacks
 
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | /callbacks/{id} | Get one callback by id (asker/answerer-scoped) |
-| GET | /callbacks | Unified user-scoped list: `?role=asked\|pending` + optional `agent`/`status` + pagination |
-| GET | /agents/{id}/asked-questions | Every question asked OF an agent (all askers), paginated |
-| GET | /agents/{id}/callbacks | Get an agent's callback state (obligations + awaiting) |
-| GET | /callbacks/pending | Alias of `GET /callbacks?role=pending` |
-| GET | /callbacks/asked | Alias of `GET /callbacks?role=asked` |
-
 ### GET /callbacks/{id}
 
 A single callback by id. Agent- and system-asker callbacks are canvas-shared (any authed user, matching `GET /agents/{id}/callbacks`); a user-asker callback is visible only to its asker (`asker.id == current_user.id`) or its targeted answerer (`target_user_id == current_user.id`). Any other case returns 404 — the existence of another user's ask is not leaked.
@@ -1142,11 +1136,6 @@ For user-asker callbacks, `asker = {kind: "user", id: current_user.id}`. `to_age
 
 ## Workstreams
 
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | /workstreams | List active workstreams |
-| GET | /workstreams/{id}/agents | Get agents in a workstream |
-
 ### GET /workstreams
 
 **Response:**
@@ -1172,10 +1161,6 @@ For user-asker callbacks, `asker = {kind: "user", id: current_user.id}`. `to_age
 ---
 
 ## Graph
-
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | /graph | Get agent graph with message edges |
 
 ### GET /graph
 
@@ -1224,10 +1209,6 @@ For user-asker callbacks, `asker = {kind: "user", id: current_user.id}`. `to_age
 
 ## History
 
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | /agents/{id}/history | Get agent's conversation history |
-
 ### GET /agents/{id}/history
 
 **Query params:**
@@ -1266,11 +1247,6 @@ Content can be a plain string or an array of structured parts (text, tool_call, 
 
 ## Settings
 
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | /settings/system-prompt | Get global system prompt addendum |
-| PUT | /settings/system-prompt | Set global system prompt addendum |
-
 ### GET /settings/system-prompt
 
 **Response:**
@@ -1307,11 +1283,6 @@ Content can be a plain string or an array of structured parts (text, tool_call, 
 ---
 
 ## Files
-
-| Method | Path | Description |
-|--------|------|-------------|
-| POST | /files | Upload a file |
-| GET | /files/{filename} | Serve an uploaded file |
 
 ### POST /files
 
@@ -1400,23 +1371,6 @@ Agents invoke skills with the `use_skill` / `browse_skills` / `read_skill` tools
 `strip_yaml_frontmatter` defaults to `false` and applies to either source. When true, a first line exactly equal to `---` starts a block that ends at a line exactly equal to `---` or `...` (CRLF delimiters are accepted). Saturn removes the opening line through the closing line, including the closing line ending, and preserves every remaining byte; it does not parse or re-serialize the YAML. A leading opener without a closing delimiter is an error. Inputs without the leading opener are unchanged.
 
 The canonical synchronization check for the host-mounted `parallel-audit` source is opt-in: from `saturn/`, run `SATURN_VALIDATE_CANONICAL_PARALLEL_AUDIT=1 cargo test --test skills canonical_parallel_audit_body_file_sync_is_byte_exact`. The standard suite also runs an equivalent hermetic shared-tree synchronization test.
-
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | /skills | List skills (summary form) |
-| GET | /skills/{name} | Full detail: body + frontmatter + supporting-file list |
-| GET | /skills/{name}/files/{path} | Stream a supporting file (path-scoped) |
-| GET | /skills/{name}/export | Download the skill as a `.tar.gz` (Claude-Skills-portable) |
-| POST | /skills | Create from JSON (supporting files inline, base64) |
-| POST | /skills/import | Import a `.tar.gz` package, or multipart file parts incl. `SKILL.md` |
-| PUT | /skills/{name} | Update body + frontmatter |
-| DELETE | /skills/{name} | Soft-delete (moves the directory to `_archived/`) |
-| POST | /skills/{name}/files | Add/overwrite a supporting file (multipart) |
-| DELETE | /skills/{name}/files/{path} | Remove a supporting file |
-| POST | /agents/{id}/use_skill | **User** invokes a skill, hosted on agent `{id}` |
-| GET | /agents/{id}/skills | The agent's loadout (attached skills + usage metadata) |
-| POST | /agents/{id}/skills/{name} | Attach a skill to the agent's loadout (`attached_by: user`) |
-| DELETE | /agents/{id}/skills/{name} | Detach a skill from the agent's loadout (any `attached_by`) |
 
 **Validation** (shared by all write paths): skill name must match `^[a-z][a-z0-9-]{0,63}$` (kebab-case ≤64); the frontmatter `name` must equal the directory/skill name (enforced, normalized on import with a warning); `description` ≤1024 chars and free of `<`/`>`; combined `description + when_to_use` ≤1536; supporting files restricted to `config.skills.allowed_file_extensions` (default `md,txt,json,yaml,yml` — executables rejected); total skill directory ≤ `config.skills.max_skill_size_bytes` (default 1 MiB). Supporting-file paths are rejected for `..`, absolute roots, or null bytes, and re-checked against the skill root after canonicalization.
 
@@ -1584,10 +1538,7 @@ The `/agents/{id}/integrations` family is the kind-discriminated home for HTTP, 
 |--------|------|-------------|
 | GET | /agents/{id}/integrations | List integrations (summary form) connected to this agent |
 | GET | /agents/{id}/integrations/{int_id} | Get full integration detail |
-| POST | /agents/{id}/integrations | Create an integration (kind-discriminated body) |
-| PUT | /agents/{id}/integrations/{int_id} | Partial update (`name`, `config_patch`) |
 | DELETE | /agents/{id}/integrations/{int_id} | Delete |
-| POST | /agents/{id}/integrations/{int_id}/test | Run the HTTP integration once and return result. HTTP-only. |
 
 ### Envelope shape (full detail)
 
@@ -1727,10 +1678,6 @@ gate and Fly Machine checks poll that).
 ## Inbound webhooks
 
 Public, un-authenticated receiver mounted **outside `/api/v1`** because external senders (Stripe / Zapier / GitHub / forms) can't carry session cookies. Authentication is the URL token itself: `webhook_token` is 32 bytes of CSPRNG randomness embedded in the path. URL leak = revoke + regenerate.
-
-| Method | Path | Description |
-|--------|------|-------------|
-| POST | /webhooks/{token} | Inbound webhook receiver. Translates the POST body into a System inbox message on every attached non-terminated agent. |
 
 ### POST /webhooks/{token}
 
@@ -1952,16 +1899,6 @@ Stored values are **model strings as POSTed** (e.g. `"kimi-k2.6"`, `"claude-haik
 
 **Tier self-heal:** after every provider-key or custom-provider mutation (and once at startup), any tier pointing at a model that can no longer dispatch is re-pointed deterministically. Removing a catalog model first deletes that stale tier override, revealing the `saturn.toml` / compile default. If that default cannot dispatch, self-heal chooses built-in models whose BYOK slot is set first (registry order = preference order), then keyed custom models (each re-checked against the dispatch auth gate — a keyed row that still can't dispatch, e.g. a built-in genai-name collision, is never picked), preferring a `tier_hint` match. Every effective tier change emits `settings.tier_models_updated` with `set_by_user_id: "system"`, which makes the visualizer refetch the authoritative setting and show an auto-switch notice. Healed candidates persist to `settings`; falling back to the configured default leaves the removed override absent. No-op while every tier dispatches or when nothing is dispatchable, so explicit choices are never overwritten with a working key in place.
 
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | /settings/tier-models | Read current per-tier model values |
-| POST | /settings/tier-models | Upsert one or more tier model values (sparse) |
-| DELETE | /settings/tier-models/{tier} | Revert a single tier to `saturn.toml`/compile default |
-| GET | /settings/models/default | Read the current default-tier selector |
-| POST | /settings/models/default | Set the default-tier selector |
-| GET | /settings/reasoning-effort | Read the global default reasoning effort |
-| POST | /settings/reasoning-effort | Set the global default reasoning effort |
-
 ### GET /settings/tier-models
 
 **Response:** `{cheap: string, normal: string, powerful: string}` — model strings as last POSTed, or the `saturn.toml [tiers]` / compile-time default when nothing is stored. Compile defaults: `"claude-haiku-4-5"` / `"kimi-k2.6"` / `"claude-opus-4-8"`.
@@ -2044,12 +1981,6 @@ The maximum number of agents executing concurrently. Stored in the `settings` ta
 
 Boot resolution: the `--max-concurrent <n>` CLI flag > stored setting > `saturn.toml [dispatcher] max_concurrent` (default 5). The flag is a per-launch override and is never persisted — a later POST replaces it live (and persists), and a restart without the flag reverts to the stored setting.
 
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | /settings/dispatcher-cap | Read the live cap + the `saturn.toml` default |
-| POST | /settings/dispatcher-cap | Set + persist the cap (applies next tick) |
-| DELETE | /settings/dispatcher-cap | Revert to the `saturn.toml` default |
-
 ### GET /settings/dispatcher-cap
 
 **Response:** `{value: number, config_default: number}` — `value` is the live cap (which may be a boot-flag override), `config_default` the `saturn.toml [dispatcher]` value.
@@ -2085,12 +2016,6 @@ A corrupt stored blob degrades to *no overrides* for reads and startup (WARN log
 Overrides are **keyed by the resolved genai model string** (e.g. `"claude-sonnet-4-6"`, `"openai::kimi-k2.6"`). POST/DELETE accept any valid model value and resolve it to the canonical key first, so a bare id and its namespaced form share one override — set via `"kimi-k2.6"`, visible under `"openai::kimi-k2.6"`, applied to agents pinned either way. Unlike a pin, a namespaced key needs nothing behind it: an override is inert metadata and never itself dispatches, so it can be set ahead of the model.
 
 Per-field resolution at dispatch: **user override > discovered metadata > global `[context]`**. For a model with discovered metadata and no override, the effective `max_tokens` is the discovered context window and the effective `compact_threshold` defaults to 80% of the effective max; without discovery, unset fields fall back to the global values. `retain_percent` (1–90) replaces the absolute global tail — effective `compact_tail_tokens` = `retain_percent`% of the **effective** `compact_threshold`; when unset, the global `compact_tail_tokens` applies (the tail is never discovery-seeded). If the effective mix violates `compact_threshold < max_tokens` (e.g. override `max_tokens` below the global threshold), the effective threshold is clamped to 80% of the effective max (floored at 1000 tokens while staying below the max). The effective tail is always clamped to at most 90% of the effective threshold, so a global absolute tail can't swallow a small model's threshold and force whole-history compaction. Model ids resolve to their genai strings before resolution, so agents pinned to a bare built-in id pick up discovered metadata automatically.
-
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | /settings/model-context | Read all overrides + the global `[context]` values |
-| POST | /settings/model-context | Replace one model's override |
-| DELETE | /settings/model-context/{model} | Remove one model's override |
 
 ### GET /settings/model-context
 
@@ -2144,13 +2069,6 @@ The deployment model is **BYOK-only**: there is no operator-env fallback for bui
 Moonshot is entry-routed rather than adapter-routed — the kimi models dispatch through the OpenAI adapter with a Moonshot endpoint, so the resolver picks the Moonshot BYOK slot off the entry's `byok_provider` field, never off `AdapterKind::OpenAI`. Real-OpenAI dispatches (gpt-4o, etc.) continue to read the OpenAI BYOK slot.
 
 Keys are stored canvas-globally (one row per provider; last writer wins) — there is no per-user routing in this version. Per-user routing is deferred to the multiplayer pivot.
-
-| Method | Path | Description |
-|--------|------|-------------|
-| POST | /provider-keys | Upsert a provider key |
-| GET | /provider-keys | List which providers have a key set (booleans only) |
-| DELETE | /provider-keys/{provider} | Remove a provider key |
-| POST | /provider-keys/{provider}/discover | Rerun model discovery (see [Model discovery](#model-discovery)) |
 
 ### POST /provider-keys
 
@@ -2251,16 +2169,6 @@ owns the row: its key is rotated by that flow's refresh loop, so `PUT`,
 `provider_managed` — change it through that sign-in instead. `DELETE
 /custom-providers/{id}` is refused the same way while the sign-in is enabled,
 and permitted when it is not (otherwise the row would need DB surgery). `base_url` must use `https://` and passes through the SSRF guard (blocks private/loopback/link-local/6PN ranges); API keys are encrypted at rest with `SATURN_CREDENTIALS__KEY`, never echoed back, never logged. Every create/update/delete on a provider or model rebuilds the model-overrides map (a built-in or operator-configured entry that names a key source wins a name collision, so registering one of their names is refused outright), emits `models.updated`, and runs the tier self-heal (see [Tier-model settings](#tier-model-settings)).
-
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | /custom-providers | List custom providers with their key status and registered models |
-| POST | /custom-providers | Create a custom provider |
-| PUT | /custom-providers/{id} | Update a custom provider |
-| DELETE | /custom-providers/{id} | Delete a custom provider (cascades its models) |
-| POST | /custom-providers/test | Test a base_url + api_key without persisting anything |
-| POST | /custom-providers/{id}/models | Register a model under a provider |
-| DELETE | /custom-models/{id} | Remove a registered model |
 
 ### GET /custom-providers
 
@@ -2383,13 +2291,6 @@ Config/env keys (`[tools.web_search.keys]` / `SATURN_TOOLS__WEB_SEARCH__KEYS__<P
 
 Selection precedence: stored selection → config `provider` → first keyed provider in `tavily, exa` order — each candidate only counts if it has a key, so deleting the selected provider's key falls back automatically.
 
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | /web-search | Key status per provider + effective selection (booleans only) |
-| POST | /web-search/keys | Upsert a provider key |
-| DELETE | /web-search/keys/{provider} | Remove a DB-stored provider key |
-| POST | /web-search/provider | Select the active provider |
-
 ### GET /web-search
 
 **Response:**
@@ -2440,10 +2341,6 @@ Emitted on every mutation (best-effort — skipped if the post-write state re-re
 ---
 
 ## Events
-
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | /events | Server-Sent Events stream |
 
 ### GET /events
 

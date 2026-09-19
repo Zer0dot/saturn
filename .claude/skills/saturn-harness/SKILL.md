@@ -6,125 +6,103 @@ argument-hint: "[what you want to verify]"
 
 # Saturn dev harness
 
-`harness/` holds `mockllm` (an OpenAI-compatible provider that answers from a
-TOML script) and `saturnctl` (boots the real runtime against it). It reaches
-what `cargo test` can't: `main.rs` startup, the dispatcher loop, real HTTP/SSE,
-the MCP supervisor, scheduler ticks.
-
-Running it is allowed. Prefer it over the user's dev stack
-(`:3000`/`:3100`/`:8080`/`:9000`) — random ports, temp DB, no collision.
-
+`harness/` provides `mockllm`, a TOML-scripted OpenAI-compatible provider, and
+`saturnctl`, which boots the real runtime against it. It covers `main.rs`, the
+dispatcher, HTTP/SSE, MCP supervisor, and scheduler without provider spend.
+Prefer it to the user's dev ports; it uses random ports and a temporary DB.
 Full reference: `harness/README.md`.
 
 ## Quick start
 
 ```sh
-cargo build --manifest-path harness/Cargo.toml   # once
+cargo build --manifest-path harness/Cargo.toml
 H=./harness/target/debug/saturnctl
-
-$H up --fresh                 # builds saturn if stale, boots both, logs in
+$H up --fresh
 $H spawn Scout --role researcher
-$H say Scout "hello"          # posts, then blocks until the canvas is quiet
+$H say Scout "hello"          # waits for canvas quiescence
 $H history Scout
 $H down --purge
 ```
 
-State lives in `<repo-root>/.saturn-harness`, found from any subdirectory.
-`--no-build` skips the runtime build; `SATURN_BIN` / `SATURN_HARNESS_DIR`
-override the binary and state dir.
+State defaults to `<repo>/.saturn-harness`. `SATURN_BIN` and
+`SATURN_HARNESS_DIR` override the binary and state directory; `--no-build`
+skips rebuilding Saturn.
 
 ## Commands
 
-| | |
+| Command | Effect |
 |---|---|
-| `up [--fresh] [--script p] [--port n] [--mock-port n] [--no-build]` | boot both, log in |
-| `down [--purge]` · `status` | stop / inspect |
-| `spawn <title> [--role r] [--model m] [--prompt p]` | create an agent |
-| `say <agent> <text> [--priority] [--no-wait] [--timeout s] [--settle n]` | post, wait for quiet |
-| `watch [--until quiet] [--timeout s] [-n k] [--filter re] [--width c]` | tail the SSE stream |
-| `state` · `history <agent> [-n k] [--width c]` · `logs [-n k]` | read the canvas |
-| `requests [-n k] [--full]` | what the mock LLM was asked |
-| `api <METHOD> <path> [json]` | raw authenticated call — the escape hatch |
+| `up [--fresh] [--script p] [--port n] [--mock-port n] [--no-build]` | Boot and log in |
+| `down [--purge]` · `status` | Stop / inspect |
+| `spawn <title> [--role r] [--model m] [--prompt p]` | Create agent |
+| `say <agent> <text> [--priority] [--no-wait] [--timeout s] [--settle n]` | Post, await quiet |
+| `watch [--until quiet] [--timeout s] [-n k] [--filter re] [--width c]` | Tail SSE |
+| `state` · `history <agent> [-n k] [--width c]` · `logs [-n k]` | Inspect canvas |
+| `requests [-n k] [--full]` | Inspect LLM requests |
+| `api <METHOD> <path> [json]` | Authenticated escape hatch |
 
-`<agent>` takes a full id, an exact title, or an unambiguous id prefix. Read
-verbs are safe to pipe into `head`/`grep -q`.
-
-**`say` and `watch` exit non-zero when they didn't reach their goal** — an
-errored agent, an unmet `-n`, a `--until quiet` timeout, a stream the runtime
-closed, a failed quiescence poll. Junk flags are rejected, not ignored. So
-`saturnctl watch … && assert` is safe; don't paper over it with `|| true`.
+Agent selectors accept an exact title, full ID, or unambiguous ID prefix. Read
+commands are pipe-safe. `say`/goal-directed `watch` exit non-zero when their
+goal fails (errored agent, timeout, unmet `-n`, closed stream, failed quiet
+poll); never hide that with `|| true`.
 
 ## Scripting agent behavior
 
-First unconsumed turn whose guards pass wins; an exhausted script falls
-through to `[default]`.
+The first unconsumed matching turn wins; exhaustion falls through to default:
 
 ```toml
 [[turn]]
-match_user = "research"                   # regex over the last user message
+match_user = "research"
 [[turn.tool_calls]]
 name = "spawn_agent"
 arguments = '''{"title":"Helper","role":"researcher","message":"Find it."}'''
 
 [[turn]]
-match_system = "^Your role: researcher$"  # regex over the system prompt
-repeat = true                             # never consumed
+match_system = "^Your role: researcher$"
+repeat = true
 text = "The answer is 42."
 
 [[turn]]
-status = 429                              # 4xx/5xx only; fails like a provider
+status = 429                  # 4xx/5xx provider failure
 
 [default]
 text = "Done."
 ```
 
-Scripting tool calls is the point — you don't need an LLM to *choose* the path
-you changed. Worked examples in `harness/scripts/`.
+Worked scripts live in `harness/scripts/`. Saturn retries `408`, `429`, and
+`5xx`; other statuses fail immediately.
 
-`status` is the only way to reach retry/backoff/`reconnecting`/`errored`. The
-runtime retries `408`/`429`/`5xx`; anything else is fatal on the first hit.
+Remember:
 
-**Four things that will bite you:**
-
-1. Guards see the **whole delivery envelope** (`[timestamp]`, `From:`, `Type:`,
-   then the body), matched multi-line. `^please deploy$` matches the body line;
-   `.` stops at a newline unless you prefix `(?s)`.
-2. `last_user` **does not change across a tool loop**, so `match_user` can't
-   tell an agent's follow-up turn from its first. Guard on the system prompt —
-   the runtime writes `Your role: <role>` there.
-3. One turn pool serves the **whole canvas**. Concurrent agents consume turns
-   in arrival order; use `match_system` + `repeat` for per-agent lines.
-4. A `repeat` turn that answers with `tool_calls` and only a `match_user` guard
-   loops until the runtime's iteration cap, and `say` looks hung.
+1. Guards are multiline regexes over the whole timestamp/From/Type/body
+   envelope. `^body$` matches a body line; use `(?s)` to cross newlines.
+2. `last_user` stays constant through a tool loop; distinguish follow-ups with
+   the system prompt (`Your role: <role>`).
+3. One turn pool serves the canvas. Use `match_system` + `repeat` for
+   deterministic concurrent-agent behavior.
+4. Repeating tool calls guarded only by `match_user` loop to the iteration cap.
 
 ## Reading the prompt Saturn actually built
 
-`saturnctl requests --full` prints each request's **verbatim body** — system
-prompt, tool schemas, full history, `reasoning_effort`, `extra_body`. For
-compaction, system-prompt addenda, tier/model resolution, per-model context
-overrides or thinking params, this turns an inference about the code into a
-grep. Without `--full` it's a one-line-per-call summary.
+`saturnctl requests --full` prints verbatim request bodies, including system
+prompt, tool schemas, history, `reasoning_effort`, and `extra_body`; use it to
+verify prompt assembly rather than infer it. Without `--full`, output is one
+summary line per call.
 
 ## What it cannot do (don't waste time trying)
 
-- **No UI verification.** `watch` shows the events the visualizer consumes,
-  but nothing renders or asserts the UI itself.
-- **No mid-stream interrupts.** The SSE body is returned whole, so a failure
-  is always *before* the stream opens, never partway through one.
-- **No saved scenarios.** Every run is manual; the `harness` CI job runs the
-  harness's *own* tests, not your scenario.
+- No UI rendering/assertions (`watch` shows only its SSE input).
+- No mid-stream failures or interrupts (mock bodies arrive atomically).
+- No saved scenario runner; harness CI tests the harness itself.
 
-If a task needs one of these, say so rather than approximating it.
+State an unsupported proof instead of approximating it.
 
 ## Changing the harness
 
-Gate from `harness/`:
+From `harness/`, run
 `cargo fmt && cargo clippy --all-targets -- -D warnings && cargo test`.
+Preserve two invariants:
 
-Two invariants worth keeping:
-
-- `tests/genai_contract.rs` pins the wire format with a **real `genai::Client`**,
-  matched structurally. Assertions about the mock's own bytes are what let a
-  bundled tool-call delta look correct while genai kept only the first call.
-- The harness must never depend on the `saturn` crate — HTTP only, so it stays
-  droppable from either open-source split.
+- `tests/genai_contract.rs` uses a real `genai::Client` and structural matching
+  to pin the actual wire format.
+- The harness depends on Saturn only through HTTP, never the `saturn` crate.

@@ -4,73 +4,51 @@ description: Audit codebase documentation for correctness, staleness, and missin
 argument-hint: "[focus-area]"
 ---
 
-# Documentation Review
+# Documentation review
 
-Review the codebase documentation for correctness, conciseness, and completeness. If a focus area is provided (`$ARGUMENTS`), concentrate there; otherwise review everything.
+Audit correctness, concision, and completeness. Focus on `$ARGUMENTS` when
+provided; otherwise review the codebase.
 
 ## Phase 1: Explore (parallel agents)
 
-Launch up to 3 Explore agents in parallel. Each agent should audit a different area. Adjust agent count and focus based on the scope:
+Use up to three parallel Explore agents, scaled to scope:
 
-**Agent 1 — New/recently changed code:**
-- Find files changed in recent commits (`git log --oneline -20 --name-only`)
-- For each changed file: check for missing doc comments on public items, stale inline comments referencing old patterns, undocumented parameters or return values
-- Flag any `#[allow(...)]` suppressions that should be reviewed
+1. **Recent code:** inspect `git log --oneline -20 --name-only`; check changed
+   public items for missing docs, stale patterns, undocumented inputs/outputs,
+   and questionable `#[allow(...)]` suppressions.
+2. **Runtime core:** executor, dispatcher, tools, context, module docs, complex
+   invariants, TODO/FIXME/HACK, and system-prompt text in `message_builder.rs`.
+3. **External contract:** verify `docs/api/http.md` against `src/api/`,
+   `models.md` against `src/db/models.rs`, `sse.md` against `src/events.rs`, and
+   `CLAUDE.md` structure, abstractions, counts, and dependencies.
 
-**Agent 2 — Core runtime code:**
-- Executor, dispatcher, tools, context modules
-- Check module-level docs, phase method docs, complex logic without inline comments
-- Look for TODO/FIXME/HACK comments
-- Verify system prompt text in `message_builder.rs` is accurate and up-to-date
-
-**Agent 3 — External-facing docs vs code:**
-- `docs/api/http.md` — verify every endpoint against `src/api/` route modules
-- `docs/api/models.md` — verify every model struct against `src/db/models.rs`
-- `docs/api/sse.md` — verify every event against `src/events.rs`
-- `CLAUDE.md` — verify directory structure, key abstractions, notable conventions, counts, dependency info
-- Report specific line numbers and quote stale text alongside what it should say
-
-For each file reviewed, agents should report:
-- Missing doc comments on public items (types, functions, constants)
-- Stale or misleading comments
-- Complex logic lacking inline comments
-- Factual inaccuracies in external docs (wrong field names, outdated counts, stale examples)
+Every finding needs a path/line, stale or missing text, and a specific verified
+replacement. Cover missing public-item docs, misleading comments, unexplained
+complex logic, and external factual errors.
 
 ## Phase 2: Plan
 
-After all agents return, synthesize findings into a prioritized plan:
+Prioritize findings:
 
-**HIGH** — Factual inaccuracies in external-facing docs (CLAUDE.md, docs/api/*.md). These mislead users and contributors.
+- **HIGH:** external documentation is factually wrong.
+- **MEDIUM:** critical public types/functions lack useful docs.
+- **LOW:** minor comment or cosmetic improvements.
 
-**MEDIUM** — Missing doc comments on critical public functions/types. These slow down contributors.
-
-**LOW** — Minor inline comment opportunities, cosmetic improvements.
-
-Enter plan mode and write the plan to the plan file. The plan should:
-- List every finding with file path and line number
-- Group by priority (HIGH/MEDIUM/LOW)
-- Describe the specific change for each item (not just "fix it" — say what it should say)
-- Include a verification section (cargo check, cargo test, manual review)
-- Estimate scope (number of files touched)
-
-Present the plan for user approval via ExitPlanMode.
+Enter plan mode and write a plan listing every finding by priority with
+path/line and exact change, verification (`cargo check`, `cargo test`, manual
+review), and file count. Present it through ExitPlanMode for approval.
 
 ## Phase 3: Execute
 
-After plan approval, execute all changes:
-
-1. **HIGH items first** — fix factual inaccuracies in external docs
-2. **MEDIUM items** — add doc comments to critical functions
-3. **LOW items** — minor inline comments
-4. Run `cargo check` to verify no breakage (doc comments can occasionally cause compile issues with `///` on the wrong line)
-5. Run `cargo test` to verify the test suite is unaffected
-6. Report a summary of all changes made
+After approval, fix HIGH, then MEDIUM, then LOW. Run `cargo check` and
+`cargo test`; doc-comment placement can break compilation. Report changes and
+verification.
 
 ## Guidelines
 
-- Do NOT create new documentation files unless explicitly requested. Prefer improving existing docs.
-- Do NOT add docstrings to private helper functions that are self-explanatory.
-- Keep doc comments concise — one sentence for simple items, a short paragraph for complex ones.
-- For inline comments, prefer explaining *why* over *what* (the code already says what).
-- When fixing stale references, verify the replacement is correct by reading the actual code.
-- Focus on things a new contributor would need to understand or would stumble on.
+- Do not create docs unless explicitly requested; improve existing files.
+- Skip docstrings on self-explanatory private helpers.
+- Keep simple docs to one sentence; use short paragraphs only for complexity.
+- Comments explain *why*, not code already visible.
+- Verify replacements in source before changing stale references.
+- Optimize for what a new contributor must know or commonly trips over.

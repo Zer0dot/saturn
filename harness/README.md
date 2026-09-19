@@ -1,11 +1,8 @@
 # Saturn dev harness
 
-A throwaway Saturn instance driven by a scripted stand-in LLM. Boots in
-seconds, answers deterministically, and spends nothing with any provider.
-
-This is a **third cargo root**, deliberately outside both the `saturn/`
-runtime and the root `crates/` workspace, and it depends on neither — it talks
-to the runtime over HTTP like any other client.
+A scripted stand-in LLM drives a throwaway real Saturn instance: deterministic,
+provider-free end-to-end checks in seconds. This third Cargo root depends on
+neither the `saturn/` runtime nor the root workspace; it talks only over HTTP.
 
 ```sh
 cd harness && cargo build
@@ -13,12 +10,12 @@ cd harness && cargo build
 
 ## Quick start
 
-Run from anywhere inside the repo:
+Run from anywhere in the repo:
 
 ```sh
-saturnctl up                       # boots mockllm + saturn on free ports
+saturnctl up                       # mockllm + Saturn on free ports
 saturnctl spawn Scout --role researcher
-saturnctl say Scout "hello there"  # posts, then blocks until the canvas is quiet
+saturnctl say Scout "hello there"  # wait until the canvas is quiet
 saturnctl history Scout
 saturnctl down --purge
 ```
@@ -28,65 +25,52 @@ user [harness] hello there
 asst [self] Acknowledged.
 ```
 
-The runtime's `[timestamp] / From: / Type:` delivery envelope is stripped, so
-what you see is the message. Remaining newlines render as `⏎` to keep one
-event on one line.
+Output strips the runtime's timestamp/From/Type envelope and renders remaining
+newlines as `⏎`, one event per line.
 
-State lives in `<repo>/.saturn-harness` — anchored to the repo root, not the
-cwd, so every verb finds the same instance from any subdirectory (override
-with `--dir` or `$SATURN_HARNESS_DIR`): `harness.json` (ports, pids, session cookie), the
-generated `saturn.toml`, `script.toml` when none was supplied, `data/saturn.db`,
-`saturn.log`, `mockllm.log`, and `requests.jsonl`. `--fresh` wipes it first.
+State is anchored at `<repo>/.saturn-harness`, independent of the current
+directory; override it with `--dir` or `$SATURN_HARNESS_DIR`. It contains
+`harness.json` (ports, PIDs, session cookie), generated `saturn.toml`, a default
+`script.toml`, `data/saturn.db`, logs, and `requests.jsonl`. `--fresh` wipes it.
 
 ## Scripts
 
-A script is TOML. Turns are matched in file order; the first unconsumed turn
-whose guards pass wins, and an exhausted script falls through to `[default]`.
+A TOML script matches turns in order. The first unconsumed passing turn wins;
+an exhausted script uses `[default]`.
 
 ```toml
 [[turn]]
-match_user = "research"                   # regex over the last user message
+match_user = "research"                   # regex over last user message
 [[turn.tool_calls]]
 name = "spawn_agent"
 arguments = '''{"title":"Helper","role":"researcher","message":"Find the answer."}'''
 
 [[turn]]
-match_system = "^Your role: researcher$"  # regex over the system prompt
-repeat = true                             # never consumed — answers every time
+match_system = "^Your role: researcher$"  # regex over system prompt
+repeat = true                             # never consumed
 text = "The answer is 42."
 
 [default]
 text = "Helper reported back: 42."
 ```
 
-**One turn pool serves the whole canvas.** Consumption is shared, not
-per-agent, so two agents running concurrently take turns in arrival order.
-Guard anything agent-specific with `match_system` (plus `repeat`) and the
-result stays deterministic no matter who asks first.
+One turn pool serves the whole canvas; concurrent agents consume it in arrival
+order. For deterministic agent-specific behavior, use `match_system` plus
+`repeat`. Anchor the full `Your role: <role>` line: a bare role can also match a
+delegator whose role includes that word.
 
-`match_system` is how one script serves several agents: the runtime writes
-`Your role: <role>` into the system prompt, so each agent picks up its own
-line. Anchor on that whole line — a bare `"researcher"` also matches a
-delegator whose own role contains the word.
+Within a tool loop, `last_user` does not change. A repeating `match_user` turn
+that emits tool calls therefore loops to the iteration cap; distinguish steps
+with `match_system` instead.
 
-It is also the only way to tell turns apart inside a tool loop: `last_user`
-doesn't change while an agent works through tool results, so a `repeat`ing
-`match_user` turn that answers with `tool_calls` will loop until the runtime's
-iteration cap and `say` will look hung.
-
-Guards are unanchored substring searches over the **whole delivery envelope**
-(`[timestamp]`, `From:`, `Type:`, then the body), run in multi-line mode:
-`^`/`$` bind to a line, so `match_user = "^please deploy$"` matches the body
-line on its own. `.` stops at a newline — prefix with `(?s)` to cross one.
-
-Unknown keys, bad regexes, non-JSON tool `arguments`, and replies with no
-content are rejected at load — for `[[turn]]` and `[default]` alike — so a
-typo is a startup error, never a silently wrong run.
+Guards are unanchored, multiline regex searches over the complete delivery
+envelope (timestamp, From, Type, body). `^please deploy$` matches a body line;
+`.` does not cross newlines without `(?s)`. Load rejects unknown keys, invalid
+regexes, non-JSON tool arguments, and empty replies in both turns and defaults.
 
 ### Failing like a provider
 
-A turn can fail instead of answering, which is the only way to reach the
-runtime's retry, backoff, `reconnecting`, and `errored` paths:
+Use `status` to exercise retry, backoff, `reconnecting`, and `errored`:
 
 ```toml
 [[turn]]
@@ -97,130 +81,87 @@ status = 429
 text = "Recovered after retries."
 ```
 
-```
-$ saturnctl say Flaky "survive this"
-badab007  idle          Flaky
-$ saturnctl requests
-  1  msgs=2   tools=45   ask=survive this                                        say=!429
-  2  msgs=2   tools=45   ask=survive this                                        say=!429
-  3  msgs=2   tools=45   ask=survive this                                        say=Recovered after retries.
-```
+Optional `body` controls the recorded response; otherwise it is
+`{"error":{…}}`. Saturn classifies the status, not the body. Only 4xx/5xx are valid: 2xx would be an empty success that bypasses reply-shape validation, while 1xx is rewritten to 500 on the wire. `status` cannot coexist with `text`/`tool_calls`. A failing default drives
+all agents to `errored`, which `say` reports before exiting non-zero.
 
-`body` sets the response body; omitted, it's `{"error":{…}}` for whoever reads
-the record — Saturn classifies on the status alone, so the body doesn't change
-behaviour. Only 4xx/5xx are accepted: a 2xx would be an empty *success* that
-skips the reply-shape check, and 1xx gets rewritten to 500 on the wire.
-`status` can't be combined with `text`/`tool_calls`. `[default] status = …`
-fails everything, driving an agent all the way to `errored` — `say` then
-reports it and exits non-zero.
-
-Which statuses *retry* is the runtime's call, not the mock's: `408`, `429` and
-`5xx` back off and retry, everything else is fatal on the first hit. Script a
-`401` and you get `errored` immediately, with no `reconnecting` in between.
-
-Not reachable this way: a stream that opens and *then* fails mid-body. The
-mock returns each response whole, so every scripted failure happens before the
-stream starts.
+Saturn retries `408`, `429`, and `5xx`; other failures (such as `401`) are fatal
+immediately. The mock returns a response body atomically, so it cannot simulate
+a stream that opens and then fails.
 
 ## Inspecting what the runtime actually asked
 
-`mockllm` records every request. `saturnctl requests` summarises them:
+`mockllm` records every request. `saturnctl requests` summarizes them:
 
 ```
-  1  msgs=2   tools=45   ask=please research the answer                          say=→spawn_agent
-  2  msgs=4   tools=45   ask=please research the answer                          say=Helper reported back: 42.
-  3  msgs=2   tools=45   ask=Find the answer.                                    say=The answer is 42.
+  1  msgs=2   tools=45   ask=please research the answer  say=→spawn_agent
+  2  msgs=4   tools=45   ask=please research the answer  say=Helper reported back: 42.
 ```
 
-`--full` swaps the summary for each request's **verbatim body** — system
-prompt, tool schemas, full history, `reasoning_effort`, `extra_body` — which
-is the point: prompt-assembly bugs become a grep rather than an inference.
-`requests.jsonl` in the state dir holds every record, so a crashed run is
-still inspectable; the in-memory listing keeps the most recent 200, and at
-most 32 MiB of them.
+`--full` prints verbatim bodies: system prompt, tool schemas, history,
+`reasoning_effort`, and `extra_body`. Durable `requests.jsonl` survives crashes;
+the in-memory list keeps the newest 200, up to 32 MiB.
 
 ## Commands
 
-| | |
+| Command | Effect |
 |---|---|
 | `up [--fresh] [--script p] [--port n] [--mock-port n] [--no-build]` | Boot both, log in, save state |
-| `down [--purge]` | Stop both; `--purge` deletes the state dir |
-| `status` | Ports, pids, liveness |
+| `down [--purge]` | Stop both; optionally delete state |
+| `status` | Show ports, PIDs, liveness |
 | `spawn <title> [--role r] [--model m] [--prompt p]` | Create an agent |
 | `say <agent> <text> [--priority] [--no-wait] [--timeout s] [--settle n]` | Post, then wait for quiet |
-| `watch [--until quiet] [--timeout s] [-n k] [--filter re] [--width c]` | Tail the SSE stream |
-| `state` | Agents, pending callbacks, integrations |
+| `watch [--until quiet] [--timeout s] [-n k] [--filter re] [--width c]` | Tail SSE |
+| `state` | Show agents, callbacks, integrations |
 | `history <agent> [-n k] [--width c]` | Compact transcript |
 | `logs [-n k]` | Tail `saturn.log` |
-| `requests [-n k] [--full]` | What the mock LLM was asked |
-| `api <METHOD> <path> [json]` | Raw authenticated call — the escape hatch |
+| `requests [-n k] [--full]` | Show mock requests |
+| `api <METHOD> <path> [json]` | Raw authenticated request |
 
-A bare `api` path is taken as relative to `/api/v1/`; pass a leading `/` to
-address the server root (`/health`).
+A bare `api` path is relative to `/api/v1/`; a leading `/` addresses the server
+root (for example `/health`). `<agent>` accepts a full ID, unambiguous ID prefix,
+or exact title. Read commands are safe to pipe into `head` or `grep -q`.
 
-`<agent>` takes a full id, an unambiguous id prefix, or an exact title. Every
-read verb is safe to pipe into `head` or `grep -q`.
+`say` settles when no agent executes and no inbox contains unprocessed work.
+`--settle` controls the polling interval. It exits non-zero on timeout or an
+errored agent; errored agents count as settled because they are not
+redispatched. Future schedules do not prevent quiescence.
 
-`say` settles when nothing is executing and no inbox holds an unprocessed
-message, `--settle` polls running. Non-zero exit on timeout, and also when an
-agent errored — errored agents count as settled (the runtime never
-redispatches them, so waiting would hang every later `say`) but they are
-reported, not swallowed. Quiescence means *no work in flight now*; a schedule
-due later leaves the canvas quiet.
-
-`watch` tails `GET /events` — the visualizer's entire input — one line per
-event. Run it in the background, then drive the canvas:
+`watch` prints the visualizer's `GET /events` stream, one event per line:
 
 ```
-agent.spawned                 id=73bb6d4f title=Lead
-message.sent                  id=18bde86e to=73bb6d4f msg_type=standard urgency=normal from=user:353449c7
-agent.status_changed          id=73bb6d4f status=executing
-agent.history_updated         agent_id=73bb6d4f
-agent.stream_end              agent_id=73bb6d4f
-agent.history_updated         agent_id=73bb6d4f
-agent.spawned                 id=6b3c2e26 title=Helper
-message.sent                  id=c2bd757f to=6b3c2e26 msg_type=standard urgency=normal from=agent:73bb6d4f
-agent.history_updated         agent_id=73bb6d4f
-agent.stream_chunk            agent_id=73bb6d4f
-agent.stream_end              agent_id=73bb6d4f
-agent.history_updated         agent_id=73bb6d4f
-message.processed             id=18bde86e agent_id=73bb6d4f
-agent.status_changed          id=73bb6d4f status=idle
-agent.status_changed          id=6b3c2e26 status=executing
-agent.history_updated         agent_id=6b3c2e26
-agent.stream_chunk            agent_id=6b3c2e26
-agent.stream_end              agent_id=6b3c2e26
-agent.history_updated         agent_id=6b3c2e26
-message.processed             id=c2bd757f agent_id=6b3c2e26
-agent.status_changed          id=6b3c2e26 status=idle
+agent.spawned          id=73bb6d4f title=Lead
+message.sent           id=18bde86e to=73bb6d4f msg_type=standard urgency=normal from=user:353449c7
+agent.status_changed   id=73bb6d4f status=executing
+agent.history_updated  agent_id=73bb6d4f
+agent.stream_end       agent_id=73bb6d4f
+agent.history_updated  agent_id=73bb6d4f
+agent.spawned          id=6b3c2e26 title=Helper
+message.sent           id=c2bd757f to=6b3c2e26 msg_type=standard urgency=normal from=agent:73bb6d4f
+agent.stream_chunk     agent_id=73bb6d4f
+message.processed      id=18bde86e agent_id=73bb6d4f
+agent.status_changed   id=6b3c2e26 status=executing
+agent.history_updated  agent_id=6b3c2e26
+agent.stream_end       agent_id=6b3c2e26
+message.processed      id=c2bd757f agent_id=6b3c2e26
+agent.status_changed   id=6b3c2e26 status=idle
 ```
 
-That's the whole stream, unfiltered — `--filter` narrows it.
+`--filter` narrows output. `--until quiet` waits for at least one event before settling; `--timeout` (default 30s) is always the backstop. Exit status preserves assertion
+safety:
 
-`--until quiet` stops once the canvas settles, but only after at least one
-event — an idle canvas is the normal state when the tail starts, so exiting
-there would watch nothing. `--timeout` (default 30s) is always the backstop.
-
-A stop that didn't reach its goal is an error, so an assertion over the lines
-can't pass on a partial tail:
-
-| stop | exit |
+| Stop condition | Exit |
 |---|---|
-| canvas went quiet (`--until quiet`) | 0 |
-| `-n` reached | 0 |
-| deadline, with no `--until quiet` and no `-n` | 0 — that's the whole request |
-| deadline, with `--until quiet` or an unmet `-n` | non-zero |
-| runtime closed the stream (it does this to force a resync when a subscriber lags) | non-zero |
-| quiescence polling itself failed | non-zero |
-| the runtime sent an event it couldn't serialize | non-zero |
+| Quiet with `--until quiet`, or `-n` reached | 0 |
+| Deadline without either goal | 0 (the requested watch duration) |
+| Deadline with unmet goal | non-zero |
+| Runtime closes lagged stream | non-zero |
+| Quiescence poll or event serialization fails | non-zero |
 
 ## How it works
 
-`up` writes a `saturn.toml` next to a scratch DB and runs the runtime binary
-with that directory as its cwd (the runtime loads config cwd-relative, with no
-path override). The generated config points a `[models.mock]` entry at
-mockllm's port and aims all three tiers at it, so every dispatch path — tier
-heal included — routes to the script:
+`up` writes `saturn.toml` beside a scratch DB and starts Saturn there because
+runtime config is CWD-relative. All three tiers, including tier healing, target mockllm:
 
 ```toml
 [models.mock]
@@ -230,15 +171,8 @@ endpoint = "http://127.0.0.1:<mock-port>/v1/"
 api_key_env = "MOCK_API_KEY"
 ```
 
-It also drops `poll_interval_ms` to 50 so scenarios converge in about a
-second, and pushes `idle_timeout_secs` far out so the reaper can't collect an
-agent mid-scenario.
-
-Ports are picked free unless pinned, and the session secret is fixed, so a
-cookie survives a restart. Inherited `SATURN_*` variables are stripped from
-the child — the env layer loads after the file, so a stray
-`SATURN_DATABASE__PATH` would otherwise point the throwaway run at your real
-dev DB. Nothing here touches the dev stack on `:3000`/`:3100`/`:8080`/`:9000`.
-
-Known limitation: the mock returns each SSE response as one complete body, so
-Saturn's mid-stream interrupt and reconnect paths aren't exercised.
+The generated config shortens `poll_interval_ms` to 50 and lengthens
+`idle_timeout_secs`. Ports are free unless pinned; a fixed session secret keeps
+the cookie valid across restarts. Child processes lose inherited `SATURN_*`
+variables so stray environment config cannot target the real dev DB. The
+harness never touches `:3000`, `:3100`, `:8080`, or `:9000`.

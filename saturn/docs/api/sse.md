@@ -7,13 +7,14 @@
 **Buffer:** 4096 events. Subscribers that fall behind are dropped.
 **Keepalive:** periodic `:keepalive` comments.
 
-**Authentication:** Requires a valid session cookie. Browsers must construct `EventSource` with `withCredentials: true`, otherwise the cookie is not sent and the request is rejected with `401 Unauthorized`.
+**Authentication:** valid session cookie. Browser `EventSource` must set `withCredentials: true`;
+otherwise the cookie is not sent and the request receives `401 Unauthorized`.
 
 ```ts
 const events = new EventSource('/api/v1/events', { withCredentials: true });
 ```
 
-The visualizer must be served from `http://localhost` or `http://127.0.0.1` (any port) for CORS to allow credentialed requests.
+Credentialed CORS allows visualizers from `http://localhost` or `http://127.0.0.1` (any port).
 
 ## Event Format
 
@@ -112,11 +113,11 @@ The JSON payload always includes a `type` field (snake_case version of the event
 }
 ```
 
-`avatar_path` is non-null only when the new agent already has an avatar at spawn time — today that's `POST /agents/{id}/duplicate` and `POST /agents/{id}/continue`, which copy the source's. It rides the event so clients can render the node without a `/graph` round-trip (same rationale as `agent.restored`).
-
-`ephemeral_parent_id` is set when the spawn is an ephemeral fork created via `ask_agent` (agent tool) or `POST /agents/{id}/ask` (user). Its value is the persistent target agent whose history the fork inherited. The visualizer reads this inline (no `/graph` round-trip needed) and renders the fork as an orbital satellite of that target.
-
-For ephemeral forks, `parent_id` mirrors the *target's* `parent_id` (not the asker's) so the fork's system prompt stays byte-identical to the target for prompt-cache stability. The asker is identifiable via the matching `callback.created` or `agent.ask_agent` / `user.ask_agent` event.
+`avatar_path` is non-null when duplicate/continue copied an avatar, letting clients render without
+`/graph`. For `ask_agent` or `POST /agents/{id}/ask` forks, `ephemeral_parent_id` names the
+persistent history source and orbital target. The fork's `parent_id` mirrors that target's parent,
+not the asker, preserving byte-identical system prompts for caching. Identify the asker through the
+matching `callback.created`, `agent.ask_agent`, or `user.ask_agent` event.
 
 ### agent.terminated
 
@@ -137,7 +138,8 @@ For ephemeral forks, `parent_id` mirrors the *target's* `parent_id` (not the ask
 - `"ephemeral_no_answer"`: a fork's turn ended without producing an answer (tool-round cap, aborted compaction, empty completion, operator stop) — the ask fails rather than delivering silence
 - `"orphaned_skill_fork_after_restart"`: boot-time reap of a skill fork whose synchronous `use_skill` waiter died with the previous process
 
-Always preceded by `agent.status_changed { status: "terminated" }` so a single event stream carries both the status flip and the lifecycle marker. Persistent clients use the status-change to flip UI off "executing" without waiting for the (more semantically heavy) `agent.terminated` event.
+Always preceded by `agent.status_changed { status: "terminated" }`, which lets clients leave
+"executing" before processing the lifecycle marker.
 
 ### agent.restored
 
@@ -151,14 +153,10 @@ Always preceded by `agent.status_changed { status: "terminated" }` so a single e
 }
 ```
 
-Emitted by `POST /agents/{id}/restore` when a terminated **persistent** agent is
-brought back to `idle`. Mirrors `agent.spawned`'s display fields so the
-visualizer can re-add the node without a `/graph` round-trip. The restored agent
-keeps its id and full conversation history; only its workspace was lost on
-termination (it boots with a fresh empty one). Ephemeral forks are never
-restored, so this event never carries a fork. Unlike `agent.spawned`, there is
-no `parent_id` — a restored agent re-enters standalone and its edges rebuild as
-it communicates.
+`POST /agents/{id}/restore` returns a terminated **persistent** agent to `idle`. It mirrors
+`agent.spawned` display fields, avoiding a `/graph` fetch. It keeps its ID and history but starts with a fresh workspace. Forks cannot
+restore; no `parent_id` is emitted, so the node re-enters standalone and rebuilds edges through
+communication.
 
 ### agent.status_changed
 
@@ -236,11 +234,8 @@ Emitted both when an agent voluntarily exits and when its workstream is auto-dis
 }
 ```
 
-- `sender`: typed sender identity — see [models.md → MessageSender](models.md#messagesender)
-  - `{"kind": "user", "id": "uuid"}`: message from a logged-in human user
-  - `{"kind": "agent", "id": "uuid"}`: message from another agent
-  - `{"kind": "system"}`: dispatcher callback ping or system-generated message
-- `attachments`: file paths attached to this message (empty array if none)
+- `sender`: canonical typed identity from [MessageSender](models.md#messagesender).
+- `attachments`: attached file paths; empty when none.
 
 **Trigger-prefix conventions** (system-sender messages with `msg_type: "system"`):
 
@@ -249,7 +244,7 @@ Emitted both when an agent voluntarily exits and when its workstream is auto-dis
 - `[trigger:watcher:<integration_id>]\n...` — a watcher's `poll_command` fired (exit 0 + non-empty stdout).
 - `[watcher-auto-disabled:<integration_id>] ...` — distinct prefix used by the watcher runtime when a watcher hits 20 consecutive errors and gets auto-disabled. Not a trigger; a notification telling the agent to diagnose + re-enable. Distinguished from `[trigger:watcher:...]` so the agent's NORMS reply rule doesn't fire on it.
 
-These prefixes are also a `trigger.fired` SSE event surface (see below) — but the inbox payload is the canonical record; SSE is the live notification.
+`trigger.fired` also surfaces these triggers, but the inbox payload is canonical; SSE is only the live notification.
 
 ### message.processed
 
@@ -272,14 +267,17 @@ These prefixes are also a `trigger.fired` SSE event surface (see below) — but 
 }
 ```
 
-Emitted when an unprocessed inbox message is removed before the agent processed it. Clients use this to drop the message bubble from the inbox panel without re-polling.
+An unprocessed inbox row was removed; clients can drop its bubble without polling.
 
 Known `reason` values:
 
 - `"user_deleted"` — operator hit `DELETE /agents/{id}/inbox/{msg_id}`.
 - `"cleared"` — operator hit `POST /agents/{id}/inbox/clear`; one event fires per drained row (no separate aggregate event — the response body carries the count).
 
-Treat `reason` as an open enum — future cascade paths (e.g. `schedule_deleted` / `watcher_deleted` when an integration with attached targets is removed) may add values. Cascade `callback.failed` events on the same callback (e.g. `reason: "message_deleted"`) fire alongside `message.deleted` for `callback_request`-typed messages; both shapes use `message_deleted` as the cascade-reason string but the events serve different purposes — `message.deleted` is the row-removal signal, `callback.failed` is the obligation-cancel signal.
+Treat `reason` as open; future integration cascades such as `schedule_deleted` or `watcher_deleted`
+may add values. Deleting a `callback_request`
+also emits `callback.failed { reason: "message_deleted" }`: `message.deleted` signals row removal,
+while the sibling event cancels the obligation.
 
 ### callback.created
 
@@ -303,10 +301,9 @@ Treat `reason` as an open enum — future cascade paths (e.g. `schedule_deleted`
 }
 ```
 
-Emitted when a pending callback transitions to `fulfilled`. The same shape fires for every asker kind (agent, user, system); the user-asker case ALSO emits a sibling `user.callback_fulfilled` carrying `user_id` so per-user UIs can filter cheaply.
-
-- `response` — the responder's answer payload, identical to the string stored on the callback's `response_payload` column.
-- `options` — the original options list from the `ask_user` / `ask_agent` call. Empty array for free-form callbacks.
+A pending callback became `fulfilled`. All asker kinds share this shape; user askers also emit
+`user.callback_fulfilled` with `user_id`. `response` equals persisted `response_payload`; `options`
+echoes the original ask choices or is empty for free-form asks.
 
 ### callback.failed
 
@@ -343,9 +340,15 @@ Clients should treat `reason` as a hint for UI copy, not a closed set; future re
 }
 ```
 
-The `entry` is a serialized ChatMessage with `created_at`, `seq`, and `from` fields added. `seq` is the monotonic per-agent insertion order — the authoritative ordering/dedup key (not dense; never reused, even across compaction and backup/restore) — and `created_at` equals the persisted row's timestamp, so both fields match what `GET /agents/{id}/history` returns for the same row. The `from` field identifies the source: `"user:<id>:<name>"` for human messages (e.g. `"user:abc123:Alice"`), `"system"` for system-generated messages, `"self"` for the agent's own responses/tool results, or `"<agent_id>:<title>"` for messages from other agents. Content can be a string or an array of structured content parts (text, tool_call, tool_response). Binary content (images, PDFs) is replaced with `[File: filename (mime/type)]` text placeholders — base64 data is never broadcast over SSE. Use `GET /api/v1/files/{filename}` to fetch the actual file.
+`entry` is a serialized ChatMessage plus `created_at`, `seq`, and `from`; its timestamp and sequence
+match the persisted row returned by `GET /agents/{id}/history`. Monotonic per-agent `seq` is the
+authoritative order/dedup key: it is sparse and never reused across compaction or backup/restore.
+`from` is `user:<id>:<name>`, `system`, `self`, or
+`<agent_id>:<title>`. Content is a string or structured text/tool-call/tool-response parts. Binary
+data is never broadcast; `[File: filename (mime/type)]` placeholders point to
+`GET /api/v1/files/{filename}`.
 
-This is the **authoritative** complete message. During streaming turns, `stream_chunk` events provide a real-time preview, but `history_updated` contains the final, complete entry.
+This is the **authoritative complete message**; stream chunks are only a live preview.
 
 ### agent.compaction_started
 
@@ -377,7 +380,10 @@ This is the **authoritative** complete message. During streaming turns, `stream_
 }
 ```
 
-Every `compaction_started` is followed by exactly one terminal event — `compaction_completed` (with `summary_len: 0` when the attempt changed nothing) or `compaction_failed`. History is untouched on failure, so clients should clear any in-progress indicator without invalidating cached history. The pair is also emitted when `POST /agents/{id}/retry` force-truncates a compaction-halted agent (`history_rows_dropped > 0`): rows below the truncation marker are gone, so treat `compaction_completed` as the signal to drop cached history in both cases. A pre-turn failure with the prompt already past the model's window is also followed by `agent.errored`; mid-turn and post-turn failures are not.
+Every start has exactly one terminal event: completed (`summary_len: 0` means unchanged) or failed.
+Failure preserves history, so clear progress without invalidating cache. On completion, drop cached
+history and refetch; this also covers retry force-truncation when `history_rows_dropped > 0`. An
+over-window pre-turn failure also emits `agent.errored`; mid/post-turn failures do not.
 
 ### agent.history_reverted
 
@@ -413,12 +419,19 @@ Preceded by `agent.workstream_exited` for each agent in the dissolved workstream
 }
 ```
 
-The agent's current execution was interrupted at one of the five executor check points (pre-LLM, stream-connection, per-chunk, reconnect-backoff wait, during tool execution). When interrupted mid-tool, the in-flight tool future is dropped (`kill_on_drop` kills any spawned process; `reqwest` connections close) and a synthetic `tool_result` with `{"interrupted": true, "cause": "..."}` is persisted for the in-flight call and every un-started call in the same round — keeping `tool_use ↔ tool_result` balance for the next prompt. Partial work is saved to history with a `[Turn interrupted ...]` assistant entry whose wording matches `cause`. Known cause values:
+Execution stopped at a pre-LLM, stream-connect, per-chunk, reconnect-backoff, or tool checkpoint.
+Mid-tool interruption drops the future (`kill_on_drop` kills processes; `reqwest` closes
+connections) and persists synthetic `tool_result` values
+`{"interrupted":true,"cause":"..."}` for the active and every unstarted call, preserving
+`tool_use`/`tool_result` balance. A `[Turn interrupted ...]` assistant entry whose wording
+matches `cause` saves partial work. Known causes:
 
 - `"priority_message"` — an urgent message (`urgency: "priority"`) landed in the agent's inbox (`POST /agents/{id}/priority`, an agent `send_message` with `priority: true`, or a schedule fire), or a callback answer/failure notice was delivered to it mid-turn. The agent will process the new message next turn.
 - `"operator_stop"` — an operator hit Stop via `POST /agents/{id}/stop` or canvas-wide `POST /agents/stop-all`. The current turn ends; the agent stays alive and resumes if there's queued work.
 
-**Only fires for interruptions** — when the agent will run again. **Terminations are silent**: `lifecycle::terminate` halts the in-flight turn without emitting `agent.interrupted` or appending a `[Turn ...]` entry to history. Clients should rely on `agent.terminated` (and the preceding `agent.status_changed { status: "terminated" }`) for teardown notification. Treat the cause field as an open-ended enum — future interruption causes may be added.
+This fires only when the agent can run again. Termination emits neither this event nor a
+`[Turn ...]` entry; use `agent.terminated` and its preceding
+`agent.status_changed { status: "terminated" }`. Treat `cause` as open.
 
 ### agent.stopped
 
@@ -531,25 +544,27 @@ Signals the LLM stream has finished. An `agent.history_updated` event with the c
 }
 ```
 
-An agent is asking the human user one or more questions via the `ask_user` tool. **One `ask_user` call emits exactly ONE event and creates ONE callback**, regardless of how many questions it carries — the user answers them all at once and the agent receives a single combined `callback_response`.
+Each `ask_user` call emits one event/callback and yields one `callback_response`. For a single ask,
+`question`/`options` carry the prompt (`options` may be empty) and `sub_questions` is empty/absent.
+For a batch, ordered `sub_questions` carry `{"question","options"}`; top-level `question`/`options`
+are empty, each free-form sub-question has empty options, and `purpose` is absent. Render one
+grouped form and submit one ordered `[{"question","answer"}, ...]` JSON payload; single asks use
+plain text.
 
-- **Single question** (the common case): `question`/`options` carry it and `sub_questions` is empty (or absent). The `options` array may be empty for free-form questions.
-- **Batched** (2+ questions in one call): `sub_questions` is a non-empty array of `{"question", "options"}` objects (one per question, in order); `question` is `""` and top-level `options` is empty. Render all sub-questions as ONE grouped form and submit a single combined answer (see below). Each sub-question carries its own `options` (empty for free-form). Batched asks never carry a credential `purpose`.
+The `ask_user` tool accepts a display name in `target_user`; the server resolves it before storing and
+emits the resulting user ID in this event. A non-null ID restricts the answerer; `null` allows any
+user. All subscribers still see the event, so other-user clients must ignore a targeted ask. `purpose` is a future-extensible UX hint:
+render values ending in `_credential` as masked/locked input and unknown/null values as plain text.
+Respond through `/inbox` or `/priority` with `callback_id`; the agent remains unblocked while waiting.
 
-To answer a **batch**, send the combined answer as a JSON array of `{"question", "answer"}` objects (one per sub-question, in order) in the message `payload`, with `callback_id` set — the server frames it into one `callback_response` pairing each question to its answer. To answer a **single** ask, send the plain answer text as before.
-
-- `target_user`: if set, only this user (by ID) can answer. Canvas-wide SSE subscribers still receive the event, so visualizers must ignore it for other users rather than showing an unanswerable ask indicator. If `null`, any user can answer. Note: agents pass a display name to the `ask_user` tool's `target_user` param; the server resolves it to a user ID before storing and emitting.
-- `purpose`: server-side intent hint. `null` for plain `ask_user` (the common case). For credential-collection callbacks one of `"integration_credential"`, `"mcp_credential"`, `"watcher_credential"`. Visualizers should treat any non-null value ending in `_credential` as a credential ask (masked input + lock affordance); fall back to plain text input for `null` or unknown values. The wire shape is a free-form string so future credential subtypes appear as new string values without a protocol bump.
-
-To respond, send a message via `POST /agents/{agent_id}/inbox` (or `/priority`) with `callback_id` set. This fulfills the callback and delivers the answer as a `callback_response` message. The agent continues working while waiting — it is not blocked.
-
-**Credential-collection variants.** Some `ask_user` callbacks carry a `purpose` server-side that triggers special handling on answer:
+**Credential purposes:**
 
 - **`integration_credential`**: emitted by `create_http_integration`. The user's answer is encrypted at rest and linked to the integration's `credential_id`. The agent's history shows `Answer: [credential supplied; Saturn will substitute at request time]` rather than the plaintext.
 - **`mcp_credential`**: emitted by `create_mcp_integration` — one event per env var the MCP server needs (`SLACK_BOT_TOKEN`, `SLACK_TEAM_ID`, etc.). Answers are encrypted under the deterministic name `mcp:{integration_id}:{env_var}`. When the *last* `mcp_credential` callback for an integration is fulfilled, Saturn spawns the MCP server and flips its `config.status` from `pending_credentials` to `connected` (or `error`). The agent's history shows `Answer: [credential supplied; Saturn will inject into the MCP server's env at spawn time]`.
 - **`watcher_credential`**: emitted by `create_watcher` (and by `install_common_integration`'s watcher half for catalog entries that bundle a watcher). One event per credential the watcher's `poll_command` needs. Answers are encrypted under `watcher:{integration_id}:{env_var}`. The agent's history shows `Answer: [credential supplied; Saturn will inject into the watcher's poll_command env at poll time]`.
 
-Visualizers may use `purpose` to render credential asks with a lock affordance + masked input (`<input type="password">` or equivalent). Encryption-at-rest is server-side and happens regardless of how the visualizer renders the input — `purpose` is a UX hint, not a security control. The same `purpose` field is mirrored on the `Callback` shape returned from `GET /callbacks/pending` so a user logging in mid-flow gets the same hint via REST bootstrap.
+Server-side encryption does not depend on rendering: `purpose` is a UX hint, not a security control.
+`GET /callbacks/pending` mirrors it for REST bootstrap.
 
 ### agent.ask_agent
 
@@ -565,9 +580,11 @@ Visualizers may use `purpose` to render credential asks with a lock affordance +
 }
 ```
 
-An agent forked another agent for a one-turn answer via the `ask_agent` tool. The fork inherits the target's history virtually (up to a snapshot rowid), answers with its turn output, and auto-terminates. Multiple parallel asks to the same target run as concurrent forks.
-
-Visualizer guidance: render the fork (`fork_id`) as a dashed/translucent orbital satellite of `target_id`, plus a transient dotted "asked" edge from `asker_id` → `target_id` (NOT to the fork). Both fade on the matching `callback.fulfilled` / `callback.failed` + `agent.terminated`.
+`ask_agent` created a one-turn fork with the target's history through a snapshot rowid; its turn
+output answers, then it auto-terminates. Parallel asks use concurrent forks. Render `fork_id` as a
+dashed/translucent orbital satellite of `target_id`, plus a transient dotted asker→target (not
+asker→fork) edge. Remove both after the matching `callback.fulfilled`/`callback.failed` and
+`agent.terminated` events.
 
 ### user.ask_agent
 
@@ -583,7 +600,9 @@ Visualizer guidance: render the fork (`fork_id`) as a dashed/translucent orbital
 }
 ```
 
-User-as-asker mirror of `agent.ask_agent`. Emitted on `POST /agents/{id}/ask`. The visualizer renders the same orbital satellite, but the dotted "asked" edge originates at the user node rather than an agent. `user_id` lets clients filter for their own asks (forward-compatible with per-user SSE gating).
+User mirror of `agent.ask_agent`, emitted by `POST /agents/{id}/ask`; the orbital view is identical,
+but the dotted ask edge starts at the user. `user_id` supports client filtering and future per-user SSE
+gating.
 
 ### schedule.fire_forked
 
@@ -631,7 +650,9 @@ The persistent path (`persistent: true`) delivers a system message into the targ
 }
 ```
 
-A user's outbound ask was answered. `response` carries the fork's reply inline so the UI can render the answer without a follow-up fetch. Also persisted on `callbacks.response_payload` and surfaced via `GET /callbacks/asked` for users who reconnect after the event fired. `options` echoes the original options array (for UIs that render constrained choices).
+A user ask was answered. `response` carries the fork reply inline, avoiding a follow-up fetch, and
+persists it in `callbacks.response_payload`, also returned by `GET /callbacks/asked`; `options`
+echoes constrained choices.
 
 ### user.callback_failed
 
@@ -765,7 +786,10 @@ The event is **not** emitted when zero agents end up receiving the message (orph
 }
 ```
 
-Emitted when a BYOK provider key is set or removed via `POST /provider-keys` / `DELETE /provider-keys/{provider}`. `provider` is one of `anthropic`, `openai`, `groq`, `gemini`, `cohere`, `xai`, `deepseek`. `kind` is `"set"` (POST) or `"removed"` (DELETE). The key value is **never** part of the payload — visualizer should re-call `GET /provider-keys` only if it needs the updated boolean summary; the wire shape carries enough state to update inline.
+A BYOK key was set through `POST /provider-keys` or removed through
+`DELETE /provider-keys/{provider}`. `provider` is `anthropic`, `openai`, `groq`, `gemini`, `cohere`, `xai`, or
+`deepseek`; `kind` is `set` for POST and `removed` for DELETE. Keys are **never**
+emitted. The payload supports inline state updates; refetch only for the full boolean summary.
 
 ### web_search.updated
 
@@ -791,7 +815,9 @@ Emitted on every `/web-search` mutation (key upsert/delete, provider selection).
 }
 ```
 
-Fired on skill mutations. `agent_id` is `null` for operator/REST-driven changes (`POST /skills`, `POST /skills/import`, `PUT /skills/{name}`, `DELETE /skills/{name}`); it carries the authoring agent's id when an agent drives the change via the `create_skill` / `update_skill` / `delete_skill` tools. The visualizer can refetch `GET /skills` (or the single skill) on any of these — the payload is a lightweight signal, not the full skill.
+Skill mutation signal, not the full skill. `agent_id` is null for `POST /skills`,
+`POST /skills/import`, `PUT /skills/{name}`, and `DELETE /skills/{name}`; it is the author ID for
+`create_skill`, `update_skill`, and `delete_skill` tools. Refetch the list or skill.
 
 ### skill.invoked
 
