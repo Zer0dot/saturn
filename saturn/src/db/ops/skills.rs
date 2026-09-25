@@ -129,6 +129,18 @@ pub async fn attach_skill(
     .bind(attached_by.as_str())
     .execute(pool)
     .await?;
+    if res.rows_affected() == 0 && attached_by == AttachedBy::User {
+        let promoted = sqlx::query(
+            "UPDATE agent_skills SET attached_by = 'user', attached_at = ?
+             WHERE agent_id = ? AND skill_name = ? AND attached_by != 'user'",
+        )
+        .bind(now)
+        .bind(agent_id)
+        .bind(skill_name)
+        .execute(pool)
+        .await?;
+        return Ok(promoted.rows_affected() == 1);
+    }
     Ok(res.rows_affected() > 0)
 }
 

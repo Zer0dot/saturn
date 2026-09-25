@@ -163,11 +163,6 @@ pub async fn answer_callback(
         }
         MessageSender::System => {
             claim_and_store(ctx, callback_id, answer, options, None).await?;
-            // Skill scout: its closing summary is the parent's one consolidated
-            // notice of what was curated (System askers have no inbox).
-            if callback.purpose.as_deref() == Some("skill_scout") {
-                notify_scout_summary(ctx, responder_id, answer).await;
-            }
             auto_terminate(ctx, responder_id, callback_id, "system-callback fulfill").await;
             Ok(Delivered::System)
         }
@@ -317,27 +312,6 @@ async fn deliver_to_asker(
             }
             Err(AnswerError::Db(e.to_string()))
         }
-    }
-}
-
-/// Append the scout's summary to its parent's history as a system row.
-/// Best-effort — the curation already happened; a lost notice only delays
-/// awareness until the next compaction re-renders the SKILLS section.
-async fn notify_scout_summary(ctx: &AnswerCtx<'_>, scout_id: &str, summary: &str) {
-    let parent = match db::get_agent(ctx.pool, scout_id).await {
-        Ok(Some(a)) => a.ephemeral_parent_id,
-        _ => None,
-    };
-    let Some(parent) = parent else { return };
-    let note = format!("[Skill scout] {}", summary.trim());
-    let msg = genai::chat::ChatMessage {
-        role: genai::chat::ChatRole::System,
-        content: genai::chat::MessageContent::from_text(note),
-        options: None,
-    };
-    if let Err(e) = db::append_history_message(ctx.pool, &parent, &msg, None, Some("system")).await
-    {
-        warn!(parent = %parent, scout = %scout_id, error = %e, "scout summary notice failed");
     }
 }
 

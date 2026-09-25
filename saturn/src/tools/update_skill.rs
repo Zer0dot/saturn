@@ -284,6 +284,36 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         Err(e) => return ToolResult::Error(format!("Failed to measure skill size: {}", e)),
     }
 
+    let unchanged = match skills::storage::read_skill_md(root, name) {
+        Ok(before) => {
+            before == skill_md
+                && file_replacements.iter().all(|(path, content)| {
+                    std::fs::read_to_string(skills::storage::skill_dir(root, name).join(path))
+                        .is_ok_and(|current| current == *content)
+                })
+        }
+        Err(e) => return ToolResult::Error(format!("Failed to read skill: {e}")),
+    };
+    if unchanged {
+        return ToolResult::Success(json!({ "status": "unchanged", "name": name }));
+    }
+    let _finalization = if ctx.is_skill_scout {
+        crate::interrupt::lock_finalization(ctx.interrupt_map, ctx.agent_id).await
+    } else {
+        None
+    };
+    if ctx.is_skill_scout
+        && crate::interrupt::terminal_signal_pending(ctx.interrupt_map, ctx.agent_id)
+    {
+        return ToolResult::Error("Skill scout turn was stopped.".into());
+    }
+    if ctx.is_skill_scout {
+        match db::scout_is_live(ctx.pool, ctx.agent_id, actor).await {
+            Ok(true) => {}
+            Ok(false) => return ToolResult::Error("Skill scout run is no longer active.".into()),
+            Err(e) => return ToolResult::Error(format!("DB error checking scout: {e}")),
+        }
+    }
     let snapshot = match SkillSnapshot::capture(root, name) {
         Ok(snapshot) => snapshot,
         Err(e) => return ToolResult::Error(format!("Failed to snapshot skill: {}", e)),
@@ -308,7 +338,14 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     }
 
     let row = skills::index::skill_row_from_parts(name, &parsed.frontmatter, &sidecar, name, now);
-    if let Err(e) = db::upsert_skill(ctx.pool, &row).await {
+    let indexed = if ctx.is_skill_scout {
+        db::scout_index_skill(ctx.pool, ctx.agent_id, actor, &row, false)
+            .await
+            .and_then(|result| result.ok_or(sqlx::Error::RowNotFound).map(|_| ()))
+    } else {
+        db::upsert_skill(ctx.pool, &row).await
+    };
+    if let Err(e) = indexed {
         return rollback_error(
             root,
             name,

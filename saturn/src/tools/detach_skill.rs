@@ -24,33 +24,11 @@ pub fn tool() -> Tool {
         .with_schema(json!({
             "type": "object",
             "properties": {
-                "name": { "type": "string", "description": "The attached skill to remove from your loadout." }
+                "name": { "type": "string", "description": "The attached skill to remove from your loadout." },
+                "rationale": { "type": "string", "maxLength": 300, "description": "For Skill Scout: one control-free line (at most 300 characters / 500 UTF-8 bytes) explaining why this is stale or irrelevant." }
             },
             "required": ["name"]
         }))
-}
-
-/// Scout detach guard: refuse used attachments and ones younger than the
-/// residency floor, so consecutive scout runs can't flip a skill on and off.
-fn scout_detach_conflict(
-    meta: &db::SkillAttachmentMeta,
-    now: i64,
-    min_age_secs: u64,
-) -> Option<String> {
-    if meta.use_count > 0 {
-        return Some(format!(
-            "This attachment has been used {} time(s) — a scout only detaches never-used skills.",
-            meta.use_count
-        ));
-    }
-    if now.saturating_sub(meta.attached_at) < min_age_secs as i64 {
-        return Some(
-            "This attachment is too recent to detach (residency floor); leave it for a later \
-             review."
-                .into(),
-        );
-    }
-    None
 }
 
 pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
@@ -62,35 +40,85 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     };
 
     let target = resolve_author(ctx.is_skill_scout, ctx.agent_id, ctx.ephemeral_parent_id);
-
-    let meta = match db::get_skill_attachment(ctx.pool, target, name).await {
-        Ok(Some(m)) => m,
-        Ok(None) => {
+    let now = chrono::Utc::now().timestamp();
+    let _finalization = if ctx.is_skill_scout {
+        crate::interrupt::lock_finalization(ctx.interrupt_map, ctx.agent_id).await
+    } else {
+        None
+    };
+    if ctx.is_skill_scout
+        && crate::interrupt::terminal_signal_pending(ctx.interrupt_map, ctx.agent_id)
+    {
+        return ToolResult::Error("Skill scout turn was stopped.".into());
+    }
+    let detached = if ctx.is_skill_scout {
+        let rationale = args
+            .get("rationale")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|value| {
+                !value.is_empty()
+                    && value.len() <= 500
+                    && value.chars().count() <= 300
+                    && !value.chars().any(|character| {
+                        character.is_control() || matches!(character, '\u{2028}' | '\u{2029}')
+                    })
+            });
+        let Some(rationale) = rationale else {
+            return ToolResult::Error(
+                "Skill Scout detach needs one control-free rationale line (1–300 characters, at most 500 UTF-8 bytes).".into(),
+            );
+        };
+        match db::scout_detach_skill(
+            ctx.pool,
+            ctx.agent_id,
+            target,
+            name,
+            rationale,
+            now,
+            ctx.skills.scout.detach_min_age_secs,
+        )
+        .await
+        {
+            Ok(db::ScoutDetachOutcome::Detached) => Ok(true),
+            Ok(db::ScoutDetachOutcome::Missing) => Ok(false),
+            Ok(db::ScoutDetachOutcome::UserPinned) => {
+                return ToolResult::Error(format!(
+                    "Skill '{}' was attached by the user; only the user can detach it.",
+                    name
+                ));
+            }
+            Ok(db::ScoutDetachOutcome::TooRecent) => {
+                return ToolResult::Error(
+                    "This attachment is too recent to detach; retain it for a later review.".into(),
+                );
+            }
+            Ok(db::ScoutDetachOutcome::RecentlyUsed) => {
+                return ToolResult::Error(
+                    "This skill was used recently; retain it for active or near-term work.".into(),
+                );
+            }
+            Ok(db::ScoutDetachOutcome::InvalidRun) => {
+                return ToolResult::Error("Skill scout run is no longer active.".into());
+            }
+            Err(e) => Err(e),
+        }
+    } else {
+        let meta = match db::get_skill_attachment(ctx.pool, target, name).await {
+            Ok(Some(meta)) => meta,
+            Ok(None) => return ToolResult::Error(format!("Skill '{}' is not attached.", name)),
+            Err(e) => return ToolResult::Error(format!("DB error reading attachment: {}", e)),
+        };
+        if meta.attached_by == AttachedBy::User.as_str() {
             return ToolResult::Error(format!(
-                "Skill '{}' is not attached — nothing to detach.",
+                "Skill '{}' was attached by the user; only the user can detach it.",
                 name
             ));
         }
-        Err(e) => return ToolResult::Error(format!("DB error reading attachment: {}", e)),
+        db::detach_skill(ctx.pool, target, name).await
     };
 
-    if meta.attached_by == AttachedBy::User.as_str() {
-        return ToolResult::Error(format!(
-            "Skill '{}' was attached by the user; only the user can detach it.",
-            name
-        ));
-    }
-
-    let now = chrono::Utc::now().timestamp();
-    if ctx.is_skill_scout {
-        if let Some(conflict) =
-            scout_detach_conflict(&meta, now, ctx.skills.scout.detach_min_age_secs)
-        {
-            return ToolResult::Error(conflict);
-        }
-    }
-
-    match db::detach_skill(ctx.pool, target, name).await {
+    match detached {
         Ok(true) => {
             let detached_by = if ctx.is_skill_scout { "scout" } else { "self" };
             events::emit(
@@ -105,39 +133,10 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             ToolResult::Success(json!({
                 "status": "detached",
                 "skill": name,
-                "note": "Removed from the SKILLS prompt section (after next compaction). The \
-                         skill remains in the canvas catalog and invocable by name."
+                "note": "Removed from the SKILLS prompt section; the catalog skill remains."
             }))
         }
-        Ok(false) => ToolResult::Error(format!(
-            "Skill '{}' is not attached — nothing to detach.",
-            name
-        )),
+        Ok(false) => ToolResult::Error(format!("Skill '{}' is not attached.", name)),
         Err(e) => ToolResult::Error(format!("DB error detaching skill: {}", e)),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn meta(attached_by: &str, attached_at: i64, use_count: i64) -> db::SkillAttachmentMeta {
-        db::SkillAttachmentMeta {
-            attached_at,
-            attached_by: attached_by.into(),
-            last_used_at: None,
-            use_count,
-        }
-    }
-
-    #[test]
-    fn scout_guard_refuses_used_and_young_attachments() {
-        let now = 100_000;
-        // Used → refused regardless of age.
-        assert!(scout_detach_conflict(&meta("scout", 0, 3), now, 3600).is_some());
-        // Young → refused even when unused.
-        assert!(scout_detach_conflict(&meta("scout", now - 10, 0), now, 3600).is_some());
-        // Old + unused → allowed.
-        assert!(scout_detach_conflict(&meta("scout", now - 4000, 0), now, 3600).is_none());
     }
 }

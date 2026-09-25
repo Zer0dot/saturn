@@ -1,7 +1,6 @@
 //! Per-agent skill attachments (the loadout): DB semantics + REST surface.
 //!
-//! Tool-side attach/detach shares these DB ops; the scout-only guard logic is
-//! unit-tested next to `detach_skill`'s `scout_detach_conflict`.
+//! Tool-side attach/detach shares these DB ops.
 
 use axum::http::{Method, StatusCode};
 use saturn::config::Config;
@@ -47,16 +46,16 @@ async fn attach_is_idempotent_and_preserves_the_original_row() {
         .unwrap());
     db::bump_skill_usage(&pool, &a.id, "s", 150).await.unwrap();
 
-    // Re-attach (different actor, later time) must not reset provenance/usage.
-    assert!(!db::attach_skill(&pool, &a.id, "s", AttachedBy::User, 200)
+    // Explicit user promotion pins without resetting usage.
+    assert!(db::attach_skill(&pool, &a.id, "s", AttachedBy::User, 200)
         .await
         .unwrap());
     let meta = db::get_skill_attachment(&pool, &a.id, "s")
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(meta.attached_by, "scout");
-    assert_eq!(meta.attached_at, 100);
+    assert_eq!(meta.attached_by, "user");
+    assert_eq!(meta.attached_at, 200);
     assert_eq!(meta.use_count, 1);
     assert_eq!(meta.last_used_at, Some(150));
 

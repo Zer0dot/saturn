@@ -256,6 +256,23 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         Err(error) => return ToolResult::Error(format!("Failed to measure skill size: {error}")),
     }
 
+    let _finalization = if ctx.is_skill_scout {
+        crate::interrupt::lock_finalization(ctx.interrupt_map, ctx.agent_id).await
+    } else {
+        None
+    };
+    if ctx.is_skill_scout
+        && crate::interrupt::terminal_signal_pending(ctx.interrupt_map, ctx.agent_id)
+    {
+        return ToolResult::Error("Skill scout turn was stopped.".into());
+    }
+    if ctx.is_skill_scout {
+        match db::scout_is_live(ctx.pool, ctx.agent_id, author).await {
+            Ok(true) => {}
+            Ok(false) => return ToolResult::Error("Skill scout run is no longer active.".into()),
+            Err(e) => return ToolResult::Error(format!("DB error checking scout: {e}")),
+        }
+    }
     if let Err(error) = skills::storage::write_new_skill_atomically(
         root,
         name,
@@ -267,15 +284,25 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     }
 
     let row: Skill = skills::index::skill_row_from_parts(name, &fm, &sidecar, name, now);
-    if let Err(error) = db::insert_skill(ctx.pool, &row).await {
-        let rollback = skills::storage::remove_new_skill(root, name);
-        return ToolResult::Error(match rollback {
+    let indexed = if ctx.is_skill_scout {
+        db::scout_index_skill(ctx.pool, ctx.agent_id, author, &row, true)
+            .await
+            .and_then(|result| result.ok_or(sqlx::Error::RowNotFound))
+    } else {
+        db::insert_skill(ctx.pool, &row).await.map(|_| false)
+    };
+    let attached_in_commit = match indexed {
+        Ok(attached) => attached,
+        Err(error) => {
+            let rollback = skills::storage::remove_new_skill(root, name);
+            return ToolResult::Error(match rollback {
             Ok(()) => format!("Failed to index skill: {error}"),
             Err(rollback) => format!(
                 "Failed to index skill: {error}; additionally failed to remove unpublished skill: {rollback}"
             ),
         });
-    }
+        }
+    };
 
     events::emit(
         ctx.events,
@@ -293,7 +320,13 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     } else {
         crate::db::AttachedBy::SelfAttached
     };
-    match db::attach_skill(ctx.pool, author, name, attached_by, now).await {
+    let attach_result = if ctx.is_skill_scout {
+        Ok(attached_in_commit)
+    } else {
+        db::attach_skill(ctx.pool, author, name, attached_by, now).await
+    };
+    let attached = matches!(&attach_result, Ok(true));
+    match attach_result {
         Ok(true) => events::emit(
             ctx.events,
             SystemEvent::SkillAttached {
@@ -310,11 +343,10 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     info!(agent_id = %ctx.agent_id, author = %author, skill = %name, "create_skill: authored");
 
     ToolResult::Success(json!({
+        "attached": attached,
         "status": "created",
         "name": name,
-        "note": "Skill authored, indexed, and attached to your loadout (it shows in your SKILLS \
-                 section after your next compaction). Other agents can find it with \
-                 `browse_skills` and invoke it with `use_skill`."
+        "note": if attached { "Skill authored, indexed, and attached to your loadout." } else { "Skill authored and indexed; auto-attachment did not complete." }
     }))
 }
 

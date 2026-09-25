@@ -135,10 +135,23 @@ fn age_phrase(now: i64, ts: i64) -> String {
 /// ask_agent/schedule guidance). Carries the parent's loadout with usage data
 /// (curation inputs) plus the full catalog so the scout dedups before creating
 /// (create_skill's similarity guard is the backstop).
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn render_scout_brief_for_evaluation(
+    parent_title: &str,
+    attached: &[crate::db::AttachedSkill],
+    existing: &[(String, String)],
+    recent_detaches: &[(String, String, i64)],
+    now: i64,
+) -> String {
+    build_scout_brief(parent_title, attached, existing, recent_detaches, now)
+}
+
 fn build_scout_brief(
     parent_title: &str,
     attached: &[crate::db::AttachedSkill],
     existing: &[(String, String)],
+    recent_detaches: &[(String, String, i64)],
     now: i64,
 ) -> String {
     let mut attached_block = String::new();
@@ -160,6 +173,19 @@ fn build_scout_brief(
             ));
         }
     }
+    let mut recent_block = String::new();
+    if recent_detaches.is_empty() {
+        recent_block.push_str("(none)");
+    } else {
+        for (name, rationale, at) in recent_detaches {
+            recent_block.push_str(&format!(
+                "- {} — {} [{}]\n",
+                name,
+                rationale,
+                age_phrase(now, *at)
+            ));
+        }
+    }
     let mut skills_block = String::new();
     if existing.is_empty() {
         skills_block.push_str("(none yet)");
@@ -173,9 +199,17 @@ fn build_scout_brief(
          You are an ephemeral skill scout — a one-turn reviewer of this agent's recent work, \
          inherited above. You curate the agent's skill loadout (the skills pinned into its \
          system prompt) on its behalf:\n\
-         - ATTACH catalog skills clearly relevant to the agent's recurring work (`attach_skill`).\n\
-         - DETACH attached skills that were never used and don't fit its work (`detach_skill`) — \
-         the skill stays in the catalog; used, recent, or user-attached ones are refused.\n\
+         - Evaluate EVERY existing attachment for continued value before considering new ones.\n\
+         - ATTACH a catalog skill (`attach_skill`) only with affirmative evidence of repeated or \
+         recurring use, or concrete likely-near-term reuse. Do not infer recurrence from the \
+         agent's role/title or from one incidental or recently completed task. Do not reattach a \
+         recently detached skill without material new relevance evidence.\n\
+         - DETACH a clearly stale or irrelevant attachment (`detach_skill`) with a concise, \
+         evidence-based `rationale`. Past use alone is not a permanent pin: weigh relevance and \
+         recency. Treat explicit user intent in inherited history as strong retention evidence \
+         even when a skill says `attached by self`; also retain active-work needs and likely \
+         near-term recurrence. Only `attached by user` is a commit-time hard pin; the guard also \
+         refuses young attachments and recently used skills.\n\
          - UPDATE a skill this agent owns when its recent work revealed a correction \
          (`update_skill`).\n\
          - CREATE a new skill only for a non-trivial, repeatable procedure the agent carried out \
@@ -186,10 +220,12 @@ fn build_scout_brief(
          - If nothing qualifies, change nothing — that's the common, correct outcome.\n\
          {ephemeral}\n\n\
          Currently attached to this agent:\n{attached}\n\n\
+         Recent scout detachments (avoid oscillation unless new work changes relevance):\n{recent}\n\n\
          Full canvas catalog (do not duplicate these):\n{skills}",
         parent = parent_title,
         ephemeral = crate::fork_guidance::SCOUT_BRIEF_EPHEMERAL_LINE,
         attached = attached_block,
+        recent = recent_block,
         skills = skills_block,
     )
 }
@@ -281,6 +317,9 @@ async fn setup_scout_fork(
         .await
         .map_err(|e| format!("list_attached_skills failed: {}", e))?;
 
+    let recent_detaches = db::list_recent_scout_detaches(pool, &parent.id, 10)
+        .await
+        .map_err(|e| format!("list_recent_scout_detaches failed: {e}"))?;
     let now = chrono::Utc::now().timestamp();
     let marker = ChatMessage {
         role: ChatRole::System,
@@ -288,6 +327,7 @@ async fn setup_scout_fork(
             &parent.title,
             &attached,
             &existing,
+            &recent_detaches,
             now,
         )),
         options: None,
@@ -511,6 +551,7 @@ mod tests {
             "researcher",
             &[],
             &[("release-notes".into(), "Generate notes.".into())],
+            &[],
             0,
         );
         assert!(brief.contains("SKILL SCOUT for researcher"));
@@ -535,7 +576,7 @@ mod tests {
         used.attachment_last_used_at = Some(2 * day);
         used.use_count = 3;
         let idle = stub_attached("stale-skill", crate::db::AttachedBy::User);
-        let brief = build_scout_brief("researcher", &[used, idle], &[], 5 * day);
+        let brief = build_scout_brief("researcher", &[used, idle], &[], &[], 5 * day);
         assert!(brief.contains("release-notes — Does a thing."));
         assert!(brief.contains("attached by scout 5d ago"));
         assert!(brief.contains("last used 3d ago, 3 use(s)"));
@@ -545,7 +586,7 @@ mod tests {
 
     #[test]
     fn brief_handles_no_existing_skills() {
-        let brief = build_scout_brief("solo", &[], &[], 0);
+        let brief = build_scout_brief("solo", &[], &[], &[], 0);
         assert!(brief.contains("(none yet)"));
     }
 
@@ -555,5 +596,17 @@ mod tests {
         assert_eq!(age_phrase(4_000, 100), "1h ago");
         assert_eq!(age_phrase(200_000, 0), "2d ago");
         assert_eq!(age_phrase(500, 300), "3m ago");
+    }
+
+    #[test]
+    fn brief_requires_affirmative_attach_evidence_and_distinguishes_user_intent() {
+        let brief = build_scout_brief("owner", &[], &[], &[], 0);
+        assert!(brief.contains("affirmative evidence of repeated or recurring use"));
+        assert!(brief.contains("Do not infer recurrence from the agent's role/title"));
+        assert!(brief.contains("one incidental or recently completed task"));
+        assert!(brief
+            .contains("explicit user intent in inherited history as strong retention evidence"));
+        assert!(brief.contains("even when a skill says `attached by self`"));
+        assert!(brief.contains("Only `attached by user` is a commit-time hard pin"));
     }
 }

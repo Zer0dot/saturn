@@ -42,6 +42,16 @@ pub async fn lock_finalization(map: &InterruptMap, agent_id: &str) -> Option<Own
     Some(lock.lock_owned().await)
 }
 
+/// True while a live turn has a terminal stop/teardown signal.
+pub fn terminal_signal_pending(map: &InterruptMap, agent_id: &str) -> bool {
+    map.lock().unwrap().get(agent_id).is_some_and(|entry| {
+        matches!(
+            *entry.sender.borrow(),
+            Some(InterruptCause::OperatorStop | InterruptCause::Terminated)
+        )
+    })
+}
+
 /// Guard exposing active compaction to control-plane model updates.
 pub struct CompactionGuard {
     active: Arc<AtomicUsize>,

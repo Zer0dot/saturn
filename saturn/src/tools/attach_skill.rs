@@ -55,7 +55,26 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     };
 
     let now = chrono::Utc::now().timestamp();
-    match db::attach_skill(ctx.pool, target, name, attached_by, now).await {
+    let _finalization = if ctx.is_skill_scout {
+        crate::interrupt::lock_finalization(ctx.interrupt_map, ctx.agent_id).await
+    } else {
+        None
+    };
+    if ctx.is_skill_scout
+        && crate::interrupt::terminal_signal_pending(ctx.interrupt_map, ctx.agent_id)
+    {
+        return ToolResult::Error("Skill scout turn was stopped.".into());
+    }
+    let attached = if ctx.is_skill_scout {
+        match db::scout_attach_skill(ctx.pool, ctx.agent_id, target, name, now).await {
+            Ok(Some(changed)) => Ok(changed),
+            Ok(None) => return ToolResult::Error("Skill scout run is no longer active.".into()),
+            Err(e) => Err(e),
+        }
+    } else {
+        db::attach_skill(ctx.pool, target, name, attached_by, now).await
+    };
+    match attached {
         Ok(true) => {
             events::emit(
                 ctx.events,
