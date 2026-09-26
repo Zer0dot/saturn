@@ -1014,7 +1014,7 @@ pub async fn list_agents_for_termination(
     .map(|rows| rows.into_iter().map(row_to_agent).collect())
 }
 
-/// Search agents by title substring and/or exact role, excluding the caller.
+/// Search live persistent agents by title/role, excluding the caller.
 pub async fn search_agents(
     pool: &SqlitePool,
     title_query: Option<&str>,
@@ -1024,8 +1024,9 @@ pub async fn search_agents(
 ) -> Result<Vec<Agent>, sqlx::Error> {
     // Always exclude ephemeral forks: they share the target's title/role but
     // are answer-only — messages to them get lost on auto-terminate.
-    let mut sql =
-        format!("SELECT {AGENT_COLUMNS} FROM agents WHERE 1=1 AND ephemeral_parent_id IS NULL");
+    let mut sql = format!(
+        "SELECT {AGENT_COLUMNS} FROM agents WHERE status != 'terminated' AND ephemeral_parent_id IS NULL"
+    );
 
     if exclude_id.is_some() {
         sql.push_str(" AND id != ?");

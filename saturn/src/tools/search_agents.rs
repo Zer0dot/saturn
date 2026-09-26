@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 pub fn tool() -> Tool {
     Tool::new("search_agents")
         .with_description(
-            "Search for other agents by title or role. Use to discover agents for collaboration.",
+            "Search for other live agents by title or role. Excludes terminated agents and ephemeral forks.",
         )
         .with_schema(json!({
             "type": "object",
