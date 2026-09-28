@@ -75,9 +75,12 @@ RUN chmod +x /usr/local/bin/entrypoint.sh
 # via `runuser` so agent-run shell commands physically cannot touch
 # /app/data (which stays owned by root, mode 0700).
 RUN useradd --create-home --home-dir /workspace --shell /bin/bash agent \
-    && chmod 0755 /workspace \
     && mkdir -p /workspace/shared /workspace/agents \
-    && chown -R agent:agent /workspace
+    && chown root:agent /workspace \
+    && chown root:root /workspace/agents \
+    && chown agent:agent /workspace/shared \
+    && chmod 1775 /workspace \
+    && chmod 0755 /workspace/agents /workspace/shared
 
 # Scoped passwordless sudo for the agent user. We allow only the package
 # managers agents legitimately need mid-task (apt-get / dpkg / npm / pip).
@@ -119,12 +122,9 @@ RUN mkdir -p /app/data && chmod 0700 /app/data
 # while Saturn itself (root) can always write new uploads regardless.
 RUN mkdir -p /app/uploads && chown agent:agent /app/uploads && chmod 0755 /app/uploads
 
-# /workspace persists agent worktrees, shared files, and per-agent state across
-# image rebuilds. Without this, the directory created at Dockerfile:67-70 lives
-# only in the image's writable layer and is wiped on every `docker build` + new
-# container. On first mount Docker seeds the named volume from the image's
-# contents, so the agent-owned skeleton (`/workspace/shared`, `/workspace/agents`)
-# and ownership are preserved on first run.
+# /workspace persists legacy HOME tools/config and agent worktrees across
+# image rebuilds. On first mount Docker seeds the named volume; the entrypoint
+# makes its parent root-owned/sticky without moving existing contents.
 VOLUME ["/app/data", "/app/uploads", "/workspace"]
 
 EXPOSE 3000

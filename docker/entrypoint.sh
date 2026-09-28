@@ -31,7 +31,7 @@ case "$ROLE" in
     echo "[entrypoint] role=tenant — seeding volume layout"
 
     # /data/state stays root-only (0700) so the unprivileged `agent` user
-    # (bash-tool cmds) can't read the DBs; uploads/workspace are agent-owned.
+    # (bash-tool cmds) can't read the DBs; workspace leaves are agent-owned.
     mkdir -p /data/state
     chown root:root /data/state
     chmod 0700      /data/state
@@ -51,15 +51,29 @@ case "$ROLE" in
     case "${SATURN_DATABASE__PATH:-}" in /data/state/*) reconcile_db saturn.db ;; esac
     case "${VIZ_DB_PATH:-}"           in /data/state/*) reconcile_db viz.db ;; esac
 
-    mkdir -p /data/uploads /data/workspace
-    chown agent:agent /data/uploads /data/workspace
-    chmod 0755         /data/uploads /data/workspace
+    # Never chown through a preexisting symlink or operator mount on the volume.
+    for dir in /data/workspace /data/workspace/shared /data/workspace/agents; do
+      if [ -L "$dir" ] || mountpoint -q "$dir"; then
+        echo "[entrypoint] unsafe workspace container: $dir" >&2
+        exit 1
+      fi
+    done
+    mkdir -p /data/uploads /data/workspace /data/workspace/shared /data/workspace/agents
+    chown agent:agent /data/uploads /data/workspace/shared
+    chown root:agent /data/workspace
+    chown root:root /data/workspace/agents
+    # The sticky root-owned HOME keeps existing dotdirs writable while the
+    # agent cannot rename the root-owned agents container.
+    chmod 1775 /data/workspace
+    chmod 0755 /data/uploads /data/workspace/shared /data/workspace/agents
     # Created here, not by the runtime: the namespace anchor binds it and starts
     # before the runtime would have made it.
     mkdir -p /data/skills
 
     # /data is a Fly volume, empty until boot — can't seed at build time.
-    if [ ! -f /data/workspace/.gitconfig ]; then
+    if [ -L /data/workspace/.gitconfig ] && [ ! -f /data/workspace/.gitconfig ]; then
+      echo "[entrypoint] HOME gitconfig link has no file target; preserving without seeding" >&2
+    elif [ ! -f /data/workspace/.gitconfig ]; then
       echo "[entrypoint] seeding /data/workspace/.gitconfig"
       runuser -u agent -- git config --global credential.https://github.com.helper '!gh auth git-credential'
       runuser -u agent -- git config --global credential.https://gist.github.com.helper '!gh auth git-credential'
@@ -143,6 +157,25 @@ case "$ROLE" in
 
   runtime)
     # Dev image: saturn only (host runs viz-server+Caddy); state at /app/data.
+    # A reused named volume may retain the old agent-owned /workspace layout.
+    for dir in /workspace /workspace/shared /workspace/agents; do
+      if [ -L "$dir" ]; then
+        echo "[entrypoint] unsafe workspace container: $dir" >&2
+        exit 1
+      fi
+    done
+    for dir in /workspace/shared /workspace/agents; do
+      if mountpoint -q "$dir"; then
+        echo "[entrypoint] unsafe workspace mount: $dir" >&2
+        exit 1
+      fi
+    done
+    mkdir -p /workspace/shared /workspace/agents
+    chown root:agent /workspace
+    chown root:root /workspace/agents
+    chown agent:agent /workspace/shared
+    chmod 1775 /workspace
+    chmod 0755 /workspace/shared /workspace/agents
     cd /app
 
     shutdown() {

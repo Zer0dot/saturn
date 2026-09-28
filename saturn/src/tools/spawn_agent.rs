@@ -333,8 +333,13 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             .unwrap_or(std::path::Path::new("/workspace"))
             .join("agents")
             .join(&agent.id);
-        if let Err(e) =
-            crate::workspace::ensure_agent_owned_dir(&agent_dir, ctx.config.bash.user.as_deref())
+        if let Err(e) = crate::workspace::ensure_live_agent_dir(
+            ctx.pool,
+            &agent_dir,
+            &agent.id,
+            ctx.config.bash.user.as_deref(),
+        )
+        .await
         {
             tracing::warn!(
                 "Failed to create workspace for spawned agent {}: {}",

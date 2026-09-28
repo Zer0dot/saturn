@@ -85,42 +85,49 @@ pub(super) async fn handle_fire(
     // losing the message entirely).
     let overflow_path: Option<String> = match workspace_dir {
         Some(ws) => {
-            let watcher_dir = ws.join(".watcher");
-            match crate::workspace::ensure_agent_owned_dir(
-                &watcher_dir,
-                config.tools.bash.user.as_deref(),
-            ) {
-                Ok(()) => {
-                    let path = watcher_dir.join(format!("{}.last_output", watcher.id));
-                    if let Err(e) = std::fs::write(&path, &stdout) {
+            let _guard = crate::workspace::lock_agent_workspace(&target.id).await;
+            let live = matches!(db::get_agent(pool, &target.id).await,
+                Ok(Some(agent)) if agent.status != db::AgentStatus::Terminated);
+            if !live {
+                None
+            } else {
+                let watcher_dir = ws.join(".watcher");
+                match crate::workspace::ensure_agent_owned_dir(
+                    &watcher_dir,
+                    config.tools.bash.user.as_deref(),
+                ) {
+                    Ok(()) => {
+                        let path = watcher_dir.join(format!("{}.last_output", watcher.id));
+                        if let Err(e) = std::fs::write(&path, &stdout) {
+                            warn!(
+                                integration_id = %watcher.id,
+                                path = %path.display(),
+                                error = %e,
+                                "watcher: overflow file write failed; agent will only see \
+                                 inline-truncated stdout"
+                            );
+                            None
+                        } else {
+                            // Best-effort chown so the agent can read the file via read_file
+                            // (same pattern as workspace-dir creation); on failure it may hit
+                            // permission errors in Docker but still gets the inline head.
+                            if let Some(user) = config.tools.bash.user.as_deref() {
+                                let _ = std::process::Command::new("chown")
+                                    .arg(format!("{}:{}", user, user))
+                                    .arg(&path)
+                                    .status();
+                            }
+                            Some(path.to_string_lossy().to_string())
+                        }
+                    }
+                    Err(e) => {
                         warn!(
                             integration_id = %watcher.id,
-                            path = %path.display(),
                             error = %e,
-                            "watcher: overflow file write failed; agent will only see \
-                             inline-truncated stdout"
+                            "watcher: failed to ensure .watcher dir; skipping overflow file"
                         );
                         None
-                    } else {
-                        // Best-effort chown so the agent can read the file via read_file
-                        // (same pattern as workspace-dir creation); on failure it may hit
-                        // permission errors in Docker but still gets the inline head.
-                        if let Some(user) = config.tools.bash.user.as_deref() {
-                            let _ = std::process::Command::new("chown")
-                                .arg(format!("{}:{}", user, user))
-                                .arg(&path)
-                                .status();
-                        }
-                        Some(path.to_string_lossy().to_string())
                     }
-                }
-                Err(e) => {
-                    warn!(
-                        integration_id = %watcher.id,
-                        error = %e,
-                        "watcher: failed to ensure .watcher dir; skipping overflow file"
-                    );
-                    None
                 }
             }
         }

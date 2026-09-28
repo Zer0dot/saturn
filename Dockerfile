@@ -171,10 +171,9 @@ COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY docker/agent-ns.py   /usr/local/bin/agent-ns.py
 RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/agent-ns.py
 
-# Unprivileged `agent` user. Home is on the volume (/data/workspace) so
-# agent worktrees + npm caches persist across restarts. The dir itself is
-# created by entrypoint.sh on first boot (the volume mount shadows anything
-# the image bakes here, so seeding at build time is pointless).
+# Keep the released HOME on the volume so existing user-installed tools,
+# caches, and config remain reachable after a workspace-layout upgrade.
+# The volume mount shadows anything baked into the image here.
 RUN useradd --home-dir /data/workspace --shell /bin/bash agent
 
 # No sudoers grant for the agent. Package installs go through the boot-time
@@ -185,9 +184,8 @@ RUN useradd --home-dir /data/workspace --shell /bin/bash agent
 
 # Note: the agent's gitconfig (credential helper for transparent `gh auth
 # git-credential` over HTTPS, default branch = main) is NOT written here — the
-# agent user's $HOME is /data/workspace, which is on the volume and doesn't
-# exist at build time. entrypoint.sh seeds /data/workspace/.gitconfig on first
-# boot, idempotently.
+# agent user's $HOME is /data/workspace on the volume, not at build time.
+# entrypoint.sh seeds /data/workspace/.gitconfig on first boot, idempotently.
 
 # `/data` is the single Fly Machine volume mount. Layout, populated by
 # entrypoint.sh on first boot:
@@ -196,13 +194,15 @@ RUN useradd --home-dir /data/workspace --shell /bin/bash agent
 #   /data/state/viz.db    root:root 0644  (viz-server sqlite — positions table)
 #   /data/uploads/        agent:agent 0755 (user files; agents read via read_upload)
 #   /data/skills/         root:root 0755   (skill files; runtime-created, agent file tools blocked)
-#   /data/workspace/      agent:agent 0755 (per-agent worktrees + scratch)
+#   /data/workspace/        root:agent 1775 (sticky agent-writable HOME)
+#   /data/workspace/agents/ root:root 0755 (agent leaves are agent-owned)
+#   /data/workspace/shared/ agent:agent 0755 (shared scratch)
 #
 # The DBs are protected from agent reads by the 0700 /data/state directory: the
 # unprivileged `agent` user the bash tool drops to cannot traverse it, so the
 # 0644 DB files inside are unreachable. SATURN_DATABASE__PATH / VIZ_DB_PATH
 # point into /data/state (see fly.tenant.toml / tenant-env.sh); uploads +
-# workspace stay agent-owned. One volume per Fly Machine.
+# workspace leaves and shared scratch stay agent-owned. One volume per Fly Machine.
 VOLUME ["/data"]
 
 EXPOSE 8080

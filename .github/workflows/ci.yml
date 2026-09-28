@@ -60,6 +60,9 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      - name: Prove tenant workspace bootstrap with isolated volume
+        working-directory: ${{ github.workspace }}
+        run: bash docker/tests/workspace-bootstrap-smoke.sh
       - name: Prove real user-namespace command boundary
         run: |
           if sysctl kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
@@ -78,6 +81,28 @@ jobs:
       # Open-auth (selfhost) feature set.
       - run: cargo clippy --all-targets --no-default-features -- -D warnings
       - run: cargo test --no-default-features
+
+  runtime-macos-workspace:
+    name: runtime macOS workspace cleanup
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: saturn
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: saturn
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test --lib workspace::tests::macos_mountpoints_match_only_the_workspace_subtree
+      - run: cargo test --test agents lifecycle::macos_var_system_alias_reaps_without_following_workspace_symlinks
+      - run: cargo test --test agents lifecycle::relative_workspace_root_reaps_terminated_leaf
+      - run: cargo test --test agents lifecycle::termination_reclaims_blocks_and_preserves_a_live_workspace
+      - run: cargo test --lib tools::read_file::tests::cancelled_file_tool_finishes_mutation_before_termination_cleanup
 
   # Third cargo root: neither job above reaches it, so without this its
   # tests never run on a PR.

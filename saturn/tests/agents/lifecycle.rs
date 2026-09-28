@@ -625,3 +625,362 @@ fn a_symlinked_agent_dir_is_never_reaped() {
     assert!(real.join("keep").exists(), "the link target must survive");
     assert!(link.exists(), "the link itself is not Saturn's to remove");
 }
+
+#[cfg(unix)]
+#[test]
+fn relative_workspace_root_reaps_terminated_leaf() {
+    let tmp = tempfile::Builder::new()
+        .prefix("relative-workspace-")
+        .tempdir_in(".")
+        .unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let leaf = tmp.path().join("agents").join(&id);
+    std::fs::create_dir_all(&leaf).unwrap();
+    std::fs::write(leaf.join("private"), "reclaim").unwrap();
+    assert!(saturn::workspace::remove_agent_dir(&leaf, &id));
+    assert!(!leaf.exists());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_var_system_alias_reaps_without_following_workspace_symlinks() {
+    let tmp = tempfile::Builder::new()
+        .prefix("var-workspace-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let leaf = tmp.path().join("agents").join(&id);
+    std::fs::create_dir_all(&leaf).unwrap();
+    std::fs::write(leaf.join("private"), "reclaim").unwrap();
+    assert!(saturn::workspace::remove_agent_dir(&leaf, &id));
+    assert!(!leaf.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn termination_reclaims_blocks_and_preserves_a_live_workspace() {
+    use std::os::unix::fs::MetadataExt;
+    let pool = crate::common::test_pool().await;
+    let dead = crate::common::create_test_agent(&pool, "dead-with-files", None).await;
+    let live = crate::common::create_test_agent(&pool, "live-with-files", None).await;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = WorkspaceConfig {
+        enabled: true,
+        root: tmp.path().display().to_string(),
+        ..Default::default()
+    };
+    let dead_dir = tmp.path().join("agents").join(&dead.id);
+    let live_dir = tmp.path().join("agents").join(&live.id);
+    std::fs::create_dir_all(&dead_dir).unwrap();
+    std::fs::create_dir_all(&live_dir).unwrap();
+    let file = dead_dir.join("private-temp.bin");
+    std::fs::write(&file, vec![42_u8; 2 * 1024 * 1024]).unwrap();
+    let allocated = std::fs::metadata(&file).unwrap().blocks() * 512;
+    assert!(allocated >= 2 * 1024 * 1024, "fixture must allocate blocks");
+    std::fs::write(live_dir.join("retained"), "still active").unwrap();
+    let (events, _) = broadcast::channel(16);
+    let outcome = saturn::lifecycle::terminate(
+        &pool,
+        &events,
+        &ws,
+        &crate::common::empty_interrupt_map(),
+        &dead.id,
+        "test",
+    )
+    .await
+    .unwrap();
+    assert!(outcome.transitioned && outcome.workspace_cleaned);
+    assert!(!dead_dir.exists());
+    assert_eq!(
+        std::fs::read_to_string(live_dir.join("retained")).unwrap(),
+        "still active"
+    );
+    std::fs::write(live_dir.join("usable"), "yes").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(live_dir.join("usable")).unwrap(),
+        "yes"
+    );
+    // Unlinking allocated blocks does not establish physical device TRIM.
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_cleanup_is_observable_and_retryable_without_reterminating() {
+    let pool = crate::common::test_pool().await;
+    let dead = crate::common::create_test_agent(&pool, "retry-victim", None).await;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = WorkspaceConfig {
+        enabled: true,
+        root: tmp.path().display().to_string(),
+        ..Default::default()
+    };
+    let agents = tmp.path().join("agents");
+    std::fs::create_dir(&agents).unwrap();
+    let outside = tmp.path().join("operator-data");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("keep"), "safe").unwrap();
+    let path = agents.join(&dead.id);
+    std::os::unix::fs::symlink(&outside, &path).unwrap();
+    let (events, _) = broadcast::channel(16);
+    let imap = crate::common::empty_interrupt_map();
+    let first = saturn::lifecycle::terminate(&pool, &events, &ws, &imap, &dead.id, "test")
+        .await
+        .unwrap();
+    assert!(first.transitioned && !first.workspace_cleaned);
+    assert_eq!(
+        std::fs::read_to_string(outside.join("keep")).unwrap(),
+        "safe"
+    );
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("leftover"), "private").unwrap();
+    let retry = saturn::lifecycle::terminate(&pool, &events, &ws, &imap, &dead.id, "retry")
+        .await
+        .unwrap();
+    assert!(!retry.transitioned && retry.workspace_cleaned);
+    assert!(!path.exists());
+    assert!(outside.join("keep").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn terminate_api_reports_pending_cleanup_and_allows_retry() {
+    use axum::http::{Method, StatusCode};
+    use tower::ServiceExt;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mut cfg = crate::common::test_config();
+    cfg.workspace.enabled = true;
+    cfg.workspace.root = tmp.path().display().to_string();
+    let (app, pool) = crate::common::test_app_with_config(cfg).await;
+    let cookie = crate::common::make_test_cookie(&app, "term_api")
+        .await
+        .unwrap();
+    let dead = crate::common::create_test_agent(&pool, "api-dead", None).await;
+    let dir = tmp.path().join("agents").join(&dead.id);
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, &dir).unwrap();
+    let uri = format!("/api/v1/agents/{}/terminate", dead.id);
+    let first = app
+        .clone()
+        .oneshot(crate::common::req(Method::POST, &uri, &cookie))
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        crate::common::body_json(first).await["workspace_cleaned"],
+        false
+    );
+    std::fs::remove_file(&dir).unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("leftover"), "remove").unwrap();
+    let retry = app
+        .clone()
+        .oneshot(crate::common::req(Method::POST, &uri, &cookie))
+        .await
+        .unwrap();
+    assert_eq!(retry.status(), StatusCode::OK);
+    assert_eq!(
+        crate::common::body_json(retry).await["workspace_cleaned"],
+        true
+    );
+    assert!(!dir.exists());
+    assert_eq!(
+        db::get_agent(&pool, &dead.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentStatus::Terminated
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_agents_parent_cannot_redirect_cleanup() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let outside = tmp.path().join("outside");
+    let agents = tmp.path().join("agents");
+    let id = uuid::Uuid::new_v4().to_string();
+    let unrelated = outside.join(&id);
+    std::fs::create_dir_all(&unrelated).unwrap();
+    std::fs::write(unrelated.join("user-file"), "safe").unwrap();
+    std::os::unix::fs::symlink(&outside, &agents).unwrap();
+    assert!(!saturn::workspace::remove_agent_dir(&agents.join(&id), &id));
+    assert_eq!(
+        std::fs::read_to_string(unrelated.join("user-file")).unwrap(),
+        "safe"
+    );
+}
+
+#[tokio::test]
+async fn retry_scan_cleans_only_terminated_agent_rows() {
+    let pool = crate::common::test_pool().await;
+    let live = crate::common::create_test_agent(&pool, "live-retry", None).await;
+    let dead = crate::common::create_test_agent(&pool, "dead-retry", None).await;
+    db::force_terminate_agent(&pool, &dead.id).await.unwrap();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = WorkspaceConfig {
+        enabled: true,
+        root: tmp.path().display().to_string(),
+        ..Default::default()
+    };
+    let agents = tmp.path().join("agents");
+    std::fs::create_dir_all(agents.join(&live.id)).unwrap();
+    std::fs::create_dir_all(agents.join(&dead.id)).unwrap();
+    std::fs::write(agents.join(&live.id).join("keep"), "live").unwrap();
+    std::fs::write(agents.join(&dead.id).join("remove"), "private").unwrap();
+    assert_eq!(
+        saturn::lifecycle::retry_terminated_workspaces(&pool, &ws)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(!agents.join(&dead.id).exists());
+    assert_eq!(
+        std::fs::read_to_string(agents.join(&live.id).join("keep")).unwrap(),
+        "live"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn writable_agents_container_fails_closed_and_preserves_a_live_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let agents = tmp.path().join("agents");
+    let live = agents.join(uuid::Uuid::new_v4().to_string());
+    let terminated = agents.join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&live).unwrap();
+    std::fs::create_dir(&terminated).unwrap();
+    std::fs::write(live.join("active"), "safe").unwrap();
+    std::fs::set_permissions(&agents, std::fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(!saturn::workspace::remove_agent_dir(
+        &terminated,
+        "terminated"
+    ));
+    // Even if an agent swaps the sibling while the container is writable,
+    // neither location is a permissible deletion target.
+    std::fs::rename(&terminated, agents.join("previous-dead")).unwrap();
+    std::fs::rename(&live, &terminated).unwrap();
+    assert!(!saturn::workspace::remove_agent_dir(
+        &terminated,
+        "terminated"
+    ));
+    assert_eq!(
+        std::fs::read_to_string(terminated.join("active")).unwrap(),
+        "safe"
+    );
+}
+
+#[tokio::test]
+async fn termination_status_waits_for_restore_workspace_gate() {
+    let pool = crate::common::test_pool().await;
+    let agent = crate::common::create_test_agent(&pool, "terminate-gate", None).await;
+    let responder = crate::common::create_test_agent(&pool, "gate-responder", None).await;
+    db::create_callback(
+        &pool,
+        &db::MessageSender::Agent(agent.id.clone()),
+        Some(&responder.id),
+        60,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = WorkspaceConfig {
+        enabled: true,
+        root: tmp.path().display().to_string(),
+        ..Default::default()
+    };
+    let dir = tmp.path().join("agents").join(&agent.id);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("old-private"), "remove me").unwrap();
+    let gate = saturn::workspace::lock_agent_workspace(&agent.id).await;
+    let (events, mut rx) = broadcast::channel(32);
+    let pool2 = pool.clone();
+    let id = agent.id.clone();
+    let task = tokio::spawn(async move {
+        saturn::lifecycle::terminate(
+            &pool2,
+            &events,
+            &ws,
+            &crate::common::empty_interrupt_map(),
+            &id,
+            "test",
+        )
+        .await
+        .unwrap()
+    });
+    // The callback event proves termination passed its pre-transition work.
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if matches!(rx.recv().await.unwrap(), SystemEvent::CallbackFailed { .. }) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("termination reached the transition gate");
+    // If the DB flip is outside the gate, it becomes visible while cleanup
+    // waits on the lock. Polling is bounded, not a timing-dependent sleep.
+    let premature = tokio::time::timeout(std::time::Duration::from_millis(150), async {
+        loop {
+            if db::get_agent(&pool, &agent.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status
+                == AgentStatus::Terminated
+            {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(
+        premature.is_err(),
+        "termination DB status bypassed the restore gate"
+    );
+    assert!(!task.is_finished());
+    drop(gate);
+    let outcome = task.await.unwrap();
+    assert!(outcome.transitioned && outcome.workspace_cleaned);
+    assert!(!dir.exists());
+    assert_eq!(
+        db::get_agent(&pool, &agent.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentStatus::Terminated
+    );
+}
+
+#[tokio::test]
+async fn creation_after_termination_does_not_recreate_workspace() {
+    let pool = crate::common::test_pool().await;
+    let agent = crate::common::create_test_agent(&pool, "creator-race", None).await;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let dir = tmp.path().join("agents").join(&agent.id);
+    let gate = saturn::workspace::lock_agent_workspace(&agent.id).await;
+    let pool2 = pool.clone();
+    let dir2 = dir.clone();
+    let id = agent.id.clone();
+    let ensure = tokio::spawn(async move {
+        saturn::workspace::ensure_live_agent_dir(&pool2, &dir2, &id, None)
+            .await
+            .unwrap()
+    });
+    db::force_terminate_agent(&pool, &agent.id).await.unwrap();
+    drop(gate);
+    assert!(!ensure.await.unwrap());
+    assert!(!dir.exists());
+}

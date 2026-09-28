@@ -85,7 +85,16 @@ pub async fn spawn_skill_fork(
     let staged = if file_count > 0 {
         match p.workspace_root {
             Some(root) => {
-                stage_supporting_files(p.skills_dir, p.skill_name, &fork.id, root, p.bash_user)
+                let _guard = crate::workspace::lock_agent_workspace(&fork.id).await;
+                let live = matches!(db::get_agent(pool, &fork.id).await,
+                    Ok(Some(agent)) if agent.status != db::AgentStatus::Terminated);
+                live && stage_supporting_files(
+                    p.skills_dir,
+                    p.skill_name,
+                    &fork.id,
+                    root,
+                    p.bash_user,
+                )
             }
             None => false,
         }

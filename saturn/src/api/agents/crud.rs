@@ -118,10 +118,14 @@ pub(super) async fn create_agent_handler(
         let agent_dir = std::path::PathBuf::from(&state.config.workspace.root)
             .join("agents")
             .join(&agent.id);
-        if let Err(e) = crate::workspace::ensure_agent_owned_dir(
+        if let Err(e) = crate::workspace::ensure_live_agent_dir(
+            &state.pool,
             &agent_dir,
+            &agent.id,
             state.config.tools.bash.user.as_deref(),
-        ) {
+        )
+        .await
+        {
             tracing::warn!("Failed to create workspace for agent {}: {}", agent.id, e);
         }
     }
@@ -622,6 +626,7 @@ pub(super) async fn restore_agent_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Response {
+    let _workspace_guard = crate::workspace::lock_agent_workspace(&id).await;
     let agent = match db::get_agent(&state.pool, &id).await {
         Ok(Some(a)) => a,
         Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found", "Agent not found"),
@@ -675,6 +680,28 @@ pub(super) async fn restore_agent_handler(
     // the stale backlog immediately. Cascade is idempotent.
     if let Err(e) = crate::api::messages::clear_inbox_inner(&state, &id).await {
         return db_error(e);
+    }
+
+    // A failed or cancelled earlier cleanup must not leave old private files
+    // in a newly restored workspace. The per-id lock also waits for an
+    // already-running cleanup before the status flips back to idle.
+    if state.config.workspace.enabled {
+        let dir = std::path::PathBuf::from(&state.config.workspace.root)
+            .join("agents")
+            .join(&id);
+        let cleaned = match std::fs::symlink_metadata(&dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Ok(_) => crate::workspace::remove_agent_dir(&dir, &id),
+            Err(_) => false,
+        };
+        if !cleaned {
+            tracing::warn!(agent_id = %id, "restore: stale workspace cleanup failed; retry required");
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "workspace_cleanup_failed",
+                "Could not clear the old private workspace; retry restore",
+            );
+        }
     }
 
     match db::restore_agent(&state.pool, &id).await {
@@ -849,10 +876,14 @@ pub(super) async fn continue_conversation_handler(
         let agent_dir = std::path::PathBuf::from(&state.config.workspace.root)
             .join("agents")
             .join(&agent.id);
-        if let Err(e) = crate::workspace::ensure_agent_owned_dir(
+        if let Err(e) = crate::workspace::ensure_live_agent_dir(
+            &state.pool,
             &agent_dir,
+            &agent.id,
             state.config.tools.bash.user.as_deref(),
-        ) {
+        )
+        .await
+        {
             tracing::warn!(
                 "Failed to create workspace for continued agent {}: {}",
                 agent.id,
@@ -963,10 +994,14 @@ pub(super) async fn duplicate_agent_handler(
         let agent_dir = std::path::PathBuf::from(&state.config.workspace.root)
             .join("agents")
             .join(&agent.id);
-        if let Err(e) = crate::workspace::ensure_agent_owned_dir(
+        if let Err(e) = crate::workspace::ensure_live_agent_dir(
+            &state.pool,
             &agent_dir,
+            &agent.id,
             state.config.tools.bash.user.as_deref(),
-        ) {
+        )
+        .await
+        {
             tracing::warn!(
                 "Failed to create workspace for duplicated agent {}: {}",
                 agent.id,
@@ -1242,7 +1277,7 @@ pub(super) async fn terminate_agent(
         Err(e) => return db_error(e),
     };
 
-    if !outcome.transitioned {
+    if !outcome.transitioned && !outcome.workspace_removed && outcome.workspace_cleaned {
         return error_response(
             StatusCode::CONFLICT,
             "already_terminated",
@@ -1250,9 +1285,18 @@ pub(super) async fn terminate_agent(
         );
     }
 
-    Json(serde_json::json!({
-        "terminated": true,
-        "obligations_failed": outcome.obligations_failed,
-    }))
-    .into_response()
+    let status = if outcome.workspace_cleaned {
+        StatusCode::OK
+    } else {
+        StatusCode::ACCEPTED
+    };
+    (
+        status,
+        Json(serde_json::json!({
+            "terminated": true,
+            "workspace_cleaned": outcome.workspace_cleaned,
+            "obligations_failed": outcome.obligations_failed,
+        })),
+    )
+        .into_response()
 }

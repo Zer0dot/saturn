@@ -249,7 +249,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let agents_dir = std::path::Path::new(root).join("agents");
         let bash_user = config.tools.bash.user.as_deref();
         saturn::workspace::ensure_agent_owned_dir(&shared_dir, bash_user)?;
-        saturn::workspace::ensure_agent_owned_dir(&agents_dir, bash_user)?;
+        saturn::workspace::ensure_agents_container(std::path::Path::new(root))?;
         tracing::info!(
             "Workspace isolation enabled: shared={}, agents={}",
             shared_dir.display(),

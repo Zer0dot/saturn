@@ -10,7 +10,33 @@ use sqlx::SqlitePool;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+
+/// Coordinates termination cleanup with restore for the same agent id.
+/// Weak entries avoid retaining one lock per historical agent forever.
+pub async fn lock_agent_workspace(agent_id: &str) -> OwnedMutexGuard<()> {
+    static LOCKS: OnceLock<Mutex<std::collections::HashMap<String, Weak<AsyncMutex<()>>>>> =
+        OnceLock::new();
+    let lock = {
+        let mut locks = LOCKS
+            .get_or_init(|| Mutex::new(Default::default()))
+            .lock()
+            .unwrap();
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let lock = locks
+            .get(agent_id)
+            .and_then(Weak::upgrade)
+            .unwrap_or_else(|| {
+                let lock = Arc::new(AsyncMutex::new(()));
+                locks.insert(agent_id.to_owned(), Arc::downgrade(&lock));
+                lock
+            });
+        lock
+    };
+    lock.lock_owned().await
+}
 
 /// Deregistration is cosmetic, the removal is not: an agent can wedge `git`
 /// forever with a FIFO inside its own `.git`, and this thread can't be cancelled.
@@ -87,6 +113,198 @@ fn detach_worktrees(agent_dir: &Path) {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn has_nested_mount(dir: &Path, mountinfo: &str) -> bool {
+    let Ok(dir) = dir.canonicalize() else {
+        return true;
+    };
+    mountinfo.lines().any(|line| {
+        let Some(raw) = line.split_whitespace().nth(4) else {
+            return true;
+        };
+        let decoded = raw
+            .replace("\\040", " ")
+            .replace("\\011", "\t")
+            .replace("\\012", "\n")
+            .replace("\\134", "\\");
+        Path::new(&decoded).starts_with(&dir)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn mount_safe(dir: &Path) -> bool {
+    match std::fs::read_to_string("/proc/self/mountinfo") {
+        Ok(info) => !has_nested_mount(dir, &info),
+        Err(e) => {
+            tracing::warn!(error = %e, "workspace reap: cannot verify mounts");
+            false
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_has_nested_mount(dir: &Path, mountpoints: &[PathBuf]) -> bool {
+    mountpoints.iter().any(|mount| mount.starts_with(dir))
+}
+
+#[cfg(target_os = "macos")]
+fn mount_safe(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStringExt;
+    let Ok(dir) = dir.canonicalize() else {
+        return false;
+    };
+    // SAFETY: getfsstat writes at most bufsize bytes into the allocated buffer.
+    let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+    if count <= 0 {
+        return false;
+    }
+    let capacity = count as usize + 16;
+    let Some(bytes) = capacity
+        .checked_mul(std::mem::size_of::<libc::statfs>())
+        .and_then(|n| i32::try_from(n).ok())
+    else {
+        return false;
+    };
+    let mut mounts: Vec<libc::statfs> = Vec::with_capacity(capacity);
+    // SAFETY: `mounts` reserves `capacity` statfs slots; only `n` initialized.
+    let n = unsafe { libc::getfsstat(mounts.as_mut_ptr(), bytes, libc::MNT_NOWAIT) };
+    if n <= 0 || n as usize >= capacity {
+        return false;
+    }
+    unsafe { mounts.set_len(n as usize) };
+    let mountpoints: Vec<PathBuf> = mounts
+        .iter()
+        .map(|mount| {
+            let name: Vec<u8> = mount
+                .f_mntonname
+                .iter()
+                .take_while(|&&c| c != 0)
+                .map(|&c| c as u8)
+                .collect();
+            macos_system_alias(&PathBuf::from(std::ffi::OsString::from_vec(name)))
+        })
+        .collect();
+    !macos_has_nested_mount(&dir, &mountpoints)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn mount_safe(_dir: &Path) -> bool {
+    false
+}
+
+/// Runtime-owned container. Only the leaf is agent-owned.
+pub fn ensure_agents_container(root: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    let dir = root.join("agents");
+    std::fs::create_dir_all(&dir)?;
+    if !std::fs::symlink_metadata(&dir)?.is_dir() {
+        return Err(std::io::Error::other("agents container is not a directory"));
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid/getegid are thread-safe and infallible.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        std::os::unix::fs::chown(&dir, Some(uid), Some(gid))?;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn macos_system_alias(path: &Path) -> PathBuf {
+    use std::os::unix::fs::MetadataExt;
+    for (alias, target) in [
+        ("/var", "/private/var"),
+        ("/tmp", "/private/tmp"),
+        ("/etc", "/private/etc"),
+    ] {
+        let alias = Path::new(alias);
+        let Ok(suffix) = path.strip_prefix(alias) else {
+            continue;
+        };
+        let trusted = std::fs::symlink_metadata(alias)
+            .is_ok_and(|m| m.file_type().is_symlink() && m.uid() == 0);
+        if trusted && std::fs::canonicalize(alias).ok().as_deref() == Some(Path::new(target)) {
+            return Path::new(target).join(suffix);
+        }
+    }
+    path.to_path_buf()
+}
+
+/// The entire route from `/` to `agents/` must resist agent-side renames.
+#[cfg(unix)]
+fn protected_ancestry(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid is thread-safe and infallible.
+    let owner = unsafe { libc::geteuid() };
+    let absolute = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(dir),
+            Err(_) => return false,
+        }
+    };
+    #[cfg(target_os = "macos")]
+    let absolute = macos_system_alias(&absolute);
+    let mut child = absolute.as_path();
+    loop {
+        let Ok(m) = std::fs::symlink_metadata(child) else {
+            return false;
+        };
+        // Root-owned ancestors are normal for a nonroot standalone runtime.
+        if !m.is_dir() || (m.uid() != owner && m.uid() != 0) {
+            return false;
+        }
+        if m.mode() & 0o022 != 0 && m.mode() & 0o1000 == 0 {
+            return false;
+        }
+        let Some(parent) = child.parent() else {
+            return true;
+        };
+        if parent == child {
+            return true;
+        }
+        let Ok(p) = std::fs::symlink_metadata(parent) else {
+            return false;
+        };
+        if !p.is_dir() {
+            return false;
+        }
+        // Sticky ancestry protects a runtime- or root-owned child.
+        if p.mode() & 0o022 != 0 && !(p.mode() & 0o1000 != 0 && (m.uid() == owner || m.uid() == 0))
+        {
+            return false;
+        }
+        child = parent;
+    }
+}
+
+#[cfg(not(unix))]
+fn protected_ancestry(_dir: &Path) -> bool {
+    true
+}
+
+/// Creates an agent leaf only while its DB row is live. The per-id lock
+/// linearizes this against cleanup and restore.
+pub async fn ensure_live_agent_dir(
+    pool: &SqlitePool,
+    dir: &Path,
+    agent_id: &str,
+    bash_user: Option<&str>,
+) -> std::io::Result<bool> {
+    let _guard = lock_agent_workspace(agent_id).await;
+    match crate::db::get_agent(pool, agent_id).await {
+        Ok(Some(agent)) if agent.status != crate::db::AgentStatus::Terminated => {
+            ensure_agent_owned_dir(dir, bash_user)?;
+            Ok(true)
+        }
+        Ok(_) => Ok(false),
+        Err(e) => Err(std::io::Error::other(e)),
+    }
+}
+
 /// Removes an agent's workspace dir; true only if it is gone afterwards.
 /// Blocking on purpose: callers run it where an async await would be cancelled.
 pub fn remove_agent_dir(agent_dir: &Path, agent_id: &str) -> bool {
@@ -95,9 +313,37 @@ pub fn remove_agent_dir(agent_dir: &Path, agent_id: &str) -> bool {
     if !matches!(std::fs::symlink_metadata(agent_dir), Ok(m) if m.is_dir()) {
         return false;
     }
-    seal_against_swaps(agent_dir);
-    detach_worktrees(agent_dir);
-    match std::fs::remove_dir_all(agent_dir) {
+    if !protected_ancestry(agent_dir.parent().unwrap_or(agent_dir)) {
+        tracing::warn!(
+            agent_id,
+            "workspace reap: writable or untrusted ancestor; retry required"
+        );
+        return false;
+    }
+    // The agent can never turn the agents/ container into an indirection
+    // toward unrelated workspace or user data.
+    if !matches!(agent_dir.parent().and_then(|p| std::fs::symlink_metadata(p).ok()), Some(m) if m.is_dir())
+    {
+        tracing::warn!(agent_id, "workspace reap: agents parent is not a directory");
+        return false;
+    }
+    let actual_dir = match agent_dir.canonicalize() {
+        Ok(dir) => dir,
+        Err(e) => {
+            tracing::warn!(agent_id, error = %e, "workspace reap: cannot resolve target");
+            return false;
+        }
+    };
+    if !mount_safe(&actual_dir) {
+        tracing::warn!(
+            agent_id,
+            "workspace reap: mount inside workspace; cleanup requires operator action"
+        );
+        return false;
+    }
+    seal_against_swaps(&actual_dir);
+    detach_worktrees(&actual_dir);
+    match std::fs::remove_dir_all(&actual_dir) {
         Ok(()) => true,
         Err(e) => {
             tracing::warn!("Failed to clean up workspace for {}: {}", agent_id, e);
@@ -237,6 +483,57 @@ mod tests {
         assert!(!on_same_device(Some(7), Some(8)));
         assert!(on_same_device(None, Some(8)));
         assert!(on_same_device(Some(7), None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agents_container_is_runtime_owned_and_not_agent_writable() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let agents = tmp.path().join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::set_permissions(&agents, std::fs::Permissions::from_mode(0o777)).unwrap();
+        super::ensure_agents_container(tmp.path()).unwrap();
+        assert_eq!(std::fs::metadata(&agents).unwrap().mode() & 0o777, 0o755);
+        // SAFETY: geteuid is thread-safe and infallible.
+        assert_eq!(std::fs::metadata(&agents).unwrap().uid(), unsafe {
+            libc::geteuid()
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mountinfo_blocks_nested_and_bind_mounts() {
+        use super::has_nested_mount;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("agents/id");
+        std::fs::create_dir_all(&dir).unwrap();
+        let info = format!(
+            "1 2 0:1 / {} rw - ext4 /dev/sda rw\n",
+            dir.join("private").display()
+        );
+        assert!(has_nested_mount(&dir, &info));
+        assert!(!has_nested_mount(
+            &dir,
+            "1 2 0:1 / /unrelated rw - ext4 /dev/sda rw"
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_mountpoints_match_only_the_workspace_subtree() {
+        use super::macos_has_nested_mount;
+        use std::path::PathBuf;
+        let dir = PathBuf::from("/private/var/tmp/agents/id");
+        assert!(macos_has_nested_mount(
+            &dir,
+            &[dir.join("mounted"), PathBuf::from("/Volumes/unrelated")]
+        ));
+        assert!(macos_has_nested_mount(&dir, std::slice::from_ref(&dir)));
+        assert!(!macos_has_nested_mount(
+            &dir,
+            &[PathBuf::from("/private/var/tmp/agents/id-other")]
+        ));
     }
 
     #[cfg(unix)]

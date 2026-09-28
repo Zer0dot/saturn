@@ -19,6 +19,11 @@ pub struct TerminateOutcome {
     /// True if this call transitioned the agent to Terminated. False if the
     /// agent was already terminated (in which case no events are emitted).
     pub transitioned: bool,
+    /// True if the isolated workspace is absent (or isolation is disabled).
+    /// False means cleanup failed and can be retried.
+    pub workspace_cleaned: bool,
+    /// True when this call actually removed a residual private directory.
+    pub workspace_removed: bool,
     /// Callbacks this agent was obliged to fulfill; each was marked failed
     /// with reason `responder_terminated`.
     pub obligations_failed: usize,
@@ -160,16 +165,64 @@ pub(crate) async fn fail_outgoing_asks_and_emit(
     Ok(failed.len())
 }
 
-async fn cleanup_workspace_and_emit_terminated(
-    events_tx: &broadcast::Sender<SystemEvent>,
+async fn cleanup_workspace(
+    pool: &SqlitePool,
     workspace: &WorkspaceConfig,
     agent_id: &str,
-    reason: &str,
-) {
-    // Emit before the workspace-cleanup await: a racing `tokio::select!` can
-    // drop this future there, and these are the only SSE signals of
-    // termination (`transition_agent_status` never broadcasts) — skipping
-    // them strands persistent-agent UIs on "executing" forever.
+) -> (bool, bool) {
+    if !workspace.enabled {
+        return (true, false);
+    }
+    let _guard = crate::workspace::lock_agent_workspace(agent_id).await;
+    cleanup_workspace_locked(pool, workspace, agent_id).await
+}
+
+async fn cleanup_workspace_locked(
+    pool: &SqlitePool,
+    workspace: &WorkspaceConfig,
+    agent_id: &str,
+) -> (bool, bool) {
+    if !workspace.enabled {
+        return (true, false);
+    }
+    match db::get_agent(pool, agent_id).await {
+        Ok(Some(agent)) if agent.status == AgentStatus::Terminated => {}
+        Ok(_) => return (false, false), // A concurrent restore now owns this workspace.
+        Err(e) => {
+            warn!(agent_id, error = %e, "workspace cleanup: status query failed; retry required");
+            return (false, false);
+        }
+    }
+    let dir = std::path::PathBuf::from(&workspace.root)
+        .join("agents")
+        .join(agent_id);
+    let id = agent_id.to_owned();
+    match tokio::task::spawn_blocking(move || {
+        match std::fs::symlink_metadata(&dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (true, false),
+            Err(e) => {
+                warn!(agent_id = %id, error = %e, "workspace cleanup: metadata failed; retry required");
+                return (false, false);
+            }
+            Ok(_) => {}
+        }
+        let removed = crate::workspace::remove_agent_dir(&dir, &id);
+        if !removed {
+            warn!(agent_id = %id, "workspace cleanup incomplete; retry required");
+        }
+        (removed, removed)
+    })
+    .await
+    {
+        Ok(cleaned) => cleaned,
+        Err(e) => {
+            warn!(agent_id, error = %e, "workspace cleanup: task failed; retry required");
+            (false, false)
+        }
+    }
+}
+
+fn emit_terminated(events_tx: &broadcast::Sender<SystemEvent>, agent_id: &str, reason: &str) {
     events::emit(
         events_tx,
         SystemEvent::AgentStatusChanged {
@@ -177,7 +230,6 @@ async fn cleanup_workspace_and_emit_terminated(
             status: AgentStatus::Terminated.as_str().to_string(),
         },
     );
-
     events::emit(
         events_tx,
         SystemEvent::AgentTerminated {
@@ -185,20 +237,6 @@ async fn cleanup_workspace_and_emit_terminated(
             reason: reason.to_string(),
         },
     );
-
-    if workspace.enabled {
-        let agent_dir = std::path::PathBuf::from(&workspace.root)
-            .join("agents")
-            .join(agent_id);
-        // spawn_blocking, not async fs: terminate signals this agent's own
-        // interrupt above, so inside that agent's tool call the executor's
-        // select! drops this future — a blocking task still runs to completion.
-        let id = agent_id.to_string();
-        let _ = tokio::task::spawn_blocking(move || {
-            crate::workspace::remove_agent_dir(&agent_dir, &id)
-        })
-        .await;
-    }
 }
 
 /// Terminate an agent. Always signals `InterruptCause::Terminated` on the
@@ -229,28 +267,78 @@ pub async fn terminate(
             .await
             .unwrap_or(0);
 
+    // Restore's cleanup and CAS must not overtake the terminal DB transition.
+    let workspace_guard = crate::workspace::lock_agent_workspace(agent_id).await;
     // A forced terminate must succeed from any non-terminated status (idle,
     // executing, or errored), so it isn't pinned to a specific `from`.
     let transitioned = db::force_terminate_agent(pool, agent_id).await?;
 
-    if !transitioned {
-        return Ok(TerminateOutcome {
-            transitioned: false,
-            obligations_failed,
-            user_callbacks_failed,
-            outgoing_asks_failed,
-        });
+    if transitioned {
+        emit_terminated(events_tx, agent_id, reason);
     }
-
-    crate::interrupt::signal(interrupt_map, agent_id, InterruptCause::Terminated);
-    cleanup_workspace_and_emit_terminated(events_tx, workspace, agent_id, reason).await;
+    let pool = pool.clone();
+    let workspace = workspace.clone();
+    let id = agent_id.to_owned();
+    let (signal_done, signal_gate) = tokio::sync::oneshot::channel::<()>();
+    // The owned task survives self-interruption and holds restore off until
+    // the terminal signal fires; sender drop also releases it on cancellation.
+    let cleanup = tokio::spawn(async move {
+        let _guard = workspace_guard;
+        let _ = signal_gate.await;
+        cleanup_workspace_locked(&pool, &workspace, &id).await
+    });
+    if transitioned {
+        crate::interrupt::signal(interrupt_map, agent_id, InterruptCause::Terminated);
+    }
+    let _ = signal_done.send(());
+    let (workspace_cleaned, workspace_removed) = match cleanup.await {
+        Ok(cleaned) => cleaned,
+        Err(e) => {
+            warn!(agent_id, error = %e, "workspace cleanup: task failed; retry required");
+            (false, false)
+        }
+    };
 
     Ok(TerminateOutcome {
-        transitioned: true,
+        transitioned,
+        workspace_cleaned,
+        workspace_removed,
         obligations_failed,
         user_callbacks_failed,
         outgoing_asks_failed,
     })
+}
+
+/// Retries cleanup for terminated rows without touching unknown or live ids.
+/// The boot-only orphan sweep handles directories absent from the database.
+pub async fn retry_terminated_workspaces(
+    pool: &SqlitePool,
+    workspace: &WorkspaceConfig,
+) -> Result<usize, sqlx::Error> {
+    if !workspace.enabled {
+        return Ok(0);
+    }
+    let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM agents WHERE status = 'terminated'")
+        .fetch_all(pool)
+        .await?;
+    let mut retried = 0;
+    for id in ids {
+        let dir = std::path::PathBuf::from(&workspace.root)
+            .join("agents")
+            .join(&id);
+        match std::fs::symlink_metadata(&dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                warn!(agent_id = %id, error = %e, "workspace cleanup retry: metadata failed");
+                continue;
+            }
+            Ok(_) => {}
+        }
+        if cleanup_workspace(pool, workspace, &id).await.1 {
+            retried += 1;
+        }
+    }
+    Ok(retried)
 }
 
 /// Boot-time reap of ephemeral forks whose spawn-callback auto-termination

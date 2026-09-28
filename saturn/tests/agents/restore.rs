@@ -368,3 +368,75 @@ async fn restore_rejects_when_agent_cap_reached() {
     let row = db::get_agent(&pool, &dead.id).await.unwrap().unwrap();
     assert_eq!(row.status, AgentStatus::Terminated);
 }
+
+#[tokio::test]
+async fn restore_clears_leftover_private_files_before_reopening_workspace() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mut cfg = crate::common::test_config();
+    cfg.workspace.enabled = true;
+    cfg.workspace.root = tmp.path().display().to_string();
+    let (app, pool) = crate::common::test_app_with_config(cfg).await;
+    let cookie = crate::common::make_test_cookie(&app, "workspace_restore")
+        .await
+        .unwrap();
+    let agent = crate::common::create_test_agent(&pool, "private-restore", None).await;
+    let dir = tmp.path().join("agents").join(&agent.id);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("private-before-death"), "old secret").unwrap();
+    db::force_terminate_agent(&pool, &agent.id).await.unwrap();
+
+    let resp = app
+        .clone()
+        .oneshot(restore_req(&agent.id, &cookie))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(!dir.join("private-before-death").exists());
+    assert!(dir.is_dir());
+    std::fs::write(dir.join("new-session"), "usable").unwrap();
+    assert_eq!(
+        db::get_agent(&pool, &agent.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentStatus::Idle
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn restore_refuses_stale_symlink_instead_of_exposing_external_data() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mut cfg = crate::common::test_config();
+    cfg.workspace.enabled = true;
+    cfg.workspace.root = tmp.path().display().to_string();
+    let (app, pool) = crate::common::test_app_with_config(cfg).await;
+    let cookie = crate::common::make_test_cookie(&app, "symlink_restore")
+        .await
+        .unwrap();
+    let agent = crate::common::create_test_agent(&pool, "symlink-restore", None).await;
+    let dir = tmp.path().join("agents").join(&agent.id);
+    let outside = tmp.path().join("other-data");
+    std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("retained"), "safe").unwrap();
+    std::os::unix::fs::symlink(&outside, &dir).unwrap();
+    db::force_terminate_agent(&pool, &agent.id).await.unwrap();
+
+    let resp = app
+        .clone()
+        .oneshot(restore_req(&agent.id, &cookie))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        db::get_agent(&pool, &agent.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentStatus::Terminated
+    );
+    assert!(outside.join("retained").exists());
+}

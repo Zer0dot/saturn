@@ -443,12 +443,37 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
             .default_model,
     );
 
+    let mut next_workspace_retry = std::time::Instant::now();
+    let mut workspace_retry_task: Option<tokio::task::JoinHandle<()>> = None;
     loop {
         // Pause gate: skip every per-tick step; executing turns finish
         // naturally. In-memory only (no restart persistence).
         if dispatcher_control.lock().unwrap().paused {
             sleep(poll_interval).await;
             continue;
+        }
+
+        if workspace_retry_task
+            .as_ref()
+            .is_some_and(|task| task.is_finished())
+        {
+            if let Some(task) = workspace_retry_task.take() {
+                if let Err(e) = task.await {
+                    warn!(error = %e, "workspace cleanup retry task failed");
+                }
+            }
+        }
+        if std::time::Instant::now() >= next_workspace_retry && workspace_retry_task.is_none() {
+            next_workspace_retry = std::time::Instant::now() + Duration::from_secs(60);
+            let pool = pool.clone();
+            let workspace = config.workspace.clone();
+            workspace_retry_task = Some(tokio::spawn(async move {
+                if let Err(e) =
+                    crate::lifecycle::retry_terminated_workspaces(&pool, &workspace).await
+                {
+                    warn!(error = %e, "workspace cleanup retry scan failed");
+                }
+            }));
         }
 
         // Fire schedules before the ready scan that picks up their messages.
@@ -680,10 +705,14 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
                     .join("agents")
                     .join(&agent.id);
                 if !dir.exists() {
-                    if let Err(e) = crate::workspace::ensure_agent_owned_dir(
+                    if let Err(e) = crate::workspace::ensure_live_agent_dir(
+                        &pool,
                         &dir,
+                        &agent.id,
                         config.tools.bash.user.as_deref(),
-                    ) {
+                    )
+                    .await
+                    {
                         warn!("Failed to create workspace for {}: {}", agent.id, e);
                     }
                 }

@@ -378,19 +378,15 @@ pub(super) async fn write_and_track(
     contents: &str,
     create_parents: bool,
 ) -> Result<String, ToolResult> {
-    let fs_user = ctx.config.bash.user.clone();
-    let write_path = path.to_path_buf();
-    let content_owned = contents.to_string();
-    let write_res = with_agent_fs(fs_user.as_deref(), move || {
-        if create_parents {
-            if let Some(parent) = write_path.parent() {
-                if !parent.exists() {
-                    std::fs::create_dir_all(parent)?;
-                }
-            }
-        }
-        std::fs::write(&write_path, content_owned.as_bytes())
-    })
+    let write_res = write_with_lifecycle_guard(
+        ctx.pool,
+        ctx.agent_id,
+        ctx.workspace.enabled,
+        ctx.config.bash.user.clone(),
+        path.to_path_buf(),
+        contents.to_string(),
+        create_parents,
+    )
     .await;
     match write_res {
         Ok(Ok(())) => {}
@@ -422,10 +418,193 @@ pub(super) async fn write_and_track(
     Ok(new_hash)
 }
 
+async fn write_with_lifecycle_guard(
+    pool: &sqlx::SqlitePool,
+    agent_id: &str,
+    workspace_enabled: bool,
+    fs_user: Option<String>,
+    write_path: std::path::PathBuf,
+    contents: String,
+    create_parents: bool,
+) -> Result<std::io::Result<()>, String> {
+    let pool = pool.clone();
+    let agent_id = agent_id.to_string();
+    // A cancelled tool future must not release the guard while fs I/O runs.
+    tokio::spawn(async move {
+        let _guard = if workspace_enabled {
+            Some(crate::workspace::lock_agent_workspace(&agent_id).await)
+        } else {
+            None
+        };
+        if workspace_enabled {
+            match db::get_agent(&pool, &agent_id).await {
+                Ok(Some(agent)) if agent.status != db::AgentStatus::Terminated => {}
+                Ok(_) => return Err("agent terminated before file write".to_string()),
+                Err(e) => return Err(format!("could not check agent status: {e}")),
+            }
+        }
+        with_agent_fs(fs_user.as_deref(), move || {
+            if create_parents {
+                if let Some(parent) = write_path.parent() {
+                    if !parent.exists() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                }
+            }
+            std::fs::write(&write_path, contents.as_bytes())
+        })
+        .await
+    })
+    .await
+    .map_err(|e| format!("write task join error: {e}"))?
+}
+
 #[cfg(test)]
 mod tests {
-    use super::resolve_path_from;
+    use super::{resolve_path_from, write_with_lifecycle_guard};
+    use crate::db;
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
     use std::path::{Path, PathBuf};
+
+    async fn test_agent() -> (tempfile::TempDir, sqlx::SqlitePool, db::Agent) {
+        let db_dir = tempfile::TempDir::new().unwrap();
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(db_dir.path().join("test.db"))
+                    .create_if_missing(true)
+                    .foreign_keys(true),
+            )
+            .await
+            .unwrap();
+        db::run_migrations(&pool).await.unwrap();
+        let agent = db::create_agent(
+            &pool,
+            "file-writer",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        (db_dir, pool, agent)
+    }
+
+    #[tokio::test]
+    async fn terminated_agent_write_does_not_recreate_private_directory() {
+        let (_db_dir, pool, agent) = test_agent().await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let file = tmp.path().join("agents").join(&agent.id).join("new.txt");
+        db::force_terminate_agent(&pool, &agent.id).await.unwrap();
+        let result = write_with_lifecycle_guard(
+            &pool,
+            &agent.id,
+            true,
+            None,
+            file.clone(),
+            "late write".into(),
+            true,
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(!file.parent().unwrap().exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_file_tool_finishes_mutation_before_termination_cleanup() {
+        use std::io::Read;
+        let (_db_dir, pool, agent) = test_agent().await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("agents").join(&agent.id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("blocked-write");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let read_fifo = fifo.clone();
+        let reader = std::thread::spawn(move || {
+            let mut file = std::fs::File::open(read_fifo).unwrap();
+            ready_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).unwrap();
+            bytes.len()
+        });
+        let pool2 = pool.clone();
+        let id = agent.id.clone();
+        let writer = tokio::spawn(async move {
+            write_with_lifecycle_guard(
+                &pool2,
+                &id,
+                true,
+                None,
+                fifo,
+                "x".repeat(2 * 1024 * 1024),
+                false,
+            )
+            .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), ready_rx)
+            .await
+            .expect("writer reached the blocking FIFO")
+            .unwrap();
+        writer.abort();
+        let _ = writer.await;
+        let ws = crate::config::WorkspaceConfig {
+            enabled: true,
+            root: tmp.path().display().to_string(),
+            ..Default::default()
+        };
+        let (events, _) = tokio::sync::broadcast::channel(16);
+        let pool2 = pool.clone();
+        let id = agent.id.clone();
+        let termination = tokio::spawn(async move {
+            crate::lifecycle::terminate(
+                &pool2,
+                &events,
+                &ws,
+                &crate::InterruptMap::default(),
+                &id,
+                "test",
+            )
+            .await
+            .unwrap()
+        });
+        let premature = tokio::time::timeout(std::time::Duration::from_millis(150), async {
+            loop {
+                if db::get_agent(&pool, &agent.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status
+                    == db::AgentStatus::Terminated
+                {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(
+            premature.is_err(),
+            "a cancelled write released the cleanup gate"
+        );
+        release_tx.send(()).unwrap();
+        assert_eq!(reader.join().unwrap(), 2 * 1024 * 1024);
+        let outcome = termination.await.unwrap();
+        assert!(outcome.transitioned && outcome.workspace_cleaned);
+        assert!(!dir.exists());
+    }
 
     #[test]
     fn absolute_path_passes_through() {
