@@ -69,6 +69,108 @@ fn entry<'a>(models: &'a [serde_json::Value], id: &str) -> &'a serde_json::Value
 }
 
 #[tokio::test]
+async fn future_discovered_family_has_picker_hint_without_exposing_operator_alias() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [
+                {"id":"claude-opus-11-3","display_name":"Future Opus"},
+                {"id":"claude-opus-11-3-text","display_name":"Text Variant"},
+            ], "has_more":false, "last_id":"claude-opus-11-3-text"
+        })))
+        .mount(&server)
+        .await;
+    let discovered = saturn::model_discovery::fetch_anthropic_models(&server.uri(), "fake-key")
+        .await
+        .unwrap();
+    let mut cfg = crate::common::test_config();
+    cfg.models.insert(
+        "future-opus".into(),
+        ModelConfig {
+            adapter: "anthropic".into(),
+            model_name: "claude-opus-9-1".into(),
+            endpoint: Some(server.uri()),
+            api_key_env: Some("FAKE_LOCAL_KEY".into()),
+            byok_provider: None,
+        },
+    );
+    let resolved = cfg.resolve_model("future-opus");
+    assert_eq!(resolved, "anthropic::claude-opus-9-1");
+    assert!(saturn::media_capabilities::supports_native(
+        &resolved,
+        "application/pdf"
+    ));
+    let (app, state) = crate::common::test_app_with_config_and_state(cfg).await;
+    *state.discovered_models.write().unwrap() = discovered;
+    state
+        .provider_keys
+        .write()
+        .unwrap()
+        .set(ProviderName::Anthropic, "fake-key".into());
+    let cookie = crate::common::make_test_cookie(&app, "future-opus-picker")
+        .await
+        .unwrap();
+    let created = post(
+        app.clone(),
+        "/api/v1/agents",
+        &cookie,
+        serde_json::json!({"title":"Configured future Opus","model":"future-opus"}),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let body = crate::common::body_json(get(app, GET_MODELS, &cookie).await).await;
+    let rows = body["models"].as_array().unwrap();
+    let row = |id: &str| rows.iter().find(|m| m["id"] == id).unwrap();
+    let future = row("claude-opus-11-3");
+    assert_eq!(future["source"], "discovered");
+    assert_eq!(future["dispatchable"], true);
+    assert_eq!(future["supports_images"], true);
+    assert_eq!(row("claude-opus-11-3-text")["supports_images"], false);
+    assert!(!rows.iter().any(|m| m["id"] == "future-opus"));
+}
+
+#[tokio::test]
+async fn configured_constellation_alias_uses_responses_wire_without_picker_alias() {
+    let mut cfg = crate::common::test_config();
+    cfg.models.insert(
+        "future-sol".into(),
+        ModelConfig {
+            adapter: "openai_resp".into(),
+            model_name: "gpt-6-sol".into(),
+            endpoint: Some("http://127.0.0.1:1/".into()),
+            api_key_env: Some("FAKE_LOCAL_KEY".into()),
+            byok_provider: None,
+        },
+    );
+    let resolved = cfg.resolve_model("future-sol");
+    assert_eq!(resolved, "openai_resp::gpt-6-sol");
+    assert!(saturn::media_capabilities::supports_native(
+        &resolved,
+        "application/pdf"
+    ));
+    let (app, _state) = crate::common::test_app_with_config_and_state(cfg).await;
+    let cookie = crate::common::make_test_cookie(&app, "future-sol-picker")
+        .await
+        .unwrap();
+    let created = post(
+        app.clone(),
+        "/api/v1/agents",
+        &cookie,
+        serde_json::json!({"title":"Configured future Sol","model":"future-sol"}),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let body = crate::common::body_json(get(app, GET_MODELS, &cookie).await).await;
+    assert!(!body["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["id"] == "future-sol"));
+}
+
+#[tokio::test]
 async fn get_models_lists_builtins_with_dispatchable_false_when_no_keys() {
     let (app, _pool, cookie) = crate::common::test_app_authed().await;
     let resp = get(app, GET_MODELS, &cookie).await;
@@ -205,6 +307,7 @@ async fn get_models_reports_supports_images_per_model() {
     assert_eq!(entry(models, "deepseek-v4-pro")["supports_images"], false);
     assert_eq!(entry(models, "claude-opus-4-8")["supports_images"], true);
     assert_eq!(entry(models, "kimi-k3")["supports_images"], true);
+    assert_eq!(entry(models, "gemini-3.7-flash")["supports_images"], true);
 }
 
 #[tokio::test]

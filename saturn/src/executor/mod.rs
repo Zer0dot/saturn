@@ -2,11 +2,14 @@
 //! with tool loop → persist history → mark processed.
 
 mod cleanup;
+mod gif;
 pub mod llm_retry;
 mod message_builder;
+mod png;
 mod prompt;
 mod setup;
 mod streaming;
+mod webp;
 use streaming::TurnEnd;
 mod utilities;
 

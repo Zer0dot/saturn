@@ -1000,6 +1000,76 @@ async fn graph_ignores_user_facing_callbacks() {
 }
 
 #[tokio::test]
+async fn arbitrary_upload_types_remain_downloadable_without_private_path_access() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.uploads.dir = dir.path().join("uploads").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&config.uploads.dir).unwrap();
+    let (app, _pool) = test_app_with_config(config).await;
+    let cookie = make_test_cookie(&app, "file_tester").await.unwrap();
+    for (name, data, mime) in [
+        ("score.mid", b"MThd\0\0\xffMTrk".as_slice(), "audio/mid"),
+        (
+            "mystery.zzzx",
+            b"unknown\0\xffbytes".as_slice(),
+            "application/octet-stream",
+        ),
+    ] {
+        let boundary = "saturn-file-boundary";
+        let mut payload = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+        ).into_bytes();
+        payload.extend_from_slice(data);
+        payload.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/files")
+            .header("cookie", &cookie)
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(Body::from(payload))
+            .unwrap();
+        let resp = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED, "{name}");
+        let json = body_json(resp).await;
+        assert_eq!(json["mime_type"], mime, "{name}");
+        let filename = std::path::Path::new(json["path"].as_str().unwrap())
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let uri = format!("/api/v1/files/{filename}");
+        assert_eq!(
+            app.clone()
+                .oneshot(get_req(&uri, ""))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let resp = app.clone().oneshot(get_req(&uri, &cookie)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["content-type"], mime);
+        assert_eq!(resp.headers()["cache-control"], "private, max-age=86400");
+        assert_eq!(resp.headers()["content-disposition"], "attachment");
+        assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
+        assert_eq!(
+            &resp.into_body().collect().await.unwrap().to_bytes()[..],
+            data
+        );
+    }
+    assert_ne!(
+        app.oneshot(get_req("/api/v1/files/../saturn.db", &cookie))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
 async fn serve_file_success() {
     let dir = tempfile::tempdir().unwrap();
     let file_path = dir.path().join("test.png");

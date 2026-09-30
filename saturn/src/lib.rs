@@ -16,6 +16,7 @@ pub mod github_reconcile;
 pub mod interrupt;
 pub mod lifecycle;
 pub mod mcp;
+pub mod media_capabilities;
 pub mod model_discovery;
 pub mod provider_keys;
 pub mod scheduler;

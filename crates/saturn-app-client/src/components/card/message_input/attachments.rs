@@ -10,24 +10,19 @@ pub(super) fn is_image_mime(mime: &str) -> bool {
     )
 }
 
-/// What a text-only model can't do with the draft's attachments, as a verb
-/// phrase; `None` when it carries no media. Mirrors the runtime's media test
-/// (any `image/`|`audio/` binary part) — except SVG, which uploads as text
-/// and so never becomes a binary part.
+/// Media names for a route that uses file references instead of native parts.
 pub(super) fn unviewable_media_phrase(files: &[PendingFile]) -> Option<&'static str> {
-    let has_image = files
-        .iter()
-        .any(|f| f.mime_type.starts_with("image/") && f.mime_type != "image/svg+xml");
+    let has_image = files.iter().any(|f| f.mime_type.starts_with("image/"));
     let has_audio = files.iter().any(|f| f.mime_type.starts_with("audio/"));
     match (has_image, has_audio) {
-        (true, true) => Some("see images or hear audio"),
-        (true, false) => Some("see images"),
-        (false, true) => Some("hear audio"),
+        (true, true) => Some("images and audio"),
+        (true, false) => Some("images"),
+        (false, true) => Some("audio"),
         (false, false) => None,
     }
 }
 
-/// Composer notice when the agent's model can't ingest attached media.
+/// Composer notice when Saturn routes attached media through file references.
 /// `agent_model` is the node's override; `None` resolves to the default tier.
 pub(super) fn media_warning(
     files: &[PendingFile],
@@ -36,14 +31,22 @@ pub(super) fn media_warning(
     registry: &ModelsState,
 ) -> Option<String> {
     let model_id = tiers.effective_model(agent_model);
-    // Empty while the tier settings load; a miss reads as capable, so silent.
-    if model_id.is_empty() || registry.supports_images(&model_id) {
+    // An unknown model reads as image-capable; SVG still uses a file path.
+    if model_id.is_empty() {
         return None;
     }
-    let phrase = unviewable_media_phrase(files)?;
+    let media = if registry.supports_images(&model_id) {
+        if files.iter().any(|f| f.mime_type == "image/svg+xml") {
+            "SVG images"
+        } else {
+            return None;
+        }
+    } else {
+        unviewable_media_phrase(files)?
+    };
     let label = registry.label_for(&model_id).unwrap_or(model_id);
     Some(format!(
-        "{label} can't {phrase} — it receives the file path instead."
+        "For {label}, Saturn sends attached {media} as file paths instead of native media."
     ))
 }
 
@@ -137,11 +140,11 @@ mod tests {
     #[test]
     fn media_phrase_covers_images_audio_and_both() {
         let p = |mime: &str| unviewable_media_phrase(&[file(mime)]);
-        assert_eq!(p("image/png"), Some("see images"));
-        assert_eq!(p("audio/wav"), Some("hear audio"));
+        assert_eq!(p("image/png"), Some("images"));
+        assert_eq!(p("audio/wav"), Some("audio"));
         assert_eq!(
             unviewable_media_phrase(&[file("image/png"), file("audio/wav")]),
-            Some("see images or hear audio")
+            Some("images and audio")
         );
     }
 
@@ -153,12 +156,11 @@ mod tests {
     }
 
     #[test]
-    fn media_phrase_covers_every_image_type_but_svg() {
-        // Uploaded SVG is text server-side, so it never degrades — no warning.
+    fn media_phrase_covers_svg_and_other_images() {
         let p = |mime: &str| unviewable_media_phrase(&[file(mime)]);
-        assert_eq!(p("image/svg+xml"), None);
-        assert_eq!(p("image/heic"), Some("see images"));
-        assert_eq!(p("image/tiff"), Some("see images"));
+        assert_eq!(p("image/svg+xml"), Some("images"));
+        assert_eq!(p("image/heic"), Some("images"));
+        assert_eq!(p("image/tiff"), Some("images"));
     }
 
     fn registry() -> ModelsState {
@@ -207,6 +209,32 @@ mod tests {
     }
 
     #[test]
+    fn svg_reference_warning_and_model_probe_apply_to_image_capable_models() {
+        let svg = [file("image/svg+xml")];
+        assert!(needs_model_probe(&svg, "agent-1", false, false));
+        assert!(!needs_model_probe(&svg, "agent-1", false, true));
+        assert_eq!(
+            media_warning(&svg, Some("claude-opus-4-8"), &tiers("claude-opus-4-8"), &registry())
+                .as_deref(),
+            Some("For Claude Opus 4.8, Saturn sends attached SVG images as file paths instead of native media.")
+        );
+        assert_eq!(
+            media_warning(&svg, Some("my-alias"), &tiers("claude-opus-4-8"), &registry())
+                .as_deref(),
+            Some("For my-alias, Saturn sends attached SVG images as file paths instead of native media.")
+        );
+        assert_eq!(
+            media_warning(
+                &[file("image/png")],
+                Some("claude-opus-4-8"),
+                &tiers("claude-opus-4-8"),
+                &registry()
+            ),
+            None
+        );
+    }
+
+    #[test]
     fn media_warning_names_the_agents_own_image_blind_model() {
         let warning = media_warning(
             &[file("image/png")],
@@ -216,8 +244,30 @@ mod tests {
         );
         assert_eq!(
             warning.as_deref(),
-            Some("DeepSeek V4 Flash can't see images — it receives the file path instead.")
+            Some("For DeepSeek V4 Flash, Saturn sends attached images as file paths instead of native media.")
         );
+    }
+
+    #[test]
+    fn unverified_custom_model_warning_describes_route_not_inability() {
+        let json = r#"{"models":[{"id":"openai::glm-5.1",
+            "genai_name":"openai::glm-5.1","provider":"custom",
+            "label":"Gateway Model","dispatchable":true,"supports_images":false}]}"#;
+        let models = ModelsState {
+            models: serde_json::from_str::<crate::models::ModelsResponse>(json)
+                .unwrap()
+                .models,
+            loaded: true,
+        };
+        let warning = media_warning(
+            &[file("image/png")],
+            Some("openai::glm-5.1"),
+            &tiers("openai::glm-5.1"),
+            &models,
+        )
+        .unwrap();
+        assert_eq!(warning, "For Gateway Model, Saturn sends attached images as file paths instead of native media.");
+        assert!(!warning.contains("can't see"));
     }
 
     #[test]
@@ -226,7 +276,7 @@ mod tests {
         let blind = tiers("deepseek-v4-flash");
         assert_eq!(
             media_warning(&png, None, &blind, &registry()).as_deref(),
-            Some("DeepSeek V4 Flash can't see images — it receives the file path instead.")
+            Some("For DeepSeek V4 Flash, Saturn sends attached images as file paths instead of native media.")
         );
         // An override onto a capable model outranks an image-blind tier.
         assert_eq!(
@@ -246,7 +296,7 @@ mod tests {
         );
         assert_eq!(
             warning.as_deref(),
-            Some("DeepSeek V4 Flash can't hear audio — it receives the file path instead.")
+            Some("For DeepSeek V4 Flash, Saturn sends attached audio as file paths instead of native media.")
         );
     }
 

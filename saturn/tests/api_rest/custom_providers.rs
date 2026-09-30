@@ -371,12 +371,30 @@ fn resolve_byok_auth_uses_custom_resolved_key_over_adapter_slot() {
 }
 
 #[tokio::test]
-async fn get_models_marks_custom_deepseek_rows_image_blind() {
-    // Custom providers are OpenAI-wire, so a DeepSeek model lands as
-    // `openai::deepseek-chat` — the row must still report supports_images false.
+async fn get_models_follows_known_model_and_declared_wire() {
+    // A known image model can use its declared wire format; names that
+    // belong to other adapters or unknown models do not inherit media.
     let (app, _pool, cookie) = crate::common::test_app_authed().await;
     let pid = create_provider(&app, &cookie, "Gateway", "sk-a").await;
-    for model_id in ["deepseek-chat", "glm-5.1"] {
+    for model_id in [
+        "deepseek-chat",
+        "glm-5.1",
+        "gemini-2.5-pro",
+        "claude-opus-9-1",
+        "gpt-4o",
+        "gpt-4o-2024-08-06",
+        "gpt-4o-2027-01-01",
+        "gpt-4o-search-2027-01-01",
+        "gpt-4o-mini",
+        "gpt-4o-transcribe",
+        "gpt-4o-mini-transcribe",
+        "gpt-4o-mini-tts",
+        "gpt-4o-mini-tts-2025-12-15",
+        "gpt-6-sol",
+        "gpt-6-terra",
+        "gpt-6-luna",
+        "gpt-6-astra",
+    ] {
         let resp = post(
             app.clone(),
             &format!("{PROVIDERS}/{pid}/models"),
@@ -387,6 +405,83 @@ async fn get_models_marks_custom_deepseek_rows_image_blind() {
         assert_eq!(resp.status(), StatusCode::CREATED);
     }
 
+    for (wire, model_id) in [
+        ("gemini", "gemini-2.5-pro"),
+        ("anthropic", "claude-opus-4-8"),
+        ("openai_resp", "gpt-4o"),
+        ("openai_resp", "gpt-4o-mini"),
+        ("openai_resp", "gpt-4o-transcribe"),
+        ("openai_resp", "gpt-4o-mini-transcribe"),
+        ("openai_resp", "gpt-4o-mini-tts"),
+        ("openai_resp", "gpt-4o-mini-tts-2025-12-15"),
+        ("openai_resp", "gpt-6-sol"),
+        ("openai_resp", "gpt-7.2-sol"),
+        ("openai_resp", "gpt-6-terra"),
+        ("openai_resp", "gpt-7.2-terra"),
+        ("openai_resp", "gpt-6-luna"),
+        ("openai_resp", "gpt-7.2-luna"),
+        ("openai_resp", "gpt-6-astra"),
+        ("openai_resp", "gpt-7.2-astra"),
+        ("openai_resp", "gpt-6-solar"),
+        ("anthropic", "claude-opus-9-1"),
+        ("anthropic", "claude-opus-9-1-text"),
+        ("gemini", "gemini-2.8-pro"),
+        ("gemini", "gemini-2.8-pro-text"),
+        ("gemini", "gemini-2.10-flash"),
+        ("gemini", "gemini-2.5-preview-flash"),
+    ] {
+        let resp = post(
+            app.clone(),
+            PROVIDERS,
+            &cookie,
+            serde_json::json!({
+                "display_name": format!("{wire} gateway"),
+                "wire_protocol": wire,
+                "base_url": "https://1.1.1.1/v1/",
+                "api_key": "sk-test"
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let provider = crate::common::body_json(resp).await["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let model = post(
+            app.clone(),
+            &format!("{PROVIDERS}/{provider}/models"),
+            &cookie,
+            serde_json::json!({"model_id":model_id,"display_label":model_id}),
+        )
+        .await;
+        assert_eq!(model.status(), StatusCode::CREATED);
+    }
+
+    let long_id = format!("claude-opus-{}", "9".repeat(513 - "claude-opus-".len()));
+    let response = post(
+        app.clone(),
+        PROVIDERS,
+        &cookie,
+        serde_json::json!({
+            "display_name":"Long model gateway", "wire_protocol":"anthropic",
+            "base_url":"https://1.1.1.1/v1/", "api_key":"sk-test"
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let long_provider = crate::common::body_json(response).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let model = post(
+        app.clone(),
+        &format!("{PROVIDERS}/{long_provider}/models"),
+        &cookie,
+        serde_json::json!({"model_id":long_id,"display_label":"Long Opus"}),
+    )
+    .await;
+    assert_eq!(model.status(), StatusCode::CREATED);
+
     let body = crate::common::body_json(get(app, "/api/v1/models", &cookie).await).await;
     let models = body["models"].as_array().unwrap();
     let row = |genai: &str| {
@@ -396,8 +491,63 @@ async fn get_models_marks_custom_deepseek_rows_image_blind() {
             .unwrap_or_else(|| panic!("{genai} present"))
             .clone()
     };
+    assert_eq!(
+        row(&format!("anthropic::{long_id}"))["supports_images"],
+        false
+    );
     assert_eq!(row("openai::deepseek-chat")["supports_images"], false);
-    assert_eq!(row("openai::glm-5.1")["supports_images"], true);
+    assert_eq!(row("openai::glm-5.1")["supports_images"], false);
+    assert_eq!(row("openai::gemini-2.5-pro")["supports_images"], false);
+    assert_eq!(row("openai::claude-opus-9-1")["supports_images"], false);
+    assert_eq!(row("openai::gpt-4o")["supports_images"], true);
+    assert_eq!(row("openai::gpt-4o-2024-08-06")["supports_images"], true);
+    assert_eq!(row("openai::gpt-4o-2027-01-01")["supports_images"], true);
+    assert_eq!(
+        row("openai::gpt-4o-search-2027-01-01")["supports_images"],
+        false
+    );
+    for wire in ["openai", "openai_resp"] {
+        assert_eq!(
+            row(&format!("{wire}::gpt-4o-mini"))["supports_images"],
+            true
+        );
+        for variant in [
+            "gpt-4o-transcribe",
+            "gpt-4o-mini-transcribe",
+            "gpt-4o-mini-tts",
+            "gpt-4o-mini-tts-2025-12-15",
+        ] {
+            let model = format!("{wire}::{variant}");
+            assert_eq!(row(&model)["supports_images"], false, "{model}");
+        }
+    }
+    for suffix in ["sol", "terra", "luna", "astra"] {
+        for version in ["6", "7.2"] {
+            let model = format!("openai_resp::gpt-{version}-{suffix}");
+            assert_eq!(row(&model)["supports_images"], true, "{model}");
+        }
+    }
+    assert_eq!(row("openai_resp::gpt-6-solar")["supports_images"], false);
+    assert_eq!(row("openai::gpt-6-sol")["supports_images"], false);
+    assert_eq!(row("anthropic::claude-opus-9-1")["supports_images"], true);
+    assert_eq!(
+        row("anthropic::claude-opus-9-1-text")["supports_images"],
+        false
+    );
+    assert_eq!(row("gemini::gemini-2.8-pro")["supports_images"], true);
+    assert_eq!(row("gemini::gemini-2.8-pro-text")["supports_images"], false);
+    assert_eq!(row("gemini::gemini-2.10-flash")["supports_images"], true);
+    assert_eq!(
+        row("gemini::gemini-2.5-preview-flash")["supports_images"],
+        false
+    );
+    for model in [
+        "gemini::gemini-2.5-pro",
+        "anthropic::claude-opus-4-8",
+        "openai_resp::gpt-4o",
+    ] {
+        assert_eq!(row(model)["supports_images"], true, "{model}");
+    }
 }
 
 #[test]

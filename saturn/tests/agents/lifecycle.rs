@@ -928,27 +928,23 @@ async fn termination_status_waits_for_restore_workspace_gate() {
     })
     .await
     .expect("termination reached the transition gate");
-    // If the DB flip is outside the gate, it becomes visible while cleanup
-    // waits on the lock. Polling is bounded, not a timing-dependent sleep.
-    let premature = tokio::time::timeout(std::time::Duration::from_millis(150), async {
-        loop {
-            if db::get_agent(&pool, &agent.id)
+    // Never cancel a query: this fixture loses its sole in-memory connection.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(150);
+    loop {
+        assert_ne!(
+            db::get_agent(&pool, &agent.id)
                 .await
                 .unwrap()
                 .unwrap()
-                .status
-                == AgentStatus::Terminated
-            {
-                return;
-            }
-            tokio::task::yield_now().await;
+                .status,
+            AgentStatus::Terminated,
+            "termination DB status bypassed the restore gate"
+        );
+        if tokio::time::Instant::now() >= deadline {
+            break;
         }
-    })
-    .await;
-    assert!(
-        premature.is_err(),
-        "termination DB status bypassed the restore gate"
-    );
+        tokio::task::yield_now().await;
+    }
     assert!(!task.is_finished());
     drop(gate);
     let outcome = task.await.unwrap();

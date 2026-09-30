@@ -527,7 +527,7 @@ fn openai_model_is_agent_capable(id: &str) -> bool {
 }
 
 /// Exact aliases and dated snapshots with documented Responses tool support.
-fn openai_model_supports_responses(id: &str) -> bool {
+pub(crate) fn openai_model_supports_responses(id: &str) -> bool {
     const ALIASES: &[&str] = &[
         "gpt-5",
         "gpt-5.1",
@@ -552,7 +552,7 @@ fn openai_model_supports_responses(id: &str) -> bool {
         .any(|alias| n == *alias || is_openai_dated_snapshot(&n, alias))
 }
 
-fn is_openai_dated_snapshot(id: &str, alias: &str) -> bool {
+pub(crate) fn is_openai_dated_snapshot(id: &str, alias: &str) -> bool {
     let Some(date) = id.strip_prefix(alias).and_then(|s| s.strip_prefix('-')) else {
         return false;
     };

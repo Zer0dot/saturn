@@ -934,23 +934,22 @@ impl ExecutorContext {
             // user-role messages, so inject a fake user message. Persisted
             // to DB (history reload) but no SSE — internal plumbing only.
             let binary_msg = if !pending_binary_parts.is_empty() {
-                // History keeps the stripped placeholder; outgoing degrades
-                // binaries the model can't ingest to a path reference.
-                let (msg_stripped, outgoing) = split_binary_message(
+                // Persist the tool's real source path for later turns; the
+                // outgoing copy uses the destination model's native gate.
+                let retained = super::message_builder::tool_binary_history_references(
+                    pending_binary_parts.clone(),
+                    &self.uploads_dir,
+                    &pending_binary_src_paths,
+                );
+                let (_, outgoing) = split_binary_message(
                     pending_binary_parts,
                     self.model.as_str(),
                     &self.uploads_dir,
                     &pending_binary_paths,
                     &pending_binary_src_paths,
                 )?;
-                db::append_history_message(
-                    &self.pool,
-                    &agent.id,
-                    &msg_stripped,
-                    None,
-                    Some("self"),
-                )
-                .await?;
+                db::append_history_message(&self.pool, &agent.id, &retained, None, Some("self"))
+                    .await?;
                 Some(outgoing)
             } else {
                 None

@@ -10,7 +10,7 @@ use tracing::debug;
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum AttachmentError {
-    #[error("Anthropic cannot read attachment '{name}' ({content_type}): only images, UTF-8 text, and genuine PDF files are supported; remove this message, convert the attachment to text or PDF, resend it, then retry the agent")]
+    #[error("Anthropic cannot read attachment '{name}' ({content_type}) natively")]
     UnsupportedAnthropic { name: String, content_type: String },
     #[error("attachment '{path}' could not be read: {source}")]
     Read {
@@ -643,6 +643,39 @@ pub(super) fn split_binary_message(
     Ok((history, outgoing))
 }
 
+/// Tool-delivered binaries need their actual source path on later turns too.
+pub(super) fn tool_binary_history_references(
+    parts: Vec<ContentPart>,
+    uploads_dir: &str,
+    source_paths: &[String],
+) -> ChatMessage {
+    let mut bin_idx = 0;
+    let refs = parts.into_iter().map(|part| match part {
+        ContentPart::Binary(binary) => {
+            let source = source_paths.get(bin_idx).map(String::as_str);
+            bin_idx += 1;
+            let name = binary.name.as_deref().unwrap_or("unnamed");
+            let reference = existing_binary_path(&binary, uploads_dir, source)
+                .map(|path| {
+                    format!(
+                        "[File: {name} ({}) at {}]",
+                        binary.content_type,
+                        path.display()
+                    )
+                })
+                .unwrap_or_else(|| {
+                    format!(
+                        "[Historical attachment unavailable: {name} ({})]",
+                        binary.content_type
+                    )
+                });
+            ContentPart::Text(reference)
+        }
+        other => other,
+    });
+    ChatMessage::user(MessageContent::from_parts(refs.collect::<Vec<_>>()))
+}
+
 /// Prepare live binary parts for the selected provider before any request.
 pub(super) fn prepare_binaries_for_provider(
     parts: Vec<ContentPart>,
@@ -650,10 +683,6 @@ pub(super) fn prepare_binaries_for_provider(
     uploads_dir: &str,
     source_paths: &[String],
 ) -> Result<Vec<ContentPart>, AttachmentError> {
-    use genai::adapter::AdapterKind;
-    let adapter = AdapterKind::from_model(model).ok();
-    let images_ok = crate::config::model_supports_images(model);
-    let audio_ok = crate::config::model_supports_audio(model);
     let mut bin_idx = 0;
     parts
         .into_iter()
@@ -661,29 +690,79 @@ pub(super) fn prepare_binaries_for_provider(
             ContentPart::Binary(binary) => {
                 let source = source_paths.get(bin_idx).map(String::as_str);
                 bin_idx += 1;
-                match adapter {
-                    Some(AdapterKind::Anthropic) => {
+                if crate::media_capabilities::supports_native(model, &binary.content_type)
+                    && binary_type_matches_content(&binary, model)
+                {
+                    if matches!(
+                        genai::adapter::AdapterKind::from_model(model),
+                        Ok(genai::adapter::AdapterKind::Anthropic)
+                    ) {
                         match prepare_anthropic_binary(binary.clone()) {
-                            Ok(part) => Ok(part),
-                            Err(error) => existing_binary_reference(&binary, uploads_dir, source)
-                                .map(ContentPart::Text)
-                                .ok_or(error),
+                            Ok(part) => return Ok(part),
+                            Err(_) => {
+                                return Ok(ContentPart::Text(unsupported_binary_reference(
+                                    &binary,
+                                    uploads_dir,
+                                    source,
+                                )));
+                            }
                         }
                     }
-                    Some(AdapterKind::Gemini) if images_ok => Ok(ContentPart::Binary(binary)),
-                    _ if (binary.is_image() && images_ok) || (binary.is_audio() && audio_ok) => {
-                        Ok(ContentPart::Binary(binary))
-                    }
-                    _ => Ok(ContentPart::Text(unsupported_binary_reference(
-                        &binary,
-                        uploads_dir,
-                        source,
-                    ))),
+                    return Ok(ContentPart::Binary(binary));
                 }
+                Ok(ContentPart::Text(unsupported_binary_reference(
+                    &binary,
+                    uploads_dir,
+                    source,
+                )))
             }
             other => Ok(other),
         })
         .collect()
+}
+
+fn binary_type_matches_content(binary: &genai::chat::Binary, model: &str) -> bool {
+    use base64::Engine as _;
+    let genai::chat::BinarySource::Base64(encoded) = &binary.source else {
+        return false;
+    };
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded.as_bytes()) else {
+        return false;
+    };
+    match binary.content_type.to_ascii_lowercase().as_str() {
+        "application/pdf" => is_pdf_bytes(&bytes),
+        "image/png" => match super::png::classify(&bytes) {
+            Some(super::png::Frames::Static) => true,
+            Some(super::png::Frames::Animated) => animation_allowed(model, "image/png"),
+            None => false,
+        },
+        "image/jpeg" => bytes.starts_with(b"\xff\xd8\xff"),
+        "image/gif" => match super::gif::classify(&bytes) {
+            Some(super::gif::Frames::Static) => true,
+            Some(super::gif::Frames::Animated) => animation_allowed(model, "image/gif"),
+            None => false,
+        },
+        "image/webp" => match super::webp::classify(&bytes) {
+            Some(super::webp::Frames::Static) => true,
+            Some(super::webp::Frames::Animated) => animation_allowed(model, "image/webp"),
+            None => false,
+        },
+        "audio/mpeg" => {
+            bytes.starts_with(b"ID3")
+                || bytes
+                    .get(0..2)
+                    .is_some_and(|h| h[0] == 0xff && h[1] & 0xe0 == 0xe0)
+        }
+        "audio/wav" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE"),
+        _ => false,
+    }
+}
+
+fn animation_allowed(model: &str, mime: &str) -> bool {
+    matches!(
+        crate::media_capabilities::animation_mode(model, mime),
+        Some(crate::media_capabilities::AnimationMode::AnimatedAllowed)
+    )
 }
 
 fn prepare_anthropic_binary(
@@ -715,11 +794,6 @@ fn prepare_anthropic_binary(
             if binary.is_image() {
                 return Ok(ContentPart::Binary(binary));
             }
-            if let Ok(text) = std::str::from_utf8(&bytes) {
-                if !text.contains('\0') {
-                    return Ok(ContentPart::Text(format_text_attachment(&name, text)));
-                }
-            }
             Err(AttachmentError::UnsupportedAnthropic {
                 name,
                 content_type: binary.content_type,
@@ -737,41 +811,44 @@ fn is_pdf_bytes(bytes: &[u8]) -> bool {
     has_header && bytes[trailer_start..].windows(5).any(|w| w == b"%%EOF")
 }
 
-fn format_text_attachment(name: &str, text: &str) -> String {
-    format!("\n--- File: {name} ---\n{text}\n--- End file ---")
-}
-
-/// Make replayed history safe for Anthropic without leaving legacy binary
-/// rows able to poison every retry. Unsupported bytes become an explicit
-/// history marker; UTF-8 and genuine PDFs retain their content.
+/// Normalize legacy embedded binaries for every destination adapter.
 pub(super) fn normalize_replayed_binaries_for_provider(
     messages: &mut [ChatMessage],
     model: &str,
     uploads_dir: &str,
 ) -> usize {
-    use genai::adapter::AdapterKind;
-    if !matches!(AdapterKind::from_model(model), Ok(AdapterKind::Anthropic)) {
-        return 0;
-    }
     let mut replaced = 0;
     for message in messages {
         let parts = std::mem::take(&mut message.content).into_parts();
         let normalized: Vec<ContentPart> = parts
             .into_iter()
             .map(|part| match part {
-                ContentPart::Binary(binary) => match prepare_anthropic_binary(binary.clone()) {
-                    Ok(part) => part,
-                    Err(error) => {
-                        replaced += 1;
-                        existing_binary_reference(&binary, uploads_dir, None)
-                            .map(ContentPart::Text)
-                            .unwrap_or_else(|| {
-                                ContentPart::Text(format!(
-                                    "[Historical attachment unavailable: {error}]"
-                                ))
-                            })
+                ContentPart::Binary(binary) => {
+                    if crate::media_capabilities::supports_native(model, &binary.content_type)
+                        && binary_type_matches_content(&binary, model)
+                    {
+                        if matches!(
+                            genai::adapter::AdapterKind::from_model(model),
+                            Ok(genai::adapter::AdapterKind::Anthropic)
+                        ) {
+                            if let Ok(part) = prepare_anthropic_binary(binary.clone()) {
+                                return part;
+                            }
+                        } else {
+                            return ContentPart::Binary(binary);
+                        }
                     }
-                },
+                    replaced += 1;
+                    ContentPart::Text(
+                        verified_replayed_reference(&binary, uploads_dir).unwrap_or_else(|| {
+                            format!(
+                                "[Historical attachment unavailable: {} ({})]",
+                                binary.name.as_deref().unwrap_or("unnamed"),
+                                binary.content_type
+                            )
+                        }),
+                    )
+                }
                 other => other,
             })
             .collect();
@@ -810,37 +887,81 @@ fn existing_binary_reference(
     uploads_dir: &str,
     source_path: Option<&str>,
 ) -> Option<String> {
-    let name = binary.name.clone().unwrap_or_else(|| "unnamed".to_string());
-    let path = source_path
-        .and_then(|path| std::fs::canonicalize(path).ok())
-        .or_else(|| std::fs::canonicalize(std::path::Path::new(uploads_dir).join(&name)).ok())?;
+    let path = existing_binary_path(binary, uploads_dir, source_path)?;
     Some(binary_reference_at_path(binary, &path.to_string_lossy()))
+}
+
+fn existing_binary_path(
+    binary: &genai::chat::Binary,
+    uploads_dir: &str,
+    source_path: Option<&str>,
+) -> Option<std::path::PathBuf> {
+    let name = binary.name.as_deref().unwrap_or("unnamed");
+    let supplied = source_path.and_then(|path| std::fs::canonicalize(path).ok());
+    let path = if let Some(path) = supplied {
+        path
+    } else {
+        if std::path::Path::new(name).file_name()?.to_str()? != name {
+            return None;
+        }
+        let root = std::fs::canonicalize(uploads_dir).ok()?;
+        let upload = std::fs::canonicalize(root.join(name)).ok()?;
+        if !upload.starts_with(root) {
+            return None;
+        }
+        upload
+    };
+    path.is_file().then_some(path)
+}
+
+fn verified_replayed_reference(binary: &genai::chat::Binary, uploads_dir: &str) -> Option<String> {
+    use base64::Engine as _;
+    let genai::chat::BinarySource::Base64(encoded) = &binary.source else {
+        return None;
+    };
+    let name = binary.name.as_deref()?;
+    if std::path::Path::new(name).file_name()?.to_str()? != name {
+        return None;
+    }
+    let root = std::fs::canonicalize(uploads_dir).ok()?;
+    let file = std::fs::canonicalize(root.join(name)).ok()?;
+    if !file.starts_with(&root) || !file.is_file() {
+        return None;
+    }
+    let size = std::fs::metadata(&file).ok()?.len() as usize;
+    if encoded.len() > size.div_ceil(3) * 4 + 4 {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded.as_bytes())
+        .ok()?;
+    if bytes != std::fs::read(&file).ok()? {
+        return None;
+    }
+    Some(binary_reference_at_path(binary, &file.to_string_lossy()))
 }
 
 fn binary_reference_at_path(binary: &genai::chat::Binary, path: &str) -> String {
     let name = binary.name.clone().unwrap_or_else(|| "unnamed".to_string());
+    let mime = &binary.content_type;
     let how = if binary.is_image() || binary.is_audio() {
-        let (sense, helper) = if binary.is_image() {
-            ("see images", "vision-capable")
-        } else {
-            ("hear audio", "audio-capable")
-        };
         format!(
-            "this model can't {sense}; pass the path to a {helper} agent or ask \
-             the user to describe it"
+            "Saturn did not send this {mime} natively on this route; inspect the original \
+             file at this path with tools or delegate file analysis"
         )
-    } else if binary.content_type.eq_ignore_ascii_case("application/pdf") {
+    } else if mime.eq_ignore_ascii_case("application/pdf") {
         format!(
-            "extract its text in bash, e.g. `pdftotext {} -`; this model can't \
-             read file parts directly",
+            "Saturn did not send this PDF natively; extract its text in bash, e.g. \
+             `pdftotext {} -`",
             shell_single_quote(path)
         )
     } else {
-        "read it from that path with your shell tools; this model can't read \
-         file parts directly"
-            .to_string()
+        format!(
+            "Saturn did not send this {mime} natively on this route; read it from \
+             that path with your shell tools"
+        )
     };
-    format!("[File: {name} ({}) at {path} — {how}]", binary.content_type)
+    format!("[File: {name} ({mime}) at {path} — {how}]")
 }
 
 /// POSIX single-quote for a shell-command hint. A `'` becomes `'\''`
@@ -1872,10 +1993,18 @@ mod tests {
     }
 
     fn binary_part(content_type: &str, name: &str) -> ContentPart {
+        use base64::Engine as _;
         use genai::chat::Binary;
+        let bytes: &[u8] = match content_type {
+            "image/png" => include_bytes!("../../tests/fixtures/deepseek_image/one_pixel.png"),
+            "application/pdf" => {
+                include_bytes!("../../tests/fixtures/anthropic_attachments/minimal.pdf")
+            }
+            _ => b"fake",
+        };
         ContentPart::Binary(Binary::from_base64(
             content_type.to_string(),
-            "ZmFrZQ==",
+            base64::engine::general_purpose::STANDARD.encode(bytes),
             Some(name.to_string()),
         ))
     }
@@ -1923,7 +2052,10 @@ mod tests {
         assert!(t.contains("report.pdf"), "names the file: {t}");
         assert!(t.contains("application/pdf"), "names the type: {t}");
         assert!(t.contains("pdftotext"), "hints PDF text extraction: {t}");
-        assert!(t.contains("can't read file parts"), "explains why: {t}");
+        assert!(
+            t.contains("did not send this PDF natively"),
+            "explains why: {t}"
+        );
         // Absolute path so a shell launched from the workspace cwd can reach it.
         assert!(
             t.contains(&*abs.to_string_lossy()),
@@ -1971,8 +2103,14 @@ mod tests {
         assert!(t.contains("shot.png"));
         assert!(t.contains("image/png"));
         assert!(t.contains(&*abs.to_string_lossy()), "carries the path: {t}");
-        assert!(t.contains("can't see images"), "explains why: {t}");
-        assert!(t.contains("vision-capable"), "offers delegation: {t}");
+        assert!(
+            t.contains("did not send this image/png natively"),
+            "explains routing: {t}"
+        );
+        assert!(
+            !t.contains("can't see images"),
+            "no model-blindness claim: {t}"
+        );
         assert!(!t.contains("shell tools"), "no bogus shell hint: {t}");
     }
 
@@ -1985,8 +2123,14 @@ mod tests {
             ContentPart::Text(t) => t,
             other => panic!("expected text reference, got {other:?}"),
         };
-        assert!(t.contains("can't hear audio"), "audio-specific copy: {t}");
-        assert!(t.contains("audio-capable"), "audio delegation: {t}");
+        assert!(
+            t.contains("did not send this audio/wav natively"),
+            "audio routing: {t}"
+        );
+        assert!(
+            !t.contains("can't hear audio"),
+            "no model-deafness claim: {t}"
+        );
     }
 
     #[test]
@@ -2128,6 +2272,85 @@ mod tests {
     }
 
     #[test]
+    fn tool_history_keeps_actual_source_path_for_replay() {
+        let real = tempfile::tempdir().unwrap();
+        let uploads = tempfile::tempdir().unwrap();
+        let path = real.path().join("data.zzzx");
+        std::fs::write(&path, b"\xff\x00").unwrap();
+        std::fs::write(uploads.path().join("data.zzzx"), b"decoy").unwrap();
+        let parts = vec![binary_part("application/octet-stream", "data.zzzx")];
+        let msg = tool_binary_history_references(
+            parts,
+            uploads.path().to_str().unwrap(),
+            &[path.to_string_lossy().into_owned()],
+        );
+        let reference = msg.content.parts()[0].as_text().unwrap();
+        assert!(reference.contains(path.to_str().unwrap()), "{reference}");
+        assert!(
+            !reference.contains(uploads.path().to_str().unwrap()),
+            "{reference}"
+        );
+        assert!(!serde_json::to_string(&msg).unwrap().contains("ZmFrZQ=="));
+    }
+
+    #[test]
+    fn tool_binary_history_stays_model_neutral_across_replay() {
+        let uploads = tempfile::tempdir().unwrap();
+        let png = uploads.path().join("image.png");
+        let midi = uploads.path().join("score.mid");
+        std::fs::write(
+            &png,
+            include_bytes!("../../tests/fixtures/deepseek_image/one_pixel.png"),
+        )
+        .unwrap();
+        std::fs::write(&midi, b"MThd\0\0\0\x06\0\x01\0\x01\0\x60\xff").unwrap();
+        let paths = [
+            png.to_string_lossy().into_owned(),
+            midi.to_string_lossy().into_owned(),
+        ];
+        let parts = vec![
+            resolve_attachment(&paths[0]).unwrap().remove(0),
+            resolve_attachment(&paths[1]).unwrap().remove(0),
+        ];
+        let native = prepare_binaries_for_provider(
+            vec![parts[0].clone()],
+            "openai_resp::gpt-4o",
+            uploads.path().to_str().unwrap(),
+            &paths[..1],
+        )
+        .unwrap();
+        assert!(native[0].as_binary().is_some());
+        let retained =
+            tool_binary_history_references(parts, uploads.path().to_str().unwrap(), &paths);
+        for model in [
+            "openai_resp::gpt-4o",
+            "openai_resp::o3-mini",
+            "claude-opus-4-8",
+        ] {
+            let persisted = serde_json::to_string(&retained).unwrap();
+            let mut replay = vec![serde_json::from_str::<ChatMessage>(&persisted).unwrap()];
+            normalize_replayed_binaries_for_provider(
+                &mut replay,
+                model,
+                uploads.path().to_str().unwrap(),
+            );
+            for (index, mime) in ["image/png", "audio/mid"].iter().enumerate() {
+                let reference = replay[0].content.parts()[index].as_text().unwrap();
+                assert!(
+                    reference.contains(&paths[index]) && reference.contains(mime),
+                    "{model}: {reference}"
+                );
+                assert!(
+                    !reference.contains("this model can't")
+                        && !reference.contains("vision-capable")
+                        && !reference.contains("audio-capable"),
+                    "{model}: {reference}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn split_binary_message_persists_placeholder_but_degrades_outgoing() {
         // The invariant both call sites depend on: history stores a base64-free
         // placeholder while the outgoing copy degrades to an extraction reference.
@@ -2221,16 +2444,15 @@ mod tests {
     }
 
     #[test]
-    fn openai_adapter_keeps_image_and_audio_binaries() {
-        // Images/audio serialize to valid image_url / input_audio blocks even
-        // on the OpenAI-compatible family, so they must pass through untouched.
+    fn openai_adapter_keeps_image_but_references_unverified_audio() {
+        // Only the image capability is known for this provider/model route.
         let parts = vec![
             binary_part("image/png", "shot.png"),
             binary_part("audio/mpeg", "clip.mp3"),
         ];
         let out = prepare_binaries_for_test(parts, "openai::kimi-k2.6", "", &[]);
         assert!(is_binary(&out[0]));
-        assert!(is_binary(&out[1]));
+        assert!(out[1].as_text().unwrap().contains("clip.mp3"));
     }
 
     #[test]
@@ -2244,7 +2466,10 @@ mod tests {
         let audio = out[1]
             .as_text()
             .expect("DeepSeek audio becomes a reference");
-        assert!(audio.contains("can't hear audio"), "{audio}");
+        assert!(
+            audio.contains("did not send this audio/mpeg natively"),
+            "{audio}"
+        );
     }
 
     #[test]
@@ -2273,6 +2498,981 @@ mod tests {
         )
         .unwrap();
         assert!(is_binary(&prepared[0]));
+    }
+
+    #[test]
+    fn unknown_text_bytes_and_midi_are_referenced_without_relabeling() {
+        let uploads = tempfile::tempdir().unwrap();
+        for (name, bytes, mime) in [
+            (
+                "notes.zzzx",
+                b"plain UTF-8 bytes".as_slice(),
+                "application/octet-stream",
+            ),
+            (
+                "ascii.mid",
+                b"MThd\0\0\0\x06\0\x01\0\x01\0\x60".as_slice(),
+                "audio/mid",
+            ),
+        ] {
+            let path = uploads.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let parts = resolve_attachment(&path.to_string_lossy()).unwrap();
+            assert!(
+                parts[0].as_binary().is_some(),
+                "{name} must not be inlined as text"
+            );
+            let (history, outgoing) = split_binary_message(
+                parts,
+                "openai_resp::gpt-5.2",
+                uploads.path().to_str().unwrap(),
+                &[],
+                &[],
+            )
+            .unwrap();
+            let h = history.content.parts()[0].as_text().unwrap();
+            assert!(h.contains(name) && h.contains(mime), "{h}");
+            let reference = outgoing.content.parts()[0].as_text().unwrap();
+            assert!(reference.contains(path.to_str().unwrap()), "{reference}");
+            assert!(reference.contains(mime), "{reference}");
+        }
+    }
+
+    #[test]
+    fn unsupported_replayed_binary_after_model_switch_is_a_reference() {
+        use base64::Engine as _;
+        let uploads = tempfile::tempdir().unwrap();
+        let name = "score.mid";
+        let bytes = b"MThd\0\0\0\x06\0\x01\0\x01\0\x60\xff";
+        std::fs::write(uploads.path().join(name), bytes).unwrap();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let mut messages = vec![ChatMessage::user(MessageContent::from_parts(vec![
+            ContentPart::Binary(genai::chat::Binary::from_base64(
+                "audio/mid",
+                encoded,
+                Some(name.into()),
+            )),
+        ]))];
+        for model in [
+            "openai_resp::gpt-5.2",
+            "claude-opus-4-8",
+            "gemini::gemini-3.7-flash",
+        ] {
+            let mut replay = messages.clone();
+            assert_eq!(
+                normalize_replayed_binaries_for_provider(
+                    &mut replay,
+                    model,
+                    uploads.path().to_str().unwrap(),
+                ),
+                1
+            );
+            let reference = replay[0].content.parts()[0].as_text().unwrap();
+            assert!(
+                reference.contains(uploads.path().to_str().unwrap()),
+                "{model}: {reference}"
+            );
+            assert!(reference.contains("audio/mid"), "{model}: {reference}");
+        }
+        messages.clear();
+    }
+
+    #[tokio::test]
+    async fn declared_openai_chat_protocol_routes_known_image_not_pdf_on_wire() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let uploads = tempfile::tempdir().unwrap();
+        let png = include_bytes!("../../tests/fixtures/deepseek_image/one_pixel.png");
+        let pdf = include_bytes!("../../tests/fixtures/anthropic_attachments/minimal.pdf");
+        std::fs::write(uploads.path().join("picture.png"), png).unwrap();
+        std::fs::write(uploads.path().join("paper.pdf"), pdf).unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(400))
+            .mount(&server)
+            .await;
+        let endpoint = format!("{}/", server.uri());
+        let resolver = genai::resolver::ServiceTargetResolver::from_resolver_fn(
+            move |mut target: genai::ServiceTarget| {
+                target.endpoint = genai::resolver::Endpoint::from_owned(endpoint.clone());
+                target.auth = genai::resolver::AuthData::from_single("hermetic-test-key");
+                Ok(target)
+            },
+        );
+        let client = genai::Client::builder()
+            .with_service_target_resolver(resolver)
+            .build();
+        let cases = [
+            ("openai::gpt-4o", "picture.png", true),
+            ("openai::gpt-4o-2024-08-06", "picture.png", true),
+            ("openai::gpt-4o-mini", "picture.png", true),
+            ("openai::gpt-4o-mini-2024-07-18", "picture.png", true),
+            ("openai::gpt-4o-search-2024-08-06", "picture.png", false),
+            ("openai::gpt-4o", "paper.pdf", false),
+        ];
+        for (model, file, _) in cases {
+            let parts = resolve_attachment(&uploads.path().join(file).to_string_lossy()).unwrap();
+            let (_, outgoing) =
+                split_binary_message(parts, model, uploads.path().to_str().unwrap(), &[], &[])
+                    .unwrap();
+            let _ = client
+                .exec_chat(model, genai::chat::ChatRequest::new(vec![outgoing]), None)
+                .await;
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), cases.len());
+        for ((model, file, native), req) in cases.iter().zip(requests) {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            if *native {
+                assert_eq!(
+                    body["messages"][0]["content"][0]["type"], "image_url",
+                    "{model}: {body}"
+                );
+                assert!(
+                    body.to_string().contains("image/png;base64,"),
+                    "{model}: {body}"
+                );
+            } else {
+                assert!(body.to_string().contains(file), "{model}: {body}");
+                assert!(!body.to_string().contains("image_url"), "{model}: {body}");
+                assert!(!body.to_string().contains("file_data"), "{model}: {body}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn audio_only_gpt_variants_send_initial_and_replay_source_references_on_wire() {
+        use base64::Engine as _;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let uploads = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        let png = include_bytes!("../../tests/fixtures/deepseek_image/one_pixel.png");
+        let pdf = include_bytes!("../../tests/fixtures/anthropic_attachments/minimal.pdf");
+        let static_gif = include_bytes!("../../tests/fixtures/media/static.gif");
+        let animated_gif = include_bytes!("../../tests/fixtures/media/animated.gif");
+        let image = uploads.path().join("picture.png");
+        let document = uploads.path().join("paper.pdf");
+        std::fs::write(&image, png).unwrap();
+        std::fs::write(&document, pdf).unwrap();
+        let still = uploads.path().join("static.gif");
+        let animated = uploads.path().join("animated.gif");
+        std::fs::write(&still, static_gif).unwrap();
+        std::fs::write(&animated, animated_gif).unwrap();
+        let tool_path = external.path().join("tool.png");
+        std::fs::write(&tool_path, png).unwrap();
+        let source = std::fs::canonicalize(&tool_path)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400))
+            .mount(&server)
+            .await;
+        let endpoint = format!("{}/", server.uri());
+        let resolver = genai::resolver::ServiceTargetResolver::from_resolver_fn(
+            move |mut target: genai::ServiceTarget| {
+                target.endpoint = genai::resolver::Endpoint::from_owned(endpoint.clone());
+                target.auth = genai::resolver::AuthData::from_single("hermetic-test-key");
+                Ok(target)
+            },
+        );
+        let client = genai::Client::builder()
+            .with_service_target_resolver(resolver)
+            .build();
+        let cases = [
+            (
+                "openai::gpt-4o-transcribe",
+                &image,
+                "image/png",
+                png.as_slice(),
+            ),
+            (
+                "openai::gpt-4o-mini-tts-2025-12-15",
+                &document,
+                "application/pdf",
+                pdf.as_slice(),
+            ),
+            (
+                "openai_resp::gpt-4o-mini-transcribe",
+                &image,
+                "image/png",
+                png.as_slice(),
+            ),
+            (
+                "openai_resp::gpt-4o-mini-tts",
+                &document,
+                "application/pdf",
+                pdf.as_slice(),
+            ),
+            (
+                "openai::gpt-4o-transcribe",
+                &still,
+                "image/gif",
+                static_gif.as_slice(),
+            ),
+            (
+                "openai_resp::gpt-4o-mini-tts",
+                &animated,
+                "image/gif",
+                animated_gif.as_slice(),
+            ),
+        ];
+        for (model, path, mime, bytes) in cases {
+            let parts = resolve_attachment(&path.to_string_lossy()).unwrap();
+            let (_, outgoing) =
+                split_binary_message(parts, model, uploads.path().to_str().unwrap(), &[], &[])
+                    .unwrap();
+            assert!(
+                outgoing.content.parts()[0]
+                    .as_text()
+                    .unwrap()
+                    .contains(path.to_str().unwrap()),
+                "{model}"
+            );
+            let _ = client
+                .exec_chat(model, genai::chat::ChatRequest::new(vec![outgoing]), None)
+                .await;
+            let binary = genai::chat::Binary::from_base64(
+                mime,
+                base64::engine::general_purpose::STANDARD.encode(bytes),
+                Some(path.file_name().unwrap().to_str().unwrap().into()),
+            );
+            let mut replay = vec![ChatMessage::user(MessageContent::from_parts(vec![
+                ContentPart::Binary(binary),
+            ]))];
+            assert_eq!(
+                normalize_replayed_binaries_for_provider(
+                    &mut replay,
+                    model,
+                    uploads.path().to_str().unwrap()
+                ),
+                1,
+                "{model}"
+            );
+            assert!(
+                replay[0].content.parts()[0]
+                    .as_text()
+                    .unwrap()
+                    .contains(path.to_str().unwrap()),
+                "{model}"
+            );
+            let _ = client
+                .exec_chat(model, genai::chat::ChatRequest::new(replay), None)
+                .await;
+            let tool = prepare_binaries_for_provider(
+                resolve_attachment(&source).unwrap(),
+                model,
+                uploads.path().to_str().unwrap(),
+                std::slice::from_ref(&source),
+            )
+            .unwrap();
+            assert!(tool[0].as_text().unwrap().contains(&source), "{model}");
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), cases.len() * 2);
+        for ((model, path, _, bytes), pair) in cases.iter().zip(requests.chunks_exact(2)) {
+            for request in pair {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let wire = body.to_string();
+                assert!(wire.contains(path.to_str().unwrap()), "{model}: {wire}");
+                assert!(
+                    !wire.contains(&base64::engine::general_purpose::STANDARD.encode(bytes)),
+                    "{model}: {wire}"
+                );
+                for native in ["image_url", "input_image", "input_file", "file_data"] {
+                    assert!(!wire.contains(native), "{model}: {wire}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn known_namespaced_anthropic_and_bare_deepseek_keep_verified_images() {
+        let image = binary_part("image/png", "picture.png");
+        for model in ["anthropic::claude-opus-4-8", "deepseek-flash"] {
+            let result = prepare_binaries_for_test(vec![image.clone()], model, "/unused", &[]);
+            assert!(is_binary(&result[0]), "{model}: {result:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn gif_wire_respects_adapter_and_frame_policy_with_real_references() {
+        use base64::Engine as _;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let uploads = tempfile::tempdir().unwrap();
+        let static_gif = include_bytes!("../../tests/fixtures/media/static.gif");
+        let animated_gif = include_bytes!("../../tests/fixtures/media/animated.gif");
+        let static_path = uploads.path().join("static.gif");
+        let animated_path = uploads.path().join("animated.gif");
+        std::fs::write(&static_path, static_gif).unwrap();
+        std::fs::write(&animated_path, animated_gif).unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400))
+            .mount(&server)
+            .await;
+        let endpoint = format!("{}/", server.uri());
+        let resolver = genai::resolver::ServiceTargetResolver::from_resolver_fn(
+            move |mut target: genai::ServiceTarget| {
+                target.endpoint = genai::resolver::Endpoint::from_owned(endpoint.clone());
+                target.auth = genai::resolver::AuthData::from_single("hermetic-test-key");
+                Ok(target)
+            },
+        );
+        let client = genai::Client::builder()
+            .with_service_target_resolver(resolver)
+            .build();
+        for (model, path, native) in [
+            ("gemini::gemini-2.5-pro", &static_path, false),
+            ("gemini::gemini-2.5-flash", &animated_path, false),
+            ("openai::gpt-4o", &static_path, true),
+            ("openai::gpt-4o", &animated_path, false),
+        ] {
+            let parts = resolve_attachment(&path.to_string_lossy()).unwrap();
+            let (_, outgoing) =
+                split_binary_message(parts, model, uploads.path().to_str().unwrap(), &[], &[])
+                    .unwrap();
+            assert_eq!(
+                outgoing.content.parts()[0].as_binary().is_some(),
+                native,
+                "{model}: {path:?}"
+            );
+            if !native {
+                let reference = outgoing.content.parts()[0].as_text().unwrap();
+                assert!(reference.contains(path.to_str().unwrap()));
+                assert!(reference.contains("Saturn did not send this image/gif natively"));
+                assert!(!reference.contains("can't see images"));
+            }
+            let _ = client
+                .exec_chat(model, genai::chat::ChatRequest::new(vec![outgoing]), None)
+                .await;
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 4);
+        for (index, req) in requests.iter().enumerate() {
+            let wire = String::from_utf8(req.body.clone()).unwrap();
+            match index {
+                0 => assert!(
+                    wire.contains(static_path.to_str().unwrap())
+                        && !wire.contains("inlineData")
+                        && !wire.contains("inline_data"),
+                    "{wire}"
+                ),
+                1 => assert!(
+                    wire.contains(animated_path.to_str().unwrap())
+                        && !wire.contains("inlineData")
+                        && !wire.contains("inline_data"),
+                    "{wire}"
+                ),
+                2 => assert!(
+                    wire.contains("image_url") && wire.contains("image/gif;base64"),
+                    "{wire}"
+                ),
+                _ => assert!(
+                    wire.contains(animated_path.to_str().unwrap()) && !wire.contains("image_url"),
+                    "{wire}"
+                ),
+            }
+        }
+
+        let external = tempfile::tempdir().unwrap();
+        let tool_file = external.path().join("tool.gif");
+        std::fs::write(&tool_file, static_gif).unwrap();
+        let source = std::fs::canonicalize(&tool_file)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let tool_parts = resolve_attachment(&source).unwrap();
+        let tool_out = prepare_binaries_for_provider(
+            tool_parts,
+            "gemini::gemini-2.5-pro",
+            uploads.path().to_str().unwrap(),
+            std::slice::from_ref(&source),
+        )
+        .unwrap();
+        assert!(tool_out[0].as_text().unwrap().contains(&source));
+
+        for (model, path, bytes) in [
+            (
+                "gemini::gemini-2.5-pro",
+                &static_path,
+                static_gif.as_slice(),
+            ),
+            ("openai::gpt-4o", &animated_path, animated_gif.as_slice()),
+        ] {
+            let binary = genai::chat::Binary::from_base64(
+                "image/gif",
+                base64::engine::general_purpose::STANDARD.encode(bytes),
+                Some(path.file_name().unwrap().to_string_lossy().into_owned()),
+            );
+            let mut history = vec![ChatMessage::user(MessageContent::from_parts(vec![
+                ContentPart::Binary(binary),
+            ]))];
+            assert_eq!(
+                normalize_replayed_binaries_for_provider(
+                    &mut history,
+                    model,
+                    uploads.path().to_str().unwrap()
+                ),
+                1
+            );
+            let reference = history[0].content.parts()[0].as_text().unwrap();
+            assert!(
+                reference.contains(path.to_str().unwrap()),
+                "{model}: {reference}"
+            );
+            assert!(!reference.contains("unavailable"), "{model}: {reference}");
+        }
+    }
+
+    #[tokio::test]
+    async fn webp_and_apng_animation_routes_preserve_content_on_actual_wire_and_replay() {
+        use base64::Engine as _;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let uploads = tempfile::tempdir().unwrap();
+        let static_webp = include_bytes!("../../tests/fixtures/media/static.webp").as_slice();
+        let animated_webp = include_bytes!("../../tests/fixtures/media/animated.webp").as_slice();
+        let static_png = include_bytes!("../../tests/fixtures/media/static.png").as_slice();
+        let animated_png = include_bytes!("../../tests/fixtures/media/animated.png").as_slice();
+        for (name, bytes) in [
+            ("static.webp", static_webp),
+            ("animated.webp", animated_webp),
+            ("static.png", static_png),
+            ("animated.png", animated_png),
+        ] {
+            std::fs::write(uploads.path().join(name), bytes).unwrap();
+        }
+        let cases = [
+            ("claude-opus-4-8", "static.webp", static_webp, true),
+            ("claude-opus-4-8", "animated.webp", animated_webp, false),
+            ("claude-opus-4-8", "static.png", static_png, true),
+            ("claude-opus-4-8", "animated.png", animated_png, false),
+            ("openai::kimi-k3", "animated.webp", animated_webp, true),
+            ("openai::kimi-k3", "animated.png", animated_png, false),
+            ("openai::gpt-4o", "animated.webp", animated_webp, false),
+            (
+                "gemini::gemini-2.5-pro",
+                "animated.webp",
+                animated_webp,
+                false,
+            ),
+        ];
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400))
+            .mount(&server)
+            .await;
+        let endpoint = format!("{}/", server.uri());
+        let resolver = genai::resolver::ServiceTargetResolver::from_resolver_fn(
+            move |mut target: genai::ServiceTarget| {
+                target.endpoint = genai::resolver::Endpoint::from_owned(endpoint.clone());
+                target.auth = genai::resolver::AuthData::from_single("hermetic-test-key");
+                Ok(target)
+            },
+        );
+        let client = genai::Client::builder()
+            .with_service_target_resolver(resolver)
+            .build();
+        for (model, filename, _bytes, native) in cases {
+            let path = uploads.path().join(filename);
+            let parts = resolve_attachment(&path.to_string_lossy()).unwrap();
+            let (_, outgoing) =
+                split_binary_message(parts, model, uploads.path().to_str().unwrap(), &[], &[])
+                    .unwrap();
+            assert_eq!(
+                outgoing.content.parts()[0].as_binary().is_some(),
+                native,
+                "{model} {filename}"
+            );
+            if !native {
+                let text = outgoing.content.parts()[0].as_text().unwrap();
+                assert!(text.contains(path.to_str().unwrap()), "{model}: {text}");
+                assert!(text.contains("Saturn did not send this"), "{model}: {text}");
+                assert!(!text.contains("can't see images"), "{model}: {text}");
+            }
+            let _ = client
+                .exec_chat(model, genai::chat::ChatRequest::new(vec![outgoing]), None)
+                .await;
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), cases.len());
+        for ((model, filename, bytes, native), request) in cases.iter().zip(requests) {
+            let body = String::from_utf8(request.body).unwrap();
+            if *native {
+                assert!(
+                    body.contains(&base64::engine::general_purpose::STANDARD.encode(bytes)),
+                    "{model} {filename}: {body}"
+                );
+                if *model == "openai::kimi-k3" {
+                    assert!(body.contains("image_url"), "{body}");
+                }
+            } else {
+                assert!(body.contains(filename), "{model}: {body}");
+                assert!(
+                    !body.contains(&base64::engine::general_purpose::STANDARD.encode(bytes)),
+                    "{model}: {body}"
+                );
+                assert!(!body.contains("inline_data"), "{model}: {body}");
+                assert!(!body.contains("inlineData"), "{model}: {body}");
+            }
+        }
+        for (model, filename, bytes, mime) in [
+            (
+                "claude-opus-4-8",
+                "animated.webp",
+                animated_webp,
+                "image/webp",
+            ),
+            ("claude-opus-4-8", "animated.png", animated_png, "image/png"),
+            (
+                "openai::gpt-4o",
+                "animated.webp",
+                animated_webp,
+                "image/webp",
+            ),
+        ] {
+            let binary = genai::chat::Binary::from_base64(
+                mime,
+                base64::engine::general_purpose::STANDARD.encode(bytes),
+                Some(filename.into()),
+            );
+            let mut history = vec![ChatMessage::user(MessageContent::from_parts(vec![
+                ContentPart::Binary(binary),
+            ]))];
+            assert_eq!(
+                normalize_replayed_binaries_for_provider(
+                    &mut history,
+                    model,
+                    uploads.path().to_str().unwrap()
+                ),
+                1
+            );
+            let text = history[0].content.parts()[0].as_text().unwrap();
+            let path = uploads.path().join(filename);
+            assert!(
+                text.contains(path.to_str().unwrap()) && text.contains(mime),
+                "{model}: {text}"
+            );
+            assert!(!text.contains("can't see images"), "{model}: {text}");
+        }
+    }
+
+    #[test]
+    fn animated_gif_is_native_only_where_full_animation_is_supported() {
+        let static_gif = include_bytes!("../../tests/fixtures/media/static.gif");
+        let animated_gif = include_bytes!("../../tests/fixtures/media/animated.gif");
+        for model in [
+            "claude-opus-4-8",
+            "openai_resp::gpt-4o",
+            "openai::gpt-4o",
+            "deepseek::deepseek-flash",
+            "openai::kimi-k3",
+        ] {
+            let part = |bytes: &[u8]| {
+                use base64::Engine as _;
+                ContentPart::Binary(genai::chat::Binary::from_base64(
+                    "image/gif",
+                    base64::engine::general_purpose::STANDARD.encode(bytes),
+                    Some("image.gif".into()),
+                ))
+            };
+            let static_out =
+                prepare_binaries_for_test(vec![part(static_gif)], model, "/unused", &[]);
+            assert!(is_binary(&static_out[0]), "{model} static");
+            let animation =
+                prepare_binaries_for_test(vec![part(animated_gif)], model, "/unused", &[]);
+            assert_eq!(
+                is_binary(&animation[0]),
+                model == "openai::kimi-k3",
+                "{model} animation"
+            );
+            let truncated = prepare_binaries_for_test(
+                vec![part(&static_gif[..static_gif.len() - 1])],
+                model,
+                "/unused",
+                &[],
+            );
+            assert!(!is_binary(&truncated[0]), "{model} truncated");
+        }
+    }
+
+    #[tokio::test]
+    async fn namespaced_gemini_routes_verified_media_on_actual_wire() {
+        use base64::Engine as _;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let uploads = tempfile::tempdir().unwrap();
+        let png = include_bytes!("../../tests/fixtures/deepseek_image/one_pixel.png");
+        let pdf = include_bytes!("../../tests/fixtures/anthropic_attachments/minimal.pdf");
+        let wav = b"RIFF\x24\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\0\0\0\0";
+        let cases: &[(&str, &str, &[u8], bool)] = &[
+            ("gemini::gemini-2.5-pro", "picture.png", png, true),
+            ("gemini-2.5-pro", "paper.pdf", pdf, true),
+            ("gemini::gemini-2.5-pro", "sound.wav", wav, true),
+            ("gemini::gemini-2.5-pro-text", "picture.png", png, false),
+        ];
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400))
+            .mount(&server)
+            .await;
+        let endpoint = format!("{}/", server.uri());
+        let resolver = genai::resolver::ServiceTargetResolver::from_resolver_fn(
+            move |mut target: genai::ServiceTarget| {
+                target.endpoint = genai::resolver::Endpoint::from_owned(endpoint.clone());
+                target.auth = genai::resolver::AuthData::from_single("hermetic-test-key");
+                Ok(target)
+            },
+        );
+        let client = genai::Client::builder()
+            .with_service_target_resolver(resolver)
+            .build();
+        for (model, filename, bytes, native) in cases {
+            let path = uploads.path().join(filename);
+            std::fs::write(&path, bytes).unwrap();
+            let parts = resolve_attachment(&path.to_string_lossy()).unwrap();
+            let (_, outgoing) =
+                split_binary_message(parts, model, uploads.path().to_str().unwrap(), &[], &[])
+                    .unwrap();
+            assert_eq!(
+                outgoing.content.parts()[0].as_binary().is_some(),
+                *native,
+                "{model}"
+            );
+            let _ = client
+                .exec_chat(model, genai::chat::ChatRequest::new(vec![outgoing]), None)
+                .await;
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), cases.len());
+        for ((model, filename, bytes, native), request) in cases.iter().zip(requests) {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            let wire = body.to_string();
+            if *native {
+                assert!(
+                    wire.contains(&base64::engine::general_purpose::STANDARD.encode(bytes)),
+                    "{model}: {wire}"
+                );
+                let mime = if filename.ends_with(".png") {
+                    "image/png"
+                } else if filename.ends_with(".wav") {
+                    "audio/wav"
+                } else {
+                    "application/pdf"
+                };
+                assert!(wire.contains(mime), "{model}: {wire}");
+            } else {
+                assert!(
+                    !wire.contains(&base64::engine::general_purpose::STANDARD.encode(bytes)),
+                    "{model}: {wire}"
+                );
+                assert!(wire.contains(filename), "{model}: {wire}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_native_pdf_requires_known_vision_model_on_wire() {
+        use base64::Engine as _;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let uploads = tempfile::tempdir().unwrap();
+        let pdf = include_bytes!("../../tests/fixtures/anthropic_attachments/minimal.pdf");
+        let png = include_bytes!("../../tests/fixtures/deepseek_image/one_pixel.png");
+        std::fs::write(uploads.path().join("paper.pdf"), pdf).unwrap();
+        std::fs::write(uploads.path().join("picture.png"), png).unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(ResponseTemplate::new(400))
+            .mount(&server)
+            .await;
+        let endpoint = format!("{}/", server.uri());
+        let resolver = genai::resolver::ServiceTargetResolver::from_resolver_fn(
+            move |mut target: genai::ServiceTarget| {
+                target.endpoint = genai::resolver::Endpoint::from_owned(endpoint.clone());
+                target.auth = genai::resolver::AuthData::from_single("hermetic-test-key");
+                Ok(target)
+            },
+        );
+        let client = genai::Client::builder()
+            .with_service_target_resolver(resolver)
+            .build();
+        for (model, file) in [
+            ("openai_resp::gpt-4o", "paper.pdf"),
+            ("openai_resp::gpt-5.2", "paper.pdf"),
+            ("openai_resp::gpt-4o-mini", "paper.pdf"),
+            ("openai_resp::o3-mini", "picture.png"),
+            ("openai_resp::gpt-4o", "picture.png"),
+            ("openai_resp::gpt-4o-mini", "picture.png"),
+        ] {
+            let parts = resolve_attachment(&uploads.path().join(file).to_string_lossy()).unwrap();
+            let (_, outgoing) =
+                split_binary_message(parts, model, uploads.path().to_str().unwrap(), &[], &[])
+                    .unwrap();
+            let _ = client
+                .exec_chat(model, genai::chat::ChatRequest::new(vec![outgoing]), None)
+                .await;
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 6);
+        for (index, req) in requests.iter().enumerate() {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            let content = &body["input"][0]["content"];
+            match index {
+                0..=2 => {
+                    assert_eq!(content[0]["type"], "input_file", "{body}");
+                    let data = content[0]["file_data"].as_str().unwrap();
+                    let encoded = data.strip_prefix("data:application/pdf;base64,").unwrap();
+                    assert_eq!(
+                        base64::engine::general_purpose::STANDARD
+                            .decode(encoded)
+                            .unwrap(),
+                        pdf
+                    );
+                }
+                3 => {
+                    let text = content.as_str().unwrap();
+                    assert!(
+                        text.contains(uploads.path().to_str().unwrap())
+                            && text.contains("picture.png"),
+                        "{body}"
+                    );
+                    assert!(!body.to_string().contains("input_image"), "{body}");
+                }
+                _ => assert_eq!(content[0]["type"], "input_image", "{body}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn constellation_responses_wire_keeps_native_bytes_and_real_references() {
+        use base64::Engine as _;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let uploads = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        let png = include_bytes!("../../tests/fixtures/deepseek_image/one_pixel.png");
+        let pdf = include_bytes!("../../tests/fixtures/anthropic_attachments/minimal.pdf");
+        let animated = include_bytes!("../../tests/fixtures/media/animated.gif");
+        let image = uploads.path().join("image.png");
+        let document = uploads.path().join("paper.pdf");
+        let gif = uploads.path().join("motion.gif");
+        let midi = uploads.path().join("music.mid");
+        std::fs::write(&image, png).unwrap();
+        std::fs::write(&document, pdf).unwrap();
+        std::fs::write(&gif, animated).unwrap();
+        std::fs::write(&midi, b"MThd\0\0\0\x06\0\0\0\x01\0\x60").unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(ResponseTemplate::new(400))
+            .mount(&server)
+            .await;
+        let endpoint = format!("{}/", server.uri());
+        let resolver = genai::resolver::ServiceTargetResolver::from_resolver_fn(
+            move |mut target: genai::ServiceTarget| {
+                target.endpoint = genai::resolver::Endpoint::from_owned(endpoint.clone());
+                target.auth = genai::resolver::AuthData::from_single("hermetic-test-key");
+                Ok(target)
+            },
+        );
+        let client = genai::Client::builder()
+            .with_service_target_resolver(resolver)
+            .build();
+        let mut cases = Vec::new();
+        for suffix in ["sol", "terra", "luna", "astra"] {
+            let model = format!("openai_resp::gpt-6-{suffix}");
+            cases.push((
+                model.clone(),
+                image.clone(),
+                Some(png.as_slice()),
+                "input_image",
+            ));
+            cases.push((
+                model.clone(),
+                document.clone(),
+                Some(pdf.as_slice()),
+                "input_file",
+            ));
+            cases.push((model.clone(), gif.clone(), None, ""));
+            cases.push((model.clone(), midi.clone(), None, ""));
+        }
+        cases.push(("openai::gpt-6-sol".into(), image.clone(), None, ""));
+        cases.push(("openai_resp::gpt-6-solar".into(), image.clone(), None, ""));
+        for (model, file, bytes, _) in &cases {
+            let parts = resolve_attachment(&file.to_string_lossy()).unwrap();
+            let (_, outgoing) =
+                split_binary_message(parts, model, uploads.path().to_str().unwrap(), &[], &[])
+                    .unwrap();
+            assert_eq!(
+                outgoing.content.parts()[0].as_binary().is_some(),
+                bytes.is_some(),
+                "{model}"
+            );
+            if bytes.is_none() {
+                assert!(
+                    outgoing.content.parts()[0]
+                        .as_text()
+                        .unwrap()
+                        .contains(file.to_str().unwrap()),
+                    "{model}"
+                );
+            }
+            let _ = client
+                .exec_chat(model, genai::chat::ChatRequest::new(vec![outgoing]), None)
+                .await;
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), cases.len());
+        for ((model, file, bytes, kind), request) in cases.iter().zip(requests) {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            let content = &body["input"][0]["content"];
+            if let Some(expected) = bytes {
+                assert_eq!(content[0]["type"], *kind, "{model}: {body}");
+                let data = content[0][if *kind == "input_file" {
+                    "file_data"
+                } else {
+                    "image_url"
+                }]
+                .as_str()
+                .unwrap();
+                let encoded = data.split("base64,").nth(1).unwrap();
+                assert_eq!(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(encoded)
+                        .unwrap(),
+                    *expected,
+                    "{model}"
+                );
+            } else if model.starts_with("openai_resp::") {
+                assert!(
+                    body.to_string().contains(file.to_str().unwrap()),
+                    "{model}: {body}"
+                );
+                assert!(!body.to_string().contains("base64,"), "{model}: {body}");
+            }
+        }
+        let source_path = external.path().join("tool.png");
+        std::fs::write(&source_path, png).unwrap();
+        let source = std::fs::canonicalize(&source_path)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        for (model, native) in [
+            ("openai_resp::gpt-6-sol", true),
+            ("openai_resp::gpt-6-solar", false),
+            ("openai::gpt-6-sol", false),
+        ] {
+            let tool = prepare_binaries_for_provider(
+                resolve_attachment(&source).unwrap(),
+                model,
+                uploads.path().to_str().unwrap(),
+                std::slice::from_ref(&source),
+            )
+            .unwrap();
+            assert_eq!(tool[0].as_binary().is_some(), native, "{model}");
+            if !native {
+                assert!(tool[0].as_text().unwrap().contains(&source));
+            }
+            let binary = genai::chat::Binary::from_base64(
+                "image/png",
+                base64::engine::general_purpose::STANDARD.encode(png),
+                Some("image.png".into()),
+            );
+            let mut history = vec![ChatMessage::user(MessageContent::from_parts(vec![
+                ContentPart::Binary(binary),
+            ]))];
+            assert_eq!(
+                normalize_replayed_binaries_for_provider(
+                    &mut history,
+                    model,
+                    uploads.path().to_str().unwrap()
+                ),
+                usize::from(!native)
+            );
+            assert_eq!(history[0].content.parts()[0].as_binary().is_some(), native);
+            if !native {
+                assert!(history[0].content.parts()[0]
+                    .as_text()
+                    .unwrap()
+                    .contains(image.to_str().unwrap()));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_midi_initial_and_replay_never_send_file_data() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let uploads = tempfile::tempdir().unwrap();
+        let path = uploads.path().join("tune.mid");
+        std::fs::write(
+            &path,
+            b"MThd\0\0\0\x06\0\x01\0\x01\0\x60MTrk\0\0\0\x04\0\xff\x2f\0",
+        )
+        .unwrap();
+        let parts = resolve_attachment(&path.to_string_lossy()).unwrap();
+        let (history, outgoing) = split_binary_message(
+            parts,
+            "openai_resp::gpt-5.2",
+            uploads.path().to_str().unwrap(),
+            &[],
+            &[],
+        )
+        .unwrap();
+        let mut replay = vec![history];
+        normalize_replayed_binaries_for_provider(
+            &mut replay,
+            "openai_resp::gpt-5.2",
+            uploads.path().to_str().unwrap(),
+        );
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(wiremock::matchers::path("/responses"))
+            .respond_with(ResponseTemplate::new(400))
+            .mount(&server)
+            .await;
+        let endpoint = format!("{}/", server.uri());
+        let resolver = genai::resolver::ServiceTargetResolver::from_resolver_fn(
+            move |mut target: genai::ServiceTarget| {
+                target.endpoint = genai::resolver::Endpoint::from_owned(endpoint.clone());
+                target.auth = genai::resolver::AuthData::from_single("hermetic-test-key");
+                Ok(target)
+            },
+        );
+        let client = genai::Client::builder()
+            .with_service_target_resolver(resolver)
+            .build();
+        for message in [outgoing, replay.remove(0)] {
+            let _ = client
+                .exec_chat(
+                    "openai_resp::gpt-5.2",
+                    genai::chat::ChatRequest::new(vec![message]),
+                    None,
+                )
+                .await;
+        }
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(received.len(), 2);
+        for request in received {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            assert!(
+                !body.to_string().contains("file_data"),
+                "unsupported MIDI on wire: {body}"
+            );
+            assert!(
+                body.to_string().contains(path.to_str().unwrap())
+                    || body.to_string().contains("[File: tune.mid (audio/mid)]"),
+                "missing accessible upload reference: {body}"
+            );
+        }
     }
 
     #[test]
@@ -2393,7 +3593,7 @@ mod tests {
     }
 
     #[test]
-    fn anthropic_sniffs_pdf_bytes_instead_of_trusting_media_type() {
+    fn unknown_mime_does_not_relabel_pdf_bytes() {
         use base64::Engine as _;
         use genai::chat::Binary;
         let encoded = base64::engine::general_purpose::STANDARD.encode(include_bytes!(
@@ -2406,8 +3606,11 @@ mod tests {
         ));
         let prepared =
             prepare_binaries_for_provider(vec![part], "claude-opus-4-8", "/unused", &[]).unwrap();
-        let binary = prepared[0].as_binary().expect("PDF stays binary");
-        assert_eq!(binary.content_type, "application/pdf");
+        let reference = prepared[0]
+            .as_text()
+            .expect("unknown type stays a reference");
+        assert!(reference.contains("application/octet-stream"));
+        assert!(reference.contains("renamed.bin"));
     }
 
     #[test]
@@ -2435,6 +3638,35 @@ mod tests {
             .expect("invalid PDF becomes reference");
         assert!(text.contains("not-really.pdf"));
         assert!(text.contains(&path.to_string_lossy().to_string()));
+    }
+
+    #[test]
+    fn replayed_binary_cannot_point_at_a_different_upload_or_private_path() {
+        use base64::Engine as _;
+        let uploads = tempfile::tempdir().unwrap();
+        let private = tempfile::tempdir().unwrap();
+        std::fs::write(uploads.path().join("same.mid"), b"different").unwrap();
+        std::fs::write(private.path().join("secret"), b"secret").unwrap();
+        let bin = |name: &str| {
+            genai::chat::Binary::from_base64(
+                "audio/mid",
+                base64::engine::general_purpose::STANDARD.encode(b"MThd original"),
+                Some(name.into()),
+            )
+        };
+        assert!(
+            verified_replayed_reference(&bin("same.mid"), uploads.path().to_str().unwrap())
+                .is_none()
+        );
+        assert!(
+            verified_replayed_reference(&bin("../secret"), uploads.path().to_str().unwrap())
+                .is_none()
+        );
+        assert!(verified_replayed_reference(
+            &bin(private.path().join("secret").to_str().unwrap()),
+            uploads.path().to_str().unwrap()
+        )
+        .is_none());
     }
 
     #[tokio::test]
@@ -2470,6 +3702,161 @@ mod tests {
         assert!(text.contains(uploads.path().to_str().unwrap()));
         assert!(!text.contains("Historical attachment unavailable"));
         assert!(!body.to_string().contains("\"type\":\"document\""));
+    }
+
+    #[tokio::test]
+    async fn future_opus_family_and_exception_use_actual_wire_and_source_paths() {
+        use base64::Engine as _;
+        let uploads = tempfile::tempdir().unwrap();
+        let png = include_bytes!("../../tests/fixtures/deepseek_image/one_pixel.png");
+        let pdf = include_bytes!("../../tests/fixtures/anthropic_attachments/minimal.pdf");
+        let image = uploads.path().join("picture.png");
+        let document = uploads.path().join("paper.pdf");
+        std::fs::write(&image, png).unwrap();
+        std::fs::write(&document, pdf).unwrap();
+        let (server, client) = mock_anthropic_client().await;
+        let cases = [
+            ("claude-opus-9-1", &image, true, "image"),
+            ("anthropic::claude-opus-10-2", &document, true, "document"),
+            ("anthropic::claude-opus-10-2-text", &image, false, "text"),
+            ("claude-opus-9-1-text", &document, false, "text"),
+        ];
+        for (model, path, native, _) in cases {
+            let parts = resolve_attachment(&path.to_string_lossy()).unwrap();
+            let (_, outgoing) =
+                split_binary_message(parts, model, uploads.path().to_str().unwrap(), &[], &[])
+                    .unwrap();
+            assert_eq!(
+                outgoing.content.parts()[0].as_binary().is_some(),
+                native,
+                "{model}"
+            );
+            if !native {
+                let reference = outgoing.content.parts()[0].as_text().unwrap();
+                assert!(
+                    reference.contains(path.to_str().unwrap()),
+                    "{model}: {reference}"
+                );
+            }
+            let _ = client
+                .exec_chat(model, genai::chat::ChatRequest::new(vec![outgoing]), None)
+                .await;
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), cases.len());
+        for ((model, path, native, kind), request) in cases.iter().zip(requests) {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            let content = &body["messages"][0]["content"];
+            if *native {
+                assert_eq!(content[0]["type"], *kind, "{model}: {body}");
+                let expected = if path.extension().unwrap() == "png" {
+                    png.as_slice()
+                } else {
+                    pdf.as_slice()
+                };
+                let encoded = base64::engine::general_purpose::STANDARD.encode(expected);
+                assert!(body.to_string().contains(&encoded), "{model}: {body}");
+            } else {
+                assert!(
+                    content.as_str().unwrap().contains(path.to_str().unwrap()),
+                    "{model}: {body}"
+                );
+                assert!(
+                    body.to_string().contains(path.to_str().unwrap()),
+                    "{model}: {body}"
+                );
+                assert!(!body.to_string().contains("base64"), "{model}: {body}");
+            }
+        }
+
+        let external = tempfile::tempdir().unwrap();
+        let tool_path = external.path().join("tool.png");
+        std::fs::write(&tool_path, png).unwrap();
+        let source = std::fs::canonicalize(&tool_path)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        for (model, native) in [
+            ("anthropic::claude-opus-10-2", true),
+            ("anthropic::claude-opus-10-2-text", false),
+        ] {
+            let tool_parts = resolve_attachment(&source).unwrap();
+            let prepared = prepare_binaries_for_provider(
+                tool_parts,
+                model,
+                uploads.path().to_str().unwrap(),
+                std::slice::from_ref(&source),
+            )
+            .unwrap();
+            assert_eq!(prepared[0].as_binary().is_some(), native, "{model}");
+            if !native {
+                assert!(prepared[0].as_text().unwrap().contains(&source));
+            }
+            let binary = genai::chat::Binary::from_base64(
+                "image/png",
+                base64::engine::general_purpose::STANDARD.encode(png),
+                Some("picture.png".into()),
+            );
+            let mut history = vec![ChatMessage::user(MessageContent::from_parts(vec![
+                ContentPart::Binary(binary),
+            ]))];
+            let changed = normalize_replayed_binaries_for_provider(
+                &mut history,
+                model,
+                uploads.path().to_str().unwrap(),
+            );
+            assert_eq!(changed, usize::from(!native), "{model}");
+            assert_eq!(
+                history[0].content.parts()[0].as_binary().is_some(),
+                native,
+                "{model}"
+            );
+            if !native {
+                assert!(history[0].content.parts()[0]
+                    .as_text()
+                    .unwrap()
+                    .contains(image.to_str().unwrap()));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn uploaded_svg_on_image_capable_anthropic_models_uses_actual_path_reference() {
+        let uploads = tempfile::tempdir().unwrap();
+        let image = uploads.path().join("diagram.svg");
+        std::fs::write(&image, b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>").unwrap();
+        let path = std::fs::canonicalize(&image)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let (server, client) = mock_anthropic_client().await;
+        for model in ["anthropic::claude-opus-4-8", "anthropic::claude-fable-9-1"] {
+            let parts = crate::tools::read_file::read_as_content_parts(&image).unwrap();
+            assert_eq!(parts.len(), 1);
+            assert_eq!(parts[0].as_binary().unwrap().content_type, "image/svg+xml");
+            let (_, outgoing) = split_binary_message(
+                parts,
+                model,
+                uploads.path().to_str().unwrap(),
+                &[],
+                std::slice::from_ref(&path),
+            )
+            .unwrap();
+            let reference = outgoing.content.parts()[0].as_text().unwrap();
+            assert!(reference.contains(&path), "{model}: {reference}");
+            assert!(reference.contains("image/svg+xml"), "{model}: {reference}");
+            let _ = client
+                .exec_chat(model, genai::chat::ChatRequest::new(vec![outgoing]), None)
+                .await;
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        for request in requests {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            assert!(body.to_string().contains(&path), "{body}");
+            assert!(!body.to_string().contains("base64"), "{body}");
+            assert!(!body.to_string().contains("\"type\":\"image\""), "{body}");
+        }
     }
 
     #[tokio::test]

@@ -166,8 +166,8 @@ impl ModelsState {
             .find(|m| m.id == id || m.genai_name == id)
     }
 
-    /// Whether `id` accepts image attachments. Unknown ids (operator alias,
-    /// registry still loading) are assumed capable — never warn on a guess.
+    /// Whether Saturn routes images natively for this model. Unknown ids
+    /// stay silent while the registry is loading — never warn on a guess.
     pub fn supports_images(&self, id: &str) -> bool {
         self.entry_for(id)
             .map(|m| m.supports_images)

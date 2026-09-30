@@ -135,7 +135,14 @@ pub fn is_binary_extension(path: &Path) -> bool {
 /// or Text. Precondition: caller MUST have already run `validate_tool_path`;
 /// no sandbox/protected-paths check happens here.
 pub fn read_as_content_parts(path: &Path) -> Result<Vec<ContentPart>, std::io::Error> {
-    if is_binary_extension(path) {
+    let mime = mime_guess::from_path(path).first_or_octet_stream();
+    let inline_text = (mime.essence_str().starts_with("text/")
+        && !matches!(mime.essence_str(), "text/html" | "text/xml"))
+        || matches!(
+            mime.essence_str(),
+            "application/json" | "application/javascript"
+        );
+    if is_binary_extension(path) || !inline_text {
         return ContentPart::from_binary_file(path)
             .map(|p| vec![p])
             .map_err(|e| std::io::Error::other(e.to_string()));
@@ -261,7 +268,7 @@ async fn read_binary(ctx: &ToolContext<'_>, path: &Path, path_str: &str) -> Tool
     ToolResult::SuccessWithBinary(
         json!({
             "type": "binary",
-            "path": path_str,
+            "path": abs_path,
             "mime_type": mime_type,
             "size_bytes": size_bytes,
         }),

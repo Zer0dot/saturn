@@ -501,7 +501,7 @@ impl ExecutorContext {
             tracing::warn!(
                 agent_id = %agent_id,
                 count = binary_replacements,
-                "Replaced unsupported binary attachments in replayed Anthropic history"
+                "Referenced unsupported binary attachments in replayed history"
             );
         }
         let target_is_anthropic = matches!(

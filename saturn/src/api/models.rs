@@ -41,8 +41,7 @@ struct ModelEntry {
     /// Featured in the picker's "Recommended" section.
     recommended: bool,
     dispatchable: bool,
-    /// False when the model rejects image/audio parts; attachments degrade to
-    /// a path reference instead.
+    /// Whether Saturn sends native images for this declared model and adapter.
     supports_images: bool,
     /// Context window from provider discovery; absent when unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -89,7 +88,7 @@ fn builtin_and_discovered_entries(
                 tier_hint: m.tier_hint.map(String::from),
                 recommended: m.recommended,
                 dispatchable: keys.get(m.provider).is_some(),
-                supports_images: m.supports_images,
+                supports_images: crate::media_capabilities::supports_images(m.genai_name),
                 max_input_tokens: meta.and_then(|d| d.max_input_tokens),
                 max_output_tokens: meta.and_then(|d| d.max_output_tokens),
             }
@@ -117,7 +116,7 @@ fn builtin_and_discovered_entries(
             tier_hint: None,
             recommended: false,
             dispatchable: keys.get(d.provider).is_some(),
-            supports_images: crate::config::model_supports_images(&d.id),
+            supports_images: crate::media_capabilities::supports_images(&d.id),
             max_input_tokens: d.max_input_tokens,
             max_output_tokens: d.max_output_tokens,
         });
@@ -160,7 +159,7 @@ async fn get_models(State(state): State<AppState>) -> Response {
                 // name; the built-in keeps the override slot, so picking it
                 // would spend that entry's key instead of this provider's.
                 let reserved = state.config.genai_name_is_reserved(&row.genai_name);
-                let supports_images = crate::config::model_supports_images(&row.genai_name);
+                let supports_images = crate::media_capabilities::supports_images(&row.genai_name);
                 models.push(ModelEntry {
                     id: row.genai_name.clone(),
                     genai_name: row.genai_name,

@@ -473,7 +473,7 @@ One element of the `models` array returned by `GET /models` (full endpoint seman
 - `id`: what agent/tier/context-override endpoints accept as a model value.
 - `genai_name`: fully resolved adapter name. `openai_resp::` uses the relative `responses` endpoint; `openai::` uses `chat/completions`. The visualizer shows this alongside OpenAI model choices.
 - `source`: `builtin` (compile-time registry), `discovered` (provider model discovery — Anthropic/Gemini/OpenAI), or `custom` (DB-registered custom-provider model).
-- `supports_images`: `false` when the model rejects image/audio content parts; the runtime degrades attachments to a text path reference. Older Saturn omits it — serde-default to `true`.
+- `supports_images`: whether Saturn routes supported images natively for this resolved model family and declared adapter. Recognized families include future versions subject to explicit exceptions; `false` also includes unknown/unverified combinations, not just models lacking vision; files remain accepted and are referenced by their original artifact when native routing is unverified. This PNG-derived hint does not guarantee native delivery for animated PNG or other image variants, nor promise GIF, PDF or audio support. Older Saturn omits it — serde-default to `true`.
 - `max_input_tokens` / `max_output_tokens`: context metadata from provider discovery (OpenAI discovery returns none); **absent** (not `null`) when unknown. Older Saturn versions omit these fields entirely — clients must serde-default them.
 
 ## GithubConnectionStatus
