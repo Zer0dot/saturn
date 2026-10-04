@@ -16,6 +16,7 @@ pub mod integrations;
 mod messages;
 mod models;
 mod provider_keys;
+mod rtk;
 mod settings;
 mod skills;
 mod tier_heal;
@@ -313,6 +314,7 @@ pub fn router(state: AppState) -> Router {
         .merge(graph::routes())
         .merge(events::routes())
         .merge(settings::routes())
+        .merge(rtk::routes())
         .merge(uploads::routes(max_upload_bytes))
         .merge(backup::routes(import_max_bytes))
         .merge(skills::routes())

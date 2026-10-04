@@ -18,3 +18,5 @@ mod list_pending_callbacks;
 mod models_discovery;
 #[cfg(not(feature = "hosted"))]
 mod open_auth;
+
+mod rtk;

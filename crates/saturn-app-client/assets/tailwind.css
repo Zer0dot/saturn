@@ -1555,6 +1555,9 @@
   .break-all {
     word-break: break-all;
   }
+  .whitespace-normal {
+    white-space: normal;
+  }
   .whitespace-nowrap {
     white-space: nowrap;
   }
@@ -1613,12 +1616,6 @@
     color: color-mix(in srgb, #e89a3c 90%, transparent);
     @supports (color: color-mix(in lab, red, red)) {
       color: color-mix(in oklab, var(--color-amber-400) 90%, transparent);
-    }
-  }
-  .text-amber\/70 {
-    color: color-mix(in srgb, #e89a3c 70%, transparent);
-    @supports (color: color-mix(in lab, red, red)) {
-      color: color-mix(in oklab, var(--color-amber) 70%, transparent);
     }
   }
   .text-amber\/80 {

@@ -13,21 +13,21 @@ use crate::util::truncate;
 use genai::chat::Tool;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::debug;
 
 pub fn tool() -> Tool {
     Tool::new("bash")
         .with_description(
-            "Execute a shell command. Use for file exploration: grep, find, ls, head, wc, cat, etc. \
-             Returns stdout, stderr, and exit code. \
+            "Execute a shell command; returns stdout, stderr and exit code. \
+             Stdout may be lossy, not complete proof. Same-call originals: read the latest \
+             matching command/cwd index in `$WS/.saturn-rtk/output/*.json`, then its streams; \
+             never rerun side effects. \
              \
-             **Each call spawns a fresh shell — shell state (cd, exports, aliases) does NOT \
-             persist across calls.** If you omit `working_dir`, Saturn spawns the command in \
-             your private workspace automatically; you do NOT need to prefix `cd <workspace> &&`. \
-             Pass `working_dir` only for a different directory; relative values resolve \
-             inside your private workspace (e.g. `<repo>` for a worktree). `$WS` (private \
-             workspace) and `$SHARED` (shared workspace) are set in the command env."
+             Each call starts a fresh shell: cd, exports and aliases do not persist. \
+             Omit `working_dir` for your private workspace; no cd prefix is needed. \
+             Relative working directories resolve there. `$WS` is the private workspace \
+             and `$SHARED` the shared workspace; both are defined in the command env."
         )
         .with_schema(json!({
             "type": "object",
@@ -39,6 +39,10 @@ pub fn tool() -> Tool {
                 "timeout_ms": {
                     "type": "integer",
                     "description": "Timeout in milliseconds (default: 30000, max: 900000)"
+                },
+                "bypass_rtk": {
+                    "type": "boolean",
+                    "description": "Return uncompressed stdout for this call (default false); both streams remain capped at 50,000 characters."
                 },
                 "working_dir": {
                     "type": "string",
@@ -52,6 +56,15 @@ pub fn tool() -> Tool {
 pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     let Some(command) = args.get("command").and_then(|v| v.as_str()) else {
         return ToolResult::Error("Missing 'command'".into());
+    };
+
+    if args.get("raw").is_some() {
+        return ToolResult::Error("Unknown argument".into());
+    }
+    let bypass_rtk = match args.get("bypass_rtk") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        _ => return ToolResult::Error("Invalid boolean argument".into()),
     };
 
     let timeout_ms = match validate_timeout(
@@ -83,11 +96,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         }
     }
 
-    let cmd_preview = if command.len() > 80 {
-        &command[..80]
-    } else {
-        command
-    };
+    let cmd_preview = truncate(command, 80);
     debug!(
         agent_id = %ctx.agent_id,
         command = %cmd_preview,
@@ -102,8 +111,11 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         .map(|(key, value)| (*key, value.as_str()))
         .collect();
     extra_env.extend(workspace_env(ctx.workspace_dir, ctx.shared_dir));
+    let rtk_env = super::bash_rtk::stats_env(ctx.workspace_dir);
+    extra_env.extend(rtk_env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
 
     let agent_ns = super::agent_ns::from_bash_config(&ctx.config.bash);
+    let started = Instant::now();
     let result = run_oneshot(OneshotOpts {
         command,
         timeout: Duration::from_millis(timeout_ms),
@@ -118,7 +130,31 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     .await;
 
     match result {
-        Ok(output) => {
+        Ok(mut output) => {
+            let observation = super::bash_rtk::compact(
+                ctx,
+                command,
+                bypass_rtk,
+                &mut output,
+                working_dir.as_deref(),
+                started,
+                Duration::from_millis(timeout_ms),
+            )
+            .await;
+            if let Some(observation) = observation {
+                let budget = Duration::from_millis(timeout_ms)
+                    .saturating_sub(started.elapsed())
+                    .min(Duration::from_millis(100));
+                match tokio::time::timeout(
+                    budget,
+                    crate::db::record_rtk_observation(ctx.pool, &observation),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    _ => tracing::warn!("Canvas output reduction accounting unavailable"),
+                }
+            }
             let stdout = String::from_utf8_lossy(&output.stdout).to_string();
             let stderr = String::from_utf8_lossy(&output.stderr).to_string();
 
@@ -130,9 +166,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                 stderr
             };
 
-            let max_len = 50_000;
-            let stdout = truncate(&stdout, max_len);
-            let stderr = truncate(&stderr, max_len);
+            let payload = completed_payload(output.exit_code, &stdout, &stderr);
 
             debug!(
                 agent_id = %ctx.agent_id,
@@ -142,12 +176,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                 "bash: command completed"
             );
 
-            ToolResult::Success(json!({
-                "status": "completed",
-                "exit_code": output.exit_code,
-                "stdout": stdout,
-                "stderr": stderr
-            }))
+            ToolResult::Success(payload)
         }
         Err(OneshotError::Setup(message)) => ToolResult::Error(message),
         Err(OneshotError::Timeout(_)) => {
@@ -167,6 +196,18 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             ToolResult::Error(format!("Failed to execute command: {}", e))
         }
     }
+}
+
+fn completed_payload(exit_code: i32, stdout: &str, stderr: &str) -> Value {
+    let max_len = 50_000;
+    json!({
+        "status": "completed",
+        "exit_code": exit_code,
+        "stdout_truncated": stdout.chars().count() > max_len,
+        "stderr_truncated": stderr.chars().count() > max_len,
+        "stdout": truncate(stdout, max_len),
+        "stderr": truncate(stderr, max_len),
+    })
 }
 
 /// Absent/null → default. Invalid or over-max errors the call — silently
@@ -240,11 +281,29 @@ fn workspace_env<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{effective_working_dir, github_cli_env, validate_timeout, workspace_env};
+    use super::{
+        completed_payload, effective_working_dir, github_cli_env, validate_timeout, workspace_env,
+    };
     use serde_json::json;
     use std::path::{Path, PathBuf};
 
     const WS: &str = "/workspace/agents/a1";
+
+    #[test]
+    fn capped_result_has_only_command_fields_and_no_filter_accounting() {
+        let stderr = "G".repeat(60_000);
+        let payload = completed_payload(0, "compact", &stderr);
+        assert_eq!(payload["stderr_truncated"], true);
+        assert_eq!(payload["stdout_truncated"], false);
+        assert!(payload.get("rtk").is_none());
+        assert!(payload.get("stdout_original_bytes").is_none());
+        let serialized = payload.to_string();
+        let head: String = serialized.chars().take(30_000).collect();
+        for forbidden in ["rtk", "notice", "raw_stdout_path", "estimated_saved"] {
+            assert!(!head.contains(forbidden));
+        }
+        assert!(payload["stderr"].as_str().unwrap().ends_with("…"));
+    }
 
     #[test]
     fn long_timeouts_survive_up_to_the_default_max() {

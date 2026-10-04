@@ -26,7 +26,7 @@ pub async fn create_pool(config: &DatabaseConfig) -> Result<SqlitePool, sqlx::Er
 /// Highest migration id this binary applies; canvas-import rejects DBs with
 /// a higher `schema_migrations` max (migrations are forward-only). Keep in
 /// sync with the list in [`run_migrations`].
-pub const LATEST_MIGRATION_ID: i64 = 23;
+pub const LATEST_MIGRATION_ID: i64 = 24;
 
 pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     // Tracked so re-runs skip applied ALTERs (SQLite lacks IF-NOT-EXISTS).
@@ -94,6 +94,7 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             23,
             include_str!("../../migrations/023_skill_scout_reasoning_effort.sql"),
         ),
+        (24, include_str!("../../migrations/024_rtk_savings.sql")),
     ];
 
     for (id, schema) in migrations {

@@ -40,6 +40,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
+COPY docker/rtk/ /tmp/saturn-rtk/
+RUN bash /tmp/saturn-rtk/install.sh && rm -r /tmp/saturn-rtk
+
 # GitHub CLI — agents use `gh` for PR creation, reviews, etc.
 # Authenticated via GH_TOKEN env var passed to the container.
 RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \

@@ -25,3 +25,8 @@ selfhost/package/.build/
 
 # Python bytecode from docker/tests
 __pycache__/
+
+# Local RTK proof outputs.
+rtk-proof-evidence/
+docker/rtk/**/__pycache__/
+docker/tests/__pycache__/

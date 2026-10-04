@@ -22,6 +22,7 @@ mod integrations;
 mod legacy_compat;
 mod messages;
 mod provider_keys;
+mod rtk;
 mod scout_receipts;
 #[cfg(feature = "hosted")]
 mod sessions;
@@ -46,6 +47,7 @@ pub use integrations::*;
 pub use legacy_compat::*;
 pub use messages::*;
 pub use provider_keys::*;
+pub use rtk::*;
 pub use scout_receipts::*;
 #[cfg(feature = "hosted")]
 pub use sessions::*;

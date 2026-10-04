@@ -9,6 +9,7 @@ mod ask_user;
 mod attach_integration;
 mod attach_skill;
 pub(crate) mod bash;
+mod bash_rtk;
 mod browse_skills;
 mod create_http_integration;
 mod create_inbound_webhook;

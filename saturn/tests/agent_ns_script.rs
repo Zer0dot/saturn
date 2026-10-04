@@ -49,3 +49,17 @@ fn agent_ns_script_compiles() {
         String::from_utf8_lossy(&out.stderr),
     );
 }
+
+#[test]
+fn rtk_adapter_unit_tests_pass() {
+    let out = Command::new("python3")
+        .arg(repo_root().join("docker/tests/rtk_filter_test.py"))
+        .output()
+        .expect("RTK adapter tests require python3");
+    assert!(
+        out.status.success(),
+        "RTK adapter tests failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}

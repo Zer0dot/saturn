@@ -182,6 +182,27 @@ pub struct BashConfig {
     /// Home-relative directories prepended to the target user's inherited PATH.
     #[serde(default)]
     pub user_path_additions: Vec<String>,
+
+    #[serde(default)]
+    pub rtk: BashRtkConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct BashRtkConfig {
+    pub enabled: bool,
+    pub executable: String,
+    pub helper: String,
+}
+
+impl Default for BashRtkConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            executable: "/usr/local/bin/rtk".into(),
+            helper: "/usr/local/libexec/saturn-rtk-filter".into(),
+        }
+    }
 }
 
 /// Configuration for the read_file tool.
@@ -1065,6 +1086,7 @@ impl Default for BashConfig {
             namespace_pid_file: None,
             namespace_root: None,
             user_path_additions: Vec::new(),
+            rtk: BashRtkConfig::default(),
         }
     }
 }

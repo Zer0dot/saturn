@@ -15,6 +15,7 @@ mod keyboard;
 mod model_context;
 mod provider_keys;
 mod reasoning_effort;
+mod rtk_savings;
 mod save_flow;
 mod system_prompt;
 mod tier_models;
@@ -31,6 +32,7 @@ use host_grants::HostGrantsSection;
 use keyboard::KeyboardSection;
 use provider_keys::ProvidersAndModelsSection;
 use reasoning_effort::DefaultReasoningEffortSection;
+use rtk_savings::RtkSavingsRow;
 use system_prompt::SystemPromptSection;
 use tier_models::TierModelsSection;
 use web_search::WebSearchSection;
@@ -43,7 +45,7 @@ pub fn SettingsModal(on_close: EventHandler) -> Element {
             backdrop_class: "fixed inset-0 bg-black/50 z-50 flex items-center justify-center".to_string(),
             div {
                 class: "relative shadow-2xl w-[440px] max-h-[85vh] flex flex-col",
-                style: "background-color: rgba(20,26,36,0.85); backdrop-filter: blur(8px); border: 1px solid rgba(212,168,87,0.55); border-radius: 2px;",
+                style: "max-width: calc(100vw - 2rem); background-color: rgba(20,26,36,0.85); backdrop-filter: blur(8px); border: 1px solid rgba(212,168,87,0.55); border-radius: 2px;",
                 span { class: "brk tl" }
                 span { class: "brk tr" }
                 span { class: "brk bl" }
@@ -67,6 +69,8 @@ pub fn SettingsModal(on_close: EventHandler) -> Element {
                 }
                 div {
                     class: "flex-1 overflow-y-auto",
+                    RtkSavingsRow {}
+                    div { class: "border-t border-gray-800" }
                     SystemPromptSection { on_close }
                     div { class: "border-t border-gray-800" }
                     ProvidersAndModelsSection {}
