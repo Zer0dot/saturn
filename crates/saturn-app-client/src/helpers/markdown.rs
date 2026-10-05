@@ -8,6 +8,9 @@ use std::rc::Rc;
 use dioxus::prelude::*;
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
+mod code_block;
+use code_block::CodeBlock;
+
 pub enum MdNode {
     Paragraph(Vec<MdInline>),
     Heading(u8, Vec<MdInline>),
@@ -541,21 +544,9 @@ fn render_block(node: &MdNode, key: usize) -> Element {
                 }
             }
         }
-        MdNode::CodeBlock(lang, code) => {
-            let lang_label = lang.as_deref().unwrap_or("");
-            rsx! {
-                div { key: "{key}", class: "mb-2 rounded bg-gray-950 border border-gray-700 overflow-hidden",
-                    if !lang_label.is_empty() {
-                        div { class: "px-2 py-0.5 text-[10px] text-gray-500 border-b border-gray-700 font-mono",
-                            "{lang_label}"
-                        }
-                    }
-                    pre { class: "p-2 text-xs font-mono text-gray-300 overflow-x-auto whitespace-pre-wrap",
-                        code { "{code}" }
-                    }
-                }
-            }
-        }
+        MdNode::CodeBlock(lang, code) => rsx! {
+            CodeBlock { key: "{key}", lang: lang.clone(), code: code.clone() }
+        },
         MdNode::BlockQuote(children) => rsx! {
             div { key: "{key}", class: "mb-2 pl-3 border-l-2 border-gray-600 text-gray-400 italic",
                 {render_blocks(children)}
@@ -717,6 +708,53 @@ mod render_tests {
         );
         dom.rebuild_in_place();
         dioxus_ssr::render(&dom)
+    }
+
+    #[test]
+    fn every_code_block_has_its_own_copy_control() {
+        let html = render("```rust\nlet x = 1;\nlet y = 2;\n```\n\n`inline`\n\n```\n<tag>& value\n\n  indented\n```\n\n~~~sh\necho third\n~~~");
+        assert_eq!(
+            html.matches("aria-label=\"Copy code\"").count(),
+            3,
+            "{html}"
+        );
+        assert_eq!(html.matches("<pre").count(), 3, "{html}");
+        assert!(html.contains("let x = 1;\nlet y = 2;\n"), "{html}");
+        assert!(
+            html.contains("&#60;tag&#62;&#38; value\n\n  indented\n"),
+            "{html}"
+        );
+        assert!(!html.contains("```"), "{html}");
+    }
+
+    #[test]
+    fn code_payloads_preserve_multiline_text_without_markdown_or_chrome() {
+        let source = "Intro\n\n```html\n<div>**literal** &amp;</div>\n\n\t雪  \n```\n\nBetween\n\n~~~\nsecond\n  block\n~~~";
+        let payloads: Vec<_> = parse_markdown(source)
+            .into_iter()
+            .filter_map(|node| match node {
+                MdNode::CodeBlock(_, code) => Some(code),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            payloads,
+            [
+                "<div>**literal** &amp;</div>\n\n\t雪  \n",
+                "second\n  block\n"
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_and_unclosed_fences_have_copy_controls() {
+        let html = render("> ```sh\n> first\n> second\n> ```\n\n- ```\n  nested\n  ```\n\n```txt\nstreaming\nnext");
+        assert_eq!(
+            html.matches("aria-label=\"Copy code\"").count(),
+            3,
+            "{html}"
+        );
+        assert!(html.contains("streaming\nnext"), "{html}");
     }
 
     #[test]
