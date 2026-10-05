@@ -168,29 +168,60 @@ pub async fn answer_callback(
         }
         MessageSender::Agent(asker_id) => {
             let asker_id = asker_id.clone();
-            claim_and_store(ctx, callback_id, answer, options, None).await?;
-
-            // A sync use_skill caller reads response_payload directly, so
-            // inbox delivery is suppressed (keyed per-callback).
-            if crate::skills::sync_wait::is_awaited(ctx.sync_parked, callback_id) {
-                debug!(
-                    callback_id = %callback_id,
-                    responder = %responder_id,
-                    "answer suppressed from inbox for synchronous skill callback"
-                );
-                auto_terminate(ctx, responder_id, callback_id, "sync-skill fulfill").await;
-                return Ok(Delivered::SyncSkill);
-            }
-            deliver_to_asker(
-                ctx,
-                responder_id,
-                &asker_id,
+            let sender = MessageSender::Agent(responder_id.to_string());
+            let delivery = Some(db::CallbackInboxDelivery {
+                sender: &sender,
+                recipient: &asker_id,
+                payload: answer,
+                workstream,
+                attachments,
+            });
+            let published = db::publish_callback_answer(
+                ctx.pool,
                 callback_id,
                 answer,
-                attachments,
-                workstream,
+                delivery,
+                ctx.interrupt_map,
+                Some(ctx.sync_parked),
             )
             .await
+            .map_err(|error| AnswerError::Db(error.to_string()))?
+            .ok_or(AnswerError::AlreadyResolved(CallbackStatus::Fulfilled))?;
+            events::emit(
+                ctx.events,
+                SystemEvent::CallbackFulfilled {
+                    id: callback_id.to_string(),
+                    response: answer.to_string(),
+                    options,
+                },
+            );
+            let delivered = match published {
+                db::CallbackAnswerPublication::Direct => Delivered::SyncSkill,
+                db::CallbackAnswerPublication::Inbox(message) => {
+                    events::emit(
+                        ctx.events,
+                        SystemEvent::MessageSent {
+                            id: message.id.clone(),
+                            sender,
+                            to: asker_id.clone(),
+                            msg_type: MessageType::CallbackResponse.as_str().to_string(),
+                            urgency: db::Urgency::Normal.as_str().to_string(),
+                            payload: message.payload,
+                            created_at: message.created_at,
+                            workstream: workstream.map(str::to_string),
+                            attachments: attachments.map(<[String]>::to_vec).unwrap_or_default(),
+                        },
+                    );
+                    Delivered::Inbox {
+                        message_id: message.id,
+                    }
+                }
+                db::CallbackAnswerPublication::RecipientGone => Delivered::RecipientGone {
+                    asker_title: asker_id,
+                },
+            };
+            auto_terminate(ctx, responder_id, callback_id, "answer delivery").await;
+            Ok(delivered)
         }
     }
 }
@@ -235,84 +266,6 @@ async fn claim_and_store(
         events::emit(ctx.events, event);
     }
     Ok(())
-}
-
-/// Queue the answer in an agent asker's inbox and wake them. Creation is
-/// liveness-conditional: the asker can terminate after the fulfill CAS.
-async fn deliver_to_asker(
-    ctx: &AnswerCtx<'_>,
-    responder_id: &str,
-    asker_id: &str,
-    callback_id: &str,
-    answer: &str,
-    attachments: Option<&[String]>,
-    workstream: Option<&str>,
-) -> Result<Delivered, AnswerError> {
-    // Signal BEFORE creating the message — create-first lets the dispatcher
-    // install the turn's channel before the signal fires, aborting that turn.
-    crate::interrupt::signal(
-        ctx.interrupt_map,
-        asker_id,
-        crate::interrupt::InterruptCause::PriorityMessage,
-    );
-    let sender = MessageSender::Agent(responder_id.to_string());
-    let created = db::create_message_if_recipient_active(
-        ctx.pool,
-        &sender,
-        asker_id,
-        MessageType::CallbackResponse,
-        db::Urgency::Normal,
-        workstream,
-        answer,
-        Some(callback_id),
-        attachments,
-    )
-    .await;
-
-    match created {
-        Ok(Some(msg)) => {
-            events::emit(
-                ctx.events,
-                SystemEvent::MessageSent {
-                    id: msg.id.clone(),
-                    sender,
-                    to: asker_id.to_string(),
-                    msg_type: MessageType::CallbackResponse.as_str().to_string(),
-                    urgency: db::Urgency::Normal.as_str().to_string(),
-                    payload: msg.payload.clone(),
-                    created_at: msg.created_at,
-                    workstream: workstream.map(str::to_string),
-                    attachments: attachments.map(<[String]>::to_vec).unwrap_or_default(),
-                },
-            );
-            // Terminate now — the response is durable, so the asker will see it.
-            auto_terminate(ctx, responder_id, callback_id, "answer delivery").await;
-            Ok(Delivered::Inbox { message_id: msg.id })
-        }
-        Ok(None) => {
-            // The hook still runs so a fork that won the CAS reaps itself.
-            auto_terminate(ctx, responder_id, callback_id, "undelivered answer").await;
-            Ok(Delivered::RecipientGone {
-                asker_title: asker_id.to_string(),
-            })
-        }
-        // Claimed but undeliverable: reopen so the ask can still be failed,
-        // or the asker waits on a callback marked answered that never came.
-        // A failed reopen is the one path that strands an asker silently.
-        Err(e) => {
-            match db::reopen_callback(ctx.pool, callback_id).await {
-                Ok(true) => {}
-                other => warn!(
-                    callback_id = %callback_id,
-                    responder = %responder_id,
-                    reopen = ?other,
-                    delivery_error = %e,
-                    "answer claimed but undeliverable AND not reopened — asker is stranded"
-                ),
-            }
-            Err(AnswerError::Db(e.to_string()))
-        }
-    }
 }
 
 async fn auto_terminate(ctx: &AnswerCtx<'_>, responder_id: &str, callback_id: &str, at: &str) {

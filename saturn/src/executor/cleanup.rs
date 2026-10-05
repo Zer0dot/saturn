@@ -40,6 +40,24 @@ impl ExecutorContext {
     }
 
     /// Step 5: mark batch processed, emit MessageProcessed events, run post-turn compaction.
+    pub(super) async fn consume_messages(
+        &self,
+        agent_id: &str,
+        ids: &[String],
+    ) -> Result<(), ExecutorError> {
+        db::mark_messages_processed(&self.pool, ids).await?;
+        for id in ids {
+            events::emit(
+                &self.events,
+                SystemEvent::MessageProcessed {
+                    id: id.clone(),
+                    agent_id: agent_id.to_string(),
+                },
+            );
+        }
+        Ok(())
+    }
+
     pub(super) async fn post_turn_cleanup(
         &self,
         agent: &Agent,
@@ -54,16 +72,7 @@ impl ExecutorContext {
 
         // All-or-nothing: a crash mid-batch must not re-deliver already-landed siblings.
         let ids: Vec<String> = batch.iter().map(|i| i.message.id.clone()).collect();
-        db::mark_messages_processed(&self.pool, &ids).await?;
-        for id in &ids {
-            events::emit(
-                &self.events,
-                SystemEvent::MessageProcessed {
-                    id: id.clone(),
-                    agent_id: agent.id.clone(),
-                },
-            );
-        }
+        self.consume_messages(&agent.id, &ids).await?;
         end.release_finalization();
 
         let batch_len = ids.len();

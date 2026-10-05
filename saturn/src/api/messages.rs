@@ -374,6 +374,70 @@ async fn handle_callback_response(
         }
     }
 
+    let sender = MessageSender::User(user.id.clone());
+    let framed_payload = frame_ask_user_answer(
+        callback.question.as_deref(),
+        callback.options.as_deref(),
+        callback.sub_questions.as_deref(),
+        &body.payload,
+        callback.purpose.as_deref(),
+    );
+    let atts = (!body.attachments.is_empty()).then_some(body.attachments.as_slice());
+    if callback.purpose.is_none() {
+        let published = db::publish_callback_answer(
+            &state.pool,
+            callback_id,
+            &body.payload,
+            Some(db::CallbackInboxDelivery {
+                sender: &sender,
+                recipient: agent_id,
+                payload: &framed_payload,
+                workstream: None,
+                attachments: atts,
+            }),
+            &state.interrupt_map,
+            None,
+        )
+        .await;
+        return match published {
+            Ok(Some(db::CallbackAnswerPublication::Inbox(message))) => {
+                events::emit(
+                    &state.events,
+                    SystemEvent::CallbackFulfilled {
+                        id: callback_id.to_string(),
+                        response: body.payload.clone(),
+                        options: callback.options.clone().unwrap_or_default(),
+                    },
+                );
+                tracing::info!(
+                    target: "saturn::api",
+                    agent_id = %agent_id,
+                    message_id = %message.id,
+                    callback_id = %callback_id,
+                    payload_preview = %callback_payload_log_preview(None, &body.payload),
+                    "User callback response received via HTTP API"
+                );
+                emit_message_sent(&state.events, &message);
+                (StatusCode::CREATED, Json(message)).into_response()
+            }
+            Ok(None) => error_response(
+                StatusCode::CONFLICT,
+                "callback_already_resolved",
+                "Callback is already resolved",
+            ),
+            Ok(Some(
+                db::CallbackAnswerPublication::RecipientGone
+                | db::CallbackAnswerPublication::Direct,
+            )) => error_response(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "Agent is no longer active",
+            ),
+            Err(error) => db_error(error),
+        };
+    }
+    // The guard spans hooks, not a SQLite or interrupt mutex.
+    let _publication = crate::callback_delivery::UserAnswerGuard::new(agent_id);
     // CAS-claim before side effects: racing POSTs can both pass the Pending
     // check, but only one wins the UPDATE — the loser 409s; no double-enqueue.
     match db::fulfill_callback(&state.pool, callback_id).await {

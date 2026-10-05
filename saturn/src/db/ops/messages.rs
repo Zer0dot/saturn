@@ -185,6 +185,17 @@ pub async fn get_next_message(
     agent_id: &str,
     workstream: Option<&str>,
 ) -> Result<Option<Message>, sqlx::Error> {
+    get_next_message_with_executor(pool, agent_id, workstream).await
+}
+
+async fn get_next_message_with_executor<'e, E>(
+    executor: E,
+    agent_id: &str,
+    workstream: Option<&str>,
+) -> Result<Option<Message>, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
     let row = match workstream {
         Some(ws) => {
             sqlx::query_as::<_, MessageRow>(&format!(
@@ -198,7 +209,7 @@ pub async fn get_next_message(
             ))
             .bind(agent_id)
             .bind(ws)
-            .fetch_optional(pool)
+            .fetch_optional(executor)
             .await?
         }
         None => {
@@ -209,7 +220,7 @@ pub async fn get_next_message(
                  LIMIT 1"
             ))
             .bind(agent_id)
-            .fetch_optional(pool)
+            .fetch_optional(executor)
             .await?
         }
     };
@@ -226,7 +237,16 @@ pub async fn get_next_message_batch(
     agent_id: &str,
     workstream: Option<&str>,
 ) -> Result<Vec<Message>, sqlx::Error> {
-    let head = match get_next_message(pool, agent_id, workstream).await? {
+    let mut connection = pool.acquire().await?;
+    get_next_message_batch_with_connection(&mut connection, agent_id, workstream).await
+}
+
+pub(super) async fn get_next_message_batch_with_connection(
+    connection: &mut sqlx::SqliteConnection,
+    agent_id: &str,
+    workstream: Option<&str>,
+) -> Result<Vec<Message>, sqlx::Error> {
+    let head = match get_next_message_with_executor(&mut *connection, agent_id, workstream).await? {
         Some(m) => m,
         None => return Ok(Vec::new()),
     };
@@ -263,7 +283,7 @@ pub async fn get_next_message_batch(
             .bind(agent_id)
             .bind(ws)
             .bind(&head.id)
-            .fetch_all(pool)
+            .fetch_all(&mut *connection)
             .await?
         }
         (BatchArm::UserNormal, None) => {
@@ -275,7 +295,7 @@ pub async fn get_next_message_batch(
             ))
             .bind(agent_id)
             .bind(&head.id)
-            .fetch_all(pool)
+            .fetch_all(&mut *connection)
             .await?
         }
         // Urgent arms bypass the workstream filter, like the dequeue.
@@ -288,7 +308,7 @@ pub async fn get_next_message_batch(
             ))
             .bind(agent_id)
             .bind(&head.id)
-            .fetch_all(pool)
+            .fetch_all(&mut *connection)
             .await?
         }
         (BatchArm::AgentUrgent(sender_id), _) => {
@@ -302,7 +322,7 @@ pub async fn get_next_message_batch(
             .bind(agent_id)
             .bind(sender_id)
             .bind(&head.id)
-            .fetch_all(pool)
+            .fetch_all(&mut *connection)
             .await?
         }
     };

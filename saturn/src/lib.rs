@@ -1,6 +1,7 @@
 pub mod api;
 pub mod backup;
 pub mod callback_answer;
+mod callback_delivery;
 pub mod codex_oauth;
 pub mod config;
 pub mod context;

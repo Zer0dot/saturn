@@ -392,6 +392,10 @@ impl ExecutorContext {
             let mut interrupted: Option<InterruptCause> = None;
 
             let stream_end = 'attempt: loop {
+                if let Some(cause) = super::llm_retry::latched_interrupt(interrupt_rx) {
+                    self.emit_interrupt_notice(&agent.id, cause).await?;
+                    return Ok(TurnEnd::Interrupted(cause));
+                }
                 // Phase A: establish the stream connection, racing interrupt.
                 // `biased;` makes a same-tick ready stream-result win over the
                 // interrupt branch — unbiased select! could drop it otherwise.

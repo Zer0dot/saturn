@@ -6,7 +6,9 @@
 pub mod ping;
 
 use crate::config::{Config, ResolvedTiers};
-use crate::db::{self, Agent, AgentStatus, ReadyAgent, SqlitePool};
+#[cfg(test)]
+use crate::db::AgentStatus;
+use crate::db::{self, Agent, ReadyAgent, SqlitePool};
 use crate::events::{self, SystemEvent};
 use crate::executor::ExecutorContext;
 use crate::tools::protected::ProtectedPaths;
@@ -383,6 +385,31 @@ fn build_turn_context(
 }
 
 /// Main dispatcher loop. Runs forever until the process is killed.
+/// Reserve controls before the idle/batch acceptance transaction.
+pub async fn claim_dispatch_turn(
+    pool: &SqlitePool,
+    interrupt_map: &crate::InterruptMap,
+    agent_id: &str,
+) -> Result<
+    Option<(
+        db::DispatchClaim,
+        tokio::sync::watch::Receiver<Option<crate::interrupt::InterruptCause>>,
+    )>,
+    sqlx::Error,
+> {
+    let (sender, receiver) = tokio::sync::watch::channel(None);
+    if !crate::interrupt::install_turn_channel(interrupt_map, agent_id, sender.clone()) {
+        return Ok(None);
+    }
+    match db::claim_idle_agent_messages(pool, agent_id, ping::build_ping_payload).await {
+        Ok(Some(claim)) => Ok(Some((claim, receiver))),
+        result => {
+            crate::interrupt::remove_turn_channel(interrupt_map, agent_id, &sender);
+            result.map(|_| None)
+        }
+    }
+}
+
 pub async fn run_dispatcher(deps: DispatcherDeps) {
     let DispatcherDeps {
         pool,
@@ -656,42 +683,24 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
             currently_executing
         );
 
-        // Atomic idle→executing transition prevents double-dispatch.
+        // Reserve controls before accepting a copied batch.
         for agent in batch {
-            match db::transition_agent_status(
-                &pool,
-                &agent.id,
-                AgentStatus::Idle,
-                AgentStatus::Executing,
-            )
-            .await
-            {
-                Ok(false) => {
-                    debug!("Agent {} already transitioned, skipping", agent.id);
-                    continue;
-                }
-                Err(e) => {
-                    warn!("Failed to mark agent {} as executing: {}", agent.id, e);
-                    continue;
-                }
-                Ok(true) => {
-                    events::emit(
-                        &events,
-                        SystemEvent::AgentStatusChanged {
-                            id: agent.id.clone(),
-                            status: "executing".to_string(),
-                        },
-                    );
-                }
-            }
-            let (interrupt_tx, interrupt_rx) =
-                tokio::sync::watch::channel::<Option<crate::interrupt::InterruptCause>>(None);
-            {
-                interrupt_map
-                    .lock()
-                    .unwrap()
-                    .insert(agent.id.clone(), interrupt_tx.into());
-            }
+            let (claim, interrupt_rx) =
+                match claim_dispatch_turn(&pool, &interrupt_map, &agent.id).await {
+                    Ok(Some(turn)) => turn,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        warn!(agent_id = %agent.id, %error, "Failed to claim agent messages");
+                        continue;
+                    }
+                };
+            events::emit(
+                &events,
+                SystemEvent::AgentStatusChanged {
+                    id: agent.id.clone(),
+                    status: "executing".to_string(),
+                },
+            );
 
             // Snapshot tiers; settings writes after this affect only the next turn.
             let tiers_snapshot = resolved_tiers
@@ -751,7 +760,7 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
                 let dispatched_model = agent.model.clone();
                 let is_fork = agent.ephemeral_parent_id.is_some();
 
-                let exec_result = ctx.execute(agent, interrupt_rx).await;
+                let exec_result = ctx.execute_claimed(agent, interrupt_rx, claim).await;
 
                 // Terminal outcomes publish their notice + status only after
                 // winning the same boundary as reconnect-time model mutation.

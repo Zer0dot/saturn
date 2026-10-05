@@ -435,11 +435,13 @@ pub(crate) async fn stop_agent_with_finalization(
         agent.status,
         AgentStatus::Executing | AgentStatus::Reconnecting
     );
-    crate::interrupt::signal(
-        interrupt_map,
-        agent_id,
-        crate::interrupt::InterruptCause::OperatorStop,
-    );
+    if was_executing {
+        crate::interrupt::signal(
+            interrupt_map,
+            agent_id,
+            crate::interrupt::InterruptCause::OperatorStop,
+        );
+    }
     drop(finalization);
 
     let obligations_failed = fail_obligations_and_emit(

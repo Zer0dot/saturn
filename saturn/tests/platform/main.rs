@@ -13,6 +13,7 @@ mod model_context_settings;
 mod model_discovery;
 mod per_agent_model;
 mod redispatch_skip;
+mod reminder_delivery;
 mod system_prompt_notice;
 mod tier_heal;
 mod tier_settings;

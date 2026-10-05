@@ -115,7 +115,7 @@ On an explicit pause, checkpoint the current ref/head, evidence, open findings, 
 
 Distinguish estimates, active-work budgets, stalls, and explicit operator stops. Honor stop instructions and authorization limits. A missed estimate calls for a measured diagnosis/replan, never weaker tests or automatic budget renewal. Count all repairs toward request-to-ready time; exclude only documented pauses and label unknown queue/model time unknown. These are cooperative instructions, not runtime pause, cancellation, or budget enforcement.
 
-If an asker needs a decision or a callback ping requires reconciliation, send the necessary update without fulfilling an unfinished callback. Otherwise avoid heartbeat/status chatter while waiting; return the completed result through the original callback."#
+A callback reminder asks for internal reconciliation of its exact obligation IDs, not an external liveness update. Distinguish waiting from response_queued_in_inbox; an already-queued response is not a reason to retry, respawn, or duplicate work. Healthy dependent waits can end the turn quietly and stay open. Send an external update without callback_id only for an action-needed decision or real blocker, or one measured diagnosis/replan after a missed estimate. Never fulfill unfinished work, send unchanged waiting-status/heartbeat relays, spawn merely to show progress, or silently renew a budget. Return a completed assigned result through its original callback_id."#
 }
 
 /// Shared FILES block — single source for both prompt modes.

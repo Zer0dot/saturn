@@ -32,6 +32,33 @@ impl From<watch::Sender<Option<InterruptCause>>> for InterruptEntry {
     }
 }
 
+pub(crate) fn install_turn_channel(
+    map: &InterruptMap,
+    agent_id: &str,
+    sender: watch::Sender<Option<InterruptCause>>,
+) -> bool {
+    let mut entries = map.lock().unwrap();
+    if entries.contains_key(agent_id) {
+        return false;
+    }
+    entries.insert(agent_id.to_string(), sender.into());
+    true
+}
+
+pub(crate) fn remove_turn_channel(
+    map: &InterruptMap,
+    agent_id: &str,
+    sender: &watch::Sender<Option<InterruptCause>>,
+) {
+    let mut entries = map.lock().unwrap();
+    if entries
+        .get(agent_id)
+        .is_some_and(|entry| entry.sender.same_channel(sender))
+    {
+        entries.remove(agent_id);
+    }
+}
+
 /// Lock the active turn's final-answer boundary, if it still exists.
 pub async fn lock_finalization(map: &InterruptMap, agent_id: &str) -> Option<OwnedMutexGuard<()>> {
     let lock = map

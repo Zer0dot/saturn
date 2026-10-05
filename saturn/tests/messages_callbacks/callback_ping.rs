@@ -139,7 +139,7 @@ async fn idle_agent_with_unprocessed_message_is_not_pinged() {
 }
 
 #[tokio::test]
-async fn delegator_with_outbound_pending_is_not_pinged_until_grace_elapses() {
+async fn pending_agent_reply_suppresses_reminders_even_after_estimate() {
     // Outbound-pending delegator: no zombie short-circuit, waits expected_wait_secs.
     let pool = crate::common::test_pool().await;
     let requester = crate::common::create_test_agent(&pool, "requester", None).await;
@@ -168,8 +168,8 @@ async fn delegator_with_outbound_pending_is_not_pinged_until_grace_elapses() {
         .await
         .unwrap();
     assert!(
-        agents.iter().any(|a| a.id == responder.id),
-        "responder must be pinged once delegator grace elapses"
+        !agents.iter().any(|a| a.id == responder.id),
+        "an overdue dependency remains a wait, not a status-update trigger"
     );
 }
 
@@ -195,7 +195,7 @@ async fn messages_table_has_no_legacy_from_agent_column() {
 }
 
 #[tokio::test]
-async fn callback_ping_respects_delegator_grace() {
+async fn enqueue_suppresses_pending_agent_wait_past_estimate() {
     let pool = crate::common::test_pool().await;
     let requester = crate::common::create_test_agent(&pool, "requester", None).await;
     let responder = crate::common::create_test_agent(&pool, "responder", None).await;
@@ -216,8 +216,8 @@ async fn callback_ping_respects_delegator_grace() {
         .await
         .unwrap();
     assert!(
-        enqueue_callback_ping(&pool, &responder.id).await.is_some(),
-        "atomic reminder evaluation must enqueue after the grace period"
+        enqueue_callback_ping(&pool, &responder.id).await.is_none(),
+        "pending dependent work must remain suppressed after the estimate"
     );
 }
 
@@ -621,4 +621,207 @@ async fn failing_responder_obligations_retracts_only_linked_reminders() {
         .await
         .unwrap()
         .is_some());
+}
+
+#[tokio::test]
+async fn human_wait_never_enqueues_or_advances_a_reminder_timestamp() {
+    let pool = crate::common::test_pool().await;
+    let parent = crate::common::create_test_agent(&pool, "parent", None).await;
+    let recipient = crate::common::create_test_agent(&pool, "recipient", None).await;
+    let inbound = insert_pending_callback(&pool, &parent.id, &recipient.id, 1).await;
+    db::create_callback(
+        &pool,
+        &db::MessageSender::Agent(recipient.id.clone()),
+        None,
+        1,
+        None,
+        Some("choose"),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE callbacks SET created_at = 1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        assert!(db::list_agents_needing_callback_ping(&pool, 1)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(enqueue_callback_ping(&pool, &recipient.id).await.is_none());
+    }
+    assert!(db::get_callback(&pool, &inbound)
+        .await
+        .unwrap()
+        .unwrap()
+        .last_pinged_at
+        .is_none());
+}
+
+#[tokio::test]
+async fn stale_ready_snapshot_cannot_enqueue_for_a_busy_recipient() {
+    let pool = crate::common::test_pool().await;
+    let parent = crate::common::create_test_agent(&pool, "parent", None).await;
+    let recipient = crate::common::create_test_agent(&pool, "recipient", None).await;
+    let callback = insert_pending_callback(&pool, &parent.id, &recipient.id, 1).await;
+    assert!(!db::list_agents_needing_callback_ping(&pool, 1)
+        .await
+        .unwrap()
+        .is_empty());
+    for status in [
+        AgentStatus::Executing,
+        AgentStatus::Reconnecting,
+        AgentStatus::Errored,
+        AgentStatus::Terminated,
+    ] {
+        sqlx::query("UPDATE agents SET status = ? WHERE id = ?")
+            .bind(status.as_str())
+            .bind(&recipient.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(enqueue_callback_ping(&pool, &recipient.id).await.is_none());
+    }
+    assert!(db::get_callback(&pool, &callback)
+        .await
+        .unwrap()
+        .unwrap()
+        .last_pinged_at
+        .is_none());
+}
+
+#[tokio::test]
+async fn real_traffic_discards_reminder_without_closing_or_resetting_its_callback() {
+    let pool = crate::common::test_pool().await;
+    let parent = crate::common::create_test_agent(&pool, "parent", None).await;
+    let recipient = crate::common::create_test_agent(&pool, "recipient", None).await;
+    let callback = insert_pending_callback(&pool, &parent.id, &recipient.id, 1).await;
+    let reminder = enqueue_callback_ping(&pool, &recipient.id).await.unwrap();
+    let timestamp = db::get_callback(&pool, &callback)
+        .await
+        .unwrap()
+        .unwrap()
+        .last_pinged_at;
+    let traffic = crate::common::create_test_message(&pool, &recipient.id, "real work").await;
+    let claim = db::claim_idle_agent_messages(
+        &pool,
+        &recipient.id,
+        saturn::dispatcher::ping::build_ping_payload,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(claim.messages()[0].id, traffic.id);
+    assert!(db::get_message(&pool, &reminder.id)
+        .await
+        .unwrap()
+        .is_none());
+    let current = db::get_callback(&pool, &callback).await.unwrap().unwrap();
+    assert_eq!(current.status, db::CallbackStatus::Pending);
+    assert_eq!(current.last_pinged_at, timestamp);
+    assert!(db::claim_idle_agent_messages(
+        &pool,
+        &recipient.id,
+        saturn::dispatcher::ping::build_ping_payload
+    )
+    .await
+    .unwrap()
+    .is_none());
+}
+
+#[tokio::test]
+async fn copied_reminder_resolved_before_idle_claim_stays_silent() {
+    let pool = crate::common::test_pool().await;
+    let parent = crate::common::create_test_agent(&pool, "parent", None).await;
+    let recipient = crate::common::create_test_agent(&pool, "recipient", None).await;
+    let callback = insert_pending_callback(&pool, &parent.id, &recipient.id, 1).await;
+    let reminder = enqueue_callback_ping(&pool, &recipient.id).await.unwrap();
+    let stale_copy = db::get_next_message_batch(&pool, &recipient.id, None)
+        .await
+        .unwrap();
+    assert_eq!(stale_copy[0].id, reminder.id);
+    assert!(db::fulfill_callback(&pool, &callback).await.unwrap());
+    assert!(db::claim_idle_agent_messages(
+        &pool,
+        &recipient.id,
+        saturn::dispatcher::ping::build_ping_payload
+    )
+    .await
+    .unwrap()
+    .is_none());
+    assert_eq!(
+        db::get_agent(&pool, &recipient.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentStatus::Idle
+    );
+}
+
+#[tokio::test]
+async fn idle_claim_refreshes_exact_owned_reminder_and_excludes_new_waits() {
+    let pool = crate::common::test_pool().await;
+    let parent = crate::common::create_test_agent(&pool, "parent", None).await;
+    let recipient = crate::common::create_test_agent(&pool, "recipient", None).await;
+    let callback = insert_pending_callback(&pool, &parent.id, &recipient.id, 1).await;
+    let reminder = enqueue_callback_ping(&pool, &recipient.id).await.unwrap();
+    sqlx::query("UPDATE messages SET payload = 'obsolete' WHERE id = ?")
+        .bind(&reminder.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let claim = db::claim_idle_agent_messages(
+        &pool,
+        &recipient.id,
+        saturn::dispatcher::ping::build_ping_payload,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(claim.messages()[0].payload.contains(&callback));
+    assert!(claim.messages()[0]
+        .payload
+        .contains("end this turn quietly"));
+    assert_eq!(
+        db::get_agent(&pool, &recipient.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentStatus::Executing
+    );
+    db::transition_turn_end_to_idle(&pool, &recipient.id)
+        .await
+        .unwrap();
+    db::create_callback(
+        &pool,
+        &db::MessageSender::Agent(recipient.id.clone()),
+        None,
+        1,
+        None,
+        Some("choose"),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(db::claim_idle_agent_messages(
+        &pool,
+        &recipient.id,
+        saturn::dispatcher::ping::build_ping_payload
+    )
+    .await
+    .unwrap()
+    .is_none());
+    assert!(db::get_message(&pool, &reminder.id)
+        .await
+        .unwrap()
+        .is_none());
 }

@@ -307,19 +307,73 @@ impl ExecutorContext {
     pub async fn execute(
         &self,
         agent: Agent,
+        interrupt_rx: watch::Receiver<Option<crate::interrupt::InterruptCause>>,
+    ) -> Result<(), ExecutorError> {
+        self.execute_batch(agent, interrupt_rx, None).await
+    }
+
+    pub async fn execute_claimed(
+        &self,
+        agent: Agent,
+        interrupt_rx: watch::Receiver<Option<crate::interrupt::InterruptCause>>,
+        claim: db::DispatchClaim,
+    ) -> Result<(), ExecutorError> {
+        if claim.agent_id != agent.id {
+            return Err(ExecutorError::NoMessage);
+        }
+        self.execute_batch(agent, interrupt_rx, Some(claim.messages))
+            .await
+    }
+
+    async fn execute_batch(
+        &self,
+        agent: Agent,
         mut interrupt_rx: watch::Receiver<Option<crate::interrupt::InterruptCause>>,
+        accepted: Option<Vec<db::Message>>,
     ) -> Result<(), ExecutorError> {
         info!(
             "Executing agent: {} ({}) [model={}]",
             agent.title, agent.id, self.model
         );
 
+        let queued_control = { *interrupt_rx.borrow() };
+        if let Some(cause) = queued_control {
+            if matches!(
+                cause,
+                crate::interrupt::InterruptCause::OperatorStop
+                    | crate::interrupt::InterruptCause::Terminated
+            ) {
+                let stopped = match accepted {
+                    Some(messages) => messages,
+                    None => {
+                        db::get_next_message_batch(
+                            &self.pool,
+                            &agent.id,
+                            agent.workstream.as_deref(),
+                        )
+                        .await?
+                    }
+                };
+                let ids: Vec<String> = stopped.into_iter().map(|message| message.id).collect();
+                self.consume_messages(&agent.id, &ids).await?;
+            }
+            self.emit_interrupt_notice(&agent.id, cause).await?;
+            let mut end = TurnEnd::Interrupted(cause);
+            self.settle_fork_ask(&agent, &end).await?;
+            return self
+                .post_turn_cleanup(&agent, &[], &mut end, &mut interrupt_rx)
+                .await;
+        }
+
         // BYOK gate before the message locks so key-set + /retry re-dispatches cleanly.
         if let Some(err) = self.check_provider_key_or_error(&agent) {
             return Err(err);
         }
 
-        let batch = self.fetch_message_and_setup(&agent).await?;
+        let batch = match accepted {
+            Some(messages) => self.setup_messages(&agent, messages).await?,
+            None => self.fetch_message_and_setup(&agent).await?,
+        };
 
         let (mut history, _) = context::get_history_with_token_count(&self.pool, &agent.id).await?;
         self.normalize_history_for_provider(&agent.id, &mut history);

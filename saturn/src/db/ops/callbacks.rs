@@ -84,6 +84,35 @@ mod test_hooks {
     use std::sync::{Mutex, OnceLock};
     use tokio::sync::oneshot;
 
+    type PublicationGate = (oneshot::Sender<()>, oneshot::Receiver<()>);
+    static PUBLICATION_GATES: OnceLock<Mutex<std::collections::HashMap<String, PublicationGate>>> =
+        OnceLock::new();
+
+    pub fn install_publication_gate(
+        callback_id: &str,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (observed_tx, observed_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        PUBLICATION_GATES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .insert(callback_id.to_string(), (observed_tx, release_rx));
+        (observed_rx, release_tx)
+    }
+
+    pub async fn pause_publication(callback_id: &str) {
+        let gate = PUBLICATION_GATES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .remove(callback_id);
+        if let Some((observed, release)) = gate {
+            observed.send(()).unwrap();
+            release.await.unwrap();
+        }
+    }
+
     pub struct FailureReadGate {
         function: &'static str,
         observed: oneshot::Sender<()>,
@@ -133,10 +162,7 @@ mod test_hooks {
 /// `c.`-qualified since the `agents` join shares column names. Caller appends WHERE.
 const CALLBACK_SELECT_WITH_TARGET: &str = "SELECT c.id, c.sender_kind, c.sender_id, c.to_agent, c.status, c.created_at, c.expected_wait_secs, c.last_pinged_at, c.target_user_id, c.question, c.options, c.sub_questions, c.purpose, c.purpose_ref, c.response_payload, c.resolved_at, c.fail_reason, COALESCE(a.ephemeral_parent_id, c.to_agent) AS target_id FROM callbacks c LEFT JOIN agents a ON a.id = c.to_agent";
 
-/// Idle agents with pending callbacks due for a ping: (1) no outbound
-/// pending → fire now; (2) outbound pending → wait `expected_wait_secs`;
-/// (3) else throttled by `last_pinged_at + ping_interval_secs`.
-/// Ephemeral forks are excluded — they owe no action a ping could prompt.
+/// Idle, nonwaiting agents owing replies, throttled separately per callback.
 pub async fn list_agents_needing_callback_ping(
     pool: &SqlitePool,
     ping_interval_secs: u64,
@@ -147,26 +173,31 @@ pub async fn list_agents_needing_callback_ping(
          FROM agents a
          WHERE a.status = 'idle'
            AND a.ephemeral_parent_id IS NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM callbacks outbound
+             WHERE outbound.sender_kind = 'agent' AND outbound.sender_id = a.id
+               AND outbound.status = 'pending'
+           )
            AND EXISTS (
              SELECT 1 FROM callbacks c
              WHERE c.to_agent = a.id AND c.status = 'pending'
                AND (
-                 (c.last_pinged_at IS NULL AND NOT EXISTS (
-                     SELECT 1 FROM callbacks o
-                     WHERE o.sender_kind = 'agent' AND o.sender_id = a.id AND o.status = 'pending'
-                 ))
-                 OR (c.last_pinged_at IS NULL AND c.created_at + c.expected_wait_secs <= ?)
-                 OR (c.last_pinged_at IS NOT NULL AND c.last_pinged_at + ? <= ?)
+                 c.last_pinged_at IS NULL
+                 OR c.last_pinged_at + ? <= ?
                )
            )
            AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.to_agent = a.id AND m.processed = 0)"
     ))
-    .bind(ts)
     .bind(ping_interval_secs as i64)
     .bind(ts)
     .fetch_all(pool)
     .await
-    .map(|rows| rows.into_iter().map(row_to_agent).collect())
+    .map(|rows| {
+        rows.into_iter()
+            .map(row_to_agent)
+            .filter(|agent| !crate::callback_delivery::user_answer_in_flight(&agent.id))
+            .collect()
+    })
 }
 
 /// Atomically evaluate and enqueue a callback reminder for one agent.
@@ -184,6 +215,10 @@ where
     F: FnOnce(&[(String, String, String)], &[OutboundPendingCallback], i64) -> String,
 {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    if crate::callback_delivery::user_answer_in_flight(agent_id) {
+        tx.commit().await?;
+        return Ok(None);
+    }
     // The throttle begins when this writer owns current callback state.
     let ts = now();
     let inbound: Vec<(String, String, String)> = sqlx::query_as(
@@ -198,17 +233,18 @@ where
                AND recipient.status = 'idle'
                AND recipient.ephemeral_parent_id IS NULL
                AND NOT EXISTS (
+                 SELECT 1 FROM callbacks outbound
+                 WHERE outbound.sender_kind = 'agent' AND outbound.sender_id = recipient.id
+                   AND outbound.status = 'pending'
+               )
+               AND NOT EXISTS (
                  SELECT 1 FROM messages queued
                  WHERE queued.to_agent = recipient.id AND queued.processed = 0
                )
            )
            AND (
-             (c.last_pinged_at IS NULL AND NOT EXISTS (
-                 SELECT 1 FROM callbacks o
-                 WHERE o.sender_kind = 'agent' AND o.sender_id = ? AND o.status = 'pending'
-             ))
-             OR (c.last_pinged_at IS NULL AND c.created_at + c.expected_wait_secs <= ?)
-             OR (c.last_pinged_at IS NOT NULL AND c.last_pinged_at + ? <= ?)
+             c.last_pinged_at IS NULL
+             OR c.last_pinged_at + ? <= ?
            )
          ORDER BY (c.last_pinged_at IS NULL) DESC,
                   c.last_pinged_at ASC, c.created_at ASC, c.id ASC
@@ -216,8 +252,6 @@ where
     )
     .bind(agent_id)
     .bind(agent_id)
-    .bind(agent_id)
-    .bind(ts)
     .bind(ping_interval_secs as i64)
     .bind(ts)
     .fetch_all(&mut *tx)
@@ -252,6 +286,103 @@ where
         .await?;
     tx.commit().await?;
     Ok(Some(message))
+}
+
+/// Messages accepted together with the idle-to-executing dispatch claim.
+#[derive(Debug)]
+pub struct DispatchClaim {
+    pub(crate) agent_id: String,
+    pub(crate) messages: Vec<Message>,
+}
+
+impl DispatchClaim {
+    pub fn messages(&self) -> &[Message] {
+        &self.messages
+    }
+}
+
+pub fn is_callback_reminder(message: &Message) -> bool {
+    matches!(message.sender, MessageSender::System)
+        && message.msg_type == MessageType::System
+        && message.urgency == Urgency::Normal
+        && message.callback_id.is_some()
+}
+
+/// Accept a current batch from idle; reminder settlement after commit is concurrent.
+pub async fn claim_idle_agent_messages<F>(
+    pool: &SqlitePool,
+    agent_id: &str,
+    build_payload: F,
+) -> Result<Option<DispatchClaim>, sqlx::Error>
+where
+    F: FnOnce(&[(String, String, String)], &[OutboundPendingCallback], i64) -> String,
+{
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let current_workstream = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT workstream FROM agents WHERE id = ? AND status = 'idle'",
+    )
+    .bind(agent_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(current_workstream) = current_workstream else {
+        tx.commit().await?;
+        return Ok(None);
+    };
+
+    if crate::callback_delivery::user_answer_in_flight(agent_id) {
+        sqlx::query("DELETE FROM messages WHERE to_agent = ? AND processed = 0 AND sender_kind = 'system' AND msg_type = 'system' AND urgency = 'normal' AND callback_id IS NOT NULL")
+            .bind(agent_id).execute(&mut *tx).await?;
+    }
+    sqlx::query(
+        "DELETE FROM messages
+         WHERE to_agent = ? AND processed = 0 AND sender_kind = 'system'
+           AND msg_type = 'system' AND urgency = 'normal' AND callback_id IS NOT NULL
+           AND (
+             NOT EXISTS (SELECT 1 FROM callbacks c
+                         WHERE c.id = messages.callback_id AND c.to_agent = ? AND c.status = 'pending')
+             OR EXISTS (SELECT 1 FROM callbacks outbound
+                        WHERE outbound.sender_kind = 'agent' AND outbound.sender_id = ? AND outbound.status = 'pending')
+             OR EXISTS (SELECT 1 FROM messages traffic WHERE traffic.to_agent = ? AND traffic.processed = 0
+                        AND NOT (traffic.sender_kind = 'system' AND traffic.msg_type = 'system'
+                                 AND traffic.urgency = 'normal' AND traffic.callback_id IS NOT NULL))
+           )",
+    )
+    .bind(agent_id).bind(agent_id).bind(agent_id).bind(agent_id)
+    .execute(&mut *tx).await?;
+
+    let mut messages = super::messages::get_next_message_batch_with_connection(
+        &mut tx,
+        agent_id,
+        current_workstream.as_deref(),
+    )
+    .await?;
+    if messages.is_empty() {
+        tx.commit().await?;
+        return Ok(None);
+    }
+    if is_callback_reminder(&messages[0]) {
+        let inbound: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT c.id, COALESCE(a.title, 'unknown'), COALESCE(request.payload, 'no message found')
+             FROM callbacks c
+             LEFT JOIN agents a ON c.sender_kind = 'agent' AND a.id = c.sender_id
+             LEFT JOIN messages request ON request.callback_id = c.id AND request.msg_type = 'callback_request'
+             WHERE c.id = ? AND c.to_agent = ? AND c.status = 'pending'",
+        ).bind(messages[0].callback_id.as_deref()).bind(agent_id).fetch_all(&mut *tx).await?;
+        let outbound = list_outbound_pending_callbacks_with_executor(&mut *tx, agent_id).await?;
+        messages[0].payload = build_payload(&inbound, &outbound, now());
+        sqlx::query("UPDATE messages SET payload = ? WHERE id = ?")
+            .bind(&messages[0].payload)
+            .bind(&messages[0].id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query("UPDATE agents SET status = 'executing', last_activity = ? WHERE id = ? AND status = 'idle'")
+        .bind(now()).bind(agent_id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(Some(DispatchClaim {
+        agent_id: agent_id.to_string(),
+        messages,
+    }))
 }
 
 /// Create a callback obligation. `to_agent: None` = user-facing (ask_user),
@@ -413,6 +544,81 @@ pub async fn fulfill_callback(pool: &SqlitePool, id: &str) -> Result<bool, sqlx:
     }
     tx.commit().await?;
     Ok(res.rows_affected() == 1)
+}
+
+/// Optional inbox publication for a callback answer.
+pub struct CallbackInboxDelivery<'a> {
+    pub sender: &'a MessageSender,
+    pub recipient: &'a str,
+    pub payload: &'a str,
+    pub workstream: Option<&'a str>,
+    pub attachments: Option<&'a [String]>,
+}
+
+#[derive(Debug)]
+pub enum CallbackAnswerPublication {
+    Direct,
+    Inbox(Message),
+    RecipientGone,
+}
+
+/// Commit answer and local delivery together, without a fulfilled-but-unread gap.
+pub async fn publish_callback_answer(
+    pool: &SqlitePool,
+    callback_id: &str,
+    answer: &str,
+    delivery: Option<CallbackInboxDelivery<'_>>,
+    interrupt_map: &crate::InterruptMap,
+    sync_parked: Option<&crate::skills::sync_wait::SyncParked>,
+) -> Result<Option<CallbackAnswerPublication>, sqlx::Error> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let result = sqlx::query("UPDATE callbacks SET status = 'fulfilled', resolved_at = ?, response_payload = ? WHERE id = ? AND status = 'pending'")
+        .bind(now()).bind(answer).bind(callback_id).execute(&mut *tx).await?;
+    if result.rows_affected() == 0 {
+        tx.commit().await?;
+        return Ok(None);
+    }
+    #[cfg(test)]
+    test_hooks::pause_publication(callback_id).await;
+    retract_callback_reminder(&mut tx, callback_id).await?;
+    let message = if let Some(delivery) = delivery {
+        let active: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM agents WHERE id = ? AND status != 'terminated')",
+        )
+        .bind(delivery.recipient)
+        .fetch_one(&mut *tx)
+        .await?;
+        // Select direct transport only after all potentially delayed state reads.
+        if sync_parked.is_some_and(|set| crate::skills::sync_wait::is_awaited(set, callback_id)) {
+            CallbackAnswerPublication::Direct
+        } else if active {
+            crate::interrupt::signal(
+                interrupt_map,
+                delivery.recipient,
+                crate::interrupt::InterruptCause::PriorityMessage,
+            );
+            CallbackAnswerPublication::Inbox(
+                super::messages::create_message(
+                    &mut *tx,
+                    delivery.sender,
+                    delivery.recipient,
+                    MessageType::CallbackResponse,
+                    Urgency::Normal,
+                    delivery.workstream,
+                    delivery.payload,
+                    Some(callback_id),
+                    delivery.attachments,
+                )
+                .await?,
+            )
+        } else {
+            CallbackAnswerPublication::RecipientGone
+        }
+    } else {
+        CallbackAnswerPublication::Direct
+    };
+    tx.commit().await?;
+    Ok(Some(message))
 }
 
 /// Revert a CAS claim to `pending` (guarded by `status='fulfilled'` so it
@@ -1128,5 +1334,361 @@ mod tests {
             },
         )
         .await;
+    }
+    #[tokio::test]
+    async fn publication_commit_excludes_half_results_and_rolls_back_insert_failures() {
+        for human in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("publication.db");
+            let writer = wal_pool(&path, std::time::Duration::from_secs(5)).await;
+            sqlx::query("PRAGMA journal_mode = WAL")
+                .execute(&writer)
+                .await
+                .unwrap();
+            crate::db::run_migrations(&writer).await.unwrap();
+            let observer = wal_pool(&path, std::time::Duration::ZERO).await;
+            let parent = crate::db::create_agent(
+                &writer, "parent", None, None, None, None, None, None, false,
+            )
+            .await
+            .unwrap();
+            let recipient = crate::db::create_agent(
+                &writer,
+                "recipient",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+            let helper = crate::db::create_agent(
+                &writer, "helper", None, None, None, None, None, None, false,
+            )
+            .await
+            .unwrap();
+            create_callback(
+                &writer,
+                &MessageSender::Agent(parent.id),
+                Some(&recipient.id),
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            let callback = create_callback(
+                &writer,
+                &MessageSender::Agent(recipient.id.clone()),
+                (!human).then_some(helper.id.as_str()),
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            let (observed, release) = test_hooks::install_publication_gate(&callback.id);
+            let publishing_pool = writer.clone();
+            let publishing_id = callback.id.clone();
+            let target = recipient.id.clone();
+            let worker = tokio::spawn(async move {
+                let sender = if human {
+                    MessageSender::User("synthetic".into())
+                } else {
+                    MessageSender::Agent(helper.id)
+                };
+                publish_callback_answer(
+                    &publishing_pool,
+                    &publishing_id,
+                    "complete answer",
+                    Some(CallbackInboxDelivery {
+                        sender: &sender,
+                        recipient: &target,
+                        payload: "complete answer",
+                        workstream: None,
+                        attachments: None,
+                    }),
+                    &Default::default(),
+                    None,
+                )
+                .await
+            });
+            observed.await.unwrap();
+            let visible = get_callback(&observer, &callback.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(visible.status, CallbackStatus::Pending);
+            assert!(visible.response_payload.is_none());
+            assert!(!list_agents_needing_callback_ping(&observer, 1)
+                .await
+                .unwrap()
+                .iter()
+                .any(|agent| agent.id == recipient.id));
+            assert!(enqueue_callback_ping(
+                &observer,
+                &recipient.id,
+                1,
+                crate::dispatcher::ping::build_ping_payload
+            )
+            .await
+            .is_err());
+            assert!(claim_idle_agent_messages(
+                &observer,
+                &recipient.id,
+                crate::dispatcher::ping::build_ping_payload
+            )
+            .await
+            .is_err());
+            release.send(()).unwrap();
+            let CallbackAnswerPublication::Inbox(message) = worker.await.unwrap().unwrap().unwrap()
+            else {
+                panic!("expected inbox publication");
+            };
+            assert_eq!(message.callback_id.as_deref(), Some(callback.id.as_str()));
+            assert_eq!(
+                get_callback(&observer, &callback.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .response_payload
+                    .as_deref(),
+                Some("complete answer")
+            );
+            assert!(enqueue_callback_ping(
+                &observer,
+                &recipient.id,
+                1,
+                crate::dispatcher::ping::build_ping_payload
+            )
+            .await
+            .unwrap()
+            .is_none());
+            let claim = claim_idle_agent_messages(
+                &observer,
+                &recipient.id,
+                crate::dispatcher::ping::build_ping_payload,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(claim.messages()[0].msg_type, MessageType::CallbackResponse);
+
+            let another = create_callback(
+                &writer,
+                &MessageSender::Agent(recipient.id.clone()),
+                None,
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            sqlx::query("CREATE TRIGGER fail_response_insert BEFORE INSERT ON messages WHEN NEW.msg_type = 'callback_response' BEGIN SELECT RAISE(ABORT, 'response failed'); END").execute(&writer).await.unwrap();
+            let sender = MessageSender::User("synthetic".into());
+            let delivery = || {
+                Some(CallbackInboxDelivery {
+                    sender: &sender,
+                    recipient: &recipient.id,
+                    payload: "retry once",
+                    workstream: None,
+                    attachments: None,
+                })
+            };
+            assert!(publish_callback_answer(
+                &writer,
+                &another.id,
+                "retry once",
+                delivery(),
+                &Default::default(),
+                None
+            )
+            .await
+            .is_err());
+            let failed = get_callback(&writer, &another.id).await.unwrap().unwrap();
+            assert_eq!(failed.status, CallbackStatus::Pending);
+            assert!(failed.response_payload.is_none());
+            sqlx::query("DROP TRIGGER fail_response_insert")
+                .execute(&writer)
+                .await
+                .unwrap();
+            assert!(publish_callback_answer(
+                &writer,
+                &another.id,
+                "retry once",
+                delivery(),
+                &Default::default(),
+                None
+            )
+            .await
+            .unwrap()
+            .is_some());
+            assert!(publish_callback_answer(
+                &writer,
+                &another.id,
+                "duplicate",
+                delivery(),
+                &Default::default(),
+                None
+            )
+            .await
+            .unwrap()
+            .is_none());
+            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE callback_id = ? AND msg_type = 'callback_response'").bind(&another.id).fetch_one(&writer).await.unwrap();
+            assert_eq!(count, 1);
+        }
+    }
+    #[tokio::test]
+    async fn actual_answer_writer_routes_dropped_waiter_to_inbox_and_live_waiter_directly() {
+        for dropped in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let pool = wal_pool(
+                &dir.path().join("sync.db"),
+                std::time::Duration::from_secs(5),
+            )
+            .await;
+            crate::db::run_migrations(&pool).await.unwrap();
+            let parent =
+                crate::db::create_agent(&pool, "parent", None, None, None, None, None, None, false)
+                    .await
+                    .unwrap();
+            let asker =
+                crate::db::create_agent(&pool, "asker", None, None, None, None, None, None, false)
+                    .await
+                    .unwrap();
+            let responder = crate::db::create_agent(
+                &pool,
+                "responder",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+            create_callback(
+                &pool,
+                &MessageSender::Agent(parent.id),
+                Some(&asker.id),
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            let callback = create_callback(
+                &pool,
+                &MessageSender::Agent(asker.id.clone()),
+                Some(&responder.id),
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            let parked = crate::skills::sync_wait::new_parked();
+            let guard =
+                crate::skills::sync_wait::ParkGuard::new(parked.clone(), callback.id.clone());
+            let (observed, release) = test_hooks::install_publication_gate(&callback.id);
+            let writer = pool.clone();
+            let id = callback.id.clone();
+            let waits = parked.clone();
+            let worker = tokio::spawn(async move {
+                let (events, _) = tokio::sync::broadcast::channel(16);
+                let workspace = crate::config::WorkspaceConfig {
+                    enabled: false,
+                    ..Default::default()
+                };
+                let interrupts = Default::default();
+                let ctx = crate::callback_answer::AnswerCtx {
+                    pool: &writer,
+                    events: &events,
+                    workspace: &workspace,
+                    interrupt_map: &interrupts,
+                    sync_parked: &waits,
+                };
+                crate::callback_answer::answer_callback(
+                    &ctx,
+                    &responder.id,
+                    &id,
+                    "complete sync result",
+                    None,
+                    None,
+                )
+                .await
+            });
+            observed.await.unwrap();
+            let guard = if dropped {
+                drop(guard);
+                None
+            } else {
+                Some(guard)
+            };
+            release.send(()).unwrap();
+            let delivered = worker.await.unwrap().unwrap();
+            let inbox = crate::db::get_agent_inbox(&pool, &asker.id, false)
+                .await
+                .unwrap();
+            if dropped {
+                assert!(matches!(
+                    delivered,
+                    crate::callback_answer::Delivered::Inbox { .. }
+                ));
+                assert_eq!(inbox.len(), 1);
+                assert_eq!(inbox[0].callback_id.as_deref(), Some(callback.id.as_str()));
+                assert_eq!(inbox[0].payload, "complete sync result");
+            } else {
+                assert!(matches!(
+                    delivered,
+                    crate::callback_answer::Delivered::SyncSkill
+                ));
+                assert!(inbox.is_empty());
+                assert_eq!(
+                    get_callback(&pool, &callback.id)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .response_payload
+                        .as_deref(),
+                    Some("complete sync result")
+                );
+                drop(guard);
+                assert!(enqueue_callback_ping(
+                    &pool,
+                    &asker.id,
+                    1,
+                    crate::dispatcher::ping::build_ping_payload
+                )
+                .await
+                .unwrap()
+                .is_some());
+            }
+        }
     }
 }

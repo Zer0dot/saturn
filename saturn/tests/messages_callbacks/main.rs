@@ -5,6 +5,7 @@ mod ask_user_exec;
 mod callback_interrupts_asker;
 mod callback_log_redaction;
 mod callback_ping;
+mod callback_publication;
 mod credential_lifecycle;
 mod github_repo_grant_callback;
 mod message_batching;

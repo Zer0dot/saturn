@@ -30,7 +30,11 @@ fn test_tiers(model: &str) -> ResolvedTiers {
 }
 
 /// Minimal executor wired to a mock LLM endpoint that must never be hit.
-fn executor_for(pool: sqlx::SqlitePool, endpoint: String, model: &str) -> ExecutorContext {
+pub(super) fn executor_for(
+    pool: sqlx::SqlitePool,
+    endpoint: String,
+    model: &str,
+) -> ExecutorContext {
     let config = Config::default();
     let resolver = genai::resolver::ServiceTargetResolver::from_resolver_fn(
         move |mut target: genai::ServiceTarget| {

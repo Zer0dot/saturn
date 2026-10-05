@@ -73,6 +73,17 @@ impl ExecutorContext {
             return Err(ExecutorError::NoMessage);
         }
 
+        if messages.iter().any(db::is_callback_reminder) {
+            return Err(ExecutorError::NoMessage);
+        }
+        self.setup_messages(agent, messages).await
+    }
+
+    pub(super) async fn setup_messages(
+        &self,
+        agent: &Agent,
+        messages: Vec<Message>,
+    ) -> Result<Vec<BatchItem>, ExecutorError> {
         let mut items = Vec::with_capacity(messages.len());
         for message in messages {
             // sender_title (LLM "From:") + from_label (history) per message.
