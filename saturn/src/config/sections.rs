@@ -707,13 +707,9 @@ pub struct ContextConfig {
     #[serde(default = "default_compact_threshold")]
     pub compact_threshold: usize,
 
-    /// Tokens of most-recent history kept verbatim across compaction (rest
-    /// is summarized), preserving the agent's active train of thought. `0`
-    /// disables tail-preservation — falls back to summarizing all history.
-    ///
-    /// Rule of thumb: leave ≥80K headroom under `compact_threshold` so
-    /// `summary + tail + system_prompt + tools_def` fits next turn (default
-    /// 160K/200K leaves ~130K for the summary at a 30K tail).
+    /// Token budget for recent working history after tool payload reduction.
+    /// Includes existing summaries and boundary excerpts, not the new summary.
+    /// `0` summarizes all history; retain room for prompt/tool/summary overhead.
     #[serde(default = "default_compact_tail_tokens")]
     pub compact_tail_tokens: usize,
 }

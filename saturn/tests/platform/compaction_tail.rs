@@ -1,14 +1,7 @@
-//! Tail-preserving compaction.
-//!
-//! `pick_tail_split` finds a split point with a meaningful pre-tail, walking
-//! back over `ChatRole::Tool` rows so the tail never starts orphaned (`None`
-//! if nothing's worth summarizing). `replace_history_prefix_with_summary`
-//! keeps tail rows verbatim and puts the summary first.
+//! History persistence and explicit truncation.
 
-use genai::chat::{ChatMessage, ChatRole, ContentPart, MessageContent, ToolCall, ToolResponse};
-use saturn::context::{
-    format_summary_message, pick_compaction_strategy, pick_tail_split, CompactionStrategy,
-};
+use genai::chat::{ChatMessage, ChatRole, ContentPart, MessageContent};
+use saturn::context::format_summary_message;
 use saturn::db;
 
 use crate::common::test_pool;
@@ -29,150 +22,10 @@ fn assistant_text(text: &str) -> ChatMessage {
     }
 }
 
-fn assistant_tool_call(call_id: &str, fn_name: &str) -> ChatMessage {
-    ChatMessage {
-        role: ChatRole::Assistant,
-        content: MessageContent::from_tool_calls(vec![ToolCall {
-            call_id: call_id.into(),
-            fn_name: fn_name.into(),
-            fn_arguments: serde_json::json!({}),
-            thought_signatures: None,
-        }]),
-        options: None,
-    }
-}
-
-fn tool_response(call_id: &str, body: &str) -> ChatMessage {
-    ChatMessage {
-        role: ChatRole::Tool,
-        content: MessageContent::from_tool_responses(vec![ToolResponse::new(
-            call_id.to_string(),
-            body.to_string(),
-        )]),
-        options: None,
-    }
-}
-
 /// Produces ~`approx_tokens` of text (cl100k_base ~1 token/word for ASCII).
 fn padding(approx_tokens: usize) -> String {
     let word = "lorem ";
     word.repeat(approx_tokens)
-}
-
-#[test]
-fn pick_tail_split_returns_some_when_pretail_is_summarizable() {
-    let history = vec![
-        user_msg(&padding(10_000)),
-        assistant_text(&padding(10_000)),
-        user_msg(&padding(10_000)),
-        assistant_text(&padding(10_000)),
-        user_msg("recent question"),
-        assistant_text("recent answer"),
-    ];
-
-    let split = pick_tail_split(&history, 1_000).expect("should split");
-    assert!(split > 0, "summary needs something to summarize");
-    assert!(split < history.len(), "tail can't be empty");
-}
-
-#[test]
-fn pick_tail_split_returns_none_when_history_fits_in_tail() {
-    // Whole history fits in the tail target — nothing to summarize.
-    let history = vec![user_msg("tiny"), assistant_text("tiny answer")];
-    assert!(pick_tail_split(&history, 100_000).is_none());
-}
-
-#[test]
-fn pick_tail_split_returns_none_when_pretail_below_floor() {
-    // Pre-tail is below the 4K-token MIN_PRETAIL_TOKENS floor.
-    let history = vec![
-        user_msg(&padding(500)),
-        assistant_text(&padding(500)),
-        user_msg("recent"),
-        assistant_text("recent answer"),
-    ];
-    assert!(pick_tail_split(&history, 200).is_none());
-}
-
-#[test]
-fn pick_tail_split_walks_back_over_tool_response() {
-    // Walk-back must pull the split off a Tool response onto the preceding
-    // Assistant(tool_calls), so the tail doesn't start orphaned.
-    let history = vec![
-        user_msg(&padding(5_000)),
-        assistant_text(&padding(5_000)),
-        user_msg(&padding(5_000)),
-        assistant_tool_call("call_1", "bash"),
-        tool_response("call_1", "stdout: hi"),
-        assistant_text("final answer"),
-    ];
-
-    let split = pick_tail_split(&history, 50).expect("should split");
-    // Split's first row must not be a Tool response (would split the round).
-    assert_ne!(
-        history[split].role,
-        ChatRole::Tool,
-        "tail must not start with a Tool response (orphaned from its ToolCall)"
-    );
-    let tool_call_idx = history
-        .iter()
-        .position(|m| {
-            m.content
-                .parts()
-                .iter()
-                .any(|p| matches!(p, ContentPart::ToolCall(_)))
-        })
-        .unwrap();
-    assert!(
-        split <= tool_call_idx,
-        "tail must include the Assistant(tool_calls) at idx {tool_call_idx}; got split={split}",
-    );
-}
-
-#[test]
-fn pick_tail_split_pulls_back_past_interleaved_round() {
-    // A row interleaved mid-round (concurrent history writer) sits between
-    // the tool_use and its result. The Tool-walkback alone stops at that row,
-    // stranding the result in the tail with its tool_use summarized away — a
-    // durable orphan the API rejects. The split must land on the owner.
-    let history = vec![
-        user_msg(&padding(5_000)),
-        assistant_text(&padding(5_000)),
-        user_msg(&padding(5_000)),
-        assistant_tool_call("call_1", "bash"),
-        user_msg("[notice] system prompt changed"),
-        tool_response("call_1", &padding(100)),
-        assistant_text("final answer"),
-    ];
-
-    let split = pick_tail_split(&history, 50).expect("should split");
-    assert!(
-        split <= 3,
-        "tail keeps the round's tool_use (idx 3); got split={split}"
-    );
-}
-
-#[test]
-fn pick_tail_split_keeps_tail_rounds_with_repeated_ids() {
-    // Moonshot-shaped ids repeat across rounds. A tail response whose true
-    // (nearest-preceding) owner is also in the tail must not drag the split
-    // back to the FIRST same-id round — that degrades every compaction of
-    // such histories to WholeReplace.
-    let history = vec![
-        user_msg(&padding(5_000)),
-        assistant_tool_call("functions.bash:0", "bash"),
-        tool_response("functions.bash:0", "round 1 result"),
-        user_msg(&padding(5_000)),
-        assistant_tool_call("functions.bash:0", "bash"),
-        tool_response("functions.bash:0", &padding(100)),
-        assistant_text("final answer"),
-    ];
-
-    let split = pick_tail_split(&history, 50).expect("should split");
-    assert_eq!(
-        split, 4,
-        "tail starts at the round whose response it holds, not round 1"
-    );
 }
 
 #[tokio::test]
@@ -759,75 +612,6 @@ async fn replace_history_prefix_with_summary_keeps_tail_verbatim() {
             .await
             .unwrap();
     assert_eq!(remaining, 3);
-}
-
-// Strategy/format helpers isolate fork/skip/prefix picks from the LLM call.
-
-#[test]
-fn strategy_skip_on_empty_history() {
-    assert_eq!(
-        pick_compaction_strategy(&[], 30_000, false),
-        CompactionStrategy::Skip
-    );
-}
-
-#[test]
-fn strategy_whole_replace_for_fork_even_with_large_history() {
-    // Forks whole-replace: split can't cross the inherited/own history boundary.
-    let history = vec![
-        user_msg(&padding(10_000)),
-        assistant_text(&padding(10_000)),
-        user_msg(&padding(10_000)),
-        assistant_text("recent"),
-    ];
-    assert_eq!(
-        pick_compaction_strategy(&history, 30_000, true),
-        CompactionStrategy::WholeReplace
-    );
-}
-
-#[test]
-fn strategy_whole_replace_when_tail_tokens_zero() {
-    // tail_tokens=0 must degrade to whole-replace, not silently skip compaction.
-    let history = vec![
-        user_msg(&padding(10_000)),
-        assistant_text(&padding(10_000)),
-        user_msg("recent"),
-    ];
-    assert_eq!(
-        pick_compaction_strategy(&history, 0, false),
-        CompactionStrategy::WholeReplace
-    );
-}
-
-#[test]
-fn strategy_whole_replace_when_pretail_below_floor() {
-    // Pre-tail too small → whole-replace, not skip (threshold already tripped).
-    let history = vec![
-        user_msg(&padding(500)),
-        assistant_text(&padding(500)),
-        user_msg("recent"),
-    ];
-    assert_eq!(
-        pick_compaction_strategy(&history, 200, false),
-        CompactionStrategy::WholeReplace
-    );
-}
-
-#[test]
-fn strategy_prefix_keep_tail_for_persistent_summarizable_history() {
-    let history = vec![
-        user_msg(&padding(10_000)),
-        assistant_text(&padding(10_000)),
-        user_msg(&padding(10_000)),
-        assistant_text("recent answer"),
-    ];
-    match pick_compaction_strategy(&history, 1_000, false) {
-        CompactionStrategy::PrefixKeepTail { split } => {
-            assert!(split > 0 && split < history.len());
-        }
-        other => panic!("expected PrefixKeepTail, got {other:?}"),
-    }
 }
 
 #[test]

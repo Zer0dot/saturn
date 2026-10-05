@@ -20,7 +20,7 @@ pub struct ModelContextOverride {
     pub max_tokens: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compact_threshold: Option<usize>,
-    /// Percent of the effective threshold kept verbatim across compaction;
+    /// Percent of the effective threshold retained as recent working history;
     /// replaces the absolute global `compact_tail_tokens` when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retain_percent: Option<u8>,

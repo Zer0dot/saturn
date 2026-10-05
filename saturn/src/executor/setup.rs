@@ -168,7 +168,11 @@ fn compaction_failure_is_terminal(err: &context::CompactionError) -> bool {
             super::llm_retry::classify_llm_error(e),
             super::llm_retry::LlmRetryClass::Fatal
         ),
-        E::NoSummary | E::Refusal { .. } | E::Truncated { .. } | E::AgentMissing => true,
+        E::SummaryInputTooLarge { .. }
+        | E::NoSummary
+        | E::Refusal { .. }
+        | E::Truncated { .. }
+        | E::AgentMissing => true,
     }
 }
 

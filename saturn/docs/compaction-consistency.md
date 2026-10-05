@@ -27,6 +27,15 @@ captured rows, reorders, fork-bound changes, and termination remain incompatible
 never commit a stale summary. After commit, the caller reloads the actual resulting
 history before any normal provider request.
 
+## Recent-history budget
+
+- Reduce historical tools to bounded identity/inputs and outcome metadata; omit output bodies. Unconfirmed execution stays unknown, never replayed automatically.
+- Retain recent projected rows in `cl100k_base` tokens: override `retain_percent` × effective threshold, or global `compact_tail_tokens`. Existing summaries count; the new summary/prompt/schemas are separate overhead.
+- A crossing row becomes a counted UTF-8 boundary excerpt; summarize its full projected content with the older prefix. If even its marker cannot fit, summarize that row without an excerpt.
+- Projection fitting the budget retains every row with a non-answer marker, without a provider summary. Zero budget or inherited fork history uses whole replacement.
+- Refuse summarizer dispatch above the model window minus explicit output reservation, with token-only diagnostics and history unchanged.
+- Commit transformed JSON one-to-one with source UUID/linkage/labels/timestamps. Compaction runs outside tool execution; tool-history text is not an assistant answer.
+
 ## Recovery
 
 An incompatible revision conflict discards the summary, loads a new snapshot and

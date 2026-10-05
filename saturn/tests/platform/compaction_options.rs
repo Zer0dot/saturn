@@ -49,13 +49,12 @@ fn compaction_options() -> genai::chat::ChatOptions {
     ))
 }
 
-/// Agent whose history clears `MIN_PRETAIL_TOKENS` (4k). The rows total well
-/// under the 30k tail budget, so this exercises the WholeReplace strategy.
+/// History with an older prefix beyond the 30k tail budget.
 async fn agent_with_history(pool: &sqlx::SqlitePool) -> String {
     let agent = db::create_agent(pool, "compactee", None, None, None, None, None, None, false)
         .await
         .unwrap();
-    let filler = "lorem ipsum dolor sit amet ".repeat(400);
+    let filler = "lorem ipsum dolor sit amet ".repeat(1_200);
     for i in 0..6 {
         let m = genai::chat::ChatMessage::user(format!("{filler} turn {i}"));
         db::append_history_message(pool, &agent.id, &m, None, Some("user"))
@@ -1061,8 +1060,9 @@ async fn provider_projection_row_count_is_not_treated_as_a_history_race() {
         .compact(&agent.id, 50_000, None)
         .await
         .expect("synthetic provider repair must not alter the DB revision");
-    assert_eq!(compacted.len(), 1);
-    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    assert_eq!(compacted.len(), 3);
+    assert_eq!(compacted.last().unwrap().role, genai::chat::ChatRole::User);
+    assert!(server.received_requests().await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1106,6 +1106,7 @@ async fn executor_retries_incompatible_edit_before_its_normal_provider_request()
             compact_tail_tokens: 5_000,
         },
     );
+    ctx.max_output_tokens = Some(16_000);
     ctx.client = client_for(format!("{}/", server.uri()));
     ctx.provider_keys.write().unwrap().set(
         saturn::provider_keys::ProviderName::Anthropic,
@@ -1716,6 +1717,7 @@ async fn rename_notice_during_summary_is_preserved_without_resummarizing() {
             compact_tail_tokens: 5_000,
         },
     );
+    ctx.max_output_tokens = Some(16_000);
     ctx.client = client_for(format!("{}/", server.uri()));
     ctx.interrupt_map = state.interrupt_map.clone();
     ctx.events = state.events.clone();
@@ -2037,4 +2039,348 @@ async fn post_commit_oversized_append_reenters_bounded_guard_without_normal_requ
         format!("{history:?}").contains("Turn ended early: prompt still"),
         "second successful but nonprogressing compaction did not hit the bound"
     );
+}
+
+#[tokio::test]
+async fn compacted_unanswered_tool_history_redispatches_and_fork_answers_only_model_text() {
+    use genai::chat::{ChatMessage, ChatRole, MessageContent, ToolCall, ToolResponse};
+    type HistoryIdentity = (String, Option<String>, Option<String>, i64, i64);
+    for (is_fork, has_result) in [(false, true), (false, false), (true, true), (true, false)] {
+        let pool = test_pool().await;
+        let source = crate::common::create_test_agent(&pool, "source", None).await;
+        let (agent, callback) = if is_fork {
+            let fork = db::create_ephemeral_agent(
+                &pool, "fork", None, None, None, None, None, None, &source.id, None,
+            )
+            .await
+            .unwrap();
+            let callback = db::create_callback(
+                &pool,
+                &db::MessageSender::Agent(source.id.clone()),
+                Some(&fork.id),
+                60,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            db::set_agent_spawn_callback_id(&pool, &fork.id, &callback.id)
+                .await
+                .unwrap();
+            (
+                db::get_agent(&pool, &fork.id).await.unwrap().unwrap(),
+                Some(callback),
+            )
+        } else {
+            (source.clone(), None)
+        };
+        let message =
+            crate::common::create_test_message(&pool, &agent.id, "finish the operation").await;
+        db::append_history_message(
+            &pool,
+            &agent.id,
+            &ChatMessage::user("finish the operation"),
+            Some(&message.id),
+            Some("user:u1:Test"),
+        )
+        .await
+        .unwrap();
+        let calls = ChatMessage::assistant(MessageContent::from_tool_calls(vec![ToolCall {
+            call_id: "historical".into(),
+            fn_name: "send_message".into(),
+            fn_arguments: serde_json::json!({"to_agent":source.id, "payload":"already performed"}),
+            thought_signatures: None,
+        }]));
+        db::append_history_message(&pool, &agent.id, &calls, None, Some("self"))
+            .await
+            .unwrap();
+        if has_result {
+            db::append_history_message(
+                &pool,
+                &agent.id,
+                &ChatMessage::from(ToolResponse::new(
+                    "historical",
+                    r#"{"status":"sent","message_id":"already-sent"}"#,
+                )),
+                None,
+                Some("self"),
+            )
+            .await
+            .unwrap();
+        }
+        let (server, _started, attempts) = racing_server().await;
+        let mut ctx = executor_for(pool.clone(), MODEL, context_config());
+        ctx.client = client_for(format!("{}/", server.uri()));
+        ctx.provider_keys.write().unwrap().set(
+            saturn::provider_keys::ProviderName::Anthropic,
+            "test-key".into(),
+        );
+        let before: Vec<HistoryIdentity> = sqlx::query_as(
+            "SELECT id, message_id, from_label, created_at, rowid FROM agent_history WHERE agent_id = ? ORDER BY rowid"
+        ).bind(&agent.id).fetch_all(&pool).await.unwrap();
+        let projected = ctx.compact(&agent.id, 600_000, None).await.unwrap();
+        assert!(
+            attempts.lock().unwrap().is_empty(),
+            "projection-only path needs no provider summary"
+        );
+        assert_eq!(projected.last().unwrap().role, ChatRole::User);
+        assert!(db::has_history_for_message(&pool, &agent.id, &message.id)
+            .await
+            .unwrap());
+        let after: Vec<HistoryIdentity> = sqlx::query_as(
+            "SELECT id, message_id, from_label, created_at, rowid FROM agent_history WHERE agent_id = ? ORDER BY rowid"
+        ).bind(&agent.id).fetch_all(&pool).await.unwrap();
+        for (original, retained) in before.iter().zip(after.iter().skip(1)) {
+            assert_eq!(
+                (&original.0, &original.1, &original.2, original.3),
+                (&retained.0, &retained.1, &retained.2, retained.3)
+            );
+            assert!(retained.4 > original.4);
+        }
+        let (_tx, rx) = tokio::sync::watch::channel(None);
+        ctx.execute(agent.clone(), rx).await.unwrap();
+        let bodies = attempts.lock().unwrap().clone();
+        assert_eq!(
+            bodies.len(),
+            1,
+            "unanswered projected history must request the model"
+        );
+        let request: Value = serde_json::from_str(&bodies[0]).unwrap();
+        assert_eq!(request["stream"], true);
+        assert!(request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|m| m["content"].as_array().unwrap())
+            .all(|p| p["type"] == "text"));
+        assert!(
+            db::get_message(&pool, &message.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .processed
+        );
+        if let Some(callback) = callback {
+            let settled = db::get_callback(&pool, &callback.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(settled.status, db::CallbackStatus::Fulfilled);
+            assert_eq!(settled.response_payload.as_deref(), Some("normal answer"));
+            let inbox = db::get_agent_inbox(&pool, &source.id, false).await.unwrap();
+            assert_eq!(
+                inbox.len(),
+                1,
+                "only callback answer, never historical side-effect replay"
+            );
+        } else {
+            assert!(db::get_agent_inbox(&pool, &source.id, false)
+                .await
+                .unwrap()
+                .is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn bounded_boundary_projection_reaches_the_next_provider_request() {
+    use genai::chat::{ChatMessage, MessageContent, ToolCall, ToolResponse};
+    let pool = test_pool().await;
+    let agent = crate::common::create_test_agent(&pool, "bounded-request", None).await;
+    db::append_history_message(
+        &pool,
+        &agent.id,
+        &ChatMessage::user(" x".repeat(96_729)),
+        None,
+        Some("user"),
+    )
+    .await
+    .unwrap();
+    let calls = ChatMessage::assistant(MessageContent::from_tool_calls(vec![ToolCall {
+        call_id: "large".into(),
+        fn_name: "read_file".into(),
+        fn_arguments: serde_json::json!({"path":"large.txt"}),
+        thought_signatures: None,
+    }]));
+    db::append_history_message(&pool, &agent.id, &calls, None, Some("self"))
+        .await
+        .unwrap();
+    db::append_history_message(
+        &pool,
+        &agent.id,
+        &ChatMessage::from(ToolResponse::new(
+            "large",
+            serde_json::json!({"content":" z".repeat(550_000),"file_hash":"abc"}).to_string(),
+        )),
+        None,
+        Some("self"),
+    )
+    .await
+    .unwrap();
+    let message =
+        crate::common::create_test_message(&pool, &agent.id, "continue after the read").await;
+    let (server, _started, attempts) = racing_server().await;
+    let mut ctx = executor_for(
+        pool.clone(),
+        MODEL,
+        saturn::config::ContextConfig {
+            max_tokens: 1_000_000,
+            compact_threshold: 600_000,
+            compact_tail_tokens: 60_000,
+        },
+    );
+    ctx.client = client_for(format!("{}/", server.uri()));
+    ctx.provider_keys.write().unwrap().set(
+        saturn::provider_keys::ProviderName::Anthropic,
+        "test-key".into(),
+    );
+    let raw_tokens = saturn::context::count_history_tokens(
+        &db::get_history_messages(&pool, &agent.id).await.unwrap(),
+    );
+    assert!(raw_tokens > 600_000);
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    ctx.execute(agent.clone(), rx).await.unwrap();
+    let bodies = attempts.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 2, "summary then exactly one normal request");
+    let next: Value = serde_json::from_str(&bodies[1]).unwrap();
+    assert_eq!(next["stream"], true);
+    let history = db::get_history_messages(&pool, &agent.id).await.unwrap();
+    assert_eq!(history[1].role, genai::chat::ChatRole::User);
+    assert_eq!(
+        saturn::context::count_history_tokens(&history[1..history.len() - 2]),
+        60_000
+    );
+    assert!(history[0].content.parts().iter().any(|p| p
+        .as_text()
+        .is_some_and(|t| t.starts_with("[COMPACTED HISTORY - 96729 tokens"))));
+    let assembled_tokens = saturn::context::count_tokens(&next.to_string());
+    assert!(assembled_tokens < 600_000);
+    assert!(
+        db::get_message(&pool, &message.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .processed
+    );
+    eprintln!("raw={raw_tokens} summarized=96729 retained=60000 stored_summary={} assembled_wire_estimate={assembled_tokens}",saturn::context::count_history_tokens(&history[..1]));
+}
+
+#[tokio::test]
+async fn dense_small_tools_compact_within_the_provider_window() {
+    use genai::chat::{ChatMessage, MessageContent, ToolCall, ToolResponse};
+    let pool = test_pool().await;
+    let agent = crate::common::create_test_agent(&pool, "dense-small", None).await;
+    for i in 0..1_500 {
+        let id = format!("tiny-{i}");
+        let call = ChatMessage::assistant(MessageContent::from_tool_calls(vec![ToolCall {
+            call_id: id.clone(),
+            fn_name: "bash".into(),
+            fn_arguments: serde_json::json!({"command":"true"}),
+            thought_signatures: None,
+        }]));
+        db::append_history_message(&pool, &agent.id, &call, None, Some("self"))
+            .await
+            .unwrap();
+        db::append_history_message(
+            &pool,
+            &agent.id,
+            &ChatMessage::from(ToolResponse::new(
+                id,
+                r#"{"exit_code":0,"stdout":"","stderr":""}"#,
+            )),
+            None,
+            Some("self"),
+        )
+        .await
+        .unwrap();
+    }
+    let queued =
+        crate::common::create_test_message(&pool, &agent.id, "continue after the commands").await;
+    let (server, _started, attempts) = racing_server().await;
+    let mut ctx = executor_for(
+        pool.clone(),
+        MODEL,
+        saturn::config::ContextConfig {
+            max_tokens: 60_000,
+            compact_threshold: 30_000,
+            compact_tail_tokens: 3_000,
+        },
+    );
+    ctx.max_output_tokens = Some(2_000);
+    ctx.client = client_for(format!("{}/", server.uri()));
+    ctx.provider_keys.write().unwrap().set(
+        saturn::provider_keys::ProviderName::Anthropic,
+        "test-key".into(),
+    );
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    ctx.execute(agent.clone(), rx).await.unwrap();
+    let bodies = attempts.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 2, "one bounded summary, one continuation");
+    for body in &bodies {
+        let parsed: Value = serde_json::from_str(body).unwrap();
+        let tokens = saturn::context::count_tokens(body);
+        let output = parsed["max_tokens"].as_u64().unwrap() as usize;
+        assert!(
+            tokens + output <= 60_000,
+            "request over window: input={tokens} output={output}"
+        );
+        eprintln!("dense request input={tokens} reserved_output={output}");
+    }
+    assert!(
+        db::get_message(&pool, &queued.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .processed
+    );
+}
+
+#[tokio::test]
+async fn over_budget_summary_input_fails_before_provider_dispatch_or_commit() {
+    let pool = test_pool().await;
+    let agent = crate::common::create_test_agent(&pool, "input-budget", None).await;
+    db::append_history_message(
+        &pool,
+        &agent.id,
+        &genai::chat::ChatMessage::user(" x".repeat(20_000)),
+        None,
+        Some("user"),
+    )
+    .await
+    .unwrap();
+    let before = db::get_own_history_rowids(&pool, &agent.id).await.unwrap();
+    let (server, _started, attempts) = racing_server().await;
+    let mut ctx = executor_for(
+        pool.clone(),
+        MODEL,
+        saturn::config::ContextConfig {
+            max_tokens: 20_000,
+            compact_threshold: 10_000,
+            compact_tail_tokens: 1_000,
+        },
+    );
+    ctx.max_output_tokens = Some(2_000);
+    ctx.client = client_for(format!("{}/", server.uri()));
+    let error = ctx.compact(&agent.id, 20_000, None).await.unwrap_err();
+    assert!(
+        matches!(error,CompactionError::SummaryInputTooLarge {tokens,budget:18_000} if tokens>18_000)
+    );
+    assert!(attempts.lock().unwrap().is_empty());
+    assert_eq!(
+        before,
+        db::get_own_history_rowids(&pool, &agent.id).await.unwrap()
+    );
+    let (_tx, mut rx) =
+        tokio::sync::watch::channel(Some(saturn::interrupt::InterruptCause::OperatorStop));
+    assert!(matches!(
+        ctx.compact(&agent.id, 20_000, Some(&mut rx)).await,
+        Err(CompactionError::Interrupted {
+            cause: saturn::interrupt::InterruptCause::OperatorStop
+        })
+    ));
+    assert!(attempts.lock().unwrap().is_empty());
 }

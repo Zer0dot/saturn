@@ -1,5 +1,7 @@
 //! Auto-compacts agent history once it exceeds a configured token threshold.
 
+mod working_history;
+
 use crate::config::ContextConfig;
 use crate::db;
 use crate::events::{self, SystemEvent};
@@ -11,9 +13,6 @@ use tokio::sync::{broadcast, watch};
 use tracing::{debug, info, warn};
 
 use crate::interrupt::InterruptCause;
-
-/// Below this size, compaction is skipped; next threshold trip handles it.
-const MIN_PRETAIL_TOKENS: usize = 4_000;
 
 /// Whether the summarizer must stream. The ChatGPT subscription backend —
 /// the only thing Saturn points the Responses wire protocol at — rejects
@@ -70,7 +69,7 @@ fn message_to_text(msg: &ChatMessage) -> String {
         .parts()
         .iter()
         .filter_map(|part| match part {
-            ContentPart::Text(t) => Some(t.clone()),
+            ContentPart::Text(t) | ContentPart::ReasoningContent(t) => Some(t.clone()),
             ContentPart::ToolCall(tc) => {
                 Some(format!("tool_call: {} {}", tc.fn_name, tc.fn_arguments))
             }
@@ -79,6 +78,7 @@ fn message_to_text(msg: &ChatMessage) -> String {
                 let name = binary.name.as_deref().unwrap_or("unnamed");
                 Some(format!("[File: {} ({})]", name, binary.content_type))
             }
+            ContentPart::Custom(custom) => Some(custom.data.to_string()),
             _ => None,
         })
         .collect::<Vec<_>>()
@@ -146,134 +146,12 @@ pub async fn get_history_with_token_count(
     Ok((history, token_count))
 }
 
-/// Index where the verbatim tail starts, or `None` if compaction wouldn't help
-/// (history too short, tail covers everything, or pre-tail < MIN_PRETAIL_TOKENS).
-/// Walked back past `ChatRole::Tool` rows — never splits a tool-call/response pair.
-pub fn pick_tail_split(history: &[ChatMessage], tail_tokens: usize) -> Option<usize> {
-    if history.len() < 2 || tail_tokens == 0 {
-        return None;
-    }
-
-    // Tokenize each message once; boundary walk and pre-tail budget both read this.
-    let counts: Vec<usize> = history
-        .iter()
-        .map(|m| count_tokens(&message_to_text(m)))
-        .collect();
-
-    let mut acc = 0usize;
-    let mut idx = history.len();
-    while idx > 0 {
-        let i = idx - 1;
-        let t = counts[i];
-        if acc.saturating_add(t) >= tail_tokens {
-            idx = i;
-            break;
-        }
-        acc += t;
-        idx = i;
-    }
-
-    while idx < history.len() && history[idx].role == ChatRole::Tool {
-        if idx == 0 {
-            return None;
-        }
-        idx -= 1;
-    }
-
-    // A row interleaved mid-round (concurrent history writer) defeats the
-    // Tool-walkback above: the tail could keep a tool_result whose tool_use
-    // falls in the summarized prefix — a durable orphan the API rejects.
-    // Pull the split back to the owning assistant of any such response.
-    // Ownership is nearest-preceding: ids repeat across rounds (Moonshot's
-    // `functions.<name>:<idx>`), and the earliest same-id round would drag
-    // the split to round 1, degrading every compaction to WholeReplace.
-    let owners = tool_call_owners(history);
-    loop {
-        let mut stranded: Option<usize> = None;
-        for (j, m) in history.iter().enumerate().skip(idx) {
-            for p in m.content.parts() {
-                if let genai::chat::ContentPart::ToolResponse(tr) = p {
-                    let owner = owners
-                        .get(tr.call_id.as_str())
-                        .and_then(|list| list.iter().rev().find(|&&o| o < j))
-                        .copied();
-                    if let Some(o) = owner {
-                        if o < idx {
-                            stranded = Some(stranded.map_or(o, |s| s.min(o)));
-                        }
-                    }
-                }
-            }
-        }
-        match stranded {
-            Some(o) => idx = o,
-            None => break,
-        }
-    }
-
-    if idx == 0 {
-        return None;
-    }
-
-    let pretail_tokens: usize = counts[..idx].iter().sum();
-    if pretail_tokens < MIN_PRETAIL_TOKENS {
-        return None;
-    }
-
-    Some(idx)
-}
-
-/// Ascending indices of assistant messages carrying each call_id's tool_use.
-fn tool_call_owners(history: &[ChatMessage]) -> std::collections::HashMap<&str, Vec<usize>> {
-    let mut owners: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
-    for (i, m) in history.iter().enumerate() {
-        if m.role != ChatRole::Assistant {
-            continue;
-        }
-        for p in m.content.parts() {
-            if let genai::chat::ContentPart::ToolCall(tc) = p {
-                owners.entry(tc.call_id.as_str()).or_default().push(i);
-            }
-        }
-    }
-    owners
-}
-
-/// What `compact_history` will do with the current history.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CompactionStrategy {
-    /// History too small to compact — caller should keep what's there.
-    Skip,
-    /// Summarize entire history to one row (ephemeral forks, or no useful tail).
-    WholeReplace,
-    /// Summarize `history[..split]` and keep `history[split..]` verbatim.
-    PrefixKeepTail { split: usize },
-}
-
-/// Decide what compaction will do. Pure function — no DB or LLM calls.
-pub fn pick_compaction_strategy(
-    history: &[ChatMessage],
-    tail_tokens: usize,
-    is_fork: bool,
-) -> CompactionStrategy {
-    if history.is_empty() {
-        return CompactionStrategy::Skip;
-    }
-    if is_fork {
-        return CompactionStrategy::WholeReplace;
-    }
-    match pick_tail_split(history, tail_tokens) {
-        Some(split) => CompactionStrategy::PrefixKeepTail { split },
-        None => CompactionStrategy::WholeReplace,
-    }
-}
-
 /// Summary message stored at the head of history after compaction.
 /// `pretail_tokens` must count ONLY the summarized portion, not the tail.
 pub fn format_summary_message(pretail_tokens: usize, summary_text: &str) -> ChatMessage {
     // Assistant role keeps the LLM's continuity story coherent.
     ChatMessage::assistant(format!(
-        "[COMPACTED HISTORY - {} tokens compressed to summary]\n\n{}",
+        "[COMPACTED HISTORY - {} tokens compressed to summary]\n\n{}\n\n[tool#/result# are historical records; output bodies omitted; never replay automatically.]",
         pretail_tokens, summary_text
     ))
 }
@@ -284,10 +162,10 @@ fn format_compaction_prompt(history_text: &str, tail_preview: Option<&str>) -> S
     let tail_note = match tail_preview {
         Some(preview) => format!(
             "The summary you produce will be FOLLOWED by the most recent messages of the \
-             conversation, which the agent will read verbatim. Do not restate content \
-             that overlaps with the verbatim tail. Focus on durable context the agent \
+             conversation, with historical tools reduced to identity/inputs and oversized boundary entries excerpted. Do not restate content \
+             that overlaps with the retained tail excerpt. Preserve essential content outside that excerpt. Focus on durable context the agent \
              will need to recall but won't see in the tail.\n\n\
-             The verbatim tail begins with:\n```\n{}\n```",
+             The retained tail begins with:\n```\n{}\n```",
             preview
         ),
         None => "The summary will replace the full history, so nothing essential should be lost."
@@ -341,6 +219,7 @@ pub(crate) async fn compact_history_with_reconciliation(
     client: &Client,
     events: &broadcast::Sender<SystemEvent>,
     tail_tokens: usize,
+    input_budget: Option<usize>,
     chat_options: &genai::chat::ChatOptions,
     mut interrupt_rx: Option<&mut watch::Receiver<Option<InterruptCause>>>,
     interrupt_map: Option<&crate::InterruptMap>,
@@ -349,30 +228,33 @@ pub(crate) async fn compact_history_with_reconciliation(
         .await?
         .ok_or(CompactionError::AgentMissing)?;
     let history = snapshot.messages.as_slice();
-    let history_texts: Vec<String> = history.iter().map(message_to_text).collect();
-    let token_count: usize = history
-        .iter()
-        .map(|m| count_tokens(&message_to_text(m)) + signature_tokens(m))
-        .sum();
-
-    // Once a fork's inherited bound is gone, every row is its own and a tail
-    // maps normally. A live inherited view must whole-replace.
+    let token_count = count_history_tokens(history);
     let is_fork = snapshot.revision.has_inherited_history();
-
-    let strategy = pick_compaction_strategy(history, tail_tokens, is_fork);
-    let split = match strategy {
-        CompactionStrategy::Skip => {
-            warn!(agent_id = %agent_id, "Nothing to compact");
-            emit_attempt_finished(events, agent_id);
-            return Ok((Vec::new(), 0));
-        }
-        CompactionStrategy::WholeReplace => history.len(),
-        CompactionStrategy::PrefixKeepTail { split } => split,
-    };
-
-    let pretail: &[ChatMessage] = &history[..split];
-    let pretail_texts: &[String] = &history_texts[..split];
-    let pretail_tokens: usize = pretail_texts.iter().map(|t| count_tokens(t)).sum();
+    if history.is_empty() {
+        emit_attempt_finished(events, agent_id);
+        return Ok((Vec::new(), 0));
+    }
+    let working = working_history::prepare(history, tail_tokens, is_fork);
+    let split = working.split;
+    let pretail = working.summary.as_slice();
+    let pretail_texts: Vec<String> = pretail.iter().map(message_to_text).collect();
+    let pretail_tokens = count_history_tokens(pretail);
+    let projected_tokens = working.projected_tokens;
+    let retained_tail_tokens = count_history_tokens(&working.messages[split..]);
+    let retained_tool_tokens: usize = working.messages[split..]
+        .iter()
+        .zip(&history[split..])
+        .filter(|(_, source)| {
+            source.content.parts().iter().any(|p| {
+                matches!(
+                    p,
+                    genai::chat::ContentPart::ToolCall(_)
+                        | genai::chat::ContentPart::ToolResponse(_)
+                )
+            })
+        })
+        .map(|(message, _)| count_history_tokens(std::slice::from_ref(message)))
+        .sum();
 
     info!(
         agent_id = %agent_id,
@@ -380,9 +262,15 @@ pub(crate) async fn compact_history_with_reconciliation(
         messages = history.len(),
         pretail_messages = pretail.len(),
         pretail_tokens,
-        tail_messages = history.len() - pretail.len(),
+        tail_messages = history.len() - split,
+        tail_budget_tokens = tail_tokens,
+        projected_tokens,
+        projected_tool_tokens = working.tool_tokens,
+        retained_tail_tokens,
+        retained_tool_tokens,
+        boundary_tokens = working.boundary_tokens,
         is_fork,
-        ?strategy,
+        split,
         "Starting history compaction"
     );
 
@@ -409,14 +297,12 @@ pub(crate) async fn compact_history_with_reconciliation(
     }
 
     // Anchors the summarizer's "don't overlap with tail" instruction.
-    let tail_preview: Option<String> = match strategy {
-        CompactionStrategy::PrefixKeepTail { .. } => history_texts
-            .get(split)
-            .map(|t| truncate(t, 200).to_string()),
-        _ => None,
-    };
+    let tail_preview = working
+        .messages
+        .get(split)
+        .map(|m| truncate(&message_to_text(m), 200).to_string());
 
-    let system_prompt = "You are a context compaction system. Your job is to summarize an earlier portion of a conversation while the most recent messages remain visible to the agent verbatim.";
+    let system_prompt = "You are a context compaction system. Your job is to summarize an earlier portion of a conversation while bounded recent history remains visible to the agent.";
     let user_prompt = format_compaction_prompt(&history_text, tail_preview.as_deref());
 
     let messages = vec![
@@ -435,10 +321,31 @@ pub(crate) async fn compact_history_with_reconciliation(
         truncate(&user_prompt, 2000)
     );
 
+    let summarizer_request_tokens = if pretail.is_empty() {
+        0
+    } else {
+        count_history_tokens(&messages)
+    };
+    if let Some(rx) = interrupt_rx.as_deref_mut() {
+        if let Some(cause) = compaction_interrupt(rx) {
+            return Err(CompactionError::Interrupted { cause });
+        }
+    }
+    if let Some(budget) = input_budget {
+        if summarizer_request_tokens > budget {
+            return Err(CompactionError::SummaryInputTooLarge {
+                tokens: summarizer_request_tokens,
+                budget,
+            });
+        }
+    }
     let chat_req = ChatRequest::new(messages);
     // Both transports feed the same guards below — the checks are about what
     // the model returned, not how it was delivered.
     let request = async {
+        if pretail.is_empty() {
+            return Ok((Some("Recent working history retained. tool#/result# are historical records; output bodies omitted; never replay automatically.".to_string()), None));
+        }
         if requires_streaming(model) {
             stream_summary(client, model, chat_req, chat_options).await
         } else {
@@ -525,7 +432,13 @@ pub(crate) async fn compact_history_with_reconciliation(
         "Compaction complete"
     );
 
-    let summary_message = format_summary_message(pretail_tokens, &summary_text);
+    let summary_message = if pretail.is_empty() {
+        ChatMessage::user(format!(
+            "[COMPACTED HISTORY - recent working history retained]\n{summary_text}"
+        ))
+    } else {
+        format_summary_message(pretail_tokens, &summary_text)
+    };
 
     let _finalization = match interrupt_map {
         Some(map) => crate::interrupt::lock_finalization(map, agent_id).await,
@@ -536,40 +449,57 @@ pub(crate) async fn compact_history_with_reconciliation(
             return Err(CompactionError::Interrupted { cause });
         }
     }
-    let mode = match strategy {
-        CompactionStrategy::Skip => unreachable!("Skip returned above"),
-        CompactionStrategy::WholeReplace => db::HistoryCompactionMode::WholeReplace,
-        CompactionStrategy::PrefixKeepTail { split } => {
-            let tail_start_seq =
-                snapshot
-                    .revision
-                    .own_seq_at(split)
-                    .ok_or(CompactionError::HistoryChanged {
-                        expected_rows: snapshot.revision.row_count(),
-                        actual_rows: snapshot.revision.row_count(),
-                    })?;
-            db::HistoryCompactionMode::PrefixKeepTail { tail_start_seq }
-        }
+    let mode = if split == history.len() {
+        db::HistoryCompactionMode::WholeReplace
+    } else {
+        let tail_start_seq =
+            snapshot
+                .revision
+                .own_seq_at(split)
+                .ok_or(CompactionError::HistoryChanged {
+                    expected_rows: snapshot.revision.row_count(),
+                    actual_rows: snapshot.revision.row_count(),
+                })?;
+        db::HistoryCompactionMode::PrefixKeepTail { tail_start_seq }
     };
-    let preserved_appends =
-        db::commit_history_compaction(pool, &snapshot.revision, &summary_message, mode)
-            .await
-            .map_err(|error| match error {
-                db::HistoryCommitError::Database(error) => CompactionError::Database(error),
-                db::HistoryCommitError::AgentMissing => CompactionError::AgentMissing,
-                db::HistoryCommitError::Conflict {
-                    expected_rows,
-                    actual_rows,
-                } => CompactionError::HistoryChanged {
-                    expected_rows,
-                    actual_rows,
-                },
-            })?;
+    let preserved_appends = db::commit_history_compaction_with_tail(
+        pool,
+        &snapshot.revision,
+        &summary_message,
+        mode,
+        &working.messages[split..],
+    )
+    .await
+    .map_err(|error| match error {
+        db::HistoryCommitError::Database(error) => CompactionError::Database(error),
+        db::HistoryCommitError::AgentMissing => CompactionError::AgentMissing,
+        db::HistoryCommitError::Conflict {
+            expected_rows,
+            actual_rows,
+        } => CompactionError::HistoryChanged {
+            expected_rows,
+            actual_rows,
+        },
+    })?;
     let new_history = db::get_history_snapshot(pool, agent_id)
         .await?
         .ok_or(CompactionError::AgentMissing)?
         .messages;
 
+    info!(
+        agent_id = %agent_id,
+        raw_history_tokens = token_count,
+        summarized_input_tokens = pretail_tokens,
+        summarizer_request_tokens,
+        retained_tail_tokens,
+        retained_tool_tokens,
+        tail_budget_tokens = tail_tokens,
+        summary_tokens = count_history_tokens(std::slice::from_ref(&summary_message)),
+        summary_kind = if pretail.is_empty() { "projection_marker" } else { "llm_summary" },
+        reloaded_history_tokens = count_history_tokens(&new_history),
+        preserved_appends,
+        "Compaction token accounting"
+    );
     events::emit(
         events,
         SystemEvent::CompactionCompleted {
@@ -601,6 +531,7 @@ pub async fn compact_history(
         client,
         events,
         tail_tokens,
+        None,
         chat_options,
         interrupt_rx,
         interrupt_map,
@@ -727,6 +658,8 @@ pub enum CompactionError {
     Database(#[from] sqlx::Error),
     #[error("LLM error: {0}")]
     Llm(#[from] genai::Error),
+    #[error("compaction input exceeds model budget ({tokens} tokens, {budget} available); no summary request sent")]
+    SummaryInputTooLarge { tokens: usize, budget: usize },
     #[error("LLM returned no summary")]
     NoSummary,
     #[error("model '{model}' declined to summarize (safety refusal)")]

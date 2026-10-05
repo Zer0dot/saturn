@@ -95,8 +95,7 @@ fn only_the_responses_protocol_takes_the_streaming_path() {
 async fn compaction_summarizer_requests_a_stream() {
     let pool = test_pool().await;
     let agent = create_test_agent(&pool, "Worker", None).await;
-    // Enough history that compaction has a prefix worth summarizing
-    // (MIN_PRETAIL_TOKENS is 4k).
+
     for i in 0..60 {
         let text = "lorem ipsum dolor sit amet ".repeat(40);
         let msg = if i % 2 == 0 {

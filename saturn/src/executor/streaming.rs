@@ -307,6 +307,15 @@ impl ExecutorContext {
                         );
                         let rebuilt_prompt_tokens =
                             context::count_history_tokens(messages) + tools_def_tokens;
+                        info!(
+                            agent_id = %agent.id,
+                            assembled_request_tokens = rebuilt_prompt_tokens,
+                            history_and_system_tokens = context::count_history_tokens(messages),
+                            tool_schema_tokens = tools_def_tokens,
+                            tail_budget_tokens = self.context_config.compact_tail_tokens,
+                            threshold = self.context_config.compact_threshold,
+                            "Post-compaction request token accounting"
+                        );
                         if rebuilt_prompt_tokens >= self.context_config.compact_threshold {
                             warn!(
                                 agent_id = %agent.id,
@@ -381,6 +390,19 @@ impl ExecutorContext {
                 ),
             )))
             .with_tools(tools_def.clone());
+            info!(
+                agent_id = %agent.id,
+                assembled_request_tokens = context::count_history_tokens(&chat_req.messages) + tools_def_tokens,
+                history_and_system_tokens = context::count_history_tokens(&chat_req.messages),
+                tool_schema_tokens = tools_def_tokens,
+                native_tool_tokens = chat_req.messages.iter()
+                    .filter(|m| m.content.parts().iter().any(|p| matches!(p, ContentPart::ToolCall(_) | ContentPart::ToolResponse(_))))
+                    .map(|m| context::count_history_tokens(std::slice::from_ref(m)))
+                    .sum::<usize>(),
+                tail_budget_tokens = self.context_config.compact_tail_tokens,
+                threshold = self.context_config.compact_threshold,
+                "Provider request token accounting"
+            );
             let options = self.chat_options(TURN_MAX_OUTPUT_TOKENS);
 
             // Reconnect-retry state, per tool round: connect-phase transport

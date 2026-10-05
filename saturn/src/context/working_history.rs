@@ -1,0 +1,610 @@
+use super::{count_history_tokens, count_tokens, message_to_text};
+use genai::chat::{ChatMessage, ChatRole, ContentPart, MessageContent};
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+
+const INPUT_TOKENS: usize = 256;
+const ID_TOKENS: usize = 48;
+const METADATA_TOKENS: usize = 128;
+
+/// One message per source row, including a counted boundary excerpt.
+pub(super) struct WorkingHistory {
+    pub messages: Vec<ChatMessage>,
+    pub split: usize,
+    pub summary: Vec<ChatMessage>,
+    pub boundary_tokens: usize,
+    pub tool_tokens: usize,
+    pub projected_tokens: usize,
+}
+
+pub(super) fn prepare(history: &[ChatMessage], budget: usize, is_fork: bool) -> WorkingHistory {
+    let messages = compact_tools(history);
+    let tool_tokens = messages
+        .iter()
+        .zip(history)
+        .filter(|(_, original)| original.content.parts().iter().any(is_tool_part))
+        .map(|(m, _)| count_history_tokens(std::slice::from_ref(m)))
+        .sum();
+    let projected_tokens = count_history_tokens(&messages);
+    let mut working = WorkingHistory {
+        split: messages.len(),
+        messages,
+        summary: Vec::new(),
+        boundary_tokens: 0,
+        tool_tokens,
+        projected_tokens,
+    };
+    if budget == 0 || is_fork {
+        working.summary = working.messages.clone();
+        return working;
+    }
+    let mut remaining = budget;
+    for index in (0..working.messages.len()).rev() {
+        let tokens = count_history_tokens(&working.messages[index..index + 1]);
+        if tokens <= remaining {
+            remaining -= tokens;
+            working.split = index;
+            continue;
+        }
+        if let Some(excerpt) = boundary_excerpt(&working.messages[index], remaining) {
+            working.summary = working.messages[..=index].to_vec();
+            working.boundary_tokens = count_history_tokens(std::slice::from_ref(&excerpt));
+            working.messages[index] = excerpt;
+            working.split = index;
+        }
+        break;
+    }
+    if working.boundary_tokens == 0 {
+        working.summary = working.messages[..working.split].to_vec();
+    }
+    working
+}
+
+fn is_tool_part(part: &ContentPart) -> bool {
+    matches!(
+        part,
+        ContentPart::ToolCall(_) | ContentPart::ToolResponse(_)
+    )
+}
+
+const UNCONFIRMED: &str = " [execution unconfirmed]";
+
+struct ToolOwner {
+    row: usize,
+    name: String,
+    ordinal: usize,
+    confirmed: bool,
+    pending_parts: Vec<usize>,
+}
+
+impl ToolOwner {
+    fn confirm(&mut self, parts: &mut [ContentPart]) {
+        self.confirmed = true;
+        for index in self.pending_parts.drain(..) {
+            if let ContentPart::Text(text) = &mut parts[index] {
+                text.truncate(text.len() - UNCONFIRMED.len());
+            }
+        }
+    }
+}
+
+fn compact_tools(history: &[ChatMessage]) -> Vec<ChatMessage> {
+    let mut owners: HashMap<&str, ToolOwner> = HashMap::new();
+    let mut ordinal = 0usize;
+    let mut result: Vec<ChatMessage> = Vec::with_capacity(history.len());
+    for (index, message) in history.iter().enumerate() {
+        let has_tools = message.content.parts().iter().any(is_tool_part);
+        if !has_tools {
+            result.push(message.clone());
+            continue;
+        }
+        let mut parts = Vec::new();
+        for part in message.content.parts() {
+            match part {
+                ContentPart::ToolCall(call) => {
+                    let owner = owners
+                        .entry(call.call_id.as_str())
+                        .or_insert_with(|| ToolOwner {
+                            row: index,
+                            name: String::new(),
+                            ordinal,
+                            confirmed: false,
+                            pending_parts: Vec::new(),
+                        });
+                    // Same-row repeated ids share completion state.
+                    if owner.row != index {
+                        owner.row = index;
+                        owner.confirmed = false;
+                        owner.pending_parts.clear();
+                    }
+                    owner.name = bounded_text(&call.fn_name, ID_TOKENS);
+                    owner.ordinal = ordinal;
+                    let unknown = if owner.confirmed {
+                        ""
+                    } else {
+                        owner.pending_parts.push(parts.len());
+                        UNCONFIRMED
+                    };
+                    parts.push(ContentPart::Text(format!(
+                        "tool#{ordinal} {} {}{unknown}",
+                        owner.name,
+                        bounded_text(
+                            &compact_value(&call.fn_arguments, 0).to_string(),
+                            INPUT_TOKENS
+                        )
+                    )));
+                    ordinal += 1;
+                }
+                ContentPart::ToolResponse(response) => {
+                    let parsed = serde_json::from_str::<Value>(&response.content).ok();
+                    let mut metadata = Map::new();
+                    if let Some(Value::Object(fields)) = parsed {
+                        for key in [
+                            "status",
+                            "exit_code",
+                            "error",
+                            "interrupted",
+                            "cause",
+                            "path",
+                            "filename",
+                            "file_hash",
+                            "new_hash",
+                            "id",
+                            "callback_id",
+                            "replacements",
+                            "truncated",
+                        ] {
+                            if let Some(value) = fields.get(key) {
+                                metadata.insert(key.into(), compact_value(value, 0));
+                            }
+                        }
+                    }
+                    let identity = if let Some(owner) = owners.get_mut(response.call_id.as_str()) {
+                        if owner.row == index {
+                            owner.confirm(&mut parts);
+                        } else {
+                            let mut previous =
+                                std::mem::take(&mut result[owner.row].content).into_parts();
+                            owner.confirm(&mut previous);
+                            result[owner.row].content = MessageContent::from_parts(previous);
+                        }
+                        format!("{} {}", owner.ordinal, owner.name)
+                    } else {
+                        "? unknown".into()
+                    };
+                    parts.push(ContentPart::Text(format!(
+                        "result#{identity} {}",
+                        bounded_text(&Value::Object(metadata).to_string(), METADATA_TOKENS)
+                    )));
+                }
+                ContentPart::ThoughtSignature(_) | ContentPart::ReasoningContent(_) => {}
+                ContentPart::Text(text) if message.role == ChatRole::Tool => {
+                    parts.push(ContentPart::Text(format!(
+                        "[Historical tool output omitted; {} bytes]",
+                        text.len()
+                    )));
+                }
+                ContentPart::Binary(binary) => {
+                    parts.push(ContentPart::Text(format!(
+                        "[Historical tool file: {} ({}); body omitted]",
+                        bounded_text(binary.name.as_deref().unwrap_or("unnamed"), ID_TOKENS),
+                        bounded_text(&binary.content_type, ID_TOKENS)
+                    )));
+                }
+                ContentPart::Custom(_) => parts.push(ContentPart::Text(
+                    "[Historical tool metadata omitted]".into(),
+                )),
+                other => parts.push(other.clone()),
+            }
+        }
+        result.push(ChatMessage {
+            role: ChatRole::User,
+            content: MessageContent::from_parts(parts),
+            options: message.options.clone(),
+        });
+    }
+    result
+}
+
+fn compact_value(value: &Value, depth: usize) -> Value {
+    match value {
+        Value::String(text) => Value::String(bounded_text(text, 64)),
+        Value::Array(values) if depth < 3 => {
+            let mut kept: Vec<Value> = values
+                .iter()
+                .take(8)
+                .map(|v| compact_value(v, depth + 1))
+                .collect();
+            if values.len() > kept.len() {
+                kept.push(json!({"omitted_items": values.len() - kept.len()}));
+            }
+            Value::Array(kept)
+        }
+        Value::Object(fields) if depth < 3 => {
+            let mut kept = Map::new();
+            for (key, value) in fields.iter().take(16) {
+                kept.insert(bounded_text(key, 16), compact_value(value, depth + 1));
+            }
+            if fields.len() > kept.len() {
+                kept.insert("omitted_fields".into(), json!(fields.len() - kept.len()));
+            }
+            Value::Object(kept)
+        }
+        Value::Array(_) | Value::Object(_) => Value::String("[nested content omitted]".into()),
+        other => other.clone(),
+    }
+}
+
+fn bounded_text(text: &str, budget: usize) -> String {
+    if count_tokens(text) <= budget {
+        return text.to_string();
+    }
+    let marker = format!(" [omitted; {} bytes total]", text.len());
+    fit_suffix(text, &marker, budget).unwrap_or_default()
+}
+
+// Count the assembled excerpt, not a separately tokenized prefix + marker.
+fn fit_suffix(text: &str, marker: &str, budget: usize) -> Option<String> {
+    if count_tokens(marker) > budget {
+        return None;
+    }
+    let tokens = super::TOKENIZER.encode_with_special_tokens(text);
+    let mut keep = budget
+        .saturating_sub(count_tokens(marker))
+        .min(tokens.len());
+    loop {
+        if let Ok(prefix) = super::TOKENIZER.decode(tokens[..keep].to_vec()) {
+            let excerpt = format!("{prefix}{marker}");
+            if count_tokens(&excerpt) <= budget {
+                return Some(excerpt);
+            }
+        }
+        keep = keep.checked_sub(1)?;
+    }
+}
+
+fn boundary_excerpt(message: &ChatMessage, budget: usize) -> Option<ChatMessage> {
+    let original_tokens = count_history_tokens(std::slice::from_ref(message));
+    let marker =
+        format!("\n[BOUNDARY EXCERPT - remainder omitted; {original_tokens} tokens in full entry]");
+    let text = fit_suffix(&message_to_text(message), &marker, budget)?;
+    Some(ChatMessage {
+        role: message.role.clone(),
+        content: MessageContent::from_text(text),
+        options: None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{effective_context_config, ContextConfig, ModelContextOverride};
+    use genai::chat::{ToolCall, ToolResponse};
+
+    fn call(id: &str, args: Value) -> ChatMessage {
+        ChatMessage::assistant(MessageContent::from_tool_calls(vec![ToolCall {
+            call_id: id.into(),
+            fn_name: "write_file".into(),
+            fn_arguments: args,
+            thought_signatures: None,
+        }]))
+    }
+
+    fn response(id: &str, text: &str) -> ChatMessage {
+        ChatMessage::from(ToolResponse::new(id, text))
+    }
+
+    fn text(message: &ChatMessage) -> String {
+        message_to_text(message)
+    }
+
+    #[test]
+    fn reported_marker_shape_retains_sixty_k_of_projected_history() {
+        let mut history = vec![
+            ChatMessage::user(" x".repeat(96_729)),
+            call(
+                "large",
+                json!({"path":"large.txt", "content":" y".repeat(200_000)}),
+            ),
+            response(
+                "large",
+                &json!({"content":" z".repeat(500_000), "new_hash":"abc"}).to_string(),
+            ),
+        ];
+        for index in 0..100 {
+            history.push(ChatMessage::user(format!(
+                "recent-{index} {}",
+                " x".repeat(10)
+            )));
+        }
+        assert_eq!(count_history_tokens(&history[..1]), 96_729);
+        let global = ContextConfig {
+            max_tokens: 1_000_000,
+            compact_threshold: 600_000,
+            compact_tail_tokens: 0,
+        };
+        for percent in [1, 10, 20, 50, 90] {
+            let config = effective_context_config(
+                &global,
+                Some(&ModelContextOverride {
+                    retain_percent: Some(percent),
+                    ..Default::default()
+                }),
+                None,
+            );
+            let working = prepare(&history, config.compact_tail_tokens, false);
+            let tail_tokens = count_history_tokens(&working.messages[working.split..]);
+            assert!(tail_tokens <= config.compact_tail_tokens);
+            if percent <= 10 {
+                assert!(tail_tokens >= config.compact_tail_tokens - 4);
+                assert_eq!(working.split, 0);
+                assert_eq!(count_history_tokens(&working.summary), 96_729);
+                assert!(working.boundary_tokens > 0);
+            }
+            assert_eq!(working.messages.len(), history.len());
+            assert_eq!(
+                text(working.messages.last().unwrap()),
+                text(history.last().unwrap())
+            );
+            assert!(working.tool_tokens < 1_000);
+            eprintln!("percent={percent} raw={} projected={} summarized={} retained={tail_tokens} tools={} boundary={}",
+                count_history_tokens(&history), working.projected_tokens, count_history_tokens(&working.summary),
+                working.tool_tokens, working.boundary_tokens);
+        }
+    }
+
+    #[test]
+    fn tool_heavy_projection_fitting_budget_preserves_all_rows_without_summary() {
+        let mut history = Vec::new();
+        for index in 0..20 {
+            let id = format!("call-{index}");
+            history.push(call(
+                &id,
+                json!({"path":format!("{index}.txt"), "content":" huge".repeat(1_000)}),
+            ));
+            history.push(response(
+                &id,
+                &json!({"content":" body".repeat(30_000), "new_hash":format!("hash-{index}")})
+                    .to_string(),
+            ));
+        }
+        assert!(count_history_tokens(&history) > 600_000);
+        let working = prepare(&history, 60_000, false);
+        assert_eq!(working.split, 0);
+        assert!(working.summary.is_empty());
+        assert_eq!(working.messages.len(), history.len());
+        assert!(working.projected_tokens < 20_000);
+        for message in &working.messages {
+            assert_eq!(message.role, ChatRole::User);
+            assert!(message
+                .content
+                .parts()
+                .iter()
+                .all(|p| matches!(p, ContentPart::Text(_))));
+            assert!(count_history_tokens(std::slice::from_ref(message)) < 500);
+        }
+        let outcome = text(&working.messages[1]);
+        assert!(outcome.contains("hash-0"));
+        assert!(!outcome.contains(" body"));
+    }
+
+    #[test]
+    fn multipart_boundary_counts_marker_reasoning_and_signature_weight() {
+        let huge = ChatMessage::user(MessageContent::from_parts(vec![
+            ContentPart::Text("🌌".repeat(3_000)),
+            ContentPart::Text("later-part ".repeat(3_000)),
+            ContentPart::ReasoningContent("reasoning ".repeat(3_000)),
+            ContentPart::ThoughtSignature("opaque".repeat(3_000)),
+            ContentPart::from_custom(json!({"data":"custom ".repeat(3_000)}), None),
+        ]));
+        for budget in [1, 20, 100, 1_000] {
+            let history = vec![
+                ChatMessage::user("earlier"),
+                huge.clone(),
+                ChatMessage::assistant("newest"),
+            ];
+            let working = prepare(&history, budget, false);
+            let tail = &working.messages[working.split..];
+            assert!(count_history_tokens(tail) <= budget);
+            if working.boundary_tokens > 0 {
+                assert!(text(&tail[0]).contains("BOUNDARY EXCERPT"));
+                assert!(working.summary.len() >= working.split);
+                assert_eq!(tail[0].content.parts().len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_ids_interleaved_notices_and_missing_results_are_descriptive_only() {
+        let history = vec![
+            call("reused", json!({"path":"first"})),
+            ChatMessage::user("notice"),
+            response("reused", r#"{"error":"failed","exit_code":1}"#),
+            call("reused", json!({"path":"second"})),
+        ];
+        let working = prepare(&history, 10_000, false);
+        assert_eq!(working.split, 0);
+        assert!(text(&working.messages[0]).starts_with("tool#0 write_file"));
+        assert_eq!(text(&working.messages[1]), "notice");
+        assert!(text(&working.messages[2]).contains("failed"));
+        assert!(text(&working.messages[3]).contains("execution unconfirmed"));
+        assert!(working.messages.iter().all(|m| m.role == ChatRole::User));
+    }
+
+    #[test]
+    fn completion_backpatch_preserves_duplicate_reused_and_orphan_records() {
+        let duplicate_calls = ChatMessage {
+            role: ChatRole::Assistant,
+            content: MessageContent::from_parts(vec![
+                ContentPart::Text("before".into()),
+                call("shared", json!({"path":"first"}))
+                    .content
+                    .into_parts()
+                    .remove(0),
+                ContentPart::ThoughtSignature("discard".into()),
+                call("shared", json!({"path":"second"}))
+                    .content
+                    .into_parts()
+                    .remove(0),
+                call("other", json!({"path":"waiting"}))
+                    .content
+                    .into_parts()
+                    .remove(0),
+            ]),
+            options: Some(genai::chat::CacheControl::Ephemeral1h.into()),
+        };
+        let untouched = ChatMessage::assistant(MessageContent::from_parts(vec![
+            ContentPart::ThoughtSignature("keep".into()),
+            ContentPart::ReasoningContent("reasoning".into()),
+        ]));
+        let history = vec![
+            response("shared", r#"{"error":"orphan"}"#),
+            untouched.clone(),
+            duplicate_calls,
+            ChatMessage::user("interleaved"),
+            ChatMessage::from(vec![
+                ToolResponse::new("shared", r#"{"exit_code":0}"#),
+                ToolResponse::new("shared", r#"{"error":"duplicate"}"#),
+                ToolResponse::new("missing", "{}"),
+            ]),
+            call("shared", json!({"path":"third"})),
+            response("other", "{}"),
+            call("shared", json!({"path":"fourth"})),
+            response("shared", r#"{"status":"done"}"#),
+            ChatMessage::assistant("actual answer"),
+        ];
+        let original = serde_json::to_value(&history).unwrap();
+        let projected = compact_tools(&history);
+        assert_eq!(serde_json::to_value(&history).unwrap(), original);
+        assert_eq!(projected.len(), history.len());
+        assert_eq!(
+            serde_json::to_value(&projected[1]).unwrap(),
+            serde_json::to_value(&untouched).unwrap()
+        );
+        for (source, output) in history.iter().zip(&projected) {
+            assert_eq!(
+                serde_json::to_value(&source.options).unwrap(),
+                serde_json::to_value(&output.options).unwrap()
+            );
+        }
+        let records: Vec<String> = projected.iter().map(text).collect();
+        assert_eq!(records[0], r#"result#? unknown {"error":"orphan"}"#);
+        assert_eq!(records[2], "before\ntool#0 write_file {\"path\":\"first\"}\ntool#1 write_file {\"path\":\"second\"}\ntool#2 write_file {\"path\":\"waiting\"}");
+        assert_eq!(records[3], "interleaved");
+        assert_eq!(records[4], "result#1 write_file {\"exit_code\":0}\nresult#1 write_file {\"error\":\"duplicate\"}\nresult#? unknown {}");
+        assert_eq!(
+            records[5],
+            r#"tool#3 write_file {"path":"third"} [execution unconfirmed]"#
+        );
+        assert_eq!(records[6], "result#2 write_file {}");
+        assert_eq!(records[7], r#"tool#4 write_file {"path":"fourth"}"#);
+        assert_eq!(records[8], r#"result#4 write_file {"status":"done"}"#);
+        assert_eq!(projected[9].role, ChatRole::Assistant);
+    }
+
+    #[test]
+    fn mixed_row_completion_and_later_same_row_duplicates_keep_exact_records() {
+        let history = vec![ChatMessage::assistant(MessageContent::from_parts(vec![
+            ContentPart::ToolResponse(ToolResponse::new("shared", "{}")),
+            call("shared", json!({"path":"first"}))
+                .content
+                .into_parts()
+                .remove(0),
+            ContentPart::ToolResponse(ToolResponse::new("shared", "{}")),
+            call("shared", json!({"path":"later"}))
+                .content
+                .into_parts()
+                .remove(0),
+            ContentPart::ThoughtSignature("discard".into()),
+            call("pending", json!({})).content.into_parts().remove(0),
+        ]))];
+        let projected = compact_tools(&history);
+        assert_eq!(projected[0].role, ChatRole::User);
+        assert_eq!(text(&projected[0]), "result#? unknown {}\ntool#0 write_file {\"path\":\"first\"}\nresult#0 write_file {}\ntool#1 write_file {\"path\":\"later\"}\ntool#2 write_file {} [execution unconfirmed]");
+    }
+
+    #[test]
+    fn dense_small_tools_shrink_instead_of_inflating_the_summarizer_input() {
+        let mut history = Vec::new();
+        for i in 0..1_500 {
+            let tool = ChatMessage::assistant(MessageContent::from_tool_calls(vec![ToolCall {
+                call_id: format!("tiny-{i}"),
+                fn_name: "bash".into(),
+                fn_arguments: json!({"command":"true"}),
+                thought_signatures: None,
+            }]));
+            history.push(tool);
+            history.push(response(
+                &format!("tiny-{i}"),
+                r#"{"exit_code":0,"stdout":"","stderr":""}"#,
+            ));
+        }
+        let raw = count_history_tokens(&history);
+        let working = prepare(&history, 3_000, false);
+        assert_eq!(raw, 34_500);
+        assert!(working.projected_tokens <= raw);
+        assert!(count_history_tokens(&working.messages[working.split..]) <= 3_000);
+        eprintln!(
+            "dense raw={raw} projected={} summarized={}",
+            working.projected_tokens,
+            count_history_tokens(&working.summary)
+        );
+    }
+
+    #[test]
+    fn multipart_tool_outputs_never_retain_body_parts() {
+        let history = vec![
+            call("binary", json!({"path":"picture.png"})),
+            ChatMessage {
+                role: ChatRole::Tool,
+                content: MessageContent::from_parts(vec![
+                    ContentPart::ToolResponse(ToolResponse::new(
+                        "binary",
+                        r#"{"path":"picture.png"}"#,
+                    )),
+                    ContentPart::Text("raw output ".repeat(10_000)),
+                    ContentPart::from_binary_base64(
+                        "image/png",
+                        "A".repeat(40_000),
+                        Some("picture.png".into()),
+                    ),
+                    ContentPart::from_custom(
+                        json!({"content":"raw custom output".repeat(1_000)}),
+                        None,
+                    ),
+                ]),
+                options: None,
+            },
+        ];
+        let working = prepare(&history, 60_000, false);
+        assert_eq!(working.split, 0);
+        assert!(working.projected_tokens < 200);
+        assert!(working.messages[1]
+            .content
+            .parts()
+            .iter()
+            .all(|p| matches!(p, ContentPart::Text(_))));
+        assert!(!text(&working.messages[1]).contains("raw output"));
+        assert!(!text(&working.messages[1]).contains("raw custom output"));
+        assert!(text(&working.messages[1]).contains("picture.png"));
+    }
+
+    #[test]
+    fn zero_budget_and_inherited_forks_summarize_projected_history() {
+        let history = vec![
+            call("old", json!({"path":"a"})),
+            response("old", "large body"),
+            ChatMessage::user("question"),
+        ];
+        for (budget, fork) in [(0, false), (60_000, true)] {
+            let working = prepare(&history, budget, fork);
+            assert_eq!(working.split, history.len());
+            assert_eq!(working.summary.len(), history.len());
+            assert!(working.summary.iter().all(|m| m
+                .content
+                .parts()
+                .iter()
+                .all(|p| !is_tool_part(p))));
+        }
+    }
+}

@@ -408,6 +408,9 @@ impl ExecutorContext {
                 &self.client,
                 &self.events,
                 self.context_config.compact_tail_tokens,
+                Some(self.context_config.max_tokens.saturating_sub(
+                    self.compaction_chat_options().max_tokens.unwrap_or(0) as usize,
+                )),
                 &self.compaction_chat_options(),
                 interrupt_rx.as_deref_mut(),
                 Some(&self.interrupt_map),

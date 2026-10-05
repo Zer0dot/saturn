@@ -706,6 +706,27 @@ pub async fn commit_history_compaction(
     summary_message: &ChatMessage,
     mode: HistoryCompactionMode,
 ) -> Result<usize, HistoryCommitError> {
+    commit_history_compaction_inner(pool, revision, summary_message, mode, None).await
+}
+
+/// Commit a one-to-one projected tail, preserving source identities and metadata.
+pub async fn commit_history_compaction_with_tail(
+    pool: &SqlitePool,
+    revision: &HistoryRevision,
+    summary_message: &ChatMessage,
+    mode: HistoryCompactionMode,
+    tail: &[ChatMessage],
+) -> Result<usize, HistoryCommitError> {
+    commit_history_compaction_inner(pool, revision, summary_message, mode, Some(tail)).await
+}
+
+async fn commit_history_compaction_inner(
+    pool: &SqlitePool,
+    revision: &HistoryRevision,
+    summary_message: &ChatMessage,
+    mode: HistoryCompactionMode,
+    projected_tail: Option<&[ChatMessage]>,
+) -> Result<usize, HistoryCommitError> {
     let summary_id = new_id();
     let summary_json = serde_json::to_string(summary_message)
         .map_err(|e| sqlx::Error::Protocol(format!("ChatMessage serialization failed: {}", e)))?;
@@ -745,6 +766,17 @@ pub async fn commit_history_compaction(
                     .collect::<Vec<_>>()
             }
         };
+        if let Some(projected) = projected_tail {
+            if projected.len() != tail_rows.len() {
+                return Err(
+                    sqlx::Error::Protocol("projected tail row count mismatch".into()).into(),
+                );
+            }
+            for (row, message) in tail_rows.iter_mut().zip(projected) {
+                row.message_json = serde_json::to_string(message)
+                    .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
+            }
+        }
         tail_rows.extend(appended_rows);
         let summary_ts = tail_rows
             .iter()
