@@ -108,7 +108,6 @@ pub fn RtkSavingsRow() -> Element {
                     }
                 }
             }
-            p { id: "rtk-savings-qualifier", class: "text-mute text-[10px] mt-1", "Cumulative potential stdout reduction for this canvas; best effort, not model delivery or billing. Unavailable is not zero." }
         }
     }
 }

@@ -42,7 +42,7 @@ pub fn tool() -> Tool {
                 },
                 "bypass_rtk": {
                     "type": "boolean",
-                    "description": "Return uncompressed stdout for this call (default false); both streams remain capped at 50,000 characters."
+                    "description": "Only set true if RTK-filtered output omits or truncates information you genuinely need; otherwise leave false. Returns uncompressed stdout for this call; both streams remain capped at 50,000 characters."
                 },
                 "working_dir": {
                     "type": "string",
