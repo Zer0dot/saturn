@@ -221,8 +221,7 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, args: &Value) -> To
                 // injected tools, so it must read the parent's approvals or an
                 // inherited private-host integration dead-ends (the fork can't
                 // call request_private_host — it's on the ephemeral denylist).
-                let grant_owner = ctx.ephemeral_parent_id.unwrap_or(ctx.agent_id);
-                http_integration::exec(node, args, ctx.pool, grant_owner, ctx.credential_key).await
+                http_integration::exec_in_context(ctx, node, args).await
             } else {
                 ToolResult::Error(format!("Unknown tool: {}", name))
             }

@@ -35,6 +35,8 @@ pub(super) async fn create_integration(
             credential_token,
             tool_name,
             tool_description,
+            response_mode,
+            max_response_bytes,
         } => {
             // SSRF guard: reject non-public hosts (metadata/loopback/RFC1918/link-local)
             // unless the user approved this agent for the host.
@@ -77,6 +79,15 @@ pub(super) async fn create_integration(
 
             let credential_status = http_credential_status(auth_kind);
 
+            if !(1..=crate::tools::http_integration::private_artifact::MAX_RESPONSE_BYTES)
+                .contains(&max_response_bytes)
+            {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_response_limit",
+                    "Response limit must be 1..2097152 bytes",
+                );
+            }
             let cfg = HttpIntegrationConfig {
                 url,
                 method,
@@ -87,6 +98,10 @@ pub(super) async fn create_integration(
                 tool_name,
                 tool_description,
                 credential_lookup_name: None,
+                response_mode,
+                max_response_bytes,
+                artifact_owner_id: (response_mode == super::HttpResponseMode::PrivateArtifact)
+                    .then(|| agent_id.clone()),
             };
             ("http", name, IntegrationConfig::Http(cfg))
         }
@@ -194,6 +209,8 @@ pub(super) async fn update_integration(
         return resp;
     }
 
+    let _policy_guard =
+        crate::tools::http_integration::private_artifact::lock_policy(&int_id).await;
     let existing = match db::get_integration(&state.pool, &int_id).await {
         Ok(Some(r)) => r,
         Ok(None) => {
@@ -202,6 +219,15 @@ pub(super) async fn update_integration(
         Err(e) => return db_error(e),
     };
 
+    if let Err(code) =
+        crate::tools::http_integration::private_artifact::require_owner(&existing.config, &agent_id)
+    {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            code,
+            "Private response policy belongs to another agent",
+        );
+    }
     // Applies typed patch onto existing config; patch kind must match the row.
     let merged_config = match body.config_patch.as_ref() {
         Some(patch) => {
@@ -239,20 +265,31 @@ pub(super) async fn update_integration(
         fields_changed.push("config".into());
     }
 
-    let updated = match db::update_integration(
+    if let Err(code) = crate::tools::http_integration::private_artifact::guarded_update(
         &state.pool,
         &int_id,
+        &agent_id,
+        &existing.config,
         body.name.as_deref(),
         merged_config.as_deref(),
-        None,
     )
     .await
     {
-        Ok(Some(r)) => r,
-        Ok(None) => {
-            return error_response(StatusCode::NOT_FOUND, "not_found", "Integration not found")
+        return error_response(
+            StatusCode::CONFLICT,
+            code,
+            "Integration changed or private response policy forbids this update",
+        );
+    }
+    let updated = match db::get_integration(&state.pool, &int_id).await {
+        Ok(Some(row)) => row,
+        _ => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "integration_unavailable",
+                "Integration unavailable",
+            )
         }
-        Err(e) => return db_error(e),
     };
 
     events::emit(
@@ -356,6 +393,8 @@ async fn apply_config_patch(
             body_schema,
             tool_name,
             tool_description,
+            response_mode,
+            max_response_bytes,
         } => {
             let mut cfg: HttpIntegrationConfig = serde_json::from_value(existing_config.clone())
                 .map_err(|_| {
@@ -414,7 +453,33 @@ async fn apply_config_patch(
             if let Some(v) = tool_description {
                 cfg.tool_description = v.clone();
             }
-            // Re-tag for storage (kind discriminator lives in config).
+            let mut value = serde_json::to_value(&cfg).map_err(|_| {
+                error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_config",
+                    "Invalid HTTP response policy",
+                )
+            })?;
+            crate::tools::http_integration::private_artifact::apply_policy(
+                &mut value,
+                agent_id,
+                *response_mode,
+                *max_response_bytes,
+            )
+            .map_err(|code| {
+                error_response(
+                    StatusCode::BAD_REQUEST,
+                    code,
+                    "Invalid HTTP response policy",
+                )
+            })?;
+            cfg = serde_json::from_value(value).map_err(|_| {
+                error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_config",
+                    "Invalid HTTP response policy",
+                )
+            })?;
             serde_json::to_value(IntegrationConfig::Http(cfg)).map_err(|_| {
                 error_response(
                     StatusCode::INTERNAL_SERVER_ERROR,

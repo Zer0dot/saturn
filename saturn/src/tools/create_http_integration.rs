@@ -4,7 +4,7 @@
 //! the credential via `ask_user` (persisted in `handle_callback_response` on
 //! answer). Row is written immediately; the tool becomes callable next turn.
 
-use super::{ToolContext, ToolResult};
+use super::{http_integration::private_artifact as artifact, ToolContext, ToolResult};
 use crate::api::integrations::{http_credential_status, CredentialStatus, HttpAuthKind};
 use crate::db;
 use crate::events::{self, IntegrationActor, SystemEvent};
@@ -52,6 +52,14 @@ pub fn tool() -> Tool {
                 "tool_name": {
                     "type": "string",
                     "description": "The name you'll use to call this integration as a tool (alphanumeric + - + _, ≤64 chars). Must not collide with any built-in tool or your existing integration tool names."
+                },
+                "response_mode": {
+                    "type": "string", "enum": ["inline", "private_artifact"],
+                    "description": "Default inline; private_artifact captures bounded exact bytes only in the persistent owner's private workspace and returns a metadata receipt."
+                },
+                "max_response_bytes": {
+                    "type": "integer", "minimum": 1, "maximum": 2097152,
+                    "description": "Private artifact response limit; defaults to 2 MiB. Oversize/incomplete responses fail closed, never truncate."
                 },
                 "tool_description": {
                     "type": "string",
@@ -144,7 +152,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         CredentialStatus::Missing => "missing",
         CredentialStatus::NotApplicable => "n_a",
     };
-    let config = json!({
+    let mut config = json!({
         "url": url,
         "method": method,
         "headers": headers_json,
@@ -154,6 +162,25 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         "tool_name": tool_name,
         "tool_description": tool_description,
     });
+    let response_mode = match args.get("response_mode") {
+        None => None,
+        Some(value) => match serde_json::from_value(value.clone()) {
+            Ok(mode) => Some(mode),
+            Err(_) => return ToolResult::Error("invalid_response_mode".into()),
+        },
+    };
+    let max_response_bytes = match args.get("max_response_bytes") {
+        None => None,
+        Some(value) => match value.as_u64() {
+            Some(bytes) => Some(bytes),
+            None => return ToolResult::Error("invalid_response_limit".into()),
+        },
+    };
+    if let Err(code) =
+        artifact::apply_policy(&mut config, ctx.agent_id, response_mode, max_response_bytes)
+    {
+        return ToolResult::Error(code.into());
+    }
     let config_str = match serde_json::to_string(&config) {
         Ok(s) => s,
         Err(e) => return ToolResult::Error(format!("Failed to serialize config: {}", e)),

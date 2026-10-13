@@ -5,6 +5,8 @@
 //! Access policy: session-gated only — any logged-in user can CRUD any
 //! agent's integrations (no per-agent ownership yet).
 
+pub use crate::tools::http_integration::private_artifact::HttpResponseMode;
+
 mod crud;
 
 #[cfg(test)]
@@ -83,11 +85,21 @@ pub struct HttpIntegrationConfig {
     pub credential_status: CredentialStatus,
     pub tool_name: String,
     pub tool_description: String,
+    #[serde(default)]
+    pub response_mode: HttpResponseMode,
+    #[serde(default = "default_response_limit")]
+    pub max_response_bytes: u64,
+    #[serde(default)]
+    pub artifact_owner_id: Option<String>,
     /// When set, resolves the credential by name instead of the `credential_id`
     /// FK — used when this integration reuses a credential collected by a
     /// sibling. If both are set, lookup-by-name wins.
     #[serde(default)]
     pub credential_lookup_name: Option<String>,
+}
+
+fn default_response_limit() -> u64 {
+    crate::tools::http_integration::private_artifact::MAX_RESPONSE_BYTES
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -338,6 +350,10 @@ pub enum CreateIntegrationRequest {
         credential_token: Option<PlaintextSecret>,
         tool_name: String,
         tool_description: String,
+        #[serde(default)]
+        response_mode: HttpResponseMode,
+        #[serde(default = "default_response_limit")]
+        max_response_bytes: u64,
     },
     Mcp {
         name: String,
@@ -401,6 +417,10 @@ pub enum UpdateIntegrationConfig {
         tool_name: Option<String>,
         #[serde(default)]
         tool_description: Option<String>,
+        #[serde(default)]
+        response_mode: Option<HttpResponseMode>,
+        #[serde(default)]
+        max_response_bytes: Option<u64>,
     },
     // Undefined patch shapes: deserializer accepts, kind-mismatch check rejects.
     Mcp {},
@@ -545,6 +565,9 @@ fn parse_config(id: &str, kind: &str, value: &serde_json::Value) -> IntegrationC
                 tool_name: String::new(),
                 tool_description: format!("(corrupt config for kind={})", kind),
                 credential_lookup_name: None,
+                response_mode: HttpResponseMode::Inline,
+                max_response_bytes: default_response_limit(),
+                artifact_owner_id: None,
             })
         }
     }

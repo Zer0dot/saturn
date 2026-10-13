@@ -1,10 +1,13 @@
 //! HTTP integration execution — derives tool definitions from integration
 //! configs and executes HTTP requests when agents call injected tools.
 
-use super::ToolResult;
+use super::{ToolContext, ToolResult};
+#[path = "http_private_artifact.rs"]
+pub(crate) mod private_artifact;
 use crate::credentials::{self, AuthKind, CredentialKey};
 use crate::db::{self, Integration};
 use genai::chat::Tool;
+use private_artifact as artifact;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use std::time::Duration;
@@ -91,6 +94,46 @@ fn augment_schema_with_url_placeholders(body_schema: &Value, url_placeholders: &
     schema
 }
 
+pub async fn exec_in_context(
+    ctx: &ToolContext<'_>,
+    catalog: &Integration,
+    args: &Value,
+) -> ToolResult {
+    let _guard = artifact::lock_policy(&catalog.id).await;
+    let node = match db::get_integration(ctx.pool, &catalog.id).await {
+        Ok(Some(node)) if node.kind == "http" => node,
+        _ => return ToolResult::Error("integration_unavailable".into()),
+    };
+    let mode = match artifact::mode(&node.config) {
+        Ok(mode) => mode,
+        Err(code) => return ToolResult::Error(code.into()),
+    };
+    let grant_owner = ctx.ephemeral_parent_id.unwrap_or(ctx.agent_id);
+    if mode == artifact::HttpResponseMode::Inline {
+        return exec_inner(&node, args, ctx.pool, grant_owner, ctx.credential_key, None).await;
+    }
+    let workspace = match artifact::authorized_workspace(ctx, &node.config).await {
+        Ok(path) => path,
+        Err(code) => return ToolResult::Error(code.into()),
+    };
+    if let Err(code) = artifact::limit(&node.config) {
+        return ToolResult::Error(code.into());
+    }
+    match exec_inner(
+        &node,
+        args,
+        ctx.pool,
+        ctx.agent_id,
+        ctx.credential_key,
+        Some((ctx, workspace)),
+    )
+    .await
+    {
+        ToolResult::Error(_) => ToolResult::Error("private_artifact_request_failed".into()),
+        result => result,
+    }
+}
+
 /// Executes an HTTP integration: render, request, return the response.
 /// Auth: applies credential when `auth_kind != "none"`; else bails (ask_user pending).
 ///
@@ -105,6 +148,27 @@ pub async fn exec(
     pool: &SqlitePool,
     agent_id: &str,
     credential_key: &CredentialKey,
+) -> ToolResult {
+    let _guard = artifact::lock_policy(&node.id).await;
+    let node = match db::get_integration(pool, &node.id).await {
+        Ok(Some(node)) if node.kind == "http" => node,
+        _ => return ToolResult::Error("integration_unavailable".into()),
+    };
+    match artifact::mode(&node.config) {
+        Ok(artifact::HttpResponseMode::Inline) => {}
+        Ok(_) => return ToolResult::Error("private_artifact_owner_context_required".into()),
+        Err(code) => return ToolResult::Error(code.into()),
+    }
+    exec_inner(&node, args, pool, agent_id, credential_key, None).await
+}
+
+async fn exec_inner(
+    node: &Integration,
+    args: &Value,
+    pool: &SqlitePool,
+    agent_id: &str,
+    credential_key: &CredentialKey,
+    private: Option<(&ToolContext<'_>, std::path::PathBuf)>,
 ) -> ToolResult {
     let url_template = match node.config.get("url").and_then(|v| v.as_str()) {
         Some(u) => u,
@@ -253,6 +317,35 @@ pub async fn exec(
     };
 
     let grants = super::ssrf_guard::agent_host_grants(pool, agent_id).await;
+    if let Some((ctx, workspace)) = private {
+        let limit = artifact::limit(&node.config).expect("private limit checked");
+        let response = bounded_response(
+            &url,
+            method,
+            header_auth,
+            auth_value,
+            &header_pairs,
+            Some(body),
+            body_is_json,
+            Duration::from_secs(30),
+            &grants,
+            limit,
+        )
+        .await;
+        return match response {
+            Ok((status, bytes)) => {
+                match artifact::persist(ctx, workspace, node.id.clone(), status, bytes).await {
+                    Ok(receipt) => ToolResult::Success(receipt),
+                    Err(code) => ToolResult::Success(
+                        json!({"response_mode":"private_artifact", "transport_complete":false, "error":code}),
+                    ),
+                }
+            }
+            Err(code) => ToolResult::Success(
+                json!({"response_mode":"private_artifact", "transport_complete":false, "error":code}),
+            ),
+        };
+    }
     match send_guarded_request(
         &url,
         method,
@@ -299,9 +392,44 @@ pub async fn send_guarded_request(
     timeout: Duration,
     grants: &super::ssrf_guard::HostGrants,
 ) -> Result<(u16, String), String> {
+    let resp = send_guarded_response(
+        url,
+        method,
+        header_auth,
+        credential,
+        headers,
+        body,
+        body_is_json,
+        timeout,
+        grants,
+    )
+    .await?;
+    let status = resp.status().as_u16();
+    let resp_body = resp.text().await.unwrap_or_default();
+    Ok((status, truncate_response_body(resp_body)))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_guarded_response(
+    url: &str,
+    method: &str,
+    header_auth: AuthKind,
+    credential: Option<&str>,
+    headers: &[(String, String)],
+    body: Option<String>,
+    body_is_json: bool,
+    timeout: Duration,
+    grants: &super::ssrf_guard::HostGrants,
+) -> Result<reqwest::Response, String> {
     // SSRF guard on final URL — substitution can move host past create-time gates.
-    let addrs = super::ssrf_guard::validate_url_resolving(url, grants)
-        .map_err(|reason| format!("URL rejected at request time: {}", reason))?;
+    let resolve_url = url.to_string();
+    let resolve_grants = grants.clone();
+    let addrs = tokio::task::spawn_blocking(move || {
+        super::ssrf_guard::validate_url_resolving(&resolve_url, &resolve_grants)
+    })
+    .await
+    .map_err(|_| "URL resolution failed".to_string())?
+    .map_err(|reason| format!("URL rejected at request time: {}", reason))?;
     // No redirects: a 3xx to a private host would bypass the SSRF check above.
     // Pinning to the checked addresses closes the re-resolve gap between here
     // and connect.
@@ -344,14 +472,68 @@ pub async fn send_guarded_request(
             req = req.body(body.unwrap_or_default());
         }
     }
-    match req.timeout(timeout).send().await {
-        Ok(resp) => {
-            let status = resp.status().as_u16();
-            let resp_body = resp.text().await.unwrap_or_default();
-            Ok((status, truncate_response_body(resp_body)))
-        }
-        Err(e) => Err(format!("HTTP request failed: {}", e)),
+    req.timeout(timeout)
+        .send()
+        .await
+        .map_err(|e| format!("HTTP request failed: {}", e))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn bounded_response(
+    url: &str,
+    method: &str,
+    header_auth: AuthKind,
+    credential: Option<&str>,
+    headers: &[(String, String)],
+    body: Option<String>,
+    body_is_json: bool,
+    timeout: Duration,
+    grants: &super::ssrf_guard::HostGrants,
+    limit: u64,
+) -> Result<(u16, Vec<u8>), &'static str> {
+    tokio::time::timeout(timeout, async {
+        let response = send_guarded_response(
+            url,
+            method,
+            header_auth,
+            credential,
+            headers,
+            body,
+            body_is_json,
+            timeout,
+            grants,
+        )
+        .await
+        .map_err(|_| "request_failed")?;
+        collect_bounded(response, limit).await
+    })
+    .await
+    .map_err(|_| "request_timeout")?
+}
+
+async fn collect_bounded(
+    mut response: reqwest::Response,
+    limit: u64,
+) -> Result<(u16, Vec<u8>), &'static str> {
+    if response
+        .headers()
+        .get(reqwest::header::CONTENT_ENCODING)
+        .is_some_and(|v| v != "identity")
+    {
+        return Err("unsupported_content_encoding");
     }
+    if response.content_length().is_some_and(|size| size > limit) {
+        return Err("response_too_large");
+    }
+    let status = response.status().as_u16();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| "response_incomplete")? {
+        if chunk.len() as u64 > limit.saturating_sub(bytes.len() as u64) {
+            return Err("response_too_large");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok((status, bytes))
 }
 
 /// Extract `{{key}}` placeholder names from a template string.
@@ -425,4 +607,90 @@ fn render_template(template: &str, args: &Value) -> String {
     }
     result.push_str(rest);
     result
+}
+
+#[cfg(test)]
+mod private_transport_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn raw_server(
+        chunks: Vec<(&'static [u8], Duration)>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            let _ = stream.read(&mut request).await;
+            for (bytes, delay) in chunks {
+                tokio::time::sleep(delay).await;
+                if stream.write_all(bytes).await.is_err() {
+                    break;
+                }
+            }
+        });
+        (url, task)
+    }
+
+    #[tokio::test]
+    async fn chunked_limit_and_partial_stream_fail_closed() {
+        let (url, task) = raw_server(vec![
+            (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n20\r\n01234567890123456789012345678901\r\n0\r\n\r\n", Duration::ZERO)
+        ]).await;
+        let response = reqwest::Client::new().get(url).send().await.unwrap();
+        assert_eq!(
+            collect_bounded(response, 8).await.unwrap_err(),
+            "response_too_large"
+        );
+        task.await.unwrap();
+        let (url, task) = raw_server(vec![(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\npartial",
+            Duration::ZERO,
+        )])
+        .await;
+        let response = reqwest::Client::new().get(url).send().await.unwrap();
+        assert_eq!(
+            collect_bounded(response, 100).await.unwrap_err(),
+            "response_incomplete"
+        );
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn trickle_stream_does_not_extend_wall_deadline() {
+        let (url, task) = raw_server(vec![
+            (
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+                Duration::ZERO,
+            ),
+            (b"1\r\na\r\n", Duration::from_millis(20)),
+            (b"1\r\nb\r\n", Duration::from_millis(20)),
+            (b"1\r\nc\r\n", Duration::from_millis(20)),
+            (b"0\r\n\r\n", Duration::from_millis(200)),
+        ])
+        .await;
+        let start = std::time::Instant::now();
+        let response = reqwest::Client::new().get(url).send().await.unwrap();
+        let result =
+            tokio::time::timeout(Duration::from_millis(90), collect_bounded(response, 100)).await;
+        assert!(result.is_err());
+        assert!(start.elapsed() < Duration::from_secs(1));
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn encoded_body_is_not_claimed_as_exact_json() {
+        let (url, task) = raw_server(vec![(
+            b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 2\r\n\r\n{}",
+            Duration::ZERO,
+        )])
+        .await;
+        let response = reqwest::Client::new().get(url).send().await.unwrap();
+        assert_eq!(
+            collect_bounded(response, 100).await.unwrap_err(),
+            "unsupported_content_encoding"
+        );
+        task.await.unwrap();
+    }
 }

@@ -300,6 +300,9 @@ async fn install_http_half(
         tool_name: part.tool_name.clone(),
         tool_description: part.tool_description.clone(),
         credential_lookup_name,
+        response_mode: crate::api::integrations::HttpResponseMode::Inline,
+        max_response_bytes: crate::tools::http_integration::private_artifact::MAX_RESPONSE_BYTES,
+        artifact_owner_id: None,
     };
     let config_str =
         serde_json::to_string(&cfg).map_err(|e| format!("HTTP config serialize: {}", e))?;
@@ -531,6 +534,10 @@ mod tests {
             tool_name: "telegram_send_message".into(),
             tool_description: "first install".into(),
             credential_lookup_name: None,
+            response_mode: crate::api::integrations::HttpResponseMode::Inline,
+            max_response_bytes:
+                crate::tools::http_integration::private_artifact::MAX_RESPONSE_BYTES,
+            artifact_owner_id: None,
         };
         let cfg_str = serde_json::to_string(&cfg).expect("serialize");
         let existing = crate::db::create_integration(

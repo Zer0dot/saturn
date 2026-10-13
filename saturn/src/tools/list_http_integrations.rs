@@ -107,6 +107,9 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             "credential_status": credential_status,
             "target_agent_ids": target_agent_ids,
             "is_creator": is_creator,
+            "response_mode": i.config.get("response_mode").cloned().unwrap_or(json!("inline")),
+            "max_response_bytes": i.config.get("max_response_bytes").cloned().unwrap_or(json!(2097152)),
+            "artifact_owner_id": i.config.get("artifact_owner_id"),
         }));
     }
 

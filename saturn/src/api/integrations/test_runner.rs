@@ -24,6 +24,8 @@ pub(super) async fn test_integration(
         return resp;
     }
 
+    let _policy_guard =
+        crate::tools::http_integration::private_artifact::lock_policy(&int_id).await;
     let row = match db::get_integration(&state.pool, &int_id).await {
         Ok(Some(r)) => r,
         Ok(None) => {
@@ -51,6 +53,9 @@ pub(super) async fn test_integration(
         }
     };
 
+    if cfg.response_mode == super::HttpResponseMode::PrivateArtifact {
+        return error_response(StatusCode::BAD_REQUEST, "private_artifact_owner_context_required", "Private response integrations run only through the persistent owning agent, never /test previews");
+    }
     let payload = body.map(|Json(b)| b).unwrap_or_default();
     let grants = crate::tools::ssrf_guard::agent_host_grants(&state.pool, &agent_id).await;
     let resp = run_http_test(&cfg, payload.payload, &grants).await;
