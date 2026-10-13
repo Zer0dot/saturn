@@ -2926,3 +2926,127 @@ async fn health_answers_without_auth() {
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(&body[..], b"ok");
 }
+
+#[tokio::test]
+async fn history_cursor_is_exclusive_and_stable_across_appends() {
+    let (app, pool) = test_app().await;
+    let cookie = make_test_cookie(&app, "test_user").await.unwrap();
+    let agent = create_test_agent(&pool, "A", None).await;
+    let other = create_test_agent(&pool, "B", None).await;
+    let entries = seed_history_with_timestamps(&pool, &agent.id, 5).await;
+    seed_history_with_timestamps(&pool, &other.id, 3).await;
+    let response = app
+        .clone()
+        .oneshot(get_req(
+            &format!("/api/v1/agents/{}/history?limit=2&order=desc", agent.id),
+            &cookie,
+        ))
+        .await
+        .unwrap();
+    let newest = body_json(response).await;
+    let cursor = newest[1]["seq"].as_i64().unwrap();
+    saturn::db::append_history_message(
+        &pool,
+        &agent.id,
+        &genai::chat::ChatMessage::assistant("append"),
+        None,
+        Some("self"),
+    )
+    .await
+    .unwrap();
+    let response = app
+        .clone()
+        .oneshot(get_req(
+            &format!(
+                "/api/v1/agents/{}/history?limit=2&order=desc&before_seq={cursor}",
+                agent.id
+            ),
+            &cookie,
+        ))
+        .await
+        .unwrap();
+    let older = body_json(response).await;
+    assert_eq!(older[0]["content"], entries[2]);
+    assert_eq!(older[1]["content"], entries[1]);
+    let cursor = older[1]["seq"].as_i64().unwrap();
+    let response = app
+        .oneshot(get_req(
+            &format!(
+                "/api/v1/agents/{}/history?limit=2&order=desc&before_seq={cursor}",
+                agent.id
+            ),
+            &cookie,
+        ))
+        .await
+        .unwrap();
+    let oldest = body_json(response).await;
+    assert_eq!(oldest.as_array().unwrap().len(), 1);
+    assert_eq!(oldest[0]["content"], entries[0]);
+}
+
+#[tokio::test]
+async fn history_cursor_rejects_invalid_bounds_and_mixed_offsets() {
+    let (app, pool) = test_app().await;
+    let cookie = make_test_cookie(&app, "test_user").await.unwrap();
+    let agent = create_test_agent(&pool, "A", None).await;
+    for query in ["before_seq=0", "before_seq=-1", "before_seq=10&offset=1"] {
+        let response = app
+            .clone()
+            .oneshot(get_req(
+                &format!("/api/v1/agents/{}/history?{query}", agent.id),
+                &cookie,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(response).await["code"], "invalid_query_param");
+    }
+}
+
+#[tokio::test]
+async fn history_default_page_is_fifty_and_cursor_does_not_bypass_auth() {
+    let (app, pool) = test_app().await;
+    let cookie = make_test_cookie(&app, "test_user").await.unwrap();
+    let agent = create_test_agent(&pool, "A", None).await;
+    seed_history_with_timestamps(&pool, &agent.id, 60).await;
+    let response = app
+        .clone()
+        .oneshot(get_req(
+            &format!("/api/v1/agents/{}/history", agent.id),
+            &cookie,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(body_json(response).await.as_array().unwrap().len(), 50);
+    let response = app
+        .oneshot(get_req(
+            &format!("/api/v1/agents/{}/history?before_seq=10", agent.id),
+            "",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn history_ordering_and_cursor_use_agent_sequence_index_without_sorting() {
+    let (_app, pool) = test_app().await;
+    for (bound, direction) in [("", "ASC"), ("", "DESC"), (" AND seq < 12345", "DESC")] {
+        let query = format!(
+            "EXPLAIN QUERY PLAN SELECT message_json, created_at, from_label, seq FROM agent_history
+             WHERE agent_id = 'agent' {bound} ORDER BY seq {direction} LIMIT 50 OFFSET 0"
+        );
+        let plan: Vec<(i64, i64, i64, String)> =
+            sqlx::query_as(&query).fetch_all(&pool).await.unwrap();
+        let details = plan
+            .iter()
+            .map(|row| row.3.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(details.contains("idx_agent_history_seq"), "{details}");
+        assert!(!details.contains("TEMP B-TREE"), "{details}");
+        if !bound.is_empty() {
+            assert!(details.contains("seq<?"), "{details}");
+        }
+    }
+}

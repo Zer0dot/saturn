@@ -74,7 +74,8 @@ fn App() -> Element {
     let mut workstreams = use_context_provider(|| Signal::new(WorkstreamState::default()));
     let particles = use_context_provider(|| Signal::new(ParticleState::default()));
     let _history_scroll = use_context_provider(HistoryScrollState::default);
-    let history_stream = use_context_provider(|| Signal::new(HistoryStreamState::default()));
+    let mut history_stream = use_context_provider(|| Signal::new(HistoryStreamState::default()));
+    let _history_requests = use_context_provider(net::api::HistoryRequests::default);
     let inbox_stream = use_context_provider(|| Signal::new(InboxStreamState::default()));
     let streaming = use_context_provider(|| Signal::new(StreamingState::default()));
     let mut ask_user = use_context_provider(|| Signal::new(AskUserState::default()));
@@ -501,6 +502,7 @@ fn App() -> Element {
             .user
             .as_ref()
             .map(|user| user.id.clone());
+        history_stream.write().sync_user(user_id.as_deref());
         if ask_user.write().sync_user(user_id.as_deref()) && user_id.is_some() {
             wasm_bindgen_futures::spawn_local(async move {
                 let _ = net::sse::refresh_pending_questions(ask_user, graph, current_user).await;

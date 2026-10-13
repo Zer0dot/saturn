@@ -200,7 +200,7 @@ docker run --rm --entrypoint sh -v "$dangling_fixture:/data" "$tenant_image" -ec
 docker run -d --name "$dangling_container" -e ROLE=tenant -e SATURN_AGENT_NS=0 \
   -v "$dangling_fixture:/data" "$tenant_image" >/dev/null
 wait_for_boot "$dangling_container"
-docker logs "$dangling_container" 2>&1 | grep -q 'gitconfig link has no file target'
+docker logs "$dangling_container" 2>&1 | grep 'gitconfig link has no file target' >/dev/null
 docker exec "$dangling_container" sh -ec '
   test -L /data/workspace/.gitconfig
   test ! -e /data/workspace/.config/missing

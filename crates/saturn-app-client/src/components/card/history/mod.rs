@@ -10,14 +10,34 @@ use crate::helpers::format::relative_time;
 use crate::helpers::hooks::use_tick;
 use crate::helpers::typewriter::{start_typewriter, TypewriterSignals};
 use crate::models::{
-    merge_history_entries, CurrentUserState, FilesState, GraphState, HistoryEntry,
-    HistoryScrollPosition, HistoryScrollState, HistoryStreamState, PendingSend, PendingSendsState,
-    SimState, StreamingState, ToastState, UiState,
+    history_now_ms, merge_history_entries, CurrentUserState, FilesState, GraphState, HistoryEntry,
+    HistoryEpoch, HistoryScrollPosition, HistoryScrollState, HistorySnapshot, HistoryStreamState,
+    PendingSend, PendingSendsState, SimState, StreamingState, ToastState, UiState,
+    HISTORY_PAGE_SIZE,
 };
 use crate::net::api;
 
 mod items;
 mod render;
+
+fn history_request_current(
+    id: &str,
+    generation: u64,
+    epoch: HistoryEpoch,
+    current_agent: Signal<String>,
+    navigation: Signal<u64>,
+    stream: Signal<HistoryStreamState>,
+) -> bool {
+    current_agent
+        .try_peek()
+        .is_ok_and(|current| current.as_str() == id)
+        && navigation
+            .try_peek()
+            .is_ok_and(|current| *current == generation)
+        && stream
+            .try_peek()
+            .is_ok_and(|current| current.epoch(id) == epoch)
+}
 
 #[component]
 pub fn HistoryView(agent_id: String) -> Element {
@@ -27,7 +47,13 @@ pub fn HistoryView(agent_id: String) -> Element {
     let mut ui = use_context::<Signal<UiState>>();
     let history_scroll = use_context::<HistoryScrollState>();
     let mut pending_sends = use_context::<Signal<PendingSendsState>>();
-    let batch_size = sim.read().params.history_batch_size;
+    let batch_size = sim
+        .read()
+        .params
+        .history_batch_size
+        .clamp(1, HISTORY_PAGE_SIZE);
+    let history_requests = use_context::<api::HistoryRequests>();
+    let history_requests_page = history_requests.clone();
 
     let mut entries = use_signal(Vec::<HistoryEntry>::new);
     let mut offset = use_signal(|| 0u32);
@@ -39,7 +65,12 @@ pub fn HistoryView(agent_id: String) -> Element {
     let mut history_stream = use_context::<Signal<HistoryStreamState>>();
     let mut is_at_bottom = use_signal(|| true);
     let mut current_agent = use_signal(String::new);
-    let mut last_invalidation = use_signal(|| 0u64);
+    let mut view_epoch = use_signal(|| HistoryEpoch {
+        session: 0,
+        revision: 0,
+    });
+    let mut navigation = use_signal(|| 0u64);
+    let connected = use_memo(move || history_stream.read().connected);
     let scroll_id = format!("history-scroll-{}", agent_id);
     let streaming = use_context::<Signal<StreamingState>>();
     let mut toasts = use_context::<Signal<ToastState>>();
@@ -76,28 +107,15 @@ pub fn HistoryView(agent_id: String) -> Element {
     if *current_agent.read() != agent_id {
         current_agent.set(agent_id.clone());
         reset_view_state();
-        // Baseline invalidation counter so an old agent's bump doesn't refetch-loop.
-        last_invalidation.set(
-            history_stream
-                .read()
-                .invalidations
-                .get(&agent_id)
-                .copied()
-                .unwrap_or(0),
-        );
+        navigation += 1;
+        view_epoch.set(history_stream.peek().epoch(&agent_id));
     }
 
-    // On a structural rewrite bump (e.g. compaction), reset + re-fetch via REST.
-    let aid_invalidation = agent_id.clone();
     use_effect(move || {
-        let current = history_stream
-            .read()
-            .invalidations
-            .get(&aid_invalidation)
-            .copied()
-            .unwrap_or(0);
-        if current > last_invalidation() {
-            last_invalidation.set(current);
+        let epoch = history_stream.read().epoch(&current_agent());
+        if epoch != view_epoch() {
+            view_epoch.set(epoch);
+            navigation += 1;
             reset_view_state();
         }
     });
@@ -107,16 +125,66 @@ pub fn HistoryView(agent_id: String) -> Element {
     let _initial = use_resource(move || {
         let id = current_agent.read().clone();
         let saved_position = history_scroll_fetch.get(&id);
+        let epoch = view_epoch();
+        let generation = navigation();
+        let online = connected();
+        let requests = history_requests.clone();
         async move {
             // Local drafts have no server-side history yet; skip the fetch.
-            if id.is_empty() || id.starts_with("local-") || initial_loaded() {
+            if id.is_empty()
+                || id.starts_with("local-")
+                || *initial_loaded.peek()
+                || !online
+                || !history_request_current(
+                    &id,
+                    generation,
+                    epoch,
+                    current_agent,
+                    navigation,
+                    history_stream,
+                )
+            {
                 return;
             }
             loading.set(true);
-            match api::fetch_history(&id, batch_size, 0).await {
-                Ok(mut batch) => {
-                    if (batch.len() as u32) < batch_size {
-                        all_loaded.set(true);
+            let cached = history_stream.write().cache.get(&id, history_now_ms());
+            let cache_hit = cached.is_some();
+            let result = if let Some(snapshot) = cached {
+                Ok(snapshot)
+            } else {
+                requests
+                    .load(api::HistoryRequest {
+                        agent_id: id.clone(),
+                        epoch,
+                        limit: batch_size,
+                        offset: 0,
+                        before_seq: None,
+                    })
+                    .await
+                    .map(|batch| HistorySnapshot {
+                        all_loaded: (batch.len() as u32) < batch_size,
+                        offset: batch.len() as u32,
+                        entries: batch,
+                    })
+            };
+            if !history_request_current(
+                &id,
+                generation,
+                epoch,
+                current_agent,
+                navigation,
+                history_stream,
+            ) {
+                return;
+            }
+            match result {
+                Ok(mut snapshot) => {
+                    if !cache_hit {
+                        if let Some(retained) = history_stream.peek().cache.peek(&id) {
+                            let mut retained = retained.clone();
+                            retained.merge_live(snapshot.entries);
+                            snapshot = retained;
+                        }
                     }
                     // Drain SSE entries that arrived while REST was in flight; the seq-aware merge dedups against REST and slots stragglers into insertion order, closing the race where an SSE event outruns its own REST persistence.
                     let pending = history_stream.write().take(&id);
@@ -127,8 +195,8 @@ pub fn HistoryView(agent_id: String) -> Element {
                         lost.into_iter().chain(pending.iter().cloned()).collect();
                     let own_id = current_user.peek().user.as_ref().map(|u| u.id.clone());
                     let (fresh_texts, stale_texts) =
-                        split_reconcile_texts(&batch, &evidence, own_id.as_deref());
-                    merge_history_entries(&mut batch, pending);
+                        split_reconcile_texts(&snapshot.entries, &evidence, own_id.as_deref());
+                    snapshot.merge_live(pending);
                     if !stale_texts.is_empty() || !fresh_texts.is_empty() {
                         pending_sends
                             .write()
@@ -138,15 +206,21 @@ pub fn HistoryView(agent_id: String) -> Element {
                     // entries, this covers pre-session history on card open.
                     {
                         let mut fs = files_state.write();
-                        for entry in &batch {
+                        for entry in &snapshot.entries {
                             for fr in parse_file_refs(entry, &id) {
                                 fs.insert_unique(fr);
                             }
                         }
                     }
-                    let len = batch.len() as u32;
-                    entries.set(batch);
-                    offset.set(len);
+                    if !cache_hit {
+                        history_stream
+                            .write()
+                            .cache
+                            .admit(&id, &snapshot, history_now_ms());
+                    }
+                    all_loaded.set(snapshot.all_loaded);
+                    offset.set(snapshot.offset);
+                    entries.set(snapshot.entries);
                     initial_loaded.set(true);
                     if let Some(position) = saved_position {
                         is_at_bottom.set(position.at_bottom);
@@ -244,10 +318,17 @@ pub fn HistoryView(agent_id: String) -> Element {
         // per-row identity (not struct equality), so two identical messages
         // landing in the same epoch second both survive.
         if initial_loaded() && history_stream.read().has_pending(&aid_effect) {
-            let pending = history_stream.write().take(&aid_effect);
+            let mut pending = history_stream.write().take(&aid_effect);
+            if let Some(snapshot) = history_stream.peek().cache.peek(&aid_effect) {
+                pending.extend(snapshot.entries.iter().cloned());
+            }
             if !pending.is_empty() {
-                let mut merged = entries.read().clone();
-                let fresh: Vec<HistoryEntry> = merge_history_entries(&mut merged, pending);
+                let mut snapshot = HistorySnapshot {
+                    entries: entries.peek().clone(),
+                    all_loaded: all_loaded(),
+                    offset: offset(),
+                };
+                let fresh = snapshot.merge_live(pending);
                 if !fresh.is_empty() {
                     // Match bubbles to fresh rows by body text: a delivered send's
                     // row can land before an older queued send's, so a count-based
@@ -261,9 +342,8 @@ pub fn HistoryView(agent_id: String) -> Element {
                             .reconcile_fresh(&aid_effect, &row_texts);
                     }
 
-                    let new_count = fresh.len() as u32;
-                    entries.set(merged);
-                    offset.set(offset() + new_count);
+                    entries.set(snapshot.entries);
+                    offset.set(snapshot.offset);
                     // Atomic swap: finalized entry replaces the streaming
                     // bubble; clearing `typewriter_anim_id` cancels the rAF loop.
                     stream_target.set(None);
@@ -349,9 +429,19 @@ pub fn HistoryView(agent_id: String) -> Element {
                     at_bottom,
                 },
             );
-            if scroll_top < 40 && !all_loaded() && !loading() && !aid2.starts_with("local-") {
+            if scroll_top < 40
+                && initial_loaded()
+                && connected()
+                && !all_loaded()
+                && !loading()
+                && !aid2.starts_with("local-")
+            {
                 let id = aid2.clone();
                 let sid = scroll_id_scroll.clone();
+                let requests = history_requests_page.clone();
+                let epoch = view_epoch();
+                let generation = navigation();
+                let before_seq = entries.peek().first().and_then(|entry| entry.seq);
                 loading.set(true);
                 wasm_bindgen_futures::spawn_local(async move {
                     let current_offset = offset();
@@ -365,7 +455,26 @@ pub fn HistoryView(agent_id: String) -> Element {
                             .unwrap_or(0)
                     };
 
-                    match api::fetch_history(&id, bs, current_offset).await {
+                    let result = requests
+                        .load(api::HistoryRequest {
+                            agent_id: id.clone(),
+                            epoch,
+                            limit: bs,
+                            offset: current_offset,
+                            before_seq,
+                        })
+                        .await;
+                    if !history_request_current(
+                        &id,
+                        generation,
+                        epoch,
+                        current_agent,
+                        navigation,
+                        history_stream,
+                    ) {
+                        return;
+                    }
+                    match result {
                         Ok(batch) => {
                             if (batch.len() as u32) < bs {
                                 if let Ok(mut a) = all_loaded.try_write() {
@@ -382,20 +491,36 @@ pub fn HistoryView(agent_id: String) -> Element {
                                 }
                             }
                             let new_count = batch.len() as u32;
-                            // Merge the older page (first) with held entries through the seq-aware dedup: an append landing between page fetches shifts the DESC offset, so the page's newest rows can repeat the oldest held ones. Plain concat would double-render them.
                             let mut combined = batch;
                             if let Ok(mut held) = entries.try_write() {
                                 merge_history_entries(&mut combined, held.clone());
                                 *held = combined;
-                                // offset is the REST pagination cursor (rows fetched), independent of client-side dedup.
-                                // Only advance it with the merge, or a skipped page leaves a permanent gap.
                                 if let Ok(mut o) = offset.try_write() {
                                     *o = current_offset + new_count;
                                 }
                             }
+                            let snapshot = HistorySnapshot {
+                                entries: entries.peek().clone(),
+                                all_loaded: *all_loaded.peek(),
+                                offset: *offset.peek(),
+                            };
+                            history_stream
+                                .write()
+                                .cache
+                                .admit(&id, &snapshot, history_now_ms());
 
                             // Restore scroll position after prepend
                             gloo_timers::future::TimeoutFuture::new(30).await;
+                            if !history_request_current(
+                                &id,
+                                generation,
+                                epoch,
+                                current_agent,
+                                navigation,
+                                history_stream,
+                            ) {
+                                return;
+                            }
                             let window = web_sys::window().unwrap();
                             let document = window.document().unwrap();
                             if let Some(el) = document.get_element_by_id(&sid) {
@@ -1216,5 +1341,50 @@ mod reconcile_match_tests {
         sends.push("a".into(), "hi there".into(), true, false);
         assert_eq!(sends.reconcile_initial("a", &[], &texts), 1);
         assert!(sends.for_agent("a").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod request_freshness_tests {
+    use super::*;
+
+    #[test]
+    fn replies_cannot_cross_navigation_rewrite_session_or_dropped_view() {
+        let dom = VirtualDom::new(|| rsx! {});
+        let (mut agent, mut navigation, mut stream) = dom.in_runtime(|| {
+            (
+                Signal::new_in_scope("a".to_string(), ScopeId::ROOT),
+                Signal::new_in_scope(1u64, ScopeId::ROOT),
+                Signal::new_in_scope(HistoryStreamState::default(), ScopeId::ROOT),
+            )
+        });
+        let epoch = dom.in_runtime(|| stream.peek().epoch("a"));
+        dom.in_runtime(|| {
+            assert!(history_request_current(
+                "a", 1, epoch, agent, navigation, stream
+            ));
+            agent.set("b".into());
+            assert!(!history_request_current(
+                "a", 1, epoch, agent, navigation, stream
+            ));
+            agent.set("a".into());
+            navigation += 1;
+            assert!(!history_request_current(
+                "a", 1, epoch, agent, navigation, stream
+            ));
+            stream.write().invalidate("a");
+            assert!(!history_request_current(
+                "a", 2, epoch, agent, navigation, stream
+            ));
+            let epoch = stream.peek().epoch("a");
+            stream.write().set_connected(true);
+            assert!(!history_request_current(
+                "a", 2, epoch, agent, navigation, stream
+            ));
+        });
+        drop(dom);
+        assert!(!history_request_current(
+            "a", 2, epoch, agent, navigation, stream
+        ));
     }
 }

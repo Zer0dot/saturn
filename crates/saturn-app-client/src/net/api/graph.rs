@@ -2,7 +2,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 
 use super::{api_call, get, BASE_URL};
-use crate::models::{AgentNode, AgentStatus, GraphEdgeData, HistoryEntry, WorkstreamData};
+use crate::models::{AgentNode, AgentStatus, GraphEdgeData, WorkstreamData};
 
 #[derive(Debug, Deserialize)]
 pub struct GraphResponse {
@@ -113,25 +113,6 @@ pub async fn fetch_agent(id: &str) -> Result<super::AgentResponse, String> {
         false,
     )
     .await
-}
-
-pub async fn fetch_history(
-    agent_id: &str,
-    limit: u32,
-    offset: u32,
-) -> Result<Vec<HistoryEntry>, String> {
-    // Request DESC (offset paginates from most-recent) then reverse to ASC.
-    let mut entries: Vec<HistoryEntry> = api_call(
-        get(&format!(
-            "{BASE_URL}/agents/{agent_id}/history?limit={limit}&offset={offset}&order=desc"
-        )),
-        None,
-        "fetch_history",
-        false,
-    )
-    .await?;
-    entries.reverse();
-    Ok(entries)
 }
 
 #[cfg(test)]

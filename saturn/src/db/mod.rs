@@ -26,7 +26,7 @@ pub async fn create_pool(config: &DatabaseConfig) -> Result<SqlitePool, sqlx::Er
 /// Highest migration id this binary applies; canvas-import rejects DBs with
 /// a higher `schema_migrations` max (migrations are forward-only). Keep in
 /// sync with the list in [`run_migrations`].
-pub const LATEST_MIGRATION_ID: i64 = 24;
+pub const LATEST_MIGRATION_ID: i64 = 25;
 
 pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     // Tracked so re-runs skip applied ALTERs (SQLite lacks IF-NOT-EXISTS).
@@ -95,6 +95,7 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             include_str!("../../migrations/023_skill_scout_reasoning_effort.sql"),
         ),
         (24, include_str!("../../migrations/024_rtk_savings.sql")),
+        (25, include_str!("../../migrations/025_history_order.sql")),
     ];
 
     for (id, schema) in migrations {
@@ -121,6 +122,44 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn history_order_upgrade_preserves_rows_and_matches_import_schema_version() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(SqliteConnectOptions::new().filename(":memory:"))
+            .await
+            .unwrap();
+        run_migrations(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO agents (id, title, last_activity, created_at) VALUES ('a', 'A', 0, 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO agent_history (seq, id, agent_id, message_json, created_at) VALUES (42, 'h', 'a', '{}', 0)")
+            .execute(&pool).await.unwrap();
+        sqlx::raw_sql(
+            "DROP INDEX idx_agent_history_seq; DELETE FROM schema_migrations WHERE id = 25;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        run_migrations(&pool).await.unwrap();
+        let seq: i64 = sqlx::query_scalar("SELECT seq FROM agent_history WHERE id = 'h'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(seq, 42);
+        let applied: i64 = sqlx::query_scalar("SELECT MAX(id) FROM schema_migrations")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(applied, LATEST_MIGRATION_ID);
+        let indexed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_agent_history_seq'")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(indexed, 1);
+    }
+
     /// A tenant provisioned from `main` already recorded id 14
     /// (agent_history_seq); the sessions migration is id 15 and must still run
     /// on upgrade, else every authed request 500s on a missing `sessions` table.
@@ -134,6 +173,7 @@ mod tests {
         // Minimal stubs for the tables later data migrations touch.
         sqlx::raw_sql(
             "CREATE TABLE schema_migrations (id INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
+             CREATE TABLE agent_history (seq INTEGER PRIMARY KEY, agent_id TEXT);
              CREATE TABLE custom_providers (id TEXT PRIMARY KEY);
              CREATE TABLE agents (id TEXT PRIMARY KEY, model TEXT, skill_scout_model TEXT);
              CREATE TABLE skills (id TEXT PRIMARY KEY, model TEXT);
@@ -174,6 +214,7 @@ mod tests {
             .unwrap();
         sqlx::raw_sql(
             "CREATE TABLE schema_migrations (id INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
+             CREATE TABLE agent_history (seq INTEGER PRIMARY KEY, agent_id TEXT);
              CREATE TABLE custom_providers (id TEXT PRIMARY KEY);
              CREATE TABLE agents (id TEXT PRIMARY KEY);
              CREATE TABLE skills (name TEXT PRIMARY KEY);

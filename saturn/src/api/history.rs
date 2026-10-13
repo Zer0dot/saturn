@@ -19,10 +19,12 @@ pub struct HistoryQuery {
     offset: i64,
     #[serde(default)]
     order: Option<HistoryOrder>,
+    #[serde(default)]
+    before_seq: Option<i64>,
 }
 
 fn default_limit() -> i64 {
-    200
+    50
 }
 
 pub fn routes() -> axum::Router<AppState> {
@@ -38,6 +40,21 @@ async fn get_history(
         return resp;
     }
 
+    if query.before_seq.is_some_and(|seq| seq <= 0) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_query_param",
+            "before_seq must be positive",
+        );
+    }
+    if query.before_seq.is_some() && query.offset != 0 {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_query_param",
+            "before_seq cannot be combined with offset",
+        );
+    }
+
     match db::get_agent(&state.pool, &id).await {
         Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found", "Agent not found"),
         Err(e) => return db_error(e),
@@ -45,11 +62,19 @@ async fn get_history(
     }
 
     let order = query.order.unwrap_or_default();
-    let entries =
-        match db::get_history_entries(&state.pool, &id, query.limit, query.offset, order).await {
-            Ok(entries) => entries,
-            Err(e) => return db_error(e),
-        };
+    let entries = match db::get_history_entries_before(
+        &state.pool,
+        &id,
+        query.limit,
+        query.offset,
+        order,
+        query.before_seq,
+    )
+    .await
+    {
+        Ok(entries) => entries,
+        Err(e) => return db_error(e),
+    };
     if !entries.iter().any(history_entry_has_binary) {
         return Json(entries).into_response();
     }

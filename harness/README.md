@@ -33,6 +33,12 @@ directory; override it with `--dir` or `$SATURN_HARNESS_DIR`. It contains
 `harness.json` (ports, PIDs, session cookie), generated `saturn.toml`, a default
 `script.toml`, `data/saturn.db`, logs, and `requests.jsonl`. `--fresh` wipes it.
 
+## Browser history regression
+
+- Build/serve the WASM client against an isolated `saturnctl` runtime over loopback TLS.
+- With Playwright/Chromium installed: `HARNESS_DIR=/scratch VIZ_URL=https://localhost:18131 NODE_PATH=/path/to/node_modules node harness/scripts/history-cache.cjs`.
+- Seeds disposable agents; asserts transfer reuse, cursor completeness, live appends, rewrites/reconnects, coalescing, expiry and oversize bypass. JSON timings are descriptive, not a fleet-capacity benchmark.
+
 ## Scripts
 
 A TOML script matches turns in order. The first unconsumed passing turn wins;

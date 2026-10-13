@@ -406,22 +406,36 @@ pub async fn get_history_entries(
     offset: i64,
     order: HistoryOrder,
 ) -> Result<Vec<serde_json::Value>, sqlx::Error> {
-    let query_str = match order {
-        HistoryOrder::Asc => {
-            "SELECT message_json, created_at, from_label, rowid FROM agent_history
-             WHERE agent_id = ? ORDER BY rowid ASC LIMIT ? OFFSET ?"
-        }
-        HistoryOrder::Desc => {
-            "SELECT message_json, created_at, from_label, rowid FROM agent_history
-             WHERE agent_id = ? ORDER BY rowid DESC LIMIT ? OFFSET ?"
-        }
+    get_history_entries_before(pool, agent_id, limit, offset, order, None).await
+}
+
+/// Exclusive insertion-order cursor; offsets remain available for legacy callers.
+pub async fn get_history_entries_before(
+    pool: &SqlitePool,
+    agent_id: &str,
+    limit: i64,
+    offset: i64,
+    order: HistoryOrder,
+    before_seq: Option<i64>,
+) -> Result<Vec<serde_json::Value>, sqlx::Error> {
+    let direction = match order {
+        HistoryOrder::Asc => "ASC",
+        HistoryOrder::Desc => "DESC",
     };
-    let rows: Vec<(String, i64, Option<String>, i64)> = sqlx::query_as(query_str)
-        .bind(agent_id)
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(pool)
-        .await?;
+    let bound = if before_seq.is_some() {
+        " AND seq < ?"
+    } else {
+        ""
+    };
+    let query = format!(
+        "SELECT message_json, created_at, from_label, seq FROM agent_history
+         WHERE agent_id = ?{bound} ORDER BY seq {direction} LIMIT ? OFFSET ?"
+    );
+    let mut query = sqlx::query_as::<_, (String, i64, Option<String>, i64)>(&query).bind(agent_id);
+    if let Some(seq) = before_seq {
+        query = query.bind(seq);
+    }
+    let rows = query.bind(limit).bind(offset).fetch_all(pool).await?;
 
     Ok(rows
         .into_iter()

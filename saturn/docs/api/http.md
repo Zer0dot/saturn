@@ -1212,13 +1212,14 @@ For user-asker callbacks, `asker = {kind: "user", id: current_user.id}`. `to_age
 ### GET /agents/{id}/history
 
 **Query params:**
-- `limit` (optional, i64, default `200`, max `500`)
+- `limit` (optional, i64, default `50`, max `500`)
 - `offset` (optional, i64, default `0`)
+- `before_seq` (optional, positive i64) — exclusive sequence bound. With `order=desc`, page older rows without offset drift during appends; cannot combine with a nonzero `offset`.
 - `order` (optional, `"asc"` | `"desc"`, default `"asc"`) — sort by `seq` (insertion order). Use `"desc"` to fetch the most-recent N entries (chat-style pagination); `offset` then walks backward into older entries. Default preserves chronological order for existing callers.
 
 **Errors:**
 - `404 not_found` (JSON `{error, code}`) — agent ID does not exist.
-- `400 invalid_query_param` (JSON `{error, code}`) — `limit` or `offset` fails the standard pagination bounds (`offset >= 0`, `0 < limit <= 500`).
+- `400 invalid_query_param` (JSON `{error, code}`) — `limit` or `offset` fails the standard pagination bounds (`offset >= 0`, `0 < limit <= 500`), or `before_seq` is nonpositive/combined with a nonzero offset.
 - `400` with **plain-text** body — `order` is not exactly `asc` or `desc` (case-sensitive). Body is axum's default Query rejection format, not the usual JSON `{error, code}`. Clients parsing the error body should branch on `Content-Type` or fall back to status code only.
 
 **Response:** Array of ChatMessage JSON objects stored in the agent's history. Each entry has:

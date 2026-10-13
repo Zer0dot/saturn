@@ -148,6 +148,7 @@ const EVENT_NAMES: &[&str] = &[
 
 /// Connect to the SSE event stream and dispatch events to state signals.
 pub fn connect_sse(ctx: SseSignals) {
+    let mut history_stream = ctx.history_stream;
     let mut conn = ctx.conn;
     let url = format!("{BASE_URL}/events");
     let init = web_sys::EventSourceInit::new();
@@ -156,6 +157,7 @@ pub fn connect_sse(ctx: SseSignals) {
         Ok(es) => es,
         Err(_) => {
             conn.write().sse_connected = false;
+            history_stream.write().set_connected(false);
             schedule_reconnect(ctx);
             return;
         }
@@ -173,6 +175,7 @@ pub fn connect_sse(ctx: SseSignals) {
     let codex_reconnect = ctx.codex_status;
     let codex_revision_reconnect = ctx.codex_status_revision;
     let on_open = Closure::<dyn FnMut()>::new(move || {
+        history_stream.write().set_connected(true);
         let mut c = conn.write();
         c.sse_connected = true;
         c.reconnect_attempts = 0;
@@ -228,6 +231,7 @@ pub fn connect_sse(ctx: SseSignals) {
     let on_error = Closure::<dyn FnMut()>::new(move || {
         let ready_state = es_for_error.ready_state();
         conn.write().sse_connected = false;
+        history_stream.write().set_connected(false);
         if ready_state == 2 {
             es_for_error.close();
             schedule_reconnect(ctx);

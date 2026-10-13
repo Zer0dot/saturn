@@ -140,9 +140,9 @@ pub fn DevPanel() -> Element {
                 input {
                     r#type: "range",
                     class: "w-full h-1 accent-blue-500",
-                    min: "50",
-                    max: "500",
-                    step: "50",
+                    min: "10",
+                    max: "50",
+                    step: "10",
                     value: "{params.history_batch_size}",
                     oninput: move |evt| {
                         if let Ok(v) = evt.value().parse::<u32>() {

@@ -136,7 +136,7 @@ impl Default for SimParams {
             max_velocity: 5.0,
             node_mass: 1.0,
             pinned_mass: 50.0,
-            history_batch_size: 200,
+            history_batch_size: 50,
 
             edge_fade_duration_secs: 15.0 * 60.0,
             edge_min_opacity: 0.2,
