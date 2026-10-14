@@ -17,6 +17,7 @@ mod create_mcp_integration;
 pub mod create_schedule;
 mod create_skill;
 pub mod create_watcher;
+mod defer_callback_reminders;
 pub mod delete_http_integration;
 mod delete_schedule;
 mod delete_skill;

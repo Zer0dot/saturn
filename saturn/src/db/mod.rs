@@ -26,7 +26,7 @@ pub async fn create_pool(config: &DatabaseConfig) -> Result<SqlitePool, sqlx::Er
 /// Highest migration id this binary applies; canvas-import rejects DBs with
 /// a higher `schema_migrations` max (migrations are forward-only). Keep in
 /// sync with the list in [`run_migrations`].
-pub const LATEST_MIGRATION_ID: i64 = 25;
+pub const LATEST_MIGRATION_ID: i64 = 26;
 
 pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     // Tracked so re-runs skip applied ALTERs (SQLite lacks IF-NOT-EXISTS).
@@ -96,6 +96,10 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         ),
         (24, include_str!("../../migrations/024_rtk_savings.sql")),
         (25, include_str!("../../migrations/025_history_order.sql")),
+        (
+            26,
+            include_str!("../../migrations/026_callback_reminder_deferral.sql"),
+        ),
     ];
 
     for (id, schema) in migrations {
@@ -175,6 +179,7 @@ mod tests {
             "CREATE TABLE schema_migrations (id INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
              CREATE TABLE agent_history (seq INTEGER PRIMARY KEY, agent_id TEXT);
              CREATE TABLE custom_providers (id TEXT PRIMARY KEY);
+             CREATE TABLE callbacks (id TEXT PRIMARY KEY);
              CREATE TABLE agents (id TEXT PRIMARY KEY, model TEXT, skill_scout_model TEXT);
              CREATE TABLE skills (id TEXT PRIMARY KEY, model TEXT);
              CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -216,6 +221,7 @@ mod tests {
             "CREATE TABLE schema_migrations (id INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
              CREATE TABLE agent_history (seq INTEGER PRIMARY KEY, agent_id TEXT);
              CREATE TABLE custom_providers (id TEXT PRIMARY KEY);
+             CREATE TABLE callbacks (id TEXT PRIMARY KEY);
              CREATE TABLE agents (id TEXT PRIMARY KEY);
              CREATE TABLE skills (name TEXT PRIMARY KEY);
              CREATE TABLE messages (
@@ -379,6 +385,7 @@ mod tests {
              );
              CREATE TABLE schema_migrations (id INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
              CREATE TABLE custom_providers (id TEXT PRIMARY KEY);
+             CREATE TABLE callbacks (id TEXT PRIMARY KEY);
              CREATE TABLE messages (id TEXT PRIMARY KEY, msg_type TEXT NOT NULL);
              INSERT INTO agents (id) VALUES ('a1');",
         )

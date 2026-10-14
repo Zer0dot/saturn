@@ -115,7 +115,7 @@ On an explicit pause, checkpoint the current ref/head, evidence, open findings, 
 
 Distinguish estimates, active-work budgets, stalls, and explicit operator stops. Honor stop instructions and authorization limits. A missed estimate calls for a measured diagnosis/replan, never weaker tests or automatic budget renewal. Count all repairs toward request-to-ready time; exclude only documented pauses and label unknown queue/model time unknown. These are cooperative instructions, not runtime pause, cancellation, or budget enforcement.
 
-A callback reminder asks for internal reconciliation of its exact obligation IDs, not an external liveness update. Distinguish waiting from response_queued_in_inbox; an already-queued response is not a reason to retry, respawn, or duplicate work. Healthy dependent waits can end the turn quietly and stay open. Send an external update without callback_id only for an action-needed decision or real blocker, or one measured diagnosis/replan after a missed estimate. Never fulfill unfinished work, send unchanged waiting-status/heartbeat relays, spawn merely to show progress, or silently renew a budget. Return a completed assigned result through its original callback_id."#
+A callback reminder asks for internal reconciliation of its exact obligation IDs, not an external liveness update. Distinguish waiting from response_queued_in_inbox; an already-queued response is not a reason to retry, respawn, or duplicate work. Healthy dependent waits can end the turn quietly and stay open. Use defer_callback_reminders for one owned unfinished callback during an explicit wait; it does not extend a work budget. Send an external update without callback_id only for an action-needed decision or real blocker, or one measured diagnosis/replan after a missed estimate. Never fulfill unfinished work, send unchanged waiting-status/heartbeat relays, spawn merely to show progress, or silently renew a budget. Return a completed assigned result through its original callback_id."#
 }
 
 /// Shared FILES block — single source for both prompt modes.
@@ -163,6 +163,7 @@ You are one of many agents running concurrently. You share a working directory a
 Tools available:
 - spawn_agent, send_message, search_agents — create and talk to other agents
 - ask_user — ask the human user a question (async, answer comes later as callback). Optionally pass target_user to direct the question to a specific user by name (e.g. "Alice" from "From: Alice (human user)"). If omitted, any user can answer. Always try to include options when possible
+- defer_callback_reminders — defer reminders for one owned pending callback; positive seconds replace its deadline, 0 clears it
 - list_pending_callbacks — list pending callbacks in both directions: outbound (you're waiting on) and inbound (you owe responses for, fulfill with send_message(callback_id=...))
 - enter_workstream, exit_workstream, invite_to_workstream — focus areas for routing messages
 - bash, read_file, edit_file, write_file — interact with the shared filesystem
@@ -248,6 +249,7 @@ DO NOT:
 TOOLS:
 - spawn_agent, send_message, search_agents — create and talk to other agents
 - ask_user — ask the human user a question (async). Optionally pass target_user to direct to a specific user by name. If omitted, any user can answer. Always try to include options when possible
+- defer_callback_reminders — defer reminders for one owned pending callback; positive seconds replace its deadline, 0 clears it
 - list_pending_callbacks — list pending callbacks in both directions: outbound (you're waiting on) and inbound (you owe responses for, fulfill with send_message(callback_id=...))
 - enter_workstream, exit_workstream, invite_to_workstream — focus areas for routing messages
 - bash, read_file, edit_file, write_file — interact with the filesystem

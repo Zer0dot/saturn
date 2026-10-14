@@ -181,6 +181,7 @@ pub async fn list_agents_needing_callback_ping(
            AND EXISTS (
              SELECT 1 FROM callbacks c
              WHERE c.to_agent = a.id AND c.status = 'pending'
+               AND (c.reminder_deferred_until IS NULL OR c.reminder_deferred_until <= ?)
                AND (
                  c.last_pinged_at IS NULL
                  OR c.last_pinged_at + ? <= ?
@@ -188,6 +189,7 @@ pub async fn list_agents_needing_callback_ping(
            )
            AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.to_agent = a.id AND m.processed = 0)"
     ))
+    .bind(ts)
     .bind(ping_interval_secs as i64)
     .bind(ts)
     .fetch_all(pool)
@@ -227,6 +229,7 @@ where
          LEFT JOIN agents a ON c.sender_kind = 'agent' AND a.id = c.sender_id
          LEFT JOIN messages m ON m.callback_id = c.id AND m.msg_type = 'callback_request'
          WHERE c.to_agent = ? AND c.status = 'pending'
+           AND (c.reminder_deferred_until IS NULL OR c.reminder_deferred_until <= ?)
            AND EXISTS (
              SELECT 1 FROM agents recipient
              WHERE recipient.id = ?
@@ -251,6 +254,7 @@ where
          LIMIT 1",
     )
     .bind(agent_id)
+    .bind(ts)
     .bind(agent_id)
     .bind(ping_interval_secs as i64)
     .bind(ts)
@@ -286,6 +290,62 @@ where
         .await?;
     tx.commit().await?;
     Ok(Some(message))
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CallbackDeferralError {
+    #[error("defer_for_secs exceeds the representable deadline")]
+    InvalidDuration,
+    #[error("Callback is not a pending inbound obligation owned by this agent")]
+    NotOwnedPending,
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+}
+
+/// Replace a pending obligation's reminder deadline; zero clears it.
+pub async fn defer_callback_reminders(
+    pool: &SqlitePool,
+    agent_id: &str,
+    callback_id: &str,
+    defer_for_secs: u64,
+) -> Result<Option<i64>, CallbackDeferralError> {
+    let seconds =
+        i64::try_from(defer_for_secs).map_err(|_| CallbackDeferralError::InvalidDuration)?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let deadline = if seconds == 0 {
+        None
+    } else {
+        Some(
+            now()
+                .checked_add(seconds)
+                .ok_or(CallbackDeferralError::InvalidDuration)?,
+        )
+    };
+    let updated = sqlx::query(
+        "UPDATE callbacks SET reminder_deferred_until = ?
+         WHERE id = ? AND to_agent = ? AND status = 'pending'",
+    )
+    .bind(deadline)
+    .bind(callback_id)
+    .bind(agent_id)
+    .execute(&mut *tx)
+    .await?;
+    if updated.rows_affected() != 1 {
+        return Err(CallbackDeferralError::NotOwnedPending);
+    }
+    if deadline.is_some() {
+        sqlx::query(
+            "DELETE FROM messages WHERE callback_id = ? AND to_agent = ?
+             AND processed = 0 AND sender_kind = 'system' AND msg_type = 'system'
+             AND urgency = 'normal'",
+        )
+        .bind(callback_id)
+        .bind(agent_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(deadline)
 }
 
 /// Messages accepted together with the idle-to-executing dispatch claim.
@@ -339,7 +399,8 @@ where
            AND msg_type = 'system' AND urgency = 'normal' AND callback_id IS NOT NULL
            AND (
              NOT EXISTS (SELECT 1 FROM callbacks c
-                         WHERE c.id = messages.callback_id AND c.to_agent = ? AND c.status = 'pending')
+                         WHERE c.id = messages.callback_id AND c.to_agent = ? AND c.status = 'pending'
+                           AND (c.reminder_deferred_until IS NULL OR c.reminder_deferred_until <= ?))
              OR EXISTS (SELECT 1 FROM callbacks outbound
                         WHERE outbound.sender_kind = 'agent' AND outbound.sender_id = ? AND outbound.status = 'pending')
              OR EXISTS (SELECT 1 FROM messages traffic WHERE traffic.to_agent = ? AND traffic.processed = 0
@@ -347,7 +408,7 @@ where
                                  AND traffic.urgency = 'normal' AND traffic.callback_id IS NOT NULL))
            )",
     )
-    .bind(agent_id).bind(agent_id).bind(agent_id).bind(agent_id)
+    .bind(agent_id).bind(agent_id).bind(now()).bind(agent_id).bind(agent_id)
     .execute(&mut *tx).await?;
 
     let mut messages = super::messages::get_next_message_batch_with_connection(
@@ -833,6 +894,7 @@ pub struct InboundPendingObligation {
     pub created_at: i64,
     pub expected_wait_secs: i64,
     pub last_pinged_at: Option<i64>,
+    pub reminder_deferred_until: Option<i64>,
     pub question: Option<String>,
 }
 
@@ -848,12 +910,13 @@ pub async fn list_inbound_pending_obligations(
         i64,
         i64,
         Option<i64>,
+        Option<i64>,
         Option<String>,
     )> = sqlx::query_as(
         "SELECT c.id,
                 CASE WHEN c.sender_kind = 'agent' THEN c.sender_id ELSE NULL END,
                 a.title,
-                c.created_at, c.expected_wait_secs, c.last_pinged_at, c.question
+                c.created_at, c.expected_wait_secs, c.last_pinged_at, c.reminder_deferred_until, c.question
          FROM callbacks c
          LEFT JOIN agents a ON c.sender_kind = 'agent' AND a.id = c.sender_id
          WHERE c.to_agent = ? AND c.status = 'pending'
@@ -872,6 +935,7 @@ pub async fn list_inbound_pending_obligations(
                 created_at,
                 expected_wait_secs,
                 last_pinged_at,
+                reminder_deferred_until,
                 question,
             )| {
                 InboundPendingObligation {
@@ -881,6 +945,7 @@ pub async fn list_inbound_pending_obligations(
                     created_at,
                     expected_wait_secs,
                     last_pinged_at,
+                    reminder_deferred_until,
                     question,
                 }
             },

@@ -6,13 +6,13 @@ use genai::chat::Tool;
 use super::{
     ask_agent, ask_user, attach_integration, attach_skill, bash, browse_skills,
     create_http_integration, create_inbound_webhook, create_mcp_integration, create_schedule,
-    create_skill, create_watcher, delete_http_integration, delete_schedule, delete_skill,
-    delete_watcher, detach_skill, edit_file, get_timezone, install_common_integration,
-    list_common_integrations, list_http_integrations, list_pending_callbacks, list_schedules,
-    list_watchers, read_file, read_skill, read_upload, request_github_repo, request_private_host,
-    search_agents, search_integrations, send_message, spawn_agent, uninstall_common_integration,
-    update_http_integration, update_schedule, update_skill, update_watcher, use_skill, web_search,
-    workstream, write_file,
+    create_skill, create_watcher, defer_callback_reminders, delete_http_integration,
+    delete_schedule, delete_skill, delete_watcher, detach_skill, edit_file, get_timezone,
+    install_common_integration, list_common_integrations, list_http_integrations,
+    list_pending_callbacks, list_schedules, list_watchers, read_file, read_skill, read_upload,
+    request_github_repo, request_private_host, search_agents, search_integrations, send_message,
+    spawn_agent, uninstall_common_integration, update_http_integration, update_schedule,
+    update_skill, update_watcher, use_skill, web_search, workstream, write_file,
 };
 
 /// Get all tool definitions for the LLM.
@@ -24,6 +24,7 @@ pub fn get_tool_definitions() -> Vec<Tool> {
         ask_user::tool(),
         ask_agent::tool(),
         list_pending_callbacks::tool(),
+        defer_callback_reminders::tool(),
         request_github_repo::tool(),
         request_private_host::tool(),
         workstream::enter_tool(),
@@ -75,6 +76,7 @@ pub fn builtin_tool_names() -> &'static [&'static str] {
         "ask_user",
         "ask_agent",
         "list_pending_callbacks",
+        "defer_callback_reminders",
         "request_github_repo",
         "request_private_host",
         "enter_workstream",
@@ -128,6 +130,7 @@ pub fn is_ephemeral_disabled(name: &str) -> bool {
             | "ask_user"
             // A fork answers with its output; its own ask isn't its to manage.
             | "list_pending_callbacks"
+            | "defer_callback_reminders"
             // Approval obligation a one-turn fork would never see answered.
             | "request_github_repo"
             | "request_private_host"
@@ -190,6 +193,7 @@ mod tests {
             "ask_user",
             // A fork's own ask is settled by the executor, not chased by it.
             "list_pending_callbacks",
+            "defer_callback_reminders",
             "request_github_repo",
             "request_private_host",
             "enter_workstream",

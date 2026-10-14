@@ -81,6 +81,7 @@ pub async fn exec(ctx: &ToolContext<'_>, _args: &Value) -> ToolResult {
                 "created_at": c.created_at,
                 "expected_wait_secs": c.expected_wait_secs,
                 "last_pinged_at": c.last_pinged_at,
+                "reminder_deferred_until": c.reminder_deferred_until,
                 "question": c.question,
             })
         })

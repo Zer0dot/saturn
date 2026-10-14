@@ -2,6 +2,7 @@
 mod common;
 
 mod ask_user_exec;
+mod callback_deferral;
 mod callback_interrupts_asker;
 mod callback_log_redaction;
 mod callback_ping;

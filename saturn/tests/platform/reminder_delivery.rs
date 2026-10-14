@@ -418,3 +418,168 @@ async fn idle_stop_during_reserved_blocked_claim_does_not_consume_future_work() 
             .processed
     );
 }
+
+#[tokio::test]
+async fn executor_defers_owned_reminder_then_resumes_once_with_current_callback() {
+    use serde_json::json;
+    use wiremock::{matchers::method, Mock, ResponseTemplate};
+
+    let (pool, agent, callback, _) = reminder_fixture().await;
+    let last_ping = chrono::Utc::now().timestamp() - 100;
+    sqlx::query("UPDATE callbacks SET last_pinged_at = ? WHERE id = ?")
+        .bind(last_ping)
+        .bind(&callback)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let server = wiremock::MockServer::start().await;
+    let response = |delta: serde_json::Value, finish: &str| {
+        ResponseTemplate::new(200)
+            .insert_header("content-type", "text/event-stream")
+            .set_body_string(format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({
+                    "id": "reminder-test", "object": "chat.completion.chunk",
+                    "created": 0, "model": "gpt-4o",
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]
+                })
+            ))
+    };
+    Mock::given(method("POST"))
+        .respond_with(response(
+            json!({"role": "assistant", "tool_calls": [{
+                "index": 0, "id": "defer-call", "type": "function",
+                "function": {"name": "defer_callback_reminders", "arguments": json!({
+                    "callback_id": callback, "defer_for_secs": 60
+                }).to_string()}
+            }]}),
+            "tool_calls",
+        ))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(response(
+            json!({"role": "assistant", "content": "Waiting quietly."}),
+            "stop",
+        ))
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    let ctx =
+        super::redispatch_skip::executor_for(pool.clone(), format!("{}/", server.uri()), "gpt-4o");
+    ctx.provider_keys.write().unwrap().set(
+        saturn::provider_keys::ProviderName::OpenAI,
+        "test-key".into(),
+    );
+    let claim = db::claim_idle_agent_messages(&pool, &agent.id, build_ping_payload)
+        .await
+        .unwrap()
+        .unwrap();
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    ctx.execute_claimed(agent.clone(), rx, claim).await.unwrap();
+    db::transition_turn_end_to_idle(&pool, &agent.id)
+        .await
+        .unwrap();
+    let pending = db::get_callback(&pool, &callback).await.unwrap().unwrap();
+    assert_eq!(pending.status, db::CallbackStatus::Pending);
+    assert_eq!(pending.last_pinged_at, Some(last_ping));
+    let inbound = db::list_inbound_pending_obligations(&pool, &agent.id)
+        .await
+        .unwrap();
+    assert!(inbound[0].reminder_deferred_until.unwrap() > chrono::Utc::now().timestamp());
+    let request_count = server.received_requests().await.unwrap().len();
+    assert_eq!(request_count, 2);
+    let history_count = db::get_history_messages(&pool, &agent.id)
+        .await
+        .unwrap()
+        .len();
+    for _ in 0..3 {
+        assert!(db::list_agents_needing_callback_ping(&pool, 30)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(
+            db::enqueue_callback_ping(&pool, &agent.id, 30, build_ping_payload)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            db::claim_idle_agent_messages(&pool, &agent.id, build_ping_payload)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        request_count
+    );
+    assert_eq!(
+        db::get_history_messages(&pool, &agent.id)
+            .await
+            .unwrap()
+            .len(),
+        history_count
+    );
+    sqlx::query("UPDATE callbacks SET reminder_deferred_until = 1 WHERE id = ?")
+        .bind(&callback)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        db::list_agents_needing_callback_ping(&pool, 30)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let resumed = db::enqueue_callback_ping(&pool, &agent.id, 30, build_ping_payload)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resumed.callback_id.as_deref(), Some(callback.as_str()));
+    let claim = db::claim_idle_agent_messages(&pool, &agent.id, build_ping_payload)
+        .await
+        .unwrap()
+        .unwrap();
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    ctx.execute_claimed(agent.clone(), rx, claim).await.unwrap();
+    db::transition_turn_end_to_idle(&pool, &agent.id)
+        .await
+        .unwrap();
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), request_count + 1);
+    let current: serde_json::Value =
+        serde_json::from_slice(&requests.last().unwrap().body).unwrap();
+    let delivery = current["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|message| message["role"] == "user")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(delivery.contains("SYSTEM REMINDER:"));
+    assert!(delivery.contains(&callback));
+    assert!(delivery.contains("never fulfill unfinished work"));
+    for _ in 0..3 {
+        assert!(
+            db::enqueue_callback_ping(&pool, &agent.id, 30, build_ping_payload)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert_eq!(
+        db::get_callback(&pool, &callback)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        db::CallbackStatus::Pending
+    );
+}
