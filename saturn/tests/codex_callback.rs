@@ -917,6 +917,8 @@ fn complete_req(cookie: &str, redirect_url: &str) -> Request<Body> {
         .method("POST")
         .uri("/api/v1/auth/codex/complete")
         .header("Cookie", cookie)
+        .header("Host", "localhost")
+        .header("Origin", common::TEST_ORIGIN)
         .header("content-type", "application/json")
         .body(Body::from(
             serde_json::json!({ "redirect_url": redirect_url }).to_string(),
@@ -1016,6 +1018,8 @@ fn status_req(cookie: &str) -> Request<Body> {
     Request::builder()
         .uri("/api/v1/auth/codex/status")
         .header("Cookie", cookie)
+        .header("Host", "localhost")
+        .header("Origin", common::TEST_ORIGIN)
         .body(Body::empty())
         .unwrap()
 }
@@ -1142,7 +1146,9 @@ async fn status_stays_pending_while_a_pasted_exchange_is_in_flight() {
 fn refresh_models_req(cookie: Option<&str>) -> Request<Body> {
     let mut request = Request::builder()
         .method("POST")
-        .uri("/api/v1/auth/codex/refresh-models");
+        .uri("/api/v1/auth/codex/refresh-models")
+        .header("Host", "localhost")
+        .header("Origin", common::TEST_ORIGIN);
     if let Some(cookie) = cookie {
         request = request.header("Cookie", cookie);
     }
@@ -1461,6 +1467,8 @@ fn get_models_req(cookie: &str) -> Request<Body> {
     Request::builder()
         .uri("/api/v1/models")
         .header("Cookie", cookie)
+        .header("Host", "localhost")
+        .header("Origin", common::TEST_ORIGIN)
         .body(Body::empty())
         .unwrap()
 }

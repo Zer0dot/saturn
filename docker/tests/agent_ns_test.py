@@ -2,10 +2,26 @@
 """Unit tests for the pure logic in docker/agent-ns.py."""
 
 import importlib.util
+import ast
+import inspect
 import os
 import sys
 import tempfile
 import unittest
+import time
+import subprocess
+import sys
+import json
+import ctypes
+import mmap
+import struct
+from contextlib import ExitStack
+import errno
+import signal
+import select
+from types import SimpleNamespace
+import stat
+from unittest import mock
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parent.parent / "agent-ns.py"
@@ -56,7 +72,7 @@ class CleanEnv(unittest.TestCase):
 
     def test_keeps_what_apt_and_the_shell_need(self):
         out = ns.clean_env({"PATH": "/usr/bin", "LANG": "C.UTF-8"})
-        self.assertEqual(out["PATH"], "/usr/bin")
+        self.assertEqual(out["PATH"], "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
         self.assertEqual(out["LANG"], "C.UTF-8")
         self.assertEqual(out["DEBIAN_FRONTEND"], "noninteractive")
 
@@ -68,6 +84,59 @@ class CleanEnv(unittest.TestCase):
 
     def test_marks_itself_so_the_reexec_terminates(self):
         self.assertEqual(ns.clean_env({})[ns.SCRUBBED], "1")
+
+
+class CoreCredentialDiagnostics(unittest.TestCase):
+    def test_logs_only_numeric_core_ids_and_capability_masks_before_worker_setup(self):
+        text = "Name:\tsynthetic-secret-name\nCapEff:\t000000000000001f\nCapPrm:\t00000000000000ff\n"
+        with mock.patch('builtins.open', mock.mock_open(read_data=text)),                 mock.patch.object(ns.os, 'getuid', return_value=1000),                 mock.patch.object(ns.os, 'geteuid', return_value=0),                 mock.patch.object(ns.os, 'getgid', return_value=1001),                 mock.patch.object(ns.os, 'getegid', return_value=0),                 mock.patch.object(ns, 'log') as logged:
+            ns.log_core_credentials()
+        logged.assert_called_once_with('core credentials uid=1000 euid=0 gid=1001 egid=0 CapEff=31 CapPrm=255')
+        source = inspect.getsource(ns.main)
+        self.assertLess(source.index('reexec_scrubbed()'), source.index('log_core_credentials()'))
+        self.assertLess(source.index('log_core_credentials()'), source.index('worker_mounts(uid, gid)'))
+        self.assertLess(source.index('log_core_credentials()'), source.index('os.fork()'))
+
+    def test_malformed_capabilities_use_fixed_sentinel_not_raw_text(self):
+        text = 'CapEff:\tsynthetic-secret-token\nCapPrm:\tfffffffffffffffff\n'
+        with mock.patch('builtins.open', mock.mock_open(read_data=text)),                 mock.patch.object(ns.os, 'getuid', return_value=0),                 mock.patch.object(ns.os, 'geteuid', return_value=0),                 mock.patch.object(ns.os, 'getgid', return_value=0),                 mock.patch.object(ns.os, 'getegid', return_value=0),                 mock.patch.object(ns, 'log') as logged:
+            ns.log_core_credentials()
+        logged.assert_called_once_with('core credentials uid=0 euid=0 gid=0 egid=0 CapEff=-1 CapPrm=-1')
+
+
+class WorkerSecurityDiagnostics(unittest.TestCase):
+    def test_only_numeric_kernel_fields_and_fixed_lsm_indicator_before_go(self):
+        values = {
+            '/proc/123/status': 'Name:\tsecret-name\nUid:\t1000 1000 1000 1002\nGid:\t1001 1001 1001 1003\nCapEff:\t1f\nCapPrm:\tff\n',
+            '/proc/123/attr/current': 'unprivileged_userns (enforce)',
+        }
+        def opened(path):
+            return mock.mock_open(read_data=values[path])()
+        node = SimpleNamespace(st_uid=1000, st_gid=1001, st_mode=stat.S_IFDIR | 0o755)
+        with mock.patch('builtins.open', side_effect=opened),                 mock.patch.object(ns.os, 'stat', return_value=node),                 mock.patch.object(ns, 'log') as logged:
+            ns.log_worker_security(123)
+        self.assertEqual(logged.call_args.args[0], 'worker pre-proc security uid=1000 euid=1000 fsuid=1002 gid=1001 egid=1001 fsgid=1003 CapEff=31 CapPrm=255 root_uid=1000 root_gid=1001 root_mode=493 proc_uid=1000 proc_gid=1001 proc_mode=493 lsm_unprivileged_userns=1')
+        source = inspect.getsource(ns.main)
+        measured = source.index('log_worker_security(init_pid)')
+        self.assertLess(source.index('configure_worker_network(init_pid, pid, init_process, slirp, readiness)'), measured)
+        self.assertLess(measured, source.index('os.write(go_w, b"x")', measured))
+        self.assertLess(measured, source.index('publish_manifest(init_pid)'))
+
+    def test_missing_or_malformed_fields_are_fixed_unknown_not_raw_kernel_text(self):
+        def opened(path):
+            return mock.mock_open(read_data=('secret-label-without-numbers' if 'attr' in path
+                                             else 'Uid: secret-token\nCapEff: secret-token\n'))()
+        with mock.patch('builtins.open', side_effect=opened),                 mock.patch.object(ns.os, 'stat', side_effect=PermissionError),                 mock.patch.object(ns, 'log') as logged:
+            ns.log_worker_security(123)
+        line = logged.call_args.args[0]
+        self.assertNotIn('secret', line)
+        self.assertIn('uid=-1', line)
+        self.assertIn('proc_mode=-1', line)
+        self.assertIn('CapEff=-1', line)
+        self.assertIn('lsm_unprivileged_userns=0', line)
+        with mock.patch('builtins.open', side_effect=PermissionError),                 mock.patch.object(ns.os, 'stat', side_effect=PermissionError),                 mock.patch.object(ns, 'log') as logged:
+            ns.log_worker_security(123)
+        self.assertIn('lsm_unprivileged_userns=-1', logged.call_args.args[0])
 
 
 class AttemptBudget(unittest.TestCase):
@@ -142,6 +211,1760 @@ class SanitizeRoot(unittest.TestCase):
         Path(stray).write_text("junk")
         ns.sanitize_root()
         self.assertFalse(os.path.exists(stray))
+
+
+class Manifest(unittest.TestCase):
+    def test_manifest_is_atomic_private_and_process_identity_bound(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(ns, "PID_FILE", f"{tmp}/manifest"):
+            ns.publish_manifest(os.getpid())
+            record = json.loads(Path(ns.PID_FILE).read_text())
+            self.assertEqual(record, {"version": 1, "pid": os.getpid(),
+                                     "start_time": ns.start_time(os.getpid()), "root": ns.MERGED})
+            self.assertEqual(stat.S_IMODE(os.stat(ns.PID_FILE).st_mode), 0o600)
+            self.assertFalse(ns.anchor_alive(), "core namespaces are not an isolated worker")
+            self.assertEqual(os.listdir(tmp), ["manifest"])
+            record["start_time"] += 1
+            Path(ns.PID_FILE).write_text(json.dumps(record))
+            self.assertFalse(ns.anchor_alive())
+
+    def test_old_pid_only_manifest_and_broken_json_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(ns, "PID_FILE", f"{tmp}/manifest"):
+            for body in (str(os.getpid()), "{", "{}"):
+                Path(ns.PID_FILE).write_text(body)
+                self.assertFalse(ns.anchor_alive())
+
+    def test_mount_target_rejects_agent_symlink_ancestors(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(ns, "MERGED", tmp):
+            os.symlink("/etc", f"{tmp}/etc")
+            with self.assertRaises(RuntimeError):
+                ns.safe_target("etc/hosts")
+            self.assertEqual(ns.safe_target("dev/pts"), f"{tmp}/dev/pts")
+
+    def test_readiness_eof_is_a_failure(self):
+        r, w = os.pipe()
+        os.close(w)
+        try:
+            with self.assertRaises(RuntimeError):
+                ns.read_exact(r, 1)
+        finally:
+            os.close(r)
+
+    def test_operator_and_path_do_not_reach_worker_boot(self):
+        clean = ns.clean_env({"SATURN_SELFHOST__OPERATOR_TOKEN": "hidden", "PATH": "/workspace/bin", "HOME": "/data/state"})
+        self.assertNotIn("SATURN_SELFHOST__OPERATOR_TOKEN", clean)
+        self.assertNotIn("/workspace", clean["PATH"])
+        self.assertEqual(clean["HOME"], "/root")
+
+
+class OverlayBacking(unittest.TestCase):
+    def test_mountinfo_selects_real_nested_data_backing_and_decodes_paths(self):
+        mounts = ("1 0 0:1 / / rw - overlay overlay rw\n"
+                  "2 1 8:1 / /data rw - ext4 /dev/vdb rw\n"
+                  "3 2 0:2 / /data/special\\040volume rw - tmpfs tmpfs rw\n")
+        with mock.patch("builtins.open", mock.mock_open(read_data=mounts)):
+            self.assertEqual(ns.filesystem_type('/data/agentroot'), 'ext4')
+            self.assertEqual(ns.filesystem_type('/data/special volume/work'), 'tmpfs')
+            self.assertEqual(ns.filesystem_type('/data-other'), 'overlay')
+
+    def test_nested_overlay_hardfails_without_filesystem_fallback(self):
+        for backing in ('overlay', 'fuse.overlayfs', 'fuse-overlayfs'):
+            with self.subTest(backing=backing), mock.patch.object(ns, 'filesystem_type', return_value=backing):
+                with self.assertRaisesRegex(RuntimeError, 'nested overlay backing is unsupported'):
+                    ns.require_overlay_backing()
+        for backing in ('ext4', 'xfs', 'tmpfs'):
+            with mock.patch.object(ns, 'filesystem_type', return_value=backing), mock.patch.object(ns, 'log'):
+                ns.require_overlay_backing()
+        with mock.patch('builtins.open', mock.mock_open(read_data='invalid mountinfo\n')):
+            with self.assertRaisesRegex(RuntimeError, 'invalid mountinfo'):
+                ns.filesystem_type('/data')
+
+    def test_backing_gate_precedes_base_copy_and_namespace_exec(self):
+        source = inspect.getsource(ns.main)
+        self.assertLess(source.index('require_overlay_backing()'), source.index('build_base(uid, gid)'))
+        self.assertLess(source.index('require_overlay_backing()'), source.index('worker_mounts(uid, gid)'))
+
+
+class CoreTun(unittest.TestCase):
+    def mocks(self, stack, *, missing=False, open_error=None, bad_node=None, bad_parent=False):
+        parent = SimpleNamespace(st_mode=stat.S_IFDIR | (0o777 if bad_parent else 0o755), st_uid=0)
+        node = bad_node or SimpleNamespace(st_mode=stat.S_IFCHR | 0o666, st_uid=0,
+                                          st_rdev=os.makedev(10, 200), st_ino=42)
+        stack.enter_context(mock.patch.object(ns.os, "mkdir", side_effect=FileExistsError))
+        stack.enter_context(mock.patch.object(ns.os, "lstat", side_effect=[parent, node]))
+        create = stack.enter_context(mock.patch.object(ns.os, "mknod", side_effect=None if missing else FileExistsError))
+        chmod = stack.enter_context(mock.patch.object(ns.os, "chmod"))
+        opened = stack.enter_context(mock.patch.object(ns.os, "open", return_value=9, side_effect=open_error))
+        stack.enter_context(mock.patch.object(ns.os, "fstat", return_value=node))
+        closed = stack.enter_context(mock.patch.object(ns.os, "close"))
+        return create, chmod, opened, closed
+
+    def test_existing_core_device_requires_actual_backend_and_no_worker_mount(self):
+        with ExitStack() as stack:
+            _, chmod, opened, closed = self.mocks(stack)
+            ns.ensure_core_tun()
+            chmod.assert_not_called()
+            opened.assert_called_once_with('/dev/net/tun', os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW)
+            closed.assert_called_once_with(9)
+
+    def test_missing_guest_node_is_created_but_cannot_manufacture_backend(self):
+        with ExitStack() as stack:
+            create, chmod, _, _ = self.mocks(stack, missing=True)
+            ns.ensure_core_tun()
+            create.assert_called_once_with('/dev/net/tun', stat.S_IFCHR | 0o666, os.makedev(10, 200))
+            chmod.assert_called_once_with('/dev/net/tun', 0o666)
+        for error in (errno.ENODEV, errno.EPERM, errno.EACCES):
+            with self.subTest(error=error), ExitStack() as stack:
+                self.mocks(stack, missing=True, open_error=OSError(error, 'no real TUN'))
+                with self.assertRaisesRegex(RuntimeError, 'core TUN backend unavailable'):
+                    ns.ensure_core_tun()
+
+    def test_wrong_device_and_untrusted_parent_are_not_accepted(self):
+        for mode, uid, device in ((stat.S_IFREG | 0o666, 0, 0),
+                                  (stat.S_IFLNK | 0o777, 0, 0),
+                                  (stat.S_IFCHR | 0o666, 0, os.makedev(1, 3)),
+                                  (stat.S_IFCHR | 0o666, 1000, os.makedev(10, 200))):
+            node = SimpleNamespace(st_mode=mode, st_uid=uid, st_rdev=device, st_ino=42)
+            with self.subTest(mode=mode, uid=uid, device=device), ExitStack() as stack:
+                self.mocks(stack, bad_node=node)
+                with self.assertRaisesRegex(RuntimeError, 'character device 10:200'):
+                    ns.ensure_core_tun()
+        with ExitStack() as stack:
+            self.mocks(stack, bad_parent=True)
+            with self.assertRaisesRegex(RuntimeError, 'trusted root-owned'):
+                ns.ensure_core_tun()
+
+
+class WorkerDiagnostics(unittest.TestCase):
+    def test_fixed_stage_and_errno_survive_anonymous_mapping_without_error_text(self):
+        with mmap.mmap(-1, ns.STATUS_SIZE) as status:
+            ns.worker_stage(status, "private-proc")
+            pid = os.fork()
+            if pid == 0:
+                ns.worker_error(status, OSError(errno.EPERM, "synthetic-sensitive-token/path"))
+                os._exit(1)
+            _, wait_status = os.waitpid(pid, 0)
+            ns.observe_worker_exit(status, wait_status)
+            self.assertEqual(ns.worker_diagnostic(status), "stage=private-proc errno=1 exit=1")
+            self.assertNotIn(b"sensitive", bytes(status[:]))
+            with self.assertRaisesRegex(RuntimeError, "worker setup failed; stage=private-proc errno=1"):
+                ns.wait_ready(status, 123, 1)
+
+    def test_untrusted_error_text_and_invalid_numbers_never_enter_diagnostic(self):
+        status = bytearray(ns.STATUS_SIZE)
+        ns.worker_stage(status, "executable-sanity")
+        for error in (RuntimeError("secret"), SimpleNamespace(errno="secret"),
+                      SimpleNamespace(errno=-1), SimpleNamespace(errno=999999)):
+            ns.worker_error(status, error)
+            self.assertEqual(ns.worker_diagnostic(status), "stage=executable-sanity errno=0 exit=-1")
+        status[1], status[4:8] = 255, struct.pack("!I", 999999)
+        self.assertEqual(ns.worker_diagnostic(status), "stage=unknown errno=0 exit=-1")
+        with self.assertRaises(ValueError):
+            ns.worker_stage(status, "agent-controlled-stage")
+
+    def test_child_exception_marks_failure_without_reopening_or_logging_handles(self):
+        status = bytearray(ns.STATUS_SIZE)
+        ns.worker_stage(status, "close-worker-fds")
+        with mock.patch.object(ns, "anchor", side_effect=OSError(errno.ENOENT, "secret")),                 mock.patch.object(ns.os, "_exit") as exited, mock.patch.object(ns, "log") as logged:
+            ns.run_anchor_child(1000, 1000, 7, 8, status)
+            exited.assert_called_once_with(1)
+            logged.assert_not_called()
+        self.assertEqual(ns.worker_diagnostic(status), "stage=close-worker-fds errno=2 exit=-1")
+        self.assertEqual(status[0], ord("e"))
+
+    def test_diagnostic_freezes_before_any_persisted_executable_or_hook(self):
+        status = bytearray(ns.STATUS_SIZE)
+        ns.worker_stage(status, "executable-sanity")
+        ns.freeze_worker_diagnostic(status)
+        ns.worker_stage(status, "package-reinstall")
+        ns.worker_error(status, OSError(errno.EINVAL, "agent-error-text"))
+        self.assertEqual(ns.worker_diagnostic(status), "stage=executable-sanity errno=0 exit=-1")
+        source = inspect.getsource(ns.anchor)
+        freeze = source.index('freeze_worker_diagnostic(status)')
+        self.assertLess(freeze, source.index('subprocess.run(["/bin/true"])'))
+        self.assertLess(freeze, source.index('reinstall_pending(pkgs)'))
+        self.assertNotIn('worker_stage(', source[freeze:])
+
+    def test_outside_pid_parent_records_only_actual_exit_or_signal(self):
+        status = bytearray(ns.STATUS_SIZE)
+        ns.observe_worker_exit(status, 7 << 8)
+        self.assertEqual(ns.worker_diagnostic(status), "stage=not-started errno=0 exit=7")
+        ns.observe_worker_exit(status, 9)
+        self.assertEqual(ns.worker_diagnostic(status), "stage=not-started errno=0 exit=-9")
+        source = inspect.getsource(ns.anchor)
+        parent = source[source.index('    if pid:'):source.index('    os.close(ready_w)\n    worker_stage')]
+        self.assertIn('observe_worker_exit(status, child_status)', parent)
+        self.assertIn('os.waitpid(pid, 0)', parent)
+
+    def test_invalid_ready_status_cannot_publish_success(self):
+        for byte in (b"e", b"?", b"z"):
+            status = bytearray(byte + b"\0" * (ns.STATUS_SIZE - 1))
+            with self.assertRaisesRegex(RuntimeError, "worker setup failed"):
+                ns.wait_ready(status, 123, 1)
+        source = inspect.getsource(ns.main)
+        self.assertLess(source.index('wait_ready(readiness'), source.index('publish_manifest(init_pid)'))
+        self.assertIn('run_anchor_child(uid, gid, setup["ready_w"], setup["go_r"], readiness)', source)
+
+
+class WorkerBoundary(unittest.TestCase):
+    def test_pivot_changes_namespace_root_and_detaches_old_core_before_drop(self):
+        events = []
+        libc = SimpleNamespace(
+            unshare=mock.Mock(side_effect=lambda flags: events.append(("unshare", flags)) or 0),
+            pivot_root=mock.Mock(side_effect=lambda new, old: events.append(("pivot", new, old)) or 0),
+            umount2=mock.Mock(side_effect=lambda old, flags: events.append(("detach", old, flags)) or 0))
+        with mock.patch.object(ns.ctypes, "CDLL", return_value=libc),                 mock.patch.object(ns, "mount", side_effect=lambda *args: events.append(("mount", args))),                 mock.patch.object(ns.tempfile, "mkdtemp", return_value=ns.MERGED + "/.old-core-root-unique") as mkdir,                 mock.patch.object(ns.os, "chdir", side_effect=lambda path: events.append(("chdir", path))),                 mock.patch.object(ns.os, "rmdir", side_effect=lambda path: events.append(("rmdir", path))):
+            ns.pivot_worker_root()
+        mkdir.assert_called_once_with(prefix=".old-core-root-", dir=ns.MERGED)
+        self.assertEqual(events, [("unshare", ns.CLONE_NEWNS), ("mount", ("--make-rprivate", "/")),
+                                  ("chdir", ns.MERGED), ("pivot", b".", b".old-core-root-unique"),
+                                  ("chdir", "/"), ("detach", b"/.old-core-root-unique", 2),
+                                  ("rmdir", "/.old-core-root-unique")])
+
+    def test_pivot_or_detach_failure_cannot_be_readiness_success(self):
+        for failure in ("unshare", "pivot_root", "umount2"):
+            with self.subTest(failure=failure):
+                libc = SimpleNamespace(**{name: mock.Mock(return_value=-1 if name == failure else 0)
+                                          for name in ("unshare", "pivot_root", "umount2")})
+                with mock.patch.object(ns.ctypes, "CDLL", return_value=libc),                         mock.patch.object(ns.ctypes, "get_errno", return_value=errno.EPERM),                         mock.patch.object(ns, "mount"),                         mock.patch.object(ns.tempfile, "mkdtemp", return_value=ns.MERGED + "/.old-core-root-unique"),                         mock.patch.object(ns.os, "chdir"), mock.patch.object(ns.os, "rmdir") as remove:
+                    with self.assertRaises(OSError):
+                        ns.pivot_worker_root()
+                    remove.assert_not_called()
+
+    def test_proc_uses_libc_without_agent_executable(self):
+        libc = SimpleNamespace(mount=mock.Mock(return_value=0))
+        with mock.patch.object(ns.ctypes, "CDLL", return_value=libc),                 mock.patch.object(ns.subprocess, "run") as executable:
+            ns.mount_private_proc()
+        libc.mount.assert_called_once_with(b"proc", b"/proc", b"proc", 14, None)
+        executable.assert_not_called()
+        libc.mount.return_value = -1
+        with mock.patch.object(ns.ctypes, "CDLL", return_value=libc),                 mock.patch.object(ns.ctypes, "get_errno", return_value=errno.EPERM):
+            with self.assertRaises(OSError):
+                ns.mount_private_proc()
+
+    def test_anchor_pivots_before_worker_privileges_and_exec(self):
+        events = []
+        def record(name):
+            return lambda *args: events.append(name)
+        class StopBeforePackage(Exception):
+            pass
+        libc = SimpleNamespace(unshare=mock.Mock(side_effect=lambda flags: events.append(("unshare", flags)) or 0))
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.object(ns.os, "setsid", side_effect=record("setsid")))
+            stack.enter_context(mock.patch.object(ns, "private_stdio", side_effect=record("stdio")))
+            stack.enter_context(mock.patch.object(ns, "close_fds_except", side_effect=record("close-fds")))
+            stack.enter_context(mock.patch("builtins.open", mock.mock_open(read_data="sl")))
+            stack.enter_context(mock.patch.object(ns, "pivot_worker_root", side_effect=record("pivot")))
+            stack.enter_context(mock.patch.object(ns.os, "setgroups", side_effect=record("groups")))
+            stack.enter_context(mock.patch.object(ns.os, "setgid", side_effect=record("gid")))
+            stack.enter_context(mock.patch.object(ns.os, "setuid", side_effect=record("uid")))
+            stack.enter_context(mock.patch.object(ns.ctypes, "CDLL", return_value=libc))
+            stack.enter_context(mock.patch.object(ns.os, "write"))
+            stack.enter_context(mock.patch.object(ns, "read_exact", side_effect=record("go")))
+            stack.enter_context(mock.patch.object(ns.os, "fork", return_value=0))
+            stack.enter_context(mock.patch.object(ns.os, "close"))
+            stack.enter_context(mock.patch.object(ns, "isolate_worker_mounts", side_effect=record("worker-mounts")))
+            stack.enter_context(mock.patch.object(ns.os, "chdir"))
+            stack.enter_context(mock.patch.object(ns.subprocess, "run", side_effect=lambda *args: events.append("exec") or SimpleNamespace(returncode=0)))
+            stack.enter_context(mock.patch.object(ns, "reinstall_pending", side_effect=StopBeforePackage))
+            with self.assertRaises(StopBeforePackage):
+                ns.anchor(1000, 1000, 7, 8, bytearray(ns.STATUS_SIZE))
+        self.assertEqual(events, ["setsid", "stdio", "close-fds", "pivot", "groups", "gid", "uid",
+                                  ("unshare", ns.CLONE_NEWUSER | ns.CLONE_NEWPID | ns.CLONE_NEWNET),
+                                  "go", "go", "worker-mounts", "close-fds", "exec"])
+        self.assertEqual(ns.WORKER_NS_FLAGS & ns.CLONE_NEWNS, 0)
+        source = inspect.getsource(ns.main)
+        sequence = source[source.index('init_pid = struct.unpack'):]
+        self.assertLess(sequence.index('prepare_worker_proc(init_pid, readiness, pid, init_process)'), sequence.index('os.write(go_w, b"x")'))
+        self.assertLess(sequence.index('prepare_worker_proc(init_pid, readiness, pid, init_process)'), sequence.index('publish_manifest(init_pid)'))
+
+    def test_trusted_proc_entry_does_not_join_user_and_resets_root(self):
+        events = []
+        libc = SimpleNamespace(setns=mock.Mock(side_effect=lambda fd, kind: events.append(("setns", fd, kind)) or 0))
+        with mock.patch.object(ns.ctypes, "CDLL", return_value=libc), \
+                mock.patch.object(ns.os, "fchdir", side_effect=lambda fd: events.append(("fchdir", fd))), \
+                mock.patch.object(ns.os, "chroot", side_effect=lambda path: events.append(("chroot", path))), \
+                mock.patch.object(ns.os, "chdir", side_effect=lambda path: events.append(("chdir", path))):
+            ns.enter_proc_mount_namespaces(7, 8, 9)
+        self.assertEqual(events, [("setns", 8, ns.CLONE_NEWNS), ("setns", 9, ns.CLONE_NEWPID),
+                                  ("fchdir", 7), ("chroot", "."), ("chdir", "/")])
+        for entry in (0, 1):
+            results = [0, 0]
+            results[entry] = -1
+            libc = SimpleNamespace(setns=mock.Mock(side_effect=results))
+            with mock.patch.object(ns.ctypes, "CDLL", return_value=libc), \
+                    mock.patch.object(ns.ctypes, "get_errno", return_value=errno.EPERM), \
+                    mock.patch.object(ns.os, "fchdir") as root:
+                with self.assertRaises(OSError) as error:
+                    ns.enter_proc_mount_namespaces(7, 8, 9)
+                self.assertEqual(error.exception.errno, errno.EPERM)
+                root.assert_not_called()
+
+    def test_trusted_proc_helper_forks_after_pid_entry_and_closes_pins_before_mount(self):
+        class Exit(BaseException):
+            pass
+        events = []
+        with ExitStack() as stack:
+            for name in ("setsid", "close", "fork"):
+                stack.enter_context(mock.patch.object(ns.os, name, side_effect=lambda *args, name=name: events.append((name, *args)) or 0))
+            stack.enter_context(mock.patch.object(ns, "private_stdio", side_effect=lambda: events.append(("stdio",))))
+            stack.enter_context(mock.patch.object(ns, "close_fds_except", side_effect=lambda keep: events.append(("close-fds", keep))))
+            stack.enter_context(mock.patch.object(ns, "enter_proc_mount_namespaces", side_effect=lambda *fds: events.append(("enter", *fds))))
+            stack.enter_context(mock.patch.object(ns, "mount_private_proc", side_effect=lambda: events.append(("mount",))))
+            stack.enter_context(mock.patch.object(ns.os, "_exit", side_effect=lambda code: events.append(("exit", code)) or (_ for _ in ()).throw(Exit())))
+            executable = stack.enter_context(mock.patch.object(ns.subprocess, "run"))
+            with self.assertRaises(Exit):
+                ns.run_private_proc_helper(7, 8, 9, bytearray(ns.STATUS_SIZE))
+            executable.assert_not_called()
+        self.assertEqual(events, [("setsid",), ("stdio",), ("close-fds", {0, 1, 2, 7, 8, 9}),
+                                  ("enter", 7, 8, 9), ("close", 7), ("close", 8), ("close", 9),
+                                  ("fork",), ("mount",), ("exit", 0)])
+
+    def test_each_trusted_helper_failure_blocks_release_and_never_executes(self):
+        class Exit(BaseException):
+            pass
+        for name in ("setsid", "private_stdio", "close_fds_except", "enter_proc_mount_namespaces",
+                     "close", "fork", "mount_private_proc"):
+            status = bytearray(ns.STATUS_SIZE)
+            ns.worker_stage(status, "trusted-private-proc")
+            with ExitStack() as stack:
+                targets = {"setsid": ns.os, "private_stdio": ns, "close_fds_except": ns,
+                           "enter_proc_mount_namespaces": ns, "close": ns.os, "fork": ns.os,
+                           "mount_private_proc": ns}
+                for site, target in targets.items():
+                    stack.enter_context(mock.patch.object(target, site,
+                        side_effect=OSError(errno.EACCES, 'secret') if site == name else None,
+                        return_value=0))
+                stack.enter_context(mock.patch.object(ns.os, "_exit", side_effect=Exit))
+                executable = stack.enter_context(mock.patch.object(ns.subprocess, "run"))
+                with self.assertRaises(Exit):
+                    ns.run_private_proc_helper(7, 8, 9, status)
+                executable.assert_not_called()
+            self.assertEqual(status[0], ord('e'), name)
+            self.assertIn('stage=trusted-private-proc errno=13', ns.worker_diagnostic(status))
+            self.assertNotIn('secret', ns.worker_diagnostic(status))
+        source = inspect.getsource(ns.main)
+        sequence = source[source.index('prepare_worker_proc(init_pid, readiness, pid, init_process)'):]
+        self.assertLess(sequence.index('os.write(go_w, b"x")'), sequence.index('publish_manifest(init_pid)'))
+        self.assertIn('except BaseException as error:', sequence)
+        self.assertIn('raise RuntimeError("isolation startup failed;', sequence)
+        self.assertNotIn('except BaseException as error:\n        pass', sequence)
+
+    def test_trusted_proc_parent_pins_reaps_then_releases_fds_and_fails_closed(self):
+        for exit_code in (0, 1):
+            events = []
+            status = bytearray(ns.STATUS_SIZE)
+            def opened(path, flags):
+                events.append(("open", path, flags))
+                return 7 + sum(event[0] == "open" for event in events) - 1
+            with mock.patch.object(ns.os, "pidfd_open", return_value=6), \
+                    mock.patch.object(ns, "start_time", return_value=100), \
+                    mock.patch.object(ns.select, "select", return_value=([], [], [])), \
+                    mock.patch.object(ns, "verify_proc_pin_sources"), \
+                    mock.patch.object(ns.os, "open", side_effect=opened), \
+                    mock.patch.object(ns.os, "fork", return_value=543), \
+                    mock.patch.object(ns, "wait_proc_helper", side_effect=lambda owner, timeout: (events.append(("wait", owner["pid"])), owner.update(pid=None, wait_status=exit_code << 8), exit_code << 8)[-1]), \
+                    mock.patch.object(ns, "abort_proc_setup") as abort, \
+                    mock.patch.object(ns.os, "close", side_effect=lambda fd: events.append(("close", fd))):
+                if exit_code:
+                    with self.assertRaisesRegex(RuntimeError, "trusted private proc helper failed"):
+                        ns.prepare_worker_proc(123, status, 66)
+                else:
+                    ns.prepare_worker_proc(123, status, 66)
+            self.assertEqual([event[1] for event in events if event[0] == "open"],
+                             ["/proc/123/root", "/proc/123/ns/mnt", "/proc/123/ns/pid"])
+            self.assertEqual(events[-5:], [("wait", 543), ("close", 7), ("close", 8), ("close", 9), ("close", 6)])
+            self.assertEqual(status[1], ns.WORKER_STAGES.index("trusted-private-proc"))
+            if exit_code:
+                self.assertIn("exit=1", ns.worker_diagnostic(status))
+                abort.assert_called_once_with({"pid": None, "wait_status": exit_code << 8}, 6, status)
+            else:
+                abort.assert_not_called()
+
+    def test_trusted_proc_partial_pin_failure_closes_handles_and_records_errno(self):
+        status = bytearray(ns.STATUS_SIZE)
+        with mock.patch.object(ns.os, "pidfd_open", return_value=6), \
+                mock.patch.object(ns, "start_time", return_value=100), \
+                mock.patch.object(ns, "abort_proc_setup") as abort, \
+                mock.patch.object(ns.os, "open", side_effect=[7, OSError(errno.EACCES, 'secret')]), \
+                mock.patch.object(ns.os, "fork") as fork, \
+                mock.patch.object(ns.os, "close") as closed:
+            with self.assertRaises(OSError):
+                ns.prepare_worker_proc(123, status, 66)
+        self.assertEqual(closed.call_args_list, [mock.call(7), mock.call(6)])
+        fork.assert_not_called()
+        abort.assert_called_once_with(None, None, status)
+        self.assertEqual(status[0], ord('e'))
+        self.assertIn('stage=trusted-private-proc errno=13', ns.worker_diagnostic(status))
+        self.assertNotIn('secret', ns.worker_diagnostic(status))
+
+    def test_trusted_proc_refuses_dead_or_reused_pid_before_helper_fork(self):
+        for stamps, readable in (([100, 101], []), ([100, 100], [6])):
+            status = bytearray(ns.STATUS_SIZE)
+            with mock.patch.object(ns.os, "pidfd_open", return_value=6), \
+                    mock.patch.object(ns, "start_time", side_effect=stamps), \
+                    mock.patch.object(ns.select, "select", return_value=(readable, [], [])), \
+                    mock.patch.object(ns, "verify_proc_pin_sources"), \
+                    mock.patch.object(ns, "abort_proc_setup") as abort, \
+                    mock.patch.object(ns.os, "open", side_effect=[7, 8, 9]), \
+                    mock.patch.object(ns.os, "fork") as fork, \
+                    mock.patch.object(ns.os, "close") as closed:
+                with self.assertRaisesRegex(RuntimeError, "worker identity changed"):
+                    ns.prepare_worker_proc(123, status, 66)
+            fork.assert_not_called()
+            abort.assert_called_once_with(None, None, status)
+            self.assertEqual(closed.call_args_list, [mock.call(7), mock.call(8), mock.call(9), mock.call(6)])
+            self.assertEqual(status[0], ord('e'))
+        source = inspect.getsource(ns.run_private_proc_helper)
+        self.assertIn('close_fds_except({0, 1, 2, root_fd, mount_fd, pid_fd})', source)
+        self.assertNotIn('pidfd_open', source)
+
+    def test_final_worker_mount_clone_requires_worker_pid_private_proc(self):
+        libc = SimpleNamespace(unshare=mock.Mock(return_value=0))
+        with mock.patch.object(ns.ctypes, "CDLL", return_value=libc), \
+                mock.patch.object(ns.os, "getpid", return_value=1), \
+                mock.patch.object(ns.os, "readlink", side_effect=["pid:[1]", "pid:[1]", "user:[2]", "user:[2]"]):
+            ns.isolate_worker_mounts()
+        libc.unshare.assert_called_once_with(ns.CLONE_NEWNS)
+        for pid, links in ((2, []), (1, ["pid:[1]", "pid:[99]"]),
+                           (1, ["pid:[1]", "pid:[1]", "user:[2]", "user:[99]"])):
+            with mock.patch.object(ns.ctypes, "CDLL", return_value=libc), \
+                    mock.patch.object(ns.os, "getpid", return_value=pid), \
+                    mock.patch.object(ns.os, "readlink", side_effect=links):
+                libc.unshare.reset_mock()
+                with self.assertRaisesRegex(RuntimeError, "private proc does not refer to the worker"):
+                    ns.isolate_worker_mounts()
+                libc.unshare.assert_not_called()
+        libc.unshare.return_value = -1
+        with mock.patch.object(ns.ctypes, "CDLL", return_value=libc), \
+                mock.patch.object(ns.ctypes, "get_errno", return_value=errno.EPERM), \
+                mock.patch.object(ns.os, "getpid", return_value=1), \
+                mock.patch.object(ns.os, "readlink", side_effect=["pid:[1]", "pid:[1]", "user:[2]", "user:[2]"]):
+            with self.assertRaises(OSError):
+                ns.isolate_worker_mounts()
+
+    def test_recursive_restrictions_set_nodev_nosuid_without_clearing_ro(self):
+        calls = []
+
+        def record(dirfd, path, flags, attrs, size):
+            value = ctypes.cast(attrs, ctypes.POINTER(ns.MountAttrs)).contents
+            calls.append((dirfd, path, flags, value.attr_set, value.attr_clr, size))
+            return 0
+
+        call = mock.Mock(side_effect=record)
+        with mock.patch.object(ns.ctypes, "CDLL", return_value=SimpleNamespace(mount_setattr=call)):
+            ns.restrict_mounts("/workspace")
+            ns.restrict_mounts("/skills", readonly=True)
+        self.assertEqual(calls, [(-100, b"/workspace", 0x8000, 6, 0, 32),
+                                 (-100, b"/skills", 0x8000, 7, 0, 32)])
+
+    def test_recursive_restrictions_fail_closed_when_unsupported(self):
+        with mock.patch.object(ns.ctypes, "CDLL", return_value=SimpleNamespace()):
+            with self.assertRaisesRegex(RuntimeError, "mount_setattr"):
+                ns.restrict_mounts("/workspace")
+        call = mock.Mock(return_value=-1)
+        with mock.patch.object(ns.ctypes, "CDLL", return_value=SimpleNamespace(mount_setattr=call)), \
+                mock.patch.object(ns.ctypes, "get_errno", return_value=errno.ENOSYS):
+            with self.assertRaises(OSError) as error:
+                ns.restrict_mounts("/workspace")
+        self.assertEqual(error.exception.errno, errno.ENOSYS)
+
+    def test_all_shared_mounts_restricted_and_only_safe_devices_bound(self):
+        with tempfile.TemporaryDirectory() as merged, mock.patch.object(ns, "MERGED", merged), \
+                mock.patch.object(ns, "mount") as mount, \
+                mock.patch.object(ns, "restrict_mounts") as restrict, \
+                mock.patch.object(ns, "host_shares", return_value=["/data/workspace/share"]), \
+                mock.patch.object(ns.os.path, "ismount", return_value=True), \
+                mock.patch.object(ns.os.path, "isdir", return_value=True):
+            ns.worker_mounts(1000, 1000)
+            opts = mount.call_args_list[1].args[4]
+            self.assertTrue({"nodev", "nosuid", "userxattr"} <= set(opts.split(",")))
+            self.assertEqual(restrict.call_args_list,
+                             [mock.call(f"{merged}/data/workspace"), mock.call(f"{merged}/data/uploads"),
+                              mock.call(f"{merged}/data/skills", readonly=True)])
+            binds = [args.args[1] for args in mount.call_args_list if args.args[0] == "--bind"]
+            self.assertEqual(binds, ["/dev/null", "/dev/zero", "/dev/random", "/dev/urandom", "/dev/tty"])
+            self.assertFalse(any(args.args[:2] == ("--rbind", "/dev") for args in mount.call_args_list))
+
+    def test_anchor_stdio_and_inherited_directory_fds_are_closed(self):
+        r, w = os.pipe()
+        directory = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+        pid = os.fork()
+        if pid == 0:
+            try:
+                os.setsid()
+                assert os.getsid(0) == os.getpid()
+                ns.private_stdio()
+                ns.close_fds_except({0, 1, 2, w})
+                for fd in (0, 1, 2):
+                    info = os.fstat(fd)
+                    assert stat.S_ISCHR(info.st_mode) and info.st_rdev == os.makedev(1, 3)
+                try:
+                    os.fstat(directory)
+                except OSError as error:
+                    assert error.errno == errno.EBADF
+                else:
+                    raise AssertionError("outer root FD survives")
+                os.write(w, b"1")
+                os._exit(0)
+            except Exception:
+                os._exit(1)
+        os.close(w)
+        try:
+            self.assertEqual(os.read(r, 1), b"1")
+        finally:
+            os.close(r)
+            os.close(directory)
+            _, status = os.waitpid(pid, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+
+    def test_anonymous_readiness_distinguishes_failure_and_timeout(self):
+        self.assertEqual(ns.wait_ready(bytearray(b"x" + b"\0" * (ns.STATUS_SIZE - 1)), 123, 1), b"x")
+        with mock.patch("builtins.open", mock.mock_open(read_data="123 (anchor) Z")):
+            with self.assertRaisesRegex(RuntimeError, "worker exited"):
+                ns.wait_ready(bytearray(ns.STATUS_SIZE), 123, 1)
+        with mock.patch("builtins.open", mock.mock_open(read_data="123 (anchor) S")):
+            with self.assertRaisesRegex(RuntimeError, "timed out"):
+                ns.wait_ready(bytearray(ns.STATUS_SIZE), 123, 0)
+
+
+class ProcSetupLiveness(unittest.TestCase):
+    def test_helper_wait_is_bounded_and_reaps_without_waiting_for_worker_exec(self):
+        with mock.patch.object(ns.os, 'waitpid', side_effect=[(0, 0), (543, 0)]) as waited, \
+                mock.patch.object(ns.time, 'monotonic', side_effect=[100, 101]), \
+                mock.patch.object(ns.time, 'sleep'):
+            self.assertEqual(ns.wait_proc_helper({"pid": 543, "wait_status": None}, 30), 0)
+        self.assertEqual(waited.call_args_list, [mock.call(543, os.WNOHANG)] * 2)
+        with mock.patch.object(ns.os, 'waitpid', return_value=(0, 0)), \
+                mock.patch.object(ns.time, 'monotonic', side_effect=[100, 131]):
+            with self.assertRaises(OSError) as error:
+                ns.wait_proc_helper({"pid": 543, "wait_status": None}, 30)
+        self.assertEqual(error.exception.errno, errno.ETIMEDOUT)
+
+    def test_timeout_and_signal_abort_worker_domain_and_helper_before_releasing_pins(self):
+        for fault in (OSError(errno.ETIMEDOUT, 'secret'), RuntimeError('anchor supervisor stopped'), KeyboardInterrupt()):
+            status = bytearray(ns.STATUS_SIZE)
+            events = []
+            with mock.patch.object(ns.os, 'pidfd_open', return_value=6), \
+                    mock.patch.object(ns, 'start_time', return_value=100), \
+                    mock.patch.object(ns.os, 'open', side_effect=[7, 8, 9]), \
+                    mock.patch.object(ns, 'verify_proc_pin_sources'), \
+                    mock.patch.object(ns.select, 'select', return_value=([], [], [])), \
+                    mock.patch.object(ns.os, 'fork', return_value=543), \
+                    mock.patch.object(ns, 'wait_proc_helper', side_effect=fault), \
+                    mock.patch.object(ns, 'abort_proc_setup', side_effect=lambda *args: events.append(('abort', *args))) as aborted, \
+                    mock.patch.object(ns.os, 'close', side_effect=lambda fd: events.append(('close', fd))), \
+                    mock.patch.object(ns.os, 'write') as go, \
+                    mock.patch.object(ns, 'publish_manifest') as manifest:
+                with self.assertRaises(type(fault)):
+                    ns.prepare_worker_proc(123, status, 66)
+            aborted.assert_called_once_with({"pid": 543, "wait_status": None}, 6, status)
+            self.assertEqual(events[1:], [('close', 7), ('close', 8), ('close', 9), ('close', 6)])
+            go.assert_not_called()
+            manifest.assert_not_called()
+            self.assertEqual(status[0], ord('e'))
+            self.assertNotIn('secret', ns.worker_diagnostic(status))
+
+    def test_abort_kills_verified_pid1_and_unreaped_helper_then_reaps_bounded(self):
+        status = bytearray(ns.STATUS_SIZE)
+        events = []
+        helper = {"pid": 543, "wait_status": None}
+        with mock.patch.object(ns.signal, 'pidfd_send_signal', side_effect=lambda *args: events.append(('domain', *args))), \
+                mock.patch.object(ns.os, 'kill', side_effect=lambda *args: events.append(('helper', *args))), \
+                mock.patch.object(ns.os, 'killpg') as group, \
+                mock.patch.object(ns, 'wait_proc_helper', side_effect=lambda *args: events.append(('wait', *args)) or 9):
+            ns.abort_proc_setup(helper, 6, status)
+        self.assertEqual(events, [('domain', 6, signal.SIGKILL), ('helper', 543, signal.SIGKILL),
+                                  ('wait', helper, ns.PROC_REAP_TIMEOUT_SECS)])
+        group.assert_not_called()
+        self.assertIn('exit=-9', ns.worker_diagnostic(status))
+
+    def test_abort_never_ignores_kill_failure_or_an_unreapable_helper(self):
+        for fail_kill, fail_reap in ((True, False), (False, True)):
+            owner = {"pid": 543, "wait_status": None}
+            with mock.patch.object(ns.signal, 'pidfd_send_signal', side_effect=OSError(errno.EPERM, 'no kill') if fail_kill else None), \
+                    mock.patch.object(ns.os, 'killpg') as group, mock.patch.object(ns.os, 'kill') as helper, \
+                    mock.patch.object(ns, 'wait_proc_helper', side_effect=OSError(errno.ETIMEDOUT, 'no reap') if fail_reap else None, return_value=9) as waited:
+                with self.assertRaises(OSError):
+                    ns.abort_proc_setup(owner, 6, bytearray(ns.STATUS_SIZE))
+            group.assert_not_called()
+            helper.assert_called_once_with(543, signal.SIGKILL)
+            waited.assert_called_once_with(owner, ns.PROC_REAP_TIMEOUT_SECS)
+        source = inspect.getsource(ns.main)
+        self.assertIn('reap_owned_child(outer_anchor, os.WNOHANG)', source)
+        self.assertNotIn('os.waitpid', source)
+        self.assertNotIn('os.kill', source)
+        self.assertNotIn('pidfd_send_signal', source)
+        self.assertNotIn('os.kill(init_pid,', source)
+
+    def pin_mocks(self, stack, *, replacements=None, stamps=(100, 100), readable=()):
+        paths = ['/proc/66/root', '/proc/66/ns/mnt', '/proc/66/ns/user', '/proc/66/ns/pid_for_children',
+                 '/proc/123/ns/user', '/proc/self/root', '/proc/self/ns/mnt', '/proc/self/ns/user', '/proc/self/ns/pid']
+        descriptors = dict(zip(paths, range(10, 19)))
+        inodes = {7: 20, 8: 21, 9: 23, 10: 20, 11: 21, 12: 22, 13: 23, 14: 22,
+                  15: 40, 16: 41, 17: 42, 18: 43}
+        inodes.update(replacements or {})
+        stack.enter_context(mock.patch.object(ns.os, 'pidfd_open', return_value=6))
+        stack.enter_context(mock.patch.object(ns, 'start_time', side_effect=stamps))
+        stack.enter_context(mock.patch.object(ns.select, 'select', return_value=(list(readable), [], [])))
+        opened = stack.enter_context(mock.patch.object(ns.os, 'open', side_effect=lambda path, flags: descriptors[path]))
+        stack.enter_context(mock.patch.object(ns.os, 'fstat', side_effect=lambda fd: SimpleNamespace(st_dev=5, st_ino=inodes[fd])))
+        closed = stack.enter_context(mock.patch.object(ns.os, 'close'))
+        return opened, closed
+
+    def test_pins_match_unreaped_anchor_root_mnt_user_and_pid_for_children(self):
+        with ExitStack() as stack:
+            opened, closed = self.pin_mocks(stack)
+            ns.verify_proc_pin_sources(123, 66, 7, 8, 9)
+        self.assertIn(mock.call('/proc/66/ns/pid_for_children', os.O_RDONLY | os.O_CLOEXEC), opened.call_args_list)
+        self.assertEqual(closed.call_args_list, [mock.call(fd) for fd in [6, *range(10, 19)]])
+
+    def test_mismatched_or_core_handles_dead_or_reused_anchor_fail_closed(self):
+        mismatches = [{7: 50}, {8: 50}, {14: 50}, {9: 50},
+                      {7: 40, 10: 40}, {8: 41, 11: 41}, {14: 42, 12: 42}, {9: 43, 13: 43}]
+        for replacement in mismatches:
+            with self.subTest(replacement=replacement), ExitStack() as stack:
+                _, closed = self.pin_mocks(stack, replacements=replacement)
+                with self.assertRaisesRegex(RuntimeError, 'do not match isolated trusted anchor'):
+                    ns.verify_proc_pin_sources(123, 66, 7, 8, 9)
+            self.assertEqual(closed.call_args_list, [mock.call(fd) for fd in [6, *range(10, 19)]])
+        for stamps, readable in (((100, 101), ()), ((100, 100), (6,))):
+            with ExitStack() as stack:
+                self.pin_mocks(stack, stamps=stamps, readable=readable)
+                with self.assertRaisesRegex(RuntimeError, 'outer anchor identity changed'):
+                    ns.verify_proc_pin_sources(123, 66, 7, 8, 9)
+
+    def test_bad_anchor_pin_binding_never_forks_helper_or_releases_worker(self):
+        status = bytearray(ns.STATUS_SIZE)
+        with mock.patch.object(ns.os, 'pidfd_open', return_value=6), \
+                mock.patch.object(ns, 'start_time', return_value=100), \
+                mock.patch.object(ns.os, 'open', side_effect=[7, 8, 9]), \
+                mock.patch.object(ns, 'verify_proc_pin_sources', side_effect=RuntimeError('bad identity')), \
+                mock.patch.object(ns, 'abort_proc_setup') as abort, \
+                mock.patch.object(ns.os, 'close'), mock.patch.object(ns.os, 'fork') as fork, \
+                mock.patch.object(ns.os, 'write') as go, mock.patch.object(ns, 'publish_manifest') as manifest:
+            with self.assertRaisesRegex(RuntimeError, 'bad identity'):
+                ns.prepare_worker_proc(123, status, 66)
+        fork.assert_not_called()
+        go.assert_not_called()
+        manifest.assert_not_called()
+        abort.assert_called_once_with(None, None, status)
+        self.assertEqual(status[0], ord('e'))
+
+
+class ProcSetupSignals(unittest.TestCase):
+    def test_real_sigterm_and_sigint_immediately_after_normal_and_abort_reap(self):
+        real_waitpid, real_kill = os.waitpid, os.kill
+        for phase in ('normal', 'abort', 'outer-anchor'):
+            for stop in (signal.SIGTERM, signal.SIGINT):
+                helper = {"pid": None, "wait_status": None}
+                child = os.fork()
+                if child == 0:
+                    time.sleep(0.03)
+                    os._exit(7)
+                helper['pid'] = child
+                injected = []
+                status = bytearray(ns.STATUS_SIZE)
+                before_mask = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+                prior_handler = signal.getsignal(stop)
+                def stopped(*_):
+                    raise RuntimeError('actual supervisor stop')
+                def reap_then_signal(pid, flags):
+                    result = real_waitpid(pid, flags)
+                    if result[0] and not injected:
+                        self.assertTrue({signal.SIGTERM, signal.SIGINT} <= signal.pthread_sigmask(signal.SIG_BLOCK, set()))
+                        injected.append(result)
+                        real_kill(os.getpid(), stop)  # Kernel delivery is pending at the ACTUAL reaped-to-clear seam.
+                    return result
+                signal.signal(stop, stopped)
+                try:
+                    with mock.patch.object(ns.os, 'waitpid', side_effect=reap_then_signal) as waited, \
+                            mock.patch.object(ns.os, 'kill', wraps=real_kill) as killed, \
+                            mock.patch.object(ns.os, 'killpg') as group, \
+                            mock.patch.object(ns.signal, 'pidfd_send_signal') as domain:
+                        with self.assertRaisesRegex(RuntimeError, 'actual supervisor stop'):
+                            if phase == 'normal':
+                                ns.wait_proc_helper(helper, 2)
+                            elif phase == 'outer-anchor':
+                                while ns.reap_owned_child(helper, os.WNOHANG) is None:
+                                    time.sleep(0.02)
+                            else:
+                                ns.abort_proc_setup(helper, 6, status)
+                        self.assertIsNone(helper['pid'])
+                        self.assertEqual(helper['wait_status'], injected[0][1])
+                        count = waited.call_count
+                        killed_count = killed.call_count
+                        ns.abort_proc_setup(helper, 6, status)
+                        self.assertEqual(waited.call_count, count, 'already-reaped helper was waited again')
+                        self.assertEqual(killed.call_count, killed_count, 'numeric effects occurred after actual reap')
+                        self.assertEqual(killed_count, 1 if phase == 'abort' else 0)
+                        group.assert_not_called()
+                        domain.assert_called_with(6, signal.SIGKILL)
+                        self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK, set()), before_mask)
+                    print(f'ACTUAL_REAP_SIGNAL_GUARD=PASS phase={phase} signal={stop.name}')
+                finally:
+                    signal.signal(stop, prior_handler)
+                    if helper['pid'] is not None:
+                        real_kill(helper['pid'], signal.SIGKILL)
+                        real_waitpid(helper['pid'], 0)
+
+    def test_real_stop_between_fork_and_publishing_child_ownership_is_fail_closed(self):
+        real_fork, real_kill, real_waitpid = os.fork, os.kill, os.waitpid
+        for stop in (signal.SIGTERM, signal.SIGINT):
+            child_pids = []
+            status = bytearray(ns.STATUS_SIZE)
+            def fork_then_stop():
+                child = real_fork()
+                if child == 0:
+                    time.sleep(10)
+                    os._exit(0)
+                child_pids.append(child)
+                real_kill(os.getpid(), stop)  # Must stay pending until helper['pid'] is published.
+                return child
+            def stopped(*_):
+                raise RuntimeError('actual fork ownership stop')
+            previous = signal.getsignal(stop)
+            signal.signal(stop, stopped)
+            try:
+                with mock.patch.object(ns.os, 'pidfd_open', return_value=6), \
+                        mock.patch.object(ns, 'start_time', return_value=100), \
+                        mock.patch.object(ns.os, 'open', side_effect=[7, 8, 9]), \
+                        mock.patch.object(ns, 'verify_proc_pin_sources'), \
+                        mock.patch.object(ns.select, 'select', return_value=([], [], [])), \
+                        mock.patch.object(ns.os, 'fork', side_effect=fork_then_stop), \
+                        mock.patch.object(ns.signal, 'pidfd_send_signal') as domain, \
+                        mock.patch.object(ns.os, 'kill', wraps=real_kill) as killed, \
+                        mock.patch.object(ns.os, 'killpg') as group, mock.patch.object(ns.os, 'close'), \
+                        mock.patch.object(ns.os, 'write') as go, mock.patch.object(ns, 'publish_manifest') as manifest:
+                    with self.assertRaisesRegex(RuntimeError, 'actual fork ownership stop'):
+                        ns.prepare_worker_proc(123, status, 66)
+                killed.assert_called_once_with(child_pids[0], signal.SIGKILL)
+                domain.assert_called_once_with(6, signal.SIGKILL)
+                with self.assertRaises(ChildProcessError):
+                    real_waitpid(child_pids[0], os.WNOHANG)
+                group.assert_not_called()
+                go.assert_not_called()
+                manifest.assert_not_called()
+                print(f'ACTUAL_FORK_OWNERSHIP_GUARD=PASS signal={stop.name}')
+            finally:
+                signal.signal(stop, previous)
+                for child in child_pids:
+                    try:
+                        alive, _ = real_waitpid(child, os.WNOHANG)
+                        if not alive:
+                            real_kill(child, signal.SIGKILL)
+                            real_waitpid(child, 0)
+                    except ChildProcessError:
+                        pass
+
+    def test_fork_error_has_no_helper_to_kill_or_wait_and_never_releases_worker(self):
+        with mock.patch.object(ns.os, 'pidfd_open', return_value=6), \
+                mock.patch.object(ns, 'start_time', return_value=100), \
+                mock.patch.object(ns.os, 'open', side_effect=[7, 8, 9]), \
+                mock.patch.object(ns, 'verify_proc_pin_sources'), \
+                mock.patch.object(ns.select, 'select', return_value=([], [], [])), \
+                mock.patch.object(ns.os, 'fork', side_effect=OSError(errno.EAGAIN, 'no fork')), \
+                mock.patch.object(ns.signal, 'pidfd_send_signal') as domain, \
+                mock.patch.object(ns.os, 'kill') as kill, mock.patch.object(ns.os, 'waitpid') as wait, \
+                mock.patch.object(ns.os, 'close'), mock.patch.object(ns.os, 'write') as go, \
+                mock.patch.object(ns, 'publish_manifest') as manifest:
+            with self.assertRaises(OSError):
+                ns.prepare_worker_proc(123, bytearray(ns.STATUS_SIZE), 66)
+        domain.assert_called_once_with(6, signal.SIGKILL)
+        kill.assert_not_called()
+        wait.assert_not_called()
+        go.assert_not_called()
+        manifest.assert_not_called()
+
+
+class VerifiedWorkerCleanup(unittest.TestCase):
+    def test_invalid_binding_or_dead_reused_candidate_is_closed_but_never_signalled(self):
+        cases = [('bad root or namespace', [100], []), ('reused', [100, 101], []), ('dead', [100, 100], [6])]
+        for fault, stamps, readable in cases:
+            ownership = {"pidfd": None, "verified": False}
+            with mock.patch.object(ns.os, 'pidfd_open', return_value=6), \
+                    mock.patch.object(ns, 'start_time', side_effect=stamps), \
+                    mock.patch.object(ns.os, 'open', side_effect=[7, 8, 9]), \
+                    mock.patch.object(ns, 'verify_proc_pin_sources', side_effect=RuntimeError('bad root or namespace') if fault.startswith('bad') else None), \
+                    mock.patch.object(ns.select, 'select', return_value=(readable, [], [])), \
+                    mock.patch.object(ns.signal, 'pidfd_send_signal') as signalled, \
+                    mock.patch.object(ns.os, 'fork') as fork, mock.patch.object(ns.os, 'close') as closed, \
+                    mock.patch.object(ns.os, 'write') as go, mock.patch.object(ns, 'publish_manifest') as manifest:
+                with self.assertRaises(RuntimeError):
+                    ns.prepare_worker_proc(123, bytearray(ns.STATUS_SIZE), 66, ownership)
+                self.assertFalse(ownership['verified'])
+                self.assertEqual(ownership['pidfd'], 6)
+                self.assertEqual(closed.call_args_list, [mock.call(7), mock.call(8), mock.call(9)])
+                ns.release_worker_process(ownership)  # EXACT main-finally adapter, not a mocked signal guard.
+                ns.release_worker_process(ownership)  # Already-closed ownership cannot act again.
+            signalled.assert_not_called()
+            closed.assert_called_with(6)
+            fork.assert_not_called()
+            go.assert_not_called()
+            manifest.assert_not_called()
+            self.assertIsNone(ownership['pidfd'])
+
+    def test_real_pidfd_candidate_without_binding_remains_alive_but_verified_owner_is_killed(self):
+        for verified in (False, True):
+            child = os.fork()
+            if child == 0:
+                time.sleep(10)
+                os._exit(0)
+            pin = os.pidfd_open(child, 0)
+            ownership = {"pidfd": pin, "verified": verified}
+            try:
+                ns.release_worker_process(ownership)
+                self.assertIsNone(ownership['pidfd'])
+                if verified:
+                    _, result = os.waitpid(child, 0)
+                    self.assertEqual(os.waitstatus_to_exitcode(result), -signal.SIGKILL)
+                else:
+                    self.assertEqual(os.waitpid(child, os.WNOHANG), (0, 0))
+                    os.kill(child, signal.SIGKILL)  # TEST owns this unreaped direct child, never the adapter.
+                    os.waitpid(child, 0)
+                print(f'ACTUAL_VERIFIED_PIDFD_CLEANUP=PASS verified={int(verified)}')
+            finally:
+                try:
+                    dead, _ = os.waitpid(child, os.WNOHANG)
+                    if not dead:
+                        os.kill(child, signal.SIGKILL)
+                        os.waitpid(child, 0)
+                except ChildProcessError:
+                    pass
+
+    def test_external_owner_is_verified_only_after_all_identity_binding_before_helper_fork(self):
+        ownership = {"pidfd": None, "verified": False}
+        def bind(*_):
+            self.assertFalse(ownership['verified'])
+            self.assertEqual(ownership['pidfd'], 6)
+        def fork():
+            self.assertTrue(ownership['verified'])
+            return 543
+        def waited(helper, *_):
+            helper.update(pid=None, wait_status=0)
+            return 0
+        with mock.patch.object(ns.os, 'pidfd_open', return_value=6), \
+                mock.patch.object(ns, 'start_time', return_value=100), \
+                mock.patch.object(ns.os, 'open', side_effect=[7, 8, 9]), \
+                mock.patch.object(ns, 'verify_proc_pin_sources', side_effect=bind), \
+                mock.patch.object(ns.select, 'select', return_value=([], [], [])), \
+                mock.patch.object(ns.os, 'fork', side_effect=fork), \
+                mock.patch.object(ns, 'wait_proc_helper', side_effect=waited), \
+                mock.patch.object(ns.signal, 'pidfd_send_signal') as signalled, mock.patch.object(ns.os, 'close') as closed:
+            ns.prepare_worker_proc(123, bytearray(ns.STATUS_SIZE), 66, ownership)
+            self.assertEqual(closed.call_args_list, [mock.call(7), mock.call(8), mock.call(9)])
+            signalled.assert_not_called()
+            ns.release_worker_process(ownership)
+        signalled.assert_called_once_with(6, signal.SIGKILL)
+        source = inspect.getsource(ns.main)
+        self.assertNotIn('pidfd_open(init_pid', source)
+        self.assertIn('prepare_worker_proc(init_pid, readiness, pid, init_process)', source)
+
+
+
+class PinnedWorkerNetwork(unittest.TestCase):
+    def mocks(self, stack, *, inodes=None, stamps=(100, 200, 100, 200), polls=([], [])):
+        paths = ['/proc/123/ns/net', '/proc/123/ns/user', '/proc/66/ns/net', '/proc/66/ns/user',
+                 '/proc/self/ns/net', '/proc/self/ns/user']
+        descriptors = dict(zip(paths, range(10, 16)))
+        identities = {10: 20, 11: 21, 12: 20, 13: 21, 14: 30, 15: 31, 16: 21}
+        identities.update(inodes or {})
+        stack.enter_context(mock.patch.object(ns.os, 'pidfd_open', return_value=7))
+        stack.enter_context(mock.patch.object(ns, 'start_time', side_effect=stamps))
+        opened = stack.enter_context(mock.patch.object(ns.os, 'open', side_effect=lambda path, flags: descriptors[path]))
+        stack.enter_context(mock.patch.object(ns.os, 'fstat', side_effect=lambda fd: SimpleNamespace(st_dev=5, st_ino=identities[fd])))
+        ioctl = stack.enter_context(mock.patch.object(ns.fcntl, 'ioctl', return_value=16))
+        stack.enter_context(mock.patch.object(ns.select, 'select', side_effect=[(list(poll), [], []) for poll in polls]))
+        closed = stack.enter_context(mock.patch.object(ns.os, 'close'))
+        return opened, closed, ioctl
+
+    def test_network_pins_match_anchor_and_owner_and_exclude_core_with_lifetime_checks(self):
+        ownership = {"verified": True, "pidfd": 6, "start_time": 100}
+        with ExitStack() as stack:
+            opened, closed, ioctl = self.mocks(stack)
+            self.assertEqual(ns.pin_worker_network(123, 66, ownership), (10, 11))
+        self.assertEqual([call.args[0] for call in opened.call_args_list],
+                         ['/proc/123/ns/net', '/proc/123/ns/user', '/proc/66/ns/net', '/proc/66/ns/user',
+                          '/proc/self/ns/net', '/proc/self/ns/user'])
+        ioctl.assert_called_once_with(10, 0xb701)
+        self.assertEqual(closed.call_args_list, [mock.call(fd) for fd in (7, 12, 13, 14, 15, 16)])
+
+    def test_wrong_net_user_owner_or_core_pins_never_launch_or_release(self):
+        bad = [{10: 50}, {11: 50}, {16: 50}, {10: 30, 12: 30}, {11: 31, 13: 31}]
+        for replacement in bad:
+            control = {"process": None}
+            status = bytearray(ns.STATUS_SIZE)
+            with ExitStack() as stack:
+                _, closed, _ = self.mocks(stack, inodes=replacement)
+                launch = stack.enter_context(mock.patch.object(ns.subprocess, 'Popen'))
+                pipe = stack.enter_context(mock.patch.object(ns.os, 'pipe'))
+                go = stack.enter_context(mock.patch.object(ns.os, 'write'))
+                manifest = stack.enter_context(mock.patch.object(ns, 'publish_manifest'))
+                with self.assertRaisesRegex(RuntimeError, 'do not match isolated trusted anchor'):
+                    ns.configure_worker_network(123, 66, {"verified": True, "pidfd": 6, "start_time": 100}, control, status)
+            launch.assert_not_called()
+            pipe.assert_not_called()
+            go.assert_not_called()
+            manifest.assert_not_called()
+            self.assertEqual(closed.call_args_list, [mock.call(fd) for fd in (7, 10, 11, 12, 13, 14, 15, 16)])
+            self.assertEqual(status[0], ord('e'))
+
+    def test_dead_or_reused_numeric_worker_and_changed_anchor_never_have_network_effects(self):
+        for stamps, polls in (((101,), ()), ((100,), ([6],)),
+                               ((100, 200, 101), ([],)), ((100, 200, 100, 201), ([],)),
+                               ((100, 200, 100, 200), ([], [6])), ((100, 200, 100, 200), ([], [7]))):
+            with ExitStack() as stack:
+                _, closed, _ = self.mocks(stack, stamps=stamps, polls=polls)
+                launch = stack.enter_context(mock.patch.object(ns.subprocess, 'Popen'))
+                go = stack.enter_context(mock.patch.object(ns.os, 'write'))
+                with self.assertRaisesRegex(RuntimeError, 'identity changed'):
+                    ns.configure_worker_network(123, 66, {"verified": True, "pidfd": 6, "start_time": 100},
+                                                {"process": None}, bytearray(ns.STATUS_SIZE))
+            launch.assert_not_called()
+            go.assert_not_called()
+            expected = () if len(stamps) == 1 else (7, 10, 11, 12, 13, 14, 15, 16)
+            self.assertEqual(closed.call_args_list, [mock.call(fd) for fd in expected])
+
+    def test_partial_network_pin_open_and_ioctl_failure_close_every_opened_fd(self):
+        for where in ('open', 'ioctl'):
+            with ExitStack() as stack:
+                _, closed, _ = self.mocks(stack)
+                if where == 'open':
+                    stack.enter_context(mock.patch.object(ns.os, 'open', side_effect=[10, OSError(errno.EIO, 'open')]))
+                else:
+                    stack.enter_context(mock.patch.object(ns.fcntl, 'ioctl', side_effect=OSError(errno.ENOTTY, 'ioctl')))
+                launch = stack.enter_context(mock.patch.object(ns.subprocess, 'Popen'))
+                with self.assertRaises(OSError):
+                    ns.configure_worker_network(123, 66, {"verified": True, "pidfd": 6, "start_time": 100},
+                                                {"process": None}, bytearray(ns.STATUS_SIZE))
+            self.assertEqual(closed.call_args_list, [mock.call(fd) for fd in ((7, 10) if where == 'open' else (7, 10, 11, 12, 13, 14, 15))])
+            launch.assert_not_called()
+
+    def test_unverified_candidate_has_no_path_pins_or_slirp_effects(self):
+        for ownership in ({"verified": False, "pidfd": 6}, {"verified": True, "pidfd": None}):
+            with mock.patch.object(ns.os, 'open') as opened, mock.patch.object(ns.subprocess, 'Popen') as launch:
+                with self.assertRaisesRegex(RuntimeError, 'requires verified worker ownership'):
+                    ns.configure_worker_network(123, 66, ownership, {"process": None}, bytearray(ns.STATUS_SIZE))
+            opened.assert_not_called()
+            launch.assert_not_called()
+
+    def test_slirp_uses_only_passed_pinned_paths_and_readiness_before_go(self):
+        process = mock.Mock()
+        control = {"process": None}
+        with mock.patch.object(ns, 'pin_worker_network', return_value=(10, 11)), \
+                mock.patch.object(ns.os, 'pipe', return_value=(12, 13)), \
+                mock.patch.object(ns.subprocess, 'Popen', return_value=process) as launch, \
+                mock.patch.object(ns.os, 'close') as closed, mock.patch.object(ns, 'read_exact') as ready:
+            ns.configure_worker_network(123, 66, {"verified": True}, control, bytearray(ns.STATUS_SIZE))
+        self.assertEqual(launch.call_args.args[0], ['/usr/bin/slirp4netns', '--configure', '--disable-host-loopback',
+                                                  '--netns-type=path', '--userns-path=/proc/self/fd/11',
+                                                  '--ready-fd', '13', '/proc/self/fd/10', 'tap0'])
+        self.assertEqual(launch.call_args.kwargs['pass_fds'], (10, 11, 13))
+        ready.assert_called_once_with(12, 1)
+        self.assertEqual(closed.call_args_list, [mock.call(fd) for fd in (13, 10, 11, 12)])
+        self.assertIs(control['process'], process)
+        source = inspect.getsource(ns.main)
+        order = source[source.index('init_pid = struct.unpack'):]
+        self.assertLess(order.index('prepare_worker_proc'), order.index('configure_worker_network'))
+        self.assertLess(order.index('configure_worker_network'), order.index('os.write(go_w, b"x")'))
+        self.assertNotIn('Popen', order)
+        self.assertNotIn('str(init_pid)', inspect.getsource(ns.configure_worker_network))
+
+    def test_launch_or_ready_failure_reaps_slirp_and_closes_all_pins_and_pipe_ends(self):
+        for fail_launch in (False, True):
+            process = mock.Mock()
+            control = {"process": None}
+            with mock.patch.object(ns, 'pin_worker_network', return_value=(10, 11)), \
+                    mock.patch.object(ns.os, 'pipe', return_value=(12, 13)), \
+                    mock.patch.object(ns.subprocess, 'Popen', side_effect=OSError(errno.EIO, 'launch') if fail_launch else None, return_value=process), \
+                    mock.patch.object(ns.os, 'close') as closed, \
+                    mock.patch.object(ns, 'read_exact', side_effect=RuntimeError('ready failure')):
+                with self.assertRaises((OSError, RuntimeError)):
+                    ns.configure_worker_network(123, 66, {"verified": True}, control, bytearray(ns.STATUS_SIZE))
+            self.assertIsNone(control['process'])
+            if fail_launch:
+                process.terminate.assert_not_called()
+                expected = (10, 11, 12, 13)
+            else:
+                process.terminate.assert_called_once()
+                process.wait.assert_called_once_with(timeout=10)
+                expected = (13, 10, 11, 12)
+            self.assertEqual(closed.call_args_list, [mock.call(fd) for fd in expected])
+        process = mock.Mock()
+        process.wait.side_effect = [subprocess.TimeoutExpired('slirp', 10), 0]
+        control = {"process": process}
+        ns.stop_worker_slirp(control)
+        process.kill.assert_called_once()
+        self.assertEqual(process.wait.call_args_list, [mock.call(timeout=10), mock.call(timeout=ns.PROC_REAP_TIMEOUT_SECS)])
+        self.assertIsNone(control['process'])
+
+    def test_actual_stop_at_pin_or_pipe_ownership_transfer_closes_all_new_fds(self):
+        real_kill, real_pipe = os.kill, os.pipe
+        for stage in ('pins', 'pipe'):
+            for stop in (signal.SIGTERM, signal.SIGINT):
+                net = os.open('/proc/self/ns/net', os.O_RDONLY | os.O_CLOEXEC)
+                user = os.open('/proc/self/ns/user', os.O_RDONLY | os.O_CLOEXEC)
+                claimed = [net, user]
+                def pin(*_):
+                    if stage == 'pins':
+                        real_kill(os.getpid(), stop)
+                    return net, user
+                def pipe():
+                    result = real_pipe()
+                    claimed.extend(result)
+                    if stage == 'pipe':
+                        real_kill(os.getpid(), stop)
+                    return result
+                def stopped(*_):
+                    raise RuntimeError('actual network ownership stop')
+                previous = signal.getsignal(stop)
+                signal.signal(stop, stopped)
+                try:
+                    with mock.patch.object(ns, 'pin_worker_network', side_effect=pin), \
+                            mock.patch.object(ns.os, 'pipe', side_effect=pipe), \
+                            mock.patch.object(ns.subprocess, 'Popen') as launch:
+                        with self.assertRaisesRegex(RuntimeError, 'actual network ownership stop'):
+                            ns.configure_worker_network(123, 66, {"verified": True}, {"process": None}, bytearray(ns.STATUS_SIZE))
+                    launch.assert_not_called()
+                    for fd in claimed:
+                        with self.assertRaises(OSError) as error:
+                            os.fstat(fd)
+                        self.assertEqual(error.exception.errno, errno.EBADF)
+                    print(f'ACTUAL_NETWORK_FD_TRANSFER_GUARD=PASS stage={stage} signal={stop.name}')
+                finally:
+                    signal.signal(stop, previous)
+                    for fd in claimed:
+                        try:
+                            os.close(fd)
+                        except OSError as error:
+                            self.assertEqual(error.errno, errno.EBADF)
+
+    def test_actual_subprocess_inherits_namespace_fds_but_not_core_root_and_unmasks_stop(self):
+        real_popen = subprocess.Popen
+        net = os.open('/proc/self/ns/net', os.O_RDONLY | os.O_CLOEXEC)
+        user = os.open('/proc/self/ns/user', os.O_RDONLY | os.O_CLOEXEC)
+        core_root = os.open('/', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        control = {"process": None}
+        def launch(command, **kwargs):
+            ready = kwargs['pass_fds'][2]
+            program = """import os, signal, stat, sys, time
+net, user, ready, forbidden = map(int, sys.argv[1:])
+assert os.readlink('/proc/self/fd/' + str(net)).startswith('net:[')
+assert os.readlink('/proc/self/fd/' + str(user)).startswith('user:[')
+assert not ({signal.SIGTERM, signal.SIGINT} & signal.pthread_sigmask(signal.SIG_BLOCK, set()))
+try:
+    os.fstat(forbidden)
+except OSError:
+    pass
+else:
+    raise AssertionError('core root FD leaked')
+os.write(ready, b'x'); os.close(ready)
+time.sleep(10)
+"""
+            return real_popen([sys.executable, '-c', program, str(net), str(user), str(ready), str(core_root)], **kwargs)
+        try:
+            with mock.patch.object(ns, 'pin_worker_network', return_value=(net, user)), \
+                    mock.patch.object(ns.subprocess, 'Popen', side_effect=launch):
+                ns.configure_worker_network(123, 66, {"verified": True}, control, bytearray(ns.STATUS_SIZE))
+            self.assertIsNone(control['process'].poll())
+            ns.stop_worker_slirp(control)
+            self.assertIsNone(control['process'])
+            os.fstat(core_root)
+            print('ACTUAL_PINNED_FD_SUBPROCESS=PASS (inheritance/mask only; no namespace-join claim)')
+        finally:
+            ns.stop_worker_slirp(control)
+            os.close(core_root)
+            for fd in (net, user):
+                try:
+                    os.close(fd)
+                except OSError as error:
+                    self.assertEqual(error.errno, errno.EBADF)
+
+
+
+class FullSupervisorCleanup(unittest.TestCase):
+    def main_finally_adapter(self):
+        # Execute the production main's exact finally body, not an unused helper.
+        source = ast.parse(inspect.getsource(ns.main)).body[0]
+        final = source.body[-1].finalbody
+        function = ast.parse("def finalizer(go_w, ready_r, init_process, outer_anchor, slirp, readiness, setup=None): pass").body[0]
+        function.body = final
+        module = ast.fix_missing_locations(ast.Module(body=[function], type_ignores=[]))
+        scope = dict(vars(ns))
+        exec(compile(module, '<main-finally>', 'exec'), scope)
+        return scope['finalizer']
+
+    def sleepy_child(self):
+        pid = os.fork()
+        if pid == 0:
+            time.sleep(60)
+            os._exit(0)
+        return pid
+
+    def resources(self, directory):
+        worker = self.sleepy_child()
+        outer = self.sleepy_child()
+        network = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+        worker_fd = os.pidfd_open(worker, 0)
+        ready_r, ready_w = os.pipe()
+        go_r, go_w = os.pipe()
+        os.close(ready_w)
+        os.close(go_r)
+        status = mmap.mmap(-1, ns.STATUS_SIZE)
+        manifest = Path(directory) / 'ready.json'
+        manifest.write_text('fixture manifest')
+        return SimpleNamespace(worker=worker, outer=outer, network=network, worker_fd=worker_fd,
+                               go_w=go_w, ready_r=ready_r, status=status, manifest=manifest,
+                               init={'pidfd': worker_fd, 'verified': True},
+                               anchor={'pid': outer, 'wait_status': None}, slirp={'process': network})
+
+    def finish_surrogates(self, resources):
+        # Test-only ownership: these are unreaped DIRECT children of this test.
+        for pid in (resources.worker, resources.outer):
+            try:
+                dead, _ = os.waitpid(pid, os.WNOHANG)
+                if not dead:
+                    os.kill(pid, signal.SIGKILL)
+                    os.waitpid(pid, 0)
+            except ChildProcessError:
+                pass
+        if resources.network.poll() is None:
+            resources.network.kill()
+            resources.network.wait(timeout=ns.PROC_REAP_TIMEOUT_SECS)
+        for fd in (resources.go_w, resources.ready_r, resources.worker_fd):
+            try:
+                os.close(fd)
+            except OSError as error:
+                self.assertEqual(error.errno, errno.EBADF)
+        resources.status.close()
+
+    def assert_complete(self, resources, events):
+        self.assertEqual(events, ['manifest', 'go', 'ready', 'worker', 'outer', 'slirp', 'mapping'])
+        self.assertFalse(resources.manifest.exists())
+        self.assertIsNone(resources.init['pidfd'])
+        self.assertIsNone(resources.anchor['pid'])
+        self.assertEqual(os.waitstatus_to_exitcode(resources.anchor['wait_status']), -signal.SIGKILL)
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(resources.outer, os.WNOHANG)
+        self.assertIsNone(resources.slirp['process'])
+        self.assertIsNotNone(resources.network.returncode)
+        self.assertTrue(resources.status.closed)
+        for fd in (resources.go_w, resources.ready_r, resources.worker_fd):
+            with self.assertRaises(OSError) as error:
+                os.fstat(fd)
+            self.assertEqual(error.exception.errno, errno.EBADF)
+        deadline = time.monotonic() + ns.PROC_REAP_TIMEOUT_SECS
+        while True:
+            dead, status = os.waitpid(resources.worker, os.WNOHANG)
+            if dead:
+                self.assertEqual(os.waitstatus_to_exitcode(status), -signal.SIGKILL)
+                break
+            self.assertLess(time.monotonic(), deadline, 'verified worker surrogate survived cleanup')
+            time.sleep(0.01)
+
+    def instrument(self, stack, resources, events, after, pidfd_after=None):
+        original_drop, original_close = ns.drop_pid_file, os.close
+        original_release, original_abort, original_stop = ns.release_worker_process, ns.abort_proc_setup, ns.stop_worker_slirp
+        original_send = signal.pidfd_send_signal
+        stack.enter_context(mock.patch.object(ns, 'PID_FILE', str(resources.manifest)))
+        def dropped():
+            original_drop()
+            events.append('manifest')
+            after('manifest')
+        def closed(fd):
+            original_close(fd)
+            phase = {resources.go_w: 'go', resources.ready_r: 'ready'}.get(fd)
+            if phase:
+                events.append(phase)
+                after(phase)
+        def released(ownership):
+            original_release(ownership)
+            events.append('worker')
+            after('worker')
+        def aborted(*args):
+            original_abort(*args)
+            events.append('outer')
+            after('outer')
+        def stopped(control):
+            original_stop(control)
+            events.append('slirp')
+            after('slirp')
+        def sent(fd, stop):
+            original_send(fd, stop)
+            if pidfd_after:
+                pidfd_after()
+        class Mapping:
+            def __getitem__(self, index):
+                return resources.status[index]
+            def __setitem__(self, index, value):
+                resources.status[index] = value
+            def close(self):
+                resources.status.close()
+                events.append('mapping')
+                after('mapping')
+        for name, action in (('drop_pid_file', dropped), ('release_worker_process', released),
+                             ('abort_proc_setup', aborted), ('stop_worker_slirp', stopped)):
+            stack.enter_context(mock.patch.object(ns, name, side_effect=action))
+        stack.enter_context(mock.patch.object(ns.os, 'close', side_effect=closed))
+        stack.enter_context(mock.patch.object(ns.signal, 'pidfd_send_signal', side_effect=sent))
+        return Mapping()
+
+    def test_actual_late_and_repeated_stops_at_every_main_finally_phase_complete_transaction(self):
+        phases = ('manifest', 'go', 'ready', 'worker', 'outer', 'slirp', 'mapping')
+        for stop in (signal.SIGTERM, signal.SIGINT):
+            for phase in phases:
+                for repeat in (False, True):
+                    with self.subTest(signal=stop.name, phase=phase, repeat=repeat), tempfile.TemporaryDirectory() as directory:
+                        resources = self.resources(directory)
+                        events, pending = [], []
+                        previous_handler = signal.getsignal(stop)
+                        previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+                        def shutdown(*_):
+                            self.assertTrue(resources.status.closed, 'stop delivered before full cleanup')
+                            self.assertEqual(events, list(phases))
+                            raise RuntimeError('anchor supervisor stopped')
+                        def queue(current):
+                            self.assertTrue({signal.SIGTERM, signal.SIGINT} <= signal.pthread_sigmask(signal.SIG_BLOCK, set()))
+                            if current == phase or (repeat and current in ('outer', 'slirp', 'mapping')):
+                                os.kill(os.getpid(), stop)
+                                if repeat:
+                                    os.kill(os.getpid(), stop)
+                                pending.append(current)
+                        signal.signal(stop, shutdown)
+                        try:
+                            with ExitStack() as stack:
+                                mapping = self.instrument(stack, resources, events,
+                                                          lambda current: queue(current) if current != 'worker' else None,
+                                                          pidfd_after=lambda: queue('worker'))
+                                with self.assertRaisesRegex(RuntimeError, '^anchor supervisor stopped$'):
+                                    self.main_finally_adapter()(resources.go_w, resources.ready_r, resources.init,
+                                                                resources.anchor, resources.slirp, mapping)
+                            self.assertIn(phase, pending)
+                            self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK, set()), previous_mask)
+                            self.assert_complete(resources, events)
+                            print(f'ACTUAL_MAIN_FINALLY_STOP=PASS phase={phase} signal={stop.name} repeat={int(repeat)} (surrogates)')
+                        finally:
+                            signal.signal(stop, previous_handler)
+                            self.finish_surrogates(resources)
+
+    def test_actual_resource_errors_do_not_skip_later_cleanup_or_disclose_error_text(self):
+        for failed in ('manifest', 'go', 'ready', 'worker', 'outer', 'slirp', 'mapping'):
+            with self.subTest(failed=failed), tempfile.TemporaryDirectory() as directory:
+                resources = self.resources(directory)
+                events = []
+                def after(phase):
+                    if phase == failed:
+                        raise OSError(errno.EIO, 'fixture-secret-path-token-cookie')
+                try:
+                    with ExitStack() as stack:
+                        mapping = self.instrument(stack, resources, events, after)
+                        with self.assertRaisesRegex(RuntimeError, '^isolation cleanup failed$') as error:
+                            self.main_finally_adapter()(resources.go_w, resources.ready_r, resources.init,
+                                                        resources.anchor, resources.slirp, mapping)
+                    self.assertNotIn('fixture-secret', str(error.exception))
+                    self.assertIsNone(error.exception.__cause__)
+                    self.assert_complete(resources, events)
+                    print(f'ACTUAL_MAIN_FINALLY_ERROR=PASS resource={failed} (fault after completed action)')
+                finally:
+                    self.finish_surrogates(resources)
+
+    def test_each_failed_resource_is_attempted_and_other_resources_are_not_skipped(self):
+        for failed in range(7):
+            events = []
+            def action(index):
+                events.append(index)
+                if index == failed:
+                    raise RuntimeError('fixture-secret')
+            with ExitStack() as stack:
+                stack.enter_context(mock.patch.object(ns, 'drop_pid_file', side_effect=lambda: action(0)))
+                stack.enter_context(mock.patch.object(ns.os, 'close', side_effect=lambda fd: action(1 if fd == 10 else 2)))
+                stack.enter_context(mock.patch.object(ns, 'release_worker_process', side_effect=lambda _: action(3)))
+                stack.enter_context(mock.patch.object(ns, 'abort_proc_setup', side_effect=lambda *_: action(4)))
+                stack.enter_context(mock.patch.object(ns, 'stop_worker_slirp', side_effect=lambda _: action(5)))
+                status = SimpleNamespace(close=lambda: action(6))
+                with self.assertRaisesRegex(RuntimeError, '^isolation cleanup failed$'):
+                    self.main_finally_adapter()(10, 11, {}, {}, {}, status)
+            self.assertEqual(events, list(range(7)))  # Attempted is not falsely counted as completed.
+
+    def test_actual_slirp_terminate_or_wait_failure_still_kills_and_reaps_owned_surrogate(self):
+        for failed in ('terminate', 'wait', 'kill'):
+            with self.subTest(failed=failed), tempfile.TemporaryDirectory() as directory:
+                resources = self.resources(directory)
+                events = []
+                original_wait, original_kill = resources.network.wait, resources.network.kill
+                try:
+                    with ExitStack() as stack:
+                        mapping = self.instrument(stack, resources, events, lambda _: None)
+                        killed = stack.enter_context(mock.patch.object(resources.network, 'kill', wraps=original_kill))
+                        if failed == 'terminate':
+                            stack.enter_context(mock.patch.object(resources.network, 'terminate', side_effect=OSError(errno.EIO, 'fixture-secret')))
+                            waited = stack.enter_context(mock.patch.object(resources.network, 'wait', wraps=original_wait))
+                        elif failed == 'wait':
+                            stack.enter_context(mock.patch.object(resources.network, 'terminate', side_effect=lambda: None))
+                            calls = []
+                            def wait(timeout):
+                                calls.append(timeout)
+                                if len(calls) == 1:
+                                    raise OSError(errno.EIO, 'fixture-secret')
+                                return original_wait(timeout=timeout)
+                            waited = stack.enter_context(mock.patch.object(resources.network, 'wait', side_effect=wait))
+                        else:
+                            stack.enter_context(mock.patch.object(resources.network, 'terminate', side_effect=OSError(errno.EIO, 'fixture-secret')))
+                            def kill():
+                                original_kill()
+                                raise OSError(errno.EIO, 'fixture-secret')
+                            killed.side_effect = kill
+                            waited = stack.enter_context(mock.patch.object(resources.network, 'wait', wraps=original_wait))
+                        with self.assertRaisesRegex(RuntimeError, '^isolation cleanup failed$'):
+                            self.main_finally_adapter()(resources.go_w, resources.ready_r, resources.init,
+                                                        resources.anchor, resources.slirp, mapping)
+                        killed.assert_called_once()
+                        self.assertEqual(waited.call_args_list[-1], mock.call(timeout=ns.PROC_REAP_TIMEOUT_SECS))
+                    # Failed slirp adapter did not append its success event, but mapping still closed.
+                    self.assertEqual(events, ['manifest', 'go', 'ready', 'worker', 'outer', 'mapping'])
+                    self.assertIsNone(resources.slirp['process'])
+                    self.assertEqual(resources.network.returncode, -signal.SIGKILL)
+                    self.assertTrue(resources.status.closed)
+                    for fd in (resources.go_w, resources.ready_r, resources.worker_fd):
+                        with self.assertRaises(OSError):
+                            os.fstat(fd)
+                    print(f'ACTUAL_SLIRP_ABORT_ERROR=PASS phase={failed} (owned surrogate killed/reaped)')
+                finally:
+                    self.finish_surrogates(resources)
+
+
+class SupervisorShutdownEntry(unittest.TestCase):
+    def production_adapter(self, body, received, stop_signal):
+        main = ast.parse(inspect.getsource(ns.main)).body[0]
+        state = next(node for node in main.body if isinstance(node, ast.Assign)
+                     and any(isinstance(target, ast.Name) and target.id == 'shutdown' for target in node.targets))
+        stop = next(node for node in main.body if isinstance(node, ast.FunctionDef) and node.name == 'stop')
+        transaction = ast.parse('def transaction(go_w, ready_r, init_process, outer_anchor, slirp, readiness, setup=None): pass').body[0]
+        guarded = main.body[-1]
+        transaction.body = [ast.Try(body=body, handlers=guarded.handlers, orelse=[], finalbody=guarded.finalbody)]
+        scope = dict(vars(ns))
+        module = ast.fix_missing_locations(ast.Module(body=[state, stop, transaction], type_ignores=[]))
+        exec(compile(module, '<production-supervisor-stop-finally>', 'exec'), scope)
+        def handler(*args):
+            received.append(args[0])
+            scope['stop'](*args)  # The unchanged production handler body and state binding.
+        signal.signal(stop_signal, handler)
+        return scope
+
+    def entry_line(self, function, statement=0):
+        source, first = inspect.getsourcelines(function)
+        return first + ast.parse(''.join(source)).body[0].body[statement].lineno - 1
+
+    def entry_scenario(self, mode, point, stop_signal, repeat):
+        audit = FullSupervisorCleanup()
+        received, events = [], []
+        previous_handler = signal.getsignal(stop_signal)
+        previous_trace = sys.gettrace()
+        previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+        with tempfile.TemporaryDirectory() as directory:
+            resources = audit.resources(directory)
+            try:
+                with ExitStack() as stack:
+                    mapping = audit.instrument(stack, resources, events, lambda _: None)
+                    main = ast.parse(inspect.getsource(ns.main)).body[0]
+                    if mode == 'signal':
+                        body = ast.parse('os.kill(os.getpid(), first_signal); effect_after_stop()').body
+                    elif mode.startswith('return'):
+                        returns = [node.body[-2:] for node in ast.walk(main.body[-1])
+                                   if isinstance(node, ast.If) and node.body and isinstance(node.body[-1], ast.Return)]
+                        self.assertEqual(len(returns), 3)
+                        body = returns[int(mode[-1])]
+                    elif mode == 'error':
+                        body = ast.parse("raise OSError('fixture-secret')").body
+                    else:
+                        body = ast.parse('raise KeyboardInterrupt()').body
+                    scope = self.production_adapter(body, received, stop_signal)
+                    scope['first_signal'] = stop_signal
+                    effect = mock.Mock()
+                    scope['effect_after_stop'] = effect
+                    targets = {'function': (ns.cleanup_worker_domain.__code__, self.entry_line(ns.cleanup_worker_domain)),
+                               'premask': (ns.hold_shutdown_signals.__wrapped__.__code__, self.entry_line(ns.hold_shutdown_signals.__wrapped__)),
+                               'setup': (ns.cleanup_worker_domain.__code__, self.entry_line(ns.cleanup_worker_domain) + 2)}
+                    target_code, target_line = targets[point]
+                    injected = []
+                    def trace(frame, event, _):
+                        if event == 'line' and frame.f_code is target_code and frame.f_lineno == target_line:
+                            sys.settrace(None)
+                            for _ in range(2 if repeat else 1):
+                                os.kill(os.getpid(), stop_signal)
+                                injected.append(stop_signal)
+                        return trace
+                    sys.settrace(trace)
+                    try:
+                        if mode.startswith('return'):
+                            self.assertEqual(scope['transaction'](resources.go_w, resources.ready_r, resources.init,
+                                                                  resources.anchor, resources.slirp, mapping), 1)
+                        elif mode == 'base':
+                            with self.assertRaises(KeyboardInterrupt):
+                                scope['transaction'](resources.go_w, resources.ready_r, resources.init,
+                                                     resources.anchor, resources.slirp, mapping)
+                        else:
+                            with self.assertRaisesRegex(RuntimeError, '^isolation startup failed;') as error:
+                                scope['transaction'](resources.go_w, resources.ready_r, resources.init,
+                                                     resources.anchor, resources.slirp, mapping)
+                            self.assertNotIn('fixture-secret', str(error.exception))
+                    finally:
+                        sys.settrace(previous_trace)
+                    self.assertTrue(injected, 'production cleanup entry trace point was not reached')
+                    self.assertTrue(scope['shutdown']['committed'])
+                    effect.assert_not_called()
+                    self.assertGreaterEqual(len(received), 2 if mode == 'signal' else 1)
+                self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK, set()), previous_mask)
+                audit.assert_complete(resources, events)
+                print(f'ACTUAL_PRODUCTION_SHUTDOWN_ENTRY=PASS path={mode} point={point} signal={stop_signal.name} repeat={int(repeat)} (surrogates)')
+            finally:
+                sys.settrace(previous_trace)
+                signal.signal(stop_signal, previous_handler)
+                audit.finish_surrogates(resources)
+
+    def test_first_stop_plus_actual_repeat_at_cleanup_function_entry_before_mask_and_setup(self):
+        for stop in (signal.SIGTERM, signal.SIGINT):
+            for point in ('function', 'premask', 'setup'):
+                for repeat in (False, True):
+                    with self.subTest(stop=stop.name, point=point, repeat=repeat):
+                        self.entry_scenario('signal', point, stop, repeat)
+
+    def test_normal_return_and_all_exception_exits_commit_before_first_late_stop(self):
+        for mode in ('return0', 'return1', 'return2', 'error', 'base'):
+            for stop in (signal.SIGTERM, signal.SIGINT):
+                for point in ('function', 'premask'):
+                    with self.subTest(path=mode, stop=stop.name, point=point):
+                        self.entry_scenario(mode, point, stop, True)
+
+    def test_first_actual_stop_promptly_interrupts_startup_select_readiness_helper_and_runtime_waits(self):
+        audit = FullSupervisorCleanup()
+        for phase in ('read', 'ready', 'helper', 'runtime'):
+            for stop in (signal.SIGTERM, signal.SIGINT):
+                with self.subTest(phase=phase, stop=stop.name), tempfile.TemporaryDirectory() as directory:
+                    resources = audit.resources(directory)
+                    received, events = [], []
+                    previous_handler = signal.getsignal(stop)
+                    timer = None
+                    block_r, block_w = os.pipe()
+                    try:
+                        with ExitStack() as stack:
+                            mapping = audit.instrument(stack, resources, events, lambda _: None)
+                            if phase == 'read':
+                                body = ast.parse('read_exact(block_r, 1, 120); effect_after_stop()').body
+                            elif phase == 'ready':
+                                body = ast.parse('wait_ready(readiness, worker_pid, 120); effect_after_stop()').body
+                            elif phase == 'helper':
+                                body = ast.parse('wait_proc_helper(outer_anchor, 120); effect_after_stop()').body
+                            else:
+                                main = ast.parse(inspect.getsource(ns.main)).body[0]
+                                body = [next(node for node in main.body[-1].body if isinstance(node, ast.While))]
+                            scope = self.production_adapter(body, received, stop)
+                            scope.update(block_r=block_r, worker_pid=resources.worker)
+                            effect = mock.Mock()
+                            scope['effect_after_stop'] = effect
+                            go = stack.enter_context(mock.patch.object(ns.os, 'write'))
+                            manifest = stack.enter_context(mock.patch.object(ns, 'publish_manifest'))
+                            started = time.monotonic()
+                            parent = os.getpid()
+                            timer = os.fork()
+                            if timer == 0:
+                                time.sleep(0.05)
+                                os.kill(parent, stop)
+                                os._exit(0)
+                            with self.assertRaisesRegex(RuntimeError, '^isolation startup failed;'):
+                                scope['transaction'](resources.go_w, resources.ready_r, resources.init,
+                                                     resources.anchor, resources.slirp, mapping)
+                            elapsed = time.monotonic() - started
+                            self.assertLess(elapsed, 3, 'stop stalled behind the 120-second wait')
+                            self.assertEqual(received, [stop])
+                            self.assertTrue(scope['shutdown']['committed'])
+                            effect.assert_not_called()
+                            go.assert_not_called()
+                            manifest.assert_not_called()
+                        audit.assert_complete(resources, events)
+                        print(f'ACTUAL_SUPERVISOR_WAIT_STOP=PASS phase={phase} signal={stop.name} elapsed_ms={int(elapsed * 1000)} no_go=1 no_publish=1')
+                    finally:
+                        signal.signal(stop, previous_handler)
+                        if timer is not None:
+                            os.waitpid(timer, 0)
+                        os.close(block_r)
+                        os.close(block_w)
+                        audit.finish_surrogates(resources)
+
+
+class DomainSetupTransaction(unittest.TestCase):
+    def scenario(self, point, stop_signal=None, repeat=False, diagnose_epipe=False):
+        # Run production main (not a simplified finalizer). Only prerequisites
+        # and namespace work are mocked; its pipes, mmap, fork, handlers,
+        # direct-child supervision, signals and finalizer are real.
+        prior_handlers = {stop: signal.getsignal(stop) for stop in (signal.SIGTERM, signal.SIGINT)}
+        prior_mask = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+        actual_open, actual_pipe, actual_fork = os.open, os.pipe, os.fork
+        actual_signal, actual_mmap = signal.signal, mmap.mmap
+        actual_close, actual_write = os.close, os.write
+        # Test-only independent handshake: never uses the ready/control pipe
+        # which production shutdown closes before killing the outer child.
+        handshake = actual_mmap(-1, 1)
+        diagnosis_gate = actual_pipe() if diagnose_epipe else None
+        diagnosis = {"ready_fd": None, "status": None, "errno": None}
+        fds, mappings, children, injected, waits, alive_checks = [], [], [], [], [], []
+        pipe_count = 0
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'root'
+            manifest = Path(directory) / 'manifest'
+            def inject(current):
+                if current == point and stop_signal is not None:
+                    self.assertTrue({signal.SIGTERM, signal.SIGINT} <= signal.pthread_sigmask(signal.SIG_BLOCK, set()))
+                    for _ in range(2 if repeat else 1):
+                        os.kill(os.getpid(), stop_signal)
+                        injected.append(current)
+            def opened(path, *args):
+                if path == '/run/saturn-agent-ns.lock':
+                    fd = actual_open(str(Path(directory) / 'lock'), *args)
+                    fds.append(fd)
+                    return fd
+                return actual_open(path, *args)
+            def registered(stop, handler):
+                result = actual_signal(stop, handler)
+                if stop == signal.SIGTERM:
+                    inject('registration')  # Before INT registration, within the real protected try.
+                return result
+            def piped():
+                nonlocal pipe_count
+                pipe_count += 1
+                if point == f'pipe{pipe_count}-error':
+                    raise OSError(errno.EMFILE, 'fixture-secret-path-token')
+                pair = actual_pipe()
+                fds.extend(pair)
+                inject(f'pipe{pipe_count}')  # After actual acquisition, BEFORE caller stores owners.
+                return pair
+            def mapped(*args):
+                if point == 'mmap-error':
+                    raise OSError(errno.ENOMEM, 'fixture-secret-path-token')
+                mapping = actual_mmap(*args)
+                mappings.append(mapping)
+                inject('mmap')
+                return mapping
+            def forked():
+                if point == 'fork-error':
+                    raise OSError(errno.EAGAIN, 'fixture-secret-path-token')
+                child = actual_fork()
+                if child:
+                    children.append(child)
+                    inject('fork')  # After REAL fork, BEFORE pid and direct ownership STORE.
+                return child
+            def child(uid, gid, ready_w, go_r, status):
+                reset = (signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
+                         and signal.getsignal(signal.SIGINT) == signal.SIG_DFL
+                         and signal.pthread_sigmask(signal.SIG_BLOCK, set()) == prior_mask)
+                handshake[0] = 1 if reset else 2
+                if point == 'child-reset':
+                    # Positive read/write proof remains separate and strict.
+                    os.write(ready_w, b'1' if reset else b'0')
+                elif diagnose_epipe:
+                    # Controlled OLD-fixture schedule: write only after the
+                    # production parent has closed the last ready reader.
+                    if not select.select([diagnosis_gate[0]], [], [], 2)[0]:
+                        raise AssertionError('controlled old write gate timed out')
+                    self.assertEqual(os.read(diagnosis_gate[0], 1), b'x')
+                    os.write(ready_w, b'1' if reset else b'0')
+                # Shutdown surrogate has NO ready write and never returns on
+                # its own. SIGKILL is required, not an accepted natural exit.
+                while True:
+                    signal.pause()
+            def first_wait(fd, count):
+                waits.append(fd)
+                if point == 'child-reset':
+                    self.assertEqual(ns.read_exact_original(fd, count, timeout=2), b'1')
+                raise RuntimeError('fixture stop before map/go')
+            effects = {}
+            owners = []
+            cleanup, abort = ns.cleanup_worker_domain, ns.abort_proc_setup
+            def closed(fd):
+                actual_close(fd)
+                if diagnose_epipe and fd == diagnosis['ready_fd']:
+                    actual_write(diagnosis_gate[1], b'x')
+            def aborted(*args):
+                if diagnose_epipe and args[0] is not None and args[0]['pid'] is not None:
+                    deadline = time.monotonic() + 2
+                    while diagnosis['status'][0] != ord('e'):
+                        self.assertLess(time.monotonic(), deadline, 'old surrogate did not record write failure')
+                        time.sleep(0.001)
+                    diagnosis['errno'] = struct.unpack('!I', bytes(diagnosis['status'][4:8]))[0]
+                    self.assertEqual(diagnosis['errno'], errno.EPIPE)
+                    # Wait for the natural exit WITHOUT consuming ownership.
+                    # Error publication precedes _exit, so a check of errno
+                    # alone would leave a second artificial kill/exit race.
+                    dead = os.pidfd_open(args[0]['pid'], 0)
+                    try:
+                        self.assertTrue(select.select([dead], [], [], 2)[0], 'controlled old child did not exit')
+                    finally:
+                        actual_close(dead)
+                return abort(*args)
+            def finalized(*args):
+                owners.append(args)
+                pin = None
+                try:
+                    if children:
+                        pin = os.pidfd_open(args[3]['pid'], 0)
+                        deadline = time.monotonic() + 2
+                        while handshake[0] == 0:
+                            self.assertFalse(select.select([pin], [], [], 0)[0], 'surrogate exited before handshake')
+                            self.assertLess(time.monotonic(), deadline, 'surrogate lifetime handshake timed out')
+                            time.sleep(0.001)
+                        self.assertEqual(handshake[0], 1, 'production child did not reset handlers/mask')
+                        self.assertFalse(select.select([pin], [], [], 0)[0], 'surrogate is not live before cleanup')
+                        alive_checks.append(args[3]['pid'])
+                    diagnosis['ready_fd'], diagnosis['status'] = args[1], args[5]
+                finally:
+                    # Even failed test diagnostics must not bypass production
+                    # cleanup of the actual owned main-domain resources.
+                    try:
+                        cleanup(*args)
+                    finally:
+                        if pin is not None:
+                            actual_close(pin)
+            try:
+                with ExitStack() as stack:
+                    for name, value in (('ROOT', str(root)), ('UPPER', str(root / 'upper')),
+                                        ('WORK', str(root / 'work')), ('MERGED', str(root / 'merged')),
+                                        ('PID_FILE', str(manifest))):
+                        stack.enter_context(mock.patch.object(ns, name, value))
+                    for name in ('reexec_scrubbed', 'log_core_credentials', 'ensure_core_tun',
+                                 'sanitize_root', 'require_overlay_backing', 'mount', 'worker_mounts'):
+                        stack.enter_context(mock.patch.object(ns, name))
+                    stack.enter_context(mock.patch.object(ns, 'anchor_alive', return_value=False))
+                    stack.enter_context(mock.patch.object(ns, 'agent_ids', return_value=(1000, 1000)))
+                    stack.enter_context(mock.patch.object(ns.shutil, 'which', return_value='/usr/bin/slirp4netns'))
+                    stack.enter_context(mock.patch.object(ns, 'reinstall_exhausted', return_value=False))
+                    stack.enter_context(mock.patch.object(ns, 'userns_available', return_value=True))
+                    stack.enter_context(mock.patch.object(ns, 'build_base', return_value=True))
+                    stack.enter_context(mock.patch.object(ns.os, 'lchown'))
+                    stack.enter_context(mock.patch.object(ns.ctypes, 'CDLL', return_value=SimpleNamespace(unshare=lambda _: 0)))
+                    stack.enter_context(mock.patch.object(ns.os, 'open', side_effect=opened))
+                    stack.enter_context(mock.patch.object(ns.os, 'close', side_effect=closed))
+                    stack.enter_context(mock.patch.object(ns, 'abort_proc_setup', side_effect=aborted))
+                    stack.enter_context(mock.patch.object(ns.signal, 'signal', side_effect=registered))
+                    stack.enter_context(mock.patch.object(ns.os, 'pipe', side_effect=piped))
+                    stack.enter_context(mock.patch.object(ns.mmap, 'mmap', side_effect=mapped))
+                    stack.enter_context(mock.patch.object(ns.os, 'fork', side_effect=forked))
+                    stack.enter_context(mock.patch.object(ns, 'run_anchor_child', side_effect=child))
+                    stack.enter_context(mock.patch.object(ns, 'read_exact_original', ns.read_exact, create=True))
+                    stack.enter_context(mock.patch.object(ns, 'read_exact', side_effect=first_wait))
+                    stack.enter_context(mock.patch.object(ns, 'cleanup_worker_domain', side_effect=finalized))
+                    for name in ('prepare_worker_proc', 'configure_worker_network', 'publish_manifest'):
+                        effects[name] = stack.enter_context(mock.patch.object(ns, name))
+                    effects['go'] = stack.enter_context(mock.patch.object(ns.os, 'write', wraps=ns.os.write))
+                    started = time.monotonic()
+                    with self.assertRaisesRegex(RuntimeError, '^isolation startup failed;') as error:
+                        ns.main()
+                    self.assertLess(time.monotonic() - started, ns.PROC_REAP_TIMEOUT_SECS + 1)
+                    self.assertNotIn('fixture-secret', str(error.exception))
+                    self.assertIsNone(error.exception.__cause__)
+                    for effect in effects.values():
+                        effect.assert_not_called()
+                self.assertEqual(len(owners), 1, 'whole production main finally must run exactly once')
+                self.assertIsNone(owners[0][2]['pidfd'])
+                self.assertIsNone(owners[0][3]['pid'])
+                for pid in children:
+                    # Natural exit1 is accepted ONLY in the dedicated measured
+                    # EPIPE negative; live shutdown positives still require KILL.
+                    expected_exit = 1 if diagnose_epipe else -signal.SIGKILL
+                    self.assertEqual(os.waitstatus_to_exitcode(owners[0][3]['wait_status']), expected_exit)
+                    with self.assertRaises(ChildProcessError):
+                        os.waitpid(pid, os.WNOHANG)
+                self.assertEqual(alive_checks, children, 'every actual child must be live before cleanup')
+                if diagnose_epipe:
+                    self.assertEqual(diagnosis['errno'], errno.EPIPE)
+                    print(f'CONTROLLED_OLD_FIXTURE_CAUSE=CONFIRMED signal={stop_signal.name} parent_read_closed_before_child_write=1 actual_errno=32 actual_child_exit=1 original_main_catch=1')
+                for fd in fds:
+                    with self.assertRaises(OSError) as error:
+                        os.fstat(fd)
+                    self.assertEqual(error.exception.errno, errno.EBADF)
+                for mapping in mappings:
+                    self.assertTrue(mapping.closed)
+                self.assertFalse(manifest.exists())
+                self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK, set()), prior_mask)
+                if stop_signal is not None:
+                    self.assertEqual(len(injected), 2 if repeat else 1)
+                    self.assertFalse(waits, 'first observed stop must not start mapping/go/publication')
+                else:
+                    self.assertEqual(bool(waits), point == 'child-reset')
+                print(f'ACTUAL_FULL_MAIN_SETUP=PASS point={point} signal={stop_signal.name if stop_signal else "none"} repeat={int(repeat)} owned_child_live_before_cleanup={int(bool(alive_checks))} owned_child_reaped={int(bool(children))} lifetime_mode={"controlled-old-epipe" if diagnose_epipe else "strict-kill"} (surrogate/preflight mocked)')
+            finally:
+                for stop, handler in prior_handlers.items():
+                    actual_signal(stop, handler)
+                # Only these REAL direct children are test-owned. Production
+                # must already have reaped them; fallback is test containment.
+                for pid in children:
+                    try:
+                        dead, _ = os.waitpid(pid, os.WNOHANG)
+                        if not dead:
+                            os.kill(pid, signal.SIGKILL)
+                            os.waitpid(pid, 0)
+                    except ChildProcessError:
+                        pass
+                for fd in fds:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                for mapping in mappings:
+                    mapping.close()
+                handshake.close()
+                if diagnosis_gate is not None:
+                    for fd in diagnosis_gate:
+                        actual_close(fd)
+
+    def test_controlled_old_ready_write_after_parent_close_records_epipe_and_natural_exit(self):
+        # Historical CI child cause was not logged. This proves the exact
+        # fixture failure class without retroactively claiming that cause.
+        for stop in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(signal=stop.name):
+                self.scenario('pipe2', stop, False, diagnose_epipe=True)
+
+    def test_actual_first_stop_during_registration_and_resource_return_before_owned_publication(self):
+        for stop in (signal.SIGTERM, signal.SIGINT):
+            for point in ('registration', 'pipe1', 'pipe2', 'mmap', 'fork'):
+                for repeat in (False, True):
+                    with self.subTest(signal=stop.name, point=point, repeat=repeat):
+                        self.scenario(point, stop, repeat)
+
+    def test_partial_setup_errors_cleanup_none_and_every_acquired_fd_without_go(self):
+        for point in ('pipe1-error', 'pipe2-error', 'mmap-error', 'fork-error'):
+            with self.subTest(point=point):
+                self.scenario(point)
+
+    def test_partial_setup_finalizer_attempts_all_extra_fds_even_if_one_close_fails(self):
+        for failed in ('ready_w', 'go_r', 'lock'):
+            with self.subTest(failed=failed), tempfile.TemporaryDirectory() as directory:
+                read_r, ready_w = os.pipe()
+                go_r, go_w = os.pipe()
+                lock = os.open(str(Path(directory) / 'lock'), os.O_CREAT | os.O_RDWR, 0o600)
+                os.close(read_r)
+                os.close(go_w)
+                setup = {'ready_w': ready_w, 'go_r': go_r, 'lock': lock}
+                events = []
+                actual_close = os.close
+                def closed(fd):
+                    actual_close(fd)
+                    events.append(fd)
+                    if fd == setup[failed]:
+                        raise OSError(errno.EIO, 'fixture-secret')
+                with mock.patch.object(ns, 'PID_FILE', str(Path(directory) / 'manifest')), \
+                     mock.patch.object(ns.os, 'close', side_effect=closed):
+                    with self.assertRaisesRegex(RuntimeError, '^isolation cleanup failed$') as error:
+                        ns.cleanup_worker_domain(None, None, {'pidfd': None, 'verified': False},
+                                                 {'pid': None, 'wait_status': None}, {'process': None}, None, setup)
+                    self.assertNotIn('fixture-secret', str(error.exception))
+                self.assertEqual(events, [ready_w, go_r, lock])
+                for fd in setup.values():
+                    with self.assertRaises(OSError) as error:
+                        os.fstat(fd)
+                    self.assertEqual(error.exception.errno, errno.EBADF)
+                print(f'ACTUAL_PARTIAL_SETUP_CLEANUP=PASS failure={failed} (fault after completed close)')
+
+    def test_actual_child_resets_supervisor_handlers_and_mask_before_anchor_execution(self):
+        self.scenario('child-reset')
 
 
 if __name__ == "__main__":

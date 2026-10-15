@@ -102,6 +102,7 @@ async fn exec_wires_missing_and_zero_match_input_gates() {
         github_config: &config.github,
         credential_key: &credential_key,
         mcp: &mcp,
+        demos: Default::default(),
         mcp_namespace_map: &mcp_namespace_map,
         ephemeral_parent_id: None,
         is_skill_scout: false,

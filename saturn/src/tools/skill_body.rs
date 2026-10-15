@@ -138,6 +138,12 @@ fn read_body_file_blocking(
     read_regular_file(&requested, path)
 }
 
+pub(super) fn read_contained_file(base: &Path, rel: &Path) -> Result<Vec<u8>, String> {
+    let root = open_body_root(base, "include root")?;
+    let request = requested_under_root(&root, rel, rel)?;
+    read_regular_file(&request, &rel.display().to_string())
+}
+
 fn requested_path<'a>(path: &str, roots: &'a BodyRoots) -> Result<RequestedPath<'a>, String> {
     let path = Path::new(path);
     if path.is_absolute() {
@@ -332,7 +338,13 @@ fn read_open_regular_file(file: std::fs::File, display_path: &str) -> Result<Vec
 fn fd_real_path(file: &std::fs::File, _fallback: &Path) -> std::io::Result<PathBuf> {
     use std::os::unix::io::AsRawFd;
 
-    std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+    if super::agent_ns::runtime_config().is_some() {
+        // The core thread has no PID in the private worker procfs. Descendant
+        // access is descriptor-relative with NOFOLLOW; only the root label needs a path.
+        _fallback.canonicalize()
+    } else {
+        std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "netbsd", target_os = "dragonfly"))]

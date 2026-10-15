@@ -48,15 +48,94 @@ pub(super) struct McpHandle {
     pub(super) tools: Vec<McpTool>,
 }
 
+fn apply_server_environment(
+    command: &mut Command,
+    selected: &HashMap<String, String>,
+    managed: bool,
+) {
+    sandbox::apply_safe_env(command, sandbox::SAFE_ENV_FORWARD_MCP);
+    for (key, value) in selected {
+        if managed {
+            // Selected variables belong only to the post-entry env invocation.
+            command.env_remove(key);
+        } else {
+            command.env(key, value);
+        }
+    }
+}
+
 impl McpHandle {
     /// Build the `tokio::process::Command`: env-scrub, per-integration overlay,
     /// optional `runuser` wrap, Linux Landlock pre_exec. Exposed at module
     /// scope so tests can assert env-leak invariants without the full handshake.
-    pub(crate) fn build_command(spec: &McpServerSpec, spawn_config: &McpSpawnConfig) -> Command {
+    pub(crate) fn build_command(
+        spec: &McpServerSpec,
+        spawn_config: &McpSpawnConfig,
+    ) -> Result<Command, McpError> {
         // 1. Direct exec, or (UID drop) via `runuser`. Never `sh -c` (breaks
         //    rmcp's stdio framing). Whitelist is load-bearing: runuser's PAM
         //    strips NODE_PATH/PYTHONPATH without it; HOME excluded so it resets.
-        let mut cmd = if let Some(user) = &spawn_config.run_as_user {
+        for key in spec.env.keys() {
+            if !crate::tools::agent_ns::valid_environment_key(key) {
+                return Err(McpError::SpawnFailed(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "invalid integration environment variable name",
+                )));
+            }
+        }
+        let managed = crate::tools::agent_ns::runtime_config().is_some();
+        let mut cmd = if let Some(config) = crate::tools::agent_ns::runtime_config() {
+            let namespace = crate::tools::agent_ns::require_from_bash_config(config)
+                .map_err(|e| McpError::SpawnFailed(std::io::Error::other(e)))?;
+            let mut environment = Vec::new();
+            if let Some(home) = namespace.home() {
+                environment.push(("HOME".into(), home.as_os_str().into()));
+                let mut paths = vec![home.join(".local/bin"), home.join(".cargo/bin")];
+                paths.extend(
+                    config
+                        .user_path_additions
+                        .iter()
+                        .map(std::path::PathBuf::from),
+                );
+                paths.extend(
+                    [
+                        "/usr/local/sbin",
+                        "/usr/local/bin",
+                        "/usr/sbin",
+                        "/usr/bin",
+                        "/sbin",
+                        "/bin",
+                    ]
+                    .map(std::path::PathBuf::from),
+                );
+                environment.push((
+                    "PATH".into(),
+                    std::env::join_paths(paths)
+                        .map_err(|e| McpError::SpawnFailed(std::io::Error::other(e)))?,
+                ));
+            }
+            environment.extend(
+                spec.env
+                    .iter()
+                    .map(|(key, value)| (key.into(), value.into())),
+            );
+            let argv = namespace.exec_argv(
+                std::path::Path::new("/usr/bin/nsenter"),
+                std::path::Path::new("/usr/bin/env"),
+                namespace.home(),
+                &environment,
+                std::path::Path::new(&spec.command),
+                &spec
+                    .args
+                    .iter()
+                    .map(std::ffi::OsString::from)
+                    .collect::<Vec<_>>(),
+            );
+            let mut command = Command::new(&argv[0]);
+            command.args(&argv[1..]);
+            namespace.inherit_handles(&mut command);
+            command
+        } else if let Some(user) = &spawn_config.run_as_user {
             let whitelist = sandbox::SAFE_ENV_FORWARD_MCP
                 .iter()
                 .filter(|&&v| v != "HOME")
@@ -78,15 +157,7 @@ impl McpHandle {
             c
         };
 
-        // 2. Scrub inherited env to the MCP-safe allowlist — closes the
-        //    `printenv SATURN_CREDENTIALS__KEY` exfil path.
-        sandbox::apply_safe_env(&mut cmd, sandbox::SAFE_ENV_FORWARD_MCP);
-
-        // 3. Layer per-integration credentials (`spec.env`, e.g.
-        //    SLACK_BOT_TOKEN) on top — caller-intentional, applied post-scrub.
-        for (k, v) in &spec.env {
-            cmd.env(k, v);
-        }
+        apply_server_environment(&mut cmd, &spec.env, managed);
 
         // 4. kill_on_drop: belt-and-suspenders alongside rmcp's DropGuard for
         //    the early-failure window between spawn and handshake.
@@ -107,7 +178,7 @@ impl McpHandle {
             }
         }
 
-        cmd
+        Ok(cmd)
     }
 
     /// Spawn the child process from the spec, then handshake. The "real"
@@ -116,7 +187,7 @@ impl McpHandle {
         spec: McpServerSpec,
         spawn_config: McpSpawnConfig,
     ) -> Result<Self, McpError> {
-        let cmd = Self::build_command(&spec, &spawn_config);
+        let cmd = Self::build_command(&spec, &spawn_config)?;
         let transport = TokioChildProcess::new(cmd)?;
         Self::start_with_transport(spec, transport).await
     }
@@ -170,6 +241,26 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn managed_server_environment_removes_selected_allowlisted_names() {
+        let selected = HashMap::from([
+            ("HOME".into(), "integration-home".into()),
+            ("PATH".into(), "integration-path".into()),
+            ("LD_PRELOAD".into(), "integration-loader".into()),
+            ("INTEGRATION_TOKEN".into(), "integration-token".into()),
+        ]);
+        let mut command = Command::new("/usr/bin/printenv");
+        command.args(selected.keys());
+        apply_server_environment(&mut command, &selected, true);
+        assert!(super::super::selected_environment_is_absent(
+            command.as_std(),
+            &selected
+        ));
+        let output = command.output().await.expect("probe outer environment");
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+    }
+
     /// Regression: Saturn secrets (credential key, session secret, provider
     /// keys) must never leak into a spawned MCP child via env inheritance.
     #[tokio::test]
@@ -182,7 +273,7 @@ mod tests {
 
         let spec = spec_for_printenv(vec![var.to_string()], HashMap::new());
         let config = McpSpawnConfig::default();
-        let mut cmd = McpHandle::build_command(&spec, &config);
+        let mut cmd = McpHandle::build_command(&spec, &config).unwrap();
         let out = cmd
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -213,7 +304,7 @@ mod tests {
 
         let spec = spec_for_printenv(vec![var.to_string()], env);
         let config = McpSpawnConfig::default();
-        let mut cmd = McpHandle::build_command(&spec, &config);
+        let mut cmd = McpHandle::build_command(&spec, &config).unwrap();
         let out = cmd
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -252,7 +343,7 @@ mod tests {
             sandbox: SandboxPolicy::default(),
             run_as_user: Some("agent".to_string()),
         };
-        let cmd = McpHandle::build_command(&spec, &config);
+        let cmd = McpHandle::build_command(&spec, &config).unwrap();
         let std_cmd = cmd.as_std();
 
         assert_eq!(std_cmd.get_program(), "runuser");
@@ -325,7 +416,7 @@ mod tests {
 
         let spec = spec_for_printenv(vec![var.to_string()], HashMap::new());
         let config = McpSpawnConfig::default();
-        let mut cmd = McpHandle::build_command(&spec, &config);
+        let mut cmd = McpHandle::build_command(&spec, &config).unwrap();
         let out = cmd
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())

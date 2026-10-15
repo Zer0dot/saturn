@@ -1,0 +1,115 @@
+# Trusted core and agent execution
+
+The runtime requires the managed Linux guest (selfhost/development) or the
+hosted tenant environment. There is no native/same-UID fallback. An absent,
+stale, invalid or unjoinable execution domain prevents startup; an executor
+error never silently substitutes a host shell or host file operation.
+
+## Boundary
+
+Caddy, the runtime, the visualizer and privileged launch helpers are trusted.
+Agents share an **untrusted execution domain** separate from that core. This is
+not isolation between individual agents.
+
+- Shells, watchers, MCP servers and repository hooks execute in the worker's
+  user/mount/PID/network namespaces. Worker root maps to the outer agent UID,
+  never core root. Package hooks operate only on the worker package overlay.
+- The worker has a private procfs, minimal devices, its own loopback/listeners,
+  and userspace outbound networking. It receives neither core control sockets
+  nor the operator bootstrap secret. File tools and prompt/skill includes
+  resolve paths inside the pinned worker view, under the agent filesystem
+  identity with no effective capabilities or supplementary groups. Queued file
+  attachments are consumed in that domain at delivery, not reopened as core
+  based on an earlier pathname check; upload opens pin regular inodes and use
+  kernel-enforced directory containment.
+- The guest source root is backend read-only, including on macOS simplified
+  virtiofs. Trusted writable `/run`, `/tmp`, `/etc` and core state are separate.
+  Existing unsealed rootfs caches must be refreshed with `saturn update`.
+- Caddy's effective configuration disables its admin API. Runtime import
+  restarts only Saturn; worker failure and import do not stop the proxy or
+  visualizer. Worker listeners cannot claim the core network's reserved ports.
+- Open name login is only an identity tag. It cannot administer the canvas.
+  The launcher authorizes a human browser using an independent capability;
+  the browser exchanges and clears the URL fragment before ordinary API use.
+  Hosted deployments require the verified signed-session/edge-proof path.
+  Sensitive APIs reject opaque and foreign browser origins independently.
+
+These controls do **not** promise availability under CPU/memory/PID/storage
+exhaustion, malicious kernels/hypervisors, compromised trusted code, or an
+operator deliberately sharing trusted files/secrets with agents.
+
+## Running development and sharing files
+
+`./dev.sh` and `./run.sh` launch the whole stack using the packaged VM launcher.
+Set `SATURN_VM_LAUNCHER` when that binary is not named `saturn-selfhost`.
+`--rebuild` requires a separately published `SATURN_IMAGE`, then performs
+`down`, `update`, and `up`; these scripts never publish an image. Compile/lint
+commands remain available, but invoking the runtime directly without the
+managed isolation manifest fails closed.
+
+Use narrow `--mount` directories for local project access. Do not share host
+HOME/root, launcher state, core files, or daemon sockets. Shares exposing
+trusted source/state, hard-link aliases or sockets are rejected. macOS extra
+workspace shares remain unsupported and produce an explicit error.
+
+## Human browsers and remote access
+
+Open Saturn from the trusted launcher to authorize the local browser. Browser
+sessions are signed and bound to their exact app origin (scheme, hostname and
+port); opening another hostname does not silently transfer authority.
+For HTTPS termination (including Tailscale Serve), set the existing trusted
+public URL before boot, for example:
+`SATURN_API__EXTERNAL_BASE_URL=https://saturn.example.com saturn-selfhost up`.
+The launcher carries this policy into the core VM; local launcher HTTP remains
+available. Client forwarding headers cannot choose the management origin.
+For a remote selfhost browser, deliver the launcher's bootstrap capability
+out-of-band from the trusted host, in a URL fragment at that remote origin.
+Never send it to an agent, put it in a query string, or paste it into chat/logs.
+The persistent capability is in the owner-only launcher secrets file outside
+agent-mounted data; only an operator may retrieve it. Prefer HTTPS or a trusted
+encrypted tailnet transport: ordinary HTTP alone provides no wire secrecy.
+Reopening the launcher reuses the durable capability; rotating it invalidates
+old browser capabilities. The app's public name login cannot replace this
+bootstrap step.
+
+## Constrained app previews
+
+An agent may publish a **new supervised command**, not an arbitrary address,
+existing listener, core port or proxy configuration. The broker assigns a
+worker port and tracks the child and worker generation. The Open demo viewer
+runs at the existing reachable Saturn address, including hosted tenants.
+
+Agent HTML runs in a sandboxed opaque-origin frame. A fixed trusted viewer
+mediates app-scoped HTTP, SSE and WebSocket traffic; the frame receives neither
+management cookies nor an authorization bearer token. Normal cookies/storage,
+service workers and ordinary same-origin behavior are unavailable. Apps may
+need a base-path configuration. Do not use this mode as a transparent arbitrary
+web host. Previews require authenticated human access; this change introduces
+no public-sharing route or toggle. Any future public exposure must remain a
+separate human-only decision. A shared worker does not isolate demos from
+other agents inside that worker.
+
+## Required verification
+
+`docker/tests/packaging-smoke.py` must run on a disposable namespace-capable
+Docker runner. It is not a substitute for a real libkrun boot.
+`selfhost/package/verify-isolation.sh` boots a packaged launcher and an immutable
+candidate image on real Linux KVM or Apple Silicon HVF, with isolated temporary
+state; missing support fails instead of skipping.
+
+The candidate workflow publishes only `pr329-<full-source-SHA>-<architecture>`
+images and matching launcher artifacts. Use its source-SHA/digest mapping, not
+`main`, `latest`, a release tag, or an earlier candidate. macOS behavioral proof
+must be returned for that exact mapping before this change is marked READY.
+No merge or deployment is implied by producing verification artifacts.
+
+## External browser origin through the trusted proxy
+
+Caddy overwrites `X-Saturn-External-Proto` from server-controlled
+`SATURN_EXTERNAL_PROTO` (default `http`, for selfhost/local HTTP). Hosted Fly
+tenants set it to `https` in the actual provisioning environment because the edge
+enforces HTTPS. The API uses that canonical value only after validating the
+configured edge proof, never a client `Forwarded` or `X-Forwarded-Proto` value.
+This preserves same-origin mutation checks across the TLS-to-HTTP internal hop;
+opaque and foreign browser origins still fail, and client headers cannot select a
+different external scheme. Provisioning source changes do not update live stacks.

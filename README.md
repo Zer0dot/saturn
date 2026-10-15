@@ -8,17 +8,18 @@ Two crates: `saturn-app-client` (UI, talks to Saturn at localhost:3000 via REST 
 
 ## Build / Run
 
-Client (Dioxus WASM dev server with hot reload):
+Agent-capable development runs the complete stack in the packaged managed VM:
 
 ```sh
-cd crates/saturn-app-client && dx serve --platform web
+SATURN_VM_LAUNCHER=/path/to/packaged/saturn ./dev.sh
+# Optional Linux project share:
+./dev.sh --mount "$PWD":/data/workspace/project
 ```
 
-Server (Axum, binds 127.0.0.1:3100 by default; override via `VIZ_SERVER_BIND`):
-
-```sh
-cargo run -p saturn-app-server
-```
+Direct native/same-UID runtime execution is unsupported and fails closed.
+See [selfhost setup](selfhost/README.md) and
+[the enforced isolation contract](selfhost/ISOLATION.md). Local frontend/core
+compilation is still supported; compiling does not start agent tools.
 
 Workspace-wide:
 

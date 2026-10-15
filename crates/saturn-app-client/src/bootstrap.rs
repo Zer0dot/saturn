@@ -1,6 +1,8 @@
 //! Bootstrap/layout helpers for `App`: camera auto-fit, offline mock graph,
 //! GitHub OAuth error-code → toast mapping. Operate on signals passed in.
 
+pub mod operator;
+
 use dioxus::prelude::*;
 use std::collections::{HashMap, HashSet};
 

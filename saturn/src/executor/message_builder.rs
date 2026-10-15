@@ -418,6 +418,7 @@ pub(super) fn build_user_content(
     message: &Message,
     sender_title: &str,
     spawn_callback_id: Option<&str>,
+    uploads_dir: &str,
 ) -> Result<Vec<ContentPart>, AttachmentError> {
     use chrono::{Local, TimeZone};
 
@@ -516,7 +517,10 @@ pub(super) fn build_user_content(
                     }
                     // Markers are 1-indexed.
                     if n >= 1 && n <= attachments.len() {
-                        result_parts.extend(resolve_attachment(&attachments[n - 1])?);
+                        result_parts.extend(resolve_attachment_in_uploads(
+                            &attachments[n - 1],
+                            uploads_dir,
+                        )?);
                     }
                     pos = abs_start + end + 1;
                 } else {
@@ -536,21 +540,39 @@ pub(super) fn build_user_content(
         // No markers — append all attachments after text
         let mut parts = vec![ContentPart::Text(text)];
         for path_str in attachments {
-            parts.extend(resolve_attachment(path_str)?);
+            parts.extend(resolve_attachment_in_uploads(path_str, uploads_dir)?);
         }
         Ok(parts)
     }
 }
 
-/// Resolve an attachment path to LLM-ready content parts.
-fn resolve_attachment(path_str: &str) -> Result<Vec<ContentPart>, AttachmentError> {
+/// Consume queued mutable paths ONLY in the enforced worker filesystem. The
+/// queue's earlier validation is not authority for a later core-root open.
+fn resolve_attachment_in_uploads(
+    path_str: &str,
+    uploads_dir: &str,
+) -> Result<Vec<ContentPart>, AttachmentError> {
     let path = std::path::Path::new(path_str);
-    crate::tools::read_file::read_as_content_parts(path)
-        .inspect(|_| debug!(path = %path_str, "Resolved attachment"))
+    let consumed = crate::tools::agent_fs::with_agent_fs_blocking(None, || {
+        let bytes = crate::tools::agent_fs::read_upload(std::path::Path::new(uploads_dir), path)?;
+        Ok(crate::tools::read_file::attachment_parts_from_bytes(
+            path, bytes,
+        ))
+    })
+    .map_err(std::io::Error::other)
+    .and_then(std::convert::identity);
+    consumed
+        .inspect(|_| debug!(path = %path_str, "Resolved worker attachment"))
         .map_err(|source| AttachmentError::Read {
             path: path_str.to_string(),
             source,
         })
+}
+
+#[cfg(test)]
+fn resolve_attachment(path_str: &str) -> Result<Vec<ContentPart>, AttachmentError> {
+    let root = std::path::Path::new(path_str).parent().unwrap();
+    resolve_attachment_in_uploads(path_str, root.to_str().unwrap())
 }
 
 /// Build an assistant message containing text + tool_use blocks and optional reasoning.
@@ -898,6 +920,18 @@ fn existing_binary_path(
     uploads_dir: &str,
     source_path: Option<&str>,
 ) -> Option<std::path::PathBuf> {
+    crate::tools::agent_fs::with_agent_fs_blocking(None, || {
+        existing_binary_path_in_domain(binary, uploads_dir, source_path)
+    })
+    .ok()
+    .flatten()
+}
+
+fn existing_binary_path_in_domain(
+    binary: &genai::chat::Binary,
+    uploads_dir: &str,
+    source_path: Option<&str>,
+) -> Option<std::path::PathBuf> {
     let name = binary.name.as_deref().unwrap_or("unnamed");
     let supplied = source_path.and_then(|path| std::fs::canonicalize(path).ok());
     let path = if let Some(path) = supplied {
@@ -917,6 +951,17 @@ fn existing_binary_path(
 }
 
 fn verified_replayed_reference(binary: &genai::chat::Binary, uploads_dir: &str) -> Option<String> {
+    crate::tools::agent_fs::with_agent_fs_blocking(None, || {
+        verified_replayed_reference_in_domain(binary, uploads_dir)
+    })
+    .ok()
+    .flatten()
+}
+
+fn verified_replayed_reference_in_domain(
+    binary: &genai::chat::Binary,
+    uploads_dir: &str,
+) -> Option<String> {
     use base64::Engine as _;
     let genai::chat::BinarySource::Base64(encoded) = &binary.source else {
         return None;
@@ -937,7 +982,9 @@ fn verified_replayed_reference(binary: &genai::chat::Binary, uploads_dir: &str) 
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(encoded.as_bytes())
         .ok()?;
-    if bytes != std::fs::read(&file).ok()? {
+    if bytes
+        != crate::tools::agent_fs::read_upload(std::path::Path::new(uploads_dir), &file).ok()?
+    {
         return None;
     }
     Some(binary_reference_at_path(binary, &file.to_string_lossy()))

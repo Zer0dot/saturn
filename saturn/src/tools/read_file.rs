@@ -2,7 +2,7 @@
 //! concurrency. Supports text and binary files (images, PDFs).
 
 use super::agent_fs::with_agent_fs;
-use super::protected::validate_tool_path;
+use super::protected::validate_agent_tool_path;
 use super::{ToolContext, ToolResult};
 use crate::db;
 use genai::chat::{ContentPart, Tool};
@@ -59,7 +59,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     let path = resolve_path(ctx, path_str);
     let abs_path = path.to_string_lossy().to_string();
 
-    if let Err(e) = validate_tool_path(ctx.sandbox, ctx.protected_paths, &path, "accessed") {
+    if let Err(e) = validate_agent_tool_path(ctx, &path, "accessed").await {
         return ToolResult::Error(e);
     }
 
@@ -78,7 +78,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     let fs_user = ctx.config.bash.user.clone();
     let read_path = path.clone();
     let read_res = match with_agent_fs(fs_user.as_deref(), move || {
-        std::fs::read_to_string(&read_path)
+        super::agent_fs::read_regular_text(&read_path)
     })
     .await
     {
@@ -132,9 +132,15 @@ pub fn is_binary_extension(path: &Path) -> bool {
 }
 
 /// Read a file into `ContentPart`s — Binary (by extension or UTF-8 fallback)
-/// or Text. Precondition: caller MUST have already run `validate_tool_path`;
-/// no sandbox/protected-paths check happens here.
+/// or Text. The caller MUST perform the actual call inside the worker filesystem
+/// domain and apply its relevant containment/protected-path policy. Earlier
+/// pathname validation alone is not authority to read from the core filesystem.
 pub fn read_as_content_parts(path: &Path) -> Result<Vec<ContentPart>, std::io::Error> {
+    let bytes = super::agent_fs::read_regular(path)?;
+    Ok(attachment_parts_from_bytes(path, bytes))
+}
+
+pub(crate) fn attachment_parts_from_bytes(path: &Path, bytes: Vec<u8>) -> Vec<ContentPart> {
     let mime = mime_guess::from_path(path).first_or_octet_stream();
     let inline_text = (mime.essence_str().starts_with("text/")
         && !matches!(mime.essence_str(), "text/html" | "text/xml"))
@@ -142,27 +148,33 @@ pub fn read_as_content_parts(path: &Path) -> Result<Vec<ContentPart>, std::io::E
             mime.essence_str(),
             "application/json" | "application/javascript"
         );
-    if is_binary_extension(path) || !inline_text {
-        return ContentPart::from_binary_file(path)
-            .map(|p| vec![p])
-            .map_err(|e| std::io::Error::other(e.to_string()));
-    }
+    content_parts_from_bytes(path, bytes, inline_text)
+}
 
-    match std::fs::read_to_string(path) {
-        Ok(contents) => {
+/// Convert already pinned/captured bytes without reopening a mutable path.
+pub(crate) fn content_parts_from_bytes(
+    path: &Path,
+    bytes: Vec<u8>,
+    inline_text: bool,
+) -> Vec<ContentPart> {
+    if inline_text && !is_binary_extension(path) {
+        if let Ok(contents) = std::str::from_utf8(&bytes) {
             let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-            Ok(vec![ContentPart::Text(format!(
-                "\n--- File: {} ---\n{}\n--- End file ---",
-                filename, contents
-            ))])
+            return vec![ContentPart::Text(format!(
+                "\n--- File: {filename} ---\n{contents}\n--- End file ---"
+            ))];
         }
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-            ContentPart::from_binary_file(path)
-                .map(|p| vec![p])
-                .map_err(|e| std::io::Error::other(e.to_string()))
-        }
-        Err(e) => Err(e),
     }
+    use base64::Engine as _;
+    vec![ContentPart::from_binary_base64(
+        mime_guess::from_path(path)
+            .first_or_octet_stream()
+            .to_string(),
+        base64::engine::general_purpose::STANDARD.encode(bytes),
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned),
+    )]
 }
 
 /// Read a text file, applying offset/limit windowing.
@@ -220,38 +232,23 @@ async fn read_binary(ctx: &ToolContext<'_>, path: &Path, path_str: &str) -> Tool
     let abs_path = path.to_string_lossy();
 
     let fs_user = ctx.config.bash.user.clone();
-    let stat_path = path.to_path_buf();
-    let size_bytes = match with_agent_fs(fs_user.as_deref(), move || {
-        std::fs::metadata(&stat_path).map(|m| m.len())
-    })
-    .await
-    {
-        Ok(Ok(size)) => size,
-        Ok(Err(e)) => return ToolResult::Error(format!("Failed to stat '{}': {}", path_str, e)),
-        Err(e) => return ToolResult::Error(format!("Failed to stat '{}': {}", path_str, e)),
-    };
-
     let max_bytes = ctx.config.read_file.max_binary_read_bytes as u64;
-    if size_bytes > max_bytes {
-        return ToolResult::Error(format!(
-            "Binary file '{}' is {} bytes, exceeds limit of {} bytes",
-            path_str, size_bytes, max_bytes
-        ));
-    }
-
-    // genai handles read, MIME detection, and base64.
     let read_path = path.to_path_buf();
-    let binary_part = match with_agent_fs(fs_user.as_deref(), move || {
-        ContentPart::from_binary_file(&read_path)
+    let bytes = match with_agent_fs(fs_user.as_deref(), move || {
+        super::agent_fs::read_regular_limited(&read_path, max_bytes)
     })
     .await
     {
-        Ok(Ok(p)) => p,
-        Ok(Err(e)) => {
-            return ToolResult::Error(format!("Failed to read binary '{}': {}", path_str, e))
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(error)) => {
+            return ToolResult::Error(format!("Failed to read binary '{path_str}': {error}"))
         }
-        Err(e) => return ToolResult::Error(format!("Failed to read binary '{}': {}", path_str, e)),
+        Err(error) => {
+            return ToolResult::Error(format!("Failed to read binary '{path_str}': {error}"))
+        }
     };
+    let size_bytes = bytes.len() as u64;
+    let binary_part = content_parts_from_bytes(path, bytes, false).remove(0);
 
     let mime_type = mime_guess::from_path(path)
         .first_or_octet_stream()
@@ -342,7 +339,7 @@ pub(super) async fn read_verified(
     let fs_user = ctx.config.bash.user.clone();
     let read_path = path.to_path_buf();
     let current_contents = match with_agent_fs(fs_user.as_deref(), move || {
-        std::fs::read_to_string(&read_path)
+        super::agent_fs::read_regular_text(&read_path)
     })
     .await
     {
@@ -434,9 +431,30 @@ async fn write_with_lifecycle_guard(
     contents: String,
     create_parents: bool,
 ) -> Result<std::io::Result<()>, String> {
+    guarded_file_mutation(pool, agent_id, workspace_enabled, fs_user, move || {
+        if create_parents {
+            if let Some(parent) = write_path.parent() {
+                if !parent.exists() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+        }
+        super::agent_fs::write_regular(&write_path, contents.as_bytes())
+    })
+    .await
+}
+
+/// Keep the cleanup guard owned by the non-cancelled task until actual worker
+/// I/O finishes. Operations are internal file mutations, not user callbacks.
+async fn guarded_file_mutation(
+    pool: &sqlx::SqlitePool,
+    agent_id: &str,
+    workspace_enabled: bool,
+    fs_user: Option<String>,
+    mutation: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+) -> Result<std::io::Result<()>, String> {
     let pool = pool.clone();
     let agent_id = agent_id.to_string();
-    // A cancelled tool future must not release the guard while fs I/O runs.
     tokio::spawn(async move {
         let _guard = if workspace_enabled {
             Some(crate::workspace::lock_agent_workspace(&agent_id).await)
@@ -450,17 +468,7 @@ async fn write_with_lifecycle_guard(
                 Err(e) => return Err(format!("could not check agent status: {e}")),
             }
         }
-        with_agent_fs(fs_user.as_deref(), move || {
-            if create_parents {
-                if let Some(parent) = write_path.parent() {
-                    if !parent.exists() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                }
-            }
-            std::fs::write(&write_path, contents.as_bytes())
-        })
-        .await
+        with_agent_fs(fs_user.as_deref(), mutation).await
     })
     .await
     .map_err(|e| format!("write task join error: {e}"))?
@@ -468,7 +476,7 @@ async fn write_with_lifecycle_guard(
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_path_from, write_with_lifecycle_guard};
+    use super::{guarded_file_mutation, resolve_path_from, write_with_lifecycle_guard};
     use crate::db;
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
     use std::path::{Path, PathBuf};
@@ -525,45 +533,28 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn cancelled_file_tool_finishes_mutation_before_termination_cleanup() {
-        use std::io::Read;
         let (_db_dir, pool, agent) = test_agent().await;
         let tmp = tempfile::TempDir::new().unwrap();
         let dir = tmp.path().join("agents").join(&agent.id);
         std::fs::create_dir_all(&dir).unwrap();
-        let fifo = dir.join("blocked-write");
-        assert!(std::process::Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .unwrap()
-            .success());
+        let file = dir.join("blocked-write");
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let read_fifo = fifo.clone();
-        let reader = std::thread::spawn(move || {
-            let mut file = std::fs::File::open(read_fifo).unwrap();
-            ready_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes).unwrap();
-            bytes.len()
-        });
         let pool2 = pool.clone();
         let id = agent.id.clone();
         let writer = tokio::spawn(async move {
-            write_with_lifecycle_guard(
-                &pool2,
-                &id,
-                true,
-                None,
-                fifo,
-                "x".repeat(2 * 1024 * 1024),
-                false,
-            )
+            // Regular-inode-only writes reject FIFO. Block at the internal
+            // mutation boundary, then perform an actual regular-file write.
+            guarded_file_mutation(&pool2, &id, true, None, move || {
+                ready_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                super::super::agent_fs::write_regular(&file, b"completed regular write")
+            })
             .await
         });
         tokio::time::timeout(std::time::Duration::from_secs(2), ready_rx)
             .await
-            .expect("writer reached the blocking FIFO")
+            .expect("writer reached the synchronous mutation boundary")
             .unwrap();
         writer.abort();
         let _ = writer.await;
@@ -607,7 +598,6 @@ mod tests {
             "a cancelled write released the cleanup gate"
         );
         release_tx.send(()).unwrap();
-        assert_eq!(reader.join().unwrap(), 2 * 1024 * 1024);
         let outcome = termination.await.unwrap();
         assert!(outcome.transitioned && outcome.workspace_cleaned);
         assert!(!dir.exists());

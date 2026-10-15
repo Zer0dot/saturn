@@ -1,3 +1,7 @@
+{
+	admin off
+}
+
 # Tenant-container Caddyfile.
 #
 # Caddy listens on :8080 (Fly's exposed port for the tenant Machine) and
@@ -20,6 +24,9 @@
 
 	handle /api/* {
 		reverse_proxy localhost:3000 {
+			# Trusted server policy, not caller X-Forwarded-Proto. The API
+			# uses it only after configured edge-transit proof verifies.
+			header_up X-Saturn-External-Proto {$SATURN_EXTERNAL_PROTO:http}
 			flush_interval -1
 		}
 	}

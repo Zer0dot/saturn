@@ -7,6 +7,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::Router;
 use sha2::{Digest, Sha256};
+use std::io;
 use std::path::Path;
 
 pub fn routes(max_file_size_bytes: usize) -> Router<AppState> {
@@ -80,23 +81,33 @@ async fn upload_file(State(state): State<AppState>, mut multipart: Multipart) ->
         );
     }
 
-    // Content-addressed filename: SHA-256 prefix + extension
-    let hash = Sha256::digest(&data);
-    let hash_prefix = &format!("{:x}", hash)[..16];
-    let filename = format!("{}.{}", hash_prefix, ext);
-    let dest = Path::new(upload_dir).join(&filename);
-
-    // Skip write if identical content already exists
-    if !dest.exists() {
-        if let Err(e) = tokio::fs::write(&dest, &data).await {
-            tracing::error!("Failed to write upload to {:?}: {}", dest, e);
+    let root = Path::new(upload_dir).to_path_buf();
+    let store_bytes = data.clone();
+    let store_ext = ext.clone();
+    // Both deduplication and storage must use pinned worker-visible inodes.
+    // A pre-existing name is not proof that its bytes are the uploaded bytes.
+    let filename = match crate::tools::agent_fs::with_agent_fs(None, move || {
+        store_upload(&root, &store_bytes, &store_ext)
+    })
+    .await
+    {
+        Ok(Ok(filename)) => filename,
+        Ok(Err(error)) if unsafe_upload_path(&error) => {
+            return error_response(StatusCode::FORBIDDEN, "access_denied", "Access denied");
+        }
+        Ok(Err(error)) => {
+            tracing::error!(%error, "failed to store upload");
             return error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "write_error",
                 "Failed to store uploaded file",
             );
         }
-    }
+        Err(error) => {
+            tracing::error!(%error, "upload write worker scope failed");
+            return error_response(StatusCode::FORBIDDEN, "access_denied", "Access denied");
+        }
+    };
 
     let rel_path = format!("{}/{}", upload_dir, filename);
     let mime_type = mime_guess::from_ext(&ext)
@@ -123,4 +134,49 @@ async fn upload_file(State(state): State<AppState>, mut multipart: Multipart) ->
         body.to_string(),
     )
         .into_response()
+}
+
+/// Called only inside a worker filesystem scope. Content collisions preserve
+/// the original object and select the full digest; unsafe names fail closed.
+pub(super) fn store_upload(root: &Path, bytes: &[u8], extension: &str) -> io::Result<String> {
+    let digest = hex::encode(Sha256::digest(bytes));
+    for stem in [&digest[..16], digest.as_str()] {
+        let filename = format!("{stem}.{extension}");
+        let path = root.join(&filename);
+        match crate::tools::agent_fs::read_upload(root, &path) {
+            Ok(existing) if existing == bytes => return Ok(filename),
+            Ok(_) => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        crate::tools::agent_fs::write_upload(root, Path::new(&filename), bytes)?;
+        // Recheck the securely opened inode, never a canonicalized core path.
+        if crate::tools::agent_fs::read_upload(root, &path)? == bytes {
+            return Ok(filename);
+        }
+        return Err(io::Error::other("stored upload contents changed"));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "upload digest name contains different bytes",
+    ))
+}
+
+pub(super) fn unsafe_upload_path(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidInput
+    ) || {
+        #[cfg(unix)]
+        {
+            matches!(
+                error.raw_os_error(),
+                Some(libc::EXDEV | libc::ELOOP | libc::ENOTDIR)
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
 }

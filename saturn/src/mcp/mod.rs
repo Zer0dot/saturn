@@ -314,9 +314,69 @@ pub async fn replay_existing_integrations(
 }
 
 #[cfg(test)]
+fn selected_environment_is_absent(
+    command: &std::process::Command,
+    selected: &HashMap<String, String>,
+) -> bool {
+    command.get_envs().all(|(key, value)| {
+        value.is_none() || !selected.keys().any(|chosen| key == chosen.as_str())
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn assert_managed_environment_is_inner() {
+    let selected = HashMap::from([
+        (
+            "INTEGRATION_TOKEN".to_string(),
+            "selected-value".to_string(),
+        ),
+        (
+            "LD_PRELOAD".to_string(),
+            "/worker/test-loader.so".to_string(),
+        ),
+        (
+            "HOME".to_string(),
+            "/data/workspace/integration-home".to_string(),
+        ),
+    ]);
+    let spec = McpServerSpec {
+        integration_id: "restored-env-probe".into(),
+        command: "python3".into(),
+        args: vec![],
+        env: selected.clone(),
+    };
+    let command = spawn::McpHandle::build_command(&spec, &Default::default()).unwrap();
+    assert!(selected_environment_is_absent(command.as_std(), &selected));
+    let args: Vec<_> = command
+        .as_std()
+        .get_args()
+        .map(|arg| arg.to_string_lossy().to_string())
+        .collect();
+    let entry = args.iter().position(|arg| arg == "--").unwrap();
+    for (key, value) in selected {
+        let assignment = format!("{key}={value}");
+        assert!(args.iter().position(|arg| arg == &assignment).unwrap() > entry);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::status;
     use crate::api::integrations::McpStatus;
+
+    #[test]
+    fn selected_environment_removals_are_not_installed_values() {
+        let selected = std::collections::HashMap::from([("HOME".into(), "inner-home".into())]);
+        let mut command = std::process::Command::new("/usr/bin/env");
+        command.env_remove("HOME");
+        assert!(super::selected_environment_is_absent(&command, &selected));
+        for value in ["inner-home", "core-baseline-home"] {
+            command.env("HOME", value);
+            assert!(!super::selected_environment_is_absent(&command, &selected));
+        }
+        command.env_remove("HOME");
+        assert!(super::selected_environment_is_absent(&command, &selected));
+    }
 
     /// `status::*` constants are written into `config.status` and later
     /// deserialized into `McpStatus` on the API surface; assert they agree so a

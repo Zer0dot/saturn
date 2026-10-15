@@ -60,51 +60,14 @@ pub enum OneshotError {
     Wait(std::io::Error),
 }
 
-/// RAII group-killer: SIGKILLs the process group on drop unless disarmed, reaping every
-/// descendant. Disarmed after a clean wait (avoids signaling a reused pid); intentional
-/// backgrounding survives.
-#[cfg(unix)]
-struct GroupKill {
-    pgid: i32,
-    armed: bool,
-}
-
-#[cfg(unix)]
-impl GroupKill {
-    fn new(leader_pid: u32) -> Self {
-        Self {
-            pgid: leader_pid as i32,
-            armed: true,
-        }
-    }
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-#[cfg(unix)]
-impl Drop for GroupKill {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        // Negative pid targets the whole group; ESRCH no-op if already gone.
-        // SAFETY: `kill` is async-signal-safe; only state is our own pgid.
-        unsafe {
-            libc::kill(-self.pgid, libc::SIGKILL);
-        }
-    }
-}
-
 fn resolve_operator_program(name: &str) -> Result<PathBuf, OneshotError> {
-    let path = std::env::var_os("PATH")
-        .ok_or_else(|| OneshotError::Setup("operator PATH is not set".into()))?;
-    for directory in std::env::split_paths(&path) {
-        let candidate = directory.join(name);
+    // Trusted launchers must never resolve through the agent's package/workspace PATH.
+    for directory in ["/usr/bin", "/usr/sbin", "/bin", "/sbin", "/usr/local/bin"] {
+        let candidate = Path::new(directory).join(name);
         if candidate.is_file() {
             return std::fs::canonicalize(&candidate).map_err(|error| {
                 OneshotError::Setup(format!(
-                    "failed to resolve operator launcher '{}': {}",
+                    "failed to resolve trusted launcher '{}': {}",
                     candidate.display(),
                     error
                 ))
@@ -112,7 +75,7 @@ fn resolve_operator_program(name: &str) -> Result<PathBuf, OneshotError> {
         }
     }
     Err(OneshotError::Setup(format!(
-        "required launcher '{name}' was not found on the operator PATH"
+        "required launcher '{name}' was not found in the trusted system tree"
     )))
 }
 
@@ -169,6 +132,11 @@ fn target_path(
 
 fn target_environment(opts: &OneshotOpts<'_>) -> Result<Vec<(OsString, OsString)>, OneshotError> {
     for (key, _) in opts.extra_env {
+        if !super::agent_ns::valid_environment_key(key) {
+            return Err(OneshotError::Setup(
+                "invalid environment variable name".into(),
+            ));
+        }
         if matches!(*key, "HOME" | "PATH") {
             return Err(OneshotError::Setup(format!(
                 "extra environment variable '{key}' is reserved for the target shell"
@@ -205,20 +173,25 @@ fn build_command(
     let bash = resolve_operator_program("bash")?;
     let mut command = if let Some(namespace) = opts.agent_ns {
         let nsenter = resolve_operator_program("nsenter")?;
-        let chroot = resolve_operator_program("chroot")?;
+        let mut inner_environment = environment.to_vec();
+        inner_environment.extend(
+            opts.extra_env
+                .iter()
+                .map(|(key, value)| ((*key).into(), (*value).into())),
+        );
         let argv = namespace.argv(
             opts.command,
             opts.working_dir,
-            environment,
+            &inner_environment,
             super::agent_ns::AgentNsPrograms {
                 nsenter: &nsenter,
-                chroot: &chroot,
                 env: &env,
                 bash: &bash,
             },
         );
         let mut command = Command::new(&argv[0]);
         command.args(&argv[1..]);
+        namespace.inherit_handles(&mut command);
         command
     } else if let Some(user) = opts.run_as_user {
         let mut command = Command::new(resolve_operator_program("runuser")?);
@@ -273,11 +246,18 @@ fn build_command(
 
 /// Spawn a shell command with the full sandbox stack and collect its output.
 pub async fn run_oneshot(opts: OneshotOpts<'_>) -> Result<OneshotOutput, OneshotError> {
+    if super::agent_ns::runtime_config().is_some() && opts.agent_ns.is_none() {
+        return Err(OneshotError::Setup(
+            "managed execution domain is required; no outer fallback".into(),
+        ));
+    }
     let environment = target_environment(&opts)?;
     let mut cmd = build_command(&opts, &environment)?;
     apply_safe_env(&mut cmd);
-    for (key, value) in opts.extra_env {
-        cmd.env(*key, *value);
+    if opts.agent_ns.is_none() {
+        for (key, value) in opts.extra_env {
+            cmd.env(*key, *value);
+        }
     }
 
     cmd.stdout(Stdio::piped());
@@ -285,7 +265,8 @@ pub async fn run_oneshot(opts: OneshotOpts<'_>) -> Result<OneshotOutput, Oneshot
     if opts.stdin.is_some() {
         cmd.stdin(Stdio::piped());
     }
-    cmd.kill_on_drop(true);
+    // OwnedProcess exclusively orders group termination before leader reaping.
+    cmd.kill_on_drop(false);
 
     // Own process group so timeout reaps the WHOLE tree; else grandchildren orphan to init.
     #[cfg(unix)]
@@ -304,16 +285,13 @@ pub async fn run_oneshot(opts: OneshotOpts<'_>) -> Result<OneshotOutput, Oneshot
         }
     }
 
-    let mut child = cmd.spawn().map_err(OneshotError::Spawn)?;
-
-    // Arm the group-killer (pgid == leader pid) for mid-flight drops.
-    #[cfg(unix)]
-    let mut group_kill = child.id().map(GroupKill::new);
+    let mut child =
+        super::child_process::OwnedProcess::new(cmd.spawn().map_err(OneshotError::Spawn)?);
 
     // Feeds stdin from a detached task, avoiding deadlock if the child fills stdout first;
     // EPIPE fails the write silently.
     if let Some(input) = opts.stdin {
-        if let Some(mut sin) = child.stdin.take() {
+        if let Some(mut sin) = child.take_stdin() {
             let buf = input.to_vec();
             tokio::spawn(async move {
                 use tokio::io::AsyncWriteExt;
@@ -325,12 +303,11 @@ pub async fn run_oneshot(opts: OneshotOpts<'_>) -> Result<OneshotOutput, Oneshot
 
     let result = tokio::time::timeout(opts.timeout, child.wait_with_output()).await;
 
-    // Clean wait: skip group-kill of a possibly-reused pid; backgrounding survives intact.
-    #[cfg(unix)]
-    if matches!(result, Ok(Ok(_))) {
-        if let Some(g) = group_kill.as_mut() {
-            g.disarm();
-        }
+    // On error/timeout the leader is still unreaped even if pipes held by a
+    // descendant kept EOF pending. Terminate that owned group before reaping.
+    // Cancellation drops OwnedProcess through the identical ordering.
+    if !matches!(result, Ok(Ok(_))) {
+        child.terminate_and_reap().await;
     }
 
     match result {
@@ -428,7 +405,6 @@ mod tests {
         );
     }
 
-    #[cfg(not(target_os = "macos"))]
     fn opts_for<'a>(
         sandbox: &'a SandboxPolicy,
         user: Option<&'a str>,
@@ -477,6 +453,35 @@ mod tests {
             .as_std()
             .get_args()
             .all(|argument| !argument.to_string_lossy().contains(secret)));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn managed_extra_environment_is_only_after_boundary_entry() {
+        let policy = disabled_policy();
+        let ns = crate::tools::agent_ns::AgentNs::for_test(42, "/worker", None);
+        let mut opts = opts_for(&policy, None, Some(&ns), None);
+        let selected = [
+            ("INTEGRATION_TOKEN", "selected-value"),
+            ("LD_PRELOAD", "/worker/loader.so"),
+        ];
+        opts.extra_env = &selected;
+        let environment = target_environment(&opts).unwrap();
+        let command = build_command(&opts, &environment).unwrap();
+        assert!(command
+            .as_std()
+            .get_envs()
+            .all(|(key, _)| !selected.iter().any(|(chosen, _)| key == *chosen)));
+        let args: Vec<_> = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().to_string())
+            .collect();
+        let entry = args.iter().position(|arg| arg == "--").unwrap();
+        for (key, value) in selected {
+            let assignment = format!("{key}={value}");
+            assert!(args.iter().position(|arg| arg == &assignment).unwrap() > entry);
+        }
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -622,6 +627,48 @@ mod tests {
             "timeout did not preempt the sleep: {:?}",
             elapsed
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exited_leader_with_escaped_pipe_holder_times_out_safely() {
+        // The short-lived escaped fixture holds EOF without reserving the old
+        // group. It self-expires; no reused PID or unrelated process is signaled.
+        let policy = disabled_policy();
+        let mut opts = opts_for(&policy, None, None, None);
+        opts.command = "setsid /bin/bash -c 'sleep 0.4' & exit 0";
+        opts.timeout = Duration::from_millis(100);
+        let result = run_oneshot(opts).await;
+        assert!(matches!(result, Err(OneshotError::Timeout(_))));
+        tokio::time::sleep(Duration::from_millis(450)).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn clean_success_preserves_intentionally_backgrounded_child() {
+        let policy = disabled_policy();
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("background.pid");
+        let command = format!(
+            "sleep 1 </dev/null >/dev/null 2>&1 & echo $! > {}; printf ready",
+            pidfile.display()
+        );
+        let mut opts = opts_for(&policy, None, None, None);
+        opts.command = &command;
+        let output = run_oneshot(opts).await.unwrap();
+        assert_eq!(output.stdout, b"ready");
+        assert_eq!(output.exit_code, 0);
+        let pid: i32 = std::fs::read_to_string(pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::kill(pid, 0) },
+            0,
+            "clean background work must survive"
+        );
+        tokio::time::sleep(Duration::from_millis(1100)).await;
     }
 
     /// bash forks its children, and `kill_on_drop` SIGKILLs only the leader —

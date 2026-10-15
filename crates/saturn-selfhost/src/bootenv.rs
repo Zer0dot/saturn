@@ -34,7 +34,7 @@ pub fn render_env_file(env: &[(String, String)]) -> Result<String> {
             bail!("boot env key {k:?} is not a bare shell identifier");
         }
         let rendered = render_value(v)
-            .ok_or_else(|| anyhow::anyhow!("boot env value for {k} is not renderable: {v:?}"))?;
+            .ok_or_else(|| anyhow::anyhow!("boot env value for {k} is not renderable"))?;
         out.push_str("export ");
         out.push_str(k);
         out.push('=');

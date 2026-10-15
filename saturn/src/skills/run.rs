@@ -229,7 +229,7 @@ pub async fn spawn_skill_fork(
 /// `{workspace_root}/agents/{fork_id}/skill/` (preserving subpaths), then chowns the tree.
 ///
 /// Best-effort: per-file failures log/skip (`false` = "unavailable" in the seed note).
-/// Chowns the whole base dir so `ensure_agent_owned_dir` later sees it already exists.
+/// Creates the trusted leaf first; stages agent-visible bytes only in the worker view.
 fn stage_supporting_files(
     skills_dir: &str,
     skill_name: &str,
@@ -250,33 +250,33 @@ fn stage_supporting_files(
         return false;
     }
     let base = Path::new(workspace_root).join("agents").join(fork_id);
+    if let Err(error) = crate::workspace::ensure_agent_owned_dir(&base, bash_user) {
+        tracing::warn!(fork_id = %fork_id, %error, "skill staging workspace unavailable");
+        return false;
+    }
+    let contents: Vec<_> = files
+        .iter()
+        .filter_map(|(rel, _)| {
+            super::storage::read_supporting_file(root, skill_name, rel)
+                .ok()
+                .map(|bytes| (rel.clone(), bytes))
+        })
+        .collect();
     let skill_dst = base.join("skill");
-    let mut any = false;
-    for (rel, _size) in &files {
-        let content = match super::storage::read_supporting_file(root, skill_name, rel) {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!(skill = %skill_name, file = %rel, error = %e, "skill file staging: read failed");
-                continue;
+    crate::tools::agent_fs::with_agent_fs_blocking(bash_user, || {
+        let mut any = false;
+        for (rel, content) in contents {
+            let dst = skill_dst.join(rel);
+            if let Some(parent) = dst.parent() {
+                if std::fs::create_dir_all(parent).is_err() {
+                    continue;
+                }
             }
-        };
-        let dst = skill_dst.join(rel);
-        if let Some(parent) = dst.parent() {
-            if let Err(e) = std::fs::create_dir_all(parent) {
-                tracing::warn!(skill = %skill_name, file = %rel, error = %e, "skill file staging: mkdir failed");
-                continue;
+            if std::fs::write(&dst, &content).is_ok() {
+                any = true;
             }
         }
-        if let Err(e) = std::fs::write(&dst, &content) {
-            tracing::warn!(skill = %skill_name, file = %rel, error = %e, "skill file staging: write failed");
-            continue;
-        }
-        any = true;
-    }
-    if any {
-        if let Err(e) = crate::workspace::ensure_agent_owned_dir(&base, bash_user) {
-            tracing::warn!(fork_id = %fork_id, error = %e, "skill file staging: chown failed");
-        }
-    }
-    any
+        any
+    })
+    .unwrap_or(false)
 }

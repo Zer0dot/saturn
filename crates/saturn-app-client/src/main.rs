@@ -56,6 +56,12 @@ fn main() {
 
 #[component]
 fn App() -> Element {
+    let operator_bootstrap = use_hook(|| {
+        std::rc::Rc::new(std::cell::RefCell::new(Some(
+            bootstrap::operator::consume_fragment(),
+        )))
+    });
+    let mut authorization_ready = use_signal(|| false);
     let mut graph = use_context_provider(|| Signal::new(GraphState::default()));
     let mut positions = use_context_provider(|| Signal::new(NodePositions::default()));
     let pointer = use_context_provider(|| Signal::new(PointerState::default()));
@@ -404,7 +410,10 @@ fn App() -> Element {
     });
 
     // Toasts on ?github_auth=..., then strips params so refresh doesn't re-trigger.
-    use_hook(move || {
+    use_effect(move || {
+        if !authorization_ready() {
+            return;
+        }
         let Some(window) = web_sys::window() else {
             return;
         };
@@ -467,7 +476,23 @@ fn App() -> Element {
     // Probes /me: valid cookie triggers Effect B; 401 -> LoginScreen, else error shown.
     use_effect(move || {
         current_user.write().loading = true;
+        let Some(bootstrap) = operator_bootstrap.borrow_mut().take() else {
+            return;
+        };
         wasm_bindgen_futures::spawn_local(async move {
+            let authorization = match bootstrap {
+                Ok(Some(token)) => net::api::authorize_operator(&token).await,
+                Ok(None) => Ok(()),
+                Err(message) => Err(AuthError::Network(message.into())),
+            };
+            if let Err(error) = authorization {
+                let mut cu = current_user.write();
+                cu.error = Some(error.to_string());
+                cu.loading = false;
+                cu.bootstrap_complete = true;
+                return;
+            }
+            authorization_ready.set(true);
             match net::api::fetch_me_bootstrap().await {
                 Ok(user) => {
                     // Sync stored timezone to browser's; failures are silent.

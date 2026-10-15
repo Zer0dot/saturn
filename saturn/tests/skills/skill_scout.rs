@@ -320,6 +320,7 @@ impl ReceiptHarness {
             github_config: &self.config.github,
             credential_key: &self.key,
             mcp: &self.mcp,
+            demos: Default::default(),
             mcp_namespace_map: &self.namespaces,
             ephemeral_parent_id: if scout { Some(&self.parent.id) } else { None },
             is_skill_scout: scout,

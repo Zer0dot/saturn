@@ -646,6 +646,7 @@ fn switching_executor(
         scout_tracker: saturn::skills::scout::new_tracker(),
         skills_prompt_cache: saturn::skills::prompt_cache::new_cache(),
         sync_parked: saturn::skills::sync_wait::new_parked(),
+        demos: Default::default(),
         watcher_runtime: state.watcher.clone(),
         github_config: state.config.github.clone(),
         github_token_cache: saturn::github_app::GithubTokenCache::new(),

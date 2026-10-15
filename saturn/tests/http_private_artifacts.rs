@@ -63,6 +63,7 @@ async fn run(
         github_config: &config.github,
         credential_key: &credential_key,
         mcp: &mcp,
+        demos: Default::default(),
         mcp_namespace_map: &namespaces,
         ephemeral_parent_id: parent,
         is_skill_scout: false,

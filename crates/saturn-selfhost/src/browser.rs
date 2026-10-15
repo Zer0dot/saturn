@@ -11,7 +11,7 @@ use std::time::Duration;
 /// Health-poll budget for the detached opener — matches the boot health wait, so
 /// the browser opens as soon as the guest answers and the child gives up if boot
 /// never completes (rather than opening onto a dead port).
-const OPEN_TIMEOUT: Duration = Duration::from_secs(180);
+const OPEN_TIMEOUT: Duration = Duration::from_secs(2100);
 const OPEN_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Open `url` once `port` answers `/health`, unless suppressed or headless.
@@ -34,7 +34,7 @@ pub fn open_when_healthy(url: &str, bind: Ipv4Addr, port: u16, no_open_flag: boo
             }
             std::process::exit(0);
         }
-        -1 => println!("couldn't start a browser opener — open it yourself: {url}"),
+        -1 => eprintln!("couldn't start a browser opener — rerun the launcher to reconnect"),
         _ => {}
     }
 }

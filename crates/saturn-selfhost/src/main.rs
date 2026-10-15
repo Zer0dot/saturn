@@ -170,16 +170,26 @@ fn main() -> Result<()> {
             // entitlement on macOS): a fresh machine gets every problem with its
             // fix in one report, instead of a raw errno or a wasted image pull.
             preflight::check_up()?;
+            commands::check_source_trust(&cfg)?;
             // Gate on port/running state BEFORE forking the opener — a busy port
             // or an already-up VM must not strand a detached 180s health-poller.
             match commands::precheck_up(&cfg)? {
-                commands::Precheck::AlreadyRunning => Ok(()),
+                commands::Precheck::AlreadyRunning => {
+                    let secrets = secrets::Secrets::ensure(&cfg.secrets_file)?;
+                    let operator_url =
+                        format!("{}#operator={}", cfg.app_url(), secrets.operator_token);
+                    browser::open_when_healthy(&operator_url, cfg.bind, cfg.port, cli.no_open);
+                    Ok(())
+                }
                 commands::Precheck::Proceed => {
                     // Fork the browser opener BEFORE entering the user namespace: it
                     // must launch as the real user, because inside the namespace we
                     // are uid 0 and browsers refuse to run as root. The child waits
                     // for health, the parent boots the VM.
-                    browser::open_when_healthy(&cfg.app_url(), cfg.bind, cfg.port, cli.no_open);
+                    let secrets = secrets::Secrets::ensure(&cfg.secrets_file)?;
+                    let operator_url =
+                        format!("{}#operator={}", cfg.app_url(), secrets.operator_token);
+                    browser::open_when_healthy(&operator_url, cfg.bind, cfg.port, cli.no_open);
                     userns::reenter()?;
                     commands::up(&cfg)
                 }

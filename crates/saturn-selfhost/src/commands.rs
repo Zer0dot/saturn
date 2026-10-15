@@ -9,7 +9,7 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use crate::config::Config;
 use crate::health;
@@ -134,7 +134,11 @@ pub(crate) fn build_vm_spec_for(
             "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
         ),
         ("ROLE".into(), "tenant".into()),
+        ("SATURN_SELFHOST__MANAGED_VM".into(), "true".into()),
     ];
+    if std::env::var("SATURN_VERIFY_ISOLATION").as_deref() == Ok("1") {
+        env.push(("SATURN_VERIFY_ISOLATION".into(), "1".into()));
+    }
     for (k, v) in secrets.as_env() {
         env.push((k.to_string(), v.to_string()));
     }
@@ -158,6 +162,11 @@ pub(crate) fn build_vm_spec_for(
     // Operator verbosity control without an image rebuild.
     if let Some(rl) = &cfg.rust_log {
         env.push(("RUST_LOG".into(), rl.clone()));
+    }
+    // Same existing runtime public-URL configuration, never request/proxy
+    // metadata. The read-only guest source has no host config-file fallback.
+    if let Some(origin) = &cfg.external_base_url {
+        env.push(("SATURN_API__EXTERNAL_BASE_URL".into(), origin.clone()));
     }
     // Agent cap: 0 disables enforcement entirely; unset keeps the image default.
     match cfg.cap {
@@ -377,7 +386,7 @@ const MOUNT_HELPERS: &str = "m(){ python3 -c 'import ctypes,sys; \
     sys.exit(0 if c.mount(sys.argv[1].encode(),sys.argv[2].encode(),sys.argv[3].encode(),int(sys.argv[4]),None)==0 else (ctypes.get_errno() or 1))' \
     $1 $2 $3 $4; }; \
     um(){ python3 -c 'import ctypes,sys; \
-    ctypes.CDLL(None,use_errno=True).umount2(sys.argv[1].encode(),0)' $1; }; ";
+    c=ctypes.CDLL(None,use_errno=True); sys.exit(0 if c.umount2(sys.argv[1].encode(),0)==0 else (ctypes.get_errno() or 1))' $1; }; ";
 
 fn guest_init_script(
     disks: &[Disk],
@@ -385,7 +394,7 @@ fn guest_init_script(
     mounts: &[Mount],
     backend: &crate::netcfg::Backend,
 ) -> String {
-    let mut s = String::new();
+    let mut s = String::from("set -e; ");
     let boot_dir = crate::bootenv::GUEST_BOOT_DIR;
     let env_file = crate::bootenv::ENV_FILE_NAME;
     let netcfg = crate::netcfg::SCRIPT_NAME;
@@ -398,6 +407,26 @@ fn guest_init_script(
     if syscall_mounts {
         s.push_str(MOUNT_HELPERS);
     }
+    s.push_str(&format!(
+        "{} || exit 1; {} || exit 1; ",
+        if syscall_mounts {
+            "m tmpfs /run tmpfs 0"
+        } else {
+            "mount -t tmpfs tmpfs /run"
+        },
+        if syscall_mounts {
+            "m tmpfs /tmp tmpfs 0"
+        } else {
+            "mount -t tmpfs tmpfs /tmp"
+        }
+    ));
+    s.push_str("chmod 0755 /run; chmod 1777 /tmp; cp -a /etc /run/etc-seed; ");
+    s.push_str(if syscall_mounts {
+        "m tmpfs /etc tmpfs 0 || exit 1; "
+    } else {
+        "mount -t tmpfs tmpfs /etc || exit 1; "
+    });
+    s.push_str("cp -a /run/etc-seed/. /etc/; rm -r /run/etc-seed; ");
     // MS_RDONLY, passed to mount(2) by the helper.
     let ro_flag = 1;
     let mount = |src: &str, tgt: &str, fstype: &str, flags: u32| -> String {
@@ -437,14 +466,14 @@ fn guest_init_script(
          {mount_boot} || exit 1; \
          . {boot_dir}/{env_file} || exit 1; \
          python3 {boot_dir}/{netcfg} 2>/dev/null || true; \
-         {umount_boot} 2>/dev/null || true; ",
+         {umount_boot} || exit 1; ",
         umount_boot = umount(boot_dir),
     ));
     for (i, disk) in disks.iter().enumerate() {
         let dev = format!("/dev/vd{}", (b'a' + i as u8) as char);
         let guest = disk.guest.display();
         s.push_str(&format!(
-            "mkdir -p {guest}; {}; ",
+            "mkdir -p {guest}; {} || exit 1; ",
             mount(&dev, &guest.to_string(), "ext4", 0)
         ));
     }
@@ -481,7 +510,7 @@ fn guest_init_script(
             }
         }
     }
-    s.push_str(&format!("{}; ", mount("tmpfs", "/tmp", "tmpfs", 0)));
+
     s.push_str("echo 127.0.0.1 localhost >> /etc/hosts; ");
     s.push_str("echo ::1 localhost >> /etc/hosts; ");
     // The image ships no resolver; seed the backend's nameservers so the guest
@@ -585,7 +614,7 @@ fn bind_exposure_warning(bind: Ipv4Addr, port: u16) -> Option<String> {
 
 /// Boot health-poll budget. Cold boot + Saturn migrations + Caddy can take a
 /// while on first run.
-const HEALTH_TIMEOUT: Duration = Duration::from_secs(180);
+const HEALTH_TIMEOUT: Duration = Duration::from_secs(2100);
 const HEALTH_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Outcome of [`precheck_up`]: whether a boot should proceed.
@@ -646,6 +675,28 @@ fn precheck_probe_addrs(cfg: &Config) -> Vec<Ipv4Addr> {
     addrs
 }
 
+pub fn check_source_trust(cfg: &Config) -> Result<()> {
+    crate::mounts::validate_sources(
+        &cfg.mounts,
+        &[
+            cfg.image_dir
+                .parent()
+                .context("image cache has no parent")?
+                .to_path_buf(),
+            cfg.data_dir.clone(),
+            cfg.run_dir.clone(),
+            cfg.secrets_file
+                .parent()
+                .context("secrets have no parent")?
+                .to_path_buf(),
+            std::env::current_exe()?
+                .parent()
+                .context("launcher has no parent")?
+                .to_path_buf(),
+        ],
+    )
+}
+
 /// Pull (if needed), boot the microVM, wait for health, print the URL.
 pub fn up(cfg: &Config) -> Result<()> {
     // Re-gate defensively; `main` already prechecked before forking the opener.
@@ -671,6 +722,8 @@ pub fn up(cfg: &Config) -> Result<()> {
         );
     }
 
+    crate::image::verify_rootfs(&cfg.image_dir)?;
+    check_source_trust(cfg)?;
     warn_on_version_skew(cfg);
 
     // First run creates the /data ext4 image; later runs reuse it (persistent)
@@ -1129,6 +1182,7 @@ mod tests {
             mem_mib: 4096,
             mounts: vec![],
             rust_log: None,
+            external_base_url: None,
             cap: None,
             tool_rounds: None,
             max_concurrent: None,
@@ -1148,6 +1202,7 @@ mod tests {
         Secrets {
             session_secret: "aa".repeat(32),
             credentials_key: "bb".repeat(32),
+            operator_token: "cc".repeat(32),
         }
     }
 
@@ -1180,6 +1235,43 @@ mod tests {
         assert_eq!(env["SATURN_LOGGING__DIR"], "/data/state/logs");
         // RUST_LOG rides along only when the host sets it.
         assert!(!env.contains_key("RUST_LOG"));
+    }
+
+    #[test]
+    fn configured_public_url_uses_the_sealed_core_boot_carrier_only() {
+        for target in ["linux", "macos"] {
+            let plain =
+                build_vm_spec_for(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"), target);
+            assert!(!plain
+                .env
+                .iter()
+                .any(|(key, _)| key == "SATURN_API__EXTERNAL_BASE_URL"));
+            let cfg = Config {
+                external_base_url: Some("https://saturn.example.com".into()),
+                ..test_cfg()
+            };
+            let spec = build_vm_spec_for(&cfg, &fixed_secrets(), Path::new("/rootfs"), target);
+            assert_eq!(
+                spec.env
+                    .iter()
+                    .filter(|(key, _)| key == "SATURN_API__EXTERNAL_BASE_URL")
+                    .count(),
+                1
+            );
+            assert!(spec
+                .env
+                .iter()
+                .any(|(key, value)| key == "SATURN_API__EXTERNAL_BASE_URL"
+                    && value == "https://saturn.example.com"));
+            let rendered = crate::bootenv::render_env_file(&spec.env).unwrap();
+            assert!(rendered
+                .contains("export SATURN_API__EXTERNAL_BASE_URL=https://saturn.example.com\n"));
+            assert!(spec
+                .entrypoint
+                .iter()
+                .all(|arg| !arg.contains("saturn.example.com")));
+            assert_eq!(cfg.app_url(), "http://localhost:9000");
+        }
     }
 
     #[test]
@@ -1806,7 +1898,7 @@ mod tests {
         // the async FUSE INIT), bind before the uid check, all before tmpfs + exec.
         assert!(data < proc && proc < share, "proc mount precedes the share");
         assert!(share < bind && bind < check && check < abort);
-        assert!(abort < tmpfs && tmpfs < exec);
+        assert!(tmpfs < data && abort < exec);
         // The inverted idmap direction (EOVERFLOW) must never be emitted.
         assert!(!script.contains("b:1001:0:1"));
     }

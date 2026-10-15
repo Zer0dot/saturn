@@ -1,7 +1,7 @@
 //! write_file tool - create new files or overwrite existing ones with optimistic concurrency.
 
 use super::file_lock;
-use super::protected::validate_tool_path;
+use super::protected::validate_agent_tool_path;
 use super::read_file::{read_verified, resolve_path, write_and_track};
 use super::{ToolContext, ToolResult};
 use genai::chat::Tool;
@@ -47,7 +47,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     let path = resolve_path(ctx, path_str);
     let abs_path = path.to_string_lossy().to_string();
 
-    if let Err(e) = validate_tool_path(ctx.sandbox, ctx.protected_paths, &path, "written") {
+    if let Err(e) = validate_agent_tool_path(ctx, &path, "written").await {
         return ToolResult::Error(e);
     }
 
@@ -62,7 +62,17 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     let lock = file_lock(&abs_path);
     let _guard = lock.lock().await;
 
-    let file_exists = path.exists();
+    let exists_path = path.clone();
+    let file_exists =
+        match super::agent_fs::with_agent_fs(ctx.config.bash.user.as_deref(), move || {
+            exists_path.try_exists()
+        })
+        .await
+        {
+            Ok(Ok(exists)) => exists,
+            Ok(Err(e)) => return ToolResult::Error(format!("Cannot inspect file: {e}")),
+            Err(e) => return ToolResult::Error(e),
+        };
 
     if file_exists {
         let Some(expected) = expected_hash else {

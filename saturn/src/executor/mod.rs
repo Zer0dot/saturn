@@ -14,6 +14,8 @@ use streaming::TurnEnd;
 mod utilities;
 
 pub use setup::check_provider_key_required;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use setup::managed_probe;
 pub(crate) use utilities::is_refusal_stop;
 pub use utilities::{
     output_budget, provider_chat_options, COMPACTION_MAX_OUTPUT_TOKENS, TURN_MAX_OUTPUT_TOKENS,
@@ -122,6 +124,7 @@ pub struct ExecutorContext {
     pub credential_key: Arc<crate::credentials::CredentialKey>,
     /// MCP supervisor for `create_mcp_integration` and `mcp_*` dispatch (Arc-backed).
     pub mcp: crate::mcp::McpSupervisor,
+    pub demos: crate::api::demos::DemoRegistry,
     /// Per-agent interrupt channels; lifecycle signals dying agents on auto-terminate.
     pub interrupt_map: crate::InterruptMap,
     /// BYOK keys; pre-LLM gate flips the agent to `Errored` when the key is missing.

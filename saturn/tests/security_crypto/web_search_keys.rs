@@ -603,6 +603,7 @@ async fn exec_reports_unconfigured_when_no_provider_has_a_key() {
         github_config: &config.github,
         credential_key: &credential_key,
         mcp: &mcp,
+        demos: Default::default(),
         mcp_namespace_map: &mcp_namespace_map,
         ephemeral_parent_id: None,
         is_skill_scout: false,

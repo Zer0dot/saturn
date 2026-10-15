@@ -440,6 +440,7 @@ async fn run_request_github_repo(pool: &sqlx::SqlitePool) -> saturn::tools::Tool
         github_config: &config.github,
         credential_key: &credential_key,
         mcp: &mcp,
+        demos: Default::default(),
         mcp_namespace_map: &mcp_namespace_map,
         ephemeral_parent_id: None,
         is_skill_scout: false,

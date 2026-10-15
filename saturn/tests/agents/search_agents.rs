@@ -35,6 +35,7 @@ async fn search(pool: &SqlitePool, caller: &str, args: &Value) -> Value {
         github_config: &config.github,
         credential_key: &crate::common::test_credential_key(),
         mcp: &saturn::mcp::McpSupervisor::new(pool.clone(), Default::default()),
+        demos: Default::default(),
         mcp_namespace_map: &HashMap::new(),
         ephemeral_parent_id: None,
         is_skill_scout: false,

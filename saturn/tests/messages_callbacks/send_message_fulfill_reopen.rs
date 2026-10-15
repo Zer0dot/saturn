@@ -92,6 +92,7 @@ async fn agent_fulfill_reopens_callback_when_payload_write_faults() {
         github_config: &config.github,
         credential_key: &credential_key,
         mcp: &mcp,
+        demos: Default::default(),
         mcp_namespace_map: &mcp_namespace_map,
         ephemeral_parent_id: None,
         is_skill_scout: false,

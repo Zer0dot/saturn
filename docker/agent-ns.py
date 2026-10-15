@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Hold the agent's user namespace open so bash commands can join it.
-
-Forks an anchor that becomes uid 0 inside a fresh user+mount namespace over an
-overlay root the agent owns; the parent (real root) writes the anchor's id maps,
-which is what keeps every setuid binary out of the path -- `newuidmap` would not
-work under macOS's caller-relative rootfs ownership. Writes the anchor pid last,
-so a reader that sees the file sees a namespace that is ready.
-"""
+"""Create and supervise the isolated Linux agent execution domain."""
 
 import ctypes
+from contextlib import contextmanager
+import errno
+import json
+import fcntl
+import mmap
+import select
+import signal
+import struct
+import tempfile
 import os
 import re
 import stat
@@ -18,6 +20,13 @@ import sys
 import time
 
 CLONE_NEWUSER, CLONE_NEWNS = 0x10000000, 0x00020000
+CLONE_NEWPID, CLONE_NEWNET = 0x20000000, 0x40000000
+# PID/USER/NET are created before private proc, but the pivoted mount namespace
+# remains core-owned until trusted proc setup completes. PID1 then clones it
+# into a worker-owned namespace, inheriting locked mount restrictions.
+WORKER_NS_FLAGS = CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET
+AT_FDCWD, AT_RECURSIVE = -100, 0x8000
+MOUNT_ATTR_RDONLY, MOUNT_ATTR_NOSUID, MOUNT_ATTR_NODEV = 1, 2, 4
 ROOT = "/data/agentroot"
 BASE, UPPER, WORK, MERGED = (f"{ROOT}/{d}" for d in ("base", "upper", "work", "merged"))
 PID_FILE = "/run/saturn-agent-ns.pid"
@@ -30,6 +39,8 @@ MAX_REINSTALL_ATTEMPTS = 3
 MIN_FREE_BYTES = 2 * 1024**3
 # Boot blocks on the reinstall, so a stalled mirror must not hold it forever.
 APT_TIMEOUT_SECS = 900
+PROC_SETUP_TIMEOUT_SECS = 30
+PROC_REAP_TIMEOUT_SECS = 5
 # Debian package-name grammar, plus the :arch suffix dpkg-query can emit.
 PKG_NAME = re.compile(r"^[a-z0-9][a-z0-9+.-]*(:[a-z0-9-]+)?$")
 
@@ -39,12 +50,15 @@ PKG_NAME = re.compile(r"^[a-z0-9][a-z0-9+.-]*(:[a-z0-9-]+)?$")
 SUB_FIRST, SUB_COUNT = 100000, 65536
 # Excluded from the base copy: kernel/virtual filesystems, and /data itself
 # (the copy's destination -- including it would recurse).
-SKIP = {"data", "proc", "sys", "dev", "run", "tmp", "mnt", "media", "lost+found"}
+SKIP = {"data", "proc", "sys", "dev", "run", "tmp", "mnt", "media", "lost+found", "workspace"}
 # Never copied: the base is chowned to the agent, so anything here would be
 # handed over readable. /app holds saturn.toml, which may carry the credential
 # key; /root and the shadow files are the runtime's, not the agent's.
 SKIP_PATHS = {"app", "root"}
-SKIP_FILES = {"etc/shadow", "etc/shadow-", "etc/gshadow", "etc/gshadow-"}
+SKIP_FILES = {"etc/shadow", "etc/shadow-", "etc/gshadow", "etc/gshadow-", "usr/local/bin/entrypoint.sh",
+              "usr/local/bin/agent-ns.py", "usr/local/bin/isolation-probe.py",
+              "usr/local/bin/saturn",
+              "usr/local/bin/saturn-app-server", "usr/local/bin/caddy"}
 
 
 # Everything this script spawns inherits its environment, and the anchor's apt
@@ -71,8 +85,9 @@ def reexec_scrubbed():
 
 def clean_env(src):
     """The only environment the namespace machinery needs."""
-    out = {k: src[k] for k in KEEP_ENV if k in src}
-    out.setdefault("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+    out = {k: src[k] for k in KEEP_ENV if k in src and k not in ("HOME", "PATH")}
+    out["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    out["HOME"] = "/root"
     out["DEBIAN_FRONTEND"] = "noninteractive"
     out["SATURN_AGENT_USER"] = src.get("SATURN_AGENT_USER", "agent")
     out[SCRUBBED] = "1"
@@ -83,12 +98,106 @@ def log(msg):
     print(f"[agent-ns] {msg}", flush=True)
 
 
+
+def log_core_credentials():
+    # Kernel/OS numbers only, before any worker-controlled code or stdio change.
+    # Never emit status lines verbatim: they can include names and other data.
+    caps = {}
+    with open("/proc/self/status") as file:
+        for line in file:
+            name, separator, value = line.partition(":")
+            if separator and name in ("CapEff", "CapPrm"):
+                value = value.strip()
+                if re.fullmatch(r"[0-9a-fA-F]{1,16}", value):
+                    caps[name] = int(value, 16)
+    # These fields exist on every supported Linux guest kernel. If unavailable,
+    # record a fixed -1 rather than echoing an untrusted/raw status value.
+    ids = (os.getuid(), os.geteuid(), os.getgid(), os.getegid())
+    ids = tuple(number if isinstance(number, int) and 0 <= number < 2**32 else -1 for number in ids)
+    log("core credentials uid=%d euid=%d gid=%d egid=%d CapEff=%d CapPrm=%d" %
+        (*ids, caps.get("CapEff", -1), caps.get("CapPrm", -1)))
+
+
+def log_worker_security(pid):
+    """Numeric kernel/DAC and fixed LSM indicators while PID1 waits for go."""
+    fields = {name: -1 for name in ("uid", "euid", "fsuid", "gid", "egid", "fsgid", "CapEff", "CapPrm",
+                                  "root_uid", "root_gid", "root_mode",
+                                  "proc_uid", "proc_gid", "proc_mode", "lsm_unprivileged_userns")}
+    try:
+        with open(f"/proc/{pid}/status") as file:
+            for line in file:
+                name, separator, value = line.partition(":")
+                if not separator:
+                    continue
+                value = value.strip()
+                if name in ("Uid", "Gid") and re.fullmatch(r"[0-9]+\s+[0-9]+\s+[0-9]+\s+[0-9]+", value):
+                    real, effective, saved, filesystem = (int(part) for part in value.split())
+                    if max(real, effective, saved, filesystem) < 2**32:
+                        prefix = "uid" if name == "Uid" else "gid"
+                        fields[prefix], fields["e" + prefix], fields["fs" + prefix] = real, effective, filesystem
+                elif name in ("CapEff", "CapPrm") and re.fullmatch(r"[0-9a-fA-F]{1,16}", value):
+                    fields[name] = int(value, 16)
+    except OSError:
+        pass
+    try:
+        with open(f"/proc/{pid}/attr/current") as file:
+            # This label is never logged; the fixed indicator is not a claim
+            # that every other label grants permission or that the LSM caused
+            # the observed errno. No agent code has executed yet.
+            label = file.read(4096).strip().split(" ", 1)[0]
+            fields["lsm_unprivileged_userns"] = int(label == "unprivileged_userns")
+    except OSError:
+        pass
+    for name, path in (("root", f"/proc/{pid}/root"), ("proc", f"/proc/{pid}/root/proc")):
+        try:
+            info = os.stat(path)
+            fields[name + "_uid"], fields[name + "_gid"] = info.st_uid, info.st_gid
+            fields[name + "_mode"] = stat.S_IMODE(info.st_mode)
+        except OSError:
+            pass
+    log("worker pre-proc security " + " ".join(f"{name}={number}" for name, number in fields.items()))
+
 def agent_ids():
     import pwd
 
     ent = pwd.getpwnam(os.environ.get("SATURN_AGENT_USER", "agent"))
     return ent.pw_uid, ent.pw_gid
 
+
+
+def ensure_core_tun():
+    """Require a real TUN backend in the trusted core, never in worker /dev.
+
+    A VM's minimal devtmpfs may omit the node although the driver is built in.
+    A container additionally needs its host device explicitly authorized by the
+    device cgroup; mknod alone cannot manufacture that permission or a driver.
+    """
+    directory, path = "/dev/net", "/dev/net/tun"
+    try:
+        os.mkdir(directory, 0o755)
+    except FileExistsError:
+        pass
+    parent = os.lstat(directory)
+    if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != 0 or parent.st_mode & 0o022:
+        raise RuntimeError("TUN requires a trusted root-owned /dev/net directory")
+    try:
+        os.mknod(path, stat.S_IFCHR | 0o666, os.makedev(10, 200))
+        os.chmod(path, 0o666)
+    except FileExistsError:
+        pass
+    node = os.lstat(path)
+    if not stat.S_ISCHR(node.st_mode) or node.st_rdev != os.makedev(10, 200) or node.st_uid != 0:
+        raise RuntimeError("TUN requires the root-owned /dev/net/tun character device 10:200")
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except OSError as error:
+        raise RuntimeError("core TUN backend unavailable; require guest CONFIG_TUN and container --device /dev/net/tun") from error
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISCHR(opened.st_mode) or opened.st_rdev != node.st_rdev or opened.st_ino != node.st_ino:
+            raise RuntimeError("TUN device changed during core preflight")
+    finally:
+        os.close(fd)
 
 def image_id():
     """Identity of the running image, so a changed base is rebuilt.
@@ -172,22 +281,15 @@ def record_agent_packages():
     log(f"{len(extras)} agent-installed packages queued for reinstall")
 
 
-def reinstall_pending():
+def reinstall_pending(pkgs=None):
     """Reinstall the recorded packages inside the ns; True when nothing is left.
 
     Reads only: the root-side parent owns every write under ROOT, so the agent
     cannot swap a name out from under an operation running as root.
     """
-    try:
+    if pkgs is None:
         with open(PENDING) as fh:
             pkgs = [p for p in fh.read().split() if PKG_NAME.match(p)]
-    except FileNotFoundError:
-        return True
-    except OSError:
-        # Present but unreadable: reporting success would have the parent
-        # delete a list that was never acted on.
-        log("cannot read the pending list")
-        return False
     if not pkgs:
         return True
     log(f"reinstalling {len(pkgs)} agent packages")
@@ -195,10 +297,10 @@ def reinstall_pending():
     # an attempt when the packages themselves went in fine.
     try:
         subprocess.run(
-            ["chroot", MERGED, "apt-get", "update", "-qq"], timeout=APT_TIMEOUT_SECS
+            ["/usr/bin/apt-get", "update", "-qq"], timeout=APT_TIMEOUT_SECS
         )
         rc = subprocess.run(
-            ["chroot", MERGED, "apt-get", "install", "-y", "--no-install-recommends", "--", *pkgs],
+            ["/usr/bin/apt-get", "install", "-y", "--no-install-recommends", "--", *pkgs],
             timeout=APT_TIMEOUT_SECS,
         ).returncode
     except subprocess.TimeoutExpired:
@@ -285,9 +387,9 @@ def userns_available(uid, gid):
             os.setgid(gid)
             os.setuid(uid)
             libc = ctypes.CDLL(None, use_errno=True)
-            # Both flags: a host that allows CLONE_NEWUSER but refuses
-            # CLONE_NEWNS would pass a narrower probe, then die after the copy.
-            ok = libc.unshare(CLONE_NEWUSER | CLONE_NEWNS) == 0
+            # Preflight every required namespace, including the final mount
+            # clone, before the base copy. Setup later orders them separately.
+            ok = libc.unshare(WORKER_NS_FLAGS | CLONE_NEWNS) == 0
             os.write(w, b"1" if ok else b"0")
             os.close(w)
             # Blocks until the parent is done: writing uid_map to a zombie
@@ -312,8 +414,7 @@ def userns_available(uid, gid):
     os.kill(pid, 9)
     os.waitpid(pid, 0)
     if not mapped:
-        log("this host cannot map a user namespace; skipping the agent namespace")
-        log("agents keep running unprivileged -- package installs are unavailable")
+        log("required user/mount/PID/network isolation is unavailable")
     return mapped
 
 
@@ -327,8 +428,7 @@ def enough_space():
     free = st.f_bavail * st.f_frsize
     if free >= MIN_FREE_BYTES:
         return True
-    log(f"only {free // 2**20} MiB free on /data; skipping the agent namespace")
-    log("agents keep running unprivileged -- grow the volume to enable installs")
+    log(f"only {free // 2**20} MiB free on /data; cannot create isolated agent root")
     return False
 
 
@@ -381,6 +481,7 @@ def build_base(uid, gid):
         "dev",
         "tmp",
         "run",
+        "root",
     ):
         os.makedirs(f"{BASE}/{d}", exist_ok=True)
     # apt drops to the `_apt` user to download; that fails in the namespace with
@@ -402,235 +503,896 @@ def build_base(uid, gid):
     return True
 
 
-def host_shares():
-    """Guest paths where a host directory is mounted, from the launcher's shares.
 
-    Discovered rather than configured: these are `--one-file-system` skipped by
-    the base copy, so without binding them back the agent would find nothing
-    there while its prompt still names the path.
-    """
+def filesystem_type(path):
+    """Identify the actual mount backing a path, including nested mounts."""
+    resolved = os.path.realpath(path)
+    best = None
+    with open("/proc/self/mountinfo") as file:
+        for line in file:
+            left, separator, right = line.partition(" - ")
+            if not separator:
+                raise RuntimeError("invalid mountinfo during overlay preflight")
+            point = re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), left.split()[4])
+            if (point == "/" or resolved == point or resolved.startswith(point.rstrip("/") + "/")):
+                if best is None or len(point) > len(best[0]):
+                    best = (point, right.split()[0])
+    if best is None:
+        raise RuntimeError("cannot identify worker persistence filesystem")
+    return best[1]
+
+
+def require_overlay_backing():
+    # Docker's writable image layer is itself overlayfs. It cannot be used as
+    # an upper/work backing for another overlay. A real guest uses its /data
+    # volume; disposable container proofs must provide a distinct data volume.
+    backing = filesystem_type(ROOT)
+    if backing in ("overlay", "fuse.overlayfs", "fuse-overlayfs"):
+        raise RuntimeError("worker overlay upper/work require a separate /data filesystem; "
+                           "nested overlay backing is unsupported (provide a data volume)")
+    log(f"worker persistence filesystem: {backing}")
+
+def host_shares():
     paths = []
-    try:
-        with open("/proc/self/mountinfo") as fh:
-            for line in fh:
-                fields = line.split(" - ")
-                if len(fields) != 2 or not fields[1].startswith("virtiofs"):
-                    continue
-                point = fields[0].split()[4]
-                if point != "/" and not point.startswith("/data"):
+    with open("/proc/self/mountinfo") as fh:
+        for line in fh:
+            left, _, right = line.partition(" - ")
+            if right.startswith("virtiofs"):
+                point = left.split()[4]
+                if point.startswith("/data/workspace/"):
                     paths.append(point)
-    except OSError:
-        pass
     return paths
 
 
-def anchor(uid, gid, ready_w, go_r, up_w):
-    # Dropped before the uid: supplementary groups survive setuid, and gid 0 is
-    # checked by kgid, so it would outlive the map that omits it.
-    os.setgroups([])
-    os.setgid(gid)
-    os.setuid(uid)
+def mount(*args):
+    subprocess.run(["/usr/bin/mount", *args], check=True)
+
+
+def safe_target(relative):
+    path = os.path.join(MERGED, relative.lstrip("/"))
+    current = MERGED
+    for part in relative.strip("/").split("/"):
+        current = os.path.join(current, part)
+        if os.path.lexists(current) and os.path.islink(current):
+            raise RuntimeError(f"unsafe agent mountpoint: {relative}")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+class MountAttrs(ctypes.Structure):
+    _fields_ = [("attr_set", ctypes.c_uint64), ("attr_clr", ctypes.c_uint64),
+                ("propagation", ctypes.c_uint64), ("userns_fd", ctypes.c_uint64)]
+
+
+def restrict_mounts(path, readonly=False):
+    # Linux >= 5.12 is required. Never clear existing flags: this preserves
+    # backend-enforced RO shares and confines nested agent mounts as well.
+    attrs = MountAttrs(MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV |
+                       (MOUNT_ATTR_RDONLY if readonly else 0), 0, 0, 0)
     libc = ctypes.CDLL(None, use_errno=True)
-    if libc.unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0:
-        log(f"unshare failed: {os.strerror(ctypes.get_errno())}")
-        os._exit(9)
-    os.write(ready_w, b"x")
-    os.close(ready_w)
-    # EOF means the parent died before writing our id maps; proceeding would
-    # mount an unmapped namespace nothing can use.
-    if not os.read(go_r, 1):
-        log("parent died before mapping the anchor")
-        os._exit(12)
-    os.close(go_r)
+    if not hasattr(libc, "mount_setattr"):
+        raise RuntimeError("recursive mount restrictions require mount_setattr")
+    call = libc.mount_setattr
+    call.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint,
+                     ctypes.POINTER(MountAttrs), ctypes.c_size_t]
+    call.restype = ctypes.c_int
+    if call(AT_FDCWD, os.fsencode(path), AT_RECURSIVE, ctypes.byref(attrs), ctypes.sizeof(attrs)):
+        raise OSError(ctypes.get_errno(), f"cannot restrict worker mounts: {path}")
 
-    # userxattr: overlayfs stores its whiteout xattrs under user.* rather than
-    # trusted.*, which an unprivileged namespace cannot write.
-    opts = f"lowerdir={BASE},upperdir={UPPER},workdir={WORK},userxattr"
-    if subprocess.run(["mount", "-t", "overlay", "overlay", "-o", opts, MERGED]).returncode:
-        log("overlay mount failed")
-        os._exit(10)
-    subprocess.run(["mount", "-t", "tmpfs", "tmpfs", f"{MERGED}/tmp"], check=False)
-    # Bound, not freshly mounted: a user namespace may not mount procfs or sysfs
-    # of its own (that needs a pid namespace), but it may bind what already exists.
-    # Only the agent-facing parts of /data cross over; /data/state (the DB and its
-    # secrets) is never bound, and the runtime's own uid keeps it unreadable.
-    for src, fatal in (
-        ("/proc", True),
-        ("/sys", False),
-        ("/dev", True),
-        ("/data/workspace", True),
-        ("/data/uploads", True),
-        # Skills ship supporting files here; a skill that shells out needs them.
-        # Non-fatal: not every deployment has any.
-        ("/data/skills", False),
-    ) + tuple((p, False) for p in host_shares()):
-        if not os.path.exists(src):
-            if fatal:
-                log(f"{src} is missing")
-                os._exit(11)
-            continue
-        # Host shares have no mountpoint in the base copy, which skipped them.
-        try:
-            os.makedirs(f"{MERGED}{src}", exist_ok=True)
-        except OSError:
-            pass
-        rc = subprocess.run(["mount", "--rbind", src, f"{MERGED}{src}"]).returncode
-        if rc and fatal:
-            # Publishing a half-mounted namespace is worse than not publishing:
-            # commands would join it and fail in ways that look like agent error.
-            log(f"bind {src} failed (rc={rc})")
-            os._exit(11)
-    for src, dst in (("/etc/resolv.conf", "etc/resolv.conf"), ("/etc/hosts", "etc/hosts")):
-        try:
-            shutil.copy2(src, f"{MERGED}/{dst}")
-        except OSError:
-            pass
-    # A damaged upper (an agent's `rm -rf /usr`, or ENOSPC mid-install) survives
-    # restarts, and nothing else would notice: the runtime keeps reading a live
-    # anchor while every command returns 127.
-    if subprocess.run(["chroot", MERGED, "/bin/true"]).returncode:
-        log("overlay root is unusable; discarding the agent's layer")
-        os.write(up_w, b"b")
-        os.close(up_w)
-        os._exit(13)
 
-    # Before readiness is published: a namespace that announces itself must
-    # already carry the packages the agent had before the image changed.
-    ok = reinstall_pending()
-    log("namespace ready")
-    os.write(up_w, b"x" if ok else b"f")
-    os.close(up_w)
+def close_fds_except(keep):
+    for name in os.listdir("/proc/self/fd"):
+        fd = int(name)
+        if fd not in keep:
+            try:
+                os.close(fd)
+            except OSError as error:
+                if error.errno != 9:
+                    raise
+
+
+def private_stdio():
+    fd = os.open("/dev/null", os.O_RDWR | os.O_CLOEXEC)
+    try:
+        for target in (0, 1, 2):
+            os.dup2(fd, target)
+    finally:
+        if fd > 2:
+            os.close(fd)
+
+
+# Only fixed IDs and bounded errno numbers cross the anonymous status mapping.
+# Never preserve exception strings, paths, package output, environment or FDs.
+WORKER_STAGES = ("not-started", "detach-session", "private-stdio", "close-inherited-fds",
+                 "read-pending", "pivot-root", "drop-groups", "drop-gid", "drop-uid",
+                 "create-namespaces", "wait-id-map", "fork-pid1", "wait-network",
+                 "private-proc", "close-worker-fds", "executable-sanity", "package-reinstall", "ready",
+                 "trusted-private-proc", "private-mounts")
+STATUS_SIZE = 12
+
+
+def worker_stage(status, name):
+    stage_id = WORKER_STAGES.index(name)
+    if status[2] == 0:
+        status[1] = stage_id
+        status[4:8] = b"\0" * 4
+
+
+def freeze_worker_diagnostic(status):
+    # Persisted /bin/true and package hooks are agent-controlled. They must not
+    # influence stage/errno telemetry; only the pre-existing readiness result
+    # may change after this point. The out-of-PID parent observes exit status.
+    status[2] = 1
+
+
+def worker_error(status, error):
+    number = getattr(error, "errno", None)
+    number = number if isinstance(number, int) and 0 < number < 4096 else 0
+    if status[2] == 0:
+        status[4:8] = struct.pack("!I", number)
+    status[0] = ord("e")
+
+
+def observe_worker_exit(status, wait_status):
+    # Called only by the trusted parent outside the worker PID namespace. This
+    # is an OS wait result, never agent stderr, output or exception text.
+    code = os.waitstatus_to_exitcode(wait_status)
+    status[8:12] = struct.pack("!i", code if -64 <= code <= 255 else 255)
+    status[3] = 1
+
+
+def worker_diagnostic(status):
+    stage_id = status[1]
+    stage = WORKER_STAGES[stage_id] if stage_id < len(WORKER_STAGES) else "unknown"
+    number = struct.unpack("!I", bytes(status[4:8]))[0]
+    number = number if 0 < number < 4096 else 0
+    code = struct.unpack("!i", bytes(status[8:12]))[0] if status[3] == 1 else -1
+    code = code if -64 <= code <= 255 else 255
+    return f"stage={stage} errno={number} exit={code}"
+
+
+def run_anchor_child(uid, gid, ready_w, go_r, status):
+    try:
+        anchor(uid, gid, ready_w, go_r, status)
+    except Exception as error:
+        # Works after private_stdio/FD closure and after the PID1 fork; no core
+        # handle is reintroduced and no untrusted error text reaches core logs.
+        worker_error(status, error)
+    os._exit(1)
+
+def wait_ready(status, pid, timeout):
+    deadline = time.monotonic() + timeout
+    while status[0] == 0:
+        with open(f"/proc/{pid}/stat") as fh:
+            if fh.read().rsplit(")", 1)[1].split()[0] == "Z":
+                raise RuntimeError("worker exited before readiness; " + worker_diagnostic(status))
+        if time.monotonic() >= deadline:
+            raise RuntimeError("worker readiness timed out; " + worker_diagnostic(status))
+        time.sleep(0.05)
+    result = bytes(status[:1])
+    if result not in (b"x", b"f", b"b"):
+        raise RuntimeError("worker setup failed; " + worker_diagnostic(status))
+    return result
+
+
+def worker_mounts(uid, gid):
+    """Stage mounts in a CORE-owned namespace before unsharing the userns.
+
+    The kernel locks inherited NODEV/NOSUID/RO flags across that privilege
+    boundary. Setting them only in a worker-owned mount would let inner root
+    remount them off and attack the core-credential file helper with a device.
+    """
+    mount("--make-rprivate", "/")
+    opts = f"lowerdir={BASE},upperdir={UPPER},workdir={WORK},userxattr,nodev,nosuid"
+    mount("-t", "overlay", "overlay", "-o", opts, MERGED)
+    for rel in ("tmp", "run", "dev"):
+        mode = "1777" if rel == "tmp" else "0755"
+        mount("-t", "tmpfs", "tmpfs", "-o", f"nosuid,nodev,uid={uid},gid={gid},mode={mode}",
+              safe_target(rel))
+    for name in ("null", "zero", "random", "urandom", "tty"):
+        target = f"{MERGED}/dev/{name}"
+        with open(target, "w"):
+            pass
+        mount("--bind", f"/dev/{name}", target)
+    mount("-t", "devpts", "devpts", "-o", "newinstance,ptmxmode=0666,mode=0620,nosuid,noexec",
+          safe_target("dev/pts"))
+    for name, target in (("ptmx", "pts/ptmx"), ("fd", "/proc/self/fd"),
+                         ("stdin", "/proc/self/fd/0"), ("stdout", "/proc/self/fd/1"),
+                         ("stderr", "/proc/self/fd/2")):
+        os.symlink(target, f"{MERGED}/dev/{name}")
+    for src in ("/data/workspace", "/data/uploads"):
+        target = safe_target(src)
+        mount("--rbind", src, target)
+        restrict_mounts(target)
+    for src in host_shares():
+        # Shares are already nested in the workspace rbind.
+        if not os.path.ismount(f"{MERGED}{src}"):
+            raise RuntimeError(f"missing workspace share: {src}")
+    if os.path.isdir("/data/skills"):
+        target = safe_target("/data/skills")
+        mount("--rbind", "/data/skills", target)
+        restrict_mounts(target, readonly=True)
+    safe_target("etc")
+    safe_target("proc")
+    # slirp exposes DNS without exposing the core's resolver or loopback.
+    for rel, text in (("etc/resolv.conf", "nameserver 10.0.2.3\n"),
+                      ("etc/hosts", "127.0.0.1 localhost\n::1 localhost\n")):
+        target = os.path.join(MERGED, rel)
+        if os.path.islink(target):
+            os.unlink(target)
+        with open(target, "w") as fh:
+            fh.write(text)
+
+
+
+def pivot_worker_root():
+    """Remove the core tree from the namespace, not merely this process root.
+
+    Run in a private core-owned mount namespace before unsharing the userns:
+    inherited mount locks would otherwise forbid detaching the old root tree.
+    No executable from the persisted worker overlay runs during this setup.
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.unshare(CLONE_NEWNS):
+        raise OSError(ctypes.get_errno(), "required private pivot namespace unavailable")
+    # Private propagation is mandatory for pivot_root; no old mount may escape
+    # back to the supervisor or remain accessible to worker namespace re-entry.
+    mount("--make-rprivate", "/")
+    old = tempfile.mkdtemp(prefix=".old-core-root-", dir=MERGED)
+    old_name = os.path.basename(old)
+    os.chdir(MERGED)
+    pivot = libc.pivot_root
+    pivot.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+    pivot.restype = ctypes.c_int
+    if pivot(b".", os.fsencode(old_name)):
+        raise OSError(ctypes.get_errno(), "required worker pivot_root failed")
+    os.chdir("/")
+    detach = libc.umount2
+    detach.argtypes = [ctypes.c_char_p, ctypes.c_int]
+    detach.restype = ctypes.c_int
+    if detach(os.fsencode("/" + old_name), 2):  # MNT_DETACH
+        raise OSError(ctypes.get_errno(), "cannot detach old core root")
+    os.rmdir("/" + old_name)
+
+
+def mount_private_proc():
+    # Only the trusted helper calls this, after forking into the worker PID
+    # namespace while retaining core user credentials and core-owned mounts.
+    # No existing/core proc mount is retained, bound or exposed to the worker.
+    libc = ctypes.CDLL(None, use_errno=True)
+    call = libc.mount
+    call.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+                     ctypes.c_ulong, ctypes.c_void_p]
+    call.restype = ctypes.c_int
+    if call(b"proc", b"/proc", b"proc", 2 | 4 | 8, None):  # NOSUID | NODEV | NOEXEC
+        raise OSError(ctypes.get_errno(), "required private worker proc mount failed")
+
+
+def enter_proc_mount_namespaces(root_fd, mount_fd, pid_fd):
+    # Do NOT join the worker user namespace: mounting in core-owned mounts
+    # requires core CAP_SYS_ADMIN. setns(PID) only affects children, so a fork
+    # after this call is essential for proc's superblock to reference workers.
+    libc = ctypes.CDLL(None, use_errno=True)
+    call = libc.setns
+    call.argtypes = [ctypes.c_int, ctypes.c_int]
+    call.restype = ctypes.c_int
+    for fd, kind in ((mount_fd, CLONE_NEWNS), (pid_fd, CLONE_NEWPID)):
+        if call(fd, kind):
+            raise OSError(ctypes.get_errno(), "required trusted proc namespace entry failed")
+    os.fchdir(root_fd)
+    os.chroot(".")
+    os.chdir("/")
+
+
+def run_private_proc_helper(root_fd, mount_fd, pid_fd, status):
+    try:
+        os.setsid()
+        private_stdio()
+        close_fds_except({0, 1, 2, root_fd, mount_fd, pid_fd})
+        enter_proc_mount_namespaces(root_fd, mount_fd, pid_fd)
+        for fd in (root_fd, mount_fd, pid_fd):
+            os.close(fd)
+        child = os.fork()
+        if child:
+            _, wait_status = os.waitpid(child, 0)
+            os._exit(os.waitstatus_to_exitcode(wait_status) & 255)
+        mount_private_proc()
+        os._exit(0)
+    except Exception as error:
+        worker_error(status, error)
+        os._exit(1)
+
+
+
+@contextmanager
+def hold_shutdown_signals():
+    # Publish ownership/reap results before a pending supervisor stop can run.
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
+    try:
+        yield previous
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+
+def reap_owned_child(ownership, flags):
+    # The kernel reap and release of numeric PID ownership must be indivisible
+    # to SIGTERM/SIGINT handlers, including helpers AND the outer anchor.
+    with hold_shutdown_signals():
+        if ownership["pid"] is None:
+            return ownership["wait_status"]
+        dead, wait_status = os.waitpid(ownership["pid"], flags)
+        if dead:
+            ownership["wait_status"] = wait_status
+            ownership["pid"] = None
+            return wait_status
+        return None
+
+
+def wait_proc_helper(helper, timeout):
+    deadline = time.monotonic() + timeout
     while True:
-        time.sleep(3600)
+        wait_status = reap_owned_child(helper, os.WNOHANG)
+        if wait_status is not None:
+            return wait_status
+        if time.monotonic() >= deadline:
+            raise OSError(errno.ETIMEDOUT, "trusted private proc helper timed out")
+        time.sleep(0.02)
+
+
+def abort_proc_setup(helper, process, status):
+    # PID1 death terminates EVERY descendant in the worker PID namespace. The
+    # trusted helper's only child is forked AFTER worker PID namespace entry.
+    # Numeric helper cleanup is allowed only while this DIRECT child is known
+    # unreaped; consuming a wait result clears ownership before stop handlers.
+    failure = None
+    with hold_shutdown_signals():
+        if process is not None:
+            try:
+                signal.pidfd_send_signal(process, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError as error:
+                failure = error
+        if helper is not None and helper["pid"] is not None:
+            try:
+                os.kill(helper["pid"], signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError as error:
+                failure = error
+            wait_status = wait_proc_helper(helper, PROC_REAP_TIMEOUT_SECS)
+            observe_worker_exit(status, wait_status)
+        if failure is not None:
+            raise failure
+
+
+def verify_proc_pin_sources(pid, anchor_pid, root_fd, mount_fd, pid_fd):
+    """Cross-bind worker handles to the trusted, unreaped outer anchor.
+
+    The outer anchor is the supervisor's direct child, still blocked on PID1.
+    Its active PID namespace is core, but PID_for_children is worker. No worker
+    binary can change either process's root/namespaces before go. Comparing
+    pinned kernel inode identities also rejects accidentally entering core.
+    """
+    fds = []
+    try:
+        lifetime = os.pidfd_open(anchor_pid, 0)
+        fds.append(lifetime)
+        identity = start_time(anchor_pid)
+        expected = []
+        for suffix in ("root", "ns/mnt", "ns/user", "ns/pid_for_children"):
+            flags = os.O_DIRECTORY if suffix == "root" else 0
+            fd = os.open(f"/proc/{anchor_pid}/{suffix}", os.O_RDONLY | os.O_CLOEXEC | flags)
+            fds.append(fd)
+            expected.append(fd)
+        user = os.open(f"/proc/{pid}/ns/user", os.O_RDONLY | os.O_CLOEXEC)
+        fds.append(user)
+        core = []
+        for suffix in ("root", "ns/mnt", "ns/user", "ns/pid"):
+            flags = os.O_DIRECTORY if suffix == "root" else 0
+            fd = os.open(f"/proc/self/{suffix}", os.O_RDONLY | os.O_CLOEXEC | flags)
+            fds.append(fd)
+            core.append(fd)
+        def inode(fd):
+            info = os.fstat(fd)
+            return info.st_dev, info.st_ino
+        for actual, trusted, initial in zip((root_fd, mount_fd, user, pid_fd), expected, core):
+            if inode(actual) != inode(trusted) or inode(actual) == inode(initial):
+                raise RuntimeError("worker proc handles do not match isolated trusted anchor")
+        if start_time(anchor_pid) != identity or select.select([lifetime], [], [], 0)[0]:
+            raise RuntimeError("trusted outer anchor identity changed during proc pinning")
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
+
+def release_worker_process(ownership, kill=True):
+    # A numeric announcement/lifetime pin is NOT signal authority. Only the
+    # completed anchor/root/namespace binding grants ownership of this PID1.
+    with hold_shutdown_signals():
+        fd = ownership["pidfd"]
+        if fd is None:
+            return
+        try:
+            if kill and ownership["verified"]:
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        finally:
+            ownership["pidfd"] = None
+            os.close(fd)
+
+
+def prepare_worker_proc(pid, status, anchor_pid, ownership=None):
+    """Mount a fresh PID-private proc before cloning worker-owned mounts.
+
+    A user-owned mount namespace cannot mount proc with no already-visible
+    proc (mount_too_revealing). Pivot removed the core tree, so the trusted
+    parent must create a NEW proc superblock associated with the worker PID
+    namespace. The short-lived core helper exits before PID1 is released;
+    neither its credentials nor its pinned namespace/root FDs survive to any
+    worker executable. No fallback binds the core proc or weakens restrictions.
+    """
+    worker_stage(status, "trusted-private-proc")
+    fds = []
+    private_owner = ownership is None
+    if private_owner:
+        ownership = {"pidfd": None, "verified": False}
+    process = None
+    helper = None
+    try:
+        # The init PID is supplied by the trusted anchor while it waits for go.
+        # Pin its lifetime and recheck start time around all /proc opens: if it
+        # dies/reuses the numeric PID, no helper may join mismatched handles.
+        with hold_shutdown_signals():
+            process = os.pidfd_open(pid, 0)
+            ownership["pidfd"] = process
+        identity = start_time(pid)
+        for path, flags in ((f"/proc/{pid}/root", os.O_DIRECTORY),
+                            (f"/proc/{pid}/ns/mnt", 0), (f"/proc/{pid}/ns/pid", 0)):
+            fds.append(os.open(path, os.O_RDONLY | os.O_CLOEXEC | flags))
+        verify_proc_pin_sources(pid, anchor_pid, *fds)
+        if start_time(pid) != identity or select.select([process], [], [], 0)[0]:
+            raise RuntimeError("worker identity changed during private proc setup")
+        ownership["start_time"] = identity
+        ownership["verified"] = True  # Candidate handles are now identity-bound, not merely live.
+        helper = {"pid": None, "wait_status": None}
+        with hold_shutdown_signals() as previous:
+            child = os.fork()
+            if child == 0:
+                try:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+                    run_private_proc_helper(*fds, status)
+                except BaseException as error:
+                    worker_error(status, error)
+                os._exit(1)
+            helper["pid"] = child  # Published before a pending stop handler can run.
+        wait_status = wait_proc_helper(helper, PROC_SETUP_TIMEOUT_SECS)
+        if os.waitstatus_to_exitcode(wait_status):
+            observe_worker_exit(status, wait_status)
+            raise RuntimeError("trusted private proc helper failed")
+    except BaseException as error:
+        if status[0] != ord("e"):
+            worker_error(status, error)
+        abort_proc_setup(helper, process if ownership["verified"] else None, status)
+        raise
+    finally:
+        for fd in fds:
+            os.close(fd)
+        if private_owner:
+            release_worker_process(ownership, kill=False)
+
+
+
+def pin_worker_network(pid, anchor_pid, ownership):
+    """Verify NETWORK and USER handles, never let slirp reopen a numeric PID.
+
+    Proc/root/PID binding has completed while PID1 remains blocked on go. The
+    returned namespace FDs retain that identity even if the numeric PID dies or
+    is reused after verification. They match the trusted unreaped outer anchor
+    and must differ from core; NET's kernel owner must be the pinned USER.
+    """
+    if not ownership["verified"] or ownership["pidfd"] is None:
+        raise RuntimeError("network configuration requires verified worker ownership")
+    fds = []
+    kept = set()
+    try:
+        process = ownership["pidfd"]
+        identity = ownership["start_time"]
+        if start_time(pid) != identity or select.select([process], [], [], 0)[0]:
+            raise RuntimeError("worker identity changed before network pinning")
+        anchor = os.pidfd_open(anchor_pid, 0)
+        fds.append(anchor)
+        anchor_start = start_time(anchor_pid)
+        def opened(path):
+            fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+            fds.append(fd)
+            return fd
+        net, user = (opened(f"/proc/{pid}/ns/{name}") for name in ("net", "user"))
+        expected_net, expected_user = (opened(f"/proc/{anchor_pid}/ns/{name}") for name in ("net", "user"))
+        core_net, core_user = (opened(f"/proc/self/ns/{name}") for name in ("net", "user"))
+        owner = fcntl.ioctl(net, 0xb701)  # NS_GET_USERNS identifies the pinned NET's owner.
+        fds.append(owner)
+        def inode(fd):
+            info = os.fstat(fd)
+            return info.st_dev, info.st_ino
+        if (inode(net) != inode(expected_net) or inode(net) == inode(core_net)
+                or inode(user) != inode(expected_user) or inode(user) == inode(core_user)
+                or inode(owner) != inode(user)):
+            raise RuntimeError("worker network handles do not match isolated trusted anchor")
+        if (start_time(pid) != identity or start_time(anchor_pid) != anchor_start
+                or select.select([process, anchor], [], [], 0)[0]):
+            raise RuntimeError("worker or anchor identity changed during network pinning")
+        kept.update((net, user))
+        return net, user
+    finally:
+        for fd in fds:
+            if fd not in kept:
+                os.close(fd)
+
+
+def stop_worker_slirp(control):
+    # Mask supervisor stops across Popen's own poll/reap + ownership release.
+    with hold_shutdown_signals():
+        process = control["process"]
+        if process is None:
+            return
+        failed = False
+        escalate = False
+        reaped = False
+        try:
+            process.terminate()
+        except BaseException:
+            failed = escalate = True
+        if not escalate:
+            try:
+                process.wait(timeout=10)
+                reaped = True
+            except subprocess.TimeoutExpired:
+                escalate = True
+            except BaseException:
+                failed = escalate = True
+        if escalate:
+            try:
+                process.kill()
+            except BaseException:
+                failed = True
+            try:
+                process.wait(timeout=PROC_REAP_TIMEOUT_SECS)
+                reaped = True
+            except BaseException:
+                failed = True
+        if reaped:
+            control["process"] = None
+        if failed:
+            raise RuntimeError("isolation network cleanup failed") from None
+
+
+def configure_worker_network(pid, anchor_pid, ownership, control, status):
+    worker_stage(status, "wait-network")
+    fds = []
+    try:
+        with hold_shutdown_signals():
+            net, user = pin_worker_network(pid, anchor_pid, ownership)
+            fds.extend((net, user))
+            ready_r, ready_w = os.pipe()
+            fds.extend((ready_r, ready_w))
+        # v1.2.1 main.c: path mode + supplied USER path skip BOTH numeric PID
+        # namespace reopens. /proc/self/fd resolves inherited CLOEXEC exceptions,
+        # not an agent-controlled pathname or a new /proc/<candidate-PID> lookup.
+        with hold_shutdown_signals() as previous:
+            control["process"] = subprocess.Popen(
+                ["/usr/bin/slirp4netns", "--configure", "--disable-host-loopback",
+                 "--netns-type=path", f"--userns-path=/proc/self/fd/{user}",
+                 "--ready-fd", str(ready_w), f"/proc/self/fd/{net}", "tap0"],
+                pass_fds=(net, user, ready_w),
+                preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK, previous))
+        with hold_shutdown_signals():
+            os.close(ready_w)
+            fds.remove(ready_w)
+        read_exact(ready_r, 1)
+    except BaseException as error:
+        worker_error(status, error)
+        stop_worker_slirp(control)
+        raise
+    finally:
+        with hold_shutdown_signals():
+            for fd in fds:
+                os.close(fd)
+
+
+def isolate_worker_mounts():
+    # This final clone is owned by the worker userns. Kernel inheritance locks
+    # NODEV/NOSUID/RO on the staged overlay/shares and the new private proc.
+    if (os.getpid() != 1 or os.readlink("/proc/self/ns/pid") != os.readlink("/proc/1/ns/pid")
+            or os.readlink("/proc/self/ns/user") != os.readlink("/proc/1/ns/user")):
+        raise RuntimeError("private proc does not refer to the worker PID1 namespace")
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.unshare(CLONE_NEWNS):
+        raise OSError(ctypes.get_errno(), "required worker-owned mount namespace unavailable")
+
+
+def read_exact(fd, count, timeout=120):
+    data = b""
+    deadline = time.monotonic() + timeout
+    while len(data) < count:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+            raise RuntimeError("isolation setup timed out")
+        chunk = os.read(fd, count - len(data))
+        if not chunk:
+            raise RuntimeError("isolation setup process exited")
+        data += chunk
+    return data
+
+
+def anchor(uid, gid, ready_w, go_r, status):
+    # /dev/tty is safe only with no inherited core controlling terminal.
+    worker_stage(status, "detach-session")
+    os.setsid()
+    worker_stage(status, "private-stdio")
+    private_stdio()
+    worker_stage(status, "close-inherited-fds")
+    close_fds_except({0, 1, 2, ready_w, go_r})
+    worker_stage(status, "read-pending")
+    try:
+        with open(PENDING) as fh:
+            pkgs = [p for p in fh.read().split() if PKG_NAME.match(p)]
+    except FileNotFoundError:
+        pkgs = []
+    worker_stage(status, "pivot-root")
+    pivot_worker_root()
+    worker_stage(status, "drop-groups")
+    os.setgroups([])
+    worker_stage(status, "drop-gid")
+    os.setgid(gid)
+    worker_stage(status, "drop-uid")
+    os.setuid(uid)
+    worker_stage(status, "create-namespaces")
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.unshare(WORKER_NS_FLAGS) != 0:
+        raise OSError(ctypes.get_errno(), "required namespace creation failed")
+    worker_stage(status, "wait-id-map")
+    os.write(ready_w, b"x")
+    read_exact(go_r, 1)
+    worker_stage(status, "fork-pid1")
+    pid = os.fork()
+    if pid:
+        os.write(ready_w, struct.pack("!I", pid))
+        os.close(ready_w)
+        os.close(go_r)
+        _, child_status = os.waitpid(pid, 0)
+        observe_worker_exit(status, child_status)
+        os._exit(os.waitstatus_to_exitcode(child_status) & 255)
+    os.close(ready_w)
+    worker_stage(status, "wait-network")
+    read_exact(go_r, 1)
+    os.close(go_r)
+    # The parent has mounted a new worker-PID proc and reaped its trusted
+    # helper. Only now clone core-owned mounts into the worker userns.
+    worker_stage(status, "private-mounts")
+    isolate_worker_mounts()
+    os.chdir("/")
+    # No package hook may inherit a ready/control pipe, terminal or outer root
+    # handle. Readiness uses anonymous shared memory, not /proc/1/fd entries.
+    worker_stage(status, "close-worker-fds")
+    close_fds_except({0, 1, 2})
+    os.environ["HOME"] = "/root"
+    worker_stage(status, "executable-sanity")
+    freeze_worker_diagnostic(status)
+    if subprocess.run(["/bin/true"]).returncode:
+        status[0] = ord("b")
+        os._exit(13)
+    ok = reinstall_pending(pkgs)
+    status[0] = ord("x" if ok else "f")
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
+    while True:
+        try:
+            os.waitpid(-1, 0)
+        except ChildProcessError:
+            time.sleep(0.1)
+
+
+def start_time(pid):
+    with open(f"/proc/{pid}/stat") as fh:
+        return int(fh.read().rsplit(")", 1)[1].split()[19])
 
 
 def anchor_alive():
-    """True when a published anchor is still running.
+    try:
+        with open(PID_FILE) as fh:
+            record = json.load(fh)
+        pid = record["pid"]
+        return (record["version"] == 1 and record["root"] == MERGED
+                and start_time(pid) == record["start_time"]
+                and all(os.readlink(f"/proc/{pid}/ns/{kind}")
+                        != os.readlink(f"/proc/self/ns/{kind}")
+                        for kind in ("user", "mnt", "pid", "net")))
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
 
-    The pid file sits on the rootfs and survives a VM kill, while guest pids
-    restart from 1 -- so identity must be confirmed, not assumed from liveness.
-    """
+
+def publish_manifest(pid):
+    record = {"version": 1, "pid": pid, "start_time": start_time(pid), "root": MERGED}
+    fd, tmp = tempfile.mkstemp(prefix=".saturn-agent-ns-", dir=os.path.dirname(PID_FILE))
     try:
-        pid = int(open(PID_FILE).read().strip())
-    except (OSError, ValueError):
-        return False
-    try:
-        with open(f"/proc/{pid}/cmdline", "rb") as fh:
-            return b"agent-ns" in fh.read()
-    except OSError:
-        return False
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            json.dump(record, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, PID_FILE)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+
+def cleanup_worker_domain(go_w, ready_r, init_process, outer_anchor, slirp, readiness, setup=None):
+    # Nested cleanup helpers must not deliver a pending stop mid-transaction.
+    with hold_shutdown_signals():
+        failed = False
+        actions = (drop_pid_file,
+                   lambda: os.close(go_w) if go_w is not None else None,
+                   lambda: os.close(ready_r) if ready_r is not None else None,
+                   lambda: release_worker_process(init_process),
+                   lambda: abort_proc_setup(outer_anchor, None, readiness),
+                   lambda: stop_worker_slirp(slirp),
+                   lambda: readiness.close() if readiness is not None else None)
+        if setup is not None:
+            # Partial setup retains the parent-only ends and the lifetime lock.
+            # Each is attempted even if a preceding domain cleanup action failed.
+            actions += tuple(lambda key=key: os.close(setup[key]) if setup[key] is not None else None
+                             for key in ("ready_w", "go_r", "lock"))
+        for action in actions:
+            try:
+                action()
+            except BaseException:
+                failed = True
+        if failed:
+            raise RuntimeError("isolation cleanup failed") from None
 
 
 def main():
-    # Before any fork: the runtime's secrets must not reach the anchor, whose
-    # apt children run as the agent and expose their environ to it.
     reexec_scrubbed()
-
-    # A second instance would rmtree the live lowerdir and mount a second
-    # overlay on the same upper/work pair, which overlayfs does not support.
+    log_core_credentials()
+    lock = os.open("/run/saturn-agent-ns.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     if anchor_alive():
-        log("an anchor is already running")
-        return 0
-    try:
-        os.unlink(PID_FILE)
-    except OSError:
-        pass
-
+        raise RuntimeError("an anchor is already running")
+    drop_pid_file()
     uid, gid = agent_ids()
-    # Root-owned and agent-unwritable: root chowns and opens names inside it, so
-    # an agent able to write here could swap one for a symlink and redirect
-    # those operations onto /data/state.
+    if uid in (0, os.getuid()) or gid in (0, os.getgid()) or not shutil.which("slirp4netns"):
+        raise RuntimeError("isolation requires a non-core agent UID/GID and slirp4netns")
+    ensure_core_tun()
     os.makedirs(ROOT, exist_ok=True)
     if not os.path.isdir(ROOT) or os.path.islink(ROOT):
-        log(f"{ROOT} is not a directory")
-        return 1
-    # lchown like the children below: symmetric no-follow, so this stays correct
-    # even if /data ever stops being root-owned.
+        raise RuntimeError("unsafe agentroot")
     os.lchown(ROOT, 0, 0)
     os.chmod(ROOT, 0o755)
     sanitize_root()
+    require_overlay_backing()
     if reinstall_exhausted():
-        log(f"giving up on reinstall after {MAX_REINSTALL_ATTEMPTS} attempts")
         drop_pending()
-    # Probed before the copy, not after: an unusable host must not pay for it.
-    if not userns_available(uid, gid):
-        return 0
-    if not build_base(uid, gid):
-        return 0
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.unshare(CLONE_NEWNS):
+        raise OSError(ctypes.get_errno(), "required core-owned staging mount namespace unavailable")
+    mount("--make-rprivate", "/")
+    if not userns_available(uid, gid) or not build_base(uid, gid):
+        return 1
     for d in (UPPER, WORK, MERGED):
         os.makedirs(d, exist_ok=True)
-        # lchown, not chown -R: these live under a root-owned dir now, but the
-        # no-follow form keeps the guarantee local rather than inherited.
         os.lchown(d, uid, gid)
-
-    ready_r, ready_w = os.pipe()
-    go_r, go_w = os.pipe()
-    up_r, up_w = os.pipe()
-    pid = os.fork()
-    if pid == 0:
-        os.close(ready_r)
-        os.close(go_w)
-        os.close(up_r)
-        anchor(uid, gid, ready_w, go_r, up_w)
-        os._exit(0)
-    os.close(ready_w)
-    os.close(go_r)
-    os.close(up_w)
-    if not os.read(ready_r, 1):
-        log("anchor died before unsharing")
-        return 1
-
-    # Written by the parent while it still holds CAP_SETUID in the parent
-    # namespace -- the anchor itself lost that the moment it unshared.
-    # `allow`, not `deny`: deny is only required of an unprivileged map writer,
-    # and it makes nsenter's unconditional setgroups(0) fail on newer util-linux.
-    # Safe because real root writes the map and kgid 0 is never mapped.
-    with open(f"/proc/{pid}/setgroups", "w") as fh:
-        fh.write("allow")
-    for kind, own in (("uid_map", uid), ("gid_map", gid)):
-        with open(f"/proc/{pid}/{kind}", "w") as fh:
-            fh.write(f"0 {own} 1\n1 {SUB_FIRST} {SUB_COUNT}\n")
-    os.write(go_w, b"x")
-    os.close(go_w)
-
-    # The pid file is the readiness signal: publishing it before the anchor's
-    # mounts land would let a command join a namespace with no overlay root.
-    status = os.read(up_r, 1)
-    if not status:
-        log("anchor died before its mounts came up")
-        return 1
-    if status == b"b":
-        # Discarded root-side, then rebuilt by the supervisor's next attempt;
-        # the base is intact, so only the agent's own layer is lost.
-        for path in (UPPER, WORK):
-            shutil.rmtree(path, ignore_errors=True)
-        os.waitpid(pid, 0)
-        return 1
-    # Bookkeeping stays root-side, on a directory the agent cannot write.
-    if status == b"f":
-        note_reinstall_failure()
-    else:
-        drop_pending()
-    # Written via rename so the runtime never reads a half-written pid.
-    tmp = f"{PID_FILE}.new"
-    with open(tmp, "w") as fh:
-        fh.write(str(pid))
-    os.replace(tmp, PID_FILE)
-    log(f"anchor pid {pid}")
-    os.waitpid(pid, 0)
-    drop_pid_file()
-    # Non-zero so the supervisor restarts: reaching here means a published
-    # anchor died, unlike the clean exits that mean we declined to start one.
-    log("anchor exited")
-    return 1
+    worker_mounts(uid, gid)
+    # Every handler-visible owner exists before registration. No domain
+    # resource is acquired outside the guarded transaction below.
+    ready_r = go_w = readiness = None
+    outer_anchor = {"pid": None, "wait_status": None}
+    setup = {"ready_w": None, "go_r": None, "lock": lock}
+    slirp = {"process": None}
+    init_pid = None
+    init_process = {"pidfd": None, "verified": False}
+    shutdown = {"committed": False}
+    def stop(*_):
+        # First stop unwinds promptly; later stops cannot interrupt shutdown entry.
+        if not shutdown["committed"]:
+            shutdown["committed"] = True
+            raise RuntimeError("anchor supervisor stopped")
+    try:
+        with hold_shutdown_signals():
+            signal.signal(signal.SIGTERM, stop)
+            signal.signal(signal.SIGINT, stop)
+        with hold_shutdown_signals() as previous:
+            ready_r, setup["ready_w"] = os.pipe()
+            setup["go_r"], go_w = os.pipe()
+            readiness = mmap.mmap(-1, STATUS_SIZE)
+            pid = os.fork()
+            if pid == 0:
+                # A child must not inherit the supervisor's ownership handler
+                # or signal mask. It never enters the parent's finalizer.
+                try:
+                    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                    signal.signal(signal.SIGINT, signal.SIG_DFL)
+                    signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+                    os.close(lock)
+                    os.close(ready_r)
+                    os.close(go_w)
+                    run_anchor_child(uid, gid, setup["ready_w"], setup["go_r"], readiness)
+                except BaseException as error:
+                    worker_error(readiness, error)
+                os._exit(1)
+            # No stop may unwind between fork and this DIRECT-child publication.
+            outer_anchor["pid"] = pid
+            os.close(setup["ready_w"])
+            setup["ready_w"] = None
+            os.close(setup["go_r"])
+            setup["go_r"] = None
+        read_exact(ready_r, 1)
+        with open(f"/proc/{pid}/setgroups", "w") as fh:
+            fh.write("allow")
+        for kind, own in (("uid_map", uid), ("gid_map", gid)):
+            with open(f"/proc/{pid}/{kind}", "w") as fh:
+                fh.write(f"0 {own} 1\n1 {SUB_FIRST} {SUB_COUNT}\n")
+        os.write(go_w, b"x")
+        init_pid = struct.unpack("!I", read_exact(ready_r, 4))[0]
+        prepare_worker_proc(init_pid, readiness, pid, init_process)
+        configure_worker_network(init_pid, pid, init_process, slirp, readiness)
+        log_worker_security(init_pid)
+        os.write(go_w, b"x")
+        with hold_shutdown_signals():
+            os.close(go_w)
+            go_w = None
+        status = wait_ready(readiness, pid, APT_TIMEOUT_SECS * 2 + 120)
+        if status == b"b":
+            wait_proc_helper(outer_anchor, PROC_REAP_TIMEOUT_SECS)
+            pid = None
+            init_pid = None
+            # The staging namespace now owns these mounts; release the entire
+            # tree before discarding a corrupt layer underneath overlayfs.
+            subprocess.run(["/usr/bin/umount", "--recursive", MERGED], check=True)
+            for path in (UPPER, WORK):
+                shutil.rmtree(path)
+            shutdown["committed"] = True
+            return 1
+        if status == b"f":
+            note_reinstall_failure()
+        else:
+            drop_pending()
+        publish_manifest(init_pid)
+        log("isolated agent domain ready")
+        while True:
+            wait_status = reap_owned_child(outer_anchor, os.WNOHANG)
+            if wait_status is not None:
+                pid = None
+                init_pid = None
+                shutdown["committed"] = True
+                return 1
+            if slirp["process"].poll() is not None:
+                shutdown["committed"] = True
+                return 1
+            time.sleep(0.2)
+    except BaseException as error:
+        shutdown["committed"] = True
+        if isinstance(error, Exception):
+            diagnostic = worker_diagnostic(readiness) if readiness is not None else "stage=supervisor-setup errno=0 exit=-1"
+            raise RuntimeError("isolation startup failed; " + diagnostic) from None
+        raise
+    finally:
+        cleanup_worker_domain(go_w, ready_r, init_process, outer_anchor, slirp, readiness, setup)
 
 
 def drop_pid_file():
     try:
         os.unlink(PID_FILE)
-    except OSError:
+    except FileNotFoundError:
         pass
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception as error:
+        log(str(error))
+        sys.exit(1)

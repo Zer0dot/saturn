@@ -1,11 +1,4 @@
-//! The two mandatory Saturn boot secrets, generated once and persisted on the
-//! host outside the guest-visible `/data` mount.
-//!
-//! Saturn refuses to boot without `SATURN_SESSION__SECRET` (HMAC session cookie)
-//! and `SATURN_CREDENTIALS__KEY` (ChaCha20-Poly1305 credential encryption), each
-//! ≥32 bytes. The launcher mints both on first run so the user never sees a
-//! secret prompt, and persists them `0600` so sessions and stored credentials
-//! survive a restart.
+//! Independent boot/operator secrets persisted outside guest-visible mounts.
 
 use std::fs;
 use std::path::Path;
@@ -14,21 +7,23 @@ use anyhow::{Context, Result};
 
 const SESSION_KEY: &str = "SATURN_SESSION__SECRET";
 const CREDENTIALS_KEY: &str = "SATURN_CREDENTIALS__KEY";
+const OPERATOR_KEY: &str = "SATURN_SELFHOST__OPERATOR_TOKEN";
 
-/// A resolved secret pair, ready to inject into the guest environment.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Secrets delivered through the protected guest boot carrier.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Secrets {
     pub session_secret: String,
     pub credentials_key: String,
+    pub operator_token: String,
 }
 
 impl Secrets {
-    /// Generate a fresh pair: two independent 32-byte CSPRNG values, hex-encoded
-    /// (64 chars — comfortably over Saturn's 32-byte floor).
+    /// Independent 32-byte CSPRNG draws, hex-encoded.
     pub fn generate() -> Result<Secrets> {
         Ok(Secrets {
             session_secret: random_hex32()?,
             credentials_key: random_hex32()?,
+            operator_token: random_hex32()?,
         })
     }
 
@@ -37,7 +32,12 @@ impl Secrets {
     /// so cookies and encrypted credentials keep validating across restarts.
     pub fn ensure(path: &Path) -> Result<Secrets> {
         if path.exists() {
-            return Self::load(path);
+            let mut secrets = Self::load(path)?;
+            if secrets.operator_token.is_empty() {
+                secrets.operator_token = random_hex32()?;
+                secrets.persist(path)?;
+            }
+            return Ok(secrets);
         }
         let secrets = Self::generate()?;
         secrets.persist(path)?;
@@ -50,6 +50,7 @@ impl Secrets {
             .with_context(|| format!("reading secrets file {}", path.display()))?;
         let mut session = None;
         let mut creds = None;
+        let mut operator = None;
         for line in body.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -58,6 +59,7 @@ impl Secrets {
             match line.split_once('=') {
                 Some((SESSION_KEY, v)) => session = Some(v.to_string()),
                 Some((CREDENTIALS_KEY, v)) => creds = Some(v.to_string()),
+                Some((OPERATOR_KEY, v)) => operator = Some(v.to_string()),
                 _ => {}
             }
         }
@@ -66,6 +68,11 @@ impl Secrets {
                 .with_context(|| format!("{SESSION_KEY} missing from {}", path.display()))?,
             credentials_key: creds
                 .with_context(|| format!("{CREDENTIALS_KEY} missing from {}", path.display()))?,
+            operator_token: match operator {
+                Some(v) if v.len() >= 32 && v.bytes().all(|b| b.is_ascii_hexdigit()) => v,
+                Some(_) => anyhow::bail!("invalid operator token in {}", path.display()),
+                None => String::new(),
+            },
         })
     }
 
@@ -79,18 +86,25 @@ impl Secrets {
             set_mode(parent, 0o700)?;
         }
         let body = format!(
-            "{SESSION_KEY}={}\n{CREDENTIALS_KEY}={}\n",
-            self.session_secret, self.credentials_key
+            "{SESSION_KEY}={}\n{CREDENTIALS_KEY}={}\n{OPERATOR_KEY}={}\n",
+            self.session_secret, self.credentials_key, self.operator_token
         );
         write_private(path, body.as_bytes())
     }
 
     /// As `KEY=value` env pairs for guest injection.
-    pub fn as_env(&self) -> [(&'static str, &str); 2] {
+    pub fn as_env(&self) -> [(&'static str, &str); 3] {
         [
             (SESSION_KEY, self.session_secret.as_str()),
             (CREDENTIALS_KEY, self.credentials_key.as_str()),
+            (OPERATOR_KEY, self.operator_token.as_str()),
         ]
+    }
+}
+
+impl std::fmt::Debug for Secrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secrets([redacted])")
     }
 }
 
@@ -119,7 +133,7 @@ fn set_mode(_path: &Path, _mode: u32) -> Result<()> {
 /// `0600` *at creation* (not chmod-after, which leaves a umask-readable gap),
 /// write, then atomically rename over the target.
 #[cfg(unix)]
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::fs::OpenOptions;
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
@@ -140,7 +154,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     fs::write(path, bytes).with_context(|| format!("writing secrets file {}", path.display()))
 }
 
@@ -166,6 +180,10 @@ mod tests {
         assert!(s.session_secret.chars().all(|c| c.is_ascii_hexdigit()));
         // Independent draws — a generator that reused one buffer would tie them.
         assert_ne!(s.session_secret, s.credentials_key);
+        assert_ne!(s.operator_token, s.session_secret);
+        assert_ne!(s.operator_token, s.credentials_key);
+        assert_eq!(s.operator_token.len(), 64);
+        assert!(!format!("{s:?}").contains(&s.operator_token));
     }
 
     #[test]
@@ -210,6 +228,25 @@ mod tests {
             !path.with_extension("env.tmp").exists(),
             "temp must not linger"
         );
+    }
+
+    #[test]
+    fn legacy_secrets_gain_a_durable_independent_operator_token() {
+        let path = scratch().join("legacy.env");
+        fs::write(
+            &path,
+            format!(
+                "{SESSION_KEY}={}\n{CREDENTIALS_KEY}={}\n",
+                "a".repeat(64),
+                "b".repeat(64)
+            ),
+        )
+        .unwrap();
+        let first = Secrets::ensure(&path).unwrap();
+        assert_eq!(first.session_secret, "a".repeat(64));
+        assert_eq!(first.credentials_key, "b".repeat(64));
+        assert_eq!(Secrets::ensure(&path).unwrap(), first);
+        assert_eq!(first.operator_token.len(), 64);
     }
 
     #[test]

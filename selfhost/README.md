@@ -51,6 +51,10 @@ in the app's settings takes precedence until cleared there.
 
 ### Networking & isolation
 
+See [the enforced core/agent boundary](ISOLATION.md) for mandatory worker
+namespaces, immutable guest source, browser authority and constrained app
+previews. The host/guest network described below is an additional boundary.
+
 The guest runs on a real virtio-net device backed by host-side **passt**, not
 libkrun's default TSI. This matters: under TSI the guest has no TCP stack, so a
 guest `connect()` runs as a **host** connect with the address unchanged — guest
@@ -81,9 +85,12 @@ bound too, so `http://localhost:<port>` keeps working on this host either way:
 saturn up --bind 0.0.0.0        # or your interface IP; env: SATURN_BIND
 ```
 
-Then open `http://<that address>:<port>` from the other machine. **Saturn has
-no authentication** — anyone who can reach `bind:port` can use it, so only bind
-off loopback on a network you already trust (e.g. a Tailscale tailnet).
+Then open `http://<that address>:<port>` from the other machine and authorize
+that exact browser origin using the operator bootstrap capability from the
+trusted host. Name login alone does not grant administration. See
+[human-browser authorization and the isolation contract](ISOLATION.md).
+Use an encrypted/trusted network (e.g. a Tailscale tailnet); plain HTTP by itself
+does not protect the capability or session on the wire.
 
 ChatGPT (Codex) sign-in from that other machine: OpenAI redirects the consent
 tab to `localhost:1455`, which is the *browser's* machine, so the tab shows a

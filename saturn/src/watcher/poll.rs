@@ -279,19 +279,24 @@ pub(super) async fn run_watcher_poll(ctx: PollContext<'_>, watcher: Integration)
         .await;
         return;
     }
-    let agent_ns = crate::tools::agent_ns::from_bash_config(&config.tools.bash);
-    let result = run_oneshot(OneshotOpts {
-        command: &cfg.poll_command,
-        timeout: remaining,
-        working_dir: workspace_dir.as_deref(),
-        sandbox,
-        run_as_user: config.tools.bash.user.as_deref(),
-        agent_ns: agent_ns.as_ref(),
-        user_path_additions: &config.tools.bash.user_path_additions,
-        extra_env: &extra_env,
-        stdin: None,
-    })
-    .await;
+    let agent_ns = crate::tools::agent_ns::try_from_bash_config(&config.tools.bash);
+    let result = match agent_ns {
+        Ok(ref agent_ns) => {
+            run_oneshot(OneshotOpts {
+                command: &cfg.poll_command,
+                timeout: remaining,
+                working_dir: workspace_dir.as_deref(),
+                sandbox,
+                run_as_user: config.tools.bash.user.as_deref(),
+                agent_ns: agent_ns.as_ref(),
+                user_path_additions: &config.tools.bash.user_path_additions,
+                extra_env: &extra_env,
+                stdin: None,
+            })
+            .await
+        }
+        Err(error) => Err(crate::tools::oneshot::OneshotError::Setup(error)),
+    };
     let elapsed = started.elapsed();
 
     match result {
@@ -554,19 +559,24 @@ async fn run_http_poll(
         ("WATCHER_NAME", watcher.title.as_str()),
         ("WATCHER_ID", watcher.id.as_str()),
     ];
-    let agent_ns = crate::tools::agent_ns::from_bash_config(&config.tools.bash);
-    let pp = run_oneshot(OneshotOpts {
-        command: &hp.post_process,
-        timeout,
-        working_dir: workspace_dir,
-        sandbox,
-        run_as_user: config.tools.bash.user.as_deref(),
-        agent_ns: agent_ns.as_ref(),
-        user_path_additions: &config.tools.bash.user_path_additions,
-        extra_env: &extra_env,
-        stdin: Some(resp_body.as_bytes()),
-    })
-    .await;
+    let agent_ns = crate::tools::agent_ns::try_from_bash_config(&config.tools.bash);
+    let pp = match agent_ns {
+        Ok(ref agent_ns) => {
+            run_oneshot(OneshotOpts {
+                command: &hp.post_process,
+                timeout,
+                working_dir: workspace_dir,
+                sandbox,
+                run_as_user: config.tools.bash.user.as_deref(),
+                agent_ns: agent_ns.as_ref(),
+                user_path_additions: &config.tools.bash.user_path_additions,
+                extra_env: &extra_env,
+                stdin: Some(resp_body.as_bytes()),
+            })
+            .await
+        }
+        Err(error) => Err(crate::tools::oneshot::OneshotError::Setup(error)),
+    };
     let elapsed = started.elapsed();
 
     let pp_out = match pp {

@@ -45,6 +45,9 @@ pub struct Config {
     /// Host `RUST_LOG`, forwarded into the guest so runtime verbosity is
     /// tunable without an image rebuild.
     pub rust_log: Option<String>,
+    /// Existing trusted runtime public URL, carried to the core VM only.
+    /// Canonicalized scheme/authority; absent preserves local HTTP bootstrap.
+    pub external_base_url: Option<String>,
     /// Max agents on the canvas (from `--cap` / `SATURN_CAP`). `Some(0)` =
     /// uncapped; `None` = the image's baked default.
     pub cap: Option<u32>,
@@ -119,6 +122,9 @@ impl Config {
             mem_mib: parse_or("SATURN_MEM_MIB", DEFAULT_MEM_MIB, &get)?,
             mounts,
             rust_log: get("RUST_LOG"),
+            external_base_url: get("SATURN_API__EXTERNAL_BASE_URL")
+                .map(|raw| canonical_external_base_url(&raw))
+                .transpose()?,
             cap: match get("SATURN_CAP") {
                 None => None,
                 Some(raw) => Some(raw.parse().map_err(|e| {
@@ -218,6 +224,9 @@ impl Config {
     /// meaningless for a fixed forward) or 0 cpus/mem (libkrun fails opaquely
     /// downstream). Caught here so the error names the knob, not 20 frames deep.
     fn validate(&self) -> Result<()> {
+        if let Some(raw) = &self.external_base_url {
+            canonical_external_base_url(raw)?;
+        }
         if self.port == 0 {
             anyhow::bail!("port must be 1-65535, got 0 (SATURN_PORT / --port)");
         }
@@ -380,6 +389,39 @@ fn sock_within_cap(preferred: PathBuf, tmp: PathBuf, fallback_name: &str) -> Pat
     tmp.join(fallback_name)
 }
 
+/// Trusted runtime configuration is normalized separately from strict browser
+/// Origin headers. Match existing public-URL trimming and root-slash semantics;
+/// reject credential-bearing URLs without echoing them in an error or log.
+fn canonical_external_base_url(raw: &str) -> Result<String> {
+    const ERROR: &str = "SATURN_API__EXTERNAL_BASE_URL must be an HTTP(S) scheme/host URL without credentials, embedded path, query, or fragment";
+    anyhow::ensure!(!raw.bytes().any(|byte| byte.is_ascii_control()), ERROR);
+    let raw = raw.trim().trim_end_matches('/');
+    let (_, authority) = raw
+        .split_once("://")
+        .ok_or_else(|| anyhow::anyhow!(ERROR))?;
+    anyhow::ensure!(!authority.contains(['/', '\\']), ERROR);
+    let url = reqwest::Url::parse(raw).map_err(|_| anyhow::anyhow!(ERROR))?;
+    anyhow::ensure!(
+        matches!(url.scheme(), "http" | "https")
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.host_str().is_some()
+            && url.path() == "/"
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        ERROR
+    );
+    let origin = url.origin().ascii_serialization();
+    let authority = origin.split_once("://").map(|(_, host)| host).unwrap_or("");
+    anyhow::ensure!(
+        !authority.is_empty()
+            && authority.bytes().all(|byte| byte.is_ascii_alphanumeric()
+                || matches!(byte, b'.' | b'-' | b':' | b'[' | b']')),
+        ERROR
+    );
+    Ok(origin)
+}
+
 /// Parse a numeric env override, or fall back to `default`. An *present but
 /// unparseable* value is a hard error — silently defaulting a typo'd port would
 /// boot on the wrong port and look like a hang.
@@ -413,6 +455,48 @@ mod tests {
             Some(Path::new("/run/user/1000/saturn-selfhost")),
             |k| map.get(k).cloned(),
         )
+    }
+
+    #[test]
+    fn existing_public_url_is_optional_and_normalized_for_the_core() {
+        assert_eq!(cfg(&[]).unwrap().external_base_url, None);
+        for (raw, expected) in [
+            ("https://saturn.example.com", "https://saturn.example.com"),
+            (
+                "  HTTPS://SATURN.example.com:443/  ",
+                "https://saturn.example.com",
+            ),
+            ("http://localhost:9000/", "http://localhost:9000"),
+            ("https://[::1]:9443", "https://[::1]:9443"),
+        ] {
+            let configured = cfg(&[("SATURN_API__EXTERNAL_BASE_URL", raw)]).unwrap();
+            assert_eq!(configured.external_base_url.as_deref(), Some(expected));
+            assert_eq!(configured.app_url(), "http://localhost:8080");
+        }
+    }
+
+    #[test]
+    fn invalid_public_url_fails_without_echoing_credentials() {
+        for raw in [
+            "",
+            "tenant.test",
+            "ftp://tenant.test",
+            "https://user:secret@tenant.test",
+            "https://tenant.test/path",
+            "https://tenant.test/path/..",
+            "https://tenant.test/.",
+            "https://tenant.test\\path",
+            "https://tenant.test?q=secret",
+            "https://tenant.test#secret",
+            "https://ten\nant.test",
+            "https://tenant_bad.test",
+        ] {
+            let error = cfg(&[("SATURN_API__EXTERNAL_BASE_URL", raw)])
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("SATURN_API__EXTERNAL_BASE_URL"));
+            assert!(!error.contains("secret"));
+        }
     }
 
     #[test]

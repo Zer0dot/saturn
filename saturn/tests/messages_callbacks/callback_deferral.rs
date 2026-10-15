@@ -48,6 +48,7 @@ async fn run_tool(pool: &sqlx::SqlitePool, agent_id: &str, name: &str, args: &Va
         github_config: &config.github,
         credential_key: &credential_key,
         mcp: &mcp,
+        demos: saturn::api::demos::DemoRegistry::default(),
         mcp_namespace_map: &mcp_namespace_map,
         ephemeral_parent_id: None,
         is_skill_scout: false,

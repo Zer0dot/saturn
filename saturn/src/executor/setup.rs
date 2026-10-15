@@ -102,7 +102,8 @@ impl ExecutorContext {
                 .ephemeral_parent_id
                 .as_ref()
                 .and(agent.spawn_callback_id.as_deref());
-            let user_parts = build_user_content(&message, &sender_title, spawn_ask)?;
+            let user_parts =
+                build_user_content(&message, &sender_title, spawn_ask, &self.uploads_dir)?;
             items.push(BatchItem {
                 message,
                 user_parts,
@@ -351,3 +352,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "setup/managed_probe.rs"]
+pub(crate) mod managed_probe;

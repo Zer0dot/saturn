@@ -46,11 +46,14 @@ pub fn http_create_body(name: &str, url: &str) -> serde_json::Value {
 const TEST_SESSION_SECRET: &str =
     "test_secret_test_secret_test_secret_test_secret_test_secret_0000";
 
+pub const TEST_OPERATOR_TOKEN: &str = "test_operator_token_00000000000000000000000000000000";
+pub const TEST_ORIGIN: &str = "http://localhost";
+
 /// Fake credential-encryption secret; tests build their own keyed AppState.
 pub const TEST_CREDENTIAL_KEY: &str =
     "test_cred_key_test_cred_key_test_cred_key_test_cred_key_00000000";
 
-fn test_session_key() -> Key {
+pub fn test_session_key() -> Key {
     saturn::config::derive_session_key(TEST_SESSION_SECRET)
 }
 
@@ -67,6 +70,7 @@ pub fn test_config() -> Config {
     let mut cfg = Config::default();
     cfg.session.secret = Some(TEST_SESSION_SECRET.to_string());
     cfg.credentials.key = Some(TEST_CREDENTIAL_KEY.to_string());
+    cfg.selfhost.operator_token = Some(TEST_OPERATOR_TOKEN.to_string());
     cfg
 }
 
@@ -113,6 +117,9 @@ async fn build_app(
     if cfg.credentials.key.is_none() {
         cfg.credentials.key = Some(TEST_CREDENTIAL_KEY.to_string());
     }
+    if cfg.selfhost.operator_token.is_none() {
+        cfg.selfhost.operator_token = Some(TEST_OPERATOR_TOKEN.to_string());
+    }
     // Keep tests hermetic: a key POST for a discovery-capable provider spawns
     // a background model discovery — never let it reach the real API. Tests
     // that exercise discovery override this with a local mock URL.
@@ -141,6 +148,7 @@ async fn build_app(
         session_key: test_session_key(),
         credential_key: test_credential_key(),
         mcp: McpSupervisor::new(pool.clone(), Default::default()),
+        demos: Default::default(),
         watcher: watcher.clone(),
         dispatcher_control: Arc::new(std::sync::Mutex::new(Default::default())),
         dispatcher_cap: Arc::new(std::sync::atomic::AtomicUsize::new(dispatcher_cap)),
@@ -162,7 +170,23 @@ async fn build_app(
         github_pat_reconcile: saturn::github_reconcile::PatReconcileCache::new(),
         codex_login: saturn::api::auth_codex::CodexLoginState::default(),
     };
-    (router(state.clone()), pool, events_tx, watcher, state)
+    let app = router(state.clone()).layer(axum::middleware::from_fn(synthetic_browser_metadata));
+    (app, pool, events_tx, watcher, state)
+}
+
+async fn synthetic_browser_metadata(
+    mut request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let headers = request.headers_mut();
+    if !headers.contains_key("host")
+        && !headers.contains_key("origin")
+        && !headers.contains_key("sec-fetch-site")
+    {
+        headers.insert("host", "localhost".parse().unwrap());
+        headers.insert("origin", TEST_ORIGIN.parse().unwrap());
+    }
+    next.run(request).await
 }
 
 /// Build the API router backed by an isolated in-memory DB.
@@ -228,6 +252,8 @@ pub fn req(method: Method, uri: &str, cookie: &str) -> Request<Body> {
         .method(method)
         .uri(uri)
         .header("Cookie", cookie)
+        .header("Host", "localhost")
+        .header("Origin", TEST_ORIGIN)
         .body(Body::empty())
         .unwrap()
 }
@@ -243,6 +269,8 @@ pub fn json_req(
         .method(method)
         .uri(uri)
         .header("Cookie", cookie)
+        .header("Host", "localhost")
+        .header("Origin", TEST_ORIGIN)
         .header("Content-Type", "application/json")
         .body(Body::from(body.to_string()))
         .unwrap()
@@ -335,7 +363,11 @@ pub fn mint_signed_session_cookie_raw_value(value: &str) -> String {
     let signed = jar
         .get(SESSION_COOKIE_NAME)
         .expect("expected signed cookie in jar");
-    format!("{SESSION_COOKIE_NAME}={}", signed.value())
+    format!(
+        "{SESSION_COOKIE_NAME}={}; {}",
+        signed.value(),
+        mint_operator_cookie()
+    )
 }
 
 #[cfg(feature = "hosted")]
@@ -343,6 +375,23 @@ fn rand_suffix() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     format!("{:08x}", COUNTER.fetch_add(1, Ordering::Relaxed))
+}
+
+pub fn mint_operator_cookie() -> String {
+    use cookie::{Cookie, CookieJar};
+    use sha2::{Digest, Sha256};
+    let mut jar = CookieJar::new();
+    let value = serde_json::json!({
+        "origin": TEST_ORIGIN,
+        "expires": chrono::Utc::now().timestamp() + 3600,
+        "token_hash": hex::encode(Sha256::digest(TEST_OPERATOR_TOKEN.as_bytes())),
+    });
+    jar.signed_mut(&test_session_key())
+        .add(Cookie::new("saturn_operator", value.to_string()));
+    format!(
+        "saturn_operator={}",
+        jar.get("saturn_operator").unwrap().value()
+    )
 }
 
 /// Log in a user on an existing router; returns the `Cookie` header value
@@ -371,6 +420,28 @@ pub async fn make_test_cookie(app: &Router, display_name: &str) -> Result<String
         .ok_or("no set-cookie header")?
         .to_str()
         .map_err(|e| format!("set-cookie not utf8: {e}"))?;
-    // Up to the first `;`: `<cookie name>=<value>`, whichever auth mode.
-    Ok(set_cookie.split(';').next().unwrap().to_string())
+    let identity = set_cookie.split(';').next().unwrap().to_string();
+    let response = app
+        .clone()
+        .oneshot(json_req(
+            Method::POST,
+            "/api/v1/operator/session",
+            &identity,
+            &serde_json::json!({ "token": TEST_OPERATOR_TOKEN }),
+        ))
+        .await
+        .map_err(|e| e.to_string())?;
+    if response.status() != StatusCode::NO_CONTENT {
+        return Err(format!("operator exchange returned {}", response.status()));
+    }
+    let operator = response
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    Ok(format!("{identity}; {operator}"))
 }

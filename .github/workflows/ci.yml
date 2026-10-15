@@ -17,10 +17,24 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Record the exact tested head
+        working-directory: ${{ github.workspace }}
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          echo "TESTED_HEAD=$EXPECTED_HEAD"
       - uses: dtolnay/rust-toolchain@1.96.0
         with:
           components: rustfmt, clippy
           targets: wasm32-unknown-unknown
+      - name: Test exact-head candidate publication prerequisite
+        run: python3 .github/scripts/candidate-source-gate.py --self-test
+      - name: Install pinned Caddy for effective proxy boundary regression
+        run: bash .github/scripts/install-test-caddy.sh
       - run: cargo fmt --check
       - uses: Swatinem/rust-cache@v2
         with:
@@ -52,9 +66,22 @@ jobs:
         working-directory: /
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Record the exact tested head
+        working-directory: ${{ github.workspace }}
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          echo "TESTED_HEAD=$EXPECTED_HEAD"
       - uses: dtolnay/rust-toolchain@1.96.0
         with:
           components: rustfmt, clippy
+      - name: Install pinned Caddy for actual hosted origin-hop regressions
+        working-directory: ${{ github.workspace }}
+        run: bash .github/scripts/install-test-caddy.sh
       - name: Install pinned RTK for real adapter regressions
         working-directory: ${{ github.workspace }}
         run: sudo bash docker/rtk/install.sh
@@ -65,14 +92,16 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+        id: runtime_default_tests
+      - name: Prepare the disposable Linux isolation prerequisite
+        id: isolation_prerequisite
+        working-directory: ${{ github.workspace }}
+        run: bash .github/scripts/prepare-isolation-runner.sh
       - name: Prove tenant workspace bootstrap with isolated volume
         working-directory: ${{ github.workspace }}
         run: bash docker/tests/workspace-bootstrap-smoke.sh
       - name: Prove real user-namespace command boundary
         run: |
-          if sysctl kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
           trap 'sudo chown -R "$(id -u):$(id -g)" target' EXIT
           sudo env \
             HOME="$HOME" \
@@ -82,10 +111,26 @@ jobs:
             CARGO_PROFILE_DEV_DEBUG="$CARGO_PROFILE_DEV_DEBUG" \
             CARGO_PROFILE_TEST_DEBUG="$CARGO_PROFILE_TEST_DEBUG" \
             SATURN_REQUIRE_USERNS_TEST=1 \
-            cargo test --test target_shell
+            cargo test --test target_shell -- --nocapture
+      - name: Prove packaged kernel boundary and integrated Rust tools
+        if: ${{ !cancelled() && (success() || failure()) && steps.runtime_default_tests.outcome == 'success' && steps.isolation_prerequisite.outcome == 'success' }}
+        working-directory: ${{ github.workspace }}
+        run: |
+          sudo modprobe tun
+          sudo mkdir -p /dev/net
+          if ! test -c /dev/net/tun; then sudo mknod /dev/net/tun c 10 200; fi
+          sudo chmod 0666 /dev/net/tun
+          BINARY=$(cargo test --manifest-path saturn/Cargo.toml --test managed_domain --no-run --message-format=json | jq -r 'select(.reason == "compiler-artifact" and .target.name == "managed_domain") | .executable // empty')
+          test -n "$BINARY"
+          UNIT=$(cargo test --manifest-path saturn/Cargo.toml --lib --no-run --message-format=json | jq -r 'select(.reason == "compiler-artifact" and .target.kind == ["lib"] and .profile.test) | .executable // empty')
+          test -n "$UNIT"
+          SATURN_DOMAIN_TEST_BINARY="$BINARY" SATURN_DOMAIN_UNIT_BINARY="$UNIT" python3 docker/tests/packaging-smoke.py
       # Open-auth (selfhost) feature set.
       - run: cargo clippy --all-targets --no-default-features -- -D warnings
+        id: runtime_open_clippy
+        if: ${{ !cancelled() && (success() || failure()) && steps.runtime_default_tests.outcome == 'success' }}
       - run: cargo test --no-default-features
+        if: ${{ !cancelled() && (success() || failure()) && steps.runtime_default_tests.outcome == 'success' && steps.runtime_open_clippy.outcome == 'success' }}
 
   runtime-macos-workspace:
     name: runtime macOS workspace cleanup
@@ -98,6 +143,16 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: 0
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Record the exact tested head
+        working-directory: ${{ github.workspace }}
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          echo "TESTED_HEAD=$EXPECTED_HEAD"
       - uses: dtolnay/rust-toolchain@1.96.0
       - uses: Swatinem/rust-cache@v2
         with:
@@ -119,6 +174,16 @@ jobs:
         working-directory: harness
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Record the exact tested head
+        working-directory: ${{ github.workspace }}
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          echo "TESTED_HEAD=$EXPECTED_HEAD"
       - uses: dtolnay/rust-toolchain@1.96.0
         with:
           components: rustfmt, clippy
@@ -129,3 +194,69 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+
+  demo-browser:
+    name: constrained preview (real Chromium)
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+    defaults:
+      run:
+        working-directory: saturn
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Record the exact tested head
+        working-directory: ${{ github.workspace }}
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          echo "TESTED_HEAD=$EXPECTED_HEAD"
+      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: saturn
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install pinned browser transport test dependencies
+        run: |
+          npm install --prefix "$RUNNER_TEMP/preview-browser" --no-audit --no-fund playwright@1.64.0
+          "$RUNNER_TEMP/preview-browser/node_modules/.bin/playwright" install --with-deps chromium
+      - name: Compile the browser fixture before measuring startup
+        run: cargo test --no-default-features --lib api::demos::tests::browser_fixture --no-run
+      - name: Prove opaque viewer transport and management origin boundary
+        run: |
+          NODE_PATH="$RUNNER_TEMP/preview-browser/node_modules" node tests/demo_browser.cjs
+
+  isolation-startup:
+    name: isolation startup (disposable Docker)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Record the exact tested head
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          echo "TESTED_HEAD=$EXPECTED_HEAD"
+      - name: Prepare the disposable runner TUN backend
+        run: |
+          sudo modprobe tun
+          sudo mkdir -p /dev/net
+          if ! test -c /dev/net/tun; then sudo mknod /dev/net/tun c 10 200; fi
+          sudo chmod 0666 /dev/net/tun
+      - name: Prepare the disposable Linux isolation prerequisite
+        run: bash .github/scripts/prepare-isolation-runner.sh
+      - name: Prove actual worker startup before heavy source and image cycles
+        run: python3 docker/tests/packaging-smoke.py

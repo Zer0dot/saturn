@@ -12,40 +12,29 @@ pub fn routes() -> Router<AppState> {
 }
 
 async fn serve_file(State(state): State<AppState>, Path(path): Path<String>) -> Response {
-    let upload_dir = &state.config.uploads.dir;
-
-    let canonical_upload_dir = match std::fs::canonicalize(upload_dir) {
-        Ok(p) => p,
-        Err(_) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "config_error",
-                "Upload directory not found",
-            );
+    let root = std::path::PathBuf::from(&state.config.uploads.dir);
+    let requested = root.join(&path);
+    // Resolve and open the regular inode in one worker-scoped operation. Do
+    // not canonicalize here and later reopen a mutable pathname as core.
+    let data = match crate::tools::agent_fs::with_agent_fs(None, move || {
+        crate::tools::agent_fs::read_upload(&root, &requested)
+    })
+    .await
+    {
+        Ok(Ok(data)) => data,
+        Ok(Err(error)) if super::uploads::unsafe_upload_path(&error) => {
+            return error_response(StatusCode::FORBIDDEN, "access_denied", "Access denied");
         }
-    };
-
-    // Canonicalize to prevent path traversal via ../
-    let requested = std::path::Path::new(upload_dir).join(&path);
-    let canonical_file = match std::fs::canonicalize(&requested) {
-        Ok(p) => p,
-        Err(_) => {
+        Ok(Err(_)) => {
             return error_response(StatusCode::NOT_FOUND, "not_found", "File not found");
         }
-    };
-
-    if !canonical_file.starts_with(&canonical_upload_dir) {
-        return error_response(StatusCode::FORBIDDEN, "access_denied", "Access denied");
-    }
-
-    let data = match tokio::fs::read(&canonical_file).await {
-        Ok(d) => d,
-        Err(_) => {
-            return error_response(StatusCode::NOT_FOUND, "not_found", "File not found");
+        Err(error) => {
+            tracing::error!(%error, "upload read worker scope failed");
+            return error_response(StatusCode::FORBIDDEN, "access_denied", "Access denied");
         }
     };
 
-    let mime = mime_guess::from_path(&canonical_file)
+    let mime = mime_guess::from_path(&path)
         .first_or_octet_stream()
         .to_string();
 

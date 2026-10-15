@@ -106,6 +106,20 @@ pub(crate) fn validate_tool_path(
     Ok(())
 }
 
+pub(crate) async fn validate_agent_tool_path(
+    ctx: &super::ToolContext<'_>,
+    path: &Path,
+    verb: &'static str,
+) -> Result<(), String> {
+    let sandbox = ctx.sandbox.clone();
+    let protected = ctx.protected_paths.clone();
+    let path = path.to_path_buf();
+    super::agent_fs::with_agent_fs(ctx.config.bash.user.as_deref(), move || {
+        validate_tool_path(&sandbox, &protected, &path, verb)
+    })
+    .await?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -249,7 +263,7 @@ mod tests {
             ("write_file", write_src),
         ] {
             assert!(
-                src.contains("validate_tool_path"),
+                src.contains("validate_agent_tool_path"),
                 "{} no longer calls validate_tool_path — \
                  BUILTIN_DENY would be bypassed; restore the call before merging",
                 tool

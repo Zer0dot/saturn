@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Boot the actual packaging supervisor and namespace anchor in disposable Docker."""
+import json
+import os
+import re
+import stat
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def run(*args, **kwargs):
+    return subprocess.run(['docker', *args], check=True, text=True, **kwargs)
+
+
+def configured_domain_binary(env_name='SATURN_DOMAIN_TEST_BINARY'):
+    raw = os.environ.get(env_name)
+    if raw is None:
+        return None
+    binary = Path(raw).resolve(strict=True)
+    assert binary.is_file() and os.access(binary, os.X_OK), 'domain test must be an executable file'
+    return binary
+
+
+def run_core_test(container, binary, target, *filters):
+    if binary is None:
+        return
+    # /app is excluded from every worker base, including anchor restarts.
+    # Copy only after startup; never bind a host workspace or Docker socket.
+    run('cp', str(binary), f'{container}:{target}')
+    run('exec', '--user', '0', container, '/bin/chown', 'root:root', target)
+    run('exec', '--user', '0', container, '/bin/chmod', '0700', target)
+    try:
+        result = run('exec', '--user', '0', '--env', 'SATURN_DOMAIN_TEST_MANIFEST=/run/saturn-agent-ns.pid',
+                     container, target, *filters, '--ignored', '--nocapture', '--test-threads=1',
+                     capture_output=True)
+    except subprocess.CalledProcessError as error:
+        sys.stdout.write(error.stdout or '')
+        sys.stderr.write(error.stderr or '')
+        raise
+    sys.stdout.write(result.stdout)
+    sys.stderr.write(result.stderr)
+    # libtest exits zero when a filter or --ignored selection matches nothing.
+    # A mandatory kernel probe may not quietly become a zero-test success.
+    passed = re.search(r'^test result: ok\. (\d+) passed;', result.stdout, re.MULTILINE)
+    assert passed and int(passed[1]) >= 1, 'configured managed test binary ran no passing tests'
+    if filters:
+        assert int(passed[1]) == 1, 'file-view restore gate must select exactly one test'
+
+
+def run_domain_test(container, binary):
+    run_core_test(container, binary, '/app/managed-domain-test')
+
+
+def run_unit_test(container, binary):
+    run_core_test(container, binary, '/app/managed-unit-test',
+                  'tools::agent_fs::tests::managed_file_threads_restore_after_error_and_panic')
+
+
+
+
+def start_core_fixture(container, image):
+    # The real guest has an ext4 /data block volume, not Docker's overlay image
+    # layer. An anonymous data volume provides a real overlay upper/work backing
+    # and is removed with this fixture by `docker rm -v`; no host folder is bound.
+    run('run', '-d', '--name', container, '--mount', 'type=volume,destination=/data', '--device', '/dev/net/tun:/dev/net/tun:rwm', '--cap-add', 'SYS_ADMIN', '--cap-add', 'SYS_PTRACE',
+        '--security-opt', 'seccomp=unconfined', '--security-opt', 'apparmor=unconfined',
+        '--tmpfs', '/run:mode=0755', '--tmpfs', '/tmp:mode=1777', '-e', 'ROLE=tenant', image)
+
+def required_host_tun():
+    path = "/dev/net/tun"
+    try:
+        node = os.lstat(path)
+        assert stat.S_ISCHR(node.st_mode) and node.st_rdev == os.makedev(10, 200), "host TUN must be character device 10:200"
+        fd = os.open(path, os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW)
+        os.close(fd)
+    except OSError as error:
+        raise RuntimeError("required host TUN backend unavailable; prepare /dev/net/tun (10:200) before this mandatory Docker gate") from error
+
+def main():
+    binary = configured_domain_binary()
+    unit_binary = configured_domain_binary('SATURN_DOMAIN_UNIT_BINARY')
+    assert shutil.which('docker'), 'Docker is mandatory; this gate must not skip unsupported hosts'
+    required_host_tun()
+    suffix = uuid.uuid4().hex[:12]
+    image, container = f'saturn-isolation-{suffix}', f'saturn-isolation-{suffix}'
+    with tempfile.TemporaryDirectory() as temp:
+        dockerfile = Path(temp) / 'Dockerfile'
+        dockerfile.write_text(r'''FROM ubuntu:24.04
+RUN apt-get update && apt-get install -y --no-install-recommends python3 git curl passwd util-linux slirp4netns procps ca-certificates && rm -r /var/lib/apt/lists/*
+RUN useradd --home-dir /data/workspace --shell /bin/bash agent && mkdir -p /app
+COPY docker/entrypoint.sh docker/agent-ns.py /usr/local/bin/
+COPY docker/tests/isolation_probe.py /usr/local/bin/isolation-probe.py
+COPY docker/Caddyfile /app/Caddyfile
+RUN printf '#!/bin/bash\necho $$ >> /data/state/saturn-starts\nwhile [[ ! -f /data/state/restart ]]; do sleep 0.1; done\nrm /data/state/restart\nexit 75\n' > /usr/local/bin/saturn \
+ && printf '#!/bin/bash\necho $$ >> /data/state/viz-starts\nexec sleep infinity\n' > /usr/local/bin/saturn-app-server \
+ && printf '#!/bin/bash\necho $$ >> /data/state/caddy-starts\nexec sleep infinity\n' > /usr/local/bin/caddy \
+ && chmod +x /usr/local/bin/*
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+''')
+        try:
+            run('build', '-t', image, '-f', str(dockerfile), str(ROOT))
+            start_core_fixture(container, image)
+            deadline = time.monotonic() + 180
+            while True:
+                ready = subprocess.run(['docker', 'exec', container, 'test', '-f', '/data/state/saturn-starts'])
+                if ready.returncode == 0:
+                    break
+                state = run('inspect', '--format', '{{.State.Running}}', container, capture_output=True).stdout.strip()
+                if state != 'true' or time.monotonic() >= deadline:
+                    run('logs', container)
+                    raise RuntimeError('required isolation startup failed or timed out')
+                time.sleep(1)
+            run('exec', container, '/usr/bin/python3', '/usr/local/bin/isolation-probe.py')
+            run_unit_test(container, unit_binary)
+            run_domain_test(container, binary)
+            baseline = run('exec', container, 'cat', '/data/state/caddy-starts', '/data/state/viz-starts', capture_output=True).stdout
+            run('exec', container, 'touch', '/data/state/restart')
+            time.sleep(1)
+            run('exec', container, 'bash', '-ec', 'test $(wc -l < /data/state/saturn-starts) = 2')
+            after = run('exec', container, 'cat', '/data/state/caddy-starts', '/data/state/viz-starts', capture_output=True).stdout
+            assert baseline == after, 'import restarted Caddy/viz'
+            # The worker domain may die; it is never a core wait-n member.
+            run('exec', container, 'python3', '-c', "import os,json; os.kill(json.load(open('/run/saturn-agent-ns.pid'))['pid'],9)")
+            time.sleep(0.5)
+            after = run('exec', container, 'cat', '/data/state/caddy-starts', '/data/state/viz-starts', capture_output=True).stdout
+            assert baseline == after, 'worker exit killed trusted listeners'
+            run('exec', container, 'bash', '-ec', 'kill -0 $(tail -1 /data/state/saturn-starts)')
+            denied = subprocess.run(['docker', 'run', '--rm', '-e', 'SATURN_AGENT_NS=0', image])
+            assert denied.returncode != 0, 'disabled isolation started an unsafe stack'
+            print('SATURN_PACKAGING_SMOKE=PASS')
+        finally:
+            subprocess.run(['docker', 'rm', '-fv', container], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(['docker', 'image', 'rm', image], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+if __name__ == '__main__':
+    main()

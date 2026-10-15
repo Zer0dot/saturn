@@ -21,15 +21,10 @@ pub fn tool() -> Tool {
         .with_description(
             "Update an HTTP integration. Pass `integration_id` plus any subset of `name`, \
              `url`, `method`, `headers`, `body_schema`, `tool_name`, `tool_description`, `response_mode`, `max_response_bytes`. \
-             Headers and body_schema replace wholesale (not merged). `tool_name` changes \
-             re-run the per-agent collision check. \
-             \
-             `auth_kind` is NOT mutable — changing auth would race with in-flight calls and \
-             orphan the credential. To switch auth schemes, call delete_http_integration then \
-             create_http_integration. \
-             \
-             You must be the integration's creator OR currently attached (use \
-             list_http_integrations to confirm).",
+             Headers/body_schema replace wholesale; `tool_name` changes recheck per-agent collisions. \
+             `auth_kind` immutable: changing auth races in-flight calls/orphans credentials; \
+             switch via delete_http_integration then create_http_integration. \
+             Creator or attached only; confirm list_http_integrations.",
         )
         .with_schema(json!({
             "type": "object",

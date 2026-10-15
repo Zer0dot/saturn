@@ -6,19 +6,18 @@
 //! refactor of `apply_inbox_message_cascade` can't silently weaken the bulk path.
 
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::{Method, Request, StatusCode};
 use saturn::db::{self, AgentStatus, MessageSender, MessageType};
 use saturn::events::SystemEvent;
 use tokio::sync::broadcast;
 use tower::ServiceExt;
 
 fn post_clear(agent_id: &str, cookie: &str) -> Request<Body> {
-    Request::builder()
-        .method("POST")
-        .header("Cookie", cookie)
-        .uri(format!("/api/v1/agents/{}/inbox/clear", agent_id))
-        .body(Body::empty())
-        .unwrap()
+    crate::common::req(
+        Method::POST,
+        &format!("/api/v1/agents/{}/inbox/clear", agent_id),
+        cookie,
+    )
 }
 
 #[tokio::test]
@@ -155,6 +154,8 @@ async fn clear_cascades_user_callback_failed_sse_for_user_asker() {
             .unwrap()
             .to_string()
     };
+    // Explicit genuine-human fixture; preserve the ordinary login identity.
+    let cookie = format!("{cookie}; {}", crate::common::mint_operator_cookie());
 
     let user = sqlx::query_scalar::<_, String>("SELECT id FROM users WHERE display_name = ?")
         .bind("clearer")

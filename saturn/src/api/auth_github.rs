@@ -16,7 +16,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use axum_extra::extract::cookie::{Cookie, SameSite, SignedCookieJar};
+use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite, SignedCookieJar};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -29,57 +29,51 @@ struct StateCookie {
     nonce: String,
     /// `user.id` of the session that initiated this OAuth flow.
     uid: String,
+    session: String,
 }
 
 const STATE_COOKIE_NAME: &str = "saturn_github_oauth_state";
 
-/// Resolve the post-auth redirect base. The request origin WINS when
-/// derivable — a stale config pin must never re-break an install whose real
+fn session_binding(headers: &HeaderMap) -> String {
+    let jar = CookieJar::from_headers(headers);
+    #[cfg(feature = "hosted")]
+    let identity_cookie = "__Host-saturn_session";
+    #[cfg(not(feature = "hosted"))]
+    let identity_cookie = super::auth::OPEN_COOKIE_NAME;
+    let mut hash = Sha256::new();
+    for name in [identity_cookie, "saturn_operator"] {
+        hash.update(name.as_bytes());
+        hash.update([0]);
+        if let Some(cookie) = jar.get(name) {
+            hash.update(cookie.value().as_bytes());
+        }
+        hash.update([0]);
+    }
+    hex::encode(hash.finalize())
+}
+
+/// Resolve the post-auth redirect base. The verified management origin WINS
+/// when derivable — a stale config pin must never re-break an install whose real
 /// origin is right there in the request. Config (`SATURN_GITHUB__POST_AUTH_
 /// REDIRECT`) is the fallback for host-rewriting proxies / no-Host edges.
 /// `None` only when neither is available — redirect helpers then use a
 /// relative `/`, which the browser resolves against the current origin anyway.
-fn resolve_post_auth_redirect(configured: Option<&str>, headers: &HeaderMap) -> Option<String> {
-    derive_origin(headers)
+fn resolve_post_auth_redirect(
+    configured: Option<&str>,
+    verified_origin: Option<&str>,
+) -> Option<String> {
+    verified_origin
         .map(|o| format!("{}/", o.trim_end_matches('/')))
         .or_else(|| configured.map(str::to_string))
 }
 
-/// Setup/install-callback URL for the App manifest: request origin wins,
+/// Setup/install-callback URL for the App manifest: verified origin wins,
 /// config (`SATURN_GITHUB__CALLBACK_URL`) is the fallback. Pinned into the
 /// GitHub App at provision time only — origin moves need a re-provision.
-fn resolve_callback_url(configured: Option<&str>, headers: &HeaderMap) -> Option<String> {
-    derive_origin(headers)
+fn resolve_callback_url(configured: Option<&str>, verified_origin: Option<&str>) -> Option<String> {
+    verified_origin
         .map(|o| format!("{}/api/v1/auth/github/callback", o.trim_end_matches('/')))
         .or_else(|| configured.map(str::to_string))
-}
-
-/// Scheme+host of the incoming request. Authority comes from the `Host` header
-/// ONLY — a client cannot make a browser send a `Host` for an origin it isn't
-/// on, so this can't be spoofed cross-origin into an open redirect. `Origin` and
-/// `X-Forwarded-Host` are deliberately ignored (attacker-settable). Scheme comes
-/// from `X-Forwarded-Proto` (TLS-terminating proxy); spoofing it only toggles
-/// http/https on the SAME host — no hijack. Host-rewriting proxies pin the
-/// config value instead. Fly-replay preserves the public Host, so prod is fine.
-fn derive_origin(headers: &HeaderMap) -> Option<String> {
-    let hv = |k: &str| headers.get(k).and_then(|v| v.to_str().ok());
-    let host = hv("host")?;
-    // Bare host[:port] only (allow IPv6 brackets); rejects userinfo `@`, path,
-    // whitespace, and any smuggled scheme.
-    let ok = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']');
-    if host.is_empty() || !host.bytes().all(ok) {
-        return None;
-    }
-    let scheme = if hv("x-forwarded-proto")
-        .and_then(|s| s.split(',').next())
-        .map(str::trim)
-        == Some("https")
-    {
-        "https"
-    } else {
-        "http"
-    };
-    Some(format!("{scheme}://{host}"))
 }
 
 /// Routes that require a logged-in user. Gated by `require_auth` in `api::mod`.
@@ -123,9 +117,14 @@ async fn app_new(
     // Manifest URLs (app_url + setup/callback) follow the request origin;
     // provisioning from a browser always registers the origin it came in on.
     let mut cfg = state.config.github.clone();
-    cfg.post_auth_redirect =
-        resolve_post_auth_redirect(cfg.post_auth_redirect.as_deref(), &headers);
-    cfg.callback_url = resolve_callback_url(cfg.callback_url.as_deref(), &headers);
+    cfg.post_auth_redirect = resolve_post_auth_redirect(
+        cfg.post_auth_redirect.as_deref(),
+        super::operator::request_origin(&state, &headers).as_deref(),
+    );
+    cfg.callback_url = resolve_callback_url(
+        cfg.callback_url.as_deref(),
+        super::operator::request_origin(&state, &headers).as_deref(),
+    );
     let cfg = &cfg;
     match github_app::resolve_app_credentials(&state.pool, cfg, &state.credential_key).await {
         github_app::Resolve::NotProvisioned => {}
@@ -172,6 +171,7 @@ async fn app_new(
     let state_cookie = StateCookie {
         nonce: random_nonce(),
         uid: acting_user.id.clone(),
+        session: session_binding(&headers),
     };
     let cookie_value = match serde_json::to_string(&state_cookie) {
         Ok(s) => s,
@@ -226,8 +226,10 @@ async fn app_callback(
     // Config wins; else derive the redirect origin from the request so self-host
     // lands back on the same host:port instead of a hardcoded dev port.
     let mut cfg = state.config.github.clone();
-    cfg.post_auth_redirect =
-        resolve_post_auth_redirect(cfg.post_auth_redirect.as_deref(), &headers);
+    cfg.post_auth_redirect = resolve_post_auth_redirect(
+        cfg.post_auth_redirect.as_deref(),
+        super::operator::request_origin(&state, &headers).as_deref(),
+    );
     let cfg = &cfg;
     let removal = Cookie::build((STATE_COOKIE_NAME, "")).path("/").build();
 
@@ -266,7 +268,7 @@ async fn app_callback(
             return app_callback_redirect(jar.remove(removal), cfg, "error", Some("db_error"));
         }
     };
-    if state_cookie.uid != acting_user.id {
+    if state_cookie.uid != acting_user.id || state_cookie.session != session_binding(&headers) {
         tracing::warn!("GitHub manifest state/session uid mismatch");
         return app_callback_redirect(jar.remove(removal), cfg, "error", Some("session_mismatch"));
     }
@@ -373,6 +375,7 @@ fn html_escape(s: &str) -> String {
 async fn start(
     State(state): State<AppState>,
     CurrentUser(acting_user): CurrentUser,
+    headers: HeaderMap,
     jar: SignedCookieJar,
 ) -> Response {
     let cfg = &state.config.github;
@@ -392,6 +395,7 @@ async fn start(
     let state_cookie = StateCookie {
         nonce: random_nonce(),
         uid: acting_user.id.clone(),
+        session: session_binding(&headers),
     };
     let cookie_value = match serde_json::to_string(&state_cookie) {
         Ok(s) => s,
@@ -449,8 +453,10 @@ async fn callback(
 ) -> Response {
     // Redirect origin follows the request; config is the fallback.
     let mut cfg = state.config.github.clone();
-    cfg.post_auth_redirect =
-        resolve_post_auth_redirect(cfg.post_auth_redirect.as_deref(), &headers);
+    cfg.post_auth_redirect = resolve_post_auth_redirect(
+        cfg.post_auth_redirect.as_deref(),
+        super::operator::request_origin(&state, &headers).as_deref(),
+    );
     let cfg = &cfg;
 
     // Missing creds → plain JSON error; every other path below redirects to
@@ -488,9 +494,10 @@ async fn callback(
     let Some(installation_id) = installation_id_raw.parse::<i64>().ok() else {
         return callback_redirect(jar.remove(removal), cfg, "error", Some("bad_installation"));
     };
-    // GitHub doesn't reliably echo `state` on a fresh install, so the nonce
-    // check is best-effort; signed cookie + session-uid binding stay required.
-    let state_param = q.state;
+    // Missing echoes complete through human-protected reconciliation, not here.
+    let Some(state_param) = q.state else {
+        return callback_redirect(jar.remove(removal), cfg, "pending", None);
+    };
 
     // No state cookie = the install started on github.com, not here (the
     // Setup URL redirect). Not a CSRF failure — land neutrally and let
@@ -506,11 +513,8 @@ async fn callback(
             return callback_redirect(jar.remove(removal), cfg, "error", Some("invalid_state"));
         }
     };
-    if let Some(ref param) = state_param {
-        if state_cookie.nonce != *param {
-            tracing::warn!("GitHub state nonce mismatch (possible CSRF attempt)");
-            return callback_redirect(jar.remove(removal), cfg, "error", Some("invalid_state"));
-        }
+    if state_cookie.nonce != state_param {
+        return callback_redirect(jar.remove(removal), cfg, "error", Some("invalid_state"));
     }
 
     // Public route (no require_auth) — session resolved manually; any problem
@@ -528,7 +532,7 @@ async fn callback(
 
     // Completing session must match the initiating one — otherwise attacker
     // B could lure victim A into grafting B's installation onto the shared row.
-    if state_cookie.uid != acting_user.id {
+    if state_cookie.uid != acting_user.id || state_cookie.session != session_binding(&headers) {
         tracing::warn!(
             "GitHub OAuth state/session uid mismatch (initiator={}, callback session={})",
             state_cookie.uid,
@@ -1375,7 +1379,8 @@ fn random_nonce() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{derive_origin, html_escape, resolve_callback_url, resolve_post_auth_redirect};
+    use super::{html_escape, resolve_callback_url, resolve_post_auth_redirect};
+    use crate::api::operator::request_origin_from_headers as derive_origin;
     use axum::http::{HeaderMap, HeaderName};
 
     #[test]
@@ -1402,23 +1407,26 @@ mod tests {
     fn authority_from_host_default_http() {
         // bare Host, default http (self-host loopback with any --port).
         assert_eq!(
-            derive_origin(&hm(&[("host", "localhost:9000")])).as_deref(),
+            derive_origin(&hm(&[("host", "localhost:9000")]), false).as_deref(),
             Some("http://localhost:9000")
         );
     }
 
     #[test]
-    fn xforwarded_proto_sets_scheme_but_host_ignored() {
-        // Scheme honors X-Forwarded-Proto (TLS proxy); authority stays the real
-        // Host, never X-Forwarded-Host — spoofing scheme can't change the host.
+    fn unverified_forwarding_headers_cannot_change_origin() {
+        // Unproved client headers control neither host nor external protocol.
         assert_eq!(
-            derive_origin(&hm(&[
-                ("x-forwarded-proto", "https"),
-                ("x-forwarded-host", "evil.example.com"),
-                ("host", "saturn.example.com:8080"),
-            ]))
+            derive_origin(
+                &hm(&[
+                    ("x-forwarded-proto", "https"),
+                    ("x-saturn-external-proto", "https"),
+                    ("x-forwarded-host", "evil.example.com"),
+                    ("host", "saturn.example.com:8080"),
+                ]),
+                false
+            )
             .as_deref(),
-            Some("https://saturn.example.com:8080")
+            Some("http://saturn.example.com:8080")
         );
     }
 
@@ -1431,15 +1439,21 @@ mod tests {
             ("x-forwarded-host", "evil.example.com"),
             ("host", "localhost:8080"),
         ]);
-        assert_eq!(derive_origin(&h).as_deref(), Some("http://localhost:8080"));
+        assert_eq!(
+            derive_origin(&h, false).as_deref(),
+            Some("http://localhost:8080")
+        );
     }
 
     #[test]
     fn rejects_garbage_host_and_missing_headers() {
-        assert_eq!(derive_origin(&hm(&[])), None);
-        assert_eq!(derive_origin(&hm(&[("host", "a/b")])), None);
-        assert_eq!(derive_origin(&hm(&[("host", "a b")])), None);
-        assert_eq!(derive_origin(&hm(&[("host", "user@evil.com")])), None);
+        assert_eq!(derive_origin(&hm(&[]), false), None);
+        assert_eq!(derive_origin(&hm(&[("host", "a/b")]), false), None);
+        assert_eq!(derive_origin(&hm(&[("host", "a b")]), false), None);
+        assert_eq!(
+            derive_origin(&hm(&[("host", "user@evil.com")]), false),
+            None
+        );
     }
 
     #[test]
@@ -1447,29 +1461,35 @@ mod tests {
         // The real origin beats any pin — a stale config value must never
         // re-break an install whose true origin is in the request.
         let h = hm(&[("host", "localhost:8080")]);
+        let origin = derive_origin(&h, false);
         assert_eq!(
-            resolve_post_auth_redirect(Some("https://saturn.example.com/"), &h).as_deref(),
+            resolve_post_auth_redirect(Some("https://saturn.example.com/"), origin.as_deref())
+                .as_deref(),
             Some("http://localhost:8080/")
         );
         assert_eq!(
             resolve_callback_url(
                 Some("http://localhost:9000/api/v1/auth/github/callback"),
-                &h
+                origin.as_deref()
             )
             .as_deref(),
             Some("http://localhost:8080/api/v1/auth/github/callback")
         );
         // No derivable origin: the pin is the fallback.
-        let none = hm(&[]);
+        let none = derive_origin(&hm(&[]), false);
         assert_eq!(
-            resolve_post_auth_redirect(Some("https://saturn.example.com/"), &none).as_deref(),
+            resolve_post_auth_redirect(Some("https://saturn.example.com/"), none.as_deref())
+                .as_deref(),
             Some("https://saturn.example.com/")
         );
         assert_eq!(
-            resolve_callback_url(Some("https://s.example/api/v1/auth/github/callback"), &none)
-                .as_deref(),
+            resolve_callback_url(
+                Some("https://s.example/api/v1/auth/github/callback"),
+                none.as_deref()
+            )
+            .as_deref(),
             Some("https://s.example/api/v1/auth/github/callback")
         );
-        assert_eq!(resolve_callback_url(None, &none), None);
+        assert_eq!(resolve_callback_url(None, none.as_deref()), None);
     }
 }

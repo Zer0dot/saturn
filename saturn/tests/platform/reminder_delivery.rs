@@ -398,6 +398,8 @@ async fn idle_stop_during_reserved_blocked_claim_does_not_consume_future_work() 
         .method(Method::POST)
         .uri(format!("/api/v1/agents/{}/stop", agent.id))
         .header("Cookie", cookie)
+        .header("Host", "localhost")
+        .header("Origin", crate::common::TEST_ORIGIN)
         .body(Body::empty())
         .unwrap();
     let stop = tokio::spawn(app.oneshot(request));

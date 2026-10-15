@@ -92,40 +92,22 @@ pub(super) async fn handle_fire(
                 None
             } else {
                 let watcher_dir = ws.join(".watcher");
-                match crate::workspace::ensure_agent_owned_dir(
-                    &watcher_dir,
-                    config.tools.bash.user.as_deref(),
-                ) {
-                    Ok(()) => {
-                        let path = watcher_dir.join(format!("{}.last_output", watcher.id));
-                        if let Err(e) = std::fs::write(&path, &stdout) {
-                            warn!(
-                                integration_id = %watcher.id,
-                                path = %path.display(),
-                                error = %e,
-                                "watcher: overflow file write failed; agent will only see \
-                                 inline-truncated stdout"
-                            );
-                            None
-                        } else {
-                            // Best-effort chown so the agent can read the file via read_file
-                            // (same pattern as workspace-dir creation); on failure it may hit
-                            // permission errors in Docker but still gets the inline head.
-                            if let Some(user) = config.tools.bash.user.as_deref() {
-                                let _ = std::process::Command::new("chown")
-                                    .arg(format!("{}:{}", user, user))
-                                    .arg(&path)
-                                    .status();
-                            }
-                            Some(path.to_string_lossy().to_string())
-                        }
+                let path = watcher_dir.join(format!("{}.last_output", watcher.id));
+                let write_path = path.clone();
+                let full_stdout = stdout.clone();
+                match crate::tools::agent_fs::with_agent_fs_config(&config.tools.bash, move || {
+                    std::fs::create_dir_all(&watcher_dir)?;
+                    std::fs::write(write_path, full_stdout)
+                })
+                .await
+                {
+                    Ok(Ok(())) => Some(path.to_string_lossy().to_string()),
+                    Ok(Err(error)) => {
+                        warn!(integration_id = %watcher.id, %error, "watcher overflow file write failed");
+                        None
                     }
-                    Err(e) => {
-                        warn!(
-                            integration_id = %watcher.id,
-                            error = %e,
-                            "watcher: failed to ensure .watcher dir; skipping overflow file"
-                        );
+                    Err(error) => {
+                        warn!(integration_id = %watcher.id, %error, "watcher overflow isolation failed");
                         None
                     }
                 }

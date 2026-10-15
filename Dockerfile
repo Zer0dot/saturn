@@ -99,8 +99,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry \
 
 # -----------------------------------------------------------------------------
 # Stage 2: tenant — Ubuntu 24.04 runtime, edge-free (the public ghcr image).
-# Unprivileged `agent` user with no sudoers grant (the dev image at
-# saturn/Dockerfile still has one), gh + node + python toolchains, plus Caddy
+# Isolated agent package root, gh + node + python toolchains, plus Caddy
 # for the tenant-role reverse proxy + static serving.
 # -----------------------------------------------------------------------------
 FROM ubuntu:24.04 AS tenant
@@ -112,6 +111,8 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates \
       procps \
+      util-linux \
+      slirp4netns \
       curl \
       wget \
       gnupg \
@@ -172,6 +173,7 @@ COPY saturn/saturn.docker.toml /app/saturn.toml
 COPY docker/Caddyfile     /app/Caddyfile
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY docker/agent-ns.py   /usr/local/bin/agent-ns.py
+COPY docker/tests/isolation_probe.py /usr/local/bin/isolation-probe.py
 RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/agent-ns.py
 
 # Keep the released HOME on the volume so existing user-installed tools,

@@ -134,6 +134,7 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, args: &Value) -> To
         "exit_workstream" => workstream::exec_exit(ctx, args).await,
         "invite_to_workstream" => workstream::exec_invite(ctx, args).await,
         "bash" => bash::exec(ctx, args).await,
+        "publish_app" => super::publish_app::exec(ctx, args).await,
         "read_file" => read_file::exec(ctx, args).await,
         "read_upload" => read_upload::exec(ctx, args).await,
         "edit_file" => edit_file::exec(ctx, args).await,

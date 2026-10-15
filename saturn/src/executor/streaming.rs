@@ -803,6 +803,7 @@ impl ExecutorContext {
                 github_config: &self.github_config,
                 credential_key: &self.credential_key,
                 mcp: &self.mcp,
+                demos: self.demos.clone(),
                 mcp_namespace_map: &mcp_namespace_map,
                 ephemeral_parent_id: agent.ephemeral_parent_id.as_deref(),
                 is_skill_scout: agent.is_skill_scout,

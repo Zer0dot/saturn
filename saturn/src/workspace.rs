@@ -103,13 +103,39 @@ fn detach_worktrees(agent_dir: &Path) {
         // `-C` resolves the parent repo from the worktree, not Saturn's cwd;
         // safe.directory because Saturn is root and the tree is bash.user's.
         let safe_dir = format!("safe.directory={}", path.display());
-        run_bounded(
-            std::process::Command::new("git")
-                .args(["-c", &safe_dir, "-C"])
-                .arg(&path)
-                .args(["worktree", "remove", "--force"])
-                .arg(&path),
-        );
+        let args: Vec<std::ffi::OsString> = ["-c", &safe_dir, "-C"]
+            .into_iter()
+            .map(std::ffi::OsString::from)
+            .chain([path.as_os_str().into()])
+            .chain(["worktree", "remove", "--force"].map(std::ffi::OsString::from))
+            .chain([path.as_os_str().into()])
+            .collect();
+        let mut command = if let Some(config) = crate::tools::agent_ns::runtime_config() {
+            let Ok(namespace) = crate::tools::agent_ns::require_from_bash_config(config) else {
+                continue;
+            };
+            let argv = namespace.exec_argv(
+                Path::new("/usr/bin/nsenter"),
+                Path::new("/usr/bin/env"),
+                None,
+                &[],
+                Path::new("/usr/bin/git"),
+                &args,
+            );
+            let mut command = std::process::Command::new(&argv[0]);
+            command.args(&argv[1..]);
+            namespace.inherit_std_handles(&mut command);
+            command
+        } else {
+            let mut command = std::process::Command::new("/usr/bin/git");
+            command.args(args);
+            command
+        };
+        command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", "/data/workspace");
+        run_bounded(&mut command);
     }
 }
 
@@ -341,8 +367,9 @@ pub fn remove_agent_dir(agent_dir: &Path, agent_id: &str) -> bool {
         );
         return false;
     }
-    seal_against_swaps(&actual_dir);
+    // Repo config and hooks execute only in the worker, before root seals the leaf.
     detach_worktrees(&actual_dir);
+    seal_against_swaps(&actual_dir);
     match std::fs::remove_dir_all(&actual_dir) {
         Ok(()) => true,
         Err(e) => {
@@ -449,33 +476,104 @@ pub async fn reap_orphans_at_boot(
     }
 }
 
-/// Creates `path` (idempotent); chown -R to `bash_user` via shell, no UID-lookup crate.
+/// Creates directories without following agent-controlled symlinks; ownership
+/// changes only the pinned leaf, never recursively traverses agent data.
 pub fn ensure_agent_owned_dir(path: &Path, bash_user: Option<&str>) -> std::io::Result<()> {
-    std::fs::create_dir_all(path)?;
-
-    if let Some(user) = bash_user {
-        let spec = format!("{}:{}", user, user);
-        let status = std::process::Command::new("chown")
-            .arg("-R")
-            .arg(&spec)
-            .arg(path)
-            .status()?;
-        if !status.success() {
-            tracing::warn!(
-                path = %path.display(),
-                user = user,
-                "chown for agent workspace dir failed (exit {:?}); git/npm may hit permission errors",
-                status.code()
-            );
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let absolute = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(path)
+        };
+        let mut directory = std::fs::File::open("/")?;
+        for component in absolute.components() {
+            let name = match component {
+                std::path::Component::Normal(name) => name,
+                std::path::Component::RootDir | std::path::Component::CurDir => continue,
+                _ => return Err(std::io::Error::other("unsafe directory component")),
+            };
+            use std::os::unix::ffi::OsStrExt;
+            let name = std::ffi::CString::new(name.as_bytes())?;
+            let mut fd = unsafe {
+                libc::openat(
+                    directory.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::NotFound {
+                if unsafe { libc::mkdirat(directory.as_raw_fd(), name.as_ptr(), 0o755) } != 0
+                    && std::io::Error::last_os_error().kind() != std::io::ErrorKind::AlreadyExists
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                fd = unsafe {
+                    libc::openat(
+                        directory.as_raw_fd(),
+                        name.as_ptr(),
+                        libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+            }
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            directory = unsafe { std::fs::File::from_raw_fd(fd) };
         }
+        if let Some(user) = bash_user {
+            let (uid, gid) = crate::tools::agent_fs::resolve_agent_ids(user)
+                .ok_or_else(|| std::io::Error::other("unknown agent identity"))?;
+            if unsafe { libc::fchown(directory.as_raw_fd(), uid, gid) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
     }
-
-    Ok(())
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = bash_user;
+        std::fs::create_dir_all(path)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{on_same_device, seal_against_swaps};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn agent_directory_setup_rejects_symlinked_leaf_and_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(super::ensure_agent_owned_dir(&link, None).is_err());
+        assert!(super::ensure_agent_owned_dir(&link.join("child"), None).is_err());
+        assert!(!target.join("child").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn agent_directory_setup_does_not_recursively_chown_contents() {
+        use std::os::unix::fs::MetadataExt;
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let leaf = dir.path().join("agent");
+        std::fs::create_dir(&leaf).unwrap();
+        let child = leaf.join("keep-root-owned");
+        std::fs::write(&child, b"protected").unwrap();
+        let Some((uid, _)) = crate::tools::agent_fs::resolve_agent_ids("nobody") else {
+            return;
+        };
+        super::ensure_agent_owned_dir(&leaf, Some("nobody")).unwrap();
+        assert_eq!(std::fs::metadata(&leaf).unwrap().uid(), uid);
+        assert_eq!(std::fs::metadata(child).unwrap().uid(), 0);
+    }
 
     #[test]
     fn foreign_device_blocks_the_reap_but_unknowns_do_not() {

@@ -2,8 +2,8 @@
 //!
 //! The identity carrier is a cargo feature: `hosted` (default) = signed
 //! `__Host-saturn_session` + session rows + `[tenant]` binding/edge proof;
-//! without it (selfhost) = a plain `saturn_user` id cookie, the network being
-//! the trust boundary. Both modes export the same middleware + route builders.
+//! without it (selfhost) = a plain `saturn_user` id cookie. Identity alone
+//! does not confer management authority; operator middleware gates both modes.
 
 use super::{db_error, error_response, AppState};
 use crate::db::{self, User};
@@ -19,6 +19,9 @@ use std::str::FromStr;
 mod hosted;
 #[cfg(not(feature = "hosted"))]
 mod open;
+
+#[cfg(feature = "hosted")]
+pub(crate) use hosted::has_edge_proof;
 
 #[cfg(feature = "hosted")]
 pub use hosted::{authed_routes, public_routes, require_auth, require_edge_proof, session_user};
@@ -99,8 +102,7 @@ fn validate_timezone(raw: Option<&str>) -> Result<Option<String>, Response> {
 
 /// Routes identical in both modes; each mode adds its own `/logout`.
 fn user_routes() -> Router<AppState> {
-    // SameSite=Lax is the only CSRF defense, so every state mutation MUST be
-    // POST/PUT/DELETE — a GET here would be CSRF-navigable. Keep GET side-effect-free.
+    // Management mutations require same-origin requests and non-GET methods.
     Router::new()
         .route("/me", get(me))
         .route("/me/display-name", put(set_my_display_name))

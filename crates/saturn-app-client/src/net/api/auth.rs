@@ -11,6 +11,26 @@ struct ApiErrorBody {
     code: String,
 }
 
+pub async fn authorize_operator(token: &str) -> Result<(), AuthError> {
+    let response = post(&format!("{BASE_URL}/operator/session"))
+        .json(&serde_json::json!({ "token": token }))
+        .map_err(|_| AuthError::Network("Browser authorization failed".into()))?
+        .send()
+        .await
+        .map_err(|_| {
+            AuthError::Network(
+                "Browser authorization failed; reopen Saturn from the launcher".into(),
+            )
+        })?;
+    if response.status() == 204 {
+        Ok(())
+    } else {
+        Err(AuthError::Network(
+            "Browser authorization rejected; reopen Saturn from the launcher".into(),
+        ))
+    }
+}
+
 /// `POST /login {display_name, timezone?, existing?}` — creates/fetches the
 /// user, sets the identity cookie. `timezone` omitted → server keeps any
 /// previously-stored value. `existing` confirms reusing a taken name (open
@@ -30,10 +50,10 @@ pub async fn login(
 
     let status = resp.status();
     if status == 200 {
-        return resp
-            .json::<User>()
+        resp.json::<User>()
             .await
-            .map_err(|e| AuthError::Network(format!("login parse failed: {e}")));
+            .map_err(|e| AuthError::Network(format!("login parse failed: {e}")))?;
+        return fetch_me().await;
     }
     if status == 400 || status == 409 {
         let body = resp.json::<ApiErrorBody>().await.ok();
@@ -170,6 +190,11 @@ pub async fn fetch_me() -> Result<User, AuthError> {
     }
     if status == 401 {
         return Err(AuthError::Unauthorized);
+    }
+    if status == 403 {
+        return Err(AuthError::Network(
+            "Browser authorization required; reopen Saturn from the trusted launcher".into(),
+        ));
     }
     Err(AuthError::Network(format!(
         "{FETCH_ME_STATUS_PREFIX}{status}"

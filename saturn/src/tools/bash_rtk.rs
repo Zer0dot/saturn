@@ -218,7 +218,7 @@ pub(super) async fn compact(
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-    let namespace = super::agent_ns::from_bash_config(&ctx.config.bash);
+    let namespace = super::agent_ns::try_from_bash_config(&ctx.config.bash).ok()?;
     let result = run_oneshot(OneshotOpts {
         command: &helper_command,
         timeout: remaining,

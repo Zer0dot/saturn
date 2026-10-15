@@ -79,6 +79,7 @@ impl Harness {
             github_config: &self.config.github,
             credential_key: &self.credential_key,
             mcp: &self.mcp,
+            demos: Default::default(),
             mcp_namespace_map: &self.mcp_namespace_map,
             ephemeral_parent_id: None,
             is_skill_scout: false,

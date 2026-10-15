@@ -603,12 +603,29 @@ pub struct LimitsConfig {
 /// Self-host-only surfaces. The launcher sets these; the hosted tenant image
 /// leaves them off, so a shared deployment never exposes a per-user
 /// subscription login.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 pub struct SelfhostConfig {
+    #[serde(default)]
+    pub managed_vm: bool,
+    #[serde(default)]
+    pub operator_token: Option<String>,
     /// Gates the Codex (ChatGPT subscription) OAuth routes entirely — off
     /// means the endpoints do not exist, which is how the client detects it.
     #[serde(default)]
     pub codex_oauth: bool,
+}
+
+impl std::fmt::Debug for SelfhostConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SelfhostConfig")
+            .field("managed_vm", &self.managed_vm)
+            .field(
+                "operator_token",
+                &self.operator_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("codex_oauth", &self.codex_oauth)
+            .finish()
+    }
 }
 
 /// Per-agent workspace isolation configuration.

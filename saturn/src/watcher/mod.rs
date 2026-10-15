@@ -587,6 +587,7 @@ mod tests {
             session_key: crate::config::derive_session_key("tick-delete-session-key"),
             credential_key: credential_key.clone(),
             mcp: McpSupervisor::new(pool.clone(), Default::default()),
+            demos: Default::default(),
             watcher: runtime.clone(),
             dispatcher_control: Arc::new(Mutex::new(Default::default())),
             dispatcher_cap: Arc::new(std::sync::atomic::AtomicUsize::new(1)),

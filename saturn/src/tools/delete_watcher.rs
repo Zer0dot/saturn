@@ -64,15 +64,18 @@ async fn cleanup_after_delete(ctx: &ToolContext<'_>, integration_id: &str) {
     let path = ws
         .join(".watcher")
         .join(format!("{}.last_output", integration_id));
-    if !path.exists() {
-        return;
-    }
-    if let Err(e) = std::fs::remove_file(&path) {
-        tracing::warn!(
-            integration_id = %integration_id,
-            path = %path.display(),
-            error = %e,
-            "delete_watcher: failed to remove overflow file (best effort)"
-        );
+    let cleanup_path = path.clone();
+    let removed = super::agent_fs::with_agent_fs(ctx.config.bash.user.as_deref(), move || {
+        match std::fs::remove_file(cleanup_path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    })
+    .await
+    .and_then(|result| result.map_err(|error| error.to_string()));
+    if let Err(e) = removed {
+        tracing::warn!(integration_id = %integration_id, path = %path.display(), error = %e,
+            "delete_watcher: failed to remove worker overflow file (best effort)");
     }
 }

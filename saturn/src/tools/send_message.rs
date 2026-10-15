@@ -106,10 +106,15 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         }
     };
     if !attachments.is_empty() {
-        if let Err(e) =
-            crate::api::validate_attachments_in_uploads_dir(&attachments, ctx.uploads_dir)
+        let paths = attachments.clone();
+        let uploads = ctx.uploads_dir.to_string();
+        match super::agent_fs::with_agent_fs(ctx.config.bash.user.as_deref(), move || {
+            crate::api::validate_attachments_in_uploads_dir(&paths, &uploads)
+        })
+        .await
         {
-            return ToolResult::Error(e);
+            Ok(Ok(())) => {}
+            Ok(Err(e)) | Err(e) => return ToolResult::Error(e),
         }
     }
 

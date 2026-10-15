@@ -217,6 +217,8 @@ async fn callback_fulfilled_carries_response_and_options() {
         .next()
         .unwrap()
         .to_string();
+    // This callback comes from a trusted human browser, not name-login alone.
+    let cookie = format!("{cookie}; {}", mint_operator_cookie());
 
     let agent = saturn::db::create_agent(&pool, "Asker", None, None, None, None, None, None, false)
         .await
@@ -240,15 +242,12 @@ async fn callback_fulfilled_carries_response_and_options() {
 
     let body = serde_json::json!({ "payload": "alpha", "callback_id": cb.id });
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::POST)
-                .uri(format!("/api/v1/agents/{}/inbox", agent.id))
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
+        .oneshot(json_req(
+            Method::POST,
+            &format!("/api/v1/agents/{}/inbox", agent.id),
+            &cookie,
+            &body,
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::CREATED);

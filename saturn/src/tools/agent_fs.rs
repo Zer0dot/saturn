@@ -1,15 +1,13 @@
-//! Run file-tool I/O under the configured agent user's filesystem identity.
-//!
-//! The file tools (read/write/edit) do their I/O in-process as the Saturn
-//! process, which in a container is root (uid 0). An idmapped bind mount that
-//! maps only the agent uid (e.g. 1001) has no mapping for root, so an
-//! in-process write fails at the filesystem layer while the bash tool — which
-//! `runuser`s down to that uid — succeeds. This helper switches the per-thread
-//! fsuid/fsgid to the agent user for the duration of one std::fs closure, then
-//! restores them (blocking threads are pooled, so restore is mandatory).
+//! File tools enter the pinned worker mount/root on an unshared filesystem thread.
+//! Request-selected filesystem operations run without supplementary groups or
+//! effective capabilities, under the configured outer agent filesystem identity.
+//! Restoration uses pinned core handles; a failed restore aborts rather than
+//! returning a compromised thread to the blocking pool. No arbitrary subprocess
+//! or agent callback may run in this narrowly mediated interval.
 
 #[cfg(target_os = "linux")]
 use std::collections::HashMap;
+use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::sync::{OnceLock, RwLock};
 
@@ -34,7 +32,7 @@ fn is_root() -> bool {
 /// Resolve `user` to `(uid, gid)` via `id -u` / `id -g`, memoized per name.
 /// Mirrors workspace.rs's shell-out chown (no nss crate). `None` on failure.
 #[cfg(target_os = "linux")]
-fn resolve_agent_ids(user: &str) -> Option<(u32, u32)> {
+pub(crate) fn resolve_agent_ids(user: &str) -> Option<(u32, u32)> {
     if let Some(cached) = id_cache().read().ok().and_then(|m| m.get(user).copied()) {
         return cached;
     }
@@ -48,7 +46,7 @@ fn resolve_agent_ids(user: &str) -> Option<(u32, u32)> {
 #[cfg(target_os = "linux")]
 fn resolve_agent_ids_uncached(user: &str) -> Option<(u32, u32)> {
     let run = |flag: &str| -> Option<u32> {
-        let out = std::process::Command::new("id")
+        let out = std::process::Command::new("/usr/bin/id")
             .arg(flag)
             .arg(user)
             .output()
@@ -79,8 +77,13 @@ impl Drop for FsIdGuard {
         // SAFETY: setfsgid/setfsuid affect only the calling thread and never
         // fail; restoring the captured previous ids is best-effort by design.
         unsafe {
-            libc::setfsgid(self.prev_gid);
             libc::setfsuid(self.prev_uid);
+            libc::setfsgid(self.prev_gid);
+            if libc::setfsuid(self.prev_uid) as u32 != self.prev_uid
+                || libc::setfsgid(self.prev_gid) as u32 != self.prev_gid
+            {
+                std::process::abort();
+            }
         }
     }
 }
@@ -98,7 +101,8 @@ fn switch_fs_identity(uid: u32, gid: u32) -> Result<FsIdGuard, String> {
         let prev_uid = libc::setfsuid(uid) as u32;
         // Second setfsuid returns the now-current fsuid without changing it.
         let cur_uid = libc::setfsuid(uid) as u32;
-        if cur_uid != uid {
+        let cur_gid = libc::setfsgid(gid) as u32;
+        if cur_uid != uid || cur_gid != gid {
             libc::setfsgid(prev_gid);
             libc::setfsuid(prev_uid);
             return Err(format!(
@@ -117,7 +121,7 @@ fn switch_fs_identity(uid: u32, gid: u32) -> Result<FsIdGuard, String> {
 /// - non-root process → passthrough (dev parity; runuser-bash behaves the same).
 /// - root + switch failed → hard error for the op.
 /// - root + user resolves → switch fsuid/fsgid, run `f`, restore on drop.
-pub async fn with_agent_fs<T, F>(user: Option<&str>, f: F) -> Result<T, String>
+async fn with_fs_identity<T, F>(user: Option<&str>, f: F) -> Result<T, String>
 where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
@@ -152,14 +156,673 @@ where
     }
 }
 
+pub async fn with_agent_fs<T, F>(user: Option<&str>, f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    match super::agent_ns::runtime_config() {
+        Some(config) => with_agent_fs_config(config, f).await,
+        None => with_fs_identity(user, f).await,
+    }
+}
+
+/// Apply the configured worker view before any filesystem access.
+pub async fn with_agent_fs_config<T, F>(
+    config: &crate::config::BashConfig,
+    f: F,
+) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let config = super::agent_ns::runtime_config().unwrap_or(config);
+    let namespace = super::agent_ns::try_from_bash_config(config)?;
+    let Some(namespace) = namespace else {
+        return with_fs_identity(config.user.as_deref(), f).await;
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let user = config
+            .user
+            .as_deref()
+            .ok_or("agent filesystem identity is required")?;
+        let (uid, gid) =
+            resolve_agent_ids(user).ok_or("cannot resolve agent filesystem identity")?;
+        tokio::task::spawn_blocking(move || {
+            let _domain = FilesystemDomain::enter(&namespace)?;
+            let _identity = switch_fs_identity(uid, gid)?;
+            let _groups = SupplementaryGroups::clear()?;
+            let _capabilities = EffectiveCapabilities::clear()?;
+            Ok(f())
+        })
+        .await
+        .map_err(|e| format!("fs task join error: {e}"))?
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (namespace, f);
+        Err("agent files require the managed Linux VM".into())
+    }
+}
+
+pub(crate) fn with_agent_fs_blocking<T>(
+    user: Option<&str>,
+    operation: impl FnOnce() -> T,
+) -> Result<T, String> {
+    #[cfg(target_os = "linux")]
+    if let Some(config) = super::agent_ns::runtime_config() {
+        let namespace = super::agent_ns::require_from_bash_config(config)?;
+        let user = config
+            .user
+            .as_deref()
+            .ok_or("missing agent filesystem identity")?;
+        let (uid, gid) = resolve_agent_ids(user).ok_or("unknown agent filesystem identity")?;
+        let _domain = FilesystemDomain::enter(&namespace)?;
+        let _identity = switch_fs_identity(uid, gid)?;
+        let _groups = SupplementaryGroups::clear()?;
+        let _capabilities = EffectiveCapabilities::clear()?;
+        return Ok(operation());
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(user) = user.filter(|_| is_root()) {
+        let (uid, gid) = resolve_agent_ids(user).ok_or("unknown agent filesystem identity")?;
+        let _identity = switch_fs_identity(uid, gid)?;
+        return Ok(operation());
+    }
+    let _ = user;
+    Ok(operation())
+}
+
+/// Read only the opened regular inode; never perform device/pipe I/O after a
+/// pathname metadata check. These helpers must run inside the worker domain.
+pub(crate) fn read_regular(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    regular_flags(&mut options);
+    let mut file = options.open(path)?;
+    require_regular(&file)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Enforce a payload ceiling on one opened regular inode, both before allocation
+/// and during reading in case that inode grows after its metadata was inspected.
+pub(crate) fn read_regular_limited(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    regular_flags(&mut options);
+    let file = options.open(path)?;
+    require_regular(&file)?;
+    let size = file.metadata()?.len();
+    if size > limit {
+        return Err(binary_limit_error(limit));
+    }
+    read_limited_payload(file, limit)
+}
+
+fn read_limited_payload(reader: impl std::io::Read, limit: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    reader
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(binary_limit_error(limit));
+    }
+    Ok(bytes)
+}
+
+fn binary_limit_error(limit: u64) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!("binary file exceeds limit of {limit} bytes"),
+    )
+}
+
+pub(crate) fn read_regular_text(path: &Path) -> std::io::Result<String> {
+    String::from_utf8(read_regular(path)?)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
+pub(crate) fn write_regular(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true);
+    regular_flags(&mut options);
+    let mut file = options.open(path)?;
+    require_regular(&file)?;
+    // Do not truncate until the ACTUALLY opened inode is known to be regular.
+    file.set_len(0)?;
+    file.write_all(bytes)
+}
+
+fn regular_flags(options: &mut std::fs::OpenOptions) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+}
+
+fn require_regular(file: &std::fs::File) -> std::io::Result<()> {
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "only regular files can be consumed or written",
+        ));
+    }
+    Ok(())
+}
+
+/// Directory-relative, kernel-contained open of an upload. Canonicalization is
+/// only for compatible alias resolution; openat2 enforces containment AT OPEN.
+/// There is no unsupported-kernel fallback in the production Linux guest.
+fn open_upload(root: &Path, path: &Path, write: bool) -> std::io::Result<std::fs::File> {
+    let canonical_root = std::fs::canonicalize(root)?;
+    let relative = if write {
+        let requested = if path.is_absolute() {
+            path.strip_prefix(root).map_err(|_| upload_denied())?
+        } else {
+            path
+        };
+        if requested
+            .components()
+            .any(|part| !matches!(part, std::path::Component::Normal(_)))
+        {
+            return Err(upload_denied());
+        }
+        requested.to_path_buf()
+    } else {
+        let canonical_path = std::fs::canonicalize(path)?;
+        canonical_path
+            .strip_prefix(&canonical_root)
+            .map_err(|_| upload_denied())?
+            .to_path_buf()
+    };
+    if relative.as_os_str().is_empty() {
+        return Err(upload_denied());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::ffi::OsStrExt;
+        #[repr(C)]
+        struct OpenHow {
+            flags: u64,
+            mode: u64,
+            resolve: u64,
+        }
+        let directory = std::fs::File::open(&canonical_root)?;
+        let relative =
+            std::ffi::CString::new(relative.as_os_str().as_bytes()).map_err(|_| upload_denied())?;
+        let how = OpenHow {
+            flags: (libc::O_CLOEXEC
+                | libc::O_NOCTTY
+                | libc::O_NONBLOCK
+                | if write {
+                    libc::O_WRONLY | libc::O_CREAT
+                } else {
+                    libc::O_RDONLY
+                }) as u64,
+            mode: if write { 0o600 } else { 0 },
+            // BENEATH | NO_MAGICLINKS; writes additionally forbid ANY symlink.
+            resolve: 0x08 | 0x02 | if write { 0x04 } else { 0 },
+        };
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                directory.as_raw_fd(),
+                relative.as_ptr(),
+                &how,
+                std::mem::size_of::<OpenHow>(),
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let file = unsafe { std::fs::File::from_raw_fd(fd as i32) };
+        require_regular(&file)?;
+        Ok(file)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Test-only compatibility: production agent runtime is always Linux VM.
+        if super::agent_ns::runtime_config().is_some() {
+            return Err(upload_denied());
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.read(!write).write(write).create(write);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
+        }
+        let file = options.open(canonical_root.join(relative))?;
+        require_regular(&file)?;
+        Ok(file)
+    }
+}
+
+fn upload_denied() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "upload path is not safely contained",
+    )
+}
+
+pub(crate) fn read_upload(root: &Path, path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut file = open_upload(root, path, false)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+pub(crate) fn write_upload(root: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = open_upload(root, path, true)?;
+    file.set_len(0)?;
+    file.write_all(bytes)
+}
+
+pub async fn validate_domain(config: &crate::config::BashConfig) -> Result<(), String> {
+    let ns = super::agent_ns::require_from_bash_config(config)?;
+    #[cfg(target_os = "linux")]
+    {
+        let expected_pid = ns.pid_namespace_name()?;
+        tokio::task::spawn_blocking(move || {
+            let _domain = FilesystemDomain::enter(&ns)?;
+            let actual = std::fs::read_link("/proc/1/ns/pid").map_err(|e| e.to_string())?;
+            if actual != expected_pid {
+                return Err("agent procfs exposes the core PID domain".into());
+            }
+            let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+            if unsafe { libc::statfs(c"/proc".as_ptr(), &mut stat) } != 0
+                || stat.f_type != libc::PROC_SUPER_MAGIC
+            {
+                return Err("agent procfs is not a private proc mount".into());
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = ns;
+        Err("agent files require the managed Linux VM".into())
+    }
+}
+
+// Raw syscalls deliberately affect only this thread; libc credential wrappers
+// can signal all threads and must not be used here.
+#[cfg(target_os = "linux")]
+struct SupplementaryGroups(Vec<libc::gid_t>);
+#[cfg(target_os = "linux")]
+impl SupplementaryGroups {
+    fn read() -> Result<Vec<libc::gid_t>, String> {
+        let count =
+            unsafe { libc::syscall(libc::SYS_getgroups, 0, std::ptr::null::<libc::gid_t>()) };
+        if count < 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let mut groups = vec![0; count as usize];
+        if unsafe { libc::syscall(libc::SYS_getgroups, count, groups.as_mut_ptr()) } != count {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        Ok(groups)
+    }
+    fn clear() -> Result<Self, String> {
+        let original = Self::read()?;
+        if unsafe { libc::syscall(libc::SYS_setgroups, 0, std::ptr::null::<libc::gid_t>()) } != 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let guard = Self(original);
+        if !Self::read()?.is_empty() {
+            return Err("supplementary groups were not cleared".into());
+        }
+        Ok(guard)
+    }
+}
+#[cfg(target_os = "linux")]
+impl Drop for SupplementaryGroups {
+    fn drop(&mut self) {
+        if unsafe { libc::syscall(libc::SYS_setgroups, self.0.len(), self.0.as_ptr()) } != 0
+            || Self::read().ok().as_ref() != Some(&self.0)
+        {
+            std::process::abort();
+        }
+    }
+}
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct CapHeader {
+    version: u32,
+    pid: i32,
+}
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[repr(C)]
+struct CapData {
+    effective: u32,
+    permitted: u32,
+    inheritable: u32,
+}
+#[cfg(target_os = "linux")]
+struct EffectiveCapabilities([CapData; 2]);
+#[cfg(target_os = "linux")]
+impl EffectiveCapabilities {
+    fn read() -> Result<[CapData; 2], String> {
+        let mut header = CapHeader {
+            version: 0x20080522,
+            pid: 0,
+        };
+        let mut data = [CapData::default(); 2];
+        if unsafe { libc::syscall(libc::SYS_capget, &mut header, data.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        Ok(data)
+    }
+    fn write(data: &[CapData; 2]) -> Result<(), String> {
+        let header = CapHeader {
+            version: 0x20080522,
+            pid: 0,
+        };
+        if unsafe { libc::syscall(libc::SYS_capset, &header, data.as_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        Ok(())
+    }
+    fn clear() -> Result<Self, String> {
+        let original = Self::read()?;
+        let guard = Self(original);
+        let mut reduced = original;
+        for part in &mut reduced {
+            part.effective = 0;
+        }
+        Self::write(&reduced)?;
+        if Self::read()? != reduced {
+            return Err("file-operation capabilities were not cleared".into());
+        }
+        Ok(guard)
+    }
+}
+#[cfg(target_os = "linux")]
+impl Drop for EffectiveCapabilities {
+    fn drop(&mut self) {
+        if Self::write(&self.0).is_err() || Self::read().ok().as_ref() != Some(&self.0) {
+            std::process::abort();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct FilesystemDomain {
+    root: std::fs::File,
+    cwd: std::fs::File,
+    mount: std::fs::File,
+    changed_mount: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl FilesystemDomain {
+    fn enter(namespace: &super::agent_ns::AgentNs) -> Result<Self, String> {
+        Self::enter_checked(namespace, || Ok(()))
+    }
+
+    fn enter_checked(
+        namespace: &super::agent_ns::AgentNs,
+        after_mount: impl FnOnce() -> Result<(), String>,
+    ) -> Result<Self, String> {
+        let open = |path| {
+            std::fs::File::open(path).map_err(|e| format!("cannot pin core filesystem: {e}"))
+        };
+        let mut guard = Self {
+            root: open("/")?,
+            cwd: open(".")?,
+            mount: open("/proc/thread-self/ns/mnt")?,
+            changed_mount: false,
+        };
+        if unsafe { libc::unshare(libc::CLONE_FS) } != 0 {
+            return Err(format!(
+                "cannot isolate thread filesystem: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        if unsafe { libc::setns(namespace.mount_fd()?, libc::CLONE_NEWNS) } != 0 {
+            return Err(format!(
+                "cannot enter agent filesystem: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        guard.changed_mount = true;
+        after_mount()?;
+        if unsafe { libc::fchdir(namespace.root_fd()?) } != 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        if unsafe { libc::chroot(c".".as_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        if unsafe { libc::chdir(c"/".as_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        Ok(guard)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for FilesystemDomain {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        // A failed restore must never return a worker view to a pooled core thread.
+        unsafe {
+            if self.changed_mount && libc::setns(self.mount.as_raw_fd(), libc::CLONE_NEWNS) != 0 {
+                std::process::abort();
+            }
+            // setns(mnt) itself changes root AND cwd, even before our chroot.
+            if self.changed_mount
+                && (libc::fchdir(self.root.as_raw_fd()) != 0 || libc::chroot(c".".as_ptr()) != 0)
+            {
+                std::process::abort();
+            }
+            if self.changed_mount && libc::fchdir(self.cwd.as_raw_fd()) != 0 {
+                std::process::abort();
+            }
+            // Inspect the calling thread, not /proc/self (the thread-group leader).
+            let current_mount = std::fs::File::open("/proc/thread-self/ns/mnt");
+            let current_root = std::fs::File::open("/");
+            let current_cwd = std::fs::File::open(".");
+            let same = |a: &std::fs::File, b: &std::fs::File| {
+                use std::os::unix::fs::MetadataExt;
+                match (a.metadata(), b.metadata()) {
+                    (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+                    _ => false,
+                }
+            };
+            if !current_mount
+                .as_ref()
+                .is_ok_and(|file| same(file, &self.mount))
+                || !current_root
+                    .as_ref()
+                    .is_ok_and(|file| same(file, &self.root))
+                || !current_cwd.as_ref().is_ok_and(|file| same(file, &self.cwd))
+            {
+                std::process::abort();
+            }
+        }
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "mandatory disposable Docker kernel gate explicitly runs this test"]
+    async fn managed_file_threads_restore_after_error_and_panic() {
+        let config = crate::config::BashConfig {
+            user: Some("agent".into()),
+            namespace_pid_file: Some(
+                std::env::var("SATURN_DOMAIN_TEST_MANIFEST")
+                    .expect("real kernel manifest required"),
+            ),
+            namespace_root: Some("/data/agentroot/merged".into()),
+            ..Default::default()
+        };
+        validate_domain(&config).await.unwrap();
+        let ns = super::super::agent_ns::require_from_bash_config(&config).unwrap();
+        // Inject the exact early-error interval and inspect restoration on the
+        // SAME OS thread, not a subsequently scheduled arbitrary pool task.
+        std::thread::spawn(move || {
+            let cwd = std::env::current_dir().unwrap();
+            let mount = std::fs::read_link("/proc/thread-self/ns/mnt").unwrap();
+            let error = FilesystemDomain::enter_checked(&ns, || Err("injected-after-setns".into()));
+            assert!(matches!(error, Err(ref error) if error == "injected-after-setns"));
+            assert_eq!(std::env::current_dir().unwrap(), cwd);
+            assert_eq!(
+                std::fs::read_link("/proc/thread-self/ns/mnt").unwrap(),
+                mount
+            );
+            assert!(std::path::Path::new("/app/Caddyfile").exists());
+        })
+        .join()
+        .unwrap();
+        crate::executor::managed_probe::run(config.clone()).await;
+        let before = std::fs::read("/app/Caddyfile").unwrap();
+        let marker = format!("/run/core-file-probe-{}", std::process::id());
+        std::fs::write(&marker, b"core-only").unwrap();
+        let mut tasks = Vec::new();
+        for _ in 0..32 {
+            let cfg = config.clone();
+            let marker = marker.clone();
+            tasks.push(tokio::spawn(async move {
+                with_agent_fs_config(&cfg, move || {
+                    assert!(SupplementaryGroups::read().unwrap().is_empty());
+                    assert!(EffectiveCapabilities::read()
+                        .unwrap()
+                        .iter()
+                        .all(|part| part.effective == 0));
+                    assert!(!std::path::Path::new(&marker).exists());
+                    assert!(!std::path::Path::new("/data/state").exists());
+                    std::fs::read("/missing-probe-file")
+                })
+                .await
+                .unwrap()
+                .unwrap_err();
+            }));
+        }
+        while tasks.iter().any(|task| !task.is_finished()) {
+            assert_eq!(std::fs::read(&marker).unwrap(), b"core-only");
+            tokio::task::yield_now().await;
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert!(with_agent_fs_config(&config, || -> () {
+            panic!("restoration probe");
+        })
+        .await
+        .is_err());
+        let marker_copy = marker.clone();
+        tokio::task::spawn_blocking(move || {
+            assert_eq!(std::fs::read(marker_copy).unwrap(), b"core-only");
+            assert_eq!(unsafe { libc::setfsuid(u32::MAX) } as u32, unsafe {
+                libc::geteuid()
+            });
+            assert_eq!(unsafe { libc::setfsgid(u32::MAX) } as u32, unsafe {
+                libc::getegid()
+            });
+        })
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read("/app/Caddyfile").unwrap(), before);
+        std::fs::remove_file(marker).unwrap();
+        println!("SATURN_FILE_THREAD_RESTORE_PROBE=PASS");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn upload_open_pins_regular_inode_and_rejects_replaced_paths() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("uploads");
+        std::fs::create_dir(&root).unwrap();
+        let file = root.join("queued.txt");
+        let outside = temporary.path().join("private.txt");
+        std::fs::write(&outside, b"private sentinel").unwrap();
+        write_upload(&root, &file, b"positive attachment").unwrap();
+        assert_eq!(read_upload(&root, &file).unwrap(), b"positive attachment");
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&outside, &file).unwrap();
+        assert!(read_upload(&root, &file).is_err());
+        assert!(write_upload(&root, &file, b"must not replace private bytes").is_err());
+        assert_eq!(std::fs::read(&outside).unwrap(), b"private sentinel");
+        let link = root.join("directory");
+        std::os::unix::fs::symlink(temporary.path(), &link).unwrap();
+        assert!(write_upload(&root, &link.join("private.txt"), b"denied").is_err());
+        let fifo = root.join("pipe");
+        use std::os::unix::ffi::OsStrExt;
+        let fifo_name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_name.as_ptr(), 0o600) }, 0);
+        assert!(read_upload(&root, &fifo).is_err());
+        assert!(read_regular(Path::new("/dev/null")).is_err());
+        println!("SATURN_PINNED_UPLOAD_OPEN_PROBE=PASS");
+    }
+
+    #[test]
+    fn limited_regular_reads_reject_oversized_metadata_and_bound_growth() {
+        use std::io::{Seek, Write};
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("bounded.bin");
+        std::fs::write(&path, b"abcd").unwrap();
+        assert_eq!(read_regular_limited(&path, 4).unwrap(), b"abcd");
+        assert_eq!(
+            read_regular_limited(&path, 3).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        // Small sparse file: rejection is decided on the opened inode metadata,
+        // before allocating its payload. This is not an OOM-sized test.
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(1024 * 1024)
+            .unwrap();
+        assert!(read_regular_limited(&path, 16).is_err());
+        std::fs::write(&path, b"abcd").unwrap();
+        let mut pinned = std::fs::File::open(&path).unwrap();
+        assert_eq!(pinned.metadata().unwrap().len(), 4);
+        // Deterministic model of growth after the metadata gate, on the SAME
+        // handle. Renaming the pathname must not change which inode is read.
+        let old = temporary.path().join("pinned.bin");
+        std::fs::rename(&path, &old).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        let mut writer = std::fs::OpenOptions::new().append(true).open(&old).unwrap();
+        writer.write_all(b"efgh").unwrap();
+        pinned.rewind().unwrap();
+        assert!(read_limited_payload(pinned, 4).is_err());
+        struct Counted<'a>(&'a mut usize);
+        impl std::io::Read for Counted<'_> {
+            fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+                *self.0 += bytes.len();
+                bytes.fill(1);
+                Ok(bytes.len())
+            }
+        }
+        let mut consumed = 0;
+        assert!(read_limited_payload(Counted(&mut consumed), 4).is_err());
+        assert_eq!(
+            consumed, 5,
+            "even a continuously growing source reads only limit+1"
+        );
+        #[cfg(unix)]
+        assert!(read_regular_limited(Path::new("/dev/null"), 16).is_err());
+    }
+
     #[test]
     fn resolve_ids_parses_current_user() {
         // The invoking user always resolves; uid/gid match libc's view.
-        let name = std::process::Command::new("id")
+        let name = std::process::Command::new("/usr/bin/id")
             .arg("-un")
             .output()
             .ok()

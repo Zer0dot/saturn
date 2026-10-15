@@ -57,10 +57,102 @@ pub fn pull_and_unpack(image_ref: &str, dest: &Path, version_file: &Path) -> Res
     fs::create_dir_all(dest).with_context(|| format!("creating {}", dest.display()))?;
 
     let result = rt.block_on(fetch_and_apply(&client, &reference, &auth, dest));
-    let version = clear_on_failure(dest, result).with_context(|| format!("pulling {image_ref}"))?;
+    let version = finish_unpack(dest, result).with_context(|| format!("pulling {image_ref}"))?;
     fs::write(version_file, &version)
         .with_context(|| format!("recording image version at {}", version_file.display()))?;
     Ok(version)
+}
+
+fn finish_unpack(root: &Path, result: Result<String>) -> Result<String> {
+    let result = result.and_then(|version| {
+        stage_data_mountpoint(root)?;
+        seal_rootfs(root)?;
+        Ok(version)
+    });
+    clear_on_failure(root, result)
+}
+
+fn stage_data_mountpoint(root: &Path) -> Result<()> {
+    let path = root.join("data");
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => bail!("image /data mountpoint is not a directory"),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            // OCI volume metadata supplies no directory on a read-only guest root.
+            fs::create_dir(&path).context("staging image /data mountpoint")
+        }
+        Err(err) => Err(err).context("checking image /data mountpoint"),
+    }
+}
+
+fn verify_data_mountpoint(root: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(root.join("data"))
+        .context("image /data mountpoint is missing; run launcher update before boot")?;
+    if !meta.is_dir() {
+        bail!("image /data mountpoint is not a directory; run launcher update before boot");
+    }
+    Ok(())
+}
+
+fn source_fingerprint(root: &Path) -> Result<std::collections::BTreeMap<String, String>> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    fn walk(
+        root: &Path,
+        path: &Path,
+        out: &mut std::collections::BTreeMap<String, String>,
+    ) -> Result<()> {
+        let meta = fs::symlink_metadata(path)?;
+        let name = path
+            .strip_prefix(root)?
+            .to_str()
+            .context("non-UTF8 image path")?
+            .to_string();
+        let value = if meta.is_symlink() {
+            format!("link:{}:{}", meta.mode(), fs::read_link(path)?.display())
+        } else if meta.is_file() {
+            let mut hash = Sha256::new();
+            let mut file = fs::File::open(path)?;
+            let mut buf = [0u8; 65536];
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hash.update(&buf[..n]);
+            }
+            format!("file:{}:{}", meta.mode(), hex::encode(hash.finalize()))
+        } else {
+            format!("node:{}:{}", meta.mode(), meta.rdev())
+        };
+        out.insert(name, value);
+        if meta.is_dir() {
+            for entry in fs::read_dir(path)? {
+                walk(root, &entry?.path(), out)?;
+            }
+        }
+        Ok(())
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(root, root, &mut out)?;
+    Ok(out)
+}
+
+fn seal_rootfs(root: &Path) -> Result<()> {
+    let body = serde_json::to_vec(&source_fingerprint(root)?)?;
+    crate::secrets::write_private(&root.with_file_name("rootfs-seal.json"), &body)
+}
+
+pub fn verify_rootfs(root: &Path) -> Result<()> {
+    let seal = root.with_file_name("rootfs-seal.json");
+    let body =
+        fs::read(&seal).context("image source is unsealed; run launcher update before boot")?;
+    let expected: std::collections::BTreeMap<String, String> = serde_json::from_slice(&body)?;
+    if source_fingerprint(root)? != expected {
+        anyhow::bail!("image source changed; run launcher update before boot");
+    }
+    verify_data_mountpoint(root)
 }
 
 /// Pass `result` through, but on `Err` clear the partial rootfs first. Streaming
@@ -392,6 +484,141 @@ fn remove_any(p: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fresh_unpack_stages_data_before_sealing_and_keeps_existing_directory() {
+        for existing in [false, true] {
+            let parent = scratch();
+            let root = parent.join("rootfs");
+            fs::create_dir(&root).unwrap();
+            apply_tar(&tar_with(&[("etc/hello", b"trusted")]), &root).unwrap();
+            if existing {
+                fs::create_dir(root.join("data")).unwrap();
+                fs::write(root.join("data/keep"), b"unchanged").unwrap();
+            }
+            assert_eq!(
+                finish_unpack(&root, Ok("candidate".into())).unwrap(),
+                "candidate"
+            );
+            assert!(fs::symlink_metadata(root.join("data")).unwrap().is_dir());
+            assert_eq!(fs::read(root.join("etc/hello")).unwrap(), b"trusted");
+            if existing {
+                assert_eq!(fs::read(root.join("data/keep")).unwrap(), b"unchanged");
+            }
+            verify_rootfs(&root).unwrap();
+            fs::remove_dir_all(root.join("data")).unwrap();
+            assert!(verify_rootfs(&root).is_err());
+            fs::remove_dir_all(parent).unwrap();
+        }
+    }
+
+    #[test]
+    fn sealed_cache_without_data_is_rejected_without_mutation() {
+        let parent = scratch();
+        let root = parent.join("rootfs");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("trusted"), b"unchanged").unwrap();
+        seal_rootfs(&root).unwrap();
+        let original = source_fingerprint(&root).unwrap();
+        let seal = root.with_file_name("rootfs-seal.json");
+        let original_seal = fs::read(&seal).unwrap();
+        assert!(verify_rootfs(&root).is_err());
+        assert_eq!(source_fingerprint(&root).unwrap(), original);
+        assert_eq!(fs::read(seal).unwrap(), original_seal);
+        assert!(!root.join("data").exists());
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn unsafe_data_mountpoints_are_refused_without_following_or_replacing_them() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+        use std::os::unix::net::UnixListener;
+        for kind in ["symlink", "dangling", "file", "fifo", "socket"] {
+            let parent = scratch();
+            let root = parent.join("rootfs");
+            let outside = parent.join("outside");
+            fs::create_dir(&root).unwrap();
+            fs::create_dir(&outside).unwrap();
+            fs::write(outside.join("keep"), b"untouched").unwrap();
+            let path = root.join("data");
+            let listener = match kind {
+                "symlink" => {
+                    symlink(&outside, &path).unwrap();
+                    None
+                }
+                "dangling" => {
+                    symlink(parent.join("absent"), &path).unwrap();
+                    None
+                }
+                "file" => {
+                    fs::write(&path, b"not a directory").unwrap();
+                    None
+                }
+                "fifo" => {
+                    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+                    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+                    None
+                }
+                "socket" => Some(UnixListener::bind(&path).unwrap()),
+                _ => unreachable!(),
+            };
+            seal_rootfs(&root).unwrap();
+            let original = source_fingerprint(&root).unwrap();
+            let seal = root.with_file_name("rootfs-seal.json");
+            let original_seal = fs::read(&seal).unwrap();
+            assert!(stage_data_mountpoint(&root).is_err(), "{kind}");
+            assert!(verify_rootfs(&root).is_err(), "{kind}");
+            assert_eq!(source_fingerprint(&root).unwrap(), original, "{kind}");
+            assert_eq!(fs::read(&seal).unwrap(), original_seal, "{kind}");
+            assert_eq!(fs::read(outside.join("keep")).unwrap(), b"untouched");
+            drop(listener);
+            fs::remove_dir_all(parent).unwrap();
+        }
+    }
+
+    #[test]
+    fn staging_failure_clears_only_the_fresh_partial_image() {
+        use std::os::unix::fs::symlink;
+        let parent = scratch();
+        let root = parent.join("rootfs");
+        let outside = parent.join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(root.join("partial"), b"image").unwrap();
+        fs::write(outside.join("keep"), b"untouched").unwrap();
+        symlink(&outside, root.join("data")).unwrap();
+        assert!(finish_unpack(&root, Ok("candidate".into())).is_err());
+        assert!(!root.exists());
+        assert!(!root.with_file_name("rootfs-seal.json").exists());
+        assert_eq!(fs::read(outside.join("keep")).unwrap(), b"untouched");
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn source_seal_rejects_changed_bytes_modes_links_and_unsealed_cache() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let mut random = [0u8; 8];
+        getrandom::fill(&mut random).unwrap();
+        let parent = std::env::temp_dir().join(format!("source-seal-{}", hex::encode(random)));
+        let root = parent.join("rootfs");
+        fs::create_dir_all(root.join("data")).unwrap();
+        fs::write(root.join("helper"), "trusted").unwrap();
+        assert!(verify_rootfs(&root).is_err());
+        seal_rootfs(&root).unwrap();
+        verify_rootfs(&root).unwrap();
+        fs::write(root.join("helper"), "untrusted").unwrap();
+        assert!(verify_rootfs(&root).is_err());
+        fs::write(root.join("helper"), "trusted").unwrap();
+        verify_rootfs(&root).unwrap();
+        fs::set_permissions(root.join("helper"), fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(verify_rootfs(&root).is_err());
+        seal_rootfs(&root).unwrap();
+        symlink("/etc", root.join("alias")).unwrap();
+        assert!(verify_rootfs(&root).is_err());
+        fs::remove_dir_all(parent).unwrap();
+    }
+
     use std::io::Write;
 
     fn index_entry(

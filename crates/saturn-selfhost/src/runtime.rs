@@ -133,7 +133,7 @@ impl NetSpec {
 // Most fields are read only by the `libkrun` boot path; the default build's
 // `boot` is a `bail!` stub, so they'd trip dead_code there.
 #[allow(dead_code)]
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct VmSpec {
     /// Unpacked OCI image rootfs the guest boots from (`krun_set_root`).
     pub rootfs: PathBuf,

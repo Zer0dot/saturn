@@ -2,7 +2,7 @@
 //! `registry` (LLM-visible surface + ephemeral gating) and `dispatch`
 //! (`execute_tool` router, name validation, per-path file locks).
 
-mod agent_fs;
+pub(crate) mod agent_fs;
 pub mod agent_ns;
 mod ask_agent;
 mod ask_user;
@@ -11,6 +11,7 @@ mod attach_skill;
 pub(crate) mod bash;
 mod bash_rtk;
 mod browse_skills;
+pub(crate) mod child_process;
 mod create_http_integration;
 mod create_inbound_webhook;
 mod create_mcp_integration;
@@ -37,6 +38,7 @@ mod list_watchers;
 pub mod mcp_catalog;
 pub mod oneshot;
 pub mod protected;
+pub mod publish_app;
 pub mod read_file;
 mod read_skill;
 mod read_upload;
@@ -121,6 +123,7 @@ pub struct ToolContext<'a> {
     /// MCP supervisor: one long-lived child process per kind='mcp' integration;
     /// called via supervisor.call_tool from the mcp_* dispatch branch.
     pub mcp: &'a McpSupervisor,
+    pub demos: crate::api::demos::DemoRegistry,
     /// Per-turn map: mcp_{integration}_{tool} → (integration_id, tool_name),
     /// built from injected_integrations to unpack namespaced tool calls.
     pub mcp_namespace_map: &'a HashMap<String, (String, String)>,

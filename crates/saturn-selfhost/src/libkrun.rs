@@ -62,16 +62,7 @@ pub fn boot(spec: &VmSpec, pid_file: &Path, log_file: &Path) -> Result<()> {
         krun_sys::krun_set_console_output(ctx, console_path.as_ptr())
     })?;
 
-    // Root filesystem. Linux uses the default (LinuxComplete) semantics: its
-    // single-uid userns remaps the host-owned rootfs to guest-root, so system
-    // files (sudo, …) appear owned by uid 0. macOS has no userns, so the host
-    // files would show up owned by the invoking host uid and break every root
-    // operation — LINUX_SIMPLIFIED ignores stored ownership and reports files as
-    // owned by the requesting guest process, which is uid 0 for the entrypoint.
-    // Tradeoff: with SIMPLIFIED the rootfs enforces no owner separation, so the
-    // guest agent uid can write root-owned rootfs files — an in-guest weakening
-    // that the microVM boundary contains. /data (a block device) keeps real ext4
-    // ownership, so the secret DB stays agent-unreadable.
+    // Source-enforced RO is required when virtiofs reports caller-relative owners.
     let root_tag = CString::new(ROOT_TAG)?;
     let root_path = cpath(&spec.rootfs)?;
     #[cfg(target_os = "macos")]
@@ -82,15 +73,15 @@ pub fn boot(spec: &VmSpec, pid_file: &Path, log_file: &Path) -> Result<()> {
                 ctx,
                 root_tag.as_ptr(),
                 root_path.as_ptr(),
-                0,     // shm_size (DAX window); 0 = none, as the basic add uses
-                false, // read_only
+                0,    // shm_size (DAX window); 0 = none, as the basic add uses
+                true, // read_only
                 KRUN_SEMANTICS_LINUX_SIMPLIFIED,
             )
         })?;
     }
     #[cfg(not(target_os = "macos"))]
-    checked("krun_add_virtiofs(root)", unsafe {
-        krun_sys::krun_add_virtiofs(ctx, root_tag.as_ptr(), root_path.as_ptr())
+    checked("krun_add_virtiofs4(root)", unsafe {
+        krun_sys::krun_add_virtiofs4(ctx, root_tag.as_ptr(), root_path.as_ptr(), 0, true, 0)
     })?;
 
     // Block disks (the `/data` ext4 image): added in order, so disk 0 is the
@@ -135,7 +126,7 @@ pub fn boot(spec: &VmSpec, pid_file: &Path, log_file: &Path) -> Result<()> {
             let tag = CString::new("bootenv")?;
             let host = cpath(&share.host)?;
             checked("krun_add_virtiofs(bootenv)", unsafe {
-                krun_sys::krun_add_virtiofs(ctx, tag.as_ptr(), host.as_ptr())
+                krun_sys::krun_add_virtiofs4(ctx, tag.as_ptr(), host.as_ptr(), 0, true, 0)
             })?;
             keepalive.push(tag);
             keepalive.push(host);
@@ -148,7 +139,7 @@ pub fn boot(spec: &VmSpec, pid_file: &Path, log_file: &Path) -> Result<()> {
         let tag = CString::new(format!("mnt{i}"))?;
         let host = cpath(&m.host)?;
         checked("krun_add_virtiofs(mount)", unsafe {
-            krun_sys::krun_add_virtiofs(ctx, tag.as_ptr(), host.as_ptr())
+            krun_sys::krun_add_virtiofs4(ctx, tag.as_ptr(), host.as_ptr(), 0, !m.writable, 0)
         })?;
         keepalive.push(tag);
         keepalive.push(host);

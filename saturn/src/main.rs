@@ -102,10 +102,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Config loads before tracing init so `[logging]` can add a file sink;
     // the failure arm must eprintln — tracing macros are no-ops pre-init.
-    let mut config = Config::load().unwrap_or_else(|e| {
-        eprintln!("Failed to load config, using defaults: {e}");
-        Config::default()
-    });
+    let mut config =
+        Config::load().map_err(|e| format!("FATAL: invalid runtime configuration: {e}"))?;
 
     // RUST_LOG takes precedence over the quiet-flag default filter.
     let filter = if env::var("RUST_LOG").is_ok() {
@@ -230,6 +228,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Err(message) = config.validate_bash() {
         return Err(format!("Invalid bash configuration: {message}").into());
     }
+
+    saturn::tools::agent_ns::initialize_runtime(&config)
+        .await
+        .map_err(|e| format!("FATAL: isolation startup refused: {e}"))?;
 
     if let Some(parent) = std::path::Path::new(&config.database.path).parent() {
         if !parent.as_os_str().is_empty() {
@@ -589,6 +591,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // One Arc-backed WatcherRuntime shared between the dispatcher loop (spawns
     // polls) and AppState (cancels an in-flight poll on REST delete).
     let watcher = saturn::watcher::WatcherRuntime::new();
+    let demos = saturn::api::demos::DemoRegistry::default();
+    let _demo_lifecycle = demos.bind_lifecycle(pool.clone(), events_tx.subscribe());
     let dispatcher_deps = saturn::dispatcher::DispatcherDeps {
         pool: pool.clone(),
         config: config.clone(),
@@ -600,6 +604,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         resolved_tiers: resolved_tiers.clone(),
         credential_key: credential_key.clone(),
         mcp: mcp.clone(),
+        demos: demos.clone(),
         watcher: watcher.clone(),
         dispatcher_control: dispatcher_control.clone(),
         dispatcher_cap: dispatcher_cap.clone(),
@@ -621,6 +626,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         session_key,
         credential_key,
         mcp,
+        demos,
         watcher,
         dispatcher_control,
         dispatcher_cap,

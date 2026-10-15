@@ -85,14 +85,10 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     );
 
     if let Some(ref dir) = working_dir {
-        if let Err(e) = ctx.sandbox.validate_path(dir) {
-            return ToolResult::Error(format!("Sandbox: working_dir outside allowed paths: {}", e));
-        }
-        if ctx.protected_paths.is_protected(dir) {
-            return ToolResult::Error(format!(
-                "working_dir is protected and cannot be used by agents: {}",
-                dir.display()
-            ));
+        if let Err(error) =
+            super::protected::validate_agent_tool_path(ctx, dir, "used as working_dir").await
+        {
+            return ToolResult::Error(error);
         }
     }
 
@@ -114,7 +110,10 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     let rtk_env = super::bash_rtk::stats_env(ctx.workspace_dir);
     extra_env.extend(rtk_env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
 
-    let agent_ns = super::agent_ns::from_bash_config(&ctx.config.bash);
+    let agent_ns = match super::agent_ns::try_from_bash_config(&ctx.config.bash) {
+        Ok(ns) => ns,
+        Err(error) => return ToolResult::Error(format!("isolation unavailable: {error}")),
+    };
     let started = Instant::now();
     let result = run_oneshot(OneshotOpts {
         command,

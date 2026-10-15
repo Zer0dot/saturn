@@ -1,7 +1,7 @@
 //! edit_file tool - surgical find-and-replace with optimistic concurrency.
 
 use super::file_lock;
-use super::protected::validate_tool_path;
+use super::protected::validate_agent_tool_path;
 use super::read_file::{read_verified, resolve_path, write_and_track};
 use super::{ToolContext, ToolResult};
 use genai::chat::Tool;
@@ -64,7 +64,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     let path = resolve_path(ctx, path_str);
     let abs_path = path.to_string_lossy().to_string();
 
-    if let Err(e) = validate_tool_path(ctx.sandbox, ctx.protected_paths, &path, "edited") {
+    if let Err(e) = validate_agent_tool_path(ctx, &path, "edited").await {
         return ToolResult::Error(e);
     }
 

@@ -1,8 +1,7 @@
 //! Open identity (selfhost image): a plain `saturn_user=<user id>` cookie,
 //! unsigned and without `Secure`, so it survives plain-HTTP origins on a VPN
-//! or LAN. The network is the trust boundary — user ids are public via
-//! `GET /users`, so the cookie is a name tag, not a credential — and nothing
-//! revokes it: it authenticates for as long as the user row exists.
+//! or LAN. This is only a name tag; operator middleware separately verifies
+//! human authority before granting access to runtime management.
 
 use super::{db_error, error_response, validate_display_name, validate_timezone, AppState};
 use crate::db::{self, User};

@@ -5,11 +5,13 @@ passing, and automatic context management.
 
 ## Quick start
 
-```bash
-cargo run -- "Summarize the files in this directory"       # create root agent and send task
-cargo run                                                   # server-only HTTP API
-cargo run -- --default-model powerful "Design a system architecture"
-```
+Use the packaged VM launcher (or the hosted tenant deployment), not a native
+runtime process. From the repository root, `./dev.sh` / `./run.sh` launch the
+whole managed stack; set `SATURN_VM_LAUNCHER` to its packaged executable.
+See [setup](../selfhost/README.md) and [isolation](../selfhost/ISOLATION.md).
+
+The runtime CLI below is an **internal guest entrypoint**. Missing, stale or
+invalid worker isolation refuses startup; there is no unrestricted fallback.
 
 ## CLI Usage
 

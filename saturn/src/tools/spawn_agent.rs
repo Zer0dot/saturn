@@ -102,30 +102,9 @@ fn enforce_prompt_cap(out: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Real filesystem path behind an open fd; lets `read_include` re-verify
-/// containment *after* open so a symlink swapped in post-canonicalize can't
-/// redirect the read. Linux-primary; the macOS branch is dev-only best-effort.
-#[cfg(target_os = "linux")]
-fn fd_real_path(
-    file: &std::fs::File,
-    _fallback: &std::path::Path,
-) -> std::io::Result<std::path::PathBuf> {
-    use std::os::unix::io::AsRawFd;
-    std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
-}
-
-#[cfg(not(target_os = "linux"))]
-fn fd_real_path(
-    _file: &std::fs::File,
-    fallback: &std::path::Path,
-) -> std::io::Result<std::path::PathBuf> {
-    fallback.canonicalize()
-}
-
 /// Reads one include target with lexical + open-then-verify containment under
 /// `base`, bounding the per-file read so no single file can OOM the process.
 fn read_include(alias: &str, base: Option<&std::path::Path>, rel: &str) -> Result<String, String> {
-    use std::io::Read;
     let Some(base) = base else {
         return Err(format!(
             "Include {alias}/{rel} unavailable: workspace isolation is disabled on this canvas"
@@ -143,29 +122,15 @@ fn read_include(alias: &str, base: Option<&std::path::Path>, rel: &str) -> Resul
             "Include {alias}/{rel} rejected: path escapes {alias}"
         ));
     }
-    let canon_base = base
-        .canonicalize()
-        .map_err(|e| format!("Include {alias}/{rel} failed: {alias} unavailable ({e})"))?;
-    let target = canon_base.join(rel_path);
-    let file =
-        std::fs::File::open(&target).map_err(|e| format!("Include {alias}/{rel} failed: {e}"))?;
-    let real =
-        fd_real_path(&file, &target).map_err(|e| format!("Include {alias}/{rel} failed: {e}"))?;
-    if !real.starts_with(&canon_base) {
-        return Err(format!(
-            "Include {alias}/{rel} rejected: path escapes {alias}"
-        ));
-    }
-    // take() bounds the read regardless of on-disk size; check size before
-    // UTF-8 so an over-cap file reports the cap, not a confusing decode error.
-    let mut bytes = Vec::new();
-    file.take(MAX_EXPANDED_PROMPT_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("Include {alias}/{rel} failed: {e}"))?;
+    let bytes = super::skill_body::read_contained_file(base, rel_path).map_err(|e| {
+        if e.contains("outside") {
+            format!("Include {alias}/{rel} rejected: path escapes {alias}")
+        } else {
+            format!("Include {alias}/{rel} failed: {e}")
+        }
+    })?;
     if bytes.len() > MAX_EXPANDED_PROMPT_BYTES {
-        return Err(format!(
-            "Expanded system_prompt exceeds {MAX_EXPANDED_PROMPT_BYTES} bytes. Trim the included files."
-        ));
+        return Err(format!("Expanded system_prompt exceeds {MAX_EXPANDED_PROMPT_BYTES} bytes. Trim the included files."));
     }
     String::from_utf8(bytes).map_err(|_| format!("Include {alias}/{rel} failed: not valid UTF-8"))
 }
@@ -234,13 +199,20 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         return ToolResult::Error("Missing 'message'".into());
     };
     let role = args.get("role").and_then(|v| v.as_str());
-    let expanded_prompt = match parse_system_prompt(args)
-        .map(|sp| expand_prompt_includes(sp, ctx.workspace_dir, ctx.shared_dir))
-        .transpose()
-    {
-        Ok(sp) => sp,
-        Err(e) => return ToolResult::Error(e),
-    };
+    let prompt = parse_system_prompt(args).map(str::to_owned);
+    let workspace = ctx.workspace_dir.map(std::path::Path::to_path_buf);
+    let shared = ctx.shared_dir.map(std::path::Path::to_path_buf);
+    let expanded_prompt =
+        match super::agent_fs::with_agent_fs(ctx.config.bash.user.as_deref(), move || {
+            prompt
+                .map(|sp| expand_prompt_includes(&sp, workspace.as_deref(), shared.as_deref()))
+                .transpose()
+        })
+        .await
+        {
+            Ok(Ok(sp)) => sp,
+            Ok(Err(e)) | Err(e) => return ToolResult::Error(e),
+        };
     // Expanded-to-blank (e.g. an empty include) stores None, not an empty addendum.
     let system_prompt = normalize_prompt(expanded_prompt.as_deref());
     let request_callback = args

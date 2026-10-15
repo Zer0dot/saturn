@@ -19,11 +19,26 @@ const DEFAULT_GUEST_ROOT: &str = "/data/workspace";
 /// block disk, the root-only state dir, or a kernel/pseudo filesystem. `/data`
 /// itself is allowed as an *ancestor* (that's where `/data/workspace` lives), so
 /// its interior is not blanket-forbidden — only the sensitive subtrees below are.
-const RESERVED_GUEST: &[&str] = &["/", "/data", "/data/state", "/dev", "/proc", "/sys", "/tmp"];
+const RESERVED_GUEST: &[&str] = &["/", "/data", "/data/workspace"];
 
-/// Reserved trees whose interior is also off-limits (writing *into* them). `/data`
-/// is deliberately excluded — `/data/workspace/...` is the intended home.
-const RESERVED_GUEST_TREES: &[&str] = &["/data/state", "/dev", "/proc", "/sys", "/tmp"];
+const RESERVED_GUEST_TREES: &[&str] = &[
+    "/data/state",
+    "/data/agentroot",
+    "/data/skills",
+    "/app",
+    "/etc",
+    "/run",
+    "/root",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib64",
+    "/dev",
+    "/proc",
+    "/sys",
+    "/tmp",
+];
 
 /// Parse one `HOST[:GUEST][:ro]` spec into a validated [`Mount`].
 ///
@@ -103,6 +118,9 @@ pub fn parse_spec(spec: &str) -> Result<Mount> {
         bail!("--mount guest path {}: {reason}", guest.display());
     }
 
+    if !guest.starts_with(DEFAULT_GUEST_ROOT) {
+        bail!("--mount guest must be inside {DEFAULT_GUEST_ROOT}");
+    }
     Ok(Mount {
         host,
         guest,
@@ -129,12 +147,107 @@ pub fn parse_env_list(raw: &str) -> Result<Vec<Mount>> {
 pub fn check_no_duplicate_guests(mounts: &[Mount]) -> Result<()> {
     let mut seen = std::collections::HashSet::new();
     for m in mounts {
-        if !seen.insert(m.guest.as_path()) {
+        if seen.contains(m.guest.as_path()) {
+            bail!("duplicate --mount guest path {}", m.guest.display());
+        }
+        if seen
+            .iter()
+            .any(|p: &&Path| m.guest.starts_with(p) || p.starts_with(&m.guest))
+        {
+            bail!("overlapping --mount guest path {}", m.guest.display());
+        }
+        seen.insert(m.guest.as_path());
+    }
+    Ok(())
+}
+
+pub fn validate_sources(mounts: &[Mount], trusted: &[PathBuf]) -> Result<()> {
+    if mounts.is_empty() {
+        return Ok(());
+    }
+    use std::collections::HashSet;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    fn collect(path: &Path, ids: &mut HashSet<(u64, u64)>) -> Result<()> {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return Ok(());
+        };
+        ids.insert((meta.dev(), meta.ino()));
+        if meta.is_dir() {
+            for e in std::fs::read_dir(path)? {
+                collect(&e?.path(), ids)?;
+            }
+        }
+        Ok(())
+    }
+    fn resolved(path: &Path) -> Result<PathBuf> {
+        if path.exists() {
+            return Ok(path.canonicalize()?);
+        }
+        let parent = path.parent().context("trusted path lacks a parent")?;
+        Ok(resolved(parent)?.join(path.file_name().context("trusted path lacks a name")?))
+    }
+    fn check(path: &Path, ids: &HashSet<(u64, u64)>) -> Result<()> {
+        let meta = std::fs::symlink_metadata(path)?;
+        if ids.contains(&(meta.dev(), meta.ino()))
+            || meta.file_type().is_socket()
+            || meta.file_type().is_block_device()
+            || meta.file_type().is_char_device()
+        {
             bail!(
-                "duplicate --mount guest path {} (each mount needs a distinct guest path)",
-                m.guest.display()
+                "--mount contains a trusted alias or control device: {}",
+                path.display()
             );
         }
+        if meta.is_dir() {
+            for e in std::fs::read_dir(path)? {
+                check(&e?.path(), ids)?;
+            }
+        }
+        Ok(())
+    }
+    let trusted = trusted
+        .iter()
+        .map(|p| resolved(p))
+        .collect::<Result<Vec<_>>>()?;
+    let mut ids = HashSet::new();
+    for p in &trusted {
+        collect(p, &mut ids)?;
+    }
+    for m in mounts {
+        let host = m.host.canonicalize()?;
+        for system in [
+            "/etc",
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/lib",
+            "/lib64",
+            "/proc",
+            "/sys",
+            "/dev",
+            "/run",
+            "/var/run",
+            "/var/lib",
+            "/var/log",
+            "/private/etc",
+            "/private/var/run",
+            "/System",
+            "/Library",
+        ] {
+            if host.starts_with(system) {
+                bail!("--mount cannot expose host system tree {}", host.display());
+            }
+        }
+        if trusted
+            .iter()
+            .any(|p| host.starts_with(p) || p.starts_with(&host))
+        {
+            bail!(
+                "--mount overlaps trusted launcher/state/source: {}",
+                host.display()
+            );
+        }
+        check(&host, &ids)?;
     }
     Ok(())
 }
@@ -189,6 +302,46 @@ mod tests {
             std::env::temp_dir().join(format!("saturn-mounts-test-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn sources_reject_trusted_ancestors_hardlinks_and_sockets() {
+        use std::os::unix::net::UnixListener;
+        let root = scratch();
+        let trusted = root.join("core");
+        let share = root.join("share");
+        std::fs::create_dir_all(&trusted).unwrap();
+        std::fs::create_dir_all(&share).unwrap();
+        std::fs::write(trusted.join("secret"), "private").unwrap();
+        let mut m = parse_spec(share.to_str().unwrap()).unwrap();
+        assert!(validate_sources(&[m.clone()], std::slice::from_ref(&trusted)).is_ok());
+        std::fs::hard_link(trusted.join("secret"), share.join("alias")).unwrap();
+        assert!(validate_sources(&[m.clone()], std::slice::from_ref(&trusted)).is_err());
+        std::fs::remove_file(share.join("alias")).unwrap();
+        let _socket = UnixListener::bind(share.join("docker.sock")).unwrap();
+        assert!(validate_sources(&[m.clone()], std::slice::from_ref(&trusted)).is_err());
+        m.host = root;
+        assert!(validate_sources(&[m], &[trusted]).is_err());
+    }
+
+    #[test]
+    fn shares_cannot_target_trusted_core_or_overlap() {
+        let host = scratch();
+        for guest in [
+            "/app/code",
+            "/etc/x",
+            "/run/x",
+            "/usr/local/x",
+            "/root/x",
+            "/data/agentroot/x",
+            "/data/uploads/x",
+            "/data/workspace",
+        ] {
+            assert!(parse_spec(&format!("{}:{guest}", host.display())).is_err());
+        }
+        let a = parse_spec(&format!("{}:/data/workspace/a", host.display())).unwrap();
+        let b = parse_spec(&format!("{}:/data/workspace/a/nested", host.display())).unwrap();
+        assert!(check_no_duplicate_guests(&[a, b]).is_err());
     }
 
     #[test]

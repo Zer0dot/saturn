@@ -5,6 +5,7 @@ mod auth_github;
 mod backup;
 mod callbacks;
 mod custom_providers;
+pub mod demos;
 mod dispatcher;
 mod events;
 mod files;
@@ -15,6 +16,7 @@ mod host_grants;
 pub mod integrations;
 mod messages;
 mod models;
+mod operator;
 mod provider_keys;
 mod rtk;
 mod settings;
@@ -43,7 +45,7 @@ pub struct DispatcherControl {
     pub paused_since: Option<i64>,
 }
 use axum::extract::{DefaultBodyLimit, FromRef};
-use axum::http::{header, Method, StatusCode};
+use axum::http::StatusCode;
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::Router;
@@ -51,7 +53,6 @@ use axum_extra::extract::cookie::Key;
 use sqlx::SqlitePool;
 use std::sync::Arc;
 use tokio::sync::broadcast;
-use tower_http::cors::{AllowOrigin, CorsLayer};
 
 /// Shared state for all API handlers.
 #[derive(Clone)]
@@ -64,6 +65,7 @@ pub struct AppState {
     pub credential_key: Arc<CredentialKey>,
     /// Per-canvas long-lived MCP child-process owner.
     pub mcp: McpSupervisor,
+    pub demos: demos::DemoRegistry,
     /// Same instance the dispatcher polls with — held so REST `DELETE` can
     /// cancel an in-flight poll now, not after `timeout_seconds`.
     pub watcher: crate::watcher::WatcherRuntime,
@@ -281,32 +283,10 @@ pub fn router(state: AppState) -> Router {
     let max_upload_bytes = state.config.uploads.max_file_size_bytes;
     let import_max_bytes = state.config.database.import_max_bytes;
 
-    // `allow_credentials(true)` forbids `Any` for methods/headers (browser spec).
-    let cors = CorsLayer::new()
-        .allow_origin(AllowOrigin::predicate(|origin, _| {
-            origin
-                .to_str()
-                .map(|s| {
-                    s == "http://localhost"
-                        || s.starts_with("http://localhost:")
-                        || s == "http://127.0.0.1"
-                        || s.starts_with("http://127.0.0.1:")
-                })
-                .unwrap_or(false)
-        }))
-        .allow_credentials(true)
-        .allow_methods([
-            Method::GET,
-            Method::POST,
-            Method::PUT,
-            Method::DELETE,
-            Method::OPTIONS,
-        ])
-        .allow_headers([header::CONTENT_TYPE, header::ACCEPT, header::AUTHORIZATION]);
-
     // `route_layer` only gates routes registered before it; later merges are ungated.
     let authed = Router::new()
         .merge(agents::routes())
+        .merge(demos::routes())
         .merge(messages::routes())
         .merge(callbacks::routes())
         .merge(history::routes())
@@ -336,14 +316,29 @@ pub fn router(state: AppState) -> Router {
         })
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
+            operator::require_authority,
+        ))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
             auth::require_auth,
         ));
 
     // GitHub OAuth callback is deliberately public: it resolves the session
     // itself, redirecting on missing/stale session instead of a raw 401 JSON.
     let api = Router::new()
-        .merge(auth::public_routes())
-        .merge(auth_github::public_routes())
+        .merge(
+            auth::public_routes().route_layer(middleware::from_fn_with_state(
+                state.clone(),
+                operator::reject_foreign_origin,
+            )),
+        )
+        .merge(operator::routes())
+        .merge(
+            auth_github::public_routes().route_layer(middleware::from_fn_with_state(
+                state.clone(),
+                operator::require_callback_authority,
+            )),
+        )
         .merge(authed)
         // /api/v1 ceiling: 1MB
         .layer(DefaultBodyLimit::max(1_048_576));
@@ -363,7 +358,6 @@ pub fn router(state: AppState) -> Router {
         .nest("/api/v1", api)
         .merge(webhooks::routes())
         .route("/health", axum::routing::get(health))
-        .layer(cors)
         .with_state(state)
 }
 

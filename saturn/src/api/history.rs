@@ -8,7 +8,6 @@ use axum::Json;
 use base64::Engine as _;
 use genai::chat::{Binary, BinarySource};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::path::Path as FsPath;
 
 #[derive(serde::Deserialize)]
@@ -81,11 +80,21 @@ async fn get_history(
     let uploads_dir = state.config.uploads.dir.clone();
     let max_bytes = state.config.uploads.max_file_size_bytes;
     match tokio::task::spawn_blocking(move || {
-        project_history_attachments(entries, &uploads_dir, max_bytes)
+        crate::tools::agent_fs::with_agent_fs_blocking(None, || {
+            project_history_attachments(entries, &uploads_dir, max_bytes)
+        })
     })
     .await
     {
-        Ok(entries) => Json(entries).into_response(),
+        Ok(Ok(entries)) => Json(entries).into_response(),
+        Ok(Err(error)) => {
+            tracing::error!(%error, "history attachment worker scope failed");
+            error_response(
+                StatusCode::FORBIDDEN,
+                "access_denied",
+                "Cannot prepare chat history attachments",
+            )
+        }
         Err(error) => {
             tracing::error!(%error, "history attachment projection task failed");
             error_response(
@@ -179,26 +188,10 @@ fn materialize_binary(
         // SVG, or another executable type. Unknown bytes remain downloadable.
         ("application/octet-stream", "bin")
     };
-    let digest = hex::encode(Sha256::digest(&bytes));
-    let directory = FsPath::new(uploads_dir);
-    std::fs::create_dir_all(directory).ok()?;
-    let mut filename = format!("{}.{}", &digest[..16], extension);
-    let mut destination = directory.join(&filename);
-    if destination.exists() && std::fs::read(&destination).ok().as_deref() != Some(bytes.as_slice())
-    {
-        filename = format!("{digest}.{extension}");
-        destination = directory.join(&filename);
-    }
-    if !destination.exists() {
-        std::fs::write(&destination, &bytes).ok()?;
-    }
-    let canonical_dir = std::fs::canonicalize(directory).ok()?;
-    let canonical_file = std::fs::canonicalize(&destination).ok()?;
-    if !canonical_file.starts_with(canonical_dir)
-        || std::fs::read(&canonical_file).ok().as_deref() != Some(bytes.as_slice())
-    {
-        return None;
-    }
+    // The caller entered the worker view before any filesystem operation.
+    // Storage uses pinned regular inodes, not check-then-reopen paths.
+    let filename =
+        super::uploads::store_upload(FsPath::new(uploads_dir), &bytes, extension).ok()?;
     Some((filename, mime.to_string()))
 }
 

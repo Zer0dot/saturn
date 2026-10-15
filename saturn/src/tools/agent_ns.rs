@@ -1,66 +1,188 @@
-//! Enter the agent's persistent user namespace, where it is uid 0.
-//!
-//! The guest boot forks an anchor process that holds a user+mount namespace with
-//! an overlay root the agent owns; commands join it via `nsenter`. Inside, the
-//! agent is root and installs packages freely, while the kernel denies it any
-//! capability in the parent namespace — PID 1's environ and `/data/state` stay
-//! unreadable. No setuid binary participates, so a macOS host's caller-relative
-//! rootfs ownership cannot break it; the join itself is Linux-only, matching the
-//! guest the runtime always ships in.
+//! Pinned handles for the managed agent execution domain.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::{fs::File, os::fd::AsRawFd, sync::Arc};
+
+static RUNTIME_CONFIG: std::sync::OnceLock<crate::config::BashConfig> = std::sync::OnceLock::new();
+
+pub(crate) fn runtime_config() -> Option<&'static crate::config::BashConfig> {
+    RUNTIME_CONFIG.get()
+}
+
+pub async fn initialize_runtime(config: &crate::Config) -> Result<(), String> {
+    let hosted_vm =
+        std::env::var_os("FLY_MACHINE_ID").is_some() && std::env::var_os("FLY_APP_NAME").is_some();
+    if !config.selfhost.managed_vm && !hosted_vm {
+        return Err(
+            "run Saturn through saturn-selfhost: native agent execution is not supported".into(),
+        );
+    }
+    #[cfg(feature = "hosted")]
+    let verified_human = config.tenant.owner.is_some() && config.tenant.edge_proof.is_some();
+    #[cfg(not(feature = "hosted"))]
+    let verified_human = false;
+    if !verified_human
+        && config
+            .selfhost
+            .operator_token
+            .as_ref()
+            .is_none_or(|token| token.len() < 32)
+    {
+        return Err("managed startup requires a launcher-issued human operator capability".into());
+    }
+    require_from_bash_config(&config.tools.bash)?;
+    super::agent_fs::validate_domain(&config.tools.bash).await?;
+    RUNTIME_CONFIG
+        .set(config.tools.bash.clone())
+        .map_err(|_| "isolation already initialized".to_string())
+}
+
+pub(crate) fn valid_environment_key(key: &str) -> bool {
+    let mut bytes = key.bytes();
+    bytes
+        .next()
+        .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
 
 pub(crate) struct AgentNsPrograms<'a> {
     pub nsenter: &'a Path,
-    pub chroot: &'a Path,
     pub env: &'a Path,
     pub bash: &'a Path,
 }
 
-/// A live agent namespace: the anchor holding it open, and the overlay root to
-/// chroot into once joined.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct AgentNs {
     anchor_pid: i32,
+    start_time: u64,
     root: PathBuf,
     home: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    handles: Option<Arc<NamespaceHandles>>,
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct NamespaceHandles {
+    user: File,
+    mount: File,
+    pid: File,
+    net: File,
+    root: File,
+}
+
+#[derive(serde::Deserialize)]
+struct Manifest {
+    version: u32,
+    pid: i32,
+    start_time: u64,
+    root: PathBuf,
+}
+
+impl PartialEq for AgentNs {
+    fn eq(&self, other: &Self) -> bool {
+        self.anchor_pid == other.anchor_pid
+            && self.start_time == other.start_time
+            && self.root == other.root
+            && self.home == other.home
+    }
+}
+impl Eq for AgentNs {}
+
 impl AgentNs {
-    /// Read the anchor pid from `pid_file`; `None` if absent, unparseable, or the
-    /// anchor is gone (a stale file must not silently downgrade to running the
-    /// command outside the namespace).
     pub fn load(pid_file: &Path, root: &Path, home: Option<&Path>) -> Option<Self> {
-        let pid: i32 = std::fs::read_to_string(pid_file)
-            .ok()?
-            .trim()
-            .parse()
-            .ok()?;
-        if !plausible_anchor_pid(pid) {
-            return None;
-        }
-        // A dead anchor whose pid got recycled would otherwise be joined blind.
-        // The replacement lives in our own user namespace; the anchor never does.
-        let theirs = std::fs::read_link(format!("/proc/{pid}/ns/user")).ok()?;
-        let ours = std::fs::read_link("/proc/self/ns/user").ok()?;
-        if theirs == ours {
-            return None;
-        }
-        Some(Self {
-            anchor_pid: pid,
-            root: root.to_path_buf(),
-            home: home.map(Path::to_path_buf),
-        })
+        Self::checked(pid_file, root, home).ok()
     }
 
-    /// Construct without a live anchor, so the join path is assertable.
+    pub fn checked(pid_file: &Path, root: &Path, home: Option<&Path>) -> Result<Self, String> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (pid_file, root, home);
+            Err("agent execution requires the managed Linux VM".into())
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            let manifest_file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(pid_file)
+                .map_err(|e| format!("cannot open isolation manifest: {e}"))?;
+            let metadata = manifest_file.metadata().map_err(|e| e.to_string())?;
+            let uid = unsafe { libc::geteuid() };
+            let gid = unsafe { libc::getegid() };
+            if !metadata.is_file() || metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
+                return Err("isolation manifest is not trusted".into());
+            }
+            let manifest: Manifest = serde_json::from_reader(manifest_file)
+                .map_err(|e| format!("invalid isolation manifest: {e}"))?;
+            if manifest.version != 1 || !plausible_anchor_pid(manifest.pid) || manifest.root != root
+            {
+                return Err("unsupported isolation manifest".into());
+            }
+            let pid = manifest.pid;
+            if process_start_time(pid)? != manifest.start_time {
+                return Err("stale isolation manifest".into());
+            }
+            for (kind, core_id) in [("uid_map", uid), ("gid_map", gid)] {
+                let maps = std::fs::read_to_string(format!("/proc/{pid}/{kind}"))
+                    .map_err(|e| format!("cannot inspect agent identity: {e}"))?;
+                if mapping_contains(&maps, core_id)? {
+                    return Err(format!("agent {kind} includes core identity"));
+                }
+            }
+            let open_namespace = |kind: &str| -> Result<File, String> {
+                let path = format!("/proc/{pid}/ns/{kind}");
+                let file = File::open(&path).map_err(|e| format!("cannot pin {kind}: {e}"))?;
+                let target = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+                    .map_err(|e| e.to_string())?;
+                let ours = std::fs::read_link(format!("/proc/self/ns/{kind}"))
+                    .map_err(|e| e.to_string())?;
+                if target == ours {
+                    return Err(format!("agent shares core {kind} namespace"));
+                }
+                Ok(file)
+            };
+            let mount = open_namespace("mnt")?;
+            // The worker pivots its namespace root before readiness. Pin its
+            // actual kernel process root, not the obsolete pre-pivot overlay path.
+            // PID/start identity is rechecked after all handles are acquired.
+            let pinned_root = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY)
+                .open(format!("/proc/{pid}/root"))
+                .map_err(|e| format!("cannot pin worker kernel root: {e}"))?;
+            let handles = NamespaceHandles {
+                user: open_namespace("user")?,
+                mount,
+                pid: open_namespace("pid")?,
+                net: open_namespace("net")?,
+                root: pinned_root,
+            };
+            if process_start_time(pid)? != manifest.start_time {
+                return Err("agent anchor changed while pinning isolation".into());
+            }
+            Ok(Self {
+                anchor_pid: pid,
+                start_time: manifest.start_time,
+                root: root.into(),
+                home: home.map(Path::to_path_buf),
+                handles: Some(Arc::new(handles)),
+            })
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(anchor_pid: i32, root: &str, home: Option<&str>) -> Self {
         Self {
             anchor_pid,
-            root: PathBuf::from(root),
+            start_time: 0,
+            root: root.into(),
             home: home.map(PathBuf::from),
+            #[cfg(target_os = "linux")]
+            handles: None,
         }
     }
 
@@ -68,7 +190,22 @@ impl AgentNs {
         self.home.as_deref()
     }
 
-    /// `--setuid 0 --setgid 0` is mandatory: the outer uid is unmapped inside.
+    fn namespace_arg(&self, kind: &str) -> OsString {
+        #[cfg(target_os = "linux")]
+        if let Some(handles) = &self.handles {
+            let fd = match kind {
+                "user" => handles.user.as_raw_fd(),
+                "mount" => handles.mount.as_raw_fd(),
+                "pid" => handles.pid.as_raw_fd(),
+                "net" => handles.net.as_raw_fd(),
+                _ => unreachable!(),
+            };
+            return format!("--{kind}=/proc/self/fd/{fd}").into();
+        }
+        let proc_kind = if kind == "mount" { "mnt" } else { kind };
+        format!("--{kind}=/proc/{}/ns/{proc_kind}", self.anchor_pid).into()
+    }
+
     pub(crate) fn argv(
         &self,
         command: &str,
@@ -76,19 +213,59 @@ impl AgentNs {
         target_env: &[(OsString, OsString)],
         programs: AgentNsPrograms<'_>,
     ) -> Vec<OsString> {
-        let pid = self.anchor_pid;
+        let mut argv = self.exec_argv(
+            programs.nsenter,
+            programs.env,
+            working_dir,
+            target_env,
+            programs.bash,
+            &[OsString::from("-c"), command.into()],
+        );
+        // nsenter pins root/cwd before entry and chroots BEFORE its mandatory
+        // PID-namespace fork. No worker-visible process retains a core root/cwd.
+        // PID entry forks by default; nsenter has no --fork option.
+        argv.shrink_to_fit();
+        argv
+    }
+
+    fn pinned_root_arg(&self) -> OsString {
+        #[cfg(target_os = "linux")]
+        if let Some(handles) = &self.handles {
+            return format!("/proc/self/fd/{}", handles.root.as_raw_fd()).into();
+        }
+        self.root.as_os_str().into()
+    }
+
+    fn root_option(&self, option: &str) -> OsString {
+        let mut value = OsString::from(option);
+        value.push(self.pinned_root_arg());
+        value
+    }
+
+    // Launcher paths, target environment and argv are kept separate to avoid shell quoting.
+    pub(crate) fn exec_argv(
+        &self,
+        nsenter: &Path,
+        env: &Path,
+        working_dir: Option<&Path>,
+        target_env: &[(OsString, OsString)],
+        program: &Path,
+        args: &[OsString],
+    ) -> Vec<OsString> {
         let mut argv = vec![
-            programs.nsenter.as_os_str().to_owned(),
-            format!("--user=/proc/{pid}/ns/user").into(),
-            format!("--mount=/proc/{pid}/ns/mnt").into(),
+            nsenter.as_os_str().into(),
+            self.namespace_arg("user"),
+            self.namespace_arg("mount"),
+            self.namespace_arg("pid"),
+            self.namespace_arg("net"),
+            self.root_option("--root="),
+            self.root_option("--wd="),
             "--setuid".into(),
             "0".into(),
             "--setgid".into(),
             "0".into(),
             "--".into(),
-            programs.chroot.as_os_str().to_owned(),
-            self.root.as_os_str().to_owned(),
-            programs.env.as_os_str().to_owned(),
+            env.as_os_str().into(),
         ];
         if let Some(dir) = working_dir {
             let mut chdir = OsString::from("--chdir=");
@@ -101,51 +278,317 @@ impl AgentNs {
             assignment.push(value);
             argv.push(assignment);
         }
-        argv.push(programs.bash.as_os_str().to_owned());
-        argv.push("-c".into());
-        argv.push(command.into());
+        argv.push(program.as_os_str().into());
+        argv.extend_from_slice(args);
         argv
     }
+
+    pub(crate) fn inherit_handles(&self, command: &mut tokio::process::Command) {
+        #[cfg(target_os = "linux")]
+        if let Some(handles) = self.handles.clone() {
+            unsafe {
+                command.pre_exec(move || {
+                    for file in [
+                        &handles.user,
+                        &handles.mount,
+                        &handles.pid,
+                        &handles.net,
+                        &handles.root,
+                    ] {
+                        let fd = file.as_raw_fd();
+                        let flags = libc::fcntl(fd, libc::F_GETFD);
+                        if flags < 0
+                            || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0
+                        {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    }
+                    Ok(())
+                });
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = command;
+    }
+
+    pub(crate) fn inherit_std_handles(&self, command: &mut std::process::Command) {
+        #[cfg(target_os = "linux")]
+        if let Some(handles) = self.handles.clone() {
+            use std::os::unix::process::CommandExt;
+            unsafe {
+                command.pre_exec(move || {
+                    for file in [
+                        &handles.user,
+                        &handles.mount,
+                        &handles.pid,
+                        &handles.net,
+                        &handles.root,
+                    ] {
+                        let fd = file.as_raw_fd();
+                        let flags = libc::fcntl(fd, libc::F_GETFD);
+                        if flags < 0
+                            || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0
+                        {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    }
+                    Ok(())
+                });
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = command;
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn mount_fd(&self) -> Result<i32, String> {
+        self.handles
+            .as_ref()
+            .map(|h| h.mount.as_raw_fd())
+            .ok_or_else(|| "missing mount handle".into())
+    }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn root_fd(&self) -> Result<i32, String> {
+        self.handles
+            .as_ref()
+            .map(|h| h.root.as_raw_fd())
+            .ok_or_else(|| "missing root handle".into())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn pid_namespace_name(&self) -> Result<PathBuf, String> {
+        let h = self.handles.as_ref().ok_or("missing PID handle")?;
+        std::fs::read_link(format!("/proc/self/fd/{}", h.pid.as_raw_fd()))
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn unused_port(cfg: &crate::config::BashConfig) -> Result<u16, String> {
+        let ns = require_from_bash_config(cfg)?;
+        #[cfg(target_os = "linux")]
+        {
+            tokio::task::spawn_blocking(move || {
+                ns.in_network(|| {
+                    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                        .map_err(|e| e.to_string())?;
+                    listener
+                        .local_addr()
+                        .map(|a| a.port())
+                        .map_err(|e| e.to_string())
+                })
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = ns;
+            Err("demo networking requires the managed VM".into())
+        }
+    }
+
+    pub fn spawn_app(
+        cfg: &crate::config::BashConfig,
+        command: &str,
+        working_dir: Option<&Path>,
+        port: u16,
+    ) -> Result<tokio::process::Child, String> {
+        let ns = require_from_bash_config(cfg)?;
+        let mut environment = vec![("PORT".into(), port.to_string().into())];
+        if let Some(home) = ns.home() {
+            environment.push(("HOME".into(), home.as_os_str().into()));
+        }
+        let argv = ns.argv(
+            command,
+            working_dir,
+            &environment,
+            AgentNsPrograms {
+                nsenter: Path::new("/usr/bin/nsenter"),
+                env: Path::new("/usr/bin/env"),
+                bash: Path::new("/bin/bash"),
+            },
+        );
+        let mut cmd = tokio::process::Command::new(&argv[0]);
+        cmd.args(&argv[1..]);
+        ns.inherit_handles(&mut cmd);
+        super::sandbox::apply_safe_env(&mut cmd, super::sandbox::SAFE_ENV_FORWARD_MCP);
+        // Sole caller transfers immediately to OwnedProcess, which owns group
+        // termination before reaping. Other spawn paths retain their own policy.
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(false);
+        #[cfg(unix)]
+        cmd.process_group(0);
+        cmd.spawn().map_err(|e| e.to_string())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn in_network<T>(&self, operation: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let handles = self.handles.as_ref().ok_or("missing network handle")?;
+        let original = File::open("/proc/thread-self/ns/net").map_err(|e| e.to_string())?;
+        if unsafe { libc::setns(handles.net.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
+            return Err(format!(
+                "cannot enter agent network: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        struct Restore(File);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                if unsafe { libc::setns(self.0.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
+                    std::process::abort();
+                }
+            }
+        }
+        let _restore = Restore(original);
+        operation()
+    }
+
+    pub async fn connect_tcp_bound(
+        cfg: &crate::config::BashConfig,
+        port: u16,
+        expected: &AgentNs,
+    ) -> Result<tokio::net::TcpStream, String> {
+        let current = require_from_bash_config(cfg)?;
+        if &current != expected {
+            return Err("demo registration belongs to an expired worker generation".into());
+        }
+        current.connect_in_domain(port).await
+    }
+
+    pub async fn connect_tcp(
+        cfg: &crate::config::BashConfig,
+        port: u16,
+    ) -> Result<tokio::net::TcpStream, String> {
+        require_from_bash_config(cfg)?.connect_in_domain(port).await
+    }
+
+    async fn connect_in_domain(&self, port: u16) -> Result<tokio::net::TcpStream, String> {
+        let ns = self.clone();
+        #[cfg(target_os = "linux")]
+        {
+            let stream =
+                tokio::task::spawn_blocking(move || -> Result<std::net::TcpStream, String> {
+                    let result = ns.in_network(|| {
+                        std::net::TcpStream::connect_timeout(
+                            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                            std::time::Duration::from_secs(10),
+                        )
+                        .map_err(|e| e.to_string())
+                    });
+                    let stream = result.map_err(|e| e.to_string())?;
+                    stream.set_nonblocking(true).map_err(|e| e.to_string())?;
+                    Ok(stream)
+                })
+                .await
+                .map_err(|e| e.to_string())??;
+            tokio::net::TcpStream::from_std(stream).map_err(|e| e.to_string())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (ns, port);
+            Err("agent networking requires the managed VM".into())
+        }
+    }
 }
 
-/// Resolve the namespace from bash config, re-reading the anchor each call so a
-/// restarted anchor is picked up. `None` degrades to the `runuser` path, which is
-/// strictly more restrictive — never the other way around.
-pub fn from_bash_config(cfg: &crate::config::BashConfig) -> Option<AgentNs> {
-    let configured = cfg.namespace_pid_file.as_deref();
-    // Both or neither: half a config disables installs, and reading it as
-    // "not configured" would swallow the typo that caused it.
-    let ns = match (configured, cfg.namespace_root.as_deref()) {
+pub fn try_from_bash_config(cfg: &crate::config::BashConfig) -> Result<Option<AgentNs>, String> {
+    let cfg = runtime_config().unwrap_or(cfg);
+    match (
+        cfg.namespace_pid_file.as_deref(),
+        cfg.namespace_root.as_deref(),
+    ) {
         (Some(pid_file), Some(root)) => {
             let home = cfg.user.as_deref().and_then(user_home);
-            AgentNs::load(Path::new(pid_file), Path::new(root), home.as_deref())
+            let namespace =
+                AgentNs::checked(Path::new(pid_file), Path::new(root), home.as_deref())?;
+            #[cfg(target_os = "linux")]
+            if let Some(user) = cfg.user.as_deref() {
+                let (uid, gid) =
+                    super::agent_fs::resolve_agent_ids(user).ok_or("unknown agent identity")?;
+                for (kind, expected) in [("uid_map", uid), ("gid_map", gid)] {
+                    let map =
+                        std::fs::read_to_string(format!("/proc/{}/{kind}", namespace.anchor_pid))
+                            .map_err(|e| e.to_string())?;
+                    if mapped_root_identity(&map)? != expected {
+                        return Err(format!(
+                            "worker {kind} does not map the configured agent identity"
+                        ));
+                    }
+                }
+            }
+            Ok(Some(namespace))
         }
-        (None, None) => return None,
-        _ => None,
-    };
-    if ns.is_none() {
-        // Configured but absent means agents silently lost package installs,
-        // which is otherwise invisible from the runtime side.
-        static WARNED: std::sync::Once = std::sync::Once::new();
-        WARNED.call_once(|| {
-            tracing::warn!(
-                pid_file = configured.unwrap_or("<unset>"),
-                "agent namespace configured but no live anchor; commands run unprivileged"
-            );
-        });
+        (None, None) => Ok(None),
+        _ => Err("both agent namespace paths are required".into()),
     }
-    ns
 }
 
-/// The anchor is always a forked child, so 1 and below can only be the
-/// supervisor's own namespace — where the runtime's secrets live — or nonsense.
+pub fn require_from_bash_config(cfg: &crate::config::BashConfig) -> Result<AgentNs, String> {
+    try_from_bash_config(cfg)?
+        .ok_or_else(|| "agent execution requires the managed VM isolation backend".into())
+}
+
+pub fn from_bash_config(cfg: &crate::config::BashConfig) -> Option<AgentNs> {
+    try_from_bash_config(cfg).ok().flatten()
+}
+
 fn plausible_anchor_pid(pid: i32) -> bool {
     pid > 1
 }
 
-/// Home directory of `user` from the passwd database, memoized per name.
-/// Keyed by user, not process-wide: a single slot would pin the first name
-/// resolved and cache a transient lookup failure forever.
+#[cfg(target_os = "linux")]
+fn process_start_time(pid: i32) -> Result<u64, String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).map_err(|e| e.to_string())?;
+    stat.rsplit_once(')')
+        .and_then(|(_, tail)| tail.split_whitespace().nth(19))
+        .and_then(|field| field.parse().ok())
+        .ok_or_else(|| "invalid anchor start time".into())
+}
+
+#[cfg(target_os = "linux")]
+fn mapped_root_identity(map: &str) -> Result<u32, String> {
+    for line in map.lines() {
+        let fields: Vec<u64> = line
+            .split_whitespace()
+            .map(str::parse)
+            .collect::<Result<_, _>>()
+            .map_err(|_| "invalid identity map")?;
+        if fields.len() != 3 {
+            return Err("invalid identity map".into());
+        }
+        if fields[0] == 0 && fields[2] > 0 {
+            return fields[1]
+                .try_into()
+                .map_err(|_| "invalid mapped identity".into());
+        }
+    }
+    Err("worker has no mapped root identity".into())
+}
+
+#[cfg(target_os = "linux")]
+fn mapping_contains(map: &str, identity: u32) -> Result<bool, String> {
+    let mut found = false;
+    for line in map.lines() {
+        let values: Vec<u64> = line
+            .split_whitespace()
+            .map(str::parse)
+            .collect::<Result<_, _>>()
+            .map_err(|_| "invalid agent identity map".to_string())?;
+        if values.len() != 3 || values[2] == 0 {
+            return Err("invalid agent identity map".into());
+        }
+        let end = values[1]
+            .checked_add(values[2])
+            .ok_or_else(|| "invalid identity range".to_string())?;
+        found |= u64::from(identity) >= values[1] && u64::from(identity) < end;
+    }
+    if map.trim().is_empty() {
+        return Err("empty agent identity map".into());
+    }
+    Ok(found)
+}
+
 pub(crate) fn user_home(user: &str) -> Option<PathBuf> {
     use std::collections::HashMap;
     use std::sync::{OnceLock, RwLock};
@@ -154,7 +597,7 @@ pub(crate) fn user_home(user: &str) -> Option<PathBuf> {
     if let Some(hit) = cache.read().ok().and_then(|m| m.get(user).cloned()) {
         return Some(hit);
     }
-    let out = std::process::Command::new("getent")
+    let out = std::process::Command::new("/usr/bin/getent")
         .arg("passwd")
         .arg(user)
         .output()
@@ -176,11 +619,7 @@ mod tests {
     use super::*;
 
     fn ns() -> AgentNs {
-        AgentNs {
-            anchor_pid: 42,
-            root: PathBuf::from("/data/agentroot/merged"),
-            home: None,
-        }
+        AgentNs::for_test(42, "/data/agentroot/merged", None)
     }
 
     fn ns_with_home() -> AgentNs {
@@ -202,7 +641,6 @@ mod tests {
             target_env,
             AgentNsPrograms {
                 nsenter: Path::new("/operator/nsenter"),
-                chroot: Path::new("/operator/chroot"),
                 env: Path::new("/operator/env"),
                 bash: Path::new("/operator/bash"),
             },
@@ -210,6 +648,37 @@ mod tests {
         .into_iter()
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn identity_maps_never_include_core_and_bind_worker_root_to_agent() {
+        assert!(mapping_contains("0 0 1\n", 0).unwrap());
+        assert!(!mapping_contains("0 1001 1\n1 100000 65536\n", 0).unwrap());
+        assert_eq!(
+            mapped_root_identity("0 1001 1\n1 100000 65536\n").unwrap(),
+            1001
+        );
+        assert!(mapped_root_identity("1 100000 65536\n").is_err());
+        for invalid in [
+            "",
+            "bad",
+            "0 0 0",
+            "0 0",
+            "0 0 18446744073709551615\n1 10 18446744073709551615",
+        ] {
+            assert!(mapping_contains(invalid, 0).is_err());
+        }
+    }
+
+    #[test]
+    fn reused_pid_with_new_start_time_is_a_different_domain() {
+        let first = ns();
+        let second = AgentNs {
+            start_time: 1,
+            ..first.clone()
+        };
+        assert_ne!(first, second);
     }
 
     #[test]
@@ -230,8 +699,13 @@ mod tests {
     #[test]
     fn argv_uses_operator_launchers_across_chroot() {
         let argv = argv(&ns(), "echo hi", None, &[]);
-        let chroot = argv.iter().position(|a| a == "/operator/chroot").unwrap();
-        assert_eq!(argv[chroot + 1], "/data/agentroot/merged");
+        let chroot = argv
+            .iter()
+            .position(|a| a == "--root=/data/agentroot/merged")
+            .unwrap();
+        assert!(argv.contains(&"--wd=/data/agentroot/merged".into()));
+        assert!(!argv.contains(&"--fork".into()));
+        assert!(!argv.contains(&"--no-fork".into()));
         let env = argv.iter().position(|a| a == "/operator/env").unwrap();
         let bash = argv.iter().position(|a| a == "/operator/bash").unwrap();
         assert!(chroot < env && env < bash);
@@ -246,7 +720,7 @@ mod tests {
             .iter()
             .position(|a| a == "--chdir=/data/workspace/a1")
             .expect("workdir must ride as env --chdir");
-        let chroot = argv.iter().position(|a| a == "/operator/chroot").unwrap();
+        let chroot = argv.iter().position(|a| a.starts_with("--root=")).unwrap();
         assert!(chroot < chdir, "chdir must resolve inside the new root");
     }
 
@@ -260,7 +734,7 @@ mod tests {
             ),
         ];
         let argv = argv(&ns_with_home(), "git push", None, &target_env);
-        let chroot = argv.iter().position(|a| a == "/operator/chroot").unwrap();
+        let chroot = argv.iter().position(|a| a.starts_with("--root=")).unwrap();
         let home = argv
             .iter()
             .position(|a| a == "HOME=/data/workspace")
@@ -328,7 +802,7 @@ mod tests {
             "pid file alone is missing"
         );
         cfg.namespace_pid_file = Some("/nonexistent/anchor.pid".into());
-        // Both set but no anchor: still no namespace, so bash drops to runuser.
+        // Both set but no anchor: require_from_bash_config fails, never a fallback.
         assert!(from_bash_config(&cfg).is_none());
     }
 
