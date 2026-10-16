@@ -13,9 +13,11 @@ if [[ "${SATURN_AGENT_NS:-1}" != 1 ]]; then
 fi
 # /data/state stays root-only (0700) so the unprivileged `agent` user
 # (bash-tool cmds) can't read the DBs; workspace leaves are agent-owned.
-mkdir -p /data/state
-chown root:root /data/state
-chmod 0700      /data/state
+# SQLite probes /var/tmp before /tmp; the read-only virtiofs export can pass
+# access(2) yet fail open(2). Use private disk spill storage, not /tmp tmpfs.
+# Probe before either SQLite application starts, never set process env late.
+/usr/bin/python3 /usr/local/bin/sqlite-temp.py
+export SQLITE_TMPDIR=/data/state/sqlite-tmp
 # Gated on config targeting /data/state, else we'd orphan data still
 # read from /data. WAL-atomic: -wal/-shm move only with their own DB;
 # strays from a briefly-wrong env are deleted, never merged.

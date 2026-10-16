@@ -57,6 +57,7 @@ COPY saturn/saturn.docker.toml /app/saturn.toml
 # Shared launcher — same script the prod tenant image uses. ROLE=runtime
 # selects the single-process supervisor branch.
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
+COPY docker/sqlite-temp.py /usr/local/bin/sqlite-temp.py
 COPY docker/agent-ns.py /usr/local/bin/agent-ns.py
 COPY docker/tests/isolation_probe.py /usr/local/bin/isolation-probe.py
 RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/agent-ns.py

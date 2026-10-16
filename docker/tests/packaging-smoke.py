@@ -95,7 +95,7 @@ def main():
         dockerfile.write_text(r'''FROM ubuntu:24.04
 RUN apt-get update && apt-get install -y --no-install-recommends python3 git curl passwd util-linux slirp4netns procps ca-certificates && rm -r /var/lib/apt/lists/*
 RUN useradd --home-dir /data/workspace --shell /bin/bash agent && mkdir -p /app
-COPY docker/entrypoint.sh docker/agent-ns.py /usr/local/bin/
+COPY docker/entrypoint.sh docker/agent-ns.py docker/sqlite-temp.py /usr/local/bin/
 COPY docker/tests/isolation_probe.py /usr/local/bin/isolation-probe.py
 COPY docker/Caddyfile /app/Caddyfile
 RUN printf '#!/bin/bash\necho $$ >> /data/state/saturn-starts\nwhile [[ ! -f /data/state/restart ]]; do sleep 0.1; done\nrm /data/state/restart\nexit 75\n' > /usr/local/bin/saturn \

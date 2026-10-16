@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""CI headroom policy tests: never start a VM to test validation."""
+import contextlib
+import importlib.util
+import io
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+SPEC = importlib.util.spec_from_file_location('sqlite_gate', Path(__file__).resolve().parents[1] / 'verify-sqlite-temp.py')
+gate = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(gate)
+IMAGE = 'ghcr.io/zer0dot/saturn-tenant@sha256:' + 'a' * 64
+
+
+class Headroom(unittest.TestCase):
+    def test_trace_acceptance_excludes_python_and_retains_every_runtime_failure(self):
+        def core(kind):
+            return 'SQLITE338_CORE ' + json.dumps({'kind': kind})
+        def trace(**record):
+            return 'SQLITE338_TRACE ' + json.dumps(record)
+        python_write = trace(kind='temp-file-write', path='/tmp/etilqs_python', bytes=4096)
+        runtime_write = trace(kind='temp-file-write', path='/data/state/sqlite-tmp/etilqs_runtime', bytes=4096)
+        log = '\n'.join([core('identity'), python_write, core('runtime-exec'), runtime_write,
+            trace(kind='trace-error', errno=5),
+            trace(kind='temp-path-syscall', call='openat', error='EROFS'),
+            trace(kind='temp-file-write-error', error='ENOSPC'),
+            core('identity'), python_write])
+        report = gate.runtime_evidence(log)
+        self.assertEqual(len(report['runtime_temp_writes']), 1)
+        self.assertEqual(report['runtime_temp_writes'][0]['path'], '/data/state/sqlite-tmp/etilqs_runtime')
+        self.assertEqual(report['runtime_trace_errors'][0]['errno'], 5)
+        self.assertEqual(report['runtime_temp_open_failures'][0]['error'], 'EROFS')
+        self.assertEqual(report['runtime_temp_write_failures'][0]['error'], 'ENOSPC')
+        self.assertFalse(gate.runtime_evidence(core('identity') + '\n' + python_write)['runtime_temp_file_spill_observed'])
+
+    def test_invalid_or_insufficient_budget_has_no_effects(self):
+        cases = [(['--host-free-gib', '11'], 20), (['--host-free-gib', '12'], 11), ([], 15)]
+        for options, free_gib in cases:
+            args = ['verify-sqlite-temp.py', '--launcher', sys.executable, '--image', IMAGE, *options]
+            with patch.object(sys, 'argv', args), patch.object(gate.os, 'geteuid', return_value=1000), \
+                    patch.object(gate.shutil, 'disk_usage', return_value=type('Usage', (), {'free': free_gib * 1024**3})()), \
+                    patch.object(gate.tempfile, 'mkdtemp') as mkdir, \
+                    patch.object(gate.subprocess, 'run') as process, \
+                    contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as result:
+                    gate.main()
+                self.assertEqual(result.exception.code, 2)
+                mkdir.assert_not_called()
+                process.assert_not_called()
+
+    def test_real_soft_signals_preserve_bounded_cleanup_and_failure_evidence(self):
+        # Real subprocesses/signals, but a harmless fake launcher, not a VM.
+        for signum, logs_timeout in ((15, False), (2, True)):
+            with self.subTest(signum=signum, logs_timeout=logs_timeout), \
+                    tempfile.TemporaryDirectory(prefix='sqlite-gate-signal-') as directory:
+                parent = Path(directory)
+                root = parent / 'disposable'
+                root.mkdir()
+                calls = parent / 'calls.jsonl'
+                launcher = parent / 'launcher'
+                launcher.write_text(f"""#!{sys.executable}
+import json, os, signal, sys, time
+with open({str(calls)!r}, 'a') as output:
+    output.write(json.dumps({{'command': sys.argv[1:], 'home': os.environ['HOME'], 'data': os.environ['SATURN_HOME']}}) + '\\n')
+if sys.argv[1] == '--launcher-version':
+    print('saturn-selfhost 0.2.33')
+elif sys.argv[1] == 'up':
+    os.kill(os.getppid(), {signum})
+    time.sleep(5)
+elif sys.argv[1] == 'logs' and {logs_timeout!r}:
+    time.sleep(5)
+""")
+                launcher.chmod(0o755)
+                wrapper = parent / 'runner.py'
+                wrapper.write_text(f"""import importlib.util, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location('gate', {str(SPEC.origin)!r})
+gate = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(gate)
+gate.os.geteuid = lambda: 1000
+gate.tempfile.mkdtemp = lambda **kwargs: {str(root)!r}
+gate.shutil.disk_usage = lambda path: type('Usage', (), {{'free': 20 * 1024**3}})()
+gate.make_fixture = lambda root: (root / 'unused-archive', {{}})
+original_run = gate.subprocess.run
+def run(command, **kwargs):
+    if command[1] == 'logs':
+        kwargs['timeout'] = 0.05
+    return original_run(command, **kwargs)
+gate.subprocess.run = run
+sys.argv = ['verify-sqlite-temp.py', '--launcher', {str(launcher)!r}, '--image', {IMAGE!r}]
+gate.main()
+""")
+                result = subprocess.run([sys.executable, str(wrapper)], capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                rows = [json.loads(line) for line in calls.read_text().splitlines()]
+                self.assertEqual([row['command'][0] for row in rows], ['--launcher-version', 'up', 'logs', 'down'])
+                self.assertTrue(all(row['home'] == str(root / 'home') and row['data'] == str(root / 'data') for row in rows))
+                report = json.loads((root / 'evidence/report.json').read_text())
+                self.assertEqual(report['status'], 'diagnostic-failed')
+                self.assertEqual(report['termination_signal'], 'SIGTERM' if signum == 15 else 'SIGINT')
+                self.assertEqual(report['disposable_down_exit'], 0)
+                self.assertEqual('log_capture_error' in report, logs_timeout)
+                self.assertTrue((root / 'evidence.tar.gz').is_file())
+
+    def test_explicit_ci_budget_recorded_default_and_guest_guards_unchanged(self):
+        with tempfile.TemporaryDirectory(prefix='sqlite-gate-test-') as directory:
+            root = Path(directory)
+            args = ['verify-sqlite-temp.py', '--launcher', sys.executable, '--image', IMAGE, '--host-free-gib', '12']
+            def run(command, **_kwargs):
+                self.assertEqual(command[1:], ['--launcher-version'])
+                return subprocess.CompletedProcess(command, 0, 'saturn-selfhost 0.2.33\n', '')
+            with patch.object(sys, 'argv', args), patch.object(gate.os, 'geteuid', return_value=1000), \
+                    patch.object(gate.shutil, 'disk_usage', return_value=type('Usage', (), {'free': 13 * 1024**3})()), \
+                    patch.object(gate.tempfile, 'mkdtemp', return_value=str(root)), \
+                    patch.object(gate.subprocess, 'check_output', return_value='synthetic-head'), \
+                    patch.object(gate.platform, 'platform', return_value='synthetic-host'), \
+                    patch.object(gate.subprocess, 'run', side_effect=run) as process, \
+                    patch.object(gate, 'make_fixture', side_effect=RuntimeError('stop before fixture/VM')), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    gate.main()
+            self.assertEqual(process.call_count, 1)
+            report = json.loads((root / 'evidence/report.json').read_text())
+            self.assertEqual(report['host_free_guard_gib'], 12)
+            self.assertEqual(gate.HOST_FREE_GIB, 16)
+            self.assertEqual(report['disposable_data_size_gib'], 8)
+            self.assertEqual(report['agent_root_min_free_bytes'], 2 * 1024**3)
+            self.assertNotIn('empty_boot_exit', report)
+            self.assertNotIn('disposable_down_exit', report)
+
+
+if __name__ == '__main__':
+    unittest.main()
