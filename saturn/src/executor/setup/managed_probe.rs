@@ -242,7 +242,9 @@ pub(crate) async fn run(bash: crate::config::BashConfig) {
                 .unwrap();
             assert!(positive[0].user_parts.iter().any(|part| match part {
                 ContentPart::Text(text) =>
-                    *extension == "txt" && text.contains("positive worker attachment"),
+                    *extension == "txt"
+                        && text.contains("sha256=")
+                        && !text.contains("positive worker attachment"),
                 ContentPart::Binary(_) => *extension != "txt",
                 _ => false,
             }));

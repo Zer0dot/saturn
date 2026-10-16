@@ -323,6 +323,30 @@ pub fn output_budget(context_config: &ContextConfig, ceiling: u32) -> u32 {
 }
 
 impl ExecutorContext {
+    pub(super) fn archive(&self) -> crate::context::ingress::Archive<'_> {
+        match self.workspace_dir.as_deref() {
+            Some(root) => crate::context::ingress::Archive::Workspace(root),
+            None => crate::context::ingress::Archive::Uploads(&self.uploads_dir),
+        }
+    }
+
+    pub(super) fn input_budget(&self) -> usize {
+        self.context_config.max_tokens.saturating_sub(
+            self.chat_options(TURN_MAX_OUTPUT_TOKENS)
+                .max_tokens
+                .unwrap_or(0) as usize,
+        )
+    }
+
+    pub(super) fn bound_context(&self, messages: &mut [ChatMessage]) -> std::io::Result<()> {
+        crate::context::ingress::bound_messages(
+            messages,
+            self.input_budget(),
+            Some(self.archive()),
+        )?;
+        crate::context::ingress::check_request_bytes(messages, &[])
+    }
+
     /// Provider shim at a given effort; shared by both builders below.
     fn provider_options(&self, effort: &str) -> ChatOptions {
         let dispatch_provider = {
@@ -411,6 +435,7 @@ impl ExecutorContext {
                 Some(self.context_config.max_tokens.saturating_sub(
                     self.compaction_chat_options().max_tokens.unwrap_or(0) as usize,
                 )),
+                Some(self.archive()),
                 &self.compaction_chat_options(),
                 interrupt_rx.as_deref_mut(),
                 Some(&self.interrupt_map),

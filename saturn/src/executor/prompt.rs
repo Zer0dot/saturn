@@ -60,6 +60,13 @@ impl ExecutorContext {
         let mut messages = vec![ChatMessage::system(system_prompt)];
         messages.extend(history);
 
+        crate::context::ingress::reference_automatic_history(
+            &self.pool,
+            &agent.id,
+            &mut messages,
+            Some(self.archive()),
+        )
+        .await?;
         self.normalize_history_for_provider(&agent.id, &mut messages);
 
         // Skip messages a prior partial attempt persisted; loaded history has them.
@@ -96,6 +103,7 @@ impl ExecutorContext {
             warn!(agent_id = %agent.id, count = merges, "Coalesced adjacent user turns before LLM call");
         }
 
+        self.bound_context(&mut messages)?;
         Ok((messages, to_append.len()))
     }
 }

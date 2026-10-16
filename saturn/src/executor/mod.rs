@@ -271,6 +271,8 @@ pub(crate) async fn resolve_github_auth(
 
 #[derive(Error, Debug)]
 pub enum ExecutorError {
+    #[error("Context ingress: {0}")]
+    Ingress(#[from] std::io::Error),
     #[error("Database error: {0}")]
     Database(#[from] sqlx::Error),
     #[error("LLM error: {0}")]
@@ -378,8 +380,16 @@ impl ExecutorContext {
             None => self.fetch_message_and_setup(&agent).await?,
         };
 
-        let (mut history, _) = context::get_history_with_token_count(&self.pool, &agent.id).await?;
+        let mut history = db::get_history_messages(&self.pool, &agent.id).await?;
+        context::ingress::reference_automatic_history(
+            &self.pool,
+            &agent.id,
+            &mut history,
+            Some(self.archive()),
+        )
+        .await?;
         self.normalize_history_for_provider(&agent.id, &mut history);
+        self.bound_context(&mut history)?;
         let token_count = context::count_history_tokens(&history);
         let history = match self
             .pre_turn_compaction(&agent.id, history, token_count, Some(&mut interrupt_rx))

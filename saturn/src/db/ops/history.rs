@@ -170,7 +170,8 @@ pub async fn latest_history_entry(
 /// fork mid-turn); anchor = the row still `processed = 0`, returns `anchor - 1`,
 /// or latest rowid when idle. At most one anchor can exist: queued messages
 /// get no history row until their own turn starts, and post-turn cleanup
-/// marks processed even on interrupt — `MIN` is defensive.
+/// marks processed even on interrupt — `MIN` is defensive. Inherited message
+/// links preserve attachment provenance, not deliveries to the copied agent.
 pub async fn get_pre_inflight_snapshot_rowid(
     pool: &SqlitePool,
     agent_id: &str,
@@ -178,7 +179,7 @@ pub async fn get_pre_inflight_snapshot_rowid(
     let row: Option<(Option<i64>,)> = sqlx::query_as(
         "SELECT MIN(h.rowid) FROM agent_history h
          JOIN messages m ON m.id = h.message_id
-         WHERE h.agent_id = ? AND m.processed = 0",
+         WHERE h.agent_id = ? AND m.to_agent = h.agent_id AND m.processed = 0",
     )
     .bind(agent_id)
     .fetch_optional(pool)

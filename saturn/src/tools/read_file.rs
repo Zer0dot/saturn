@@ -137,10 +137,28 @@ pub fn is_binary_extension(path: &Path) -> bool {
 /// pathname validation alone is not authority to read from the core filesystem.
 pub fn read_as_content_parts(path: &Path) -> Result<Vec<ContentPart>, std::io::Error> {
     let bytes = super::agent_fs::read_regular(path)?;
-    Ok(attachment_parts_from_bytes(path, bytes))
+    Ok(explicit_parts_from_bytes(path, bytes))
 }
 
 pub(crate) fn attachment_parts_from_bytes(path: &Path, bytes: Vec<u8>) -> Vec<ContentPart> {
+    let mime = mime_guess::from_path(path).first_or_octet_stream();
+    let media = mime.essence_str().starts_with("image/")
+        || mime.essence_str().starts_with("audio/")
+        || mime.essence_str().starts_with("video/")
+        || is_binary_extension(path);
+    if !media && (mime.essence_str().starts_with("text/") || std::str::from_utf8(&bytes).is_ok()) {
+        use sha2::Digest;
+        let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+        let hash = hex::encode(Sha256::digest(&bytes));
+        return vec![ContentPart::Text(format!(
+            "[File: {filename} ({mime})] at {}; {} bytes; sha256={hash}. Use read_upload with filename or read_file to read it explicitly.",
+            path.display(), bytes.len()
+        ))];
+    }
+    content_parts_from_bytes(path, bytes, false)
+}
+
+fn explicit_parts_from_bytes(path: &Path, bytes: Vec<u8>) -> Vec<ContentPart> {
     let mime = mime_guess::from_path(path).first_or_octet_stream();
     let inline_text = (mime.essence_str().starts_with("text/")
         && !matches!(mime.essence_str(), "text/html" | "text/xml"))

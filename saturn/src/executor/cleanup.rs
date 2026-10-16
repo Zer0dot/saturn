@@ -94,8 +94,16 @@ impl ExecutorContext {
         }
 
         // Compact now so the next message doesn't wait.
-        let (mut history, _) = context::get_history_with_token_count(&self.pool, &agent.id).await?;
+        let mut history = db::get_history_messages(&self.pool, &agent.id).await?;
+        context::ingress::reference_automatic_history(
+            &self.pool,
+            &agent.id,
+            &mut history,
+            Some(self.archive()),
+        )
+        .await?;
         self.normalize_history_for_provider(&agent.id, &mut history);
+        self.bound_context(&mut history)?;
         let token_count = context::count_history_tokens(&history);
         if token_count >= self.context_config.compact_threshold {
             info!(agent_id = %agent.id, tokens = token_count, "Post-turn compaction triggered");

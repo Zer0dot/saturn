@@ -122,7 +122,7 @@ async fn duplicate_clones_config_history_and_appends_notice() {
     let (app, pool, cookie) = crate::common::test_app_authed().await;
     let source = seed_source(&pool).await;
     decorate_source(&pool, &source.id).await;
-    // A message-linked source row: the copy must own it as a settled row.
+    // A message-linked source row: retain its provenance, not a new delivery.
     let follow_up = ChatMessage {
         role: ChatRole::User,
         content: MessageContent::from_text("and the grass?"),
@@ -181,16 +181,22 @@ async fn duplicate_clones_config_history_and_appends_notice() {
         "no ask/fork guidance may appear in a duplicate: {blob}"
     );
 
-    // Copied rows are settled — a preserved message_id would make
-    // history_has_message treat the source's messages as already delivered.
-    let dangling: (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM agent_history WHERE agent_id = ? AND message_id IS NOT NULL",
+    // Copied links remain authoritative attachment provenance. They must not
+    // turn the original recipient's delivery into an in-flight copy turn.
+    let linked: Vec<String> = sqlx::query_scalar(
+        "SELECT message_id FROM agent_history WHERE agent_id = ? AND message_id IS NOT NULL",
     )
     .bind(&new_id)
-    .fetch_one(&pool)
+    .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(dangling.0, 0, "copied rows must have message_id = NULL");
+    assert_eq!(linked, vec!["m-source-1"]);
+    assert_eq!(
+        db::get_pre_inflight_snapshot_rowid(&pool, &new_id)
+            .await
+            .unwrap(),
+        db::get_latest_history_rowid(&pool, &new_id).await.unwrap(),
+    );
 
     // Every copied config column, asserted on the DB row (the 201 body is
     // built from the source struct and would mask a persistence regression).

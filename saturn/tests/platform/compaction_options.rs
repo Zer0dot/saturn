@@ -4,7 +4,7 @@
 //! adapter's 64K/128K default silently eats the headroom compaction needs).
 //! Every attempt must also land exactly one terminal SSE event.
 
-use saturn::context::{compact_history, CompactionError};
+use saturn::context::{compact_history_in_workspace as compact_history, CompactionError};
 use saturn::db;
 use saturn::events::SystemEvent;
 use saturn::executor::{
@@ -114,6 +114,11 @@ fn summary_body() -> Value {
     })
 }
 
+fn persisted_summary_len(history: &[genai::chat::ChatMessage]) -> usize {
+    let text = history[0].content.parts()[0].as_text().unwrap();
+    text.split_once("\n\n").unwrap().1.strip_suffix("\n\n[tool#/result# are historical records; output bodies omitted; never replay automatically.]").unwrap().len()
+}
+
 async fn sent_request_body(server: &MockServer) -> Value {
     let reqs = server.received_requests().await.unwrap();
     assert_eq!(reqs.len(), 1, "compaction should issue exactly one call");
@@ -122,6 +127,7 @@ async fn sent_request_body(server: &MockServer) -> Value {
 
 #[tokio::test]
 async fn compaction_request_carries_refusal_fallback_and_bounded_max_tokens() {
+    let archive = tempfile::tempdir().unwrap();
     let pool = test_pool().await;
     let agent_id = agent_with_history(&pool).await;
     let server = anthropic_mock(summary_body()).await;
@@ -137,6 +143,7 @@ async fn compaction_request_carries_refusal_fallback_and_bounded_max_tokens() {
         &compaction_options(),
         None,
         None,
+        archive.path(),
     )
     .await
     .expect("summary response compacts");
@@ -158,6 +165,7 @@ async fn compaction_request_carries_refusal_fallback_and_bounded_max_tokens() {
 
 #[tokio::test]
 async fn a_fork_past_its_snapshot_bound_keeps_a_verbatim_tail() {
+    let archive = tempfile::tempdir().unwrap();
     // Whole-replace is forced only while inherited rows exist, because the
     // split index can't map across them. A fork whose bound compaction already
     // cleared owns every row, so degrading it to whole-replace would burn its
@@ -210,6 +218,7 @@ async fn a_fork_past_its_snapshot_bound_keeps_a_verbatim_tail() {
         &compaction_options(),
         None,
         None,
+        archive.path(),
     )
     .await
     .expect("compacts");
@@ -247,6 +256,7 @@ async fn production_compaction_call_sends_the_builder_it_owns() {
 
 #[tokio::test]
 async fn classifier_decline_reports_refusal_not_empty_summary() {
+    let archive = tempfile::tempdir().unwrap();
     let pool = test_pool().await;
     let agent_id = agent_with_history(&pool).await;
     let server = anthropic_mock(refusal_body()).await;
@@ -262,6 +272,7 @@ async fn classifier_decline_reports_refusal_not_empty_summary() {
         &compaction_options(),
         None,
         None,
+        archive.path(),
     )
     .await
     .expect_err("a decline is a failure, not an empty summary");
@@ -274,13 +285,14 @@ async fn classifier_decline_reports_refusal_not_empty_summary() {
 
 #[tokio::test]
 async fn every_attempt_emits_exactly_one_terminal_event() {
+    let archive = tempfile::tempdir().unwrap();
     let pool = test_pool().await;
     let (tx, mut rx) = broadcast::channel(64);
 
     // Success rewrites history and reports the summary length.
     let agent_id = agent_with_history(&pool).await;
     let ok_server = anthropic_mock(summary_body()).await;
-    compact_history(
+    let compacted = compact_history(
         &pool,
         &agent_id,
         MODEL,
@@ -290,12 +302,13 @@ async fn every_attempt_emits_exactly_one_terminal_event() {
         &compaction_options(),
         None,
         None,
+        archive.path(),
     )
     .await
     .unwrap();
     assert_eq!(
         drain_compaction_events(&mut rx),
-        vec!["completed:27".to_string()],
+        vec![format!("completed:{}", persisted_summary_len(&compacted))],
         "a successful compaction reports the summary it wrote"
     );
 
@@ -315,6 +328,7 @@ async fn every_attempt_emits_exactly_one_terminal_event() {
         &compaction_options(),
         None,
         None,
+        archive.path(),
     )
     .await
     .unwrap();
@@ -332,6 +346,7 @@ async fn every_attempt_emits_exactly_one_terminal_event() {
 
 #[tokio::test]
 async fn truncated_summary_is_refused_rather_than_committed() {
+    let archive = tempfile::tempdir().unwrap();
     // Committing it would delete the rows the summary never covered.
     let pool = test_pool().await;
     let agent_id = agent_with_history(&pool).await;
@@ -351,6 +366,7 @@ async fn truncated_summary_is_refused_rather_than_committed() {
         &compaction_options(),
         None,
         None,
+        archive.path(),
     )
     .await
     .expect_err("a truncated summary must not be committed");
@@ -368,17 +384,34 @@ async fn truncated_summary_is_refused_rather_than_committed() {
     assert_eq!(after.len(), before.len(), "history must survive intact");
 }
 
+struct TestExecutor {
+    inner: ExecutorContext,
+    _archive: std::sync::Arc<tempfile::TempDir>,
+}
+impl std::ops::Deref for TestExecutor {
+    type Target = ExecutorContext;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+impl std::ops::DerefMut for TestExecutor {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
+
 /// Minimal executor; only the options builders are exercised here.
 fn executor_for(
     pool: sqlx::SqlitePool,
     model: &str,
     cfg: saturn::config::ContextConfig,
-) -> saturn::executor::ExecutorContext {
+) -> TestExecutor {
+    let archive = tempfile::tempdir().unwrap();
     let config = saturn::config::Config::default();
     let sandbox = std::sync::Arc::new(
         saturn::tools::sandbox::SandboxPolicy::from_config(&config.tools.sandbox).unwrap(),
     );
-    saturn::executor::ExecutorContext {
+    let inner = saturn::executor::ExecutorContext {
         pool: pool.clone(),
         model: std::sync::Arc::new(model.to_string()),
         reasoning_effort: std::sync::Arc::new("high".to_string()),
@@ -408,7 +441,7 @@ fn executor_for(
             default_tier: "normal".into(),
             reasoning_effort: "high".into(),
         }),
-        workspace_dir: None,
+        workspace_dir: Some(archive.path().to_path_buf()),
         shared_dir: None,
         credential_key: crate::common::test_credential_key(),
         mcp: saturn::mcp::McpSupervisor::new(
@@ -429,6 +462,10 @@ fn executor_for(
         watcher_runtime: saturn::watcher::WatcherRuntime::new(),
         github_config: config.github.clone(),
         github_token_cache: saturn::github_app::GithubTokenCache::new(),
+    };
+    TestExecutor {
+        inner,
+        _archive: std::sync::Arc::new(archive),
     }
 }
 
@@ -456,6 +493,7 @@ async fn production_compaction_options_carry_the_fallback_and_reservation() {
 
 #[tokio::test]
 async fn blank_summary_is_refused_rather_than_committed() {
+    let archive = tempfile::tempdir().unwrap();
     // genai keeps whitespace-only text blocks, so `Some("\n")` reaches us;
     // committing it would delete the prefix it was supposed to replace.
     let pool = test_pool().await;
@@ -476,6 +514,7 @@ async fn blank_summary_is_refused_rather_than_committed() {
         &compaction_options(),
         None,
         None,
+        archive.path(),
     )
     .await
     .expect_err("a blank summary is not a summary");
@@ -487,7 +526,7 @@ async fn blank_summary_is_refused_rather_than_committed() {
 
 /// Executor whose compaction call hits `server`, with a low enough threshold
 /// that any history trips it.
-async fn executor_against(pool: sqlx::SqlitePool, server: &MockServer) -> ExecutorContext {
+async fn executor_against(pool: sqlx::SqlitePool, server: &MockServer) -> TestExecutor {
     let cfg = saturn::config::ContextConfig {
         max_tokens: 100_000,
         compact_threshold: 1_000,
@@ -519,13 +558,16 @@ async fn compact_emits_started_then_exactly_one_terminal_event() {
     let ok_server = anthropic_mock(summary_body()).await;
     let ok_ctx = executor_against(pool.clone(), &ok_server).await;
     let mut ok_rx = ok_ctx.events.subscribe();
-    ok_ctx
+    let compacted = ok_ctx
         .compact(&agent_id, 50_000, None)
         .await
         .expect("summary");
     assert_eq!(
         drain_compaction_events(&mut ok_rx),
-        vec!["started".to_string(), "completed:27".to_string()]
+        vec![
+            "started".to_string(),
+            format!("completed:{}", persisted_summary_len(&compacted))
+        ]
     );
 }
 
@@ -797,7 +839,22 @@ async fn racing_server() -> (
 #[tokio::test]
 async fn incompatible_history_edits_reload_and_resummarize_in_the_same_call() {
     let pool = test_pool().await;
-    let agent_id = agent_with_history(&pool).await;
+    let agent_id = crate::common::create_test_agent(&pool, "race normal parts", None)
+        .await
+        .id;
+    // Preserve the old 194,400-byte aggregate pressure without any single
+    // part triggering the new 4,500-byte selected-budget excerpt boundary.
+    for _ in 0..72 {
+        db::append_history_message(
+            &pool,
+            &agent_id,
+            &genai::chat::ChatMessage::user("lorem ipsum dolor sit amet ".repeat(100)),
+            None,
+            Some("user"),
+        )
+        .await
+        .unwrap();
+    }
     let (server, mut started, attempts) = racing_server().await;
     let mut ctx = executor_against(pool.clone(), &server).await;
     ctx.context_config.compact_tail_tokens = 30_000;
@@ -1082,13 +1139,13 @@ async fn executor_retries_incompatible_edit_before_its_normal_provider_request()
     )
     .await
     .unwrap();
-    for turn in 0..6 {
+    for turn in 0..36 {
         db::append_history_message(
             &pool,
             &agent.id,
             &genai::chat::ChatMessage::user(format!(
                 "{} historical-{turn}",
-                "lorem ".repeat(12_000)
+                "lorem ".repeat(2_000)
             )),
             None,
             Some("user"),
@@ -1174,15 +1231,19 @@ async fn priority_during_mid_turn_compaction_prevents_the_old_turn_request() {
         .await
         .unwrap();
     let agent = crate::common::create_test_agent(&state.pool, "priority-compact", None).await;
-    db::append_history_message(
-        &state.pool,
-        &agent.id,
-        &genai::chat::ChatMessage::user("lorem ".repeat(5_000)),
-        None,
-        Some("user"),
-    )
-    .await
-    .unwrap();
+    // Same 30KB aggregate as the prior single part, but normal-sized parts
+    // must reach the threshold to exercise the mid-turn interruption race.
+    for _ in 0..5 {
+        db::append_history_message(
+            &state.pool,
+            &agent.id,
+            &genai::chat::ChatMessage::user("lorem ".repeat(1_000)),
+            None,
+            Some("user"),
+        )
+        .await
+        .unwrap();
+    }
     let history = db::get_history_messages(&state.pool, &agent.id)
         .await
         .unwrap();
@@ -1687,13 +1748,13 @@ async fn rename_notice_during_summary_is_preserved_without_resummarizing() {
     )
     .await
     .unwrap();
-    for turn in 0..6 {
+    for turn in 0..36 {
         db::append_history_message(
             &state.pool,
             &agent.id,
             &genai::chat::ChatMessage::user(format!(
                 "{} historical-{turn}",
-                "lorem ".repeat(12_000)
+                "lorem ".repeat(2_000)
             )),
             None,
             Some("user"),
@@ -1956,7 +2017,7 @@ async fn post_commit_oversized_append_reenters_bounded_guard_without_normal_requ
     db::append_history_message(
         &pool,
         &agent.id,
-        &genai::chat::ChatMessage::user("lorem ".repeat(5_000)),
+        &genai::chat::ChatMessage::user("lorem ".repeat(2_000)),
         None,
         Some("user"),
     )
@@ -2192,15 +2253,19 @@ async fn bounded_boundary_projection_reaches_the_next_provider_request() {
     use genai::chat::{ChatMessage, MessageContent, ToolCall, ToolResponse};
     let pool = test_pool().await;
     let agent = crate::common::create_test_agent(&pool, "bounded-request", None).await;
-    db::append_history_message(
-        &pool,
-        &agent.id,
-        &ChatMessage::user(" x".repeat(96_729)),
-        None,
-        Some("user"),
-    )
-    .await
-    .unwrap();
+    // Normal-sized parts retain the original aggregate token pressure; a
+    // single giant part is now archived by ingress before compaction.
+    for tokens in [20_000, 20_000, 20_000, 20_000, 16_729] {
+        db::append_history_message(
+            &pool,
+            &agent.id,
+            &ChatMessage::user(" x".repeat(tokens)),
+            None,
+            Some("user"),
+        )
+        .await
+        .unwrap();
+    }
     let calls = ChatMessage::assistant(MessageContent::from_tool_calls(vec![ToolCall {
         call_id: "large".into(),
         fn_name: "read_file".into(),
@@ -2230,7 +2295,7 @@ async fn bounded_boundary_projection_reaches_the_next_provider_request() {
         MODEL,
         saturn::config::ContextConfig {
             max_tokens: 1_000_000,
-            compact_threshold: 600_000,
+            compact_threshold: 90_000,
             compact_tail_tokens: 60_000,
         },
     );
@@ -2257,7 +2322,7 @@ async fn bounded_boundary_projection_reaches_the_next_provider_request() {
     );
     assert!(history[0].content.parts().iter().any(|p| p
         .as_text()
-        .is_some_and(|t| t.starts_with("[COMPACTED HISTORY - 96729 tokens"))));
+        .is_some_and(|t| t.starts_with("[COMPACTED HISTORY - "))));
     let assembled_tokens = saturn::context::count_tokens(&next.to_string());
     assert!(assembled_tokens < 600_000);
     assert!(
@@ -2267,7 +2332,7 @@ async fn bounded_boundary_projection_reaches_the_next_provider_request() {
             .unwrap()
             .processed
     );
-    eprintln!("raw={raw_tokens} summarized=96729 retained=60000 stored_summary={} assembled_wire_estimate={assembled_tokens}",saturn::context::count_history_tokens(&history[..1]));
+    eprintln!("raw={raw_tokens} retained=60000 stored_summary={} assembled_wire_estimate={assembled_tokens}",saturn::context::count_history_tokens(&history[..1]));
 }
 
 #[tokio::test]
@@ -2341,7 +2406,7 @@ async fn dense_small_tools_compact_within_the_provider_window() {
 }
 
 #[tokio::test]
-async fn over_budget_summary_input_fails_before_provider_dispatch_or_commit() {
+async fn oversized_summary_input_is_preserved_before_provider_dispatch() {
     let pool = test_pool().await;
     let agent = crate::common::create_test_agent(&pool, "input-budget", None).await;
     db::append_history_message(
@@ -2366,15 +2431,20 @@ async fn over_budget_summary_input_fails_before_provider_dispatch_or_commit() {
     );
     ctx.max_output_tokens = Some(2_000);
     ctx.client = client_for(format!("{}/", server.uri()));
-    let error = ctx.compact(&agent.id, 20_000, None).await.unwrap_err();
-    assert!(
-        matches!(error,CompactionError::SummaryInputTooLarge {tokens,budget:18_000} if tokens>18_000)
-    );
+    let bounded = ctx.compact(&agent.id, 20_000, None).await.unwrap();
+    assert!(serde_json::to_string(&bounded)
+        .unwrap()
+        .contains("Bounded context excerpt"));
     assert!(attempts.lock().unwrap().is_empty());
-    assert_eq!(
+    assert_ne!(
         before,
         db::get_own_history_rowids(&pool, &agent.id).await.unwrap()
     );
+    assert!(std::fs::read_dir(ctx.workspace_dir.as_ref().unwrap())
+        .unwrap()
+        .any(
+            |entry| std::fs::read_to_string(entry.unwrap().path()).unwrap() == " x".repeat(20_000)
+        ));
     let (_tx, mut rx) =
         tokio::sync::watch::channel(Some(saturn::interrupt::InterruptCause::OperatorStop));
     assert!(matches!(

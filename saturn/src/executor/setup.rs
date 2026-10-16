@@ -102,8 +102,14 @@ impl ExecutorContext {
                 .ephemeral_parent_id
                 .as_ref()
                 .and(agent.spawn_callback_id.as_deref());
+            let mut bounded = message.clone();
+            bounded.payload = context::ingress::bound_text(
+                &message.payload,
+                self.input_budget(),
+                Some(self.archive()),
+            )?;
             let user_parts =
-                build_user_content(&message, &sender_title, spawn_ask, &self.uploads_dir)?;
+                build_user_content(&bounded, &sender_title, spawn_ask, &self.uploads_dir)?;
             items.push(BatchItem {
                 message,
                 user_parts,
@@ -170,6 +176,7 @@ fn compaction_failure_is_terminal(err: &context::CompactionError) -> bool {
             super::llm_retry::LlmRetryClass::Fatal
         ),
         E::SummaryInputTooLarge { .. }
+        | E::Ingress(_)
         | E::NoSummary
         | E::Refusal { .. }
         | E::Truncated { .. }

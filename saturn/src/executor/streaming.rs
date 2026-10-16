@@ -191,6 +191,7 @@ impl ExecutorContext {
             self.build_tool_artifacts(agent).await;
         // Token cost of tool defs sent every call; cached (defs mutate only
         // on integration-mutating tools) to avoid re-tokenizing ~25 schemas/round.
+        context::ingress::check_request_bytes(&[], &tools_def)?;
         let mut tools_def_tokens = context::count_tools_def_tokens(&tools_def);
         let mut final_text = String::new();
         // Fail closed: only the branch that persists the model's own final
@@ -249,6 +250,12 @@ impl ExecutorContext {
             // in-line; history is DB-consistent between rounds so this is
             // safe. post_turn_cleanup's needs_compaction only counts history
             // tokens (misses tools_def), so deferring would never trigger.
+            context::ingress::bound_request(
+                messages,
+                &tools_def,
+                self.input_budget(),
+                Some(self.archive()),
+            )?;
             let prompt_tokens = context::count_history_tokens(messages) + tools_def_tokens;
             if prompt_tokens >= self.context_config.compact_threshold {
                 if mid_turn_compactions >= MAX_MID_TURN_COMPACTIONS {
@@ -390,6 +397,7 @@ impl ExecutorContext {
                 ),
             )))
             .with_tools(tools_def.clone());
+            context::ingress::check_request(&chat_req.messages, &tools_def, self.input_budget())?;
             info!(
                 agent_id = %agent.id,
                 assembled_request_tokens = context::count_history_tokens(&chat_req.messages) + tools_def_tokens,
@@ -938,6 +946,11 @@ impl ExecutorContext {
                     }
                 };
 
+                let content = context::ingress::bound_text(
+                    &content,
+                    self.input_budget().min(120_000),
+                    Some(self.archive()),
+                )?;
                 let content = cap_tool_response(content, &call.fn_name);
                 tool_responses.push(ToolResponse::new(call.call_id.clone(), content));
             }
@@ -1011,6 +1024,7 @@ impl ExecutorContext {
                 .any(|c| INTEGRATION_MUTATING_TOOLS.contains(&c.fn_name.as_str()));
             if any_mutated {
                 let (new_tools_def, new_injected, new_map) = self.build_tool_artifacts(agent).await;
+                context::ingress::check_request_bytes(&[], &new_tools_def)?;
                 tools_def = new_tools_def;
                 injected_integrations = new_injected;
                 mcp_namespace_map = new_map;

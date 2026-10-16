@@ -1,5 +1,6 @@
 //! Auto-compacts agent history once it exceeds a configured token threshold.
 
+pub(crate) mod ingress;
 mod working_history;
 
 use crate::config::ContextConfig;
@@ -220,20 +221,42 @@ pub(crate) async fn compact_history_with_reconciliation(
     events: &broadcast::Sender<SystemEvent>,
     tail_tokens: usize,
     input_budget: Option<usize>,
+    archive: Option<ingress::Archive<'_>>,
     chat_options: &genai::chat::ChatOptions,
     mut interrupt_rx: Option<&mut watch::Receiver<Option<InterruptCause>>>,
     interrupt_map: Option<&crate::InterruptMap>,
 ) -> Result<(Vec<ChatMessage>, usize), CompactionError> {
+    if let Some(cause) = interrupt_rx.as_deref_mut().and_then(compaction_interrupt) {
+        return Err(CompactionError::Interrupted { cause });
+    }
     let snapshot = db::get_history_snapshot(pool, agent_id)
         .await?
         .ok_or(CompactionError::AgentMissing)?;
-    let history = snapshot.messages.as_slice();
+    let mut bounded_history = snapshot.messages.clone();
+    ingress::reference_automatic_history(pool, agent_id, &mut bounded_history, archive).await?;
+    ingress::bound_messages(
+        &mut bounded_history,
+        input_budget.unwrap_or(200_000),
+        archive,
+    )?;
+    let history = bounded_history.as_slice();
     let token_count = count_history_tokens(history);
     let is_fork = snapshot.revision.has_inherited_history();
     if history.is_empty() {
         emit_attempt_finished(events, agent_id);
         return Ok((Vec::new(), 0));
     }
+    // Preserve bounded source + exact overflow receipts BEFORE tool projection
+    // removes tool bodies. Never depend on the summarizer repeating pointers.
+    let source_receipt = archive
+        .map(|archive| {
+            ingress::archive_receipt(
+                &ingress::compaction_source(history)?,
+                archive,
+                "Compaction source archive",
+            )
+        })
+        .transpose()?;
     let working = working_history::prepare(history, tail_tokens, is_fork);
     let split = working.split;
     let pretail = working.summary.as_slice();
@@ -303,8 +326,11 @@ pub(crate) async fn compact_history_with_reconciliation(
         .map(|m| truncate(&message_to_text(m), 200).to_string());
 
     let system_prompt = "You are a context compaction system. Your job is to summarize an earlier portion of a conversation while bounded recent history remains visible to the agent.";
-    let user_prompt = format_compaction_prompt(&history_text, tail_preview.as_deref());
+    let full_prompt = format_compaction_prompt(&history_text, tail_preview.as_deref());
+    let user_prompt = ingress::bound_text(&full_prompt, input_budget.unwrap_or(200_000), archive)?;
 
+    let archive_reference =
+        (user_prompt != full_prompt).then(|| user_prompt.lines().next().unwrap_or("").to_owned());
     let messages = vec![
         ChatMessage::system(system_prompt),
         ChatMessage::user(user_prompt.clone()),
@@ -339,6 +365,7 @@ pub(crate) async fn compact_history_with_reconciliation(
             });
         }
     }
+    ingress::check_request(&messages, &[], input_budget.unwrap_or(200_000))?;
     let chat_req = ChatRequest::new(messages);
     // Both transports feed the same guards below — the checks are about what
     // the model returned, not how it was delivered.
@@ -410,7 +437,7 @@ pub(crate) async fn compact_history_with_reconciliation(
 
     // genai's Anthropic parser keeps blank text blocks, so `Some("\n")` is
     // reachable — committing it deletes the prefix it was meant to replace.
-    let summary_text = match summary {
+    let mut summary_text = match summary {
         Some(t) if !t.trim().is_empty() => t,
         Some(_) => {
             warn!(agent_id = %agent_id, "Compaction returned a blank summary; refusing to commit");
@@ -426,6 +453,15 @@ pub(crate) async fn compact_history_with_reconciliation(
         }
     };
 
+    summary_text = ingress::bound_text(&summary_text, input_budget.unwrap_or(200_000), archive)?;
+    if let Some(reference) = source_receipt {
+        summary_text.push('\n');
+        summary_text.push_str(&reference);
+    }
+    if let Some(reference) = archive_reference {
+        summary_text.push('\n');
+        summary_text.push_str(&reference);
+    }
     info!(
         agent_id = %agent_id,
         summary_len = summary_text.len(),
@@ -481,10 +517,12 @@ pub(crate) async fn compact_history_with_reconciliation(
             actual_rows,
         },
     })?;
-    let new_history = db::get_history_snapshot(pool, agent_id)
+    let mut new_history = db::get_history_snapshot(pool, agent_id)
         .await?
         .ok_or(CompactionError::AgentMissing)?
         .messages;
+    ingress::reference_automatic_history(pool, agent_id, &mut new_history, archive).await?;
+    ingress::bound_messages(&mut new_history, input_budget.unwrap_or(200_000), archive)?;
 
     info!(
         agent_id = %agent_id,
@@ -512,6 +550,38 @@ pub(crate) async fn compact_history_with_reconciliation(
 }
 
 /// Compact history, hiding append-only reconciliation metadata from direct callers.
+/// Direct callers must explicitly supply an authorized archive workspace when
+/// oversized input needs preservation. Filesystem access still enters the worker domain.
+#[allow(clippy::too_many_arguments)]
+pub async fn compact_history_in_workspace(
+    pool: &SqlitePool,
+    agent_id: &str,
+    model: &str,
+    client: &Client,
+    events: &broadcast::Sender<SystemEvent>,
+    tail_tokens: usize,
+    chat_options: &genai::chat::ChatOptions,
+    interrupt_rx: Option<&mut watch::Receiver<Option<InterruptCause>>>,
+    interrupt_map: Option<&crate::InterruptMap>,
+    archive_dir: &std::path::Path,
+) -> Result<Vec<ChatMessage>, CompactionError> {
+    compact_history_with_reconciliation(
+        pool,
+        agent_id,
+        model,
+        client,
+        events,
+        tail_tokens,
+        None,
+        Some(ingress::Archive::Workspace(archive_dir)),
+        chat_options,
+        interrupt_rx,
+        interrupt_map,
+    )
+    .await
+    .map(|(history, _)| history)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn compact_history(
     pool: &SqlitePool,
@@ -531,6 +601,7 @@ pub async fn compact_history(
         client,
         events,
         tail_tokens,
+        None,
         None,
         chat_options,
         interrupt_rx,
@@ -654,6 +725,8 @@ fn compaction_interrupt(
 
 #[derive(Debug, thiserror::Error)]
 pub enum CompactionError {
+    #[error("Context ingress: {0}")]
+    Ingress(#[from] std::io::Error),
     #[error("Database error: {0}")]
     Database(#[from] sqlx::Error),
     #[error("LLM error: {0}")]

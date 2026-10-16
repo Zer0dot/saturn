@@ -2567,10 +2567,13 @@ mod tests {
             let path = uploads.path().join(name);
             std::fs::write(&path, bytes).unwrap();
             let parts = resolve_attachment(&path.to_string_lossy()).unwrap();
-            assert!(
-                parts[0].as_binary().is_some(),
-                "{name} must not be inlined as text"
-            );
+            if name.ends_with(".zzzx") {
+                let reference = parts[0].as_text().unwrap();
+                assert!(reference.contains("sha256="));
+                assert!(!reference.contains("plain UTF-8 bytes"));
+            } else {
+                assert!(parts[0].as_binary().is_some());
+            }
             let (history, outgoing) = split_binary_message(
                 parts,
                 "openai_resp::gpt-5.2",
@@ -3581,7 +3584,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn anthropic_inlines_text_code_sql_logs_and_patches() {
+    async fn anthropic_references_text_code_sql_logs_and_patches() {
         let (server, client) = mock_anthropic_client().await;
         let names = [
             "notes.md",
@@ -3606,6 +3609,12 @@ mod tests {
                 content.contains(name),
                 "serialized text names {name}: {body}"
             );
+            let original = std::fs::read_to_string(attachment_fixture(name)).unwrap();
+            assert!(
+                !content.contains(original.trim()),
+                "automatic body leaked: {body}"
+            );
+            assert!(content.contains("sha256="), "missing identity: {body}");
             assert!(
                 !body.to_string().contains("\"type\":\"document\""),
                 "{name} must not serialize as a document: {body}"

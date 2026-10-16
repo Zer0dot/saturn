@@ -110,7 +110,8 @@ async fn compaction_summarizer_requests_a_stream() {
     let (base_url, requests) = spawn_capturing_provider();
     let (events, _rx) = broadcast::channel::<SystemEvent>(64);
 
-    let compacted = saturn::context::compact_history(
+    let archive = tempfile::tempdir().unwrap();
+    let compacted = saturn::context::compact_history_in_workspace(
         &pool,
         &agent.id,
         "openai_resp::gpt-5.5",
@@ -120,6 +121,7 @@ async fn compaction_summarizer_requests_a_stream() {
         &genai::chat::ChatOptions::default(),
         None,
         None,
+        archive.path(),
     )
     .await
     .expect("compaction must succeed against a streaming provider");
