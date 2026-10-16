@@ -338,13 +338,32 @@ impl ExecutorContext {
         )
     }
 
-    pub(super) fn bound_context(&self, messages: &mut [ChatMessage]) -> std::io::Result<()> {
-        crate::context::ingress::bound_messages(
-            messages,
-            self.input_budget(),
+    pub(super) fn bound_context(&self, messages: &mut Vec<ChatMessage>) -> std::io::Result<bool> {
+        crate::context::ingress::bound_messages(messages, self.input_budget(), Some(self.archive()))
+    }
+
+    /// Fresh authorized view for recovery after an unusable summary. Never
+    /// substitute the stale pre-summary vector after concurrent history edits.
+    pub(super) async fn reload_bounded_history(
+        &self,
+        agent_id: &str,
+    ) -> Result<Vec<ChatMessage>, super::ExecutorError> {
+        let mut history = crate::db::get_history_snapshot(&self.pool, agent_id)
+            .await?
+            .ok_or(super::ExecutorError::Compaction(
+                crate::context::CompactionError::AgentMissing,
+            ))?
+            .messages;
+        crate::context::ingress::reference_automatic_history(
+            &self.pool,
+            agent_id,
+            &mut history,
             Some(self.archive()),
-        )?;
-        crate::context::ingress::check_request_bytes(messages, &[])
+        )
+        .await?;
+        self.normalize_history_for_provider(agent_id, &mut history);
+        self.bound_context(&mut history)?;
+        Ok(history)
     }
 
     /// Provider shim at a given effort; shared by both builders below.

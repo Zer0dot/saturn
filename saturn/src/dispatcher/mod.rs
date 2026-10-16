@@ -32,6 +32,8 @@ pub const COMPACTION_HALT_MESSAGE: &str = "history compaction failed and cannot 
 /// compaction failures); `None` = mark idle.
 pub fn halt_message_for_error(err: &crate::executor::ExecutorError) -> Option<String> {
     match err {
+        crate::executor::ExecutorError::Ingress(error)
+        | crate::executor::ExecutorError::Compaction(crate::context::CompactionError::Ingress(error)) => Some(format!("Context ingress: {error}. Resolve the reported context or artifact-storage problem, then retry; the queued message and history are retained.")),
         crate::executor::ExecutorError::Llm(llm_err) => Some(llm_err.to_string()),
         crate::executor::ExecutorError::MissingProviderKey { adapter } => Some(format!(
             "no provider key set for '{}' — visit /settings/provider-keys",
@@ -47,6 +49,16 @@ pub fn halt_message_for_error(err: &crate::executor::ExecutorError) -> Option<St
         ) => Some(format!(
             "history compaction could not stabilize; retry after concurrent edits settle: {e}"
         )),
+        // Provider/auth/refusal and source/storage failures do not establish
+        // that history must be discarded. The retry API keys destructive repair on the
+        // compaction marker, so preserve the queue/source and retry normally.
+        crate::executor::ExecutorError::Compaction(
+            e @ (crate::context::CompactionError::Llm(_)
+            | crate::context::CompactionError::Refusal { .. }
+            | crate::context::CompactionError::Database(_)
+            | crate::context::CompactionError::AgentMissing
+            | crate::context::CompactionError::HistoryChanged { .. }),
+        ) => Some(format!("History summary could not complete: {e}; the queued message and history are retained. Resolve the reported provider or storage issue, then retry.")),
         crate::executor::ExecutorError::Compaction(e) => {
             Some(format!("{COMPACTION_HALT_MESSAGE}: {e}"))
         }

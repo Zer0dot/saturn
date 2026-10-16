@@ -25,7 +25,14 @@ impl<'a> Archive<'a> {
 }
 
 const MAX_INSERT_BYTES: usize = 64 * 1024;
-const MAX_REQUEST_TEXT_BYTES: usize = 1024 * 1024;
+// Finite application safety bound, not a provider window claim. Trusted
+// instructions can use the selected model's real token budget; untrusted
+// pasted/tool parts still use the independent 64KiB per-insertion ceiling.
+fn request_text_limit(input_budget: usize) -> usize {
+    input_budget
+        .saturating_mul(4)
+        .clamp(1024 * 1024, 8 * 1024 * 1024)
+}
 
 pub(crate) fn bound_text(
     text: &str,
@@ -43,7 +50,8 @@ pub(crate) fn bound_text(
         let header = format!("[Bounded context excerpt; original {} bytes, sha256={digest}. Full original: {reference} for a bounded read.]\n", text.len());
         let overhead = serde_json::to_string(&header)?.len();
         if overhead >= limit {
-            return Err(std::io::Error::other(
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
                 "context budget cannot fit an artifact reference",
             ));
         }
@@ -250,12 +258,59 @@ pub(crate) async fn reference_automatic_history(
     Ok(())
 }
 
+/// Bound external parts first, then collapse a reducible aggregate into an
+/// authorized source receipt + latest user excerpt before ANY tokenization.
+/// Returns whether row shape changed (never map these indices onto DB seqs).
 pub(crate) fn bound_messages(
-    messages: &mut [ChatMessage],
+    messages: &mut Vec<ChatMessage>,
     input_budget: usize,
     archive: Option<Archive<'_>>,
-) -> std::io::Result<()> {
-    bound_request(messages, &[], input_budget, archive)
+) -> std::io::Result<bool> {
+    // Failed per-part reduction may have installed intermediate receipts (or
+    // moved a part while discovering its receipt cannot fit). Aggregate
+    // recovery must archive the complete authoritative input, not that partial
+    // projection, so no original can become unlocatable.
+    let original = messages.clone();
+    match bound_request(messages, &[], input_budget, archive) {
+        Ok(()) => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {}
+        Err(error) => return Err(error),
+    }
+    let archive = archive
+        .ok_or_else(|| std::io::Error::other("aggregate context requires an authorized archive"))?;
+    let history = original
+        .iter()
+        .filter(|message| message.role != genai::chat::ChatRole::System)
+        .cloned()
+        .collect::<Vec<_>>();
+    let source = compaction_source(&history)?;
+    let receipt = archive_receipt(&source, archive, "Aggregate history archive")?;
+    let latest = history
+        .iter()
+        .rfind(|message| message.role == genai::chat::ChatRole::User)
+        .map(|message| compaction_source(std::slice::from_ref(message)))
+        .transpose()?
+        .unwrap_or_default();
+    let text = bound_text(&format!("[Bounded aggregate historical context; prior tool records are not live calls.]\n{receipt}\nLatest user context:\n{latest}"), input_budget, Some(archive))?;
+    let mut parts = vec![ContentPart::Text(text)];
+    parts.extend(
+        history
+            .iter()
+            .flat_map(|message| message.content.parts())
+            .filter(|part| matches!(part, ContentPart::Binary(_)))
+            .cloned(),
+    );
+    let mut projected = messages
+        .iter()
+        .filter(|message| message.role == genai::chat::ChatRole::System)
+        .cloned()
+        .collect::<Vec<_>>();
+    projected.push(ChatMessage::user(genai::chat::MessageContent::from_parts(
+        parts,
+    )));
+    check_request_bytes(&projected, &[], input_budget)?;
+    *messages = projected;
+    Ok(true)
 }
 
 pub(crate) fn bound_request(
@@ -264,15 +319,15 @@ pub(crate) fn bound_request(
     input_budget: usize,
     archive: Option<Archive<'_>>,
 ) -> std::io::Result<()> {
-    // Never replace standing instructions with an excerpt. Their pressure is
-    // irreducible; lowering the model/context must fail, not remove policy.
-    for message in messages
+    let standing = messages
         .iter()
         .filter(|message| message.role == genai::chat::ChatRole::System)
-    {
-        if serde_json::to_vec(message)?.len() > MAX_INSERT_BYTES.min(input_budget) {
-            return Err(std::io::Error::other("standing instructions exceed the selected context ingress bound; no provider request sent"));
-        }
+        .cloned()
+        .collect::<Vec<_>>();
+    check_request_bytes(&standing, tools, input_budget).map_err(|_| std::io::Error::other("standing instructions and tool schemas exceed the selected context application byte bound; reduce mandatory instructions or tool schemas, then retry"))?;
+    let tokens = super::count_history_tokens(&standing) + super::count_tools_def_tokens(tools);
+    if tokens > input_budget {
+        return Err(std::io::Error::other(format!("standing instructions and tool schemas require {tokens} tokens, but the selected model input budget is {input_budget}; select a larger context or reduce instructions/tools, then retry")));
     }
     let mut part_budget = input_budget;
     loop {
@@ -311,7 +366,7 @@ pub(crate) fn bound_request(
             }
             message.content = genai::chat::MessageContent::from_parts(parts);
         }
-        match check_request_bytes(messages, tools) {
+        match check_request_bytes(messages, tools, input_budget) {
             Ok(()) => return Ok(()),
             Err(error) if part_budget <= 1024 => return Err(error),
             Err(_) => part_budget /= 2,
@@ -319,7 +374,59 @@ pub(crate) fn bound_request(
     }
 }
 
-pub(crate) fn check_request_bytes(messages: &[ChatMessage], tools: &[Tool]) -> std::io::Result<()> {
+pub(crate) fn recover_request(
+    messages: &mut Vec<ChatMessage>,
+    tools: &[Tool],
+    input_budget: usize,
+    archive: Archive<'_>,
+) -> std::io::Result<()> {
+    if check_request(messages, tools, input_budget).is_ok() {
+        return Ok(());
+    }
+    // Media bodies keep their existing provider/authorization path. Only
+    // textual history becomes a bounded historical record, never live calls.
+    let media = messages[1..]
+        .iter()
+        .flat_map(|message| message.content.parts())
+        .filter(|part| matches!(part, ContentPart::Binary(_)))
+        .cloned()
+        .collect::<Vec<_>>();
+    let source = compaction_source(&messages[1..])?;
+    let receipt = archive_receipt(&source, archive, "Recovered history archive")?;
+    let latest = messages[1..]
+        .iter()
+        .rfind(|message| message.role == genai::chat::ChatRole::User);
+    let recent = latest
+        .map(|message| compaction_source(std::slice::from_ref(message)))
+        .transpose()?
+        .unwrap_or_default();
+    let text = format!("[Bounded historical context after compaction; prior tool records are not live calls.]\n{receipt}\nLatest user context:\n{recent}");
+    let mut budget = input_budget;
+    loop {
+        let excerpt = bound_text(&text, budget, Some(archive))?;
+        let mut parts = vec![ContentPart::Text(excerpt)];
+        parts.extend(media.iter().cloned());
+        let candidate = vec![
+            messages[0].clone(),
+            ChatMessage::user(genai::chat::MessageContent::from_parts(parts)),
+        ];
+        if check_request(&candidate, tools, input_budget).is_ok() {
+            *messages = candidate;
+            return Ok(());
+        }
+        if budget <= 256 {
+            return Err(std::io::Error::other("mandatory instructions, tool schemas and the recovery receipt cannot fit the selected input budget; select a larger context or reduce tools, then retry"));
+        }
+        budget /= 2;
+    }
+}
+
+pub(crate) fn check_request_bytes(
+    messages: &[ChatMessage],
+    tools: &[Tool],
+    input_budget: usize,
+) -> std::io::Result<()> {
+    let limit = request_text_limit(input_budget);
     let mut bytes = serde_json::to_vec(tools)?.len();
     for message in messages {
         for part in message.content.parts() {
@@ -329,8 +436,13 @@ pub(crate) fn check_request_bytes(messages: &[ChatMessage], tools: &[Tool]) -> s
         }
         bytes = bytes.saturating_add(serde_json::to_vec(&message.options)?.len());
     }
-    if bytes > MAX_REQUEST_TEXT_BYTES {
-        return Err(std::io::Error::other(format!("request text exceeds {MAX_REQUEST_TEXT_BYTES}-byte ingress bound; no provider request sent")));
+    if bytes > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+            "request text exceeds {limit}-byte application ingress bound; no provider request sent"
+        ),
+        ));
     }
     Ok(())
 }
@@ -340,7 +452,7 @@ pub(crate) fn check_request(
     tools: &[Tool],
     input_budget: usize,
 ) -> std::io::Result<()> {
-    check_request_bytes(messages, tools)?;
+    check_request_bytes(messages, tools, input_budget)?;
     let tokens = super::count_history_tokens(messages) + super::count_tools_def_tokens(tools);
     if tokens > input_budget {
         return Err(std::io::Error::other(format!("request exceeds selected model input budget ({tokens} tokens, {input_budget} available); no provider request sent")));
@@ -358,6 +470,46 @@ mod tests {
             .unwrap()
             .map(|file| std::fs::read(file.unwrap().path()).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn last_resort_history_projection_preserves_policy_media_and_exact_source() {
+        let archive = tempfile::tempdir().unwrap();
+        let policy = "mandatory policy stays byte exact";
+        let media = ContentPart::Binary(genai::chat::Binary::from_base64(
+            "image/png",
+            "iVBORw0KGgo=",
+            Some("image.png".into()),
+        ));
+        let mut messages = vec![
+            ChatMessage::system(policy),
+            ChatMessage::user(MessageContent::from_parts(vec![
+                ContentPart::Text("earlier context ".repeat(20_000)),
+                media.clone(),
+            ])),
+            ChatMessage::assistant("historical reasoning ".repeat(20_000)),
+            ChatMessage::user("LATEST_WORK_MUST_SURVIVE"),
+        ];
+        let original = compaction_source(&messages[1..]).unwrap();
+        recover_request(
+            &mut messages,
+            &[],
+            5_000,
+            Archive::Workspace(archive.path()),
+        )
+        .unwrap();
+        check_request(&messages, &[], 5_000).unwrap();
+        assert_eq!(messages[0].content.parts()[0].as_text(), Some(policy));
+        assert!(messages[1].content.parts().iter().any(
+            |part| serde_json::to_value(part).unwrap() == serde_json::to_value(&media).unwrap()
+        ));
+        let text = messages[1].content.parts()[0].as_text().unwrap();
+        assert!(text.contains("LATEST_WORK_MUST_SURVIVE"));
+        assert!(text.contains("Recovered history archive"));
+        assert!(archived_files(archive.path())
+            .iter()
+            .any(|bytes| bytes == original.as_bytes()));
+        assert_eq!(messages.len(), 2);
     }
 
     #[test]
@@ -436,10 +588,10 @@ mod tests {
     #[test]
     fn aggregate_bytes_and_selected_provider_budget_fail_closed() {
         let messages = vec![ChatMessage::user("a".repeat(40_000)); 30];
-        assert!(check_request_bytes(&messages, &[])
+        assert!(check_request_bytes(&messages, &[], 200_000)
             .unwrap_err()
             .to_string()
-            .contains("byte ingress bound"));
+            .contains("byte application ingress bound"));
         let messages = vec![ChatMessage::user("one two three four ".repeat(500))];
         assert!(check_request(&messages, &[], 100)
             .unwrap_err()
@@ -452,12 +604,8 @@ mod tests {
         let uploads = tempfile::tempdir().unwrap();
         let instructions = "critical policy ".repeat(10_000);
         let mut messages = vec![ChatMessage::system(&instructions)];
-        let error = bound_messages(
-            &mut messages,
-            200_000,
-            Some(Archive::Workspace(uploads.path())),
-        )
-        .unwrap_err();
+        let error = bound_messages(&mut messages, 100, Some(Archive::Workspace(uploads.path())))
+            .unwrap_err();
         assert!(error.to_string().contains("standing instructions"));
         assert_eq!(
             messages[0].content.parts()[0].as_text(),

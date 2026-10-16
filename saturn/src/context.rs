@@ -234,7 +234,7 @@ pub(crate) async fn compact_history_with_reconciliation(
         .ok_or(CompactionError::AgentMissing)?;
     let mut bounded_history = snapshot.messages.clone();
     ingress::reference_automatic_history(pool, agent_id, &mut bounded_history, archive).await?;
-    ingress::bound_messages(
+    let aggregate_projected = ingress::bound_messages(
         &mut bounded_history,
         input_budget.unwrap_or(200_000),
         archive,
@@ -257,7 +257,14 @@ pub(crate) async fn compact_history_with_reconciliation(
             )
         })
         .transpose()?;
-    let working = working_history::prepare(history, tail_tokens, is_fork);
+    // A pre-tokenizer aggregate projection has different row indices from
+    // the authoritative revision. Summarize the whole projected view and use
+    // the existing revision-checked whole replacement, never a fake tail seq.
+    let working = working_history::prepare(
+        history,
+        if aggregate_projected { 0 } else { tail_tokens },
+        is_fork,
+    );
     let split = working.split;
     let pretail = working.summary.as_slice();
     let pretail_texts: Vec<String> = pretail.iter().map(message_to_text).collect();
@@ -485,7 +492,7 @@ pub(crate) async fn compact_history_with_reconciliation(
             return Err(CompactionError::Interrupted { cause });
         }
     }
-    let mode = if split == history.len() {
+    let mode = if aggregate_projected || split == history.len() {
         db::HistoryCompactionMode::WholeReplace
     } else {
         let tail_start_seq =

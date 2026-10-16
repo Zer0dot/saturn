@@ -1,6 +1,7 @@
 use crate::db::{self, Agent};
 use crate::github_app::GithubAuth;
-use genai::chat::ChatMessage;
+use genai::chat::{ChatMessage, Tool};
+use sha2::Digest;
 use tracing::warn;
 
 use super::message_builder::{self, build_system_prompt, split_binary_message};
@@ -18,8 +19,8 @@ impl ExecutorContext {
         batch: &[BatchItem],
         history: Vec<ChatMessage>,
         github: Option<&GithubAuth>,
-    ) -> Result<(Vec<ChatMessage>, usize), ExecutorError> {
-        let mut system_prompt = build_system_prompt(
+    ) -> Result<(Vec<ChatMessage>, usize, StandingInstructions), ExecutorError> {
+        let system_prompt = build_system_prompt(
             agent,
             self.workspace_dir.as_deref(),
             self.shared_dir.as_deref(),
@@ -30,12 +31,13 @@ impl ExecutorContext {
             .await
             .ok()
             .flatten();
-        append_operator_paragraphs(
-            &mut system_prompt,
-            settings_addendum.as_deref(),
-            self.workspace_config.mounts_note.as_deref(),
-            agent.system_prompt.as_deref(),
-        );
+        let mut standing = StandingInstructions {
+            core: system_prompt,
+            settings: settings_addendum,
+            mounts: self.workspace_config.mounts_note.clone(),
+            agent: agent.system_prompt.clone(),
+            skills: None,
+        };
         // Skills section frozen per agent (fork = parent key) for prompt-cache
         // stability; attachments are read through the parent id for forks.
         if self.skills_config.enabled {
@@ -53,11 +55,10 @@ impl ExecutorContext {
                 }
             }
             if let Some(section) = prompt_cache::cached_section(&self.skills_prompt_cache, &key) {
-                system_prompt.push_str("\n\n");
-                system_prompt.push_str(&section);
+                standing.skills = Some(section);
             }
         }
-        let mut messages = vec![ChatMessage::system(system_prompt)];
+        let mut messages = vec![ChatMessage::system(standing.render(None))];
         messages.extend(history);
 
         crate::context::ingress::reference_automatic_history(
@@ -103,8 +104,127 @@ impl ExecutorContext {
             warn!(agent_id = %agent.id, count = merges, "Coalesced adjacent user turns before LLM call");
         }
 
-        self.bound_context(&mut messages)?;
-        Ok((messages, to_append.len()))
+        Ok((messages, to_append.len(), standing))
+    }
+}
+
+pub(super) struct StandingInstructions {
+    core: String,
+    settings: Option<String>,
+    mounts: Option<String>,
+    agent: Option<String>,
+    skills: Option<String>,
+}
+
+impl StandingInstructions {
+    fn render(&self, custom: Option<(&str, &str)>) -> String {
+        let mut prompt = self.core.clone();
+        let (settings, agent) = custom.unwrap_or((
+            self.settings.as_deref().unwrap_or(""),
+            self.agent.as_deref().unwrap_or(""),
+        ));
+        append_operator_paragraphs(
+            &mut prompt,
+            Some(settings),
+            self.mounts.as_deref(),
+            Some(agent),
+        );
+        if let Some(skills) = &self.skills {
+            prompt.push_str("\n\n");
+            prompt.push_str(skills);
+        }
+        prompt
+    }
+
+    pub(super) fn check_mandatory(&self, tools: &[Tool], budget: usize) -> std::io::Result<()> {
+        crate::context::ingress::check_request(&[ChatMessage::system(self.render(Some(("", ""))))], tools, budget)
+            .map_err(|error| std::io::Error::other(format!("mandatory standing instructions/tool schemas cannot fit: {error}; select a larger context or reduce tools, then retry")))
+    }
+
+    pub(super) fn install(
+        &self,
+        messages: &mut [ChatMessage],
+        tools: &[Tool],
+        budget: usize,
+        executor: &ExecutorContext,
+        recover: bool,
+    ) -> std::io::Result<()> {
+        // Leave space for a bounded history receipt only in the last-resort
+        // projection. Full instructions are always tried unchanged first.
+        let mandatory = self.render(Some(("", "")));
+        let check = |text: &str, limit| {
+            crate::context::ingress::check_request(&[ChatMessage::system(text)], tools, limit)
+        };
+        check(&mandatory, budget).map_err(|error| std::io::Error::other(format!("mandatory standing instructions/tool schemas cannot fit: {error}; select a larger context or reduce tools, then retry")))?;
+        let reserved = budget.saturating_sub((budget / 4).min(8192));
+        let limit = if recover && check(&mandatory, reserved).is_ok() {
+            reserved
+        } else {
+            budget
+        };
+        let full = self.render(None);
+        if check(&full, limit).is_ok() {
+            messages[0] = ChatMessage::system(full);
+            return Ok(());
+        }
+        if !recover {
+            return check(&full, limit);
+        }
+        let mut excerpt_budget = budget;
+        loop {
+            let settings = self.custom_excerpt(
+                self.settings.as_deref().unwrap_or(""),
+                "global settings",
+                excerpt_budget,
+                executor,
+            )?;
+            let agent = self.custom_excerpt(
+                self.agent.as_deref().unwrap_or(""),
+                "agent settings",
+                excerpt_budget,
+                executor,
+            )?;
+            let candidate = self.render(Some((&settings, &agent)));
+            if check(&candidate, limit).is_ok() {
+                messages[0] = ChatMessage::system(candidate);
+                return Ok(());
+            }
+            if excerpt_budget <= 256 {
+                return check(&candidate, limit);
+            }
+            excerpt_budget /= 2;
+        }
+    }
+
+    fn custom_excerpt(
+        &self,
+        text: &str,
+        origin: &str,
+        budget: usize,
+        executor: &ExecutorContext,
+    ) -> std::io::Result<String> {
+        if let Some(root) = executor.workspace_dir.as_deref() {
+            if let Ok(bounded) = crate::context::ingress::bound_text(
+                text,
+                budget,
+                Some(crate::context::ingress::Archive::Workspace(root)),
+            ) {
+                return Ok(bounded);
+            }
+            // Unlike pasted/tool content, these originals already exist in
+            // settings. Do not share them or invent a file if archival fails.
+        }
+        let limit = (budget / 4).min(64 * 1024);
+        if serde_json::to_string(text)?.len() <= limit {
+            return Ok(text.to_owned());
+        }
+        let header = format!("[Bounded custom instructions; {} bytes; sha256={}; full original retained in {origin}; not a file pointer. Review those settings to recover omitted instructions.]\n", text.len(), hex::encode(sha2::Sha256::digest(text.as_bytes())));
+        let mut end = limit.saturating_sub(serde_json::to_string(&header)?.len()) / 6;
+        end = end.min(text.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        Ok(format!("{header}{}", &text[..end]))
     }
 }
 

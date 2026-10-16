@@ -308,7 +308,7 @@ mod tests {
             "the fast path must settle before it returns through cleanup"
         );
         let loop_at = src
-            .find("run_tool_loop(&agent")
+            .find(".run_tool_loop(")
             .expect("the tool loop call must exist");
         let settle_at = src[loop_at..]
             .find("settle_fork_ask")

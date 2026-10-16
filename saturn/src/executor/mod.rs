@@ -389,13 +389,24 @@ impl ExecutorContext {
         )
         .await?;
         self.normalize_history_for_provider(&agent.id, &mut history);
-        self.bound_context(&mut history)?;
-        let token_count = context::count_history_tokens(&history);
+        let aggregate_projected = self.bound_context(&mut history)?;
+        let token_count = context::count_history_tokens(&history).max(if aggregate_projected {
+            self.context_config.compact_threshold
+        } else {
+            0
+        });
         let history = match self
             .pre_turn_compaction(&agent.id, history, token_count, Some(&mut interrupt_rx))
             .await
         {
             Ok(history) => history,
+            // The in-turn guard will try bounded model-request recovery after
+            // compaction; the authoritative history is not truncated.
+            Err(ExecutorError::Compaction(
+                context::CompactionError::SummaryInputTooLarge { .. }
+                | context::CompactionError::NoSummary
+                | context::CompactionError::Truncated { .. },
+            )) => self.reload_bounded_history(&agent.id).await?,
             Err(ExecutorError::InterruptedDuringCompaction { cause }) => {
                 let history = db::get_history_messages(&self.pool, &agent.id).await?;
                 let github = self.resolve_github_auth(&agent.id).await;
@@ -414,7 +425,7 @@ impl ExecutorContext {
         // Re-resolved every turn so connect/disconnect takes effect immediately.
         let github = self.resolve_github_auth(&agent.id).await;
 
-        let (mut messages, appended) = self
+        let (mut messages, appended, standing) = self
             .build_message_history(&agent, &batch, history, github.as_ref())
             .await?;
 
@@ -443,7 +454,13 @@ impl ExecutorContext {
         }
 
         let mut end = self
-            .run_tool_loop(&agent, &mut messages, &mut interrupt_rx, github.as_ref())
+            .run_tool_loop(
+                &agent,
+                &mut messages,
+                &mut interrupt_rx,
+                github.as_ref(),
+                &standing,
+            )
             .await?;
 
         self.settle_fork_ask(&agent, &end).await?;

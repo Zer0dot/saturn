@@ -1998,7 +1998,7 @@ async fn rename_notice_at_commit_boundary_preserves_identity_order_and_fork_boun
 }
 
 #[tokio::test]
-async fn post_commit_oversized_append_reenters_bounded_guard_without_normal_request() {
+async fn post_commit_oversized_append_reenters_guard_before_bounded_normal_request() {
     let (server, mut started, attempts) = racing_server().await;
     let pool = test_pool().await;
     let agent = db::create_agent(
@@ -2083,23 +2083,33 @@ async fn post_commit_oversized_append_reenters_bounded_guard_without_normal_requ
     );
     turn.await
         .unwrap()
-        .expect("two nonprogressing compactions abort the turn cleanly");
+        .expect("two compactions precede a bounded recovered normal request");
 
     let bodies = attempts.lock().unwrap().clone();
     assert!(
         bodies.len() >= 2,
         "both bounded mid-turn compactions must run"
     );
+    let normal = bodies
+        .iter()
+        .map(|body| serde_json::from_str::<serde_json::Value>(body).unwrap())
+        .filter(|body| body["stream"] == true)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        normal.len(),
+        1,
+        "two bounded compactions must recover instead of acknowledging an unanswered turn"
+    );
+    assert!(normal[0].to_string().len() < 1024 * 1024);
     assert!(
-        bodies.iter().all(|body| {
-            serde_json::from_str::<serde_json::Value>(body).unwrap()["stream"] != true
-        }),
-        "a normal provider request escaped after oversized reload"
+        saturn::context::count_tokens(&normal[0].to_string())
+            + (normal[0]["max_tokens"].as_u64().unwrap_or(0) as usize)
+            < 100_000
     );
     let history = db::get_history_messages(&pool, &agent_id).await.unwrap();
     assert!(
-        format!("{history:?}").contains("Turn ended early: prompt still"),
-        "second successful but nonprogressing compaction did not hit the bound"
+        format!("{history:?}").contains("normal answer"),
+        "bounded recovery must retain the actual provider answer"
     );
 }
 

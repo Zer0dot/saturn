@@ -183,6 +183,7 @@ impl ExecutorContext {
         messages: &mut Vec<ChatMessage>,
         interrupt_rx: &mut watch::Receiver<Option<crate::interrupt::InterruptCause>>,
         github: Option<&GithubAuth>,
+        standing: &super::prompt::StandingInstructions,
     ) -> Result<TurnEnd, ExecutorError> {
         // Resolved at turn start, refreshed mid-turn after any
         // `INTEGRATION_MUTATING_TOOLS` call so newly-attached integrations
@@ -191,7 +192,7 @@ impl ExecutorContext {
             self.build_tool_artifacts(agent).await;
         // Token cost of tool defs sent every call; cached (defs mutate only
         // on integration-mutating tools) to avoid re-tokenizing ~25 schemas/round.
-        context::ingress::check_request_bytes(&[], &tools_def)?;
+        context::ingress::check_request_bytes(&[], &tools_def, self.input_budget())?;
         let mut tools_def_tokens = context::count_tools_def_tokens(&tools_def);
         let mut final_text = String::new();
         // Fail closed: only the branch that persists the model's own final
@@ -211,7 +212,7 @@ impl ExecutorContext {
         let mut failed_call_counter: HashMap<u64, u32> = HashMap::new();
         // Caps mid-turn compactions per turn so a still-over-threshold
         // history (e.g. system_prompt + tools_def alone exceed it) doesn't
-        // spin forever; past this many, fall back to defensive abort.
+        // spin forever; past this many, use a bounded model-request projection.
         let mut mid_turn_compactions: u32 = 0;
         const MAX_MID_TURN_COMPACTIONS: u32 = 2;
         // SSE stream batching: flush chunks when either threshold below is hit first.
@@ -219,8 +220,7 @@ impl ExecutorContext {
         const CHUNK_BYTE_THRESHOLD: usize = 80; // max bytes to buffer before flushing
 
         loop {
-            tool_round += 1;
-            if tool_round > max_tool_rounds {
+            if tool_round >= max_tool_rounds {
                 warn!(
                     agent_id = %agent.id,
                     max_tool_rounds,
@@ -250,121 +250,130 @@ impl ExecutorContext {
             // in-line; history is DB-consistent between rounds so this is
             // safe. post_turn_cleanup's needs_compaction only counts history
             // tokens (misses tools_def), so deferring would never trigger.
+            standing.check_mandatory(&tools_def, self.input_budget())?;
+            let standing_overflow = standing
+                .install(messages, &tools_def, self.input_budget(), self, false)
+                .is_err();
+            let mut history = messages.split_off(1);
+            let aggregate_projected = self.bound_context(&mut history)?;
+            messages.extend(history);
+            let bytes_fit =
+                context::ingress::check_request_bytes(messages, &tools_def, self.input_budget())
+                    .is_ok();
+            let prompt_tokens = if bytes_fit {
+                context::count_history_tokens(messages) + tools_def_tokens
+            } else {
+                self.input_budget().saturating_add(1)
+            };
+            if standing_overflow
+                || aggregate_projected
+                || !bytes_fit
+                || prompt_tokens >= self.context_config.compact_threshold
+            {
+                if mid_turn_compactions >= MAX_MID_TURN_COMPACTIONS {
+                    if context::ingress::check_request(messages, &tools_def, self.input_budget())
+                        .is_err()
+                    {
+                        standing.install(messages, &tools_def, self.input_budget(), self, true)?;
+                        context::ingress::recover_request(
+                            messages,
+                            &tools_def,
+                            self.input_budget(),
+                            self.archive(),
+                        )?;
+                    }
+                } else {
+                    info!(
+                        agent_id = %agent.id,
+                        tool_round,
+                        prompt_tokens,
+                        threshold = self.context_config.compact_threshold,
+                        "Mid-turn compaction guard tripped; compacting in-line"
+                    );
+                    match self
+                        .compact_with_reconciliation(&agent.id, prompt_tokens, Some(interrupt_rx))
+                        .await
+                    {
+                        Ok((compacted, preserved_appends)) => {
+                            // Replace `messages` with [system_prompt, ...compacted];
+                            // system prompt is always at index 0 (build_message_history).
+                            let system_msg = messages.first().cloned();
+                            messages.clear();
+                            if let Some(sys) = system_msg {
+                                messages.push(sys);
+                            }
+                            messages.extend(compacted);
+                            // The rebuilt tail comes straight from the DB and can
+                            // carry broken rounds or foreign call ids just like a
+                            // turn-start load.
+                            self.normalize_history_for_provider(&agent.id, messages);
+                            mid_turn_compactions += 1;
+                            // History prefix changed — invalidate cached SKILLS section.
+                            crate::skills::prompt_cache::invalidate(
+                                &self.skills_prompt_cache,
+                                &agent.id,
+                            );
+                            info!(
+                                agent_id = %agent.id,
+                                new_message_count = messages.len(),
+                                preserved_appends,
+                                "Mid-turn compaction successful; continuing turn"
+                            );
+                            continue;
+                            // Fall through to the LLM call with the new history.
+                        }
+                        Err(
+                            context::CompactionError::SummaryInputTooLarge { .. }
+                            | context::CompactionError::NoSummary
+                            | context::CompactionError::Truncated { .. },
+                        ) => {
+                            // Reduction failed to yield usable bounded context.
+                            // Reload authoritative history and project only the
+                            // model request; never call
+                            // force_truncate_to_budget or delete unfinished work.
+                            if let Some(cause) = super::llm_retry::latched_interrupt(interrupt_rx) {
+                                self.emit_interrupt_notice(&agent.id, cause).await?;
+                                return Ok(TurnEnd::Interrupted(cause));
+                            }
+                            let fresh = self.reload_bounded_history(&agent.id).await?;
+                            messages.truncate(1);
+                            messages.extend(fresh);
+                            standing.install(
+                                messages,
+                                &tools_def,
+                                self.input_budget(),
+                                self,
+                                true,
+                            )?;
+                            context::ingress::recover_request(
+                                messages,
+                                &tools_def,
+                                self.input_budget(),
+                                self.archive(),
+                            )?;
+                            mid_turn_compactions = MAX_MID_TURN_COMPACTIONS;
+                        }
+                        Err(error @ context::CompactionError::Ingress(_)) => {
+                            return Err(error.into())
+                        }
+                        Err(context::CompactionError::Interrupted { cause }) => {
+                            self.emit_interrupt_notice(&agent.id, cause).await?;
+                            return Ok(TurnEnd::Interrupted(cause));
+                        }
+                        // Storage/privacy, source/revision failures and real
+                        // provider refusal/errors are not recoverable reductions.
+                        // Never persist executor prose as a fake answer or ACK
+                        // unfinished work when no normal request was sent.
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            }
             context::ingress::bound_request(
                 messages,
                 &tools_def,
                 self.input_budget(),
                 Some(self.archive()),
             )?;
-            let prompt_tokens = context::count_history_tokens(messages) + tools_def_tokens;
-            if prompt_tokens >= self.context_config.compact_threshold {
-                if mid_turn_compactions >= MAX_MID_TURN_COMPACTIONS {
-                    warn!(
-                        agent_id = %agent.id,
-                        tool_round,
-                        prompt_tokens,
-                        threshold = self.context_config.compact_threshold,
-                        "Mid-turn guard tripped after compaction already ran this turn; aborting defensively"
-                    );
-                    let abort_msg = ChatMessage::assistant(format!(
-                        "[Turn ended early: prompt still at {}K tokens after in-turn compaction. \
-                         The system prompt or tool schemas may exceed the threshold; ask an operator to review.]",
-                        prompt_tokens / 1000
-                    ));
-                    self.history_append_and_emit(&agent.id, &abort_msg, None, "self")
-                        .await?;
-                    break;
-                }
-
-                info!(
-                    agent_id = %agent.id,
-                    tool_round,
-                    prompt_tokens,
-                    threshold = self.context_config.compact_threshold,
-                    "Mid-turn compaction guard tripped; compacting in-line"
-                );
-                match self
-                    .compact_with_reconciliation(&agent.id, prompt_tokens, Some(interrupt_rx))
-                    .await
-                {
-                    Ok((compacted, preserved_appends)) => {
-                        // Replace `messages` with [system_prompt, ...compacted];
-                        // system prompt is always at index 0 (build_message_history).
-                        let system_msg = messages.first().cloned();
-                        messages.clear();
-                        if let Some(sys) = system_msg {
-                            messages.push(sys);
-                        }
-                        messages.extend(compacted);
-                        // The rebuilt tail comes straight from the DB and can
-                        // carry broken rounds or foreign call ids just like a
-                        // turn-start load.
-                        self.normalize_history_for_provider(&agent.id, messages);
-                        mid_turn_compactions += 1;
-                        // History prefix changed — invalidate cached SKILLS section.
-                        crate::skills::prompt_cache::invalidate(
-                            &self.skills_prompt_cache,
-                            &agent.id,
-                        );
-                        info!(
-                            agent_id = %agent.id,
-                            new_message_count = messages.len(),
-                            preserved_appends,
-                            "Mid-turn compaction successful; continuing turn"
-                        );
-                        let rebuilt_prompt_tokens =
-                            context::count_history_tokens(messages) + tools_def_tokens;
-                        info!(
-                            agent_id = %agent.id,
-                            assembled_request_tokens = rebuilt_prompt_tokens,
-                            history_and_system_tokens = context::count_history_tokens(messages),
-                            tool_schema_tokens = tools_def_tokens,
-                            tail_budget_tokens = self.context_config.compact_tail_tokens,
-                            threshold = self.context_config.compact_threshold,
-                            "Post-compaction request token accounting"
-                        );
-                        if rebuilt_prompt_tokens >= self.context_config.compact_threshold {
-                            warn!(
-                                agent_id = %agent.id,
-                                preserved_appends,
-                                rebuilt_prompt_tokens,
-                                "Reloaded prompt remains above threshold; re-entering the bounded guard"
-                            );
-                            continue;
-                        }
-                        // Fall through to the LLM call with the new history.
-                    }
-                    Err(context::CompactionError::Interrupted { cause }) => {
-                        self.emit_interrupt_notice(&agent.id, cause).await?;
-                        return Ok(TurnEnd::Interrupted(cause));
-                    }
-                    Err(e) => {
-                        warn!(
-                            agent_id = %agent.id,
-                            error = %e,
-                            "Mid-turn compaction failed; ending turn defensively"
-                        );
-                        let detail = match &e {
-                            context::CompactionError::HistoryRaceExhausted { .. } => format!(
-                                "history kept changing across the immediate compaction attempts ({}); no normal provider request was sent",
-                                e
-                            ),
-                            _ => format!(
-                                "in-turn compaction failed ({}); the next turn will try again",
-                                e
-                            ),
-                        };
-                        let abort_msg = ChatMessage::assistant(format!(
-                            "[Turn ended early: prompt at {}K tokens hit the compaction threshold; {}.]",
-                            prompt_tokens / 1000,
-                            detail
-                        ));
-                        self.history_append_and_emit(&agent.id, &abort_msg, None, "self")
-                            .await?;
-                        break;
-                    }
-                }
-            }
 
             // Priority can arrive while compaction is in flight. It does not
             // cancel the summary, but it must prevent the old turn's request.
@@ -411,6 +420,9 @@ impl ExecutorContext {
                 threshold = self.context_config.compact_threshold,
                 "Provider request token accounting"
             );
+            // Count real provider rounds, not bounded compaction/recovery
+            // attempts. A low tool-round cap must still allow the first answer.
+            tool_round += 1;
             let options = self.chat_options(TURN_MAX_OUTPUT_TOKENS);
 
             // Reconnect-retry state, per tool round: connect-phase transport
@@ -1024,7 +1036,7 @@ impl ExecutorContext {
                 .any(|c| INTEGRATION_MUTATING_TOOLS.contains(&c.fn_name.as_str()));
             if any_mutated {
                 let (new_tools_def, new_injected, new_map) = self.build_tool_artifacts(agent).await;
-                context::ingress::check_request_bytes(&[], &new_tools_def)?;
+                context::ingress::check_request_bytes(&[], &new_tools_def, self.input_budget())?;
                 tools_def = new_tools_def;
                 injected_integrations = new_injected;
                 mcp_namespace_map = new_map;
