@@ -710,19 +710,7 @@ pub fn up(cfg: &Config) -> Result<()> {
 
     // First run generates + persists the secret pair; later runs reuse it.
     let secrets = Secrets::ensure(&cfg.secrets_file)?;
-    // Pull on first run (or after a nuke); a populated rootfs is reused —
-    // `update` is the explicit re-pull path.
-    if !is_rootfs_present(&cfg.image_dir) {
-        println!("pulling image (first run)…");
-        let version =
-            crate::image::pull_and_unpack(&cfg.image, &cfg.image_dir, &cfg.image_version_file())?;
-        println!(
-            "image unpacked → {} (image {version})",
-            cfg.image_dir.display()
-        );
-    }
-
-    crate::image::verify_rootfs(&cfg.image_dir)?;
+    crate::image::prepare_rootfs(&cfg.image, &cfg.image_dir, &cfg.image_version_file())?;
     check_source_trust(cfg)?;
     warn_on_version_skew(cfg);
 

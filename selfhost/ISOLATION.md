@@ -24,7 +24,8 @@ not isolation between individual agents.
   kernel-enforced directory containment.
 - The guest source root is backend read-only, including on macOS simplified
   virtiofs. Trusted writable `/run`, `/tmp`, `/etc` and core state are separate.
-  Existing unsealed rootfs caches must be refreshed with `saturn update`.
+  `saturn up` replaces unverifiable rootfs caches with a fresh verified pull;
+  a failed refresh prevents boot. Valid sealed caches need no network access.
 - Caddy's effective configuration disables its admin API. Runtime import
   restarts only Saturn; worker failure and import do not stop the proxy or
   visualizer. Worker listeners cannot claim the core network's reserved ports.

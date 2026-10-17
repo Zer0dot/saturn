@@ -23,10 +23,6 @@ const VERSION_LABEL: &str = "org.opencontainers.image.version";
 /// existing tree (a re-pull / `update` gets a clean slate, never a stale blend).
 /// Records the pulled image's version in `version_file` and returns it.
 pub fn pull_and_unpack(image_ref: &str, dest: &Path, version_file: &Path) -> Result<String> {
-    let reference: Reference = image_ref
-        .parse()
-        .with_context(|| format!("invalid image reference {image_ref:?}"))?;
-    let auth = resolve_auth(&reference);
     // Even a single-platform image from buildx provenance is pushed as an image
     // *index*; resolve the guest platform's manifest instead of guessing.
     //
@@ -42,7 +38,19 @@ pub fn pull_and_unpack(image_ref: &str, dest: &Path, version_file: &Path) -> Res
         ..Default::default()
     };
     let client = Client::new(config);
+    pull_and_unpack_with_client(image_ref, dest, version_file, &client)
+}
 
+fn pull_and_unpack_with_client(
+    image_ref: &str,
+    dest: &Path,
+    version_file: &Path,
+    client: &Client,
+) -> Result<String> {
+    let reference: Reference = image_ref
+        .parse()
+        .with_context(|| format!("invalid image reference {image_ref:?}"))?;
+    let auth = resolve_auth(&reference);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -54,13 +62,45 @@ pub fn pull_and_unpack(image_ref: &str, dest: &Path, version_file: &Path) -> Res
         fs::remove_dir_all(dest).with_context(|| format!("clearing {}", dest.display()))?;
     }
     let _ = fs::remove_file(version_file);
+    let seal = dest.with_file_name("rootfs-seal.json");
+    match fs::remove_file(&seal) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("clearing image seal"),
+    }
     fs::create_dir_all(dest).with_context(|| format!("creating {}", dest.display()))?;
 
-    let result = rt.block_on(fetch_and_apply(&client, &reference, &auth, dest));
+    let result = rt.block_on(fetch_and_apply(client, &reference, &auth, dest));
     let version = finish_unpack(dest, result).with_context(|| format!("pulling {image_ref}"))?;
     fs::write(version_file, &version)
         .with_context(|| format!("recording image version at {}", version_file.display()))?;
     Ok(version)
+}
+
+/// Reuse a verified cache, otherwise refresh it once before boot.
+pub fn prepare_rootfs(image_ref: &str, dest: &Path, version_file: &Path) -> Result<()> {
+    prepare_rootfs_with(image_ref, dest, version_file, pull_and_unpack)
+}
+
+fn prepare_rootfs_with(
+    image_ref: &str,
+    dest: &Path,
+    version_file: &Path,
+    pull: impl FnOnce(&str, &Path, &Path) -> Result<String>,
+) -> Result<()> {
+    if let Err(error) = verify_rootfs(dest) {
+        if dest.exists() {
+            eprintln!("cached image cannot be verified ({error:#}); pulling {image_ref}…");
+        } else {
+            println!("pulling {image_ref} (first run)…");
+        }
+        // Never seal cached bytes: only a complete, digest-verified pull may seal.
+        let version = pull(image_ref, dest, version_file)
+            .with_context(|| format!("refreshing image {image_ref} before boot"))?;
+        verify_rootfs(dest).context("verifying refreshed image before boot")?;
+        println!("image unpacked → {} (image {version})", dest.display());
+    }
+    Ok(())
 }
 
 fn finish_unpack(root: &Path, result: Result<String>) -> Result<String> {
@@ -87,9 +127,9 @@ fn stage_data_mountpoint(root: &Path) -> Result<()> {
 
 fn verify_data_mountpoint(root: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(root.join("data"))
-        .context("image /data mountpoint is missing; run launcher update before boot")?;
+        .context("image /data mountpoint is missing; run `saturn update` before boot")?;
     if !meta.is_dir() {
-        bail!("image /data mountpoint is not a directory; run launcher update before boot");
+        bail!("image /data mountpoint is not a directory; run `saturn update` before boot");
     }
     Ok(())
 }
@@ -147,10 +187,10 @@ fn seal_rootfs(root: &Path) -> Result<()> {
 pub fn verify_rootfs(root: &Path) -> Result<()> {
     let seal = root.with_file_name("rootfs-seal.json");
     let body =
-        fs::read(&seal).context("image source is unsealed; run launcher update before boot")?;
+        fs::read(&seal).context("image source is unsealed; run `saturn update` before boot")?;
     let expected: std::collections::BTreeMap<String, String> = serde_json::from_slice(&body)?;
     if source_fingerprint(root)? != expected {
-        anyhow::bail!("image source changed; run launcher update before boot");
+        anyhow::bail!("image source changed; run `saturn update` before boot");
     }
     verify_data_mountpoint(root)
 }
@@ -482,6 +522,9 @@ fn remove_any(p: &Path) {
 }
 
 #[cfg(test)]
+mod recovery_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -663,7 +706,7 @@ mod tests {
         assert_eq!(select_guest_manifest(&entries, "riscv64"), None);
     }
 
-    fn scratch() -> std::path::PathBuf {
+    pub(super) fn scratch() -> std::path::PathBuf {
         let mut s = [0u8; 8];
         getrandom::fill(&mut s).unwrap();
         let dir = std::env::temp_dir().join(format!("selfhost-image-test-{}", hex::encode(s)));
