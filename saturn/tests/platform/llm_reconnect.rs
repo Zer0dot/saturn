@@ -26,6 +26,7 @@ fn client_for(base_url: String) -> genai::Client {
     genai::Client::builder()
         .with_service_target_resolver(resolver)
         .build()
+        .expect("genai client builds")
 }
 
 /// One-shot fake provider: accept a connection, read the request, write
@@ -612,7 +613,8 @@ fn switching_executor(
     );
     let client = genai::Client::builder()
         .with_service_target_resolver(resolver)
-        .build();
+        .build()
+        .expect("genai client builds");
     let sandbox = std::sync::Arc::new(
         saturn::tools::sandbox::SandboxPolicy::from_config(&state.config.tools.sandbox).unwrap(),
     );

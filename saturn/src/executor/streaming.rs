@@ -117,6 +117,15 @@ impl ExecutorContext {
                 mcp_namespace_map.insert(namespaced, (integration.id.clone(), t.name.to_string()));
             }
         }
+        if matches!(
+            genai::adapter::AdapterKind::from_model(self.model.as_str()),
+            Ok(genai::adapter::AdapterKind::OpenAIResp)
+        ) {
+            // Optional tool arguments must not inherit Responses' strict default.
+            for tool in &mut tools_def {
+                tool.strict.get_or_insert(false);
+            }
+        }
         (tools_def, injected_integrations, mcp_namespace_map)
     }
 

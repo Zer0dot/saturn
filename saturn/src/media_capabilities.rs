@@ -500,7 +500,13 @@ mod tests {
     #[test]
     fn response_constellations_inherit_media_only_on_responses_wire() {
         for suffix in ["sol", "terra", "luna", "astra"] {
-            for version in ["5", "5.6", "6", "7.2-mini"] {
+            for (version, bare_responses) in [
+                ("4.1", false),
+                ("5", true),
+                ("5.6", true),
+                ("6", true),
+                ("7.2-mini", true),
+            ] {
                 let id = format!("gpt-{version}-{suffix}");
                 let model = format!("openai_resp::{id}");
                 for mime in [
@@ -528,11 +534,7 @@ mod tests {
                         "{model}: {mime}"
                     );
                 }
-                if version.starts_with('5') {
-                    assert!(supports_images(&id), "{id}");
-                } else {
-                    assert!(!supports_images(&id), "bare {id} resolves Chat");
-                }
+                assert_eq!(supports_images(&id), bare_responses, "bare {id}");
                 let chat = format!("openai::{id}");
                 assert!(!supports_images(&chat), "{chat}");
                 assert!(!supports_native(&chat, "application/pdf"), "{chat}");

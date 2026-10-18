@@ -2654,7 +2654,8 @@ mod tests {
         );
         let client = genai::Client::builder()
             .with_service_target_resolver(resolver)
-            .build();
+            .build()
+            .expect("genai client builds");
         let cases = [
             ("openai::gpt-4o", "picture.png", true),
             ("openai::gpt-4o-2024-08-06", "picture.png", true),
@@ -2733,7 +2734,8 @@ mod tests {
         );
         let client = genai::Client::builder()
             .with_service_target_resolver(resolver)
-            .build();
+            .build()
+            .expect("genai client builds");
         let cases = [
             (
                 "openai::gpt-4o-transcribe",
@@ -2878,7 +2880,8 @@ mod tests {
         );
         let client = genai::Client::builder()
             .with_service_target_resolver(resolver)
-            .build();
+            .build()
+            .expect("genai client builds");
         for (model, path, native) in [
             ("gemini::gemini-2.5-pro", &static_path, false),
             ("gemini::gemini-2.5-flash", &animated_path, false),
@@ -3030,7 +3033,8 @@ mod tests {
         );
         let client = genai::Client::builder()
             .with_service_target_resolver(resolver)
-            .build();
+            .build()
+            .expect("genai client builds");
         for (model, filename, _bytes, native) in cases {
             let path = uploads.path().join(filename);
             let parts = resolve_attachment(&path.to_string_lossy()).unwrap();
@@ -3184,7 +3188,8 @@ mod tests {
         );
         let client = genai::Client::builder()
             .with_service_target_resolver(resolver)
-            .build();
+            .build()
+            .expect("genai client builds");
         for (model, filename, bytes, native) in cases {
             let path = uploads.path().join(filename);
             std::fs::write(&path, bytes).unwrap();
@@ -3255,7 +3260,8 @@ mod tests {
         );
         let client = genai::Client::builder()
             .with_service_target_resolver(resolver)
-            .build();
+            .build()
+            .expect("genai client builds");
         for (model, file) in [
             ("openai_resp::gpt-4o", "paper.pdf"),
             ("openai_resp::gpt-5.2", "paper.pdf"),
@@ -3337,7 +3343,8 @@ mod tests {
         );
         let client = genai::Client::builder()
             .with_service_target_resolver(resolver)
-            .build();
+            .build()
+            .expect("genai client builds");
         let mut cases = Vec::new();
         for suffix in ["sol", "terra", "luna", "astra"] {
             let model = format!("openai_resp::gpt-6-{suffix}");
@@ -3501,7 +3508,8 @@ mod tests {
         );
         let client = genai::Client::builder()
             .with_service_target_resolver(resolver)
-            .build();
+            .build()
+            .expect("genai client builds");
         for message in [outgoing, replay.remove(0)] {
             let _ = client
                 .exec_chat(
@@ -3568,7 +3576,8 @@ mod tests {
         );
         let client = genai::Client::builder()
             .with_service_target_resolver(resolver)
-            .build();
+            .build()
+            .expect("genai client builds");
         (server, client)
     }
 

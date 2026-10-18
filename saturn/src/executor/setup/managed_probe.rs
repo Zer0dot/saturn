@@ -97,7 +97,7 @@ pub(crate) async fn run(bash: crate::config::BashConfig) {
         events: tokio::sync::broadcast::channel(64).0,
         sandbox: Default::default(),
         protected_paths: Default::default(),
-        client: Default::default(),
+        client: genai::Client::new().expect("genai client builds"),
         resolved_tiers: Arc::new(config.resolve_tiers().unwrap()),
         workspace_dir: Some("/data/workspace".into()),
         shared_dir: Some("/data/workspace/shared".into()),

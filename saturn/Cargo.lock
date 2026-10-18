@@ -894,17 +894,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "eventsource-stream"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74fef4569247a5f429d9156b9d0a2599914385dd189c539334c625d8099d90ab"
-dependencies = [
- "futures-core",
- "nom",
- "pin-project-lite",
-]
-
-[[package]]
 name = "fancy-regex"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1088,18 +1077,17 @@ dependencies = [
 
 [[package]]
 name = "genai"
-version = "0.7.0-beta.18"
+version = "0.7.0-rc.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "966edccd1d3fec4d372dcd58d3feac7dd8dad0e60f4712938d7e9b1a7d6e7ef5"
+checksum = "56ec11ecdfeec749fa0fc0133b2ce3069a826a1a28cb8b008d7ecbeb7c7e03e3"
 dependencies = [
  "base64 0.23.1",
  "bytes",
  "derive_more",
- "eventsource-stream",
  "futures",
  "macro_rules_attribute",
  "mime_guess",
- "paste",
+ "pastey",
  "regex",
  "reqwest 0.13.1",
  "serde",

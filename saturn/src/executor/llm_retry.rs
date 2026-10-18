@@ -584,6 +584,7 @@ mod tests {
             status: reqwest013::StatusCode::from_u16(code).unwrap(),
             canonical_reason: String::new(),
             body: String::new(),
+            headers: Default::default(),
         }
     }
 

@@ -160,6 +160,7 @@ pub fn build_client(
         .with_reqwest(http)
         .with_service_target_resolver(resolver)
         .build()
+        .expect("genai client uses the prebuilt HTTP client")
 }
 
 #[cfg(test)]

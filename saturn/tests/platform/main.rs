@@ -19,5 +19,6 @@ mod system_prompt_notice;
 mod tier_heal;
 mod tier_settings;
 mod timezone;
+mod tool_argument_stream;
 mod tool_schemas;
 mod web_search_providers;

@@ -38,7 +38,7 @@ anyhow = "1"
 tempfile = "3"
 # Pinned to the runtime's version: the mock's whole job is to satisfy this
 # exact client, and a bump has already silently broken parallel tool calls.
-genai = "=0.7.0-beta.18"
+genai = "=0.7.0-rc.8"
 futures = "0.3"
 
 [[bin]]

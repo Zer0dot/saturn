@@ -79,6 +79,7 @@ fn client_for(base_url: String) -> genai::Client {
     genai::Client::builder()
         .with_service_target_resolver(resolver)
         .build()
+        .expect("genai client builds")
 }
 
 /// Only the Responses wire protocol needs the streaming transport; forcing

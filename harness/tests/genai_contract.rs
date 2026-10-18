@@ -59,6 +59,7 @@ async fn client_for(script: &str) -> genai::Client {
     genai::Client::builder()
         .with_service_target_resolver(resolver)
         .build()
+        .expect("genai client builds")
 }
 
 const TWO_CALLS: &str = r#"

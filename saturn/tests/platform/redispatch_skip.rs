@@ -45,7 +45,8 @@ pub(super) fn executor_for(
     );
     let client = genai::Client::builder()
         .with_service_target_resolver(resolver)
-        .build();
+        .build()
+        .expect("genai client builds");
     let sandbox =
         Arc::new(SandboxPolicy::from_config(&config.tools.sandbox).expect("sandbox policy"));
     ExecutorContext {

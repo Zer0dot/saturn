@@ -1321,7 +1321,8 @@ mod tests {
         );
         let client = genai::Client::builder()
             .with_service_target_resolver(resolver)
-            .build();
+            .build()
+            .expect("genai client builds");
         let model = "openai_resp::gpt-5.5";
 
         for effort in ["xhigh", "max"] {
@@ -1433,7 +1434,8 @@ mod tests {
         );
         let client = genai::Client::builder()
             .with_service_target_resolver(resolver)
-            .build();
+            .build()
+            .expect("genai client builds");
 
         let opts = provider_chat_options("high", None, false, "claude-fable-5");
         let req = genai::chat::ChatRequest::new(vec![ChatMessage::user("hi")]);

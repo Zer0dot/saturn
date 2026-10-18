@@ -1789,7 +1789,8 @@ async fn discovered_openai_names_select_the_real_genai_wire_path() {
         });
     let client = genai::Client::builder()
         .with_service_target_resolver(resolver)
-        .build();
+        .build()
+        .expect("genai client builds");
 
     let (models_url, _, _) = spawn_openai_mock(openai_page(&["gpt-5.2"]), StatusCode::OK).await;
     let discovered = fetch_openai_models(&models_url, "sk-oa-test")

@@ -271,6 +271,7 @@ mod tests {
             status: reqwest::StatusCode::from_u16(status).unwrap(),
             canonical_reason: "test".into(),
             body: String::new(),
+            headers: Default::default(),
         })
     }
 

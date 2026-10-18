@@ -782,7 +782,8 @@ mod tests {
             });
         let client = genai::Client::builder()
             .with_service_target_resolver(resolver)
-            .build();
+            .build()
+            .expect("genai client builds");
         let model = "deepseek::deepseek-flash";
         assert!(crate::media_capabilities::supports_images(model));
         let image = include_bytes!("../../tests/fixtures/deepseek_image/one_pixel.png");
