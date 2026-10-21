@@ -51,12 +51,43 @@ const { chromium } = require('playwright-core');
     await page.getByLabel('Reduce motion', { exact: true }).check();
     await feedback('Saved');
     await screenshot('ui-foundation-general');
+    assert.equal(await page.getByText('Motion follows your system unless reduced. Alerts require browser permission.', { exact: true }).count(), 0);
+    const navigationColors = await page.locator('.ui-settings-nav').evaluate(nav => {
+      const brightness = selector => {
+        const rgb = getComputedStyle(nav.querySelector(selector)).color.match(/\d+/g).map(Number);
+        return rgb[0] * .2126 + rgb[1] * .7152 + rgb[2] * .0722;
+      };
+      return { heading: brightness('.ui-nav-group'), name: brightness('.ui-nav-button:not([aria-current="page"])') };
+    });
+    assert.ok(navigationColors.name > navigationColors.heading, 'clickable names brighter than headings');
+    await page.mouse.click(box.x + box.width - 12, box.y + 100);
+    assert.equal(await dialog.isVisible(), true, 'empty interior click does not close');
+    await page.mouse.move(box.x + box.width - 12, box.y + 100);
+    await page.mouse.down();
+    await page.mouse.move(8, 8);
+    await page.mouse.up();
+    assert.equal(await dialog.isVisible(), true, 'inside-to-outside drag does not close');
+    await page.mouse.move(8, 8);
+    await page.mouse.down();
+    await page.mouse.move(box.x + box.width - 12, box.y + 100);
+    await page.mouse.up();
+    assert.equal(await dialog.isVisible(), true, 'outside-to-inside drag does not close');
+    await page.mouse.click(8, 8, { button: 'right' });
+    assert.equal(await dialog.isVisible(), true, 'right-click does not close');
+    await page.mouse.click(8, 8);
+    await dialog.waitFor({ state: 'detached' });
+    assert.equal(await button('Open Settings').evaluate(e => e === document.activeElement), true);
+    await open();
     await instructions();
     assert.equal(await button('Apply').isDisabled(), true);
     await editor.fill('A staged draft');
     await button('General').click();
     await instructions();
     assert.equal(await editor.inputValue(), 'A staged draft');
+    await page.mouse.click(8, 8);
+    await page.getByRole('group', { name: 'Unsaved changes' }).waitFor();
+    assert.equal(await editor.inputValue(), 'A staged draft', 'outside close preserves dirty draft');
+    await button('Keep editing').click();
     await page.keyboard.press('Escape');
     await page.getByRole('group', { name: 'Unsaved changes' }).waitFor();
     await button('Keep editing').click();
@@ -123,10 +154,22 @@ const { chromium } = require('playwright-core');
     await dialog.waitFor({ state: 'detached' });
     await page.emulateMedia({ reducedMotion: 'reduce' });
     assert.match(await page.locator('.saturn-ui').first().evaluate(e => getComputedStyle(e).getPropertyValue('--ui-fast').trim()), /^0(?:ms|s)$/);
+    const touchPage = await browser.newPage({ viewport: { width: 390, height: 700 }, hasTouch: true });
+    touchPage.on('pageerror', error => errors.push(String(error)));
+    touchPage.on('request', r => {
+      if (/\/api\/|\/ws(?:\?|$)/.test(r.url())) runtimeTraffic.push(r.url());
+    });
+    touchPage.on('websocket', socket => runtimeTraffic.push(socket.url()));
+    await touchPage.goto(process.env.UI_GALLERY_URL || 'http://127.0.0.1:8117/?ui-gallery=1');
+    await touchPage.getByRole('button', { name: 'Open Settings', exact: true }).tap();
+    await touchPage.getByRole('dialog', { name: 'Settings', exact: true }).waitFor();
+    await touchPage.touchscreen.tap(8, 8);
+    await touchPage.getByRole('dialog', { name: 'Settings', exact: true }).waitFor({ state: 'detached' });
+    await touchPage.close();
     assert.deepEqual(runtimeTraffic, [], 'no runtime/API/SSE/WebSocket traffic');
     assert.deepEqual(errors, [], 'no browser exceptions');
     console.log(JSON.stringify({ result: 'pass', runtimeTraffic, errors,
-      checks: ['modal centering/focus/Escape/return', 'staging/no-op/guard/category continuity',
+      checks: ['modal centering/focus/Escape/return/outside-click and drag guard', 'no filler and brighter clickable navigation', 'staging/no-op/guard/category continuity',
         'success/failure/conflict/reset', 'read-only/loading/unavailable',
         '390/640/320px width and short viewport', 'OS reduced motion', 'fixture network isolation'] }, null, 2));
   } finally {

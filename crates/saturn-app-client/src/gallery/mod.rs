@@ -182,7 +182,6 @@ pub fn Gallery() -> Element {
                                         } else { FeedbackState::Saved });
                                     },
                                 }
-                                p { class: "ui-secondary", "Motion follows your system unless reduced. Alerts require browser permission." }
                                 Feedback { state: preference_state() }
                             } else if load_state() == "loading" {
                                 div { role: "status", "Loading instructions…" }

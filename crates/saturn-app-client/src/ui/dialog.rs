@@ -42,6 +42,24 @@ impl DialogFocus {
     }
 }
 
+/// Native-dialog backdrop events target the dialog itself; bounds distinguish
+/// them from clicks on its own padding or descendants.
+fn outside_dialog(id: &str, x: f64, y: f64) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if let Some(dialog) = web_sys::window()
+            .and_then(|window| window.document())
+            .and_then(|document| document.get_element_by_id(id))
+        {
+            let rect = dialog.get_bounding_client_rect();
+            return x < rect.left() || x > rect.right() || y < rect.top() || y > rect.bottom();
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = (id, x, y);
+    false
+}
+
 fn show_modal(id: &str) {
     #[cfg(target_arch = "wasm32")]
     {
@@ -144,6 +162,9 @@ pub fn DialogFrame(
     let title_id = format!("{id}-title");
     let mount_id = id.clone();
     let keyboard_id = id.clone();
+    let pointer_down_id = id.clone();
+    let pointer_up_id = id.clone();
+    let mut outside_pointer = use_signal(|| None::<i32>);
     let close_label = format!("Close {title}");
     rsx! {
         dialog {
@@ -151,6 +172,23 @@ pub fn DialogFrame(
             class: "saturn-ui ui-dialog",
             aria_labelledby: title_id.clone(),
             onmounted: move |_| show_modal(&mount_id),
+            onpointerdown: move |event| {
+                use dioxus::html::input_data::MouseButton;
+                let point = event.client_coordinates();
+                let started_outside = event.is_primary()
+                    && event.trigger_button() == Some(MouseButton::Primary)
+                    && outside_dialog(&pointer_down_id, point.x, point.y);
+                outside_pointer.set(started_outside.then(|| event.pointer_id()));
+            },
+            onpointerup: move |event| {
+                let started_outside = *outside_pointer.peek() == Some(event.pointer_id());
+                outside_pointer.set(None);
+                let point = event.client_coordinates();
+                if started_outside && outside_dialog(&pointer_up_id, point.x, point.y) {
+                    on_close.call(());
+                }
+            },
+            onpointercancel: move |_| outside_pointer.set(None),
             oncancel: move |event| {
                 event.prevent_default();
                 on_close.call(());

@@ -70,7 +70,7 @@
 .saturn-ui .ui-settings-nav { padding: 20px 12px; border-right: 1px solid var(--ui-divider); overflow: auto; }
 .saturn-ui .ui-nav-group { color: var(--ui-muted); font-size: 10px; font-weight: 700; letter-spacing: .07em; text-transform: uppercase; margin: 0 8px 8px; }
 .saturn-ui .ui-nav-group:not(:first-child) { margin-top: 24px; }
-.saturn-ui .ui-nav-button { display: block; width: 100%; padding: 9px 10px; border: 0; border-radius: var(--ui-radius-control); background: transparent; color: var(--ui-muted); text-align: left; }
+.saturn-ui .ui-nav-button { display: block; width: 100%; padding: 9px 10px; border: 0; border-radius: var(--ui-radius-control); background: transparent; color: var(--ui-text); text-align: left; }
 .saturn-ui .ui-nav-button:hover { background: var(--ui-surface); color: var(--ui-text); }
 .saturn-ui .ui-nav-button[aria-current="page"] { background: var(--ui-selected); color: var(--ui-text); }
 .saturn-ui .ui-settings-content { padding: 28px; overflow: auto; min-width: 0; }

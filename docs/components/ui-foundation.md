@@ -39,7 +39,11 @@ feature-enabled build as a production artifact; opening an ordinary URL under
 - Compact controls and quiet borders; elevation is reserved for overlays.
 - Intentional variants remain distinct: serif scene copy vs sans UI, identity
   circles vs tiles, neutral human bubbles vs unboxed assistant content.
-- Concise labels; explanations only for scope, risk, or non-obvious behavior.
+- No filler or routine explanatory blurbs around controls. Use intuitive labels,
+  grouping and visible state; retain necessary scope, risk and error information.
+- Clickable Settings names are brighter than noninteractive category headings.
+- Outside-click dismissal is the shared-modal default, using the same close
+  request as Escape and the close button; do not bypass unapplied-draft guards.
 - Never infer execution state, permissions, successful saves, or connectivity.
 - Preserve drafts and reading context; failed/conflicting saves cannot claim success.
 - Keyboard interaction and accessible names are component contracts, not polish.
@@ -65,10 +69,13 @@ Legacy `main.css`/Tailwind token duplication is not migrated in this slice.
 | `DialogFrame` | Unique ID, title, children | Close request; native modal focus containment, Escape, return to opener |
 | `StagedTextEditor` | ID, label, description, draft, dirty, save state, read-only | Input/Apply/Reset; no persistence or hidden commits |
 
-The dialog does not light-dismiss on backdrop clicks. Its owner decides whether
-a close request should close or display an unapplied-draft guard. Native dialog
-support is required. The owner mounts/unmounts the frame; surviving openers
-receive focus on unmount. A frame's ID and field IDs must be unique.
+A primary-pointer click on the backdrop requests close, as do Escape and the
+close button. The gesture must start and end outside: selecting/dragging from
+inside to outside, right-clicking, or clicking empty space inside does not close.
+The owner decides whether the request closes immediately or displays the existing
+unapplied-draft guard. No draft is silently discarded. Native dialog support is
+required. The owner mounts/unmounts the frame; surviving openers receive focus on
+unmount. A frame's ID and field IDs must be unique.
 
 ```rust,ignore
 use saturn_app_client::ui::{EditorState, StagedTextEditor};
