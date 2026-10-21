@@ -18,6 +18,7 @@ web-sys = { version = "0.3", features = [
     "MouseEvent",
     "WheelEvent",
     "HtmlElement",
+    "HtmlDialogElement",
     "FocusOptions",
     "DomRect",
     "Window",
@@ -71,3 +72,4 @@ hosted = []
 # browser console. Off by default; enable with `dx serve --features dev-logs`
 # (or `cargo build ... --features dev-logs`) when diagnosing wire/state bugs.
 dev-logs = []
+ui-gallery = []

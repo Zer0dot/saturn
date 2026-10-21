@@ -4,6 +4,8 @@ use wasm_bindgen::{JsCast, JsValue};
 
 mod bootstrap;
 mod components;
+#[cfg(feature = "ui-gallery")]
+mod gallery;
 mod helpers;
 mod models;
 mod net;
@@ -51,6 +53,11 @@ const MAIN_CSS: Asset = asset!("/assets/main.css");
 const TAILWIND_CSS: Asset = asset!("/assets/tailwind.css");
 
 fn main() {
+    #[cfg(feature = "ui-gallery")]
+    if gallery::requested() {
+        dioxus::launch(gallery::Gallery);
+        return;
+    }
     dioxus::launch(App);
 }
 
