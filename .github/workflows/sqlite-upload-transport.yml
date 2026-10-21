@@ -1,0 +1,85 @@
+name: SQLite upload transport (non-blocking)
+
+on:
+  pull_request:
+    paths:
+      - 'docker/**'
+      - 'Dockerfile'
+      - 'selfhost/package/verify-sqlite-temp.py'
+      - 'selfhost/package/sqlite_temp/**'
+      - '.github/workflows/sqlite-temp-vm.yml'
+      - '.github/workflows/sqlite-upload-transport.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  sqlite-upload-transport:
+    name: sqlite-upload-transport
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Record exact candidate and measured runner resources
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          echo "TESTED_HEAD=$EXPECTED_HEAD"
+          echo "NON-BLOCKING TRANSPORT REGRESSION: outcome is real; not required for SQLite application readiness"
+          df -h /tmp
+          free -m
+          test -c /dev/kvm
+      - name: Bootstrap unit and host fixture checks (not VM acceptance)
+        run: |
+          python3 docker/tests/test_sqlite_temp.py -v
+          python3 selfhost/package/sqlite_temp/test_gate.py -v
+          python3 selfhost/package/sqlite_temp/test_guest_import.py -v
+          bash -n docker/entrypoint.sh
+          python3 selfhost/package/verify-sqlite-temp.py --self-test
+      - name: Enable the disposable supported KVM runner
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Obtain the checksum-pinned matching official launcher (no install)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -m 700 "$RUNNER_TEMP/sqlite-launcher"
+          gh release download selfhost-v0.2.33 --repo Zer0dot/saturn-selfhost --pattern saturn-x86_64.tar.gz --dir "$RUNNER_TEMP/sqlite-launcher"
+          cd "$RUNNER_TEMP/sqlite-launcher"
+          echo '91d25b855c1dc9e3468474eb1d1b1a9fc290b220a8d12a9cebd3575ad57b2df0  saturn-x86_64.tar.gz' | sha256sum -c -
+          tar -xzf saturn-x86_64.tar.gz
+          ./saturn/AppRun --launcher-version | grep -Fx 'saturn-selfhost 0.2.33'
+      - name: Observe original host upload (non-blocking coverage)
+        env:
+          SQLITE_VM_REGISTRY_USER: ${{ github.actor }}
+          SQLITE_VM_REGISTRY_TOKEN: ${{ github.token }}
+          SQLITE_VM_EVIDENCE_DIR: ${{ runner.temp }}/sqlite-temp-evidence
+        run: |
+          # Token is written only to a NEW isolated host HOME for this pull;
+          # it is never passed into the guest, report or artifact.
+          # ubuntu24 KVM runner measured14GiB free/6.8GiB available RAM.
+          # Explicit CI12GiB host budget:8GiB data ceiling +~1GiB host
+          # fixture/export +3GiB source/pull headroom. No tools deleted.
+          # Default16GiB and guest8GiB/2GiB bootstrap guard stay unchanged;
+          # report records actual pre/pull/post disk and allocated bytes.
+          timeout --kill-after=120s 1200 python3 selfhost/package/verify-sqlite-temp.py --upload-path host \
+            --launcher "$RUNNER_TEMP/sqlite-launcher/saturn/AppRun" \
+            --host-free-gib 12 \
+            --image ghcr.io/zer0dot/saturn-tenant@sha256:e5b5ae9b4d20c35f2378bdc4df114ade0a62cbcd0e77af12724ffd0bb54a22f9
+      - name: Upload sanitized evidence only (never DB, cache, HOME or credentials)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sqlite-upload-transport-${{ github.event.pull_request.head.sha || github.sha }}
+          path: ${{ runner.temp }}/sqlite-temp-evidence/
+          if-no-files-found: warn
+          retention-days: 7

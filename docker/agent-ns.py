@@ -39,6 +39,10 @@ MAX_REINSTALL_ATTEMPTS = 3
 MIN_FREE_BYTES = 2 * 1024**3
 # Boot blocks on the reinstall, so a stalled mirror must not hold it forever.
 APT_TIMEOUT_SECS = 900
+APT_LISTS = "/var/lib/apt/lists"
+APT_CONF = "/etc/apt/apt.conf.d/99saturn-namespace"
+APT_CONFIG = ('APT::Sandbox::User "root";\n'
+              'APT::Update::Post-Invoke { "/usr/bin/sync -f /var/lib/apt/lists"; };\n')
 PROC_SETUP_TIMEOUT_SECS = 30
 PROC_REAP_TIMEOUT_SECS = 5
 # Debian package-name grammar, plus the :arch suffix dpkg-query can emit.
@@ -312,6 +316,74 @@ def reinstall_pending(pkgs=None):
     return True
 
 
+def prepare_worker_apt():
+    # Only called after pivot, namespace isolation, FD closure and diagnostic
+    # freeze: these paths and any apt hook remain in the untrusted worker.
+    content = APT_CONFIG
+    directory = os.open(os.path.dirname(APT_CONF), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    temporary = None
+    published = False
+    try:
+        current = None
+        try:
+            fd = os.open(os.path.basename(APT_CONF), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                         dir_fd=directory)
+        except OSError as error:
+            if error.errno not in (errno.ENOENT, errno.ELOOP):
+                raise
+        else:
+            try:
+                info = os.fstat(fd)
+                if stat.S_ISREG(info.st_mode) and info.st_size <= 4096:
+                    current = os.read(fd, 4097)
+            finally:
+                os.close(fd)
+        if current != content.encode():
+            fd, path = tempfile.mkstemp(prefix=".saturn-apt-", dir=os.path.dirname(APT_CONF))
+            temporary = os.path.basename(path)
+            with os.fdopen(fd, "w") as file:
+                os.fchmod(file.fileno(), 0o644)
+                file.write(content)
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(temporary, os.path.basename(APT_CONF), src_dir_fd=directory, dst_dir_fd=directory)
+            temporary = None
+            published = True
+            os.fsync(directory)
+    except BaseException:
+        if published:
+            try:
+                os.unlink(os.path.basename(APT_CONF), dir_fd=directory)
+                os.fsync(directory)
+            except OSError:
+                pass
+        raise
+    finally:
+        if temporary is not None:
+            os.unlink(temporary, dir_fd=directory)
+        os.close(directory)
+    directory = os.open(APT_LISTS, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        removed = False
+        with os.scandir(directory) as entries:
+            for count, entry in enumerate(entries):
+                if count >= 4096:
+                    raise OSError(errno.E2BIG, "too many published apt list entries")
+                if not entry.name.endswith(".lz4"):
+                    continue
+                info = entry.stat(follow_symlinks=False)
+                # A zero-byte compressed index cannot contain a valid frame.
+                # Do not clear healthy indices, lock/partial/aux state or dpkg.
+                if stat.S_ISREG(info.st_mode) and info.st_size == 0:
+                    os.unlink(entry.name, dir_fd=directory)
+                    removed = True
+        if removed:
+            os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+
 def drop_pending():
     for path in (PENDING, ATTEMPTS):
         try:
@@ -432,14 +504,67 @@ def enough_space():
     return False
 
 
+def invalidate_base_stamp():
+    directory = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        try:
+            os.unlink(STAMP)
+        except FileNotFoundError:
+            pass
+        # A crash during replacement must not resurrect the old completion.
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def sync_base_filesystem(directory):
+    libc = ctypes.CDLL(None, use_errno=True)
+    call = libc.syncfs
+    call.argtypes = [ctypes.c_int]
+    call.restype = ctypes.c_int
+    if call(directory):
+        raise OSError(ctypes.get_errno(), "cannot sync constructed agent base")
+
+
+def publish_base_stamp(identity):
+    directory = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    temporary = None
+    published = False
+    try:
+        # A durable completion marker must never name a partly durable base.
+        sync_base_filesystem(directory)
+        fd, temporary = tempfile.mkstemp(prefix=".base-imageid-", dir=ROOT)
+        with os.fdopen(fd, "w") as file:
+            file.write(identity)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, STAMP)
+        temporary = None
+        published = True
+        os.fsync(directory)
+    except BaseException:
+        if published:
+            try:
+                os.unlink(STAMP)
+                os.fsync(directory)
+            except OSError:
+                pass
+        raise
+    finally:
+        if temporary is not None:
+            os.unlink(temporary)
+        os.close(directory)
+
+
 def build_base(uid, gid):
     """Copy the system rootfs into an agent-owned tree, once per image."""
     want = image_id()
     # The stamp alone is not enough: it would keep a base the agent has since
     # damaged, and only the upper is discarded by the anchor's health check.
     if os.path.isdir(BASE) and os.path.exists(STAMP):
-        if open(STAMP).read().strip() == want:
-            return True
+        with open(STAMP) as file:
+            if file.read().strip() == want:
+                return True
     if not enough_space():
         return False
     if os.path.exists(BASE):
@@ -447,8 +572,7 @@ def build_base(uid, gid):
         record_agent_packages()
     # Unlinked before the delete: a crash mid-rebuild must not leave a stamp
     # that a rollback to the old image would then accept over a gutted tree.
-    if os.path.exists(STAMP):
-        os.unlink(STAMP)
+    invalidate_base_stamp()
     # The upper goes with the base it was built against; what the agent
     # installed comes back via the recorded list, on a coherent dpkg state.
     for path in (BASE, UPPER, WORK):
@@ -489,7 +613,7 @@ def build_base(uid, gid):
     conf = f"{BASE}/etc/apt/apt.conf.d/99saturn-namespace"
     os.makedirs(os.path.dirname(conf), exist_ok=True)
     with open(conf, "w") as fh:
-        fh.write('APT::Sandbox::User "root";\n')
+        fh.write(APT_CONFIG)
     for rel in SKIP_FILES:
         try:
             os.unlink(f"{BASE}/{rel}")
@@ -497,8 +621,7 @@ def build_base(uid, gid):
             pass
     subprocess.run(["chown", "-R", f"{uid}:{gid}", BASE], check=True)
     os.chmod(BASE, 0o755)
-    with open(STAMP, "w") as fh:
-        fh.write(want)
+    publish_base_stamp(want)
     log("agent base rootfs ready")
     return True
 
@@ -660,18 +783,106 @@ def run_anchor_child(uid, gid, ready_w, go_r, status):
         worker_error(status, error)
     os._exit(1)
 
-def wait_ready(status, pid, timeout):
+def pending_restore_snapshot():
+    directory = fd = None
+    try:
+        directory = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        info = os.fstat(directory)
+        if info.st_uid != 0 or info.st_mode & 0o022:
+            return False, False
+        try:
+            fd = os.open(os.path.basename(PENDING), os.O_RDONLY | os.O_NOFOLLOW |
+                         os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)
+        except FileNotFoundError:
+            return True, False
+        info = os.fstat(fd)
+        limit = 65536
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
+                or info.st_mode & 0o022 or info.st_size > limit):
+            return False, False
+        data = b""
+        while len(data) <= limit:
+            chunk = os.read(fd, limit + 1 - len(data))
+            if not chunk:
+                break
+            data += chunk
+        if len(data) > limit:
+            return False, False
+        return True, any(PKG_NAME.match(token) for token in data.decode("ascii").split())
+    except (OSError, UnicodeError):
+        return False, False
+    finally:
+        for opened in (fd, directory):
+            if opened is not None:
+                try:
+                    os.close(opened)
+                except OSError:
+                    pass
+
+
+class ReadinessProgress:
+    def __init__(self, pending, timeout):
+        self.started = time.monotonic()
+        self.next_report = self.started + 10
+        self.pending = str(int(pending[1])) if pending[0] else "UNKNOWN"
+        self.timeout = timeout
+        self.failure = None
+        self.emit("release-pid1")
+
+    def detail(self, stage):
+        elapsed = max(0, int(time.monotonic() - self.started))
+        return (f"parent_stage={stage} elapsed_secs={elapsed} "
+                f"pending_restore_requested={self.pending} timeout_secs={self.timeout}")
+
+    def emit(self, stage):
+        if stage not in ("release-pid1", "await-ready", "readiness-received", "ready",
+                         "timeout", "worker-exited", "readiness-rejected", "failed"):
+            raise ValueError("invalid parent readiness stage")
+        log("post-network readiness " + self.detail(stage))
+
+    def poll(self):
+        now = time.monotonic()
+        if now >= self.next_report:
+            self.emit("await-ready")
+            self.next_report = now + 10
+
+    def fail(self, stage):
+        self.failure = stage
+        return RuntimeError(self.failure_detail())
+
+    def failure_detail(self):
+        return (self.detail(self.failure or "failed") +
+                "; after correcting the reported resource or mirror issue, retry with "
+                "`saturn down` then `saturn up`; a full guest volume can be grown with "
+                "`saturn up --size <larger-GiB>` if host space is available; "
+                "readiness has not been bypassed")
+
+
+def wait_ready(status, pid, timeout, progress=None):
     deadline = time.monotonic() + timeout
+    if progress is not None:
+        deadline = progress.started + timeout
+        progress.emit("await-ready")
+        log("waiting for worker executable verification and optional package restoration; "
+            "the active worker operation is not observable")
+    def failure(stage, message):
+        if progress is not None:
+            return progress.fail(stage)
+        return RuntimeError(message + "; " + worker_diagnostic(status))
     while status[0] == 0:
         with open(f"/proc/{pid}/stat") as fh:
             if fh.read().rsplit(")", 1)[1].split()[0] == "Z":
-                raise RuntimeError("worker exited before readiness; " + worker_diagnostic(status))
+                raise failure("worker-exited", "worker exited before readiness")
         if time.monotonic() >= deadline:
-            raise RuntimeError("worker readiness timed out; " + worker_diagnostic(status))
+            raise failure("timeout", "worker readiness timed out")
+        if progress is not None:
+            progress.poll()
         time.sleep(0.05)
     result = bytes(status[:1])
     if result not in (b"x", b"f", b"b"):
-        raise RuntimeError("worker setup failed; " + worker_diagnostic(status))
+        raise failure("readiness-rejected", "worker setup failed")
+    if progress is not None:
+        progress.emit("readiness-received")
     return result
 
 
@@ -1184,6 +1395,7 @@ def anchor(uid, gid, ready_w, go_r, status):
     if subprocess.run(["/bin/true"]).returncode:
         status[0] = ord("b")
         os._exit(13)
+    prepare_worker_apt()
     ok = reinstall_pending(pkgs)
     status[0] = ord("x" if ok else "f")
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
@@ -1286,6 +1498,8 @@ def main():
         os.makedirs(d, exist_ok=True)
         os.lchown(d, uid, gid)
     worker_mounts(uid, gid)
+    pending = pending_restore_snapshot()
+    progress = None
     # Every handler-visible owner exists before registration. No domain
     # resource is acquired outside the guarded transaction below.
     ready_r = go_w = readiness = None
@@ -1340,12 +1554,14 @@ def main():
         prepare_worker_proc(init_pid, readiness, pid, init_process)
         configure_worker_network(init_pid, pid, init_process, slirp, readiness)
         log_worker_security(init_pid)
+        progress = ReadinessProgress(pending, APT_TIMEOUT_SECS * 2 + 120)
         os.write(go_w, b"x")
         with hold_shutdown_signals():
             os.close(go_w)
             go_w = None
-        status = wait_ready(readiness, pid, APT_TIMEOUT_SECS * 2 + 120)
+        status = wait_ready(readiness, pid, APT_TIMEOUT_SECS * 2 + 120, progress)
         if status == b"b":
+            log(str(progress.fail("readiness-rejected")))
             wait_proc_helper(outer_anchor, PROC_REAP_TIMEOUT_SECS)
             pid = None
             init_pid = None
@@ -1361,6 +1577,7 @@ def main():
         else:
             drop_pending()
         publish_manifest(init_pid)
+        progress.emit("ready")
         log("isolated agent domain ready")
         while True:
             wait_status = reap_owned_child(outer_anchor, os.WNOHANG)
@@ -1376,7 +1593,10 @@ def main():
     except BaseException as error:
         shutdown["committed"] = True
         if isinstance(error, Exception):
-            diagnostic = worker_diagnostic(readiness) if readiness is not None else "stage=supervisor-setup errno=0 exit=-1"
+            if progress is not None:
+                diagnostic = progress.failure_detail()
+            else:
+                diagnostic = worker_diagnostic(readiness) if readiness is not None else "stage=supervisor-setup errno=0 exit=-1"
             raise RuntimeError("isolation startup failed; " + diagnostic) from None
         raise
     finally:

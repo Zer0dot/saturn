@@ -3,6 +3,7 @@
 import contextlib
 import importlib.util
 import io
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -37,6 +38,70 @@ class Headroom(unittest.TestCase):
         self.assertEqual(report['runtime_temp_open_failures'][0]['error'], 'EROFS')
         self.assertEqual(report['runtime_temp_write_failures'][0]['error'], 'ENOSPC')
         self.assertFalse(gate.runtime_evidence(core('identity') + '\n' + python_write)['runtime_temp_file_spill_observed'])
+
+    def test_proxy_request_privacy_drops_all_metadata_and_unknown_fields(self):
+        canaries = ['cookie-canary', 'operator-canary', 'header-canary', 'body-canary', 'path-canary']
+        record = {'status': 502, 'duration': .125, 'request': {
+            'headers': {'Cookie': [canaries[0]], 'Authorization': [canaries[1]], 'X-Test': [canaries[2]]},
+            'body': canaries[3], 'uri': '/' + canaries[4]}, 'error': 'do-not-forward'}
+        raw = 'timestamp ERROR caddy ' + json.dumps(record)
+        clean = gate.redact(raw)
+        self.assertEqual(json.loads(clean.split(' ', 1)[1]),
+                         {'reason': 'proxy-error-unknown', 'level': 'error', 'logger': 'unknown',
+                          'status': 502, 'duration': .125, 'module': 'unknown', 'line': None})
+        self.assertTrue(all(value not in clean for value in canaries))
+        malformed = 'caddy {"request": {"Cookie":"cookie-canary", "body":"body-canary"'
+        self.assertNotIn('canary', gate.redact(malformed))
+        self.assertNotIn('do-not-forward', clean)
+
+    def test_prefixed_proxy_causes_survive_without_request_or_arbitrary_trace(self):
+        payload = {'request': {'headers': {'Cookie': ['cookie-canary'], 'Operator': ['operator-canary']},
+                               'uri': '/path-canary', 'body': 'body-canary'},
+                   'status': 502, 'duration': .001,
+                   'err_trace': 'reverseproxy.statusError (reverseproxy.go:1269)', 'err_id': 'id-canary'}
+        cases = [('connect: connection refused', 'connection-refused'),
+                 ('read tcp 127.0.0.1:3000: i/o timeout', 'upstream-timeout'),
+                 ('read: connection timed out', 'upstream-timeout'),
+                 ('unknown-upstream-error', 'proxy-error-unknown')]
+        for message, reason in cases:
+            prefix = '2026/10/18 22:56:23.256\t\x1b[31mERROR\x1b[0m\thttp.log.error\t' + message + '\t'
+            clean = gate.redact(prefix + json.dumps(payload))
+            value = json.loads(clean.split(' ', 1)[1])
+            self.assertEqual((value['reason'], value['level'], value['logger']),
+                             (reason, 'error', 'http.log.error'))
+            self.assertEqual((value['module'], value['line']), ('reverseproxy.statusError', 1269))
+            self.assertNotIn('canary', clean)
+        for bad in ('raw-trace-canary', 'reverseproxy.statusError (reverseproxy.go:123456)',
+                    'reverseproxy.statusError (reverseproxy.go:1269) cookie-canary'):
+            clean = gate.redact(prefix + json.dumps({**payload, 'err_trace': bad}))
+            value = json.loads(clean.split(' ', 1)[1])
+            self.assertEqual((value['module'], value['line']), ('unknown', None))
+            self.assertNotIn('canary', clean)
+        for bad in (prefix + '{"request":cookie-canary', prefix + json.dumps(payload) + 'x' * 17000):
+            clean = gate.redact(bad)
+            self.assertNotIn('canary', clean)
+            self.assertEqual(json.loads(clean.split(' ', 1)[1])['module'], 'unknown')
+
+    def test_actual_launcher_file_classification_and_both_pins_fail_closed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            launcher = root / 'AppRun'; launcher.write_bytes(b'original-apprun')
+            native = root / 'usr/bin/saturn-selfhost'; native.parent.mkdir(parents=True)
+            native.write_bytes(b'original-native')
+            with patch.object(gate, 'LAUNCHER_SHA256', hashlib.sha256(launcher.read_bytes()).hexdigest()), \
+                    patch.object(gate, 'NATIVE_SHA256', hashlib.sha256(native.read_bytes()).hexdigest()):
+                env = gate.launcher_install_env(launcher)
+                self.assertTrue(Path(env['APPIMAGE']).is_file())
+                self.assertEqual(Path(env['APPDIR']), root)
+                gate.verify_launcher_pins(launcher)
+                with self.assertRaises(AssertionError):
+                    gate.launcher_install_env(root / 'ExtractAndRun')
+                for target in (launcher, native):
+                    original = target.read_bytes()
+                    target.write_bytes(b'mutated-by-update')
+                    with self.assertRaises(AssertionError): gate.verify_launcher_pins(launcher)
+                    target.write_bytes(original)
+                gate.verify_launcher_pins(launcher)
 
     def test_invalid_or_insufficient_budget_has_no_effects(self):
         cases = [(['--host-free-gib', '11'], 20), (['--host-free-gib', '12'], 11), ([], 15)]
@@ -85,20 +150,23 @@ spec.loader.exec_module(gate)
 gate.os.geteuid = lambda: 1000
 gate.tempfile.mkdtemp = lambda **kwargs: {str(root)!r}
 gate.shutil.disk_usage = lambda path: type('Usage', (), {{'free': 20 * 1024**3}})()
+root = Path({str(root)!r})
+(root / 'unused-archive').write_bytes(b'synthetic')
 gate.make_fixture = lambda root: (root / 'unused-archive', {{}})
-original_run = gate.subprocess.run
-def run(command, **kwargs):
-    if command[1] == 'logs':
-        kwargs['timeout'] = 0.05
-    return original_run(command, **kwargs)
-gate.subprocess.run = run
+gate.instrument_disposable = lambda *args: {{}}
+gate.LOG_TIMEOUT = 0.05
+gate.LAUNCHER_SHA256 = {hashlib.sha256(launcher.read_bytes()).hexdigest()!r}
+gate.NATIVE_SHA256 = gate.LAUNCHER_SHA256
+native = Path({str(launcher.parent)!r}) / 'usr/bin/saturn-selfhost'
+native.parent.mkdir(parents=True)
+native.write_bytes(Path({str(launcher)!r}).read_bytes())
 sys.argv = ['verify-sqlite-temp.py', '--launcher', {str(launcher)!r}, '--image', {IMAGE!r}]
 gate.main()
 """)
                 result = subprocess.run([sys.executable, str(wrapper)], capture_output=True, text=True, timeout=10)
                 self.assertEqual(result.returncode, 1, result.stderr)
                 rows = [json.loads(line) for line in calls.read_text().splitlines()]
-                self.assertEqual([row['command'][0] for row in rows], ['--launcher-version', 'up', 'logs', 'down'])
+                self.assertEqual([row['command'][0] for row in rows], ['--launcher-version', 'update', 'up', 'logs', 'down'])
                 self.assertTrue(all(row['home'] == str(root / 'home') and row['data'] == str(root / 'data') for row in rows))
                 report = json.loads((root / 'evidence/report.json').read_text())
                 self.assertEqual(report['status'], 'diagnostic-failed')
@@ -119,9 +187,13 @@ gate.main()
                     patch.object(gate.tempfile, 'mkdtemp', return_value=str(root)), \
                     patch.object(gate.subprocess, 'check_output', return_value='synthetic-head'), \
                     patch.object(gate.platform, 'platform', return_value='synthetic-host'), \
-                    patch.object(gate.subprocess, 'run', side_effect=run) as process, \
+                    patch.object(gate, 'verify_launcher_pins'), \
+                    patch.object(gate, 'OwnedChild') as process, \
                     patch.object(gate, 'make_fixture', side_effect=RuntimeError('stop before fixture/VM')), \
                     contextlib.redirect_stdout(io.StringIO()):
+                process.return_value.done.return_value = True
+                process.return_value.output = b'saturn-selfhost 0.2.33\n'
+                process.return_value.close.return_value = 0
                 with self.assertRaises(SystemExit):
                     gate.main()
             self.assertEqual(process.call_count, 1)

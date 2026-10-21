@@ -1,4 +1,4 @@
-name: SQLite disk temp (managed KVM)
+name: SQLite application VM (blocking)
 
 on:
   pull_request:
@@ -16,6 +16,7 @@ permissions:
 
 jobs:
   sqlite-temp-vm:
+    name: sqlite-temp-vm
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -36,6 +37,7 @@ jobs:
         run: |
           python3 docker/tests/test_sqlite_temp.py -v
           python3 selfhost/package/sqlite_temp/test_gate.py -v
+          python3 selfhost/package/sqlite_temp/test_guest_import.py -v
           bash -n docker/entrypoint.sh
           python3 selfhost/package/verify-sqlite-temp.py --self-test
       - name: Enable the disposable supported KVM runner
@@ -67,7 +69,7 @@ jobs:
           # fixture/export +3GiB source/pull headroom. No tools deleted.
           # Default16GiB and guest8GiB/2GiB bootstrap guard stay unchanged;
           # report records actual pre/pull/post disk and allocated bytes.
-          timeout --kill-after=120s 1200 python3 selfhost/package/verify-sqlite-temp.py \
+          timeout --kill-after=120s 1200 python3 selfhost/package/verify-sqlite-temp.py --upload-path guest \
             --launcher "$RUNNER_TEMP/sqlite-launcher/saturn/AppRun" \
             --host-free-gib 12 \
             --image ghcr.io/zer0dot/saturn-tenant@sha256:e5b5ae9b4d20c35f2378bdc4df114ade0a62cbcd0e77af12724ffd0bb54a22f9

@@ -447,6 +447,11 @@ class WorkerBoundary(unittest.TestCase):
             return lambda *args: events.append(name)
         class StopBeforePackage(Exception):
             pass
+        status = bytearray(ns.STATUS_SIZE)
+        def apt_prepare():
+            self.assertEqual(status[2], 1)
+            self.assertEqual(status[0], 0)
+            events.append("apt-prepare")
         libc = SimpleNamespace(unshare=mock.Mock(side_effect=lambda flags: events.append(("unshare", flags)) or 0))
         with ExitStack() as stack:
             stack.enter_context(mock.patch.object(ns.os, "setsid", side_effect=record("setsid")))
@@ -465,12 +470,13 @@ class WorkerBoundary(unittest.TestCase):
             stack.enter_context(mock.patch.object(ns, "isolate_worker_mounts", side_effect=record("worker-mounts")))
             stack.enter_context(mock.patch.object(ns.os, "chdir"))
             stack.enter_context(mock.patch.object(ns.subprocess, "run", side_effect=lambda *args: events.append("exec") or SimpleNamespace(returncode=0)))
+            stack.enter_context(mock.patch.object(ns, "prepare_worker_apt", side_effect=apt_prepare))
             stack.enter_context(mock.patch.object(ns, "reinstall_pending", side_effect=StopBeforePackage))
             with self.assertRaises(StopBeforePackage):
-                ns.anchor(1000, 1000, 7, 8, bytearray(ns.STATUS_SIZE))
+                ns.anchor(1000, 1000, 7, 8, status)
         self.assertEqual(events, ["setsid", "stdio", "close-fds", "pivot", "groups", "gid", "uid",
                                   ("unshare", ns.CLONE_NEWUSER | ns.CLONE_NEWPID | ns.CLONE_NEWNET),
-                                  "go", "go", "worker-mounts", "close-fds", "exec"])
+                                  "go", "go", "worker-mounts", "close-fds", "exec", "apt-prepare"])
         self.assertEqual(ns.WORKER_NS_FLAGS & ns.CLONE_NEWNS, 0)
         source = inspect.getsource(ns.main)
         sequence = source[source.index('init_pid = struct.unpack'):]
@@ -1289,7 +1295,7 @@ class FullSupervisorCleanup(unittest.TestCase):
         function = ast.parse("def finalizer(go_w, ready_r, init_process, outer_anchor, slirp, readiness, setup=None): pass").body[0]
         function.body = final
         module = ast.fix_missing_locations(ast.Module(body=[function], type_ignores=[]))
-        scope = dict(vars(ns))
+        scope = dict(vars(ns), progress=None)
         exec(compile(module, '<main-finally>', 'exec'), scope)
         return scope['finalizer']
 
@@ -1541,7 +1547,7 @@ class SupervisorShutdownEntry(unittest.TestCase):
         transaction = ast.parse('def transaction(go_w, ready_r, init_process, outer_anchor, slirp, readiness, setup=None): pass').body[0]
         guarded = main.body[-1]
         transaction.body = [ast.Try(body=body, handlers=guarded.handlers, orelse=[], finalbody=guarded.finalbody)]
-        scope = dict(vars(ns))
+        scope = dict(vars(ns), progress=None)
         module = ast.fix_missing_locations(ast.Module(body=[state, stop, transaction], type_ignores=[]))
         exec(compile(module, '<production-supervisor-stop-finally>', 'exec'), scope)
         def handler(*args):
@@ -1830,7 +1836,8 @@ class DomainSetupTransaction(unittest.TestCase):
                                         ('PID_FILE', str(manifest))):
                         stack.enter_context(mock.patch.object(ns, name, value))
                     for name in ('reexec_scrubbed', 'log_core_credentials', 'ensure_core_tun',
-                                 'sanitize_root', 'require_overlay_backing', 'mount', 'worker_mounts'):
+                                 'sanitize_root', 'require_overlay_backing', 'mount', 'worker_mounts',
+                                 'pending_restore_snapshot'):
                         stack.enter_context(mock.patch.object(ns, name))
                     stack.enter_context(mock.patch.object(ns, 'anchor_alive', return_value=False))
                     stack.enter_context(mock.patch.object(ns, 'agent_ids', return_value=(1000, 1000)))
