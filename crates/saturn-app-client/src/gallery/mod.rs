@@ -141,7 +141,7 @@ pub fn Gallery() -> Element {
                 }
             }
             if open() {
-                DialogFrame { id: "settings-pilot", title: "Settings", on_close: request_close,
+                DialogFrame { id: "settings-pilot", title: "Settings", class: "ui-settings-dialog", on_close: request_close,
                     div { class: "ui-settings-layout",
                         nav { class: "ui-settings-nav", aria_label: "Settings categories",
                             p { class: "ui-nav-group", "Personal" }

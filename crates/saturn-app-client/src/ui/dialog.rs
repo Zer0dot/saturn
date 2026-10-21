@@ -153,6 +153,7 @@ mod tests {
 pub fn DialogFrame(
     id: String,
     title: String,
+    #[props(default)] class: String,
     on_close: EventHandler<()>,
     children: Element,
 ) -> Element {
@@ -169,7 +170,7 @@ pub fn DialogFrame(
     rsx! {
         dialog {
             id,
-            class: "saturn-ui ui-dialog",
+            class: "saturn-ui ui-dialog {class}",
             aria_labelledby: title_id.clone(),
             onmounted: move |_| show_modal(&mount_id),
             onpointerdown: move |event| {

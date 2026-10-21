@@ -77,3 +77,17 @@ fn dialog_is_named_and_close_button_has_an_accessible_name() {
     assert!(html.contains("id=\"settings-title\""));
     assert!(html.contains("aria-label=\"Close Settings\""));
 }
+
+#[test]
+fn dialog_accepts_an_explicit_layout_variant_without_changing_its_semantics() {
+    let html = render(|| {
+        rsx! {
+            DialogFrame {
+                id: "settings", title: "Settings", class: "ui-settings-dialog",
+                on_close: |_| {}, "Content"
+            }
+        }
+    });
+    assert!(html.contains("saturn-ui ui-dialog ui-settings-dialog"));
+    assert!(html.contains("aria-labelledby=\"settings-title\""));
+}

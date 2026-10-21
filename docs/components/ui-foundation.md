@@ -66,7 +66,7 @@ Legacy `main.css`/Tailwind token duplication is not migrated in this slice.
 | `ActionButton` | Label, tone, disabled, busy | Click; native button, busy disables |
 | `ToggleField` | ID, label, checked, disabled | Boolean change; associated native label |
 | `Feedback` | Idle/saving/saved/error | Polite live feedback; no derived status |
-| `DialogFrame` | Unique ID, title, children | Close request; native modal focus containment, Escape, return to opener |
+| `DialogFrame` | Unique ID, title, optional layout class, children | Close request; native modal focus containment, Escape, return to opener |
 | `StagedTextEditor` | ID, label, description, draft, dirty, save state, read-only | Input/Apply/Reset; no persistence or hidden commits |
 
 A primary-pointer click on the backdrop requests close, as do Escape and the
@@ -76,6 +76,14 @@ The owner decides whether the request closes immediately or displays the existin
 unapplied-draft guard. No draft is silently discarded. Native dialog support is
 required. The owner mounts/unmounts the frame; surviving openers receive focus on
 unmount. A frame's ID and field IDs must be unique.
+
+Settings uses the `ui-settings-dialog` variant: a taller, more square frame with
+small viewport margins (up to 960 × 900 CSS pixels). Its navigation/content grid
+fills the remaining height rather than imposing a fixed 420px content cap.
+Only real content overflow scrolls, independently inside navigation or content;
+the dialog header stays available. Narrow and short windows still fit the viewport,
+and long content or zoom can legitimately require scrolling. This sizing is
+Settings-specific, not a rule that every modal should fill the window.
 
 ```rust,ignore
 use saturn_app_client::ui::{EditorState, StagedTextEditor};

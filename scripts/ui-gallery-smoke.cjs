@@ -44,6 +44,8 @@ const { chromium } = require('playwright-core');
     const box = await dialog.boundingBox();
     assert.ok(Math.abs(box.x - (1440 - box.width) / 2) <= 1, 'dialog centered horizontally');
     assert.ok(Math.abs(box.y - (1000 - box.height) / 2) <= 1, 'dialog centered vertically');
+    assert.ok(box.height >= 850, 'Settings uses available window height');
+    assert.ok(box.width / box.height <= 1.2, 'Settings is more square on a tall desktop');
     for (let i = 0; i < 14; i++) {
       await page.keyboard.press(i < 7 ? 'Tab' : 'Shift+Tab');
       assert.equal(await page.evaluate(() => document.activeElement.closest('dialog') !== null), true);
@@ -79,6 +81,24 @@ const { chromium } = require('playwright-core');
     assert.equal(await button('Open Settings').evaluate(e => e === document.activeElement), true);
     await open();
     await instructions();
+    for (const size of [{ width: 1440, height: 1000 }, { width: 1100, height: 1000 },
+      { width: 900, height: 900 }, { width: 1200, height: 760 }]) {
+      await page.setViewportSize(size);
+      const rect = await dialog.boundingBox();
+      assert.ok(rect.y >= 12 && rect.y + rect.height <= size.height - 12 + 1, 'Settings retains modest viewport margins');
+      assert.ok(rect.height >= Math.min(900, size.height - 48) - 1, 'height is not capped by short content');
+      assert.equal(await page.locator('.ui-settings-content').evaluate(e => e.scrollHeight <= e.clientHeight), true,
+        'representative Instructions content fits without a needless scrollbar');
+    }
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await screenshot('ui-foundation-instructions-tall');
+    await editor.evaluate(e => { e.style.height = '1300px'; });
+    assert.equal(await page.locator('.ui-settings-content').evaluate(e => e.scrollHeight > e.clientHeight), true,
+      'genuinely tall content still scrolls inside Settings');
+    assert.equal(await dialog.evaluate(e => e.scrollHeight <= e.clientHeight), true, 'outer dialog does not overflow');
+    await button('Apply').scrollIntoViewIfNeeded();
+    await editor.evaluate(e => { e.style.removeProperty('height'); });
+    await page.locator('.ui-settings-content').evaluate(e => { e.scrollTop = 0; });
     assert.equal(await button('Apply').isDisabled(), true);
     await editor.fill('A staged draft');
     await button('General').click();
@@ -169,7 +189,7 @@ const { chromium } = require('playwright-core');
     assert.deepEqual(runtimeTraffic, [], 'no runtime/API/SSE/WebSocket traffic');
     assert.deepEqual(errors, [], 'no browser exceptions');
     console.log(JSON.stringify({ result: 'pass', runtimeTraffic, errors,
-      checks: ['modal centering/focus/Escape/return/outside-click and drag guard', 'no filler and brighter clickable navigation', 'staging/no-op/guard/category continuity',
+      checks: ['modal centering/focus/Escape/return/outside-click and drag guard', 'no filler and brighter clickable navigation', 'tall square Settings/content-fit and true-overflow scrolling', 'staging/no-op/guard/category continuity',
         'success/failure/conflict/reset', 'read-only/loading/unavailable',
         '390/640/320px width and short viewport', 'OS reduced motion', 'fixture network isolation'] }, null, 2));
   } finally {
