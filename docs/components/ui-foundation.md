@@ -75,7 +75,10 @@ inside to outside, right-clicking, or clicking empty space inside does not close
 The owner decides whether the request closes immediately or displays the existing
 unapplied-draft guard. No draft is silently discarded. Native dialog support is
 required. The owner mounts/unmounts the frame; surviving openers receive focus on
-unmount. A frame's ID and field IDs must be unique.
+unmount. A frame's ID and field IDs must be unique. The fixture close guard is
+only relevant while its current draft is dirty: Reset, returning to the saved
+text, or successful Apply clears the warning and consumes that close request.
+Failure/conflict keep the dirty draft guarded; discard stays disabled during save.
 
 Settings uses the `ui-settings-dialog` variant: a taller, more square frame with
 small viewport margins (up to 960 × 900 CSS pixels). Its navigation/content grid

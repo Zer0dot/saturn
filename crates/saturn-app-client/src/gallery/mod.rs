@@ -54,6 +54,14 @@ pub fn Gallery() -> Element {
     let mut reduce_motion = use_signal(|| false);
     let mut alerts = use_signal(|| false);
     let mut preference_state = use_signal(|| FeedbackState::Idle);
+    // A close request is only relevant to the current unsaved draft. Reset,
+    // reverting the text, or a successful save must not leave a stale warning
+    // that resurfaces when the next draft is started.
+    use_effect(move || {
+        if !editor.read().dirty() {
+            close_guard.set(false);
+        }
+    });
     let request_close = move |()| {
         if editor.read().dirty() {
             close_guard.set(true);
@@ -211,7 +219,7 @@ pub fn Gallery() -> Element {
                             }
                         }
                     }
-                    if close_guard() {
+                    if close_guard() && editor.read().dirty() {
                         div { class: "ui-close-guard", role: "group", aria_label: "Unsaved changes",
                             span { "Unapplied changes" }
                             div { class: "ui-actions",
