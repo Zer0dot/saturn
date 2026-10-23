@@ -1025,6 +1025,7 @@ mod reconcile_match_tests {
 
     fn user_entry(body_with_envelope: &str) -> HistoryEntry {
         HistoryEntry {
+            message_id: None,
             role: "user".to_string(),
             content: json!([{ "Text": body_with_envelope }]),
             created_at: 100.0,
@@ -1315,6 +1316,7 @@ mod reconcile_match_tests {
         // Attachment-only rows have no text part; they must still count as a
         // fresh row so their bubble releases instead of ghosting.
         let entry = HistoryEntry {
+            message_id: None,
             role: "user".to_string(),
             content: json!([{ "Binary": { "filename": "shot.png" } }]),
             created_at: 100.0,

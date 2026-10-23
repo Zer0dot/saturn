@@ -6,7 +6,7 @@ use saturn_app_client::surfaces::conversation::*;
 
 use super::actions::Actions;
 use super::flow::{ReadIdentity, Session};
-use super::projection::{history_entries, own_texts};
+use super::projection::history_entries;
 use super::queue::QueueLedger;
 use super::timeline::{chronological, Timed};
 use crate::helpers::files::parse_file_refs;
@@ -39,6 +39,7 @@ pub(super) struct View {
 #[derive(Clone)]
 pub(super) struct History {
     pub view: Signal<View>,
+    handoff: Signal<super::handoff::Handoff>,
     pub stream: Signal<HistoryStreamState>,
     pub inbox_stream: Signal<InboxStreamState>,
     pub retry: Signal<u64>,
@@ -238,6 +239,8 @@ impl History {
 
 pub(super) fn use_history(actions: Actions) -> History {
     let view = use_signal(View::default);
+    let mut handoff = use_signal(super::handoff::Handoff::default);
+    let streaming = use_context::<Signal<StreamingState>>();
     let stream = use_context::<Signal<HistoryStreamState>>();
     let inbox_stream = use_context::<Signal<InboxStreamState>>();
     let retry = use_signal(|| 0);
@@ -245,6 +248,7 @@ pub(super) fn use_history(actions: Actions) -> History {
     let files = use_context::<Signal<FilesState>>();
     let mut history = History {
         view,
+        handoff,
         stream,
         inbox_stream,
         retry,
@@ -317,24 +321,7 @@ pub(super) fn use_history(actions: Actions) -> History {
             match result {
                 Ok(mut snapshot) => {
                     let buffered = initial.stream.write().take(&id);
-                    let lost = initial.stream.write().take_lost_fresh(&id);
-                    let me = actions
-                        .user
-                        .peek()
-                        .user
-                        .as_ref()
-                        .map(|user| user.id.clone());
-                    let fresh = own_texts(
-                        &buffered
-                            .iter()
-                            .chain(lost.iter())
-                            .cloned()
-                            .collect::<Vec<_>>(),
-                        me.as_deref(),
-                    );
-                    let stale = own_texts(&snapshot.entries, me.as_deref());
-                    let mut pending = actions.pending;
-                    pending.write().reconcile_initial(&id, &fresh, &stale);
+                    initial.stream.write().take_lost_fresh(&id);
                     snapshot.merge_live(buffered);
                     for row in &snapshot.entries {
                         for file in parse_file_refs(row, &id) {
@@ -417,16 +404,6 @@ pub(super) fn use_history(actions: Actions) -> History {
             }
             let fresh = history.view.write().snapshot.merge_live(buffered);
             if !fresh.is_empty() {
-                let me = actions
-                    .user
-                    .peek()
-                    .user
-                    .as_ref()
-                    .map(|user| user.id.clone());
-                let mut pending = actions.pending;
-                pending
-                    .write()
-                    .reconcile_fresh(&id, &own_texts(&fresh, me.as_deref()));
                 let following = history
                     .view
                     .peek()
@@ -454,9 +431,73 @@ pub(super) fn use_history(actions: Actions) -> History {
             );
         }
     });
+    let handoff_history = history.clone();
+    use_effect(move || {
+        let view = handoff_history.view.read();
+        let stream = streaming.read();
+        let epoch = handoff_history.stream.read().epoch(&view.id);
+        let selected = handoff_history.actions.ui.read().selected_node.clone();
+        let identity =
+            (streaming.read().streams.contains_key(&view.id) || view.loaded).then(|| {
+                ReadIdentity {
+                    agent: view.id.clone(),
+                    session: epoch.session,
+                    revision: epoch.revision,
+                    generation: view.generation,
+                }
+            });
+        let valid = selected.as_deref() == Some(view.id.as_str())
+            && view.epoch == Some(epoch)
+            && view.error.is_none()
+            && handoff_history.stream.read().connected
+            && handoff_history
+                .actions
+                .graph
+                .read()
+                .nodes
+                .get(&view.id)
+                .is_some_and(|node| {
+                    !matches!(
+                        node.status,
+                        crate::models::AgentStatus::Errored
+                            | crate::models::AgentStatus::Terminated
+                    )
+                });
+        // Only a new canonical SSE append can close the live turn. Loading
+        // older pages or the initial REST snapshot must not retire held text.
+        let sequence = handoff_history
+            .stream
+            .read()
+            .assistant_sequence
+            .get(&view.id)
+            .copied()
+            .unwrap_or_default();
+        let canonical_present = view
+            .snapshot
+            .entries
+            .iter()
+            .any(|row| row.seq == Some(sequence) && row.role.eq_ignore_ascii_case("assistant"));
+        let mut next = handoff.peek().clone();
+        let expire = next.observe(
+            if valid { identity } else { None },
+            stream.streams.get(&view.id).map(String::as_str),
+            sequence,
+            canonical_present,
+        );
+        if *handoff.peek() != next {
+            handoff.set(next);
+        }
+        if let Some(serial) = expire {
+            spawn(async move {
+                gloo_timers::future::TimeoutFuture::new(3000).await;
+                handoff.write().expire(serial);
+            });
+        }
+    });
     // Keep the owner returned below; the effect owns only a clone.
     History {
         view,
+        handoff,
         stream,
         inbox_stream,
         retry,
@@ -470,7 +511,7 @@ fn fold_inbox(
     view: &mut View,
     id: &str,
     mut stream: Signal<InboxStreamState>,
-    mut actions: Actions,
+    _actions: Actions,
     mut incoming: Vec<InboxMessage>,
 ) {
     incoming.extend(stream.write().take_new(id));
@@ -480,10 +521,9 @@ fn fold_inbox(
     for message in processed {
         ledger.process(message);
     }
-    let fresh_removed: HashSet<_> = removed
-        .into_iter()
-        .filter(|message| ledger.remove(message.clone()))
-        .collect();
+    for message in removed {
+        ledger.remove(message);
+    }
     // Merge by server identity, never payload. A duplicate `new` event cannot
     // regress processed state, erase a typed sender, or resurrect a tombstone.
     for mut message in incoming {
@@ -502,33 +542,6 @@ fn fold_inbox(
             ledger.process(message.id.clone());
         }
         message.processed |= ledger.processed(&message.id);
-    }
-    let me = actions
-        .user
-        .peek()
-        .user
-        .as_ref()
-        .map(|user| user.id.clone());
-    for message in view
-        .inbox
-        .iter()
-        .filter(|message| fresh_removed.contains(&message.id))
-    {
-        if message
-            .sender
-            .as_ref()
-            .is_some_and(|sender| sender.kind == "user" && sender.id == me)
-        {
-            let pending = actions
-                .pending
-                .peek()
-                .for_agent(id)
-                .into_iter()
-                .find(|send| send.queued && send.payload == message.payload);
-            if let Some(pending) = pending {
-                actions.pending.write().dismiss(pending.id);
-            }
-        }
     }
     view.inbox.retain(|message| ledger.accepts(&message.id));
 }
@@ -573,103 +586,78 @@ pub(super) fn display(
         .map(|node| node.title.clone())
         .unwrap_or_default();
     let stream_snapshot = streaming.read();
+    let handoff = history.handoff.read();
     let mut entries = entries_with_stream(
         &view.snapshot.entries,
         asks,
         &view.id,
         &name,
         me,
-        stream_snapshot.streams.get(&view.id).map(String::as_str),
+        stream_snapshot
+            .streams
+            .get(&view.id)
+            .map(String::as_str)
+            .or_else(|| handoff.text_for(&view.id)),
     );
     drop(stream_snapshot);
-    let mut evidence = HashMap::<String, usize>::new();
-    for message in view.inbox.iter().filter(|message| {
-        message
+    let history_ids: HashSet<_> = view
+        .snapshot
+        .entries
+        .iter()
+        .filter_map(|row| row.message_id.as_deref())
+        .collect();
+    let mut queue = Vec::new();
+    for message in &view.inbox {
+        use super::reconciliation::{placement, Placement};
+        let legacy = super::reconciliation::legacy_inbox_sender(
+            &view.snapshot.entries,
+            message.sender.as_ref(),
+        );
+        let place = placement(
+            &history_ids,
+            legacy,
+            &message.id,
+            if message.urgency.is_priority() {
+                "priority"
+            } else {
+                "normal"
+            },
+            message.processed,
+        );
+        if place == Placement::Hidden {
+            continue;
+        }
+        let own = message
             .sender
             .as_ref()
-            .is_some_and(|sender| sender.kind == "user" && sender.id.as_deref() == Some(me))
-    }) {
-        *evidence.entry(message.payload.clone()).or_default() += 1;
-    }
-    let mut optimistic_queue = Vec::new();
-    for pending in history.actions.pending.read().for_agent(&view.id) {
-        let id = format!("pending-{}", pending.id);
-        if pending.failed {
-            entries.push(TranscriptEntry::FailedSend {
-                id,
-                text: pending.payload,
-                error:
-                    "Send was not confirmed. Draft kept in composer; check history before retrying."
-                        .into(),
-            });
-            continue;
-        }
-        if let Some(count) = evidence
-            .get_mut(&pending.payload)
-            .filter(|count| **count > 0)
-        {
-            *count -= 1;
-            continue;
-        }
-        let message = HumanMessage {
-            id,
-            sender_id: if pending.queued {
-                "unconfirmed-send".into()
-            } else {
+            .is_some_and(|sender| sender.kind == "user" && sender.id.as_deref() == Some(me));
+        let human = HumanMessage {
+            id: message.id.clone(),
+            sender_id: if own {
                 me.to_owned()
+            } else {
+                format!("inbox-sender-{}", message.sender_id().unwrap_or("unknown"))
             },
-            sender_name: "You".into(),
-            text: pending.payload,
-            attachments: pending
+            sender_name: if own { "You".into() } else { "Message".into() },
+            text: message.payload.clone(),
+            attachments: message
                 .attachments
                 .iter()
-                .map(super::projection::pending_attachment)
+                .map(|path| super::projection::uploaded_attachment(path, ""))
                 .collect(),
             edit: None,
             can_edit: false,
         };
-        if pending.queued {
-            optimistic_queue.push(QueuedMessage {
-                message,
+        if place == Placement::Queue {
+            queue.push(QueuedMessage {
+                message: human,
                 state: QueueState::Queued,
                 can_send_now: false,
             });
         } else {
-            entries.push(TranscriptEntry::Human(message));
+            entries.push(TranscriptEntry::Human(human));
         }
     }
-    let mut queue: Vec<QueuedMessage> =
-        view.inbox
-            .iter()
-            .filter(|message| !message.processed)
-            .map(|message| {
-                let own = message.sender.as_ref().is_some_and(|sender| {
-                    sender.kind == "user" && sender.id.as_deref() == Some(me)
-                });
-                QueuedMessage {
-                    message: HumanMessage {
-                        id: message.id.clone(),
-                        sender_id: if own {
-                            me.to_owned()
-                        } else {
-                            format!("inbox-sender-{}", message.sender_id().unwrap_or("unknown"))
-                        },
-                        sender_name: if own { "You".into() } else { "Message".into() },
-                        text: message.payload.clone(),
-                        attachments: message
-                            .attachments
-                            .iter()
-                            .map(|path| super::projection::uploaded_attachment(path, ""))
-                            .collect(),
-                        edit: None,
-                        can_edit: false,
-                    },
-                    state: QueueState::Queued,
-                    can_send_now: false,
-                }
-            })
-            .collect();
-    queue.extend(optimistic_queue);
     ConversationDisplay {
         id: format!("production-history-{}", view.id),
         agent_name: name,
@@ -761,6 +749,7 @@ mod timeline_projection_tests {
     }
     fn row(seq: i64, at: f64) -> HistoryEntry {
         HistoryEntry {
+            message_id: None,
             role: "user".into(),
             content: serde_json::Value::String(format!("message-{seq}")),
             from: Some("user:u:Person".into()),
@@ -833,6 +822,7 @@ mod timeline_projection_tests {
     }
     fn tool(seq: i64, at: f64, completed: bool) -> HistoryEntry {
         HistoryEntry {
+            message_id: None,
             role: if completed { "tool" } else { "assistant" }.into(),
             content: if completed {
                 serde_json::json!({ "ToolResponse": { "fn_name": "read_file" } })

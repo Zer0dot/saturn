@@ -26,6 +26,21 @@ impl QueueLedger {
 mod tests {
     use super::*;
     #[test]
+    fn ack_order_pagination_and_equal_text_cannot_resurrect_or_remove_other_ids() {
+        let mut ledger = QueueLedger::default();
+        // There is no production pending-send row: ACK creates no projection.
+        // Terminal identity remains even when the inbox/history row is paged out.
+        ledger.remove("removed-before-ack".into());
+        ledger.process("history-before-ack".into());
+        assert!(!ledger.accepts("removed-before-ack"));
+        assert!(ledger.processed("history-before-ack"));
+        assert!(ledger.accepts("equal-text-distinct-id"));
+        assert!(!ledger.processed("equal-text-distinct-id"));
+        let other_session = QueueLedger::default();
+        assert!(other_session.accepts("removed-before-ack"));
+        assert!(!other_session.processed("history-before-ack"));
+    }
+    #[test]
     fn late_new_event_cannot_resurrect_a_removed_message() {
         let mut ledger = QueueLedger::default();
         ledger.remove("message-id".into());

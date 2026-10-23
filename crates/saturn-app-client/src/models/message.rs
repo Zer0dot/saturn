@@ -102,6 +102,9 @@ impl InboxMessage {
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct HistoryEntry {
+    /// Canonical inbox identity, absent on older runtimes and non-inbox rows.
+    #[serde(default)]
+    pub message_id: Option<String>,
     pub role: String,
     pub content: Value,
     pub created_at: f64,

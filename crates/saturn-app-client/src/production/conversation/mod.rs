@@ -5,9 +5,11 @@ mod asks;
 mod clipboard;
 mod dispatch;
 mod flow;
+mod handoff;
 mod history;
 mod projection;
 mod queue;
+mod reconciliation;
 mod timeline;
 // Shared pure marker resolver; neither caller mounts the other's controller.
 use crate::helpers::message_markers as markers;
@@ -15,7 +17,7 @@ use crate::helpers::message_markers as markers;
 use super::contract::ConversationAdapter;
 use crate::models::{
     AgentStatus, AskUserState, CurrentUserState, DraftsState, GraphState, ModelsState,
-    PendingSendsState, ProviderKeysState, StreamingState, UiState, UploadStatus,
+    ProviderKeysState, StreamingState, UiState, UploadStatus,
 };
 use actions::{Actions, UploadFiles};
 use answers::{AnswerState, Answers, AnswersProps, SecureForm};
@@ -25,7 +27,6 @@ use flow::{Flow, Operation};
 use saturn_app_client::surfaces::conversation::*;
 use saturn_app_client::surfaces::shell::{AgentAction, ShellIntent, StartOperation, StartPhase};
 use saturn_app_client::ui::ActionButton;
-use std::collections::HashMap;
 
 pub(super) fn use_conversation() -> ConversationAdapter {
     let mut flow = use_signal(Flow::default);
@@ -33,11 +34,9 @@ pub(super) fn use_conversation() -> ConversationAdapter {
     let mut drafts = use_context::<Signal<DraftsState>>();
     let graph = use_context::<Signal<GraphState>>();
     let user = use_context::<Signal<CurrentUserState>>();
-    let pending = use_context::<Signal<PendingSendsState>>();
     let mut uploads = use_signal(UploadFiles::new);
     let provider_keys = use_context::<Signal<ProviderKeysState>>();
     let models = use_context::<Signal<ModelsState>>();
-    let pending_ids = use_signal(HashMap::<String, u64>::new);
     let mut pending_questions = use_context::<Signal<AskUserState>>();
     let mut answer_state = use_signal(AnswerState::default);
     let mut placement_notice = use_signal(|| false);
@@ -72,9 +71,7 @@ pub(super) fn use_conversation() -> ConversationAdapter {
         ui,
         graph,
         user,
-        pending,
         uploads,
-        pending_ids,
         provider_keys,
         models,
     };
@@ -138,7 +135,6 @@ pub(super) fn use_conversation() -> ConversationAdapter {
         }
         _ => {}
     });
-    let mut owner = actions;
     let conv_answers = answers;
     let mut conv_history = history.clone();
     let on_conversation = use_callback(move |intent: ConversationIntent| {
@@ -165,14 +161,7 @@ pub(super) fn use_conversation() -> ConversationAdapter {
                 }
             }
             ConversationIntent::RemoveQueued(id) => conv_history.clone().remove_queued(id),
-            ConversationIntent::DismissFailedSend(id) => {
-                if let Some(id) = id
-                    .strip_prefix("pending-")
-                    .and_then(|id| id.parse::<u64>().ok())
-                {
-                    owner.pending.write().dismiss(id);
-                }
-            }
+            ConversationIntent::DismissFailedSend(_) => {}
             ConversationIntent::AnswerDraft {
                 request_id,
                 question,
@@ -345,7 +334,7 @@ pub(super) fn use_conversation() -> ConversationAdapter {
         } else {
             DraftSync::Synced
         },
-        agent_working,
+        agent_working: agent_working && !draft.is_priority,
         readonly,
     };
     let ask_entries = selected

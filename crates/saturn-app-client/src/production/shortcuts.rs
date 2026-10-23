@@ -71,7 +71,11 @@ pub(super) fn use_shortcuts(routes: Routes) -> EventHandler<()> {
                 let Ok(key) = event.dyn_into::<web_sys::KeyboardEvent>() else {
                     return;
                 };
-                if key.default_prevented() || key.repeat() || editable_or_dialog() {
+                if key.default_prevented()
+                    || key.repeat()
+                    || key.is_composing()
+                    || editable_or_dialog()
+                {
                     return;
                 }
                 let binding = KeyBinding::new(

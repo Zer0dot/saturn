@@ -21,6 +21,9 @@ pub struct HistoryStreamState {
     pub cache: HistoryCache,
     pub session_epoch: u64,
     pub connected: bool,
+    /// High-water assistant sequence learned only from fresh SSE appends.
+    /// REST initial loads/refetches/older pages cannot advance a live-turn fence.
+    pub assistant_sequence: HashMap<String, i64>,
     user_id: Option<String>,
     pub buffers: HashMap<String, Vec<HistoryEntry>>,
     pub invalidations: HashMap<String, u64>,
@@ -55,6 +58,7 @@ impl HistoryStreamState {
     fn clear_session(&mut self) {
         self.session_epoch += 1;
         self.cache.clear();
+        self.assistant_sequence.clear();
         let dropped = std::mem::take(&mut self.buffers);
         for (agent_id, rows) in dropped {
             self.preserve_lost_fresh(agent_id, rows);
@@ -63,6 +67,12 @@ impl HistoryStreamState {
 
     /// Push an entry into the target agent's bucket, applying the per-agent cap.
     pub fn push(&mut self, agent_id: String, entry: HistoryEntry) {
+        if entry.role.eq_ignore_ascii_case("assistant") {
+            if let Some(seq) = entry.seq {
+                let sequence = self.assistant_sequence.entry(agent_id.clone()).or_default();
+                *sequence = (*sequence).max(seq);
+            }
+        }
         self.cache.append(&agent_id, &entry, history_now_ms());
         let bucket = self.buffers.entry(agent_id.clone()).or_default();
         bucket.push(entry);
@@ -254,6 +264,7 @@ mod lost_fresh_tests {
 
     fn row(from: &str, content: &str, seq: i64) -> HistoryEntry {
         HistoryEntry {
+            message_id: None,
             role: "user".to_string(),
             content: serde_json::Value::String(content.to_string()),
             created_at: 100.0,
@@ -313,6 +324,7 @@ mod merge_history_tests {
 
     fn entry(seq: Option<i64>, content: &str, ts: f64) -> HistoryEntry {
         HistoryEntry {
+            message_id: None,
             role: "user".to_string(),
             content: serde_json::Value::String(content.to_string()),
             created_at: ts,
@@ -454,6 +466,7 @@ mod history_cache_stream_tests {
 
     fn row(seq: i64) -> HistoryEntry {
         HistoryEntry {
+            message_id: None,
             role: "assistant".into(),
             content: serde_json::json!(seq),
             created_at: 1.0,
@@ -554,6 +567,7 @@ mod page_admission_race_tests {
 
     fn row(seq: i64) -> HistoryEntry {
         HistoryEntry {
+            message_id: None,
             role: "Assistant".into(),
             content: serde_json::json!(seq),
             created_at: 1.0,

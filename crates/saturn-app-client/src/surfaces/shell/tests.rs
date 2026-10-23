@@ -76,38 +76,67 @@ fn sidebar_starts_at_280_without_changing_compact_or_resize_limits() {
     assert_eq!(sidebar.dragged(600.).width(), 480.);
 }
 
-fn counted_navigation(needs_open: bool) -> Element {
+fn counted_navigation(needs_open: bool, request_counts: &[usize]) -> Element {
+    let needs_you = request_counts
+        .iter()
+        .enumerate()
+        .map(|(index, &pending_requests)| NeedsYouRow {
+            agent_id: format!("agent-{index}"),
+            agent_name: format!("Agent {index}"),
+            pending_requests,
+            oldest_request_id: format!("request-{index}"),
+            safe_preview: "Choose a layout".into(),
+        })
+        .collect();
     rsx! { ShellNavigation {
         id: "counted-navigation", sidebar: SidebarState::default(), on_intent: |_| {},
         navigation: NavigationModel {
-            agents: vec![agent()], needs_open, swarm_open: true,
-            needs_you: vec![NeedsYouRow {
-                agent_id: "atlas".into(), agent_name: "Atlas".into(), pending_requests: 2,
-                oldest_request_id: "request-one".into(), safe_preview: "Choose a layout".into(),
-            }],
+            agents: vec![agent()], needs_open, swarm_open: true, needs_you,
             ..Default::default()
         },
     } }
 }
 
+fn section_heading<'a>(html: &'a str, class: &str) -> &'a str {
+    html.split(&format!("class=\"{class}\""))
+        .nth(1)
+        .unwrap()
+        .split("</button>")
+        .next()
+        .unwrap()
+}
+
 #[test]
 fn heading_badges_omit_agents_and_only_summarize_collapsed_needs_you() {
-    let expanded = render(|| counted_navigation(true));
-    let collapsed = render(|| counted_navigation(false));
+    let expanded = render(|| counted_navigation(true, &[2, 1]));
+    let collapsed = render(|| counted_navigation(false, &[2, 1]));
     for html in [&expanded, &collapsed] {
-        let agents_heading = html
-            .split("class=\"ui-shell-swarm\"")
-            .nth(1)
-            .unwrap()
-            .split("</button>")
-            .next()
-            .unwrap();
-        assert!(!agents_heading.contains("ui-shell-count"));
-        assert!(html.contains("Needs you · 2 requests"));
+        assert!(!section_heading(html, "ui-shell-swarm").contains("ui-shell-count"));
+        assert!(html.contains("Needs you · 3 requests"));
         assert!(html.contains("class=\"ui-shell-count\">2</span>"));
+        assert!(html.contains("class=\"ui-shell-count\">1</span>"));
     }
-    assert_eq!(expanded.matches("class=\"ui-shell-count\"").count(), 1);
-    assert_eq!(collapsed.matches("class=\"ui-shell-count\"").count(), 2);
+    assert!(!section_heading(&expanded, "ui-shell-needs").contains("ui-shell-count"));
+    assert!(
+        section_heading(&collapsed, "ui-shell-needs").contains("class=\"ui-shell-count\">3</span>")
+    );
+}
+
+#[test]
+fn needs_you_heading_omits_zero_for_empty_and_zero_request_rows() {
+    for html in [
+        render(|| counted_navigation(false, &[])),
+        render(|| counted_navigation(true, &[])),
+        render(|| counted_navigation(false, &[0])),
+        render(|| counted_navigation(true, &[0])),
+    ] {
+        let heading = section_heading(&html, "ui-shell-needs");
+        assert!(heading.contains("Needs you · 0 requests"));
+        assert!(heading.contains("Needs you</span>"));
+        assert!(!heading.contains("ui-shell-count"));
+        assert!(!section_heading(&html, "ui-shell-swarm").contains("ui-shell-count"));
+        assert!(!html.contains("ui-shell-request-row"));
+    }
 }
 
 #[test]

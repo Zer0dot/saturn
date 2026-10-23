@@ -1,0 +1,92 @@
+name: UI runtime browser
+
+on:
+  pull_request:
+    paths:
+      - "crates/saturn-app-client/**"
+      - "saturn/src/**"
+      - "saturn/tests/**"
+      - "scripts/*ui*runtime*"
+      - ".github/workflows/ui-runtime-browser.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  chat-lifecycle:
+    name: production UI (real runtime Chromium)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      CARGO_BUILD_JOBS: 2
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Record the exact tested client head
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          echo "TESTED_HEAD=$EXPECTED_HEAD"
+      - name: Free disposable runner build space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            saturn -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install pinned client and browser tools
+        run: |
+          mkdir -p "$RUNNER_TEMP/ui-dx"
+          curl --fail --location --silent --show-error --retry 2 \
+            https://github.com/DioxusLabs/dioxus/releases/download/v0.7.9/dx-x86_64-unknown-linux-gnu.tar.gz \
+            -o "$RUNNER_TEMP/ui-dx/dx-x86_64-unknown-linux-gnu.tar.gz"
+          echo '3b132551b480bc96f938f9f0d37936ee1190f994977539dcc347eaf38540d005  dx-x86_64-unknown-linux-gnu.tar.gz' \
+            | (cd "$RUNNER_TEMP/ui-dx" && sha256sum --check)
+          tar -xzf "$RUNNER_TEMP/ui-dx/dx-x86_64-unknown-linux-gnu.tar.gz" -C "$RUNNER_TEMP/ui-dx"
+          DX=$(find "$RUNNER_TEMP/ui-dx" -type f -name dx -print -quit)
+          test -n "$DX"
+          echo "$(dirname "$DX")" >> "$GITHUB_PATH"
+          npm install --prefix "$RUNNER_TEMP/ui-browser" --no-audit --no-fund playwright@1.64.0
+          "$RUNNER_TEMP/ui-browser/node_modules/.bin/playwright" install --with-deps chromium
+      - name: Build the actual open-auth production client
+        working-directory: crates/saturn-app-client
+        run: dx build --release --platform web --no-default-features --features web,ui-production
+      - name: Build the exact-head open-auth runtime
+        working-directory: saturn
+        run: cargo build --bin saturn --no-default-features
+      - name: Prepare disposable isolation prerequisites
+        run: |
+          sudo modprobe tun
+          sudo mkdir -p /dev/net
+          if ! test -c /dev/net/tun; then sudo mknod /dev/net/tun c 10 200; fi
+          sudo chmod 0666 /dev/net/tun
+          bash .github/scripts/prepare-isolation-runner.sh
+      - name: Prove chat lifecycle through the managed runtime
+        env:
+          NODE_PATH: ${{ runner.temp }}/ui-browser/node_modules
+        run: |
+          python3 scripts/run-ui-runtime-smoke.py \
+            --site target/dx/saturn-app-client/release/web/public \
+            --runtime-binary saturn/target/debug/saturn \
+            --output "$RUNNER_TEMP/ui-runtime-evidence"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ui-runtime-browser-${{ github.event.pull_request.head.sha || github.sha }}
+          path: ${{ runner.temp }}/ui-runtime-evidence
+          if-no-files-found: ignore
+          retention-days: 7

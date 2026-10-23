@@ -21,6 +21,7 @@ struct Presentation {
     agents_open: bool,
     launcher_open: bool,
     query: String,
+    recent: Vec<String>,
     menu_open: bool,
 }
 impl Default for Presentation {
@@ -32,6 +33,7 @@ impl Default for Presentation {
             agents_open: true,
             launcher_open: false,
             query: String::new(),
+            recent: Vec::new(),
             menu_open: false,
         }
     }
@@ -74,6 +76,9 @@ pub(super) fn use_navigation(needs_you: Vec<NeedsYouRow>) -> NavigationAdapter {
                 p.menu_open = false;
                 p.launcher_open = false;
                 p.query.clear();
+                if let Some(id) = selected.as_ref() {
+                    state::record_recent(&mut p.recent, id);
+                }
             }
             confirmation.set(None);
             requests.set(next);
@@ -230,6 +235,16 @@ pub(super) fn use_navigation(needs_you: Vec<NeedsYouRow>) -> NavigationAdapter {
                 p.menu_open = false;
             }
             ShellIntent::LauncherQuery(query) => presentation.write().query = query,
+            ShellIntent::SelectAgent(id) => {
+                // Activation closes even when selection is unchanged. The root
+                // conversation controller remains the sole selection owner.
+                if graph.peek().nodes.get(&id).is_some_and(projection::visible) {
+                    let mut p = presentation.write();
+                    p.launcher_open = false;
+                    p.query.clear();
+                    state::record_recent(&mut p.recent, &id);
+                }
+            }
             ShellIntent::ToggleAgentMenu => {
                 let open = presentation.peek().menu_open;
                 presentation.write().menu_open = !open;
@@ -340,6 +355,7 @@ pub(super) fn use_navigation(needs_you: Vec<NeedsYouRow>) -> NavigationAdapter {
             swarm_open: p.agents_open,
             launcher_open: p.launcher_open,
             launcher_query: p.query,
+            recent_agents: p.recent,
         },
         header,
         sidebar: p.sidebar,

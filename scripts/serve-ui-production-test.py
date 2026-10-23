@@ -35,7 +35,7 @@ def seed():
                        "juniper": agent("juniper", "Juniper")},
             "history": {"atlas": [
                 {"role": "user", "content": "Prepare the test brief.", "created_at": 1,
-                 "seq": 1, "from": "user:test-user"},
+                 "seq": 1, "from": "user:test-user", "message_id": "fixture-initial"},
                 {"role": "assistant", "content": "A real adapter renders this history.\n\nSecond paragraph.",
                  "created_at": 2, "seq": 2, "from": "atlas"}], "juniper": []},
             "inbox": {}, "callbacks": [], "requests": [], "unexpected": [],

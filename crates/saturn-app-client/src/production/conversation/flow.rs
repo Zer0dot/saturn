@@ -293,3 +293,24 @@ mod tests {
         assert_eq!(flow.operations[&key], Operation::CreateFailed);
     }
 }
+
+/// Payload-independent, deterministic default. Existing agents are never renamed.
+pub(super) fn automatic_name<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
+    let names: std::collections::HashSet<_> = names.into_iter().map(str::to_lowercase).collect();
+    (1..)
+        .map(|number| format!("Agent {number}"))
+        .find(|name| !names.contains(&name.to_lowercase()))
+        .expect("unbounded sequence")
+}
+
+#[cfg(test)]
+mod naming_tests {
+    use super::automatic_name;
+    #[test]
+    fn first_available_neutral_name_never_uses_message_payload() {
+        assert_eq!(automatic_name([]), "Agent 1");
+        assert_eq!(automatic_name(["Agent 1", "Agent 3", "Other"]), "Agent 2");
+        assert_eq!(automatic_name(["Secret first message"]), "Agent 1");
+        assert_eq!(automatic_name(["agent 1", "AGENT 2", "Agent 4"]), "Agent 3");
+    }
+}

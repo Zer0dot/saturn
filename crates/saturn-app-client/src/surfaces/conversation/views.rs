@@ -196,7 +196,7 @@ fn HumanMessageView(
     let info_id = format!("{id}-rewind");
     let save = message.save_intent(mode);
     rsx! {
-        article { class: "cv-human", aria_label: format!("Message from {}", message.sender_name),
+        article { class: "cv-human", "data-message-id": message.id.clone(), aria_label: format!("Message from {}", message.sender_name),
             if editable && message.edit.is_some() {
                 if let Some(edit) = &message.edit {
                     div { class: "cv-inline-edit",

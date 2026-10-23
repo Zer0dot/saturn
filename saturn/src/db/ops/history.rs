@@ -8,10 +8,11 @@ use super::{new_id, now};
 use genai::chat::ChatMessage;
 
 /// Identity of a freshly inserted history row: `seq` is the SQLite rowid (authoritative per-agent insertion order exposed to clients), `created_at` the persisted timestamp. SSE emits use these, not re-stamped values, so the event matches a later REST fetch of the same row.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct AppendedHistoryRow {
     pub seq: i64,
     pub created_at: i64,
+    pub message_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,6 +118,7 @@ pub async fn append_history_message(
     Ok(AppendedHistoryRow {
         seq: result.last_insert_rowid(),
         created_at: ts,
+        message_id: message_id.map(str::to_owned),
     })
 }
 
@@ -429,10 +431,11 @@ pub async fn get_history_entries_before(
         ""
     };
     let query = format!(
-        "SELECT message_json, created_at, from_label, seq FROM agent_history
+        "SELECT message_json, created_at, from_label, seq, message_id FROM agent_history
          WHERE agent_id = ?{bound} ORDER BY seq {direction} LIMIT ? OFFSET ?"
     );
-    let mut query = sqlx::query_as::<_, (String, i64, Option<String>, i64)>(&query).bind(agent_id);
+    let mut query = sqlx::query_as::<_, (String, i64, Option<String>, i64, Option<String>)>(&query)
+        .bind(agent_id);
     if let Some(seq) = before_seq {
         query = query.bind(seq);
     }
@@ -440,7 +443,7 @@ pub async fn get_history_entries_before(
 
     Ok(rows
         .into_iter()
-        .filter_map(|(json, created_at, from_label, rowid)| {
+        .filter_map(|(json, created_at, from_label, rowid, message_id)| {
             let mut val: serde_json::Value = serde_json::from_str(&json)
                 .map_err(|e| {
                     warn!(agent_id = %agent_id, error = %e, "Corrupted history entry, skipping");
@@ -450,6 +453,9 @@ pub async fn get_history_entries_before(
             if let Some(obj) = val.as_object_mut() {
                 obj.insert("created_at".to_string(), serde_json::json!(created_at));
                 obj.insert("seq".to_string(), serde_json::json!(rowid));
+                if let Some(id) = message_id {
+                    obj.insert("message_id".to_string(), serde_json::json!(id));
+                }
                 if let Some(from) = from_label {
                     obj.insert("from".to_string(), serde_json::json!(from));
                 }

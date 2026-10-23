@@ -8,7 +8,7 @@ use super::flow::{Flow, Session, Ticket};
 use crate::helpers::files::upload_url;
 use crate::models::{
     AgentNode, AgentStatus, CurrentUserState, DraftsState, FileAdd, GraphState, ModelsState,
-    PendingSendsState, ProviderKeysState, UiState, UploadStatus,
+    ProviderKeysState, UiState, UploadStatus,
 };
 use crate::net::api;
 
@@ -26,11 +26,9 @@ pub(super) struct Actions {
     pub ui: Signal<UiState>,
     pub graph: Signal<GraphState>,
     pub user: Signal<CurrentUserState>,
-    pub pending: Signal<PendingSendsState>,
     pub uploads: Signal<UploadFiles>,
     pub provider_keys: Signal<ProviderKeysState>,
     pub models: Signal<ModelsState>,
-    pub pending_ids: Signal<HashMap<String, u64>>,
 }
 
 impl Actions {
@@ -56,8 +54,6 @@ impl Actions {
             && self.graph.try_peek().is_ok()
             && self.drafts.try_peek().is_ok()
             && self.uploads.try_peek().is_ok()
-            && self.pending.try_peek().is_ok()
-            && self.pending_ids.try_peek().is_ok()
     }
 
     pub fn send_capable(&self, key: &str) -> bool {
@@ -184,24 +180,16 @@ impl Actions {
         // Resolve markers exactly once from the captured draft. Unreferenced chips append
         // deterministic markers; the canonical file paths never become browser URLs here.
         let (payload, paths) = super::markers::resolve_markers(&draft.text, &draft.files);
-        let priority = draft.is_priority
-            && !matches!(
-                self.graph.peek().nodes.get(&key).map(|node| &node.status),
-                Some(AgentStatus::Executing | AgentStatus::Reconnecting)
-            );
-        // The controlled composer's working-state label says Queue, so working sends
-        // really use the normal inbox endpoint (never a priority-send substitute).
+        let priority = draft.is_priority;
         spawn(async move {
             if create {
-                let title: String = draft
-                    .text
-                    .lines()
-                    .find(|line| !line.trim().is_empty())
-                    .unwrap_or("New agent")
-                    .trim()
-                    .chars()
-                    .take(64)
-                    .collect();
+                let title = super::flow::automatic_name(
+                    self.graph
+                        .peek()
+                        .nodes
+                        .values()
+                        .map(|node| node.title.as_str()),
+                );
                 let Some(created) = super::dispatch::if_current(
                     || self.create_current(&ticket),
                     || api::create_agent(&title, None, None, None),
@@ -256,29 +244,6 @@ impl Actions {
                 self.cancel_dispatch(&ticket);
                 return;
             }
-            if let Some(old) = self.pending_ids.write().remove(&ticket.key) {
-                self.pending.write().dismiss(old);
-            }
-            let executing = self
-                .graph
-                .peek()
-                .nodes
-                .get(&ticket.key)
-                .is_some_and(|node| {
-                    matches!(
-                        node.status,
-                        AgentStatus::Executing | AgentStatus::Reconnecting
-                    )
-                });
-            let metadata = super::markers::pending_attachment_meta(&paths, &draft.files);
-            let send_id = self.pending.write().push_with_attachments(
-                ticket.key.clone(),
-                payload.clone(),
-                priority,
-                executing,
-                metadata,
-            );
-            self.pending_ids.write().insert(ticket.key.clone(), send_id);
             let Some(result) = super::dispatch::if_current(
                 || self.ticket_current(&ticket) && self.live() && self.send_capable(&ticket.key),
                 || async {
@@ -304,11 +269,9 @@ impl Actions {
                     self.uploads
                         .write()
                         .retain(|(owner, _), _| owner != &ticket.key);
-                    self.pending_ids.write().remove(&ticket.key);
                     self.flow.write().finish(&ticket, None, false);
                 }
                 Err(_) => {
-                    self.pending.write().mark_failed(send_id);
                     self.flow.write().finish(&ticket, Some("Send was not confirmed. Agent and draft kept. Check history before retrying; retry only sends to this agent.".into()), false);
                 }
             }

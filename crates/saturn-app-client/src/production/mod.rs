@@ -61,9 +61,14 @@ pub(crate) fn ProductionRoot() -> Element {
         loadout_open: config.loadout_open,
     });
     let route = move |intent: ShellIntent| match intent {
+        ShellIntent::SelectAgent(_) => {
+            // Chat owns selection; navigation owns successful palette activation
+            // even when the selected agent is already current.
+            on_nav.call(intent.clone());
+            on_chat.call(intent);
+        }
         ShellIntent::NewChat
         | ShellIntent::CreateAgent
-        | ShellIntent::SelectAgent(_)
         | ShellIntent::OpenRequest { .. }
         | ShellIntent::AgentAction {
             action: AgentAction::Ask,

@@ -100,7 +100,7 @@ pub fn ShellNavigation(
                         onclick: move |_| on_intent.call(ShellIntent::ToggleNeeds),
                         span { class: "ui-shell-disclosure", aria_hidden: "true", if navigation.needs_open { "⌄" } else { "›" } }
                         span { class: "ui-shell-label", "Needs you" }
-                        if !navigation.needs_open {
+                        if !navigation.needs_open && total > 0 {
                             span { class: "ui-shell-count", "{total}" }
                         }
                     }

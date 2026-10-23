@@ -579,6 +579,9 @@ fn stamp_history_entry(
     obj.insert("created_at".to_string(), serde_json::json!(row.created_at));
     obj.insert("seq".to_string(), serde_json::json!(row.seq));
     obj.insert("from".to_string(), serde_json::json!(from_label));
+    if let Some(id) = &row.message_id {
+        obj.insert("message_id".to_string(), serde_json::json!(id));
+    }
     Some(entry)
 }
 
@@ -676,6 +679,7 @@ mod tests {
         let row = crate::db::AppendedHistoryRow {
             seq: 42,
             created_at: 1_700_000_123,
+            message_id: None,
         };
         let entry = history_entry_json(&msg, "system", &row).expect("object entry stamps");
         assert_eq!(entry.get("seq"), Some(&json!(42)));
@@ -697,6 +701,7 @@ mod tests {
         let row = crate::db::AppendedHistoryRow {
             seq: 7,
             created_at: 1_700_000_000,
+            message_id: None,
         };
         assert!(stamp_history_entry(serde_json::Value::Null, "system", &row).is_none());
         assert!(stamp_history_entry(json!("scalar"), "system", &row).is_none());

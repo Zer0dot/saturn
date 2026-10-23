@@ -375,6 +375,7 @@ mod message_scoped_file_url_tests {
 
     fn history_entry(seq: Option<i64>) -> HistoryEntry {
         HistoryEntry {
+            message_id: None,
             role: "user".to_string(),
             content: json!("[File: reused.png (image/png)]"),
             created_at: 0.0,

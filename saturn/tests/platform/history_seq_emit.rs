@@ -40,3 +40,31 @@ async fn executor_emit_carries_persisted_seq_for_a_normal_turn() {
     );
     assert_eq!(entry.get("from").and_then(|f| f.as_str()), Some("self"));
 }
+
+#[tokio::test]
+async fn history_rest_and_sse_keep_equal_text_message_identities_distinct() {
+    let (_app, pool, _events_tx) = crate::common::test_app_with_events().await;
+    let agent = crate::common::create_test_agent(&pool, "identity", None).await;
+    let msg = ChatMessage::user("identical payload");
+    for id in ["first-message", "second-message"] {
+        let row = db::append_history_message(&pool, &agent.id, &msg, Some(id), Some("user:u"))
+            .await
+            .unwrap();
+        let entry = events::history_entry_json(&msg, "user:u", &row).unwrap();
+        assert_eq!(entry["message_id"], id);
+    }
+    let legacy = db::append_history_message(&pool, &agent.id, &msg, None, Some("user:u"))
+        .await
+        .unwrap();
+    assert!(events::history_entry_json(&msg, "user:u", &legacy)
+        .unwrap()
+        .get("message_id")
+        .is_none());
+    let rows = db::get_history_entries(&pool, &agent.id, 10, 0, db::HistoryOrder::Asc)
+        .await
+        .unwrap();
+    assert_eq!(rows[0]["message_id"], "first-message");
+    assert_eq!(rows[1]["message_id"], "second-message");
+    assert!(rows[2].get("message_id").is_none());
+    assert_ne!(rows[0]["seq"], rows[1]["seq"]);
+}

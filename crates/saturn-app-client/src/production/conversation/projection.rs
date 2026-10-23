@@ -4,7 +4,7 @@ use saturn_app_client::surfaces::shell::NeedsYouRow;
 use serde_json::Value;
 
 use crate::helpers::files::{parse_file_refs, upload_url};
-use crate::models::{HistoryEntry, PendingAttachment, PendingQuestion};
+use crate::models::{HistoryEntry, PendingQuestion};
 
 pub(super) fn protected(question: &PendingQuestion) -> bool {
     question
@@ -125,15 +125,7 @@ fn strip_envelope(text: &str) -> &str {
     text
 }
 
-pub(super) fn own_texts(entries: &[HistoryEntry], me: Option<&str>) -> Vec<String> {
-    entries
-        .iter()
-        .filter(|entry| own_sender(entry.from.as_deref(), me))
-        .map(|entry| text(&entry.content))
-        .collect()
-}
-
-fn own_sender(from: Option<&str>, me: Option<&str>) -> bool {
+pub(super) fn own_sender(from: Option<&str>, me: Option<&str>) -> bool {
     let (Some(from), Some(me)) = (from, me) else {
         return false;
     };
@@ -147,6 +139,9 @@ fn own_sender(from: Option<&str>, me: Option<&str>) -> bool {
 }
 
 fn stable_id(entry: &HistoryEntry) -> String {
+    if let Some(id) = &entry.message_id {
+        return id.clone();
+    }
     if let Some(seq) = entry.seq {
         return format!("history-{seq}");
     }
@@ -167,9 +162,6 @@ pub(super) fn history_entries(
 ) -> Vec<TranscriptEntry> {
     let mut output = Vec::new();
     for entry in entries {
-        if entry.from.as_deref() == Some("self") {
-            continue;
-        }
         let id = stable_id(entry);
         let body = text(&entry.content);
         let role = entry.role.to_ascii_lowercase();
@@ -309,14 +301,42 @@ pub(super) fn uploaded_attachment(path: &str, mime: &str) -> AttachmentDisplay {
     }
 }
 
-pub(super) fn pending_attachment(file: &PendingAttachment) -> AttachmentDisplay {
-    uploaded_attachment(&file.filename, &file.mime)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::models::HistoryEntry;
+
+    #[test]
+    fn persisted_assistant_from_self_is_visible_and_wire_identity_is_optional() {
+        let row: HistoryEntry = serde_json::from_value(serde_json::json!({
+            "role":"Assistant", "from":"self", "content":[{"Text":"durable reply"}],
+            "seq":2,"created_at":1.0 }))
+        .unwrap();
+        assert!(row.message_id.is_none());
+        let output = history_entries(&[row], "a", "Agent 1", "u");
+        assert!(matches!(&output[0], TranscriptEntry::Assistant{text,..} if text=="durable reply"));
+    }
+    #[test]
+    fn equal_text_messages_with_distinct_canonical_ids_remain_distinct() {
+        let rows: Vec<HistoryEntry> = ["one", "two"]
+            .into_iter()
+            .enumerate()
+            .map(|(seq, id)| {
+                serde_json::from_value(serde_json::json!({"role":"User", "from":"user:u:Person",
+                "content":"same", "message_id":id,"seq":seq+1,"created_at":1.0}))
+                .unwrap()
+            })
+            .collect();
+        let output = history_entries(&rows, "a", "Agent 1", "u");
+        let ids: Vec<_> = output
+            .iter()
+            .filter_map(|row| match row {
+                TranscriptEntry::Human(row) => Some(row.id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, ["one", "two"]);
+    }
 
     #[test]
     fn current_user_matching_supports_namespaced_ids_without_prefix_impersonation() {
@@ -333,6 +353,7 @@ mod tests {
     #[test]
     fn tool_parameters_and_results_never_enter_visible_projection() {
         let row = HistoryEntry {
+            message_id: None,
             role: "Assistant".into(),
             from: None,
             seq: Some(1),
@@ -352,6 +373,7 @@ mod tests {
     #[test]
     fn same_second_rows_have_distinct_sequence_keys() {
         let mut row = HistoryEntry {
+            message_id: None,
             role: "Assistant".into(),
             from: None,
             seq: Some(1),

@@ -144,6 +144,7 @@ pub struct NavigationModel {
     pub swarm_open: bool,
     pub launcher_open: bool,
     pub launcher_query: String,
+    pub recent_agents: Vec<String>,
 }
 impl Default for NavigationModel {
     fn default() -> Self {
@@ -157,6 +158,7 @@ impl Default for NavigationModel {
             swarm_open: false,
             launcher_open: false,
             launcher_query: String::new(),
+            recent_agents: Vec::new(),
         }
     }
 }

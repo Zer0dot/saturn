@@ -126,6 +126,12 @@ impl Requests {
     }
 }
 
+pub(super) fn record_recent(recent: &mut Vec<String>, id: &str) {
+    recent.retain(|held| held != id);
+    recent.insert(0, id.to_owned());
+    recent.truncate(5);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -133,6 +139,14 @@ mod tests {
         let mut r = Requests::default();
         r.observe(Some("u"), Some("a"));
         r
+    }
+    #[test]
+    fn current_agent_activation_is_unique_mru_and_caps_at_five() {
+        let mut recent = Vec::new();
+        for id in ["a", "b", "c", "d", "e", "f", "f", "c"] {
+            record_recent(&mut recent, id);
+        }
+        assert_eq!(recent, ["c", "f", "e", "d", "b"]);
     }
     #[test]
     fn one_pending_per_agent_and_duplicate_event_does_not_repeat_post() {

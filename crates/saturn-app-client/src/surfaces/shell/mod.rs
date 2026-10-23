@@ -1,4 +1,5 @@
 //! Controlled application frame, navigation and new-chat transition wrappers.
+mod launcher;
 mod model;
 mod navigation;
 mod platform;
@@ -120,7 +121,7 @@ pub fn ShellFrame(
                     else if let Some(on_escape) = on_unhandled_escape { on_escape.call(()); }
                     return;
                 }
-                if platform::editing() || !keyboard_shortcuts { return; }
+                if event.is_composing() || platform::editing() || !keyboard_shortcuts { return; }
                 let modifiers = event.modifiers();
                 if (modifiers.ctrl() || modifiers.meta()) && event.key() == Key::Character("e".into()) {
                     event.prevent_default(); on_intent.call(ShellIntent::ToggleLauncher);
@@ -212,25 +213,8 @@ pub fn ShellFrame(
                 {loadout}
             }
             if navigation.launcher_open {
-                crate::ui::DialogFrame {
-                    id: launcher_id.clone(), title: "Agents", on_close: move |_| on_intent.call(ShellIntent::ToggleLauncher),
-                    div { class: "ui-shell-launcher",
-                        input {
-                            id: format!("{launcher_id}-search"), r#type: "search", class: "ui-input",
-                            aria_label: "Find agent", placeholder: "Find agent…", value: navigation.launcher_query.clone(),
-                            onmounted: move |event| async move { let _ = event.data().set_focus(true).await; },
-                            oninput: move |event| on_intent.call(ShellIntent::LauncherQuery(event.value())),
-                        }
-                        for agent in navigation.agents.iter().filter(|agent| agent.name.to_lowercase().contains(&navigation.launcher_query.to_lowercase())) {
-                            button { key: "{agent.id}", class: "ui-shell-launcher-result",
-                                onclick: { let agent_id = agent.id.clone(); move |_| on_intent.call(ShellIntent::SelectAgent(agent_id.clone())) },
-                                AgentAvatar { agent: agent.clone() }
-                                span { "{agent.name}" }
-                                AgentStatusView { status: agent.status, stale: agent.stale }
-                            }
-                        }
-                    }
-                }
+                launcher::AgentLauncher { id: launcher_id, navigation: navigation.clone(), on_intent }
+
             }
         }
     }
