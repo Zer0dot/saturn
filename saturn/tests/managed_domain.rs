@@ -1,6 +1,9 @@
 #![cfg(target_os = "linux")]
 #[path = "common/mod.rs"]
 mod common;
+#[cfg(not(feature = "hosted"))]
+#[path = "common/tailnet_ingress.rs"]
+mod tailnet_ingress;
 
 use saturn::config::Config;
 use saturn::db;
@@ -432,6 +435,7 @@ class App(http.server.BaseHTTPRequestHandler):
  def do_GET(self):
   assert 'Cookie' not in self.headers and 'Authorization' not in self.headers
   assert 'X-Forwarded-Host' not in self.headers
+  assert 'X-Saturn-Tailnet-Proof' not in self.headers
   self.send_response(200); self.send_header('Content-Type','text/plain')
   self.send_header('Set-Cookie','untrusted=must-not-escape'); self.end_headers()
   self.wfile.write(b'hello managed app')
@@ -485,6 +489,49 @@ http.server.HTTPServer(('127.0.0.1',int(os.environ['PORT'])),App).serve_forever(
             .to_owned()
     };
     let identity = cookie(&login);
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let core_api = app.clone();
+    let serving = tokio::spawn(async move {
+        axum::serve(listener, core_api).await.unwrap();
+    });
+    let route = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    route.connect("192.0.2.1:80").unwrap();
+    let core = route.local_addr().unwrap().ip();
+    assert!(!core.is_loopback());
+    let command = format!(
+        r#"python3 - <<'PY'
+import json,urllib.request,urllib.error
+r=urllib.request.Request('http://{core}:{port}/api/v1/graph',headers={{
+ 'Host':'localhost','Origin':'http://localhost','Cookie':{identity:?},
+ 'Tailscale-User-Login':'forged@example.test','X-Forwarded-For':'100.64.0.9',
+ 'X-Saturn-Tailnet-Proof':'forged'}})
+try:
+ urllib.request.build_opener(urllib.request.ProxyHandler({{}})).open(r,timeout=5)
+ raise AssertionError('worker obtained management authority')
+except urllib.error.HTTPError as e:
+ assert e.code==403 and json.load(e)['code']=='human_authority_required'
+print('worker-core-http-denied')
+PY"#
+    );
+    let denied = value(
+        tool(
+            &config,
+            &pool,
+            &agent.id,
+            "bash",
+            json!({"command":command,"bypass_rtk":true}),
+        )
+        .await,
+    );
+    serving.abort();
+    #[cfg(not(feature = "hosted"))]
+    tailnet_ingress::assert_worker_cannot_use_ingress(&config, &pool, &agent.id, core).await;
+    assert_eq!(denied["exit_code"], 0, "{denied}");
+    assert!(denied["stdout"]
+        .as_str()
+        .unwrap()
+        .contains("worker-core-http-denied"));
     let denied = app
         .clone()
         .oneshot(common::get_req(viewer, &identity))
@@ -515,7 +562,7 @@ http.server.HTTPServer(('127.0.0.1',int(os.environ['PORT'])),App).serve_forever(
     assert_eq!(allowed.status(), StatusCode::OK);
     let id = publication["id"].as_str().unwrap();
     let proxied = app.clone().oneshot(common::json_req(Method::POST,&format!("/api/v1/demos/{id}/http"),&human,
-        &json!({"method":"GET","path":"/","headers":{"cookie":"fake-human-cookie","authorization":"secret","x-forwarded-host":"core"},"body_base64":""}))).await.unwrap();
+        &json!({"method":"GET","path":"/","headers":{"cookie":"fake-human-cookie","authorization":"secret","x-forwarded-host":"core","x-saturn-tailnet-proof":"must-not-reach-app"},"body_base64":""}))).await.unwrap();
     assert_eq!(proxied.status(), StatusCode::OK);
     assert!(!proxied.headers().contains_key("set-cookie"));
     let bytes = axum::body::to_bytes(proxied.into_body(), 1024)

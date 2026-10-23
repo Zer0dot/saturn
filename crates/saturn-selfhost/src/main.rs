@@ -21,6 +21,7 @@ mod proc;
 mod runtime;
 mod secrets;
 mod selfupdate;
+mod tailnet;
 mod userns;
 
 use std::net::Ipv4Addr;
@@ -105,6 +106,8 @@ struct Cli {
 enum Command {
     /// Pull (if needed) + boot, wait, print the URL. Default when omitted.
     Up,
+    /// Serve a protected Unix-socket backend for Tailscale Serve (foreground).
+    Tailnet,
     /// Stop the microVM.
     Down,
     /// Show running state, paths, and what's provisioned.
@@ -198,6 +201,15 @@ fn main() -> Result<()> {
         Command::Nuke => {
             userns::reenter()?;
             commands::nuke(&cfg)
+        }
+        Command::Tailnet => {
+            let origin = cfg.external_base_url.as_deref().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Set SATURN_API__EXTERNAL_BASE_URL to the Tailscale Serve HTTPS origin"
+                )
+            })?;
+            let secrets = secrets::Secrets::load(&cfg.secrets_file)?;
+            tailnet::run(origin, cfg.port, &secrets.operator_token, &cfg.run_dir)
         }
         Command::Down => commands::down(&cfg),
         Command::Status => commands::status(&cfg),

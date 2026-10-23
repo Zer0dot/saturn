@@ -140,6 +140,13 @@ jobs:
         if: ${{ !cancelled() && (success() || failure()) && steps.runtime_default_tests.outcome == 'success' }}
       - run: cargo test --no-default-features
         if: ${{ !cancelled() && (success() || failure()) && steps.runtime_default_tests.outcome == 'success' && steps.runtime_open_clippy.outcome == 'success' }}
+      - name: Prove open-auth protected ingress against the real worker network
+        if: ${{ !cancelled() && (success() || failure()) && steps.runtime_default_tests.outcome == 'success' && steps.runtime_open_clippy.outcome == 'success' && steps.isolation_prerequisite.outcome == 'success' }}
+        working-directory: ${{ github.workspace }}
+        run: |
+          BINARY=$(cargo test --manifest-path saturn/Cargo.toml --no-default-features --test managed_domain --no-run --message-format=json | jq -r 'select(.reason == "compiler-artifact" and .target.name == "managed_domain") | .executable // empty')
+          test -n "$BINARY"
+          SATURN_DOMAIN_TEST_BINARY="$BINARY" python3 docker/tests/packaging-smoke.py
 
   runtime-macos-workspace:
     name: runtime macOS workspace cleanup

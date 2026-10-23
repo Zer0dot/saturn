@@ -29,11 +29,10 @@ not isolation between individual agents.
 - Caddy's effective configuration disables its admin API. Runtime import
   restarts only Saturn; worker failure and import do not stop the proxy or
   visualizer. Worker listeners cannot claim the core network's reserved ports.
-- Open name login is only an identity tag. It cannot administer the canvas.
-  The launcher authorizes a human browser using an independent capability;
-  the browser exchanges and clears the URL fragment before ordinary API use.
-  Hosted deployments require the verified signed-session/edge-proof path.
-  Sensitive APIs reject opaque and foreign browser origins independently.
+- Open name login is only an identity tag. Management also requires the
+  protected host tailnet ingress or a launcher-issued browser capability.
+  Hosted signed-session/edge-proof authentication is unchanged. Sensitive
+  APIs reject opaque and foreign browser origins independently.
 
 These controls do **not** promise availability under CPU/memory/PID/storage
 exhaustion, malicious kernels/hypervisors, compromised trusted code, or an
@@ -63,15 +62,18 @@ public URL before boot, for example:
 `SATURN_API__EXTERNAL_BASE_URL=https://saturn.example.com saturn-selfhost up`.
 The launcher carries this policy into the core VM; local launcher HTTP remains
 available. Client forwarding headers cannot choose the management origin.
-For a remote selfhost browser, deliver the launcher's bootstrap capability
-out-of-band from the trusted host, in a URL fragment at that remote origin.
-Never send it to an agent, put it in a query string, or paste it into chat/logs.
-The persistent capability is in the owner-only launcher secrets file outside
-agent-mounted data; only an operator may retrieve it. Prefer HTTPS or a trusted
-encrypted tailnet transport: ordinary HTTP alone provides no wire secrecy.
-Reopening the launcher reuses the durable capability; rotating it invalidates
-old browser capabilities. The app's public name login cannot replace this
-bootstrap step.
+For pairing-free tailnet access, run `saturn tailnet` on the host and configure
+Serve to use its owner-only Unix socket. It accepts Serve's overwritten source
+and human identity only on that protected channel, rejects Funnel and the host's
+own tailnet addresses (including agent NAT hairpins), then injects a separate
+server proof. Missing/currently unavailable node identity fails closed. Direct
+guest requests and copied forwarding headers cannot mint the proof.
+
+Other remote ingress retains the browser-capability fallback. Transfer the
+capability only out-of-band from the trusted host, in the exact remote origin's
+URL fragment; never send it to agents or chat/logs. Name login/recovery remains
+unchanged. Rotating the persistent operator secret invalidates both ingress
+proof and old browser capabilities.
 
 ## Constrained app previews
 

@@ -27,7 +27,7 @@ oci-spec = "0.9"
 # Registry creds the way `docker login` stored them. Verified on crates.io (docker_credential 1.4.0).
 docker_credential = "1"
 # Async runtime for the pull (oci-client is async); CLI stays sync via block_on.
-tokio = { version = "1", features = ["rt", "net", "time"] }
+tokio = { version = "1", features = ["rt", "net", "time", "process", "io-util", "macros", "sync"] }
 # Layer decompression + unpack. Verified on crates.io (flate2 1.1.9, tar 0.4.46).
 flate2 = "1"
 tar = "0.4"
@@ -50,6 +50,11 @@ libc = "0.2"
 # time, so it's only buildable inside the selfhost nix devShell. Verified on
 # crates.io (krun-sys 1.10.1; "Rust bindings for libkrun").
 krun-sys = { version = "1", optional = true }
+
+# HTTP/1 streaming and upgrades; versions already pinned in Cargo.lock.
+hyper = { version = "1", features = ["client", "server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
 
 [features]
 # Enables the real libkrun boot path. Off by default so `cargo build`/test/clippy

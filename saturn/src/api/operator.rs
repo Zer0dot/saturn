@@ -265,6 +265,33 @@ fn trusted_edge(state: &AppState, headers: &HeaderMap) -> bool {
     }
 }
 
+// Only the protected host Serve backend may inject this server proof.
+fn trusted_tailnet_ingress(state: &AppState, headers: &HeaderMap) -> bool {
+    #[cfg(not(feature = "hosted"))]
+    {
+        if !state.config.selfhost.managed_vm || state.config.api.external_base_url.is_none() {
+            return false;
+        }
+        let Some(token) = state
+            .config
+            .selfhost
+            .operator_token
+            .as_deref()
+            .filter(|t| t.len() >= 32)
+        else {
+            return false;
+        };
+        let expected = hex::encode(Sha256::digest(format!("saturn-tailnet-ingress\0{token}")));
+        single_header(headers, "x-saturn-tailnet-proof")
+            .is_some_and(|proof| bool::from(proof.as_bytes().ct_eq(expected.as_bytes())))
+    }
+    #[cfg(feature = "hosted")]
+    {
+        let _ = (state, headers);
+        false
+    }
+}
+
 pub async fn require_authority(
     State(state): State<AppState>,
     req: Request,
@@ -274,7 +301,10 @@ pub async fn require_authority(
         return origin_rejected();
     }
     // Existing identity middleware must validate the human session first.
-    if !has_capability(&state, req.headers()) && !trusted_edge(&state, req.headers()) {
+    if !has_capability(&state, req.headers())
+        && !trusted_edge(&state, req.headers())
+        && !trusted_tailnet_ingress(&state, req.headers())
+    {
         return forbidden();
     }
     next.run(req).await
@@ -288,7 +318,10 @@ pub async fn require_callback_authority(
     if !same_origin(&state, req.headers(), req.method(), true) {
         return origin_rejected();
     }
-    if !has_capability(&state, req.headers()) && !trusted_edge(&state, req.headers()) {
+    if !has_capability(&state, req.headers())
+        && !trusted_edge(&state, req.headers())
+        && !trusted_tailnet_ingress(&state, req.headers())
+    {
         return forbidden();
     }
     next.run(req).await

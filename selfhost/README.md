@@ -97,6 +97,21 @@ Saturn on `:3000`, or a stray `dx serve`) — otherwise the host process would
 shadow the guest and serve host data on the Saturn tab. Stop the conflicting
 process or pass `--port <free port>`.
 
+### Tailnet browsers (no pairing)
+
+- Set `SATURN_API__EXTERNAL_BASE_URL=https://<this-node>.<tailnet>.ts.net` for both
+  `saturn up` and `saturn tailnet`.
+- Keep `saturn tailnet` running on the host; point Tailscale Serve at the
+  `unix:/…/serve.sock` backend it prints. Requires a Serve version supporting
+  Unix sockets. The command never changes Serve configuration itself.
+- Any remote **human-owned tailnet node** may log in by name. Funnel, tagged
+  nodes, this host's own tailnet addresses and missing/offline identity fail
+  closed. Local browsers keep using the launcher.
+- Keep the socket directory host-only; never mount it or launcher state into
+  Saturn. Direct Serve → `localhost:8080` retains browser-capability protection.
+- Stop the proxy before removing a stale socket. The guest and local launcher
+  remain running independently.
+
 ### Remote access (`--bind`)
 
 The forward binds `127.0.0.1` by default, so only this host can reach it. Bind

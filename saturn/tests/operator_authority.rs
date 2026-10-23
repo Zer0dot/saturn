@@ -435,3 +435,80 @@ async fn public_name_login_rejects_opaque_origin_without_issuing_identity() {
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     assert!(response.headers().get("set-cookie").is_none());
 }
+
+#[tokio::test]
+async fn tailnet_proof_is_scoped_to_managed_open_auth_and_keeps_origin_and_identity_gates() {
+    use common::{test_app_with_config, test_config};
+    use sha2::{Digest, Sha256};
+    let proof = hex::encode(Sha256::digest(format!(
+        "saturn-tailnet-ingress\0{TEST_OPERATOR_TOKEN}"
+    )));
+    for managed in [false, true] {
+        let mut config = test_config();
+        config.selfhost.managed_vm = managed;
+        config.api.external_base_url = Some("https://tailnet.test".into());
+        let (app, _) = test_app_with_config(config).await;
+        let mut login = json_req(
+            Method::POST,
+            "/api/v1/login",
+            "",
+            &serde_json::json!({"display_name":"Alice"}),
+        );
+        login
+            .headers_mut()
+            .insert("host", "tailnet.test".parse().unwrap());
+        login
+            .headers_mut()
+            .insert("origin", "https://tailnet.test".parse().unwrap());
+        let login = app.clone().oneshot(login).await.unwrap();
+        assert_eq!(login.status(), StatusCode::OK);
+        let identity = cookie(&login);
+        for (authority, origin, expected) in [
+            (
+                identity.as_str(),
+                "https://tailnet.test",
+                if managed && !cfg!(feature = "hosted") {
+                    StatusCode::OK
+                } else {
+                    StatusCode::FORBIDDEN
+                },
+            ),
+            ("", "https://tailnet.test", StatusCode::UNAUTHORIZED),
+            (
+                identity.as_str(),
+                "https://evil.example",
+                StatusCode::FORBIDDEN,
+            ),
+        ] {
+            let mut request = req(Method::GET, "/api/v1/graph", authority);
+            request
+                .headers_mut()
+                .insert("host", "tailnet.test".parse().unwrap());
+            request
+                .headers_mut()
+                .insert("origin", origin.parse().unwrap());
+            request
+                .headers_mut()
+                .insert("x-saturn-tailnet-proof", proof.parse().unwrap());
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected, "{managed} {origin}");
+        }
+        let mut duplicate = req(Method::GET, "/api/v1/graph", &identity);
+        duplicate
+            .headers_mut()
+            .insert("host", "tailnet.test".parse().unwrap());
+        duplicate
+            .headers_mut()
+            .insert("origin", "https://tailnet.test".parse().unwrap());
+        duplicate
+            .headers_mut()
+            .append("x-saturn-tailnet-proof", proof.parse().unwrap());
+        duplicate
+            .headers_mut()
+            .append("x-saturn-tailnet-proof", proof.parse().unwrap());
+        assert_eq!(
+            app.clone().oneshot(duplicate).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+}

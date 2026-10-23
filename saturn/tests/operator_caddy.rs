@@ -2,6 +2,10 @@
 //! Exercises the HTTP hop plus real disposable TLS termination in front of
 //! shipped HTTP Caddy configurations. No live Fly/Tailscale service is contacted.
 mod common;
+#[cfg(all(unix, not(feature = "hosted")))]
+#[allow(dead_code)]
+#[path = "../../crates/saturn-selfhost/src/tailnet.rs"]
+mod tailnet;
 
 use reqwest::{Client, Response, StatusCode};
 use std::io::{Read, Seek, SeekFrom};
@@ -1018,4 +1022,236 @@ async fn actual_tls_edge_to_shipped_http_proxy_authenticates_signed_hosted_human
         .await
         .unwrap();
     assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[cfg(all(unix, not(feature = "hosted")))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn protected_serve_socket_authorizes_name_login_but_denies_agent_hairpin() {
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::{Bytes, Incoming};
+    use hyper::{Request, Response};
+    use hyper_util::rt::TokioIo;
+    use std::convert::Infallible;
+    use std::sync::Arc;
+    use tokio::net::{UnixListener, UnixStream};
+
+    async fn request(
+        socket: &Path,
+        method: &str,
+        path: &str,
+        cookie: &str,
+        source: Option<&str>,
+        body: &str,
+        extra: &[(&str, &str)],
+    ) -> Response<Incoming> {
+        let stream = UnixStream::connect(socket).await.unwrap();
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = connection.with_upgrades().await;
+        });
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "localhost")
+            .header("origin", "https://saturn.tail.test")
+            .header("content-type", "application/json")
+            .header("cookie", cookie)
+            .header("x-forwarded-host", "forged.example")
+            .header("x-saturn-tailnet-proof", "forged");
+        if let Some(source) = source {
+            request = request
+                .header("tailscale-user-login", "alice@example.test")
+                .header("x-forwarded-for", source);
+        }
+        for (key, value) in extra {
+            request = request.header(*key, *value);
+        }
+        sender
+            .send_request(
+                request
+                    .body(Full::new(Bytes::copy_from_slice(body.as_bytes())))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+    fn identity() -> tailnet::Identity {
+        tailnet::Identity::parse(br#"{"BackendState":"Running","Self":{"Online":true,"DNSName":"saturn.tail.test.","TailscaleIPs":["100.101.102.103","fd7a:115c:a1e0::1"]}}"#).unwrap()
+    }
+    fn name_cookie(response: &Response<Incoming>) -> String {
+        let cookie = response.headers()["set-cookie"].to_str().unwrap();
+        assert!(cookie.starts_with("saturn_user="));
+        assert!(!cookie.contains("saturn_operator"));
+        cookie.split(';').next().unwrap().into()
+    }
+
+    let mut config = common::test_config();
+    config.selfhost.managed_vm = true;
+    config.api.external_base_url = Some("https://saturn.tail.test".into());
+    let (_, state) = common::test_app_with_config_and_state(config).await;
+    let events = state.events.clone();
+    let fixture = Fixture::start("docker/Caddyfile", None, saturn::api::router(state)).await;
+    let port = reqwest::Url::parse(&fixture.base).unwrap().port().unwrap();
+    let policy = Arc::new(
+        tailnet::Policy::new(
+            "https://saturn.tail.test",
+            port,
+            common::TEST_OPERATOR_TOKEN,
+        )
+        .unwrap(),
+    );
+    let socket = fixture._directory.path().join("tailnet.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let proxy = tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let policy = policy.clone();
+            tokio::spawn(async move {
+                let service = hyper::service::service_fn(move |request| {
+                    let policy = policy.clone();
+                    async move {
+                        Ok::<_, Infallible>(tailnet::handle(&policy, request, Ok(identity())).await)
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .with_upgrades()
+                    .await;
+            });
+        }
+    });
+
+    let anonymous = request(
+        &socket,
+        "GET",
+        "/api/v1/me",
+        "",
+        Some("100.64.0.9"),
+        "",
+        &[],
+    )
+    .await;
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+    let login = request(
+        &socket,
+        "POST",
+        "/api/v1/login",
+        "",
+        Some("100.64.0.9"),
+        r#"{"display_name":"Alice"}"#,
+        &[],
+    )
+    .await;
+    assert_eq!(login.status(), StatusCode::OK);
+    let cookie = name_cookie(&login);
+    let taken = request(
+        &socket,
+        "POST",
+        "/api/v1/login",
+        "",
+        Some("100.64.0.9"),
+        r#"{"display_name":"Alice"}"#,
+        &[],
+    )
+    .await;
+    assert_eq!(taken.status(), StatusCode::CONFLICT);
+    let existing = request(
+        &socket,
+        "POST",
+        "/api/v1/login",
+        "",
+        Some("fd7a:115c:a1e0::9"),
+        r#"{"display_name":"Alice","existing":true}"#,
+        &[],
+    )
+    .await;
+    assert_eq!(existing.status(), StatusCode::OK);
+    assert_eq!(name_cookie(&existing), cookie);
+    for path in ["/api/v1/me", "/api/v1/graph"] {
+        let response = request(&socket, "GET", path, &cookie, Some("100.64.0.9"), "", &[]).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert!(!response.headers().contains_key("x-saturn-tailnet-proof"));
+    }
+    let paused = request(
+        &socket,
+        "POST",
+        "/api/v1/dispatcher/pause",
+        &cookie,
+        Some("100.64.0.9"),
+        "",
+        &[],
+    )
+    .await;
+    assert_eq!(paused.status(), StatusCode::OK);
+    let mut stream = request(
+        &socket,
+        "GET",
+        "/api/v1/events",
+        &cookie,
+        Some("100.64.0.9"),
+        "",
+        &[],
+    )
+    .await;
+    assert_eq!(stream.status(), StatusCode::OK);
+    assert_eq!(stream.headers()["content-type"], "text/event-stream");
+    events
+        .send(saturn::events::SystemEvent::DispatcherResumed {})
+        .unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(2), stream.body_mut().frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(std::str::from_utf8(frame.data_ref().unwrap())
+        .unwrap()
+        .contains("dispatcher.resumed"));
+    for source in [
+        None,
+        Some("100.101.102.103"),
+        Some("fd7a:115c:a1e0::1"),
+        Some("127.0.0.1"),
+        Some("192.0.2.1"),
+    ] {
+        let denied = request(&socket, "GET", "/api/v1/graph", &cookie, source, "", &[]).await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN, "{source:?}");
+    }
+    for extra in [
+        vec![("tailscale-funnel-request", "?1")],
+        vec![("tailscale-user-login", "forged@example.test")],
+        vec![("x-forwarded-for", "100.64.0.10")],
+        vec![("origin", "https://evil.example")],
+    ] {
+        let denied = request(
+            &socket,
+            "GET",
+            "/api/v1/graph",
+            &cookie,
+            Some("100.64.0.9"),
+            "",
+            &extra,
+        )
+        .await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    }
+    let direct = client()
+        .get(format!("{}/api/v1/graph", fixture.base))
+        .header("host", "saturn.tail.test")
+        .header("origin", "https://saturn.tail.test")
+        .header("cookie", &cookie)
+        .header("tailscale-user-login", "alice@example.test")
+        .header("x-forwarded-for", "100.64.0.9")
+        .header("x-forwarded-proto", "https")
+        .header("x-saturn-tailnet-proof", "forged")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(direct.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        direct.json::<serde_json::Value>().await.unwrap()["code"],
+        "human_authority_required"
+    );
+    proxy.abort();
 }

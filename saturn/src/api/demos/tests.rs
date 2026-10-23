@@ -1,4 +1,8 @@
 use super::*;
+#[cfg(unix)]
+#[allow(dead_code)]
+#[path = "../../../../crates/saturn-selfhost/src/tailnet.rs"]
+mod tailnet_proxy;
 use axum::extract::Request;
 use http_body_util::BodyExt;
 use serde_json::json;
@@ -34,6 +38,7 @@ async fn fixture_app() -> (u16, tokio::task::JoinHandle<()>) {
             "cookie": headers.get("cookie").and_then(|v| v.to_str().ok()),
             "authorization": headers.get("authorization").and_then(|v| v.to_str().ok()),
             "edge": headers.get("x-saturn-edge-proof").and_then(|v| v.to_str().ok()),
+            "tailnet": headers.get("x-saturn-tailnet-proof").and_then(|v| v.to_str().ok()),
             "host": headers.get("host").and_then(|v| v.to_str().ok()),
         })) }))
         .route("/cookies", get(|| async { ([("set-cookie", "app_cookie=evil; Path=/"), ("location", "/api/v1/logout"), ("x-secret", "evil"), ("access-control-allow-origin", "*")], "app-only") }))
@@ -214,9 +219,66 @@ async fn browser_fixture() {
     let id = local_target(&state.demos, port);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server_port = listener.local_addr().unwrap().port();
-    let info =
+    let mut info =
         json!({"port": server_port, "id": id, "token": state.config.selfhost.operator_token});
     let path = std::env::var("SATURN_DEMO_FIXTURE_INFO").expect("fixture info path");
+    #[cfg(unix)]
+    if let Ok(origin) = std::env::var("SATURN_DEMO_TAILNET_ORIGIN") {
+        let socket = std::path::Path::new(&path).with_file_name("tailnet.sock");
+        let api = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = api.local_addr().unwrap().port();
+        let mut tailnet_state = state.clone();
+        let mut config = (*state.config).clone();
+        config.selfhost.managed_vm = true;
+        config.api.external_base_url = Some(origin.clone());
+        tailnet_state.config = Arc::new(config);
+        let app = super::super::router(tailnet_state);
+        tokio::spawn(async move {
+            axum::serve(api, app).await.unwrap();
+        });
+        let policy = Arc::new(
+            tailnet_proxy::Policy::new(
+                &origin,
+                port,
+                state.config.selfhost.operator_token.as_deref().unwrap(),
+            )
+            .unwrap(),
+        );
+        let dns = reqwest::Url::parse(&origin)
+            .unwrap()
+            .host_str()
+            .unwrap()
+            .to_string();
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let policy = policy.clone();
+                let dns = dns.clone();
+                tokio::spawn(async move {
+                    let service = hyper::service::service_fn(move |request| {
+                        let policy = policy.clone();
+                        let status = json!({"BackendState":"Running","Self":{"Online":true,"DNSName":dns,"TailscaleIPs":["100.101.102.103","fd7a:115c:a1e0::1"]}});
+                        async move {
+                            Ok::<_, std::convert::Infallible>(
+                                tailnet_proxy::handle(
+                                    &policy,
+                                    request,
+                                    tailnet_proxy::Identity::parse(status.to_string().as_bytes()),
+                                )
+                                .await,
+                            )
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                        .with_upgrades()
+                        .await;
+                });
+            }
+        });
+        info["tailnet_socket"] = json!(socket);
+    }
     tokio::fs::write(path, info.to_string()).await.unwrap();
     axum::serve(listener, super::super::router(state))
         .await
