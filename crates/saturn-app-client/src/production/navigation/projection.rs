@@ -1,0 +1,221 @@
+//! Existing graph → controlled Shell view. No fetching, graph mutation, or goal inference.
+use crate::models::{AgentNode, AgentStatus as RuntimeStatus, GraphState};
+use saturn_app_client::surfaces::shell::{AgentCapabilities, AgentRow, AgentStatus, AvatarShape};
+use std::collections::{HashMap, HashSet};
+
+pub fn visible(node: &AgentNode) -> bool {
+    node.status != RuntimeStatus::Terminated
+}
+pub fn persistent(node: &AgentNode) -> bool {
+    visible(node) && !node.id.starts_with("local-") && node.ephemeral_parent_id.is_none()
+}
+pub fn capabilities(node: &AgentNode) -> AgentCapabilities {
+    let persistent = persistent(node);
+    AgentCapabilities {
+        loadout: persistent,
+        ask: persistent,
+        stop: persistent
+            && matches!(
+                node.status,
+                RuntimeStatus::Executing | RuntimeStatus::Reconnecting
+            ),
+        retry: persistent && node.status == RuntimeStatus::Errored,
+        duplicate: persistent,
+        favorite: visible(node) && !node.id.starts_with("local-"),
+        // No per-agent paused state, approved subtree Delete/Restore, or per-user sync API.
+        resume: false,
+        delete: false,
+    }
+}
+pub fn status(status: &RuntimeStatus) -> AgentStatus {
+    match status {
+        RuntimeStatus::Idle => AgentStatus::Idle,
+        RuntimeStatus::Executing => AgentStatus::Working,
+        RuntimeStatus::Reconnecting => AgentStatus::Reconnecting,
+        RuntimeStatus::Errored => AgentStatus::Error,
+        // Terminated is excluded, never displayed as a fake Idle/Done row.
+        RuntimeStatus::Terminated => AgentStatus::Idle,
+    }
+}
+fn sorted(nodes: &mut [&AgentNode]) {
+    nodes.sort_by(|a, b| {
+        a.title
+            .to_lowercase()
+            .cmp(&b.title.to_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+pub fn rows(graph: &GraphState, favorites: &HashSet<String>, connected: bool) -> Vec<AgentRow> {
+    let nodes: HashMap<_, _> = graph
+        .nodes
+        .iter()
+        .filter(|(_, n)| visible(n))
+        .map(|(id, n)| (id.as_str(), n))
+        .collect();
+    let mut children: HashMap<&str, Vec<&AgentNode>> = HashMap::new();
+    let mut roots = Vec::new();
+    for node in nodes.values() {
+        let parent = node
+            .ephemeral_parent_id
+            .as_deref()
+            .or(node.parent_id.as_deref());
+        if let Some(parent) = parent.filter(|p| *p != node.id && nodes.contains_key(p)) {
+            children.entry(parent).or_default().push(*node);
+        } else {
+            roots.push(*node);
+        }
+    }
+    sorted(&mut roots);
+    for group in children.values_mut() {
+        sorted(group);
+    }
+    let mut result = Vec::new();
+    let mut visited = HashSet::new();
+    fn walk(
+        node: &AgentNode,
+        depth: u8,
+        children: &HashMap<&str, Vec<&AgentNode>>,
+        seen: &mut HashSet<String>,
+        result: &mut Vec<AgentRow>,
+        favorites: &HashSet<String>,
+        connected: bool,
+    ) {
+        if !seen.insert(node.id.clone()) {
+            return;
+        }
+        result.push(AgentRow {
+            id: node.id.clone(),
+            name: node.title.clone(),
+            role: node.role.clone().unwrap_or_default(),
+            initial: node
+                .title
+                .chars()
+                .find(|c| !c.is_whitespace())
+                .map(|c| c.to_uppercase().collect())
+                .unwrap_or_else(|| "?".into()),
+            shape: AvatarShape::Circle,
+            depth,
+            status: status(&node.status),
+            stale: !connected,
+            favorite: favorites.contains(&node.id),
+        });
+        if let Some(group) = children.get(node.id.as_str()) {
+            for child in group {
+                walk(
+                    child,
+                    depth.saturating_add(1),
+                    children,
+                    seen,
+                    result,
+                    favorites,
+                    connected,
+                );
+            }
+        }
+    }
+    for root in roots {
+        walk(
+            root,
+            0,
+            &children,
+            &mut visited,
+            &mut result,
+            favorites,
+            connected,
+        );
+    }
+    // Corrupt cycles/orphaned lineage are still discoverable, once each. Stable order.
+    let mut remaining: Vec<_> = nodes.values().copied().collect();
+    sorted(&mut remaining);
+    for node in remaining {
+        if !visited.contains(&node.id) {
+            walk(
+                node,
+                0,
+                &children,
+                &mut visited,
+                &mut result,
+                favorites,
+                connected,
+            );
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn node(id: &str, name: &str, parent: Option<&str>) -> AgentNode {
+        AgentNode::new(
+            id.into(),
+            name.into(),
+            None,
+            parent.map(str::to_owned),
+            None,
+        )
+    }
+    #[test]
+    fn stable_depth_first_order_duplicate_names_orphan_and_cycles() {
+        let mut g = GraphState::default();
+        for n in [
+            node("r", "Zeta", None),
+            node("b", "Same", Some("r")),
+            node("a", "Same", Some("r")),
+            node("o", "Orphan", Some("missing")),
+            node("x", "Cycle", Some("y")),
+            node("y", "Cycle", Some("x")),
+        ] {
+            g.nodes.insert(n.id.clone(), n);
+        }
+        let got = rows(&g, &HashSet::new(), true);
+        assert_eq!(got.len(), 6);
+        assert_eq!(got.iter().filter(|n| n.id == "x").count(), 1);
+        let i = got.iter().position(|n| n.id == "r").unwrap();
+        assert_eq!(got[i + 1].id, "a");
+        assert_eq!(got[i + 2].id, "b");
+        assert_eq!(got[i + 1].depth, 1);
+    }
+    #[test]
+    fn truthful_stale_status_and_terminated_are_not_idle_rows() {
+        let mut g = GraphState::default();
+        let mut n = node("a", "A", None);
+        n.status = RuntimeStatus::Executing;
+        g.nodes.insert("a".into(), n);
+        let mut dead = node("dead", "Dead", None);
+        dead.status = RuntimeStatus::Terminated;
+        g.nodes.insert("dead".into(), dead);
+        let r = rows(&g, &HashSet::from(["a".into()]), false);
+        assert_eq!(r.len(), 1);
+        assert!(r[0].stale);
+        assert!(r[0].favorite);
+        assert_eq!(r[0].status, AgentStatus::Working);
+    }
+    #[test]
+    fn no_fake_resume_delete_or_lifecycle_on_local_ephemeral() {
+        let mut n = node("a", "A", None);
+        n.status = RuntimeStatus::Errored;
+        let c = capabilities(&n);
+        assert!(c.retry && c.duplicate);
+        assert!(!c.stop);
+        assert!(!c.resume && !c.delete);
+        n.ephemeral_parent_id = Some("p".into());
+        let c = capabilities(&n);
+        assert!(!c.retry && !c.duplicate && !c.loadout);
+        n.ephemeral_parent_id = None;
+        n.id = "local-1".into();
+        assert_eq!(capabilities(&n), AgentCapabilities::default());
+    }
+    #[test]
+    fn ephemeral_is_nested_under_actual_fork_target() {
+        let mut g = GraphState::default();
+        g.nodes.insert("p".into(), node("p", "P", None));
+        let mut n = node("e", "E", Some("not-target"));
+        n.ephemeral_parent_id = Some("p".into());
+        g.nodes.insert("e".into(), n);
+        let r = rows(&g, &HashSet::new(), true);
+        assert_eq!(r[0].id, "p");
+        assert_eq!(r[1].id, "e");
+        assert_eq!(r[1].depth, 1);
+    }
+}

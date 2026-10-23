@@ -1,0 +1,686 @@
+use std::collections::BTreeMap;
+
+use saturn_app_client::surfaces::{loadout::*, settings::*};
+use saturn_app_client::ui::{EditorState, FeedbackState};
+
+use crate::models::{AgentNode, ModelsState, TierModelsState};
+use crate::net::api::AgentResponse;
+
+use super::lifecycle::{Lifecycle, Target};
+
+pub use super::draft::AgentValues;
+
+impl AgentValues {
+    pub fn from_response(name: String, response: AgentResponse) -> Self {
+        Self {
+            name: response.title.unwrap_or(name),
+            instructions: response.system_prompt.unwrap_or_default(),
+            model: response.model,
+            effort: response.reasoning_effort,
+            scout_model: response.skill_scout_model,
+            scout_effort: response.skill_scout_reasoning_effort,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct AgentDraft {
+    pub baseline: AgentValues,
+    pub values: AgentValues,
+    pub hydrated: bool,
+    pub loading: bool,
+    pub skills: Vec<AttachedItem>,
+    pub integrations: Vec<AttachedItem>,
+    pub state: EditorState,
+    pub notice: Option<String>,
+    pub picker: Option<AttachmentPicker>,
+}
+
+impl AgentDraft {
+    pub fn new(node: &AgentNode) -> Self {
+        let values = AgentValues {
+            name: node.title.clone(),
+            ..Default::default()
+        };
+        Self {
+            baseline: values.clone(),
+            values,
+            hydrated: false,
+            loading: true,
+            skills: Vec::new(),
+            integrations: Vec::new(),
+            state: EditorState::Ready,
+            notice: None,
+            picker: None,
+        }
+    }
+
+    pub fn dirty(&self) -> bool {
+        self.baseline != self.values
+    }
+
+    pub fn project(
+        &self,
+        id: &str,
+        models: &ModelsState,
+        tiers: &TierModelsState,
+        busy: bool,
+    ) -> LoadoutModel {
+        let feedback = if let Some(notice) = &self.notice {
+            FeedbackState::Error(notice.clone())
+        } else if busy {
+            FeedbackState::Saving
+        } else if self.dirty() {
+            FeedbackState::Error("Unapplied agent configuration changes".into())
+        } else {
+            match &self.state {
+                EditorState::Saved => FeedbackState::Saved,
+                EditorState::Failed(error) => FeedbackState::Error(error.clone()),
+                _ => FeedbackState::Idle,
+            }
+        };
+        LoadoutModel {
+            instance_id: format!("production-loadout-{id}"),
+            agent_id: id.into(),
+            name: self.values.name.clone(),
+            role: String::new(),
+            model: model_controls(
+                &self.values.model,
+                &self.values.effort,
+                models,
+                tiers,
+                false,
+            ),
+            scout: model_controls(
+                &self.values.scout_model,
+                &self.values.scout_effort,
+                models,
+                tiers,
+                true,
+            ),
+            instructions: self.values.instructions.clone(),
+            saved_instructions: self.baseline.instructions.clone(),
+            instruction_state: if busy {
+                EditorState::Saving
+            } else {
+                self.state.clone()
+            },
+            skills: self.skills.clone(),
+            integrations: self.integrations.clone(),
+            keep_workspace: false,
+            workspace_status: String::new(),
+            readonly: !self.hydrated || busy,
+            loading: self.loading,
+            feedback,
+            picker: self.picker.clone(),
+        }
+    }
+}
+
+fn model_controls(
+    model: &Option<String>,
+    effort: &Option<String>,
+    models: &ModelsState,
+    tiers: &TierModelsState,
+    scout: bool,
+) -> ModelControls {
+    let selection = match model.as_deref() {
+        None => ModelSelection::CanvasDefault,
+        Some(value @ ("cheap" | "normal" | "powerful")) => ModelSelection::Tier(value.into()),
+        Some(value) => ModelSelection::Direct(value.into()),
+    };
+    let mut configurations: Vec<_> = models
+        .models
+        .iter()
+        .filter(|model| model.dispatchable)
+        .map(|model| Choice {
+            id: model.id.clone(),
+            label: model.picker_label(),
+        })
+        .collect();
+    if let Some(id) = model {
+        if !matches!(id.as_str(), "cheap" | "normal" | "powerful")
+            && !configurations.iter().any(|choice| &choice.id == id)
+        {
+            configurations.push(Choice {
+                id: id.clone(),
+                label: format!("{id} · current override"),
+            });
+        }
+    }
+    ModelControls {
+        selection,
+        tiers: ["cheap", "normal", "powerful"]
+            .into_iter()
+            .map(|id| Choice {
+                id: id.into(),
+                label: id.into(),
+            })
+            .collect(),
+        configurations,
+        effective: match model.as_deref() {
+            Some("cheap") => tiers.tiers.cheap.clone(),
+            Some("normal") => tiers.tiers.normal.clone(),
+            Some("powerful") => tiers.tiers.powerful.clone(),
+            _ => tiers.effective_model(model.as_deref()),
+        },
+        effort: effort
+            .clone()
+            .map(EffortSelection::Explicit)
+            .unwrap_or(EffortSelection::Inherit),
+        efforts: super::draft::REASONING_EFFORTS
+            .into_iter()
+            .map(|id| Choice {
+                id: id.into(),
+                label: id.into(),
+            })
+            .collect(),
+        inherited_effort: if scout {
+            "Agent effort".into()
+        } else {
+            tiers.default_reasoning_effort.clone()
+        },
+        fallback: FallbackSelection::CanvasDefault,
+    }
+}
+
+pub struct ConfigurationState {
+    pub life: Lifecycle,
+    pub user: Option<String>,
+    pub settings: SettingsData,
+    pub agents: BTreeMap<String, AgentDraft>,
+    pub loadout: bool,
+    pub editor: Option<SharedEditorModel>,
+    pub deferred: Option<Destination>,
+}
+
+#[derive(Clone)]
+pub enum Destination {
+    Settings,
+    Loadout(String),
+    CloseLoadout,
+    CloseSettings,
+    Editor(saturn_app_client::surfaces::EditorRequest),
+    CloseEditor,
+}
+
+impl Default for ConfigurationState {
+    fn default() -> Self {
+        Self {
+            life: Lifecycle::default(),
+            user: None,
+            settings: settings_data(),
+            agents: BTreeMap::new(),
+            loadout: false,
+            editor: None,
+            deferred: None,
+        }
+    }
+}
+
+impl ConfigurationState {
+    pub fn closing_targets(
+        &self,
+        destination: &Destination,
+        selected: Option<&str>,
+    ) -> Vec<Target> {
+        let mut targets = Vec::new();
+        let close_editor = match destination {
+            Destination::Editor(request) => self
+                .editor
+                .as_ref()
+                .is_some_and(|editor| &editor.request != request),
+            Destination::CloseLoadout => self.loadout,
+            _ => true,
+        };
+        if close_editor {
+            if let Some(editor) = &self.editor {
+                targets.push(Target::Skill(editor.request.item_id.clone()));
+            }
+        }
+        if self.settings.open
+            && matches!(
+                destination,
+                Destination::Loadout(_) | Destination::CloseSettings
+            )
+        {
+            targets.push(Target::Settings);
+        }
+        let close_agent = match destination {
+            Destination::Settings | Destination::CloseLoadout => true,
+            Destination::Loadout(id) => selected != Some(id.as_str()),
+            _ => false,
+        };
+        if self.loadout && close_agent {
+            if let Some(id) = selected {
+                targets.push(Target::Agent(id.into()));
+            }
+        }
+        targets
+    }
+
+    pub fn sync_dirty(&mut self) {
+        self.life.set_dirty(Target::Settings, self.settings.dirty());
+        for (id, agent) in &self.agents {
+            self.life
+                .set_dirty(Target::Agent(id.clone()), agent.dirty());
+        }
+        if let Some(editor) = &self.editor {
+            self.life.set_dirty(
+                Target::Skill(editor.request.item_id.clone()),
+                editor.dirty(),
+            );
+        }
+        let has_error =
+            |state: &EditorState| matches!(state, EditorState::Failed(_) | EditorState::Conflict);
+        let guarded_error = self.life.guard.as_ref().is_some_and(|target| match target {
+            Target::Settings => self
+                .settings
+                .forms
+                .values()
+                .any(|form| has_error(&form.state)),
+            Target::Agent(id) => self
+                .agents
+                .get(id)
+                .is_some_and(|draft| has_error(&draft.state) || draft.notice.is_some()),
+            Target::Skill(id) => self
+                .editor
+                .as_ref()
+                .is_some_and(|editor| &editor.request.item_id == id && has_error(&editor.state)),
+        });
+        if self.life.reconcile_guard(guarded_error) {
+            // Settling/reverting is not consent to execute the earlier close.
+            self.deferred = None;
+        }
+    }
+
+    pub fn reset_target(&mut self, target: &Target) {
+        match target {
+            Target::Settings => {
+                for form in self.settings.forms.values_mut() {
+                    form.reset();
+                }
+            }
+            Target::Agent(id) => {
+                if let Some(agent) = self.agents.get_mut(id) {
+                    agent.values = agent.baseline.clone();
+                    agent.state = EditorState::Ready;
+                    agent.notice = None;
+                }
+            }
+            Target::Skill(id) => {
+                if let Some(editor) = &mut self.editor {
+                    if &editor.request.item_id == id {
+                        editor.draft = editor.baseline.clone();
+                        editor.state = EditorState::Ready;
+                    }
+                }
+            }
+        }
+        self.sync_dirty();
+    }
+}
+
+fn settings_data() -> SettingsData {
+    SettingsData {
+        open: false,
+        category: Category::Instructions,
+        // Controlled-view editability only; the hidden badge is not an auth claim.
+        // Existing authenticated routes remain the permission authority.
+        role: Role::Admin,
+        query: String::new(),
+        highlight: None,
+        load: LoadState::Loading,
+        forms: BTreeMap::new(),
+        close_guard: false,
+        feedback: FeedbackState::Idle,
+        notice: Some(
+            "Canvas-wide instructions and shared skills. Other settings remain in the legacy UI."
+                .into(),
+        ),
+        reduce_motion: false,
+        desktop_alerts: false,
+        alert_permission: String::new(),
+        email: String::new(),
+        verification: String::new(),
+        timezone: String::new(),
+        identity: String::new(),
+        sign_in_methods: Vec::new(),
+        shortcuts: Vec::new(),
+        shortcut_conflict: None,
+        users: Vec::new(),
+        invitation: None,
+        providers: Vec::new(),
+        configurations: Vec::new(),
+        model_efforts: Vec::new(),
+        search_credentials: Vec::new(),
+        repository_grants: Vec::new(),
+        tiers: Vec::new(),
+        hosts: Vec::new(),
+        inventories: vec![Inventory {
+            category: Category::Skills,
+            state: LoadState::Loading,
+            query: String::new(),
+            kind: String::new(),
+            association: String::new(),
+            origin: String::new(),
+            status: String::new(),
+            selected: None,
+            items: Vec::new(),
+        }],
+        base_instructions: "Base instructions are not returned by this settings endpoint.".into(),
+        paused: false,
+        concurrency: String::new(),
+        cleanup: false,
+        cleanup_days: String::new(),
+        browser_connection: String::new(),
+        rtk_estimate: None,
+        deleted_agents: Vec::new(),
+        confirmation: None,
+        protected_request: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use saturn_app_client::surfaces::{EditorKind, EditorRequest};
+
+    fn request(id: &str) -> EditorRequest {
+        EditorRequest {
+            kind: EditorKind::Skill,
+            item_id: id.into(),
+            agent_id: None,
+        }
+    }
+    fn editor(id: &str) -> SharedEditorModel {
+        let draft = EditorDraft::Skill(SkillDraft {
+            body: "saved".into(),
+            files: Vec::new(),
+        });
+        SharedEditorModel {
+            instance_id: "test-editor".into(),
+            request: request(id),
+            title: id.into(),
+            associations: Vec::new(),
+            baseline: draft.clone(),
+            draft,
+            scope: EditScope::Shared,
+            baseline_scope: EditScope::Shared,
+            mode: CommitMode::Edit,
+            state: EditorState::Ready,
+            readonly: false,
+            loading: false,
+            confirm_discard: false,
+            credentials: CredentialStatus::NotRequired,
+            connection_status: None,
+            next_fire: None,
+        }
+    }
+
+    fn guarded_settings() -> ConfigurationState {
+        let mut settings = settings_data();
+        settings.open = true;
+        let mut form = FormDraft::new(&[("text", "saved")]);
+        form.edit("text".into(), "draft".into());
+        settings.forms.insert(FormId::Instructions, form);
+        let mut state = ConfigurationState {
+            settings,
+            ..Default::default()
+        };
+        state.sync_dirty();
+        assert!(!state.life.request_close(Target::Settings));
+        state.deferred = Some(Destination::CloseSettings);
+        state
+    }
+
+    #[test]
+    fn saved_guard_consumes_close_intent_without_closing_settings() {
+        let mut state = guarded_settings();
+        let save = state.life.begin_write(Target::Settings).unwrap();
+        let form = state.settings.forms.get_mut(&FormId::Instructions).unwrap();
+        *form = FormDraft::new(&[("text", "draft")]);
+        form.state = EditorState::Saved;
+        assert!(state.life.finish_write(&save, true));
+        state.sync_dirty();
+        assert!(state.settings.open);
+        assert!(state.life.guard.is_none());
+        assert!(state.deferred.is_none());
+    }
+
+    #[test]
+    fn manually_reverted_guard_consumes_close_intent_without_closing_settings() {
+        let mut state = guarded_settings();
+        state
+            .settings
+            .forms
+            .get_mut(&FormId::Instructions)
+            .unwrap()
+            .edit("text".into(), "saved".into());
+        state.sync_dirty();
+        assert!(state.settings.open);
+        assert!(state.life.guard.is_none());
+        assert!(state.deferred.is_none());
+    }
+
+    #[test]
+    fn clean_settings_guard_waits_for_unrelated_write_but_error_guard_stays() {
+        let mut state = guarded_settings();
+        let other = state
+            .life
+            .begin_write(Target::Agent("other".into()))
+            .unwrap();
+        state
+            .settings
+            .forms
+            .get_mut(&FormId::Instructions)
+            .unwrap()
+            .reset();
+        state.sync_dirty();
+        assert_eq!(state.life.guard, Some(Target::Settings));
+        assert!(state.deferred.is_some());
+        assert!(state.life.discard().is_none());
+        assert!(state.life.finish_write(&other, true));
+        state
+            .settings
+            .forms
+            .get_mut(&FormId::Instructions)
+            .unwrap()
+            .state = EditorState::Failed("failed".into());
+        state.sync_dirty();
+        assert_eq!(state.life.guard, Some(Target::Settings));
+        assert!(state.deferred.is_some());
+        state
+            .settings
+            .forms
+            .get_mut(&FormId::Instructions)
+            .unwrap()
+            .state = EditorState::Ready;
+        state.sync_dirty();
+        assert!(state.settings.open);
+        assert!(state.life.guard.is_none());
+        assert!(state.deferred.is_none());
+    }
+
+    #[test]
+    fn failed_membership_notice_retains_clean_agent_guard() {
+        let values = AgentValues::default();
+        let agent = AgentDraft {
+            baseline: values.clone(),
+            values,
+            hydrated: true,
+            loading: false,
+            skills: Vec::new(),
+            integrations: Vec::new(),
+            state: EditorState::Ready,
+            notice: Some("Membership canonical refresh failed".into()),
+            picker: None,
+        };
+        let mut state = ConfigurationState {
+            loadout: true,
+            agents: BTreeMap::from([("agent-a".into(), agent)]),
+            ..Default::default()
+        };
+        let target = Target::Agent("agent-a".into());
+        let save = state.life.begin_write(target.clone()).unwrap();
+        assert!(!state.life.request_close(target.clone()));
+        state.deferred = Some(Destination::CloseLoadout);
+        assert!(state.life.finish_write(&save, false));
+        state.sync_dirty();
+        assert_eq!(state.life.guard, Some(target));
+        assert!(state.deferred.is_some());
+        assert!(state.loadout);
+    }
+
+    fn canonical_agent(effort: &str, scout_effort: &str) -> AgentDraft {
+        let response: AgentResponse = serde_json::from_value(serde_json::json!({
+            "id": "agent-a", "title": "Atlas", "status": "idle", "system_prompt": null,
+            "reasoning_effort": effort, "skill_scout_reasoning_effort": scout_effort,
+        }))
+        .unwrap();
+        let values = AgentValues::from_response("fallback".into(), response);
+        AgentDraft {
+            baseline: values.clone(),
+            values,
+            hydrated: true,
+            loading: false,
+            skills: Vec::new(),
+            integrations: Vec::new(),
+            state: EditorState::Ready,
+            notice: None,
+            picker: None,
+        }
+    }
+
+    #[test]
+    fn canonical_extended_efforts_are_selected_and_offered_for_agent_and_scout() {
+        let agent = canonical_agent("xhigh", "max");
+        let projected = agent.project(
+            "agent-a",
+            &ModelsState::default(),
+            &TierModelsState::default(),
+            false,
+        );
+        assert_eq!(
+            projected.model.effort,
+            EffortSelection::Explicit("xhigh".into())
+        );
+        assert_eq!(
+            projected.scout.effort,
+            EffortSelection::Explicit("max".into())
+        );
+        for control in [projected.model, projected.scout] {
+            assert!(control.efforts.iter().any(|choice| choice.id == "xhigh"));
+            assert!(control.efforts.iter().any(|choice| choice.id == "max"));
+        }
+    }
+
+    #[test]
+    fn extended_effort_save_and_canonical_reload_keep_sparse_overrides() {
+        use super::super::{draft::SavePart, lifecycle::Override};
+        let mut agent = canonical_agent("xhigh", "max");
+        agent.values.name = "New title".into();
+        let rename = agent
+            .values
+            .patch(&agent.baseline, true, SavePart::Configuration)
+            .unwrap();
+        assert_eq!(rename.effort, Override::Omit);
+        assert_eq!(rename.scout_effort, Override::Omit);
+        agent.values.effort = Some("max".into());
+        let patch = agent
+            .values
+            .patch(&agent.baseline, true, SavePart::Configuration)
+            .unwrap();
+        assert_eq!(patch.effort, Override::Set("max".into()));
+        assert_eq!(patch.scout_effort, Override::Omit);
+        let reloaded = canonical_agent("max", "max");
+        let model = reloaded.project(
+            "agent-a",
+            &ModelsState::default(),
+            &TierModelsState::default(),
+            false,
+        );
+        assert_eq!(model.model.effort, EffortSelection::Explicit("max".into()));
+        assert_eq!(model.scout.effort, EffortSelection::Explicit("max".into()));
+        agent = canonical_agent("xhigh", "max");
+        agent.values.scout_effort = Some("xhigh".into());
+        let patch = agent
+            .values
+            .patch(&agent.baseline, true, SavePart::Configuration)
+            .unwrap();
+        assert_eq!(patch.scout_effort, Override::Set("xhigh".into()));
+        assert_eq!(patch.effort, Override::Omit);
+        let reloaded = canonical_agent("xhigh", "xhigh");
+        let model = reloaded.project(
+            "agent-a",
+            &ModelsState::default(),
+            &TierModelsState::default(),
+            false,
+        );
+        assert_eq!(
+            model.model.effort,
+            EffortSelection::Explicit("xhigh".into())
+        );
+        assert_eq!(
+            model.scout.effort,
+            EffortSelection::Explicit("xhigh".into())
+        );
+    }
+
+    #[test]
+    fn opening_child_editor_does_not_close_or_discard_parent_draft() {
+        let mut state = ConfigurationState::default();
+        state.settings.open = true;
+        assert!(state
+            .closing_targets(&Destination::Editor(request("a")), None)
+            .is_empty());
+        state.loadout = true;
+        state.settings.open = false;
+        assert!(state
+            .closing_targets(&Destination::Editor(request("a")), Some("agent-a"))
+            .is_empty());
+    }
+
+    #[test]
+    fn closing_parent_checks_editor_then_parent_and_discard_is_rechecked() {
+        let mut state = ConfigurationState::default();
+        state.settings.open = true;
+        state.editor = Some(editor("skill-a"));
+        let targets = state.closing_targets(&Destination::CloseSettings, None);
+        assert_eq!(
+            targets,
+            vec![Target::Skill("skill-a".into()), Target::Settings]
+        );
+        for target in &targets {
+            state.life.set_dirty(target.clone(), true);
+        }
+        assert!(!state.life.request_close(targets[0].clone()));
+        assert_eq!(state.life.discard(), Some(targets[0].clone()));
+        assert!(state.life.request_close(targets[0].clone()));
+        assert!(!state.life.request_close(targets[1].clone()));
+        assert_eq!(state.life.guard, Some(Target::Settings));
+    }
+
+    #[test]
+    fn closing_editor_does_not_discard_parent_and_reopening_same_editor_is_noop() {
+        let state = ConfigurationState {
+            loadout: true,
+            editor: Some(editor("skill-a")),
+            ..Default::default()
+        };
+        assert_eq!(
+            state.closing_targets(&Destination::CloseEditor, Some("agent-a")),
+            vec![Target::Skill("skill-a".into())]
+        );
+        assert!(state
+            .closing_targets(&Destination::Editor(request("skill-a")), Some("agent-a"))
+            .is_empty());
+        assert_eq!(
+            state.closing_targets(&Destination::CloseLoadout, Some("agent-a")),
+            vec![
+                Target::Skill("skill-a".into()),
+                Target::Agent("agent-a".into())
+            ]
+        );
+    }
+}

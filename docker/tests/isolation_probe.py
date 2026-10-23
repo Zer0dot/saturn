@@ -19,6 +19,12 @@ import time
 import traceback
 
 MANIFEST = Path('/run/saturn-agent-ns.pid')
+# Package mirrors can take over a minute through the worker's verified network.
+# Keep every command mandatory and bounded, with enough enclosing probe budget
+# for all three APT calls plus curl and the namespace assertions.
+PACKAGE_COMMAND_TIMEOUT_SECS = 180
+WORKER_PROBE_TIMEOUT_SECS = 3 * PACKAGE_COMMAND_TIMEOUT_SECS + 60
+CORE_SENTINEL_LIFETIME_SECS = WORKER_PROBE_TIMEOUT_SECS + 60
 
 
 def worker(record, code, *args):
@@ -28,7 +34,7 @@ def worker(record, code, *args):
          f'--wd=/proc/{record["pid"]}/root', '--setuid=0', '--setgid=0', '--',
          '/usr/bin/env', '-i', 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
          'HOME=/data/workspace', '/usr/bin/python3', '-c', code, *map(str, args)],
-        capture_output=True, text=True, timeout=300)
+        capture_output=True, text=True, timeout=WORKER_PROBE_TIMEOUT_SECS)
     if result.returncode:
         raise RuntimeError(f'worker boundary probe failed: {result.stdout}\n{result.stderr}')
     return result.stdout
@@ -215,7 +221,7 @@ def main():
         listener.bind(('127.0.0.1', 0))
         listener.listen()
         port = listener.getsockname()[1]
-        sentinel = subprocess.Popen(['/usr/bin/sleep', '300'])
+        sentinel = subprocess.Popen(['/usr/bin/sleep', str(CORE_SENTINEL_LIFETIME_SECS)])
         try:
             core_pid = sentinel.pid
             core_namespace = os.readlink(f'/proc/{core_pid}/ns/pid')
@@ -225,6 +231,7 @@ def main():
             worker(record, r'''
 import ctypes, errno, fcntl, json, os, socket, struct, sys, pathlib, subprocess, stat
 core, port, control, core_namespace = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4]
+package_timeout = int(sys.argv[5])
 assert os.getuid() == 0
 # Re-entering a mount namespace resets root/cwd to its namespace root. That
 # root must be the worker overlay, not an inherited core root hidden by chroot.
@@ -387,14 +394,14 @@ assert any(row[0] == 'tap0' and row[1] == '00000000' and row[2] == '0202000A'
            and int(row[3], 16) & 3 == 3 for row in routes), 'worker TAP/default route not configured'
 subprocess.run(['curl', '--fail', '--silent', '--show-error', '--max-time', '30',
                 'https://example.com'], check=True, stdout=subprocess.DEVNULL)
-subprocess.run(['apt-get', 'update', '-qq'], check=True, timeout=60)
+subprocess.run(['apt-get', 'update', '-qq'], check=True, timeout=package_timeout)
 # A package hook must be arbitrary root code only inside the worker domain.
 subprocess.run(['apt-get', '-o', 'APT::Update::Pre-Invoke::=touch /tmp/package-hook-probe',
-                'update', '-qq'], check=True, timeout=60)
+                'update', '-qq'], check=True, timeout=package_timeout)
 assert pathlib.Path('/tmp/package-hook-probe').exists()
-subprocess.run(['apt-get', 'install', '-y', '--no-install-recommends', 'sl'], check=True, timeout=60)
+subprocess.run(['apt-get', 'install', '-y', '--no-install-recommends', 'sl'], check=True, timeout=package_timeout)
 subprocess.run(['dpkg-query', '-s', 'sl'], check=True, stdout=subprocess.DEVNULL)
-''', core_pid, port, control, core_namespace)
+''', core_pid, port, control, core_namespace, PACKAGE_COMMAND_TIMEOUT_SECS)
             assert sentinel.poll() is None, 'actual core sentinel was signalled or ptraced'
             assert listener.fileno() >= 0
             assert Path(control_path / 'secret').read_text() == 'core-only-test-secret'

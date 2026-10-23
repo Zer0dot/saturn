@@ -1,0 +1,757 @@
+use super::*;
+use dioxus::prelude::*;
+
+fn render(root: fn() -> Element) -> String {
+    let mut dom = VirtualDom::new(root);
+    dom.rebuild_in_place();
+    dioxus_ssr::render(&dom)
+}
+
+fn message(sender: &str) -> HumanMessage {
+    HumanMessage {
+        id: "human-1".into(),
+        sender_id: sender.into(),
+        sender_name: "Person".into(),
+        text: "Original".into(),
+        attachments: vec![],
+        edit: None,
+        can_edit: true,
+    }
+}
+
+fn conversation() -> ConversationDisplay {
+    ConversationDisplay {
+        id: "history-test".into(),
+        agent_name: "Atlas".into(),
+        viewer_id: "viewer".into(),
+        entries: vec![],
+        queue: vec![],
+        history: HistoryState::Ready {
+            has_older: false,
+            loading_older: false,
+        },
+        reconnecting: false,
+        scroll: ScrollState::Following,
+    }
+}
+
+fn composer() -> ComposerDisplay {
+    ComposerDisplay {
+        id: "composer-test".into(),
+        text: "Draft".into(),
+        attachments: vec![],
+        phase: ComposerPhase::Ready,
+        sync: DraftSync::Synced,
+        agent_working: false,
+        readonly: false,
+    }
+}
+
+fn event(label: &str) -> ActivityEvent {
+    ActivityEvent {
+        id: label.into(),
+        arrival_label: label.into(),
+        detail: ActivityDetail::System {
+            origin: "Runtime".into(),
+            detail: "Changed".into(),
+        },
+    }
+}
+
+#[test]
+fn summary_limits_labels_and_reports_exact_remaining_count() {
+    let events: Vec<_> = [
+        "Read notes",
+        "Asked Juniper",
+        "Updated instructions",
+        "Compacted",
+        "Attached review",
+    ]
+    .into_iter()
+    .map(event)
+    .collect();
+    assert_eq!(
+        activity_summary(&events),
+        ("Read notes, Asked Juniper, Updated instructions".into(), 2)
+    );
+    assert_eq!(activity_summary(&[]), (String::new(), 0));
+}
+
+#[test]
+fn summary_stops_before_over_budget_label_without_dropping_underlying_events() {
+    let events = vec![
+        event(&"a".repeat(45)),
+        event(&"b".repeat(45)),
+        event("Long third label"),
+    ];
+    let (summary, more) = activity_summary(&events);
+    assert_eq!(summary, format!("{}, {}", "a".repeat(45), "b".repeat(45)));
+    assert_eq!(more, 1);
+    assert_eq!(events.len(), 3);
+}
+
+#[test]
+fn summary_truncates_at_grapheme_boundaries_not_scalar_or_byte_boundaries() {
+    use unicode_segmentation::UnicodeSegmentation;
+    let family = "👩‍👩‍👧‍👦";
+    let events = vec![event(&family.repeat(100)), event("Next")];
+    let (summary, more) = activity_summary(&events);
+    assert_eq!(summary, format!("{}…", family.repeat(95)));
+    assert_eq!(summary.graphemes(true).count(), 96);
+    assert_eq!(more, 1);
+}
+
+#[test]
+fn exact_96_grapheme_budget_includes_separators() {
+    let events = vec![
+        event(&"e\u{301}".repeat(47)),
+        event(&"x".repeat(47)),
+        event("z"),
+    ];
+    assert_eq!(activity_summary(&events).1, 1);
+    assert!(!activity_summary(&events).0.ends_with('…'));
+}
+
+#[test]
+fn unchanged_save_closes_editor_without_rewind_intent() {
+    let mut message = message("viewer");
+    message.edit = Some(InlineEdit {
+        draft: "Original".into(),
+        state: EditState::Ready,
+        sync: DraftSync::Synced,
+    });
+    assert_eq!(
+        message.save_intent(EditMode::RewindRerun),
+        Some(ConversationIntent::CancelEdit("human-1".into()))
+    );
+    message.edit.as_mut().unwrap().draft = "Changed".into();
+    assert!(matches!(
+        message.save_intent(EditMode::RewindRerun),
+        Some(ConversationIntent::SaveEdit {
+            mode: EditMode::RewindRerun,
+            ..
+        })
+    ));
+    message.edit.as_mut().unwrap().state = EditState::Saving;
+    assert_eq!(message.save_intent(EditMode::RewindRerun), None);
+}
+
+#[test]
+fn only_sender_gets_processed_edit_and_never_processed_remove() {
+    let own = render(|| {
+        let mut display = conversation();
+        display
+            .entries
+            .push(TranscriptEntry::Human(message("viewer")));
+        rsx! { Conversation { display, on_intent: |_| {} } }
+    });
+    assert!(own.contains("aria-label=\"Edit\""));
+    assert!(own.contains("class=\"cv-message-actions\""));
+    assert!(own.contains("<svg"));
+    assert!(!own.contains(">Remove<"));
+    let other = render(|| {
+        let mut display = conversation();
+        display
+            .entries
+            .push(TranscriptEntry::Human(message("other")));
+        rsx! { Conversation { display, on_intent: |_| {} } }
+    });
+    assert!(!other.contains("aria-label=\"Edit\""));
+}
+
+#[test]
+fn claimed_queue_and_other_sender_have_no_queue_actions() {
+    let html = render(|| {
+        let mut display = conversation();
+        display.queue = vec![
+            QueuedMessage {
+                message: message("viewer"),
+                state: QueueState::Claimed,
+                can_send_now: true,
+            },
+            QueuedMessage {
+                message: HumanMessage {
+                    id: "other".into(),
+                    ..message("other")
+                },
+                state: QueueState::Queued,
+                can_send_now: true,
+            },
+        ];
+        rsx! { Conversation { display, on_intent: |_| {} } }
+    });
+    for action in [">Edit<", ">Remove<", ">Send now<"] {
+        assert!(!html.contains(action), "{action}");
+    }
+    assert!(html.contains("Processing"));
+}
+
+#[test]
+fn queue_is_above_shared_composer_and_explicit_send_now_is_separate() {
+    let html = render(|| {
+        let mut display = conversation();
+        display.queue.push(QueuedMessage {
+            message: message("viewer"),
+            state: QueueState::Queued,
+            can_send_now: true,
+        });
+        let mut draft = composer();
+        draft.agent_working = true;
+        rsx! { Conversation { display, on_intent: |_| {} } Composer { display: draft, on_intent: |_| {}, on_attachments: |_| {} } }
+    });
+    assert!(html.find("Queued messages").unwrap() < html.find("Message composer").unwrap());
+    assert!(html.contains(">Send now<"));
+    assert!(html.contains("aria-label=\"Queue\""));
+}
+
+#[test]
+fn compact_composer_keeps_labeled_native_controls_and_one_input() {
+    let html = render(|| {
+        rsx! {
+            Composer { display: composer(), placeholder: "What will you accomplish next?",
+                on_intent: |_| {}, on_attachments: |_| {} }
+        }
+    });
+    assert_eq!(html.matches("<textarea").count(), 1);
+    assert!(html.contains("rows=\"1\""));
+    assert!(html.contains("placeholder=\"What will you accomplish next?\""));
+    assert!(html.contains("aria-label=\"Send\""));
+    assert!(html.contains("class=\"cv-send\""));
+    assert!(html.contains("Attach files"));
+    assert!(html.contains("type=\"file\""));
+    assert!(!html.contains("ui-button-primary"));
+}
+
+#[test]
+fn inline_editor_keeps_later_content_visible_and_explains_partial_failure() {
+    let html = render(|| {
+        let mut display = conversation();
+        let mut edited = message("viewer");
+        edited.edit = Some(InlineEdit {
+            draft: "Revised draft".into(),
+            state: EditState::RewoundRerunFailed("Model unavailable".into()),
+            sync: DraftSync::Failed("Sync unavailable".into()),
+        });
+        display.entries = vec![
+            TranscriptEntry::Human(edited),
+            TranscriptEntry::Assistant {
+                id: "later".into(),
+                text: "Later reply".into(),
+                streaming: false,
+            },
+        ];
+        rsx! { Conversation { display, on_intent: |_| {} } }
+    });
+    for text in [
+        "Revised draft",
+        "Later reply",
+        "Conversation rewound; rerun failed",
+        "Draft kept on this device",
+        ">Cancel<",
+        ">Save<",
+        "Files and external actions are not undone",
+    ] {
+        assert!(html.contains(text), "{text}");
+    }
+    assert!(!html.contains("dialog"));
+}
+
+#[test]
+fn failed_human_send_is_dismiss_only_not_retry_or_draft_restore() {
+    let html = render(|| {
+        let mut display = conversation();
+        display.entries.push(TranscriptEntry::FailedSend {
+            id: "failed".into(),
+            text: "Unconfirmed text".into(),
+            error: "Connection closed".into(),
+        });
+        rsx! { Conversation { display, on_intent: |_| {} } }
+    });
+    assert!(html.contains(">Dismiss<"));
+    assert!(!html.contains("Retry"));
+    assert!(!html.contains("Restore"));
+}
+
+#[test]
+fn composer_accepts_send_during_uploads_but_waiting_can_cancel_not_resend() {
+    let mut display = composer();
+    display.attachments.push(AttachmentDisplay {
+        id: "upload".into(),
+        name: "Notes".into(),
+        detail: "Local".into(),
+        state: AttachmentState::Uploading { percent: 30 },
+        image_src: None,
+    });
+    assert!(display.can_submit());
+    let html = render(|| {
+        let mut display = composer();
+        display.phase = ComposerPhase::WaitingUploads;
+        rsx! { Composer { display, on_intent: |_| {}, on_attachments: |_| {} } }
+    });
+    assert!(html.contains("Waiting for uploads"));
+    assert!(html.contains(">Cancel<"));
+    assert!(!html.contains(">Send<"));
+    assert!(html.contains("readonly"));
+}
+
+#[test]
+fn upload_failure_offers_upload_retry_and_remove_not_partial_send() {
+    let html = render(|| {
+        let mut display = composer();
+        display.phase = ComposerPhase::WaitingUploads;
+        display.attachments.push(AttachmentDisplay {
+            id: "upload".into(),
+            name: "Notes".into(),
+            detail: "Local".into(),
+            state: AttachmentState::Failed("Upload failed".into()),
+            image_src: None,
+        });
+        rsx! { Composer { display, on_intent: |_| {}, on_attachments: |_| {} } }
+    });
+    assert!(html.contains(">Retry upload<"));
+    assert!(html.contains(">Remove<"));
+    assert!(!html.contains(">Send<"));
+}
+
+#[test]
+fn protected_request_has_no_credential_input_or_value() {
+    let html = render(|| {
+        let request = HumanRequest {
+            id: "protected".into(),
+            agent_name: "Atlas".into(),
+            eligible: true,
+            content: RequestContent::Protected {
+                label: "Issue tracker".into(),
+            },
+            state: RequestState::Pending,
+        };
+        rsx! { RequestView { request, on_intent: |_| {} } }
+    });
+    assert!(html.contains("Provide securely"));
+    assert!(html.contains("Protected credential request"));
+    assert!(!html.contains("<input"));
+    assert!(!html.contains("<textarea"));
+}
+
+#[test]
+fn request_failure_keeps_draft_and_resolved_shared_request_is_readonly() {
+    let html = render(|| {
+        let request = HumanRequest {
+            id: "request".into(),
+            agent_name: "Atlas".into(),
+            eligible: true,
+            content: RequestContent::Questions(vec![QuestionDisplay {
+                prompt: "Which layout?".into(),
+                options: vec!["Compact".into()],
+                draft: "My custom answer".into(),
+            }]),
+            state: RequestState::Failed("Answer not accepted".into()),
+        };
+        rsx! { RequestView { request, on_intent: |_| {} } }
+    });
+    assert!(html.contains("My custom answer"));
+    assert!(html.contains("Answer not accepted"));
+    let resolved = render(|| {
+        let request = HumanRequest {
+            id: "resolved".into(),
+            agent_name: "Atlas".into(),
+            eligible: true,
+            content: RequestContent::Questions(vec![QuestionDisplay {
+                prompt: "Which layout?".into(),
+                options: vec![],
+                draft: "Local draft".into(),
+            }]),
+            state: RequestState::Resolved {
+                answered_by: "Alex".into(),
+                answers: vec!["Accepted elsewhere".into()],
+            },
+        };
+        rsx! { RequestView { request, on_intent: |_| {} } }
+    });
+    assert!(resolved.contains("Accepted elsewhere"));
+    assert!(resolved.contains("Answered by Alex"));
+    assert!(!resolved.contains("Submit answer"));
+    assert!(!resolved.contains("Local draft"));
+}
+
+#[test]
+fn ask_full_question_answer_and_snapshot_context_are_inspectable() {
+    let html = render(|| {
+        let block = ActivityBlock {
+            id: "activity".into(),
+            events: vec![ActivityEvent {
+                id: "ask".into(),
+                arrival_label: "Atlas asked Juniper".into(),
+                detail: ActivityDetail::Ask(AgentAsk {
+                    asker: "Atlas".into(),
+                    respondent: "Juniper".into(),
+                    question: "Complete question?".into(),
+                    answer: Some("Complete answer".into()),
+                    delivery: AskDelivery::Snapshot,
+                    presentation: AskPresentation::SeparateQuestion {
+                        answer_follows: false,
+                    },
+                }),
+            }],
+        };
+        rsx! { ActivityView { block } }
+    });
+    for text in [
+        "Complete question?",
+        "Complete answer",
+        "Snapshot Ask",
+        "Juniper’s conversation context",
+    ] {
+        assert!(html.contains(text), "{text}");
+    }
+    assert!(!html.contains("needs you"));
+}
+
+#[test]
+fn retained_history_reconnect_and_reading_states_do_not_claim_sync_or_follow() {
+    let html = render(|| {
+        let mut display = conversation();
+        display.reconnecting = true;
+        display.scroll = ScrollState::Reading { unseen: 7 };
+        display.history = HistoryState::Ready {
+            has_older: true,
+            loading_older: true,
+        };
+        let mut draft = composer();
+        draft.sync = DraftSync::Failed("Sync unavailable".into());
+        rsx! { Conversation { display, on_intent: |_| {} } Composer { display: draft, on_intent: |_| {}, on_attachments: |_| {} } }
+    });
+    for text in [
+        "Reconnecting…",
+        "Jump to latest · 7 new",
+        "Loading older…",
+        "Draft kept on this device",
+        "Draft",
+    ] {
+        assert!(html.contains(text), "{text}");
+    }
+    assert!(!html.contains("Synced"));
+}
+
+#[test]
+fn escaped_long_text_cannot_inject_markup() {
+    let html = render(|| {
+        let mut display = conversation();
+        display.entries.push(TranscriptEntry::Assistant {
+            id: "escape".into(),
+            text: "<script>never()</script>".into(),
+            streaming: false,
+        });
+        rsx! { Conversation { display, on_intent: |_| {} } }
+    });
+    assert!(html.contains("&#60;script&#62;never()&#60;/script&#62;"));
+    assert!(!html.contains("<script"));
+    assert!(!html.contains("</script"));
+}
+
+#[test]
+fn readonly_composer_and_ineligible_question_are_natively_disabled() {
+    let html = render(|| {
+        let mut display = composer();
+        display.readonly = true;
+        let request = HumanRequest {
+            id: "ineligible".into(),
+            agent_name: "Atlas".into(),
+            eligible: false,
+            content: RequestContent::Questions(vec![QuestionDisplay {
+                prompt: "Which?".into(),
+                options: vec!["Compact".into()],
+                draft: "Draft".into(),
+            }]),
+            state: RequestState::Pending,
+        };
+        rsx! { Composer { display, on_intent: |_| {}, on_attachments: |_| {} } RequestView { request, on_intent: |_| {} } }
+    });
+    assert!(html.contains("readonly"));
+    assert!(html.contains("<fieldset class=\"cv-question\" disabled"));
+    assert!(html.contains("Waiting for an eligible person"));
+    assert!(!composer().readonly);
+}
+
+#[test]
+fn activity_status_updates_do_not_rewrite_arrival_labels_or_attribute_system_to_agent() {
+    let mut events = vec![event("Instructions updated")];
+    let summary = activity_summary(&events);
+    events[0].detail = ActivityDetail::System {
+        origin: "Configuration".into(),
+        detail: "Changed again".into(),
+    };
+    assert_eq!(activity_summary(&events), summary);
+    let html = render(|| {
+        let block = ActivityBlock {
+            id: "system".into(),
+            events: vec![event("Context compacted")],
+        };
+        rsx! { ActivityView { block } }
+    });
+    assert!(html.contains("class=\"cv-activity-chevron\""));
+    assert!(!html.contains("◇"));
+    assert!(html.contains("Runtime"));
+    assert!(!html.contains("cv-assistant"));
+}
+
+#[test]
+fn unavailable_sent_file_has_no_download_or_preview_action() {
+    let html = render(|| {
+        let mut display = conversation();
+        let mut message = message("viewer");
+        message.attachments.push(AttachmentDisplay {
+            id: "missing".into(),
+            name: "old-notes.txt".into(),
+            detail: "Retained reference".into(),
+            state: AttachmentState::Unavailable,
+            image_src: None,
+        });
+        display.entries.push(TranscriptEntry::Human(message));
+        rsx! { Conversation { display, on_intent: |_| {} } }
+    });
+    assert!(html.contains("old-notes.txt"));
+    assert!(html.contains("Unavailable"));
+    assert!(!html.contains("Download"));
+    assert!(!html.contains("Preview"));
+}
+
+#[test]
+fn controlled_attachment_preview_uses_common_named_dialog() {
+    let html = render(|| {
+        let attachment = AttachmentDisplay {
+            id: "image".into(),
+            name: "fixture.svg".into(),
+            detail: String::new(),
+            state: AttachmentState::Ready,
+            image_src: Some("/fixture.svg".into()),
+        };
+        rsx! { AttachmentPreview { id: "preview-test", attachment, on_close: |_| {} } }
+    });
+    assert!(html.contains("<dialog"));
+    assert!(html.contains("aria-labelledby=\"preview-test-title\""));
+    assert!(html.contains("alt=\"fixture.svg\""));
+    assert!(html.contains("Close fixture.svg"));
+}
+
+#[test]
+fn request_anchor_supports_programmatic_focus_without_an_extra_tab_stop() {
+    let html = render(|| {
+        let request = HumanRequest {
+            id: "request-anchor".into(),
+            agent_name: "Atlas".into(),
+            eligible: true,
+            content: RequestContent::Questions(vec![QuestionDisplay {
+                prompt: "Which layout?".into(),
+                options: vec![],
+                draft: String::new(),
+            }]),
+            state: RequestState::Pending,
+        };
+        rsx! { RequestView { request, on_intent: |_| {} } }
+    });
+    assert_eq!(html.matches("id=\"request-anchor\"").count(), 1);
+    assert!(html.contains("tabindex=\"-1\""));
+    assert!(html.contains("Request from Atlas"));
+}
+
+#[test]
+fn queue_successor_anchors_and_announcement_survive_until_the_queue_is_empty() {
+    let html = render(|| {
+        let mut display = conversation();
+        display.queue.push(QueuedMessage {
+            message: HumanMessage {
+                id: "queued-focus".into(),
+                ..message("viewer")
+            },
+            state: QueueState::Queued,
+            can_send_now: true,
+        });
+        rsx! { Conversation { display, composer_focus_id: Some("composer-focus-text".to_string()), on_intent: |_| {} } }
+    });
+    assert!(html.contains("id=\"history-test-queue-queued-focus\""));
+    assert!(html.contains("data-queue-id=\"queued-focus\""));
+    assert!(html.contains("data-conversation-id=\"history-test\""));
+    assert!(html.contains("aria-label=\"Queued message from Person\""));
+    assert!(html.contains("tabindex=\"-1\""));
+    assert!(html.contains("class=\"cv-sr-only cv-queue-status\" role=\"status\" aria-live=\"polite\" aria-atomic=\"true\""));
+    let empty = render(|| rsx! { Conversation { display: conversation(), on_intent: |_| {} } });
+    assert!(empty.contains("cv-queue-status"));
+    assert!(!empty.contains("data-queue-id"));
+}
+
+#[test]
+fn request_outcome_has_a_persistent_atomic_polite_status_region() {
+    for resolved in [false, true] {
+        // Separate roots keep render helper's fn signature and test both states.
+        fn pending() -> Element {
+            request_status(false)
+        }
+        fn answered() -> Element {
+            request_status(true)
+        }
+        fn request_status(resolved: bool) -> Element {
+            let request = HumanRequest {
+                id: "focus-request".into(),
+                agent_name: "Atlas".into(),
+                eligible: true,
+                content: RequestContent::Questions(vec![QuestionDisplay {
+                    prompt: "Proceed?".into(),
+                    options: vec![],
+                    draft: "Yes".into(),
+                }]),
+                state: if resolved {
+                    RequestState::Resolved {
+                        answered_by: "Alex".into(),
+                        answers: vec!["Yes".into()],
+                    }
+                } else {
+                    RequestState::Pending
+                },
+            };
+            rsx! { RequestView { request, on_intent: |_| {} } }
+        }
+        let html = render(if resolved { answered } else { pending });
+        assert!(html.contains("id=\"focus-request\" tabindex=\"-1\""));
+        assert!(html.contains("class=\"cv-muted cv-request-status\" role=\"status\" aria-live=\"polite\" aria-atomic=\"true\""));
+        assert_eq!(html.contains("Answered by Alex"), resolved);
+    }
+}
+
+#[test]
+fn ask_context_and_arrival_are_supplied_not_inferred_from_answer_presence() {
+    let html = render(|| {
+        let presentations = [
+            AskPresentation::ContextQuestion,
+            AskPresentation::ContextAnswer,
+            AskPresentation::SeparateQuestion {
+                answer_follows: false,
+            },
+            AskPresentation::SeparateQuestion {
+                answer_follows: true,
+            },
+            AskPresentation::SeparateAnswer,
+        ];
+        let events = presentations
+            .into_iter()
+            .enumerate()
+            .map(|(index, presentation)| ActivityEvent {
+                id: format!("ask-{index}"),
+                arrival_label: format!("Arrival {index}"),
+                detail: ActivityDetail::Ask(AgentAsk {
+                    asker: "Atlas".into(),
+                    respondent: "Juniper".into(),
+                    question: "Full question".into(),
+                    answer: Some("Full answer".into()),
+                    delivery: AskDelivery::Snapshot,
+                    presentation,
+                }),
+            })
+            .collect();
+        rsx! { ActivityView { block: ActivityBlock { id: "trace".into(), events } } }
+    });
+    assert_eq!(html.matches("class=\"cv-ask-owned").count(), 2);
+    assert_eq!(html.matches("class=\"cv-ask-body\"").count(), 3);
+    assert_eq!(html.matches("class=\"cv-ask-slot\"").count(), 2);
+    assert!(html.contains("Its later answer appears at the point it arrived."));
+    assert!(!html.contains("Awaiting answer"));
+    assert!(html.contains("Separate answer"));
+    for index in 0..5 {
+        assert!(html.contains(&format!("Arrival {index}")));
+    }
+}
+
+#[test]
+fn copy_is_an_optional_capability_and_streaming_responses_do_not_offer_it() {
+    fn display() -> ConversationDisplay {
+        let mut display = conversation();
+        display.entries = vec![
+            TranscriptEntry::Human(message("other")),
+            TranscriptEntry::Assistant {
+                id: "settled".into(),
+                text: "Settled reply".into(),
+                streaming: false,
+            },
+            TranscriptEntry::Assistant {
+                id: "streaming".into(),
+                text: "Partial reply".into(),
+                streaming: true,
+            },
+        ];
+        display
+    }
+    let absent = render(|| rsx! { Conversation { display: display(), on_intent: |_| {} } });
+    assert!(!absent.contains("Copy message"));
+    let supported =
+        render(|| rsx! { Conversation { display: display(), on_intent: |_| {}, on_copy: |_| {} } });
+    assert_eq!(supported.matches("aria-label=\"Copy message\"").count(), 2);
+    assert!(!supported.contains("Fork"));
+    assert!(!supported.contains("Regenerate"));
+    assert!(!supported.contains("aria-label=\"Edit\""));
+}
+
+#[test]
+fn singleton_activity_has_one_direct_disclosure_and_group_keeps_each_event() {
+    fn activity(count: usize) -> ActivityBlock {
+        ActivityBlock {
+            id: "events".into(),
+            events: (0..count)
+                .map(|index| ActivityEvent {
+                    id: format!("event-{index}"),
+                    arrival_label: format!("Arrival {index}"),
+                    detail: ActivityDetail::System {
+                        origin: "Runtime".into(),
+                        detail: format!("Detail {index}"),
+                    },
+                })
+                .collect(),
+        }
+    }
+    let one = render(|| rsx! { ActivityView { block: activity(1) } });
+    assert_eq!(one.matches("<details").count(), 1);
+    assert_eq!(one.matches("<summary").count(), 1);
+    assert_eq!(one.matches("Arrival 0").count(), 1);
+    assert!(one.contains("Detail 0"));
+    let group = render(|| rsx! { ActivityView { block: activity(2) } });
+    assert_eq!(group.matches("<details").count(), 3);
+    assert_eq!(group.matches("<summary").count(), 3);
+    assert!(group.contains("Detail 0") && group.contains("Detail 1"));
+}
+
+#[test]
+fn singleton_promotion_retains_open_event_without_cross_block_leaks() {
+    fn block(id: &str, count: usize) -> ActivityBlock {
+        ActivityBlock {
+            id: id.into(),
+            events: (0..count)
+                .map(|index| ActivityEvent {
+                    id: format!("{id}-{index}"),
+                    arrival_label: "Arrival".into(),
+                    detail: ActivityDetail::System {
+                        origin: "Runtime".into(),
+                        detail: "Detail".into(),
+                    },
+                })
+                .collect(),
+        }
+    }
+    let mut state = super::views::ActivityPromotion::default();
+    assert_eq!(state.update(&block("a", 1), false), None);
+    assert_eq!(state.update(&block("a", 2), true), Some("a-0".into()));
+    assert_eq!(state.update(&block("a", 3), false), Some("a-0".into()));
+    assert_eq!(state.update(&block("b", 2), true), None);
+    assert_eq!(state.update(&block("b", 1), false), None);
+    assert_eq!(state.update(&block("b", 2), false), None);
+}
+
+#[test]
+fn parent_bounded_history_is_explicit_without_changing_its_focus_identity() {
+    let default = render(|| rsx! { Conversation { display: conversation(), on_intent: |_| {} } });
+    let filled = render(
+        || rsx! { Conversation { display: conversation(), fill_parent: true, on_intent: |_| {} } },
+    );
+    assert!(!default.contains("cv-fill-parent"));
+    assert!(filled.contains("ui-conversation cv-fill-parent"));
+    assert_eq!(filled.matches("class=\"cv-transcript\"").count(), 1);
+    assert!(filled.contains("aria-label=\"Message history\""));
+}

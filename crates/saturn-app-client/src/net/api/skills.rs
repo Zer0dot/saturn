@@ -19,3 +19,145 @@ pub async fn fetch_agent_skills(agent_id: &str) -> Result<Vec<AttachedSkillEntry
     .await?;
     Ok(resp.skills)
 }
+
+#[cfg(feature = "ui-production")]
+mod shared {
+    use super::*;
+
+    /// Shared canvas skill metadata; unknown server fields remain server-owned.
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+    pub struct SkillSummary {
+        pub name: String,
+        pub description: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+    pub struct SupportingFileEntry {
+        pub path: String,
+        pub size_bytes: u64,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+    pub struct SkillDetail {
+        #[serde(flatten)]
+        pub summary: SkillSummary,
+        pub body: String,
+        pub files: Vec<SupportingFileEntry>,
+    }
+
+    // A pure encoder also makes path-boundary behavior testable outside WASM.
+    fn skill_segment(value: &str) -> String {
+        let mut out = String::new();
+        for byte in value.bytes() {
+            if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
+                out.push(char::from(byte));
+            } else {
+                use std::fmt::Write;
+                let _ = write!(out, "%{byte:02X}");
+            }
+        }
+        out
+    }
+
+    fn checked_skill_name(name: &str) -> Result<&str, String> {
+        let valid = name.len() <= 64
+            && name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        valid
+            .then_some(name)
+            .ok_or_else(|| "Invalid skill name".into())
+    }
+
+    fn skill_url(name: &str) -> Result<String, String> {
+        Ok(format!(
+            "{BASE_URL}/skills/{}",
+            skill_segment(checked_skill_name(name)?)
+        ))
+    }
+
+    pub async fn fetch_skills() -> Result<Vec<SkillSummary>, String> {
+        api_call(
+            get(&format!("{BASE_URL}/skills")),
+            None,
+            "fetch_skills",
+            false,
+        )
+        .await
+    }
+
+    pub async fn fetch_skill(name: &str) -> Result<SkillDetail, String> {
+        api_call(get(&skill_url(name)?), None, "fetch_skill", false).await
+    }
+
+    /// One shared-body write only; does not rename the skill or rewrite files or metadata.
+    pub async fn update_skill_body(name: &str, body: &str) -> Result<(), String> {
+        super::super::api_send(
+            super::super::put(&skill_url(name)?),
+            Some(&serde_json::json!({"body":body})),
+            "update_skill_body",
+            false,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn attach_agent_skill(agent_id: &str, name: &str) -> Result<(), String> {
+        let url = format!(
+            "{BASE_URL}/agents/{}/skills/{}",
+            skill_segment(agent_id),
+            skill_segment(checked_skill_name(name)?)
+        );
+        super::super::api_send(super::super::post(&url), None, "attach_agent_skill", false)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn detach_agent_skill(agent_id: &str, name: &str) -> Result<(), String> {
+        let url = format!(
+            "{BASE_URL}/agents/{}/skills/{}",
+            skill_segment(agent_id),
+            skill_segment(checked_skill_name(name)?)
+        );
+        super::super::api_send(
+            super::super::delete(&url),
+            None,
+            "detach_agent_skill",
+            false,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn skill_routes_encode_segments_and_reject_invalid_names() {
+            assert_eq!(skill_segment("résumé /?#"), "r%C3%A9sum%C3%A9%20%2F%3F%23");
+            for name in ["", ".", "..", "a/b", "Upper", "résumé"] {
+                assert!(skill_url(name).is_err());
+            }
+            assert_eq!(
+                skill_url("review-brief").unwrap(),
+                "/api/v1/skills/review-brief"
+            );
+        }
+
+        #[test]
+        fn skill_detail_matches_flattened_existing_wire() {
+            let detail: SkillDetail = serde_json::from_value(serde_json::json!({
+            "name":"review", "description":"Review carefully", "body":"Instructions",
+            "files":[{"path":"reference.md","size_bytes":12}], "frontmatter":{"name":"review"}, "updated_at":5
+        })).unwrap();
+            assert_eq!(detail.summary.name, "review");
+            assert_eq!(detail.body, "Instructions");
+            assert_eq!(detail.files[0].size_bytes, 12);
+        }
+    }
+}
+
+#[cfg(feature = "ui-production")]
+pub use shared::*;

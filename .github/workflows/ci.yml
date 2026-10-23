@@ -47,12 +47,15 @@ jobs:
       - run: cargo test -p saturn-app-server --no-default-features
       - run: cargo clippy -p saturn-app-client --target wasm32-unknown-unknown --no-default-features --features web -- -D warnings
       - run: cargo test -p saturn-app-client --no-default-features --features web
-      - name: Verify isolated UI gallery
+      - name: Verify controlled UI and opt-in production adapters
         run: |
-          cargo clippy -p saturn-app-client --all-targets --features ui-gallery -- -D warnings
-          cargo test -p saturn-app-client --features ui-gallery
-          cargo clippy -p saturn-app-client --target wasm32-unknown-unknown --features ui-gallery -- -D warnings
-          cargo clippy -p saturn-app-client --target wasm32-unknown-unknown --no-default-features --features 'web ui-gallery' -- -D warnings
+          python3 .github/scripts/test-tenant-ui-features.py
+          cargo clippy -p saturn-app-client --all-targets --features 'ui-gallery ui-production' -- -D warnings
+          cargo test -p saturn-app-client --features 'ui-gallery ui-production'
+          cargo clippy -p saturn-app-client --target wasm32-unknown-unknown --features 'ui-gallery ui-production' -- -D warnings
+          cargo clippy -p saturn-app-client --target wasm32-unknown-unknown --no-default-features --features 'web ui-gallery ui-production' -- -D warnings
+          cargo test -p saturn-app-client --no-default-features --features 'web ui-gallery ui-production'
+          python3 scripts/test_ui_production_server.py
 
   runtime:
     name: runtime (fmt/clippy/test)
@@ -244,7 +247,8 @@ jobs:
   isolation-startup:
     name: isolation startup (disposable Docker)
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    # Includes worker startup and the bounded 600-second package/kernel probe.
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:

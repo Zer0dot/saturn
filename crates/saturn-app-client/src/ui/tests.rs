@@ -51,6 +51,48 @@ fn editor_reports_conflict_without_dropping_the_controlled_draft() {
 }
 
 #[test]
+fn clean_conflict_can_reset_to_the_new_baseline_but_cannot_apply() {
+    let html = render(|| {
+        rsx! {
+            StagedTextEditor {
+                id: "instructions", label: "Instructions", description: "Shared guidance",
+                value: "Saved", dirty: false, state: EditorState::Conflict,
+                on_input: |_| {}, on_apply: |_| {}, on_reset: |_| {},
+            }
+        }
+    });
+    assert_eq!(html.matches("disabled").count(), 1);
+}
+
+#[test]
+fn clean_ready_editor_has_no_enabled_mutations() {
+    let html = render(|| {
+        rsx! {
+            StagedTextEditor {
+                id: "instructions", label: "Instructions", description: "Shared guidance",
+                value: "Saved", dirty: false, state: EditorState::Ready,
+                on_input: |_| {}, on_apply: |_| {}, on_reset: |_| {},
+            }
+        }
+    });
+    assert_eq!(html.matches("disabled").count(), 2);
+}
+
+#[test]
+fn readonly_conflict_does_not_enable_reset() {
+    let html = render(|| {
+        rsx! {
+            StagedTextEditor {
+                id: "instructions", label: "Instructions", description: "Shared guidance",
+                value: "Saved", dirty: false, state: EditorState::Conflict, readonly: true,
+                on_input: |_| {}, on_apply: |_| {}, on_reset: |_| {},
+            }
+        }
+    });
+    assert_eq!(html.matches("disabled").count(), 2);
+}
+
+#[test]
 fn readonly_editor_never_offers_enabled_mutations() {
     let html = render(|| {
         rsx! {

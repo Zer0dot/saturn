@@ -106,9 +106,10 @@ jobs:
           target: tenant
           platforms: linux/${{ matrix.arch }}
           # Open auth (selfhost): no Google, no signed session cookie.
+          # Ship both UIs: legacy stays default; ?ui-production=1 opts in.
           build-args: |
             SATURN_CARGO_FLAGS=--no-default-features
-            DX_FLAGS=--no-default-features --features web
+            DX_FLAGS=--no-default-features --features web,ui-production
           # push-by-digest: no tag lands here; the merge job tags the manifest.
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
           # Baked per-arch, so it survives the merge job's manifest-only retag;

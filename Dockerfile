@@ -17,7 +17,8 @@
 #     --push .
 #
 # ghcr/selfhost builds pass SATURN_CARGO_FLAGS=--no-default-features and
-# DX_FLAGS="--no-default-features --features web" (open auth); Fly builds
+# DX_FLAGS="--no-default-features --features web,ui-production" (open auth,
+# both UIs with legacy default); Fly builds
 # pass neither (hosted auth).
 
 # -----------------------------------------------------------------------------

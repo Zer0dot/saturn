@@ -11,6 +11,7 @@ pub mod geometry;
 pub mod hooks;
 pub mod log;
 pub mod markdown;
+pub(crate) mod message_markers;
 pub mod provider_catalog;
 pub mod provider_models;
 pub mod removal;

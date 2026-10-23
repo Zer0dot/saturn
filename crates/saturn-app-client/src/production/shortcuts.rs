@@ -1,0 +1,177 @@
+//! Existing user keymap, routed to opt-in controllers, not legacy canvas state.
+use crate::models::{Action, KeyBinding, Keymap};
+use dioxus::prelude::*;
+#[cfg(target_arch = "wasm32")]
+use saturn_app_client::surfaces::shell::AgentAction;
+use saturn_app_client::surfaces::shell::ShellIntent;
+use std::{cell::RefCell, rc::Rc};
+
+#[derive(Clone)]
+pub(super) struct Routes {
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub chat: EventHandler<ShellIntent>,
+    pub navigation: EventHandler<ShellIntent>,
+    pub configuration: EventHandler<ShellIntent>,
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub selected: Option<String>,
+    pub menu_open: bool,
+    pub launcher_open: bool,
+    pub loadout_open: bool,
+}
+
+impl Routes {
+    fn escape(&self) {
+        if self.menu_open {
+            self.navigation.call(ShellIntent::ToggleAgentMenu);
+        } else if self.launcher_open {
+            self.navigation.call(ShellIntent::ToggleLauncher);
+        } else if self.loadout_open {
+            self.configuration.call(ShellIntent::CloseLoadout);
+        } else {
+            self.configuration.call(ShellIntent::Settings);
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn dispatch(&self, action: Action) -> bool {
+        match action {
+            Action::ToggleNodesSidebar => self.navigation.call(ShellIntent::ToggleSidebar),
+            Action::ToggleAgentLauncher => self.navigation.call(ShellIntent::ToggleLauncher),
+            Action::CreateAgent => self.chat.call(ShellIntent::CreateAgent),
+            Action::ToggleAgentPanel => {
+                if let Some(id) = &self.selected {
+                    self.configuration.call(ShellIntent::AgentAction {
+                        agent_id: id.clone(),
+                        action: AgentAction::Loadout,
+                    });
+                }
+            }
+            Action::EscapeOrSettings => self.escape(),
+            // These legacy canvas actions are intentionally unavailable, not
+            // silently reinterpreted as a new product operation.
+            Action::FitToViewport | Action::ToggleDevPanel => return false,
+        }
+        true
+    }
+}
+
+pub(super) fn use_shortcuts(routes: Routes) -> EventHandler<()> {
+    let keymap = use_context::<Signal<Keymap>>();
+    // Listener lifetime is one mounted authenticated root. Update its callbacks
+    // without retaining stale per-render EventHandlers or rebinding each key.
+    let latest = use_hook(|| Rc::new(RefCell::new(routes.clone())));
+    *latest.borrow_mut() = routes;
+    let listener_routes = latest.clone();
+    let _listener = use_hook(move || {
+        #[cfg(target_arch = "wasm32")]
+        {
+            use wasm_bindgen::JsCast;
+            let window = web_sys::window()?;
+            let handle = Listener::new(window.unchecked_into(), move |event| {
+                let Ok(key) = event.dyn_into::<web_sys::KeyboardEvent>() else {
+                    return;
+                };
+                if key.default_prevented() || key.repeat() || editable_or_dialog() {
+                    return;
+                }
+                let binding = KeyBinding::new(
+                    key.key(),
+                    key.ctrl_key() || key.meta_key(),
+                    key.shift_key(),
+                    key.alt_key(),
+                );
+                let action = keymap.peek().lookup(&binding);
+                // Native Escape must first reach Shell's compact/menu/drawer
+                // cascade. Only an unhandled Escape invokes the callback below.
+                if key.key() == "Escape" {
+                    return;
+                }
+                let snapshot = listener_routes.borrow().clone();
+                let handled = if let Some(action) = action {
+                    snapshot.dispatch(action)
+                } else if binding == KeyBinding::new("g", false, false, false) {
+                    snapshot.chat.call(ShellIntent::NewChat);
+                    true
+                } else {
+                    false
+                };
+                if handled {
+                    key.prevent_default();
+                    key.stop_propagation();
+                }
+            });
+            Some(Rc::new(handle))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = listener_routes;
+            None::<Rc<()>>
+        }
+    });
+    EventHandler::new(move |_| {
+        if keymap
+            .peek()
+            .lookup(&KeyBinding::new("Escape", false, false, false))
+            == Some(Action::EscapeOrSettings)
+        {
+            let snapshot = latest.borrow().clone();
+            snapshot.escape();
+        }
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn editable_or_dialog() -> bool {
+    let Some(document) = web_sys::window().and_then(|window| window.document()) else {
+        return true;
+    };
+    if document
+        .query_selector("dialog[open]")
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return true;
+    }
+    document.active_element().is_some_and(|element| {
+        element
+            .closest("input, textarea, select, [contenteditable]:not([contenteditable='false'])")
+            .ok()
+            .flatten()
+            .is_some()
+    })
+}
+
+/// Unlike the app-lifetime legacy helper, keep the Closure so logout/unmount
+/// removes AND frees this listener; no forgotten closure retains old handlers.
+#[cfg(target_arch = "wasm32")]
+struct Listener {
+    target: web_sys::EventTarget,
+    callback: wasm_bindgen::closure::Closure<dyn FnMut(web_sys::Event)>,
+}
+#[cfg(target_arch = "wasm32")]
+impl Listener {
+    fn new(target: web_sys::EventTarget, handler: impl FnMut(web_sys::Event) + 'static) -> Self {
+        use wasm_bindgen::JsCast;
+        let callback = wasm_bindgen::closure::Closure::wrap(
+            Box::new(handler) as Box<dyn FnMut(web_sys::Event)>
+        );
+        let _ = target.add_event_listener_with_callback_and_bool(
+            "keydown",
+            callback.as_ref().unchecked_ref(),
+            true,
+        );
+        Self { target, callback }
+    }
+}
+#[cfg(target_arch = "wasm32")]
+impl Drop for Listener {
+    fn drop(&mut self) {
+        use wasm_bindgen::JsCast;
+        let _ = self.target.remove_event_listener_with_callback_and_bool(
+            "keydown",
+            self.callback.as_ref().unchecked_ref(),
+            true,
+        );
+    }
+}

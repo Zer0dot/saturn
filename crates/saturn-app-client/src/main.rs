@@ -9,6 +9,8 @@ mod gallery;
 mod helpers;
 mod models;
 mod net;
+#[cfg(feature = "ui-production")]
+mod production;
 mod settings;
 mod sim;
 
@@ -233,11 +235,21 @@ fn App() -> Element {
         helpers::storage::set_json(DRAFTS_KEY, &DraftSettings { chat, ask });
     });
 
+    // The opt-in root uses these same providers/bootstrap, never a second App.
+    #[cfg(feature = "ui-production")]
+    let production_ui_on = use_hook(production::requested) && production::ADAPTERS_READY;
+    #[cfg(not(feature = "ui-production"))]
+    let production_ui_on = false;
+
     // Bind on window (not the app div) so shortcuts fire regardless of focus.
     use_hook(|| {
         let window = web_sys::window().unwrap();
         let target: &web_sys::EventTarget = window.unchecked_ref();
         let handle = helpers::dom::add_listener(target, "keydown", move |evt| {
+            // Do not run legacy canvas/overlay actions under the new view tree.
+            if production_ui_on {
+                return;
+            }
             let kb: web_sys::KeyboardEvent = match evt.dyn_into() {
                 Ok(k) => k,
                 Err(_) => return,
@@ -869,6 +881,14 @@ fn App() -> Element {
     let show_app = bootstrap_complete && logged_in;
 
     let spotlight_demo_on = use_hook(components::shell::demo_enabled);
+    #[cfg(feature = "ui-production")]
+    let production_layer = if production_ui_on && show_app {
+        rsx! { production::ProductionRoot {} }
+    } else {
+        rsx! {}
+    };
+    #[cfg(not(feature = "ui-production"))]
+    let production_layer = rsx! {};
 
     rsx! {
         document::Link { rel: "icon", r#type: "image/svg+xml", href: FAVICON }
@@ -876,8 +896,30 @@ fn App() -> Element {
         document::Stylesheet { href: TAILWIND_CSS }
         // Always rendered; avoids Dioxus VDOM error on conditional insert/remove.
         LoginScreen { visible: show_login }
+        if !production_ui_on {
+            LegacyRoot { visible: show_app, dev_panel_open }
+        }
+        {production_layer}
+        SimLoop {}
+        Toasts {}
+        Lightbox {}
+        components::card::avatar_modal::AvatarModalHost {}
+        if show_app && !production_ui_on {
+            components::tutorial::TutorialOverlay {}
+        }
+        if spotlight_demo_on && !production_ui_on {
+            components::shell::SpotlightDemo {}
+        }
+    }
+}
+
+/// Legacy tree remains the default/rollback and is never mounted alongside the
+/// opt-in controller tree. The authenticated App owns all shared providers.
+#[component]
+fn LegacyRoot(visible: bool, dev_panel_open: bool) -> Element {
+    rsx! {
         div {
-            class: if show_app { "flex flex-col h-screen w-screen overflow-hidden bg-gray-950 text-white" } else { "hidden" },
+            class: if visible { "flex flex-col h-screen w-screen overflow-hidden bg-gray-950 text-white" } else { "hidden" },
             Toolbar {}
             div {
                 // `relative` lets RightDrawer overlay the canvas without taking flex space.
@@ -897,16 +939,6 @@ fn App() -> Element {
             AgentLauncher {}
             components::shell::questions_panel::QuestionsPanel {}
             FilesPanel {}
-            SimLoop {}
-        }
-        Toasts {}
-        Lightbox {}
-        components::card::avatar_modal::AvatarModalHost {}
-        if show_app {
-            components::tutorial::TutorialOverlay {}
-        }
-        if spotlight_demo_on {
-            components::shell::SpotlightDemo {}
         }
     }
 }

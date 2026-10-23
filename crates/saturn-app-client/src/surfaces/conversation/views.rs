@@ -1,0 +1,734 @@
+use super::*;
+use crate::ui::{ActionButton, ButtonTone, DialogFrame, Feedback, FeedbackState};
+use dioxus::prelude::*;
+
+#[component]
+fn Styles() -> Element {
+    rsx! { document::Stylesheet { href: asset!("/assets/ui-conversation.css") } }
+}
+
+#[component]
+pub fn Conversation(
+    display: ConversationDisplay,
+    on_intent: EventHandler<ConversationIntent>,
+    #[props(default)] composer_focus_id: Option<String>,
+    #[props(default)] fill_parent: bool,
+    #[props(default)] on_copy: Option<EventHandler<MessageCopyRequest>>,
+    #[props(default)] copy_feedback: Option<MessageCopyFeedback>,
+) -> Element {
+    let focus_scope = use_hook(|| {
+        std::rc::Rc::new(std::cell::RefCell::new(
+            super::focus::ConversationFocusScope::default(),
+        ))
+    });
+    let focus_scope_key = focus_scope.borrow_mut().key(&display.id);
+    let queue_id = format!("{}-queue", display.id);
+    // Capture before the controlled patch; use_effect restores after the patch.
+    let queue_focus = super::focus::QueueFocus::capture(&queue_id);
+    let announcements = use_hook(|| {
+        std::rc::Rc::new(std::cell::RefCell::new(
+            super::focus::QueueAnnouncement::default(),
+        ))
+    });
+    let mut queue_notice = use_signal(String::new);
+    use_effect(use_reactive(
+        (
+            &display.queue,
+            &queue_focus,
+            &queue_id,
+            &composer_focus_id,
+            &display.id,
+        ),
+        move |(queue, focus, queue_id, composer_focus_id, history_id)| {
+            let ids: Vec<String> = queue
+                .iter()
+                .map(|queued| queued.message.id.clone())
+                .collect();
+            focus.restore(&ids, &queue_id, composer_focus_id.as_deref(), &history_id);
+            if let Some(message) = announcements.borrow_mut().update(&history_id, &ids) {
+                queue_notice.set(message);
+            }
+        },
+    ));
+    let scroll = use_hook(super::scroll::ScrollController::default);
+    let effect_scroll = scroll.clone();
+    use_effect(use_reactive((&display,), move |(display,)| {
+        let following = matches!(display.scroll, ScrollState::Following);
+        if let Some(following) = effect_scroll.apply(&display.id, following) {
+            on_intent.call(ConversationIntent::ReadingPositionChanged {
+                conversation_id: display.id,
+                following,
+            });
+        }
+    }));
+    let scroll_id = display.id.clone();
+    let jump_id = display.id.clone();
+    let following = matches!(display.scroll, ScrollState::Following);
+    let user_scroll = scroll.clone();
+    let latest_assistant = display.entries.iter().rev().find_map(|entry| match entry {
+        TranscriptEntry::Assistant {
+            id,
+            text,
+            streaming: false,
+        } if !text.is_empty() => Some(id.clone()),
+        _ => None,
+    });
+    rsx! {
+        Styles {}
+        section { class: if fill_parent { "ui-conversation cv-fill-parent" } else { "ui-conversation" }, "data-conversation-id": display.id.clone(), "data-conversation-focus-scope": focus_scope_key, aria_label: format!("Conversation with {}", display.agent_name),
+            if display.reconnecting {
+                div { class: "cv-connection", role: "status", "Reconnecting…" }
+            }
+            div { class: "cv-transcript", id: display.id.clone(), tabindex: "0", aria_label: "Message history",
+                onscroll: move |_| {
+                    if let Some(at_bottom) = user_scroll.scrolled(&scroll_id) {
+                        if at_bottom != following {
+                            on_intent.call(ConversationIntent::ReadingPositionChanged { conversation_id: scroll_id.clone(), following: at_bottom });
+                        }
+                    }
+                },
+                match &display.history {
+                    HistoryState::Loading => rsx! { p { role: "status", class: "cv-muted", "Loading conversation…" } },
+                    HistoryState::Failed(error) => rsx! {
+                        Feedback { state: FeedbackState::Error(error.clone()) }
+                        ActionButton { label: "Try loading again", onclick: move |_| on_intent.call(ConversationIntent::RetryHistory) }
+                    },
+                    HistoryState::Ready { has_older: true, loading_older } => rsx! {
+                        div { class: "cv-older",
+                            ActionButton { label: if *loading_older { "Loading older…" } else { "Load older messages" }, busy: *loading_older,
+                                onclick: move |_| on_intent.call(ConversationIntent::LoadOlder) }
+                        }
+                    },
+                    _ => rsx! {},
+                }
+                if display.entries.is_empty() && matches!(display.history, HistoryState::Ready { .. }) {
+                    p { class: "cv-empty", "Start a conversation" }
+                }
+                for entry in &display.entries {
+                    div { key: "{entry.id()}", class: if matches!(entry, TranscriptEntry::Human(_) | TranscriptEntry::Assistant { .. }) { "cv-entry cv-message-entry" } else { "cv-entry" }, "data-entry-id": entry.id(),
+                        match entry {
+                            TranscriptEntry::Human(message) => rsx! {
+                                HumanMessageView { message: message.clone(), viewer_id: display.viewer_id.clone(), mode: EditMode::RewindRerun, on_intent,
+                                    copy_request: Some(MessageCopyRequest { conversation_id: display.id.clone(), message_id: message.id.clone(), text: message.text.clone() }),
+                                    copy_feedback: copy_feedback.clone(), on_copy,
+                                }
+                            },
+                            TranscriptEntry::Assistant { id, text, streaming } => rsx! {
+                                AssistantMessageView { text: text.clone(), agent_name: display.agent_name.clone(), streaming: *streaming, latest: latest_assistant.as_ref() == Some(id),
+                                    copy_request: MessageCopyRequest { conversation_id: display.id.clone(), message_id: id.clone(), text: text.clone() },
+                                    copy_feedback: copy_feedback.clone(), on_copy,
+                                }
+                            },
+                            TranscriptEntry::Activity(block) => rsx! { ActivityView { block: block.clone() } },
+                            TranscriptEntry::Request(request) => rsx! { RequestView { request: request.clone(), on_intent } },
+                            TranscriptEntry::FailedSend { id, text, error } => {
+                                let id = id.clone();
+                                rsx! { article { class: "cv-failed-send", aria_label: "Failed message",
+                                    div { class: "cv-prose", "{text}" }
+                                    Feedback { state: FeedbackState::Error(error.clone()) }
+                                    ActionButton { label: "Dismiss", onclick: move |_| on_intent.call(ConversationIntent::DismissFailedSend(id.clone())) }
+                                } }
+                            },
+                        }
+                    }
+                }
+            }
+            if let ScrollState::Reading { unseen } = display.scroll {
+                div { class: "cv-jump",
+                    ActionButton { label: if unseen > 0 { format!("Jump to latest · {unseen} new") } else { "Jump to latest".into() },
+                        onclick: move |_| {
+                            scroll.jump(&jump_id);
+                            on_intent.call(ConversationIntent::JumpLatest);
+                        } }
+                }
+            }
+            div { class: "cv-sr-only cv-queue-status", role: "status", aria_live: "polite", aria_atomic: "true", "{queue_notice}" }
+            if !display.queue.is_empty() {
+                section { class: "cv-queue", id: queue_id.clone(), aria_label: "Queued messages",
+                    h2 { "Queued · {display.queue.len()}" }
+                    for queued in &display.queue {
+                        div { class: "cv-queue-item", key: "{queued.message.id}", id: format!("{queue_id}-{}", queued.message.id),
+                            "data-queue-id": queued.message.id.clone(), tabindex: "-1", role: "group",
+                            aria_label: format!("Queued message from {}", queued.message.sender_name),
+                            if queued.state == QueueState::Claimed {
+                                p { class: "cv-muted", role: "status", "Processing" }
+                                HumanMessageView { message: HumanMessage { can_edit: false, edit: None, ..queued.message.clone() },
+                                    viewer_id: display.viewer_id.clone(), mode: EditMode::Queued, on_intent }
+                            } else {
+                                HumanMessageView { message: queued.message.clone(), viewer_id: display.viewer_id.clone(), mode: EditMode::Queued, on_intent }
+                                if queued.message.sender_id == display.viewer_id && queued.message.edit.is_none() {
+                                    div { class: "cv-actions",
+                                        ActionButton { label: "Remove", onclick: {
+                                            let id = queued.message.id.clone();
+                                            move |_| on_intent.call(ConversationIntent::RemoveQueued(id.clone()))
+                                        } }
+                                        if queued.can_send_now {
+                                            ActionButton { label: "Send now", onclick: {
+                                                let id = queued.message.id.clone();
+                                                move |_| on_intent.call(ConversationIntent::SendNow(id.clone()))
+                                            } }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn HumanMessageView(
+    message: HumanMessage,
+    viewer_id: String,
+    mode: EditMode,
+    on_intent: EventHandler<ConversationIntent>,
+    #[props(default)] copy_request: Option<MessageCopyRequest>,
+    #[props(default)] copy_feedback: Option<MessageCopyFeedback>,
+    #[props(default)] on_copy: Option<EventHandler<MessageCopyRequest>>,
+) -> Element {
+    let editable = message.editable_by(&viewer_id);
+    let mut restore_focus = use_signal(|| false);
+    let id = message.id.clone();
+    let input_id = format!("{id}-edit");
+    let info_id = format!("{id}-rewind");
+    let save = message.save_intent(mode);
+    rsx! {
+        article { class: "cv-human", aria_label: format!("Message from {}", message.sender_name),
+            if editable && message.edit.is_some() {
+                if let Some(edit) = &message.edit {
+                    div { class: "cv-inline-edit",
+                        label { class: "cv-muted", r#for: input_id.clone(), "Edit message" }
+                        textarea { id: input_id, class: "cv-input", value: edit.draft.clone(), disabled: edit.state == EditState::Saving,
+                            aria_describedby: if mode == EditMode::RewindRerun { Some(info_id.clone()) } else { None },
+                            onmounted: move |event| async move { let _ = event.set_focus(true).await; },
+                            oninput: {
+                                let id = id.clone();
+                                move |event| on_intent.call(ConversationIntent::EditDraft { message_id: id.clone(), text: event.value() })
+                            },
+                            onkeydown: {
+                                let id = id.clone();
+                                let saving = edit.state == EditState::Saving;
+                                move |event| if event.key() == Key::Escape && !saving {
+                                    event.prevent_default();
+                                    event.stop_propagation();
+                                    on_intent.call(ConversationIntent::CancelEdit(id.clone()));
+                                }
+                            },
+                        }
+                        DraftStatus { sync: edit.sync.clone() }
+                        match &edit.state {
+                            EditState::Saving => rsx! { Feedback { state: FeedbackState::Saving } },
+                            EditState::Failed(error) => rsx! { Feedback { state: FeedbackState::Error(error.clone()) } },
+                            EditState::RewoundRerunFailed(error) => rsx! { Feedback { state: FeedbackState::Error(format!("Conversation rewound; rerun failed. {error}")) } },
+                            _ => rsx! {},
+                        }
+                        div { class: "cv-edit-footer",
+                            if mode == EditMode::RewindRerun {
+                                details { class: "cv-rewind-info", id: info_id.clone(),
+                                    summary { aria_label: "About editing sent messages", "ⓘ" }
+                                    p { "Save rewinds and reruns this agent. Files and external actions are not undone. Unrelated queued messages stay queued." }
+                                }
+                            }
+                            div { class: "cv-actions",
+                                ActionButton { label: "Cancel", disabled: edit.state == EditState::Saving, onclick: {
+                                    let id = id.clone();
+                                    move |_| on_intent.call(ConversationIntent::CancelEdit(id.clone()))
+                                } }
+                                ActionButton { label: "Save", tone: ButtonTone::Primary, busy: edit.state == EditState::Saving, disabled: save.is_none(),
+                                    onclick: move |_| if let Some(intent) = &save { on_intent.call(intent.clone()); } }
+                            }
+                        }
+                    }
+                }
+            } else {
+                div { class: "cv-human-bubble",
+                    div { class: "cv-prose", "{message.text}" }
+                    for attachment in &message.attachments {
+                        SentAttachment { attachment: attachment.clone(), on_intent }
+                    }
+                }
+                if editable {
+                    div { class: if mode == EditMode::Queued { "cv-queued-edit" } else { "cv-message-actions" },
+                    if mode == EditMode::RewindRerun && !message.text.is_empty() {
+                        if let (Some(request), Some(on_copy)) = (copy_request.clone(), on_copy) {
+                            MessageCopyButton { request, feedback: copy_feedback.clone(), on_copy }
+                        }
+                    }
+                    button { r#type: "button", class: "cv-edit-button", id: format!("{id}-edit-button"), aria_label: "Edit", title: "Edit",
+                        onmounted: move |event| async move {
+                            if restore_focus() {
+                                restore_focus.set(false);
+                                let _ = event.set_focus(true).await;
+                            }
+                        },
+                        onclick: move |_| {
+                            restore_focus.set(true);
+                            on_intent.call(ConversationIntent::BeginEdit(id.clone()));
+                        },
+                        if mode == EditMode::Queued { "Edit" } else {
+                            svg { view_box: "0 0 24 24", fill: "none", "aria-hidden": "true",
+                                path { d: "M15 5l4 4M4 20l4-1L20 7a2.8 2.8 0 0 0-4-4L4 15l-1 5Z", stroke: "currentColor", stroke_width: "1.6", stroke_linecap: "round", stroke_linejoin: "round" }
+                            }
+                        }
+                    }
+                    }
+                } else if mode == EditMode::RewindRerun && !message.text.is_empty() {
+                    if let (Some(request), Some(on_copy)) = (copy_request.clone(), on_copy) {
+                        div { class: "cv-message-actions", MessageCopyButton { request, feedback: copy_feedback, on_copy } }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn AssistantMessageView(
+    text: String,
+    agent_name: String,
+    streaming: bool,
+    latest: bool,
+    copy_request: MessageCopyRequest,
+    copy_feedback: Option<MessageCopyFeedback>,
+    on_copy: Option<EventHandler<MessageCopyRequest>>,
+) -> Element {
+    rsx! {
+        article { class: if latest { "cv-assistant cv-latest-assistant" } else { "cv-assistant" }, aria_label: agent_name,
+            div { class: "cv-prose", "{text}" }
+            if streaming { span { class: "cv-streaming", role: "status", "Writing…" } }
+            else if !text.is_empty() {
+                if let Some(on_copy) = on_copy {
+                    div { class: "cv-message-actions",
+                        MessageCopyButton { request: copy_request, feedback: copy_feedback, on_copy }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn MessageCopyButton(
+    request: MessageCopyRequest,
+    feedback: Option<MessageCopyFeedback>,
+    on_copy: EventHandler<MessageCopyRequest>,
+) -> Element {
+    let phase = feedback
+        .as_ref()
+        .filter(|feedback| feedback.request == request)
+        .map(|feedback| feedback.phase)
+        .unwrap_or_default();
+    let label = match phase {
+        MessageCopyPhase::Ready => "Copy message",
+        MessageCopyPhase::Copying => "Copying…",
+        MessageCopyPhase::Copied => "Copied",
+        MessageCopyPhase::Failed => "Copy failed — retry",
+    };
+    rsx! {
+        button { r#type: "button", class: "cv-edit-button cv-copy-button", aria_label: "Copy message", title: label,
+            aria_busy: (phase == MessageCopyPhase::Copying).to_string(),
+            onclick: move |_| { if phase != MessageCopyPhase::Copying { on_copy.call(request.clone()); } },
+            svg { view_box: "0 0 24 24", fill: "none", "aria-hidden": "true", stroke: "currentColor", stroke_width: "1.6", stroke_linecap: "round", stroke_linejoin: "round",
+                if phase == MessageCopyPhase::Copied { path { d: "M5 12l4 4L19 6" } }
+                else { rect { x: "8", y: "8", width: "12", height: "12", rx: "2" } path { d: "M16 8V4a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h4" } }
+            }
+            span { class: "cv-sr-only", role: "status", aria_live: "polite", if phase != MessageCopyPhase::Ready { "{label}" } }
+        }
+    }
+}
+
+#[component]
+fn SentAttachment(
+    attachment: AttachmentDisplay,
+    on_intent: EventHandler<ConversationIntent>,
+) -> Element {
+    let id = attachment.id.clone();
+    rsx! {
+        div { class: "cv-attachment",
+            if attachment.state == AttachmentState::Unavailable {
+                span { "{attachment.name}" }
+                span { class: "cv-muted", "Unavailable" }
+            } else if let Some(src) = &attachment.image_src {
+                button { r#type: "button", class: "cv-image-button", aria_label: format!("Preview {}", attachment.name),
+                    onclick: move |_| on_intent.call(ConversationIntent::PreviewAttachment(id.clone())),
+                    img { src: src.clone(), alt: attachment.name.clone() }
+                }
+            } else {
+                ActionButton { label: format!("Download {}", attachment.name),
+                    onclick: move |_| on_intent.call(ConversationIntent::DownloadAttachment(id.clone())) }
+            }
+            span { class: "cv-muted", "{attachment.detail}" }
+        }
+    }
+}
+
+#[component]
+fn DraftStatus(sync: DraftSync) -> Element {
+    let state = match sync {
+        DraftSync::Synced => FeedbackState::Idle,
+        DraftSync::Syncing => FeedbackState::Saving,
+        DraftSync::Failed(error) => {
+            FeedbackState::Error(format!("Draft kept on this device. {error}"))
+        }
+        DraftSync::LocalUploads => FeedbackState::Idle,
+    };
+    rsx! { Feedback { state } }
+}
+
+#[component]
+pub fn Composer(
+    display: ComposerDisplay,
+    #[props(default = "Message…".into())] placeholder: String,
+    on_intent: EventHandler<ComposerIntent>,
+    on_attachments: EventHandler<AttachmentSelection>,
+) -> Element {
+    let locked = display.readonly || display.phase != ComposerPhase::Ready;
+    let can_submit = display.can_submit();
+    let input_id = format!("{}-text", display.id);
+    let files_id = format!("{}-files", display.id);
+    rsx! {
+        Styles {}
+        section { class: "ui-conversation cv-composer", aria_label: "Message composer",
+            ondragover: move |event| if !locked { event.prevent_default(); },
+            ondrop: move |event| {
+                event.prevent_default();
+                if !locked {
+                    let files = event.data_transfer().files();
+                    if !files.is_empty() { on_attachments.call(AttachmentSelection::Files { source: AttachmentSource::Drop, files }); }
+                }
+            },
+            if !display.attachments.is_empty() {
+                div { class: "cv-attachments", aria_label: "Draft attachments",
+                    for attachment in &display.attachments {
+                        DraftAttachment { attachment: attachment.clone(), readonly: display.readonly || display.phase == ComposerPhase::Submitting, on_intent }
+                    }
+                }
+            }
+            label { class: "cv-sr-only", r#for: input_id.clone(), "Message" }
+            textarea { id: input_id, class: "cv-input cv-composer-text", placeholder, rows: "1", value: display.text,
+                readonly: locked,
+                oninput: move |event| if !locked { on_intent.call(ComposerIntent::DraftChanged(event.value())); },
+                onpaste: move |event| if !locked { on_attachments.call(AttachmentSelection::Paste(event)); },
+                onkeydown: move |event| {
+                    if event.key() == Key::Escape {
+                        event.prevent_default();
+                        event.stop_propagation();
+                        on_intent.call(ComposerIntent::Dismiss);
+                    } else if event.key() == Key::Enter && !event.modifiers().shift() && !event.is_composing() {
+                        event.prevent_default();
+                        if can_submit { on_intent.call(ComposerIntent::Submit); }
+                    }
+                },
+            }
+            div { class: "cv-composer-footer",
+                label { class: if locked { "cv-file-picker cv-disabled" } else { "cv-file-picker" },
+                    r#for: files_id.clone(), title: "Attach files",
+                    span { class: "cv-sr-only", "Attach files" }
+                    svg { view_box: "0 0 24 24", fill: "none", "aria-hidden": "true",
+                        path { d: "m8 12 6-6a3 3 0 0 1 4 4l-8 8a5 5 0 0 1-7-7l8-8", stroke: "currentColor", stroke_width: "1.5", stroke_linecap: "round", stroke_linejoin: "round" }
+                    }
+                    input { id: files_id, class: "cv-file-input", r#type: "file", multiple: true, disabled: locked,
+                        onchange: move |event| {
+                            let files = event.files();
+                            if !files.is_empty() { on_attachments.call(AttachmentSelection::Files { source: AttachmentSource::Picker, files }); }
+                        }
+                    }
+                }
+                div { class: "cv-actions",
+                    if display.phase == ComposerPhase::WaitingUploads {
+                        ActionButton { label: "Cancel", onclick: move |_| on_intent.call(ComposerIntent::CancelUploadWait) }
+                    } else {
+                        button { r#type: "button", class: "cv-send",
+                            aria_label: if display.phase == ComposerPhase::Submitting { "Sending…" } else if display.agent_working { "Queue" } else { "Send" },
+                            title: if display.agent_working { "Queue" } else { "Send" },
+                            disabled: !can_submit, aria_busy: (display.phase == ComposerPhase::Submitting).to_string(),
+                            onclick: move |_| on_intent.call(ComposerIntent::Submit),
+                            svg { view_box: "0 0 24 24", fill: "none", "aria-hidden": "true",
+                                path { d: "M12 18V6M7 11l5-5 5 5", stroke: "currentColor", stroke_width: "1.5", stroke_linecap: "round", stroke_linejoin: "round" }
+                            }
+                        }
+                    }
+                }
+            }
+            if display.phase == ComposerPhase::WaitingUploads {
+                span { role: "status", class: "cv-muted cv-upload-wait-status", "Waiting for uploads" }
+            } else if display.phase == ComposerPhase::Submitting {
+                span { role: "status", class: "cv-muted", "Sending…" }
+            }
+            DraftStatus { sync: display.sync.clone() }
+            if display.sync == DraftSync::LocalUploads {
+                span { class: "cv-muted", "Uploads in progress on this device" }
+            }
+        }
+    }
+}
+
+#[component]
+fn DraftAttachment(
+    attachment: AttachmentDisplay,
+    readonly: bool,
+    on_intent: EventHandler<ComposerIntent>,
+) -> Element {
+    let id = attachment.id.clone();
+    rsx! {
+        div { class: "cv-attachment cv-draft-attachment",
+            if let Some(src) = attachment.image_src {
+                button { r#type: "button", class: "cv-image-button", aria_label: format!("Preview {}", attachment.name),
+                    onclick: {
+                        let id = id.clone();
+                        move |_| on_intent.call(ComposerIntent::PreviewAttachment(id.clone()))
+                    },
+                    img { src, alt: attachment.name.clone() }
+                }
+            }
+            div { class: "cv-attachment-copy",
+                strong { "{attachment.name}" }
+                span { class: "cv-muted", "{attachment.detail}" }
+                match &attachment.state {
+                    AttachmentState::Uploading { percent } => rsx! {
+                        progress { max: "100", value: (*percent).min(100).to_string(), aria_label: format!("Uploading {}", attachment.name) }
+                        span { class: "cv-muted", "{percent}%" }
+                    },
+                    AttachmentState::Failed(error) => rsx! { Feedback { state: FeedbackState::Error(error.clone()) } },
+                    AttachmentState::Unavailable => rsx! { span { class: "cv-muted", "Unavailable" } },
+                    AttachmentState::Ready => rsx! { span { class: "cv-muted", "Uploaded" } },
+                }
+            }
+            div { class: "cv-actions",
+                if matches!(attachment.state, AttachmentState::Failed(_)) {
+                    ActionButton { label: "Retry upload", disabled: readonly, onclick: {
+                        let id = id.clone();
+                        move |_| on_intent.call(ComposerIntent::RetryUpload(id.clone()))
+                    } }
+                }
+                ActionButton { label: "Remove", disabled: readonly,
+                    onclick: move |_| on_intent.call(ComposerIntent::RemoveAttachment(id.clone())) }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ActivityPromotion {
+    block_id: String,
+    singleton: Option<String>,
+    opened_event: Option<String>,
+}
+
+impl ActivityPromotion {
+    pub(super) fn update(&mut self, block: &ActivityBlock, open: bool) -> Option<String> {
+        if self.block_id != block.id {
+            *self = Self {
+                block_id: block.id.clone(),
+                ..Self::default()
+            };
+        }
+        if block.events.len() == 1 {
+            self.singleton = Some(block.events[0].id.clone());
+            self.opened_event = None;
+        } else if let Some(singleton) = self.singleton.take() {
+            self.opened_event = block
+                .events
+                .iter()
+                .find(|event| event.id == singleton && open)
+                .map(|event| event.id.clone());
+        }
+        self.opened_event.clone()
+    }
+}
+
+#[component]
+pub fn ActivityView(block: ActivityBlock) -> Element {
+    let summary = activity_summary(&block.events);
+    let node_id = use_hook(|| format!("cv-activity-{}", dioxus::dioxus_core::current_scope_id().0));
+    let promotion =
+        use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(ActivityPromotion::default())));
+    // Keep the outer native details/summary mounted as a singleton becomes a
+    // group, preserving its open state and keyboard focus. If it was open,
+    // expand the original event inside the new group too. The nested details
+    // are otherwise uncontrolled; ordinary renders do not reset user toggles.
+    let opened_event = promotion
+        .borrow_mut()
+        .update(&block, super::focus::activity_open(&node_id));
+    rsx! {
+        Styles {}
+        details { class: "ui-conversation cv-activity", id: node_id,
+            summary { span { class: "cv-activity-chevron", aria_hidden: "true" }
+                span { "{summary.0}" }
+                if summary.1 > 0 { span { class: "cv-more", "{summary.1} more" } }
+            }
+            if let [event] = block.events.as_slice() {
+                ActivityEventBody { event: event.clone() }
+            } else {
+                div { class: "cv-activity-list",
+                    for event in &block.events {
+                        div { class: "cv-activity-event", key: "{event.id}",
+                            details { class: if matches!(event.detail, ActivityDetail::Ask(_)) { "cv-ask" } else { "" },
+                                open: (opened_event.as_deref() == Some(event.id.as_str())).then_some(true),
+                                summary { "{event.arrival_label}" }
+                                ActivityEventBody { event: event.clone() }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn ActivityEventBody(event: ActivityEvent) -> Element {
+    match event.detail {
+        ActivityDetail::Tool {
+            name,
+            status,
+            detail,
+        } => rsx! {
+            pre { class: "cv-activity-detail", aria_label: format!("{name} · {status}"), "{detail}" }
+        },
+        ActivityDetail::System { origin, detail } => rsx! {
+            p { class: "cv-activity-detail", aria_label: origin, "{detail}" }
+        },
+        ActivityDetail::Ask(ask) => rsx! { AgentAskBody { ask } },
+    }
+}
+
+#[component]
+fn AgentAskBody(ask: AgentAsk) -> Element {
+    match ask.presentation {
+        AskPresentation::ContextQuestion => rsx! {
+            div { class: "cv-ask-owned cv-ask-question", "{ask.question}" }
+        },
+        AskPresentation::ContextAnswer => rsx! {
+            div { class: "cv-ask-owned cv-ask-answer", "{ask.answer.as_deref().unwrap_or_default()}" }
+        },
+        AskPresentation::SeparateQuestion { answer_follows } => rsx! {
+            div { class: "cv-ask-body",
+                div { class: "cv-ask-route", "{ask.asker} → {ask.respondent} · Separate question" }
+                div { class: "cv-ask-question", "{ask.question}" }
+                div { class: "cv-ask-slot",
+                    if answer_follows { "Question recorded here. Its later answer appears at the point it arrived." }
+                    else if let Some(answer) = &ask.answer { div { class: "cv-ask-answer", "{answer}" } }
+                    else { "Waiting for a separate answer." }
+                }
+                if ask.delivery == AskDelivery::Snapshot {
+                    div { class: "cv-ask-context", "Snapshot Ask · based on {ask.respondent}’s last completed context. This exchange wasn’t added to {ask.respondent}’s conversation context." }
+                }
+            }
+        },
+        AskPresentation::SeparateAnswer => rsx! {
+            div { class: "cv-ask-body",
+                div { class: "cv-ask-route", "{ask.respondent} → {ask.asker} · Separate answer" }
+                div { class: "cv-ask-answer", "{ask.answer.as_deref().unwrap_or_default()}" }
+                if ask.delivery == AskDelivery::Snapshot {
+                    div { class: "cv-ask-context", "This answer was delivered separately and wasn’t added to {ask.respondent}’s conversation context." }
+                }
+            }
+        },
+    }
+}
+
+#[component]
+pub fn RequestView(request: HumanRequest, on_intent: EventHandler<ConversationIntent>) -> Element {
+    let id = request.id.clone();
+    let focus = super::focus::FocusSnapshot::within(&id);
+    use_effect(use_reactive(
+        (&id, &focus, &request.state, &request.eligible),
+        move |(id, focus, _, _)| focus.restore(&[id], None),
+    ));
+    let blocked = !request.eligible
+        || matches!(
+            request.state,
+            RequestState::Submitting | RequestState::Resolved { .. }
+        );
+    let answered = matches!(request.state, RequestState::Resolved { .. });
+    rsx! {
+        Styles {}
+        section { class: "ui-conversation cv-request", id: request.id.clone(), tabindex: "-1", aria_label: format!("Request from {}", request.agent_name),
+            h3 { if answered { "Answered" } else { "{request.agent_name} needs you" } }
+            match &request.content {
+                RequestContent::Protected { label } => rsx! {
+                    p { "{label}" }
+                    div { class: "cv-protected", "Protected credential request" }
+                    if !answered {
+                        ActionButton { label: "Provide securely", disabled: blocked,
+                            onclick: move |_| on_intent.call(ConversationIntent::OpenProtectedRequest(id.clone())) }
+                    }
+                },
+                RequestContent::Questions(questions) => rsx! {
+                    for (index, question) in questions.iter().enumerate() {
+                        fieldset { class: "cv-question", disabled: blocked,
+                            legend { "{question.prompt}" }
+                            if let RequestState::Resolved { answers, .. } = &request.state {
+                                p { class: "cv-answer", "{answers.get(index).cloned().unwrap_or_default()}" }
+                            } else {
+                                div { class: "cv-options",
+                                    for option in &question.options {
+                                        button { r#type: "button", class: "cv-option", aria_pressed: (question.draft == *option).to_string(),
+                                            onclick: {
+                                                let id = id.clone();
+                                                let option = option.clone();
+                                                move |_| on_intent.call(ConversationIntent::AnswerDraft { request_id: id.clone(), question: index, text: option.clone() })
+                                            },
+                                            "{option}"
+                                        }
+                                    }
+                                }
+                                label { class: "cv-sr-only", r#for: format!("{id}-answer-{index}"), "Answer: {question.prompt}" }
+                                textarea { id: format!("{id}-answer-{index}"), class: "cv-input cv-answer-input", placeholder: "Your answer…", value: question.draft.clone(),
+                                    oninput: {
+                                        let id = id.clone();
+                                        move |event| on_intent.call(ConversationIntent::AnswerDraft { request_id: id.clone(), question: index, text: event.value() })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !answered {
+                        div { class: "cv-actions",
+                            ActionButton { label: "Submit answer", tone: ButtonTone::Primary,
+                                disabled: blocked || questions.iter().any(|question| question.draft.trim().is_empty()),
+                                busy: request.state == RequestState::Submitting,
+                                onclick: move |_| on_intent.call(ConversationIntent::SubmitAnswer(id.clone())) }
+                        }
+                    }
+                },
+            }
+            match &request.state {
+                RequestState::Failed(error) => rsx! { Feedback { state: FeedbackState::Error(error.clone()) } },
+                _ => rsx! {},
+            }
+            div { class: "cv-muted cv-request-status", role: "status", aria_live: "polite", aria_atomic: "true",
+                match &request.state {
+                    RequestState::Submitting => rsx! { "Submitting answer…" },
+                    RequestState::Resolved { answered_by, .. } => rsx! { "Answered by {answered_by}" },
+                    _ if !request.eligible => rsx! { "Waiting for an eligible person" },
+                    _ => rsx! {},
+                }
+            }
+        }
+    }
+}
+
+#[component]
+pub fn AttachmentPreview(
+    id: String,
+    attachment: AttachmentDisplay,
+    on_close: EventHandler<()>,
+) -> Element {
+    rsx! {
+        Styles {}
+        DialogFrame { id, title: attachment.name.clone(), on_close,
+            div { class: "ui-conversation cv-preview-image",
+                if attachment.state == AttachmentState::Unavailable {
+                    p { class: "cv-muted", "File unavailable" }
+                } else if let Some(src) = attachment.image_src {
+                    img { src, alt: attachment.name }
+                }
+            }
+        }
+    }
+}

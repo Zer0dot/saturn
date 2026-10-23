@@ -199,6 +199,10 @@ pub struct AvatarTransform {
 #[derive(Debug, Deserialize)]
 pub struct AgentResponse {
     pub id: String,
+    /// Canonical GET/PUT title; optional to tolerate older responses.
+    #[cfg(feature = "ui-production")]
+    #[serde(default)]
+    pub title: Option<String>,
     /// Spawn lineage; used to re-link a restored off-canvas node's spawn edge.
     #[serde(default)]
     pub parent_id: Option<String>,
@@ -464,5 +468,20 @@ mod tests {
             assert!(!msg.contains("{"), "no raw JSON in the toast: {msg}");
         }
         assert!(revert_error_message("boom").contains("boom"));
+    }
+}
+
+#[cfg(all(test, feature = "ui-production"))]
+mod canonical_title_tests {
+    use super::*;
+
+    #[test]
+    fn canonical_title_is_read_without_inventing_absent_echo() {
+        let mut wire = serde_json::json!({"id":"atlas","status":"idle","system_prompt":null});
+        let absent: AgentResponse = serde_json::from_value(wire.clone()).unwrap();
+        assert!(absent.title.is_none());
+        wire["title"] = serde_json::json!("Canonical renamed Atlas");
+        let present: AgentResponse = serde_json::from_value(wire).unwrap();
+        assert_eq!(present.title.as_deref(), Some("Canonical renamed Atlas"));
     }
 }

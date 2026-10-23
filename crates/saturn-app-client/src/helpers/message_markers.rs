@@ -4,7 +4,7 @@ use crate::models::{PendingAttachment, PendingFile};
 
 /// Maps resolved attachment paths to bubble display metadata. `filename` is
 /// the path basename — the label/URL the finalized history placeholder uses.
-pub(super) fn pending_attachment_meta(
+pub(crate) fn pending_attachment_meta(
     paths: &[String],
     files: &[PendingFile],
 ) -> Vec<PendingAttachment> {
@@ -32,7 +32,7 @@ pub(super) fn pending_attachment_meta(
 }
 
 /// Builds marker text like "[attachment:1] [attachment:2]" (local_id + 1, 1-indexed).
-pub(super) fn build_markers_text(ids: &[usize]) -> String {
+pub(crate) fn build_markers_text(ids: &[usize]) -> String {
     ids.iter()
         .map(|id| format!("[attachment:{}]", id + 1))
         .collect::<Vec<_>>()
@@ -41,7 +41,7 @@ pub(super) fn build_markers_text(ids: &[usize]) -> String {
 
 /// Removes every occurrence of `marker` from `text`. Returns None if not
 /// found, so callers can skip an unnecessary signal write.
-pub(super) fn strip_marker(text: &str, marker: &str) -> Option<String> {
+pub(crate) fn strip_marker(text: &str, marker: &str) -> Option<String> {
     let mut result = String::with_capacity(text.len());
     let mut remaining = text;
     let mut found = false;
@@ -59,7 +59,7 @@ pub(super) fn strip_marker(text: &str, marker: &str) -> Option<String> {
 
 /// Parses [attachment:N] markers, builds an ordered attachments array, and
 /// renumbers markers contiguously. Unreferenced files are appended at the end.
-pub(super) fn resolve_markers(text: &str, files: &[PendingFile]) -> (String, Vec<String>) {
+pub(crate) fn resolve_markers(text: &str, files: &[PendingFile]) -> (String, Vec<String>) {
     let file_paths: HashMap<usize, &str> = files
         .iter()
         .filter_map(|f| f.uploaded_path.as_deref().map(|p| (f.local_id, p)))

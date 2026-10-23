@@ -1,0 +1,123 @@
+// Real authenticated App/controllers. The server is isolated deterministic REST+
+// SSE transport; this is not gallery evidence or a live-runtime certification.
+const assert = require('node:assert/strict');
+const {chromium} = require('playwright-core');
+const base = new URL(process.env.UI_PRODUCTION_URL || 'http://127.0.0.1:8140/');
+assert.ok(['127.0.0.1','localhost'].includes(base.hostname), 'test-control server is loopback only');
+const delay = ms => new Promise(resolve=>setTimeout(resolve,ms));
+async function until(read, check, label) {
+  const deadline=Date.now()+10000;
+  do { const result=await read(); if(check(result)) return result; await delay(50); } while(Date.now()<deadline);
+  throw new Error(`Timed out: ${label}`);
+}
+(async()=>{
+  const browser=await chromium.launch({headless:true,...(process.env.CHROMIUM_PATH?{executablePath:process.env.CHROMIUM_PATH}:{})});
+  const context=await browser.newContext({viewport:{width:1440,height:900},timezoneId:'UTC'});
+  await context.routeWebSocket('**/ws', socket=>{
+    socket.send(JSON.stringify({type:'welcome',user_id:'test-user',positions:[],users:[]}));
+    socket.onMessage(()=>{});
+  });
+  const control=async payload=>{
+    const r=await context.request.post(new URL('/__test/control',base).href,{data:payload});
+    assert.equal(r.status(),200);
+  };
+  const state=async()=>(await context.request.get(new URL('/__test/state',base).href)).json();
+  const requests=async(method,path)=>(await state()).requests.filter(r=>r.method===method&&r.path===path);
+  const page=await context.newPage(), errors=[];
+  page.on('pageerror',error=>errors.push(error.message));
+  const select=async name=>{
+    await page.locator('.ui-shell-agent-row').filter({hasText:name}).first().click();
+    await page.locator('.ui-shell-header-identity').filter({hasText:name}).waitFor();
+  };
+  try {
+    await control({reset:true});
+    const url=new URL(base);url.searchParams.set('ui-production','1');
+    await page.goto(url.href);
+    await page.locator('[data-production-ui="opt-in"]').waitFor();
+    await page.waitForFunction(()=>{
+      const shell=document.querySelector('.ui-shell'), sidebar=document.querySelector('.ui-shell-sidebar');
+      return shell && sidebar && Math.abs(shell.getBoundingClientRect().height-innerHeight)<1 &&
+        Math.abs(sidebar.getBoundingClientRect().width-280)<1;
+    });
+    await page.waitForFunction(()=>getComputedStyle(document.querySelector('[data-production-ui]')).getPropertyValue('--ui-bg').trim()==='#0a0b0c');
+    const theme=await page.locator('[data-production-ui]').evaluate(node=>({background:getComputedStyle(node).getPropertyValue('--ui-bg').trim(),font:getComputedStyle(node).fontSize}));
+    assert.deepEqual(theme,{background:'#0a0b0c',font:'13px'},'real production root mounts the shared foundation, not legacy defaults');
+    assert.equal(await page.locator('link[rel=stylesheet]').evaluateAll(nodes=>nodes.filter(n=>/\/ui-dxh[^/]*\.css(?:$|\?)/.test(n.href)).length),1,'one shared foundation stylesheet');
+    assert.equal(await page.locator('#canvas').count(),0,'legacy controllers/tree not mounted beside opt-in');
+    assert.equal(await page.locator('html[data-ui-gallery]').count(),0,'real App, no gallery bypass');
+    const input=page.locator('.cv-composer-text');
+    assert.equal(await input.count(),1,'one persistent composer');
+    const inputNode=await input.elementHandle();
+    let snapshot=await state();
+    assert.equal(snapshot.requests.filter(r=>r.path==='/me').length,1);
+    assert.equal(snapshot.requests.filter(r=>r.path==='/graph').length,1);
+    assert.equal(snapshot.sse_total,1,'only existing App EventSource');
+
+    await select('Atlas');
+    await page.locator('.cv-transcript').getByText('A real adapter renders this history.',{exact:false}).waitFor();
+    await input.fill('Atlas draft stays local');
+    await select('Juniper');
+    assert.equal(await input.inputValue(),'','other agent does not borrow Atlas draft');
+    await input.fill('Juniper draft stays local');
+    await select('Atlas');
+    assert.equal(await input.inputValue(),'Atlas draft stays local');
+    assert.ok(await input.evaluate((node, original)=>node===original,inputNode),'selection retains composer DOM');
+    assert.equal(await page.locator('.cv-composer-text').count(),1);
+
+    // A late history response for the previous selection cannot replace the
+    // current agent's history or steal its retained composer draft.
+    const staleRows=[{role:'assistant',content:'Stale Juniper reply',created_at:3,seq:1,from:'juniper'}];
+    await control({responses:{'GET /agents/juniper/history':{body:staleRows}},
+      delays:{'GET /agents/juniper/history':350}});
+    // Use a fresh page for an uncached Juniper history request.
+    await page.reload();await page.locator('[data-production-ui="opt-in"]').waitFor();
+    const lateHistory=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/v1/agents/juniper/history');
+    await select('Juniper');
+    await until(()=>requests('GET','/agents/juniper/history'),r=>r.length>=2,'delayed history request admitted');
+    await select('Atlas');await input.fill('Atlas draft survives stale history');
+    await lateHistory;
+    await page.locator('.cv-transcript').getByText('A real adapter renders this history.',{exact:false}).waitFor();
+    assert.equal(await page.locator('.cv-transcript').getByText('Stale Juniper reply',{exact:true}).count(),0);
+    assert.equal(await input.inputValue(),'Atlas draft survives stale history');
+    await control({responses:{},delays:{}});
+
+    // Canonical queue removal is a DELETE, not delete/repost or priority send.
+    const queued={id:'test-queued',from_agent:'test-user',sender:{kind:'user',id:'test-user'},
+      payload:'Synthetic queued note',msg_type:'standard',priority:false,created_at:5};
+    await control({inbox:{atlas:[queued]},events:[{name:'message.sent',data:{type:'message_sent',
+      id:queued.id,to:'atlas',sender:queued.sender,
+      payload:queued.payload,msg_type:'standard',urgency:'normal',created_at:5,workstream:null,attachments:[]}}]});
+    const queueRow=page.locator('.cv-queue-item').filter({hasText:'Synthetic queued note'});
+    await queueRow.waitFor();
+    assert.equal(await queueRow.getByRole('button',{name:'Edit',exact:true}).count(),0);
+    assert.equal(await queueRow.getByRole('button',{name:'Send now',exact:true}).count(),0);
+    await queueRow.getByRole('button',{name:'Remove',exact:true}).click();
+    await queueRow.waitFor({state:'hidden'});
+    assert.equal((await requests('DELETE','/agents/atlas/inbox/test-queued')).length,1);
+    assert.equal((await requests('POST','/agents/atlas/priority')).length,0);
+
+    await page.getByRole('button',{name:'Agent actions',exact:true}).click();
+    assert.equal(await page.getByRole('button',{name:'Delete',exact:true}).count(),0,'unverified delete semantics hidden');
+    await page.getByRole('button',{name:'Favorite',exact:true}).click();
+    const favorites=page.getByRole('button',{name:/^Favorites · 1 agent$/});
+    await favorites.waitFor();
+    await favorites.click(); assert.equal(await favorites.getAttribute('aria-expanded'),'false');
+    await favorites.press('Enter'); assert.equal(await favorites.getAttribute('aria-expanded'),'true');
+    await favorites.press('Space'); assert.equal(await favorites.getAttribute('aria-expanded'),'false');
+    await favorites.click();
+
+    // Test the real runtime status subscription and verified retry wrapper.
+    await control({events:[{name:'agent.status_changed',data:{type:'agent_status_changed',id:'atlas',status:'errored'}}]});
+    await page.locator('.ui-shell-header').getByRole('button',{name:'Retry',exact:true}).click();
+    const retryDialog=page.getByRole('dialog');
+    await retryDialog.getByRole('button',{name:/Retry/,exact:false}).last().click();
+    await until(()=>requests('POST','/agents/atlas/retry'),r=>r.length===1,'one retry POST');
+    await retryDialog.waitFor({state:'hidden'});
+    assert.equal(await page.getByRole('button',{name:'Resume',exact:true}).count(),0,'no invented pause/resume semantics');
+
+    snapshot=await state();
+    assert.deepEqual(snapshot.unexpected,[],'all API operations use explicit existing transport contracts');
+    assert.deepEqual(errors,[]);
+    console.log('PASS real opt-in adapters: authenticated bootstrap, one composer/per-agent drafts, stale history isolation, canonical queue delete, graph/status, Favorites and lifecycle transport');
+  } finally {await context.close();await browser.close();}
+})().catch(error=>{console.error(error);process.exit(1);});

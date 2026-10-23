@@ -1,0 +1,414 @@
+//! Production graph/header/navigation adapter. Existing App contexts and transport only.
+mod projection;
+mod state;
+
+use super::contract::NavigationAdapter;
+use crate::models::{ConnectionState, CurrentUserState, GraphState, UiState, UsersState};
+use crate::net::api;
+use dioxus::prelude::*;
+use saturn_app_client::surfaces::shell::{
+    AgentAction, HeaderModel, NavigationModel, NeedsYouRow, ShellIntent, SidebarState,
+};
+use saturn_app_client::ui::{ActionButton, ButtonTone, DialogFrame};
+use state::{guarded_dispatch, Action, DispatchContext, Requests, Ticket};
+use std::{cell::Cell, rc::Rc};
+
+#[derive(Clone, PartialEq)]
+struct Presentation {
+    sidebar: SidebarState,
+    needs_open: bool,
+    favorites_open: bool,
+    agents_open: bool,
+    launcher_open: bool,
+    query: String,
+    menu_open: bool,
+}
+impl Default for Presentation {
+    fn default() -> Self {
+        Self {
+            sidebar: SidebarState::default(),
+            needs_open: true,
+            favorites_open: true,
+            agents_open: true,
+            launcher_open: false,
+            query: String::new(),
+            menu_open: false,
+        }
+    }
+}
+#[derive(Clone, PartialEq)]
+struct Confirmation {
+    agent_id: String,
+    user_id: String,
+    title: String,
+    action: Action,
+    selection_revision: u64,
+}
+
+pub(super) fn use_navigation(needs_you: Vec<NeedsYouRow>) -> NavigationAdapter {
+    let graph = use_context::<Signal<GraphState>>();
+    let ui = use_context::<Signal<UiState>>();
+    let connection = use_context::<Signal<ConnectionState>>();
+    let current_user = use_context::<Signal<CurrentUserState>>();
+    let users = use_context::<Signal<UsersState>>();
+    let mut presentation = use_signal(Presentation::default);
+    let mut requests = use_signal(Requests::default);
+    let mut confirmation = use_signal(|| None::<Confirmation>);
+    let alive = use_hook(|| Rc::new(Cell::new(true)));
+    let drop_alive = alive.clone();
+    use_drop(move || drop_alive.set(false));
+
+    // Observe existing session/selection, never create a second selected-agent store.
+    // Peek the local bookkeeper to avoid subscribing the effect to its own writes.
+    use_effect(move || {
+        let user = authenticated_user(&current_user.read());
+        let selected = ui.read().selected_node.clone();
+        let old = requests.peek().clone();
+        let mut next = old.clone();
+        next.observe(user.as_deref(), selected.as_deref());
+        if old != next {
+            if old.session != next.session {
+                presentation.set(Presentation::default());
+            } else if old.selection_revision != next.selection_revision {
+                let mut p = presentation.write();
+                p.menu_open = false;
+                p.launcher_open = false;
+                p.query.clear();
+            }
+            confirmation.set(None);
+            requests.set(next);
+        }
+    });
+
+    let execute = EventHandler::new(move |confirm: Confirmation| {
+        let user = authenticated_user(&current_user.peek());
+        let selected = ui.peek().selected_node.clone();
+        requests
+            .write()
+            .observe(user.as_deref(), selected.as_deref());
+        // A dialog action belongs to the exact session and selection that opened it.
+        if user.as_deref() != Some(confirm.user_id.as_str())
+            || selected.as_deref() != Some(confirm.agent_id.as_str())
+            || requests.peek().selection_revision != confirm.selection_revision
+        {
+            confirmation.set(None);
+            return;
+        }
+        let supported = graph
+            .peek()
+            .nodes
+            .get(&confirm.agent_id)
+            .map(|n| action_supported(n, confirm.action))
+            .unwrap_or(false);
+        if !supported || !connection.peek().sse_connected {
+            requests.write().error = Some((
+                confirm.agent_id.clone(),
+                "Agent action unavailable. Reconnect or select a live agent.".into(),
+            ));
+            confirmation.set(None);
+            return;
+        }
+        let Some(ticket) =
+            requests
+                .write()
+                .begin(&confirm.user_id, &confirm.agent_id, confirm.action)
+        else {
+            return;
+        };
+        confirmation.set(None);
+        presentation.write().menu_open = false;
+        let task_alive = alive.clone();
+        spawn(async move {
+            // Admission outside the task is not enough: auth can change before
+            // the task's FIRST poll. Revalidate immediately before the first API.
+            let result = guarded_dispatch(
+                || {
+                    if !task_alive.get() {
+                        return false;
+                    }
+                    let (Ok(auth), Ok(selection), Ok(local), Ok(live_graph), Ok(conn)) = (
+                        current_user.try_peek(),
+                        ui.try_peek(),
+                        requests.try_peek(),
+                        graph.try_peek(),
+                        connection.try_peek(),
+                    ) else {
+                        return false;
+                    };
+                    let user = authenticated_user(&auth);
+                    local.can_dispatch(
+                        &ticket,
+                        DispatchContext {
+                            user: user.as_deref(),
+                            selected: selection.selected_node.as_deref(),
+                            alive: task_alive.get(),
+                            connected: conn.sse_connected,
+                            supported: live_graph
+                                .nodes
+                                .get(&ticket.agent_id)
+                                .is_some_and(|node| action_supported(node, ticket.action)),
+                        },
+                    )
+                },
+                || perform(&ticket),
+            )
+            .await;
+            if !task_alive.get() {
+                return;
+            }
+            let (Ok(auth), Ok(selection)) = (current_user.try_peek(), ui.try_peek()) else {
+                return;
+            };
+            let now_user = authenticated_user(&auth);
+            let now_selected = selection.selected_node.clone();
+            drop((auth, selection));
+            let Ok(mut local) = requests.try_write() else {
+                return;
+            };
+            // A stale task must not even resynchronize a new session's state.
+            // finish only releases this exact still-current ticket, never a
+            // replacement job; feedback additionally requires unchanged selection.
+            if !local.finish(&ticket, now_user.as_deref()) {
+                return;
+            }
+            let Some(result) = result else {
+                // This still-current job was withdrawn before dispatch; release
+                // its lock without sending or claiming server-side cancellation.
+                local.notice = None;
+                return;
+            };
+            if !local.may_navigate(&ticket, now_user.as_deref(), now_selected.as_deref()) {
+                return;
+            }
+            match result {
+                Ok(message) => {
+                    local.notice = Some(message);
+                }
+                Err(message) => {
+                    local.notice = None;
+                    // Never attach A's failure to B's header after navigation.
+                    local.error = Some((ticket.agent_id.clone(), message));
+                }
+            }
+        });
+    });
+
+    let on_shell_intent = EventHandler::new(move |intent: ShellIntent| {
+        match intent {
+            ShellIntent::ToggleSidebar => {
+                let mut p = presentation.write();
+                p.sidebar.collapsed = !p.sidebar.collapsed;
+                p.sidebar.dragging = false;
+            }
+            ShellIntent::SidebarChanged(sidebar) => {
+                presentation.write().sidebar = SidebarState {
+                    expanded_width: if sidebar.expanded_width.is_finite() {
+                        sidebar.expanded_width.clamp(260., 480.)
+                    } else {
+                        280.
+                    },
+                    ..sidebar
+                }
+            }
+            ShellIntent::ToggleNeeds => {
+                let open = presentation.peek().needs_open;
+                presentation.write().needs_open = !open;
+            }
+            ShellIntent::ToggleFavorites => {
+                let open = presentation.peek().favorites_open;
+                presentation.write().favorites_open = !open;
+            }
+            ShellIntent::ToggleSwarm => {
+                let open = presentation.peek().agents_open;
+                presentation.write().agents_open = !open;
+            }
+            ShellIntent::ToggleLauncher => {
+                let open = presentation.peek().launcher_open;
+                let mut p = presentation.write();
+                p.launcher_open = !open;
+                p.query.clear();
+                p.menu_open = false;
+            }
+            ShellIntent::LauncherQuery(query) => presentation.write().query = query,
+            ShellIntent::ToggleAgentMenu => {
+                let open = presentation.peek().menu_open;
+                presentation.write().menu_open = !open;
+            }
+            ShellIntent::AgentAction { agent_id, action } => {
+                let user = authenticated_user(&current_user.peek());
+                let selected = ui.peek().selected_node.clone();
+                requests
+                    .write()
+                    .observe(user.as_deref(), selected.as_deref());
+                if selected.as_deref() != Some(agent_id.as_str()) {
+                    return;
+                }
+                let Some(user_id) = user else {
+                    return;
+                };
+                let Some(node) = graph.peek().nodes.get(&agent_id).cloned() else {
+                    return;
+                };
+                if action == AgentAction::ToggleFavorite {
+                    if !projection::capabilities(&node).favorite {
+                        return;
+                    }
+                    let mut local = requests.write();
+                    if !local.favorites.remove(&agent_id) {
+                        local.favorites.insert(agent_id);
+                    }
+                    presentation.write().menu_open = false;
+                    return;
+                }
+                let action = match action {
+                    AgentAction::Stop => Action::Stop,
+                    AgentAction::Retry => Action::Retry,
+                    AgentAction::Duplicate => Action::Duplicate,
+                    _ => return,
+                };
+                if !action_supported(&node, action)
+                    || requests.peek().pending.contains_key(&agent_id)
+                {
+                    return;
+                }
+                let confirm = Confirmation {
+                    agent_id,
+                    user_id,
+                    title: node.title,
+                    action,
+                    selection_revision: requests.peek().selection_revision,
+                };
+                if action == Action::Duplicate {
+                    execute.call(confirm);
+                } else {
+                    confirmation.set(Some(confirm));
+                }
+            }
+            // These belong to Conversation/Configuration through the frozen root route.
+            _ => {}
+        }
+    });
+
+    let graph_snapshot = graph.read();
+    let local = requests.read();
+    let connected = connection.read().sse_connected;
+    let agents = projection::rows(&graph_snapshot, &local.favorites, connected);
+    let selected = ui.read().selected_node.clone();
+    let p = presentation.read().clone();
+    let user_name = current_user
+        .read()
+        .user
+        .as_ref()
+        .map(|u| {
+            if !u.display_name.is_empty() {
+                u.display_name.clone()
+            } else {
+                users
+                    .read()
+                    .users
+                    .get(&u.id)
+                    .map(|u| u.display_name.clone())
+                    .unwrap_or_default()
+            }
+        })
+        .unwrap_or_default();
+    let header = selected.as_deref().and_then(|id| {
+        let agent = agents.iter().find(|a| a.id == id)?.clone();
+        let node = graph_snapshot.nodes.get(id)?;
+        Some(HeaderModel {
+            agent,
+            capabilities: projection::capabilities(node),
+            menu_open: p.menu_open,
+            busy: local.pending.contains_key(id) || !connected,
+            error: local
+                .error
+                .as_ref()
+                .filter(|(source, _)| source == id)
+                .map(|(_, message)| message.clone()),
+        })
+    });
+    let notice = local.notice.clone();
+    let confirmation_value = confirmation();
+    NavigationAdapter {
+        navigation: NavigationModel {
+            user_name,
+            agents,
+            needs_you,
+            selected_agent: selected,
+            needs_open: p.needs_open,
+            favorites_open: p.favorites_open,
+            swarm_open: p.agents_open,
+            launcher_open: p.launcher_open,
+            launcher_query: p.query,
+        },
+        header,
+        sidebar: p.sidebar,
+        on_shell_intent,
+        overlays: rsx! {
+            if let Some(message)=notice {
+                div { class:"saturn-ui fixed bottom-4 right-4 z-50 max-w-sm border border-gray-700 bg-gray-950 p-3 text-sm", role:"status", aria_live:"polite",
+                    "{message}"
+                    button { r#type:"button", class:"ui-icon-button", aria_label:"Dismiss agent action notice", onclick:move |_| requests.write().notice=None, "×" }
+                }
+            }
+            if let Some(confirm)=confirmation_value {
+                DialogFrame { id:"production-agent-action", title:if confirm.action==Action::Stop {"Stop current turn?"} else {"Retry agent?"},
+                    on_close:move |_| confirmation.set(None),
+                    p { class:"px-5 py-3 text-sm",
+                        if confirm.action==Action::Stop { "Stop {confirm.title}'s current turn. This does not pause the agent; queued work may run. Pending callbacks can fail." }
+                        else { "Retry {confirm.title}'s failed queued message. This does not undo earlier tool effects." }
+                    }
+                    div { class:"flex justify-end gap-2 px-5 pb-5",
+                        ActionButton { label:"Cancel", onclick:move |_| confirmation.set(None) }
+                        ActionButton { label:if confirm.action==Action::Stop {"Stop current turn"} else {"Retry"}, tone:ButtonTone::Primary,
+                            onclick:move |_| execute.call(confirm.clone()) }
+                    }
+                }
+            }
+        },
+    }
+}
+
+fn authenticated_user(auth: &CurrentUserState) -> Option<String> {
+    (auth.bootstrap_complete && !auth.loading)
+        .then(|| auth.user.as_ref().map(|user| user.id.clone()))
+        .flatten()
+}
+
+fn action_supported(node: &crate::models::AgentNode, action: Action) -> bool {
+    let cap = projection::capabilities(node);
+    match action {
+        Action::Stop => cap.stop,
+        Action::Retry => cap.retry,
+        Action::Duplicate => cap.duplicate,
+    }
+}
+async fn perform(ticket: &Ticket) -> Result<String, String> {
+    match ticket.action {
+        Action::Stop => api::stop_agent(&ticket.agent_id)
+            .await
+            .map(|response| {
+                if !response.was_executing {
+                    "Agent was already idle.".into()
+                } else if response.obligations_failed > 0 {
+                    format!(
+                        "Current turn stopped; {} pending callbacks failed. Agent is not paused.",
+                        response.obligations_failed
+                    )
+                } else {
+                    "Current turn stopped. Agent is not paused.".into()
+                }
+            })
+            .map_err(|_| "Could not stop this agent. Its live state is unchanged here.".into()),
+        Action::Retry => api::retry_agent(&ticket.agent_id)
+            .await
+            .map(|()| "Retry accepted. Waiting for live agent state.".into())
+            .map_err(|_| "Could not retry this agent. Try again when connected.".into()),
+        // The single existing wrapper owns the duplicate transaction. SSE owns the
+        // resulting node; do not create another local draft or steal selection.
+        Action::Duplicate => api::duplicate_agent(&ticket.agent_id, None, None)
+            .await
+            .map(|_| "Agent duplicated. The new agent appears through live updates.".into())
+            .map_err(|e| api::duplicate_error_message(&e)),
+    }
+}

@@ -1,6 +1,6 @@
 mod attachments;
 mod handlers;
-mod markers;
+use crate::helpers::message_markers as markers;
 
 use std::cell::RefCell;
 use std::collections::HashSet;

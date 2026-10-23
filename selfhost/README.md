@@ -22,6 +22,29 @@ exact fix for anything missing. Escape hatches: `SATURN_MKFS_EXT4` /
 (explicit passt binary), `SATURN_FORCE_TARBALL=1` (installer skips the AppImage),
 `SATURN_VERSION` / `SATURN_INSTALL_DIR` on the installer.
 
+### Switching UIs
+
+Published tenant images built from the production-UI integration include both
+interfaces; no custom build flags are needed for a normal self-hosted release.
+The current/legacy UI remains the default at the URL printed by `saturn up`.
+Append `?ui-production=1` to open the new UI; remove that parameter and reload
+to return to the current UI. If the URL already has a query, append
+`&ui-production=1` instead. Both interfaces use the same backend and data, not
+separate sandboxes. The new UI initially exposes only its supported actions;
+use the current UI for features not yet mapped there.
+
+Merging source does not change an already-published or locally cached image.
+After a release containing this change is published, existing installations
+can fetch it using the normal update flow (respect any custom image pin):
+
+```sh
+saturn down
+saturn update
+saturn up
+```
+
+This does not change the default UI or opt users into the new interface.
+
 ### Data volume size (`--size`)
 
 Agent state lives on a sparse ext4 image (`~/.saturn/data.img`, 8 GiB by

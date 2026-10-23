@@ -1,4 +1,6 @@
+mod composed;
 mod model;
+mod registry;
 
 use dioxus::prelude::*;
 use model::{EditorFixture, SaveResult};
@@ -44,6 +46,35 @@ mod tests {
 
 #[component]
 pub fn Gallery() -> Element {
+    let mut surface = use_signal(registry::Surface::requested);
+    rsx! {
+        document::Title { "Saturn · UI playground" }
+        document::Stylesheet { href: asset!("/assets/tailwind.css") }
+        document::Stylesheet { href: asset!("/assets/ui-gallery.css") }
+        UiTheme {
+            div { class: "ui-playground-frame",
+                if registry::Surface::available().len() > 1 {
+                    nav { class: "ui-playground-nav", aria_label: "Playground surfaces",
+                        for &item in registry::Surface::available() {
+                            button {
+                                key: "{item.key()}", r#type: "button",
+                                aria_current: if surface() == item { "page" } else { "false" },
+                                onclick: move |_| surface.set(item),
+                                "{item.label()}"
+                            }
+                        }
+                    }
+                }
+                section { class: "ui-playground-stage", "data-ui-surface": surface().key(),
+                    {surface().render()}
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn FoundationPilot() -> Element {
     let mut open = use_signal(|| false);
     let mut category = use_signal(|| "General".to_string());
     let mut editor = use_signal(EditorFixture::default);
@@ -70,9 +101,6 @@ pub fn Gallery() -> Element {
         }
     };
     rsx! {
-        document::Title { "Saturn · UI playground" }
-        document::Stylesheet { href: asset!("/assets/tailwind.css") }
-        document::Stylesheet { href: asset!("/assets/ui-gallery.css") }
         UiTheme {
             main { class: "ui-gallery",
                 div { class: "ui-gallery-main",

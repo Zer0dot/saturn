@@ -1,0 +1,370 @@
+use dioxus::prelude::*;
+
+#[derive(Clone, PartialEq)]
+pub struct ConversationDisplay {
+    pub id: String,
+    pub agent_name: String,
+    pub viewer_id: String,
+    pub entries: Vec<TranscriptEntry>,
+    pub queue: Vec<QueuedMessage>,
+    pub history: HistoryState,
+    pub reconnecting: bool,
+    pub scroll: ScrollState,
+}
+
+#[derive(Clone, PartialEq)]
+pub enum HistoryState {
+    Loading,
+    Ready {
+        has_older: bool,
+        loading_older: bool,
+    },
+    Failed(String),
+}
+
+#[derive(Clone, PartialEq)]
+pub enum ScrollState {
+    Following,
+    Reading { unseen: usize },
+}
+
+#[derive(Clone, PartialEq)]
+pub enum TranscriptEntry {
+    Human(HumanMessage),
+    Assistant {
+        id: String,
+        text: String,
+        streaming: bool,
+    },
+    Activity(ActivityBlock),
+    Request(HumanRequest),
+    FailedSend {
+        id: String,
+        text: String,
+        error: String,
+    },
+}
+
+impl TranscriptEntry {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Human(message) => &message.id,
+            Self::Assistant { id, .. } | Self::FailedSend { id, .. } => id,
+            Self::Activity(block) => &block.id,
+            Self::Request(request) => &request.id,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MessageCopyRequest {
+    pub conversation_id: String,
+    pub message_id: String,
+    pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum MessageCopyPhase {
+    #[default]
+    Ready,
+    Copying,
+    Copied,
+    Failed,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct MessageCopyFeedback {
+    pub request: MessageCopyRequest,
+    pub phase: MessageCopyPhase,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct HumanMessage {
+    pub id: String,
+    pub sender_id: String,
+    pub sender_name: String,
+    pub text: String,
+    pub attachments: Vec<AttachmentDisplay>,
+    pub edit: Option<InlineEdit>,
+    pub can_edit: bool,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct QueuedMessage {
+    pub message: HumanMessage,
+    pub state: QueueState,
+    pub can_send_now: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum QueueState {
+    Queued,
+    Claimed,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct InlineEdit {
+    pub draft: String,
+    pub state: EditState,
+    pub sync: DraftSync,
+}
+
+#[derive(Clone, PartialEq)]
+pub enum EditState {
+    Ready,
+    Saving,
+    Failed(String),
+    RewoundRerunFailed(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum EditMode {
+    Queued,
+    RewindRerun,
+}
+
+impl HumanMessage {
+    pub fn editable_by(&self, viewer_id: &str) -> bool {
+        self.can_edit && self.sender_id == viewer_id
+    }
+
+    pub fn save_intent(&self, mode: EditMode) -> Option<ConversationIntent> {
+        let edit = self.edit.as_ref()?;
+        if edit.state == EditState::Saving {
+            return None;
+        }
+        if edit.draft == self.text {
+            Some(ConversationIntent::CancelEdit(self.id.clone()))
+        } else if edit.draft.trim().is_empty() && self.attachments.is_empty() {
+            None
+        } else {
+            Some(ConversationIntent::SaveEdit {
+                message_id: self.id.clone(),
+                text: edit.draft.clone(),
+                mode,
+            })
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub struct ComposerDisplay {
+    pub id: String,
+    pub text: String,
+    pub attachments: Vec<AttachmentDisplay>,
+    pub phase: ComposerPhase,
+    pub sync: DraftSync,
+    pub agent_working: bool,
+    pub readonly: bool,
+}
+
+impl ComposerDisplay {
+    pub fn can_submit(&self) -> bool {
+        !self.readonly
+            && self.phase == ComposerPhase::Ready
+            && (!self.text.trim().is_empty() || !self.attachments.is_empty())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum ComposerPhase {
+    Ready,
+    WaitingUploads,
+    Submitting,
+}
+
+#[derive(Clone, PartialEq)]
+pub enum DraftSync {
+    Synced,
+    Syncing,
+    Failed(String),
+    LocalUploads,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct AttachmentDisplay {
+    pub id: String,
+    pub name: String,
+    pub detail: String,
+    pub state: AttachmentState,
+    pub image_src: Option<String>,
+}
+
+#[derive(Clone, PartialEq)]
+pub enum AttachmentState {
+    Uploading { percent: u8 },
+    Ready,
+    Failed(String),
+    Unavailable,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct ActivityBlock {
+    pub id: String,
+    pub events: Vec<ActivityEvent>,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct ActivityEvent {
+    pub id: String,
+    /// Fixed on first arrival; status changes belong in the disclosure body.
+    pub arrival_label: String,
+    pub detail: ActivityDetail,
+}
+
+#[derive(Clone, PartialEq)]
+pub enum ActivityDetail {
+    Tool {
+        name: String,
+        status: String,
+        detail: String,
+    },
+    System {
+        origin: String,
+        detail: String,
+    },
+    Ask(AgentAsk),
+}
+
+#[derive(Clone, PartialEq)]
+pub struct AgentAsk {
+    pub asker: String,
+    pub respondent: String,
+    pub question: String,
+    pub answer: Option<String>,
+    pub delivery: AskDelivery,
+    pub presentation: AskPresentation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AskPresentation {
+    ContextQuestion,
+    ContextAnswer,
+    SeparateQuestion { answer_follows: bool },
+    SeparateAnswer,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum AskDelivery {
+    Snapshot,
+    Stateful,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct HumanRequest {
+    pub id: String,
+    pub agent_name: String,
+    pub eligible: bool,
+    pub content: RequestContent,
+    pub state: RequestState,
+}
+
+#[derive(Clone, PartialEq)]
+pub enum RequestContent {
+    Questions(Vec<QuestionDisplay>),
+    /// No credential value can enter this display model.
+    Protected {
+        label: String,
+    },
+}
+
+#[derive(Clone, PartialEq)]
+pub struct QuestionDisplay {
+    pub prompt: String,
+    pub options: Vec<String>,
+    pub draft: String,
+}
+
+#[derive(Clone, PartialEq)]
+pub enum RequestState {
+    Pending,
+    Submitting,
+    Failed(String),
+    Resolved {
+        answered_by: String,
+        answers: Vec<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ConversationIntent {
+    LoadOlder,
+    RetryHistory,
+    JumpLatest,
+    ReadingPositionChanged {
+        conversation_id: String,
+        following: bool,
+    },
+    BeginEdit(String),
+    EditDraft {
+        message_id: String,
+        text: String,
+    },
+    CancelEdit(String),
+    SaveEdit {
+        message_id: String,
+        text: String,
+        mode: EditMode,
+    },
+    RemoveQueued(String),
+    SendNow(String),
+    DismissFailedSend(String),
+    AnswerDraft {
+        request_id: String,
+        question: usize,
+        text: String,
+    },
+    SubmitAnswer(String),
+    OpenProtectedRequest(String),
+    PreviewAttachment(String),
+    DownloadAttachment(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ComposerIntent {
+    Dismiss,
+    DraftChanged(String),
+    Submit,
+    CancelUploadWait,
+    RetryUpload(String),
+    RemoveAttachment(String),
+    PreviewAttachment(String),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum AttachmentSource {
+    Picker,
+    Drop,
+    Paste,
+}
+
+#[derive(Clone)]
+pub enum AttachmentSelection {
+    Files {
+        source: AttachmentSource,
+        files: Vec<dioxus::html::FileData>,
+    },
+    Paste(ClipboardEvent),
+}
+
+pub fn activity_summary(events: &[ActivityEvent]) -> (String, usize) {
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut visible = Vec::new();
+    let mut characters = 0;
+    for event in events {
+        let graphemes: Vec<_> = event.arrival_label.graphemes(true).collect();
+        let length = graphemes.len().min(96);
+        let next = characters + usize::from(!visible.is_empty()) * 2 + length;
+        if visible.len() >= 3 || (!visible.is_empty() && next > 96) {
+            break;
+        }
+        let label = if graphemes.len() > 96 {
+            format!("{}…", graphemes[..95].concat())
+        } else {
+            event.arrival_label.clone()
+        };
+        visible.push(label);
+        characters = next;
+    }
+    (visible.join(", "), events.len() - visible.len())
+}

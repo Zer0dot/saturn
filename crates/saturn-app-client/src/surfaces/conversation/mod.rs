@@ -1,0 +1,14 @@
+//! Controlled conversation views; submission and authority belong to adapters.
+mod focus;
+mod model;
+mod scroll;
+mod views;
+
+pub use model::*;
+pub use views::{ActivityView, AttachmentPreview, Composer, Conversation, RequestView};
+
+#[cfg(feature = "ui-gallery")]
+pub mod preview;
+
+#[cfg(test)]
+mod tests;

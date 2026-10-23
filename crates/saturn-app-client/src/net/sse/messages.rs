@@ -26,7 +26,9 @@ pub(super) fn handle_message_sent(
     } = ctx;
     let inbox_msg = InboxMessage {
         id: id.clone(),
-        sender: None,
+        // Preserve the authenticated sender namespace; a user ID is not an
+        // agent ID and presentation ownership must not guess from labels.
+        sender: Some(inbox_sender(&sender)),
         from_agent: sender.id.clone(),
         msg_type: MessageType::parse(&msg_type),
         urgency,
@@ -154,4 +156,31 @@ pub(super) fn handle_message_deleted(ctx: SseSignals, id: String, agent_id: Stri
     let mut stream = inbox_stream.write();
     stream.push_removed(agent_id.clone(), id);
     stream.invalidate_agent(&agent_id);
+}
+
+fn inbox_sender(sender: &MessageSender) -> InboxMessageSender {
+    InboxMessageSender {
+        kind: sender.kind.clone(),
+        id: sender.id.clone(),
+    }
+}
+
+#[cfg(test)]
+mod typed_sender_tests {
+    use super::*;
+    #[test]
+    fn inbox_sender_preserves_wire_namespace_and_optional_id() {
+        for (kind, id) in [
+            ("user", Some("same-id")),
+            ("agent", Some("same-id")),
+            ("system", None),
+        ] {
+            let sender = inbox_sender(&MessageSender {
+                kind: kind.into(),
+                id: id.map(str::to_string),
+            });
+            assert_eq!(sender.kind, kind);
+            assert_eq!(sender.id.as_deref(), id);
+        }
+    }
 }

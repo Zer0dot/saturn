@@ -1,0 +1,476 @@
+//! Production conversation adapter inside the existing authenticated App tree.
+mod actions;
+mod answers;
+mod asks;
+mod clipboard;
+mod dispatch;
+mod flow;
+mod history;
+mod projection;
+mod queue;
+mod timeline;
+// Shared pure marker resolver; neither caller mounts the other's controller.
+use crate::helpers::message_markers as markers;
+
+use super::contract::ConversationAdapter;
+use crate::models::{
+    AgentStatus, AskUserState, CurrentUserState, DraftsState, GraphState, ModelsState,
+    PendingSendsState, ProviderKeysState, StreamingState, UiState, UploadStatus,
+};
+use actions::{Actions, UploadFiles};
+use answers::{AnswerState, Answers, AnswersProps, SecureForm};
+use asks::{AskForm, AsksProps};
+use dioxus::prelude::*;
+use flow::{Flow, Operation};
+use saturn_app_client::surfaces::conversation::*;
+use saturn_app_client::surfaces::shell::{AgentAction, ShellIntent, StartOperation, StartPhase};
+use saturn_app_client::ui::ActionButton;
+use std::collections::HashMap;
+
+pub(super) fn use_conversation() -> ConversationAdapter {
+    let mut flow = use_signal(Flow::default);
+    let mut ui = use_context::<Signal<UiState>>();
+    let mut drafts = use_context::<Signal<DraftsState>>();
+    let graph = use_context::<Signal<GraphState>>();
+    let user = use_context::<Signal<CurrentUserState>>();
+    let pending = use_context::<Signal<PendingSendsState>>();
+    let mut uploads = use_signal(UploadFiles::new);
+    let provider_keys = use_context::<Signal<ProviderKeysState>>();
+    let models = use_context::<Signal<ModelsState>>();
+    let pending_ids = use_signal(HashMap::<String, u64>::new);
+    let mut pending_questions = use_context::<Signal<AskUserState>>();
+    let mut answer_state = use_signal(AnswerState::default);
+    let mut placement_notice = use_signal(|| false);
+    let mut preview = use_signal(|| None::<AttachmentDisplay>);
+    let streaming = use_context::<Signal<StreamingState>>();
+    let mut clipboard = use_signal(clipboard::Clipboard::default);
+    let identity = user.read().user.as_ref().map(|user| user.id.clone());
+    // Synchronous admission closes the render→effect window for action callbacks.
+    if flow.peek().session.user != identity || flow.peek().new_key.is_empty() {
+        let previous = flow.peek().session.user.clone();
+        flow.write().sync_user(identity);
+        answer_state.set(AnswerState::default());
+        preview.set(None);
+        placement_notice.set(false);
+        clipboard.write().reset();
+        if previous.is_some() {
+            let removed: Vec<_> = drafts
+                .peek()
+                .chat
+                .values()
+                .flat_map(|draft| draft.files.clone())
+                .collect();
+            actions::revoke(&removed);
+            drafts.set(DraftsState::default());
+            uploads.write().clear();
+            ui.write().selected_node = None;
+        }
+    }
+    let actions = Actions {
+        flow,
+        drafts,
+        ui,
+        graph,
+        user,
+        pending,
+        uploads,
+        pending_ids,
+        provider_keys,
+        models,
+    };
+    let answers = Answers {
+        state: answer_state,
+        pending: pending_questions,
+        actions,
+    };
+    let mut asks = asks::use_asks(actions);
+    let history = history::use_history(actions);
+    let shell_answers = answers;
+    let on_shell_intent = use_callback(move |intent: ShellIntent| match intent {
+        ShellIntent::NewChat => {
+            placement_notice.set(false);
+            ui.write().selected_node = None;
+            focus_composer();
+        }
+        ShellIntent::CreateAgent => {
+            // C/+ is deferred canvas placement, NOT the New chat orchestration.
+            // Preserve selection/draft and truthfully expose the absent root seam.
+            placement_notice.set(true);
+        }
+        ShellIntent::SelectAgent(id) => {
+            if graph.peek().nodes.contains_key(&id) {
+                ui.write().selected_node = Some(id);
+            }
+        }
+        ShellIntent::OpenRequest {
+            agent_id,
+            request_id,
+        } => {
+            if let Some(question) = shell_answers
+                .questions()
+                .iter()
+                .find(|question| {
+                    question.agent_id == agent_id && question.callback_id == request_id
+                })
+                .cloned()
+            {
+                ui.write().selected_node = Some(agent_id);
+                pending_questions.write().deferred.remove(&request_id);
+                if projection::protected(&question) {
+                    shell_answers.open_secure(request_id);
+                } else {
+                    focus_request(&request_id);
+                }
+            }
+        }
+        ShellIntent::AgentAction {
+            agent_id,
+            action: AgentAction::Ask,
+        } if graph
+            .peek()
+            .nodes
+            .get(&agent_id)
+            .is_some_and(|node| !node.id.starts_with("local-") && !node.is_ephemeral()) =>
+        {
+            ui.write().selected_node = Some(agent_id.clone());
+            asks.state.write().target = Some(agent_id);
+            asks.state.write().error = None;
+        }
+        _ => {}
+    });
+    let mut owner = actions;
+    let conv_answers = answers;
+    let mut conv_history = history.clone();
+    let on_conversation = use_callback(move |intent: ConversationIntent| {
+        match intent {
+            ConversationIntent::LoadOlder => conv_history.clone().older(),
+            ConversationIntent::RetryHistory => {
+                conv_history.retry += 1;
+            }
+            ConversationIntent::JumpLatest => {
+                let id = conv_history.view.peek().id.clone();
+                conv_history.view.write().following.insert(id, true);
+                conv_history.view.write().unseen = 0;
+            }
+            ConversationIntent::ReadingPositionChanged {
+                conversation_id,
+                following,
+            } => {
+                let id = conv_history.view.peek().id.clone();
+                if conversation_id == format!("production-history-{id}") {
+                    conv_history.view.write().following.insert(id, following);
+                    if following {
+                        conv_history.view.write().unseen = 0;
+                    }
+                }
+            }
+            ConversationIntent::RemoveQueued(id) => conv_history.clone().remove_queued(id),
+            ConversationIntent::DismissFailedSend(id) => {
+                if let Some(id) = id
+                    .strip_prefix("pending-")
+                    .and_then(|id| id.parse::<u64>().ok())
+                {
+                    owner.pending.write().dismiss(id);
+                }
+            }
+            ConversationIntent::AnswerDraft {
+                request_id,
+                question,
+                text,
+            } => conv_answers.change(request_id, question, text),
+            ConversationIntent::SubmitAnswer(id) => {
+                conv_answers.submit(id, None);
+            }
+            ConversationIntent::OpenProtectedRequest(id) => {
+                asks.state.write().target = None;
+                preview.set(None);
+                conv_answers.open_secure(id);
+            }
+            ConversationIntent::PreviewAttachment(id) => {
+                preview.set(find_attachment(&conv_history, &id));
+            }
+            ConversationIntent::DownloadAttachment(id) => {
+                if let Some(path) = id.strip_prefix("file:") {
+                    open_file(path);
+                }
+            }
+            // Unsupported queue editing/send-now and destructive history rewrite are
+            // never exposed. An injected intent has no effect.
+            _ => {}
+        }
+    });
+    let composer_actions = actions;
+    let composer_key = actions.key();
+    let on_composer = use_callback(move |intent: ComposerIntent| {
+        let key = composer_actions.key();
+        if key != composer_key {
+            return;
+        }
+        match intent {
+            ComposerIntent::DraftChanged(text) if !flow.peek().busy(&key) => {
+                drafts.write().set_chat_text(&key, text);
+            }
+            ComposerIntent::Submit => composer_actions.submit(key),
+            ComposerIntent::CancelUploadWait => {
+                flow.write().waiting.remove(&key);
+            }
+            ComposerIntent::Dismiss => {
+                ui.write().selected_node = None;
+            }
+            ComposerIntent::RemoveAttachment(id) => {
+                if let Some(local) = local_id(&id) {
+                    composer_actions.remove_upload(&key, local);
+                }
+            }
+            ComposerIntent::RetryUpload(id) => {
+                if let Some(local) = local_id(&id) {
+                    composer_actions.retry_upload(key, local);
+                }
+            }
+            ComposerIntent::PreviewAttachment(id) => {
+                preview.set(
+                    drafts
+                        .peek()
+                        .chat
+                        .get(&key)
+                        .and_then(|draft| {
+                            draft
+                                .files
+                                .iter()
+                                .find(|file| Some(file.local_id) == local_id(&id))
+                        })
+                        .map(actions::draft_attachment),
+                );
+            }
+            _ => {}
+        }
+    });
+    let attachment_actions = actions;
+    let attachment_key = actions.key();
+    let on_attachments = use_callback(move |selection: AttachmentSelection| {
+        let key = attachment_actions.key();
+        if key != attachment_key {
+            return;
+        }
+        match selection {
+            AttachmentSelection::Files { files, .. } => {
+                for file in files {
+                    if let Some(file) = file.inner().downcast_ref::<web_sys::File>() {
+                        attachment_actions.upload(key.clone(), file.clone());
+                    }
+                }
+            }
+            AttachmentSelection::Paste(event) => {
+                #[cfg(target_arch = "wasm32")]
+                if let Some(files) = event
+                    .downcast::<web_sys::ClipboardEvent>()
+                    .and_then(|event| event.clipboard_data())
+                    .and_then(|data| data.files())
+                {
+                    if files.length() > 0 {
+                        event.prevent_default();
+                        for index in 0..files.length() {
+                            if let Some(file) = files.get(index) {
+                                attachment_actions.upload(key.clone(), file);
+                            }
+                        }
+                    }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                let _ = event;
+            }
+        }
+    });
+    // A cancelled wait does not cancel uploads. The captured owner's draft, not
+    // the newly selected agent, is submitted after all uploads settle.
+    use_effect(move || {
+        let waiting = flow.read().waiting.clone();
+        let snapshot = drafts.read();
+        let ready: Vec<_> = waiting
+            .into_iter()
+            .filter(|key| {
+                snapshot.chat.get(key).is_none_or(|draft| {
+                    !draft
+                        .files
+                        .iter()
+                        .any(|file| file.status == UploadStatus::Uploading)
+                })
+            })
+            .collect();
+        drop(snapshot);
+        for key in ready {
+            flow.write().waiting.remove(&key);
+            actions.submit(key);
+        }
+    });
+    let key = actions.key();
+    let selected = ui.read().selected_node.clone();
+    let draft = drafts.read().chat.get(&key).cloned().unwrap_or_default();
+    let operation = flow
+        .read()
+        .operations
+        .get(&key)
+        .copied()
+        .unwrap_or_default();
+    let busy = flow.read().busy(&key);
+    let waiting = flow.read().waiting.contains(&key);
+    let agent_working = graph.read().nodes.get(&key).is_some_and(|node| {
+        matches!(
+            node.status,
+            AgentStatus::Executing | AgentStatus::Reconnecting
+        )
+    });
+    let readonly = selected.as_ref().is_some_and(|id| {
+        graph.read().nodes.get(id).is_none_or(|node| {
+            matches!(node.status, AgentStatus::Terminated) || node.id.starts_with("local-")
+        })
+    });
+    let display = ComposerDisplay {
+        id: "production-composer".into(),
+        text: draft.text,
+        attachments: draft.files.iter().map(actions::draft_attachment).collect(),
+        phase: if busy {
+            ComposerPhase::Submitting
+        } else if waiting {
+            ComposerPhase::WaitingUploads
+        } else {
+            ComposerPhase::Ready
+        },
+        sync: if draft
+            .files
+            .iter()
+            .any(|file| file.status == UploadStatus::Uploading)
+        {
+            DraftSync::LocalUploads
+        } else {
+            DraftSync::Synced
+        },
+        agent_working,
+        readonly,
+    };
+    let ask_entries = selected
+        .as_ref()
+        .map(|id| asks.entries(id))
+        .unwrap_or_default();
+    let mut conversation = history::display(&history, streaming, ask_entries);
+    if let Some(id) = &selected {
+        conversation.entries.extend(answers.entries(id));
+    }
+    let needs_you = projection::needs_you(&answers.questions());
+    let secure = answer_state.read().secure.clone().and_then(|id| {
+        answers
+            .questions()
+            .into_iter()
+            .find(|question| question.callback_id == id && projection::protected(question))
+    });
+    let ask_target = asks.state.read().target.clone();
+    let error = flow.read().errors.get(&key).cloned();
+    let inbox_error = history.view.read().inbox_error.clone();
+    let removing = !history.view.read().removing.is_empty();
+    let asks_error = asks.state.read().history_error.clone();
+    let preview_display = preview.read().clone();
+    let ask_more = selected.as_ref().is_some_and(|id| {
+        asks.asked
+            .read()
+            .pages
+            .get(id)
+            .is_some_and(|page| page.has_more)
+    });
+    let copy_feedback = clipboard.read().feedback.clone();
+    let on_copy = use_callback(move |request| clipboard::copy(clipboard, request));
+    let session_revision = flow.read().session.revision;
+    let mut retry_history = history.clone();
+    ConversationAdapter {
+        history: rsx! { Conversation { display: conversation, fill_parent: true, on_intent: on_conversation, copy_feedback, on_copy } },
+        composer: rsx! {
+            if placement_notice() {
+                p { role: "status", "Canvas agent placement is not available in this opt-in shell yet. No agent was created. Use the legacy canvas to place an agent; New chat is separate." }
+                ActionButton { label: "Dismiss placement notice", onclick: move |_| placement_notice.set(false) }
+            }
+            if let Some(error) = error { p { class: "cv-muted", role: "alert", "{error}" } }
+            if removing { p { role: "status", "Removing queued message…" } }
+            if let Some(error) = inbox_error {
+                p { role: "alert", "{error}" }
+                ActionButton { label: "Refresh queue", onclick: move |_| { retry_history.retry += 1; } }
+            }
+            if let Some(error) = asks_error {
+                p { role: "alert", "{error}" }
+                ActionButton { label: "Retry loading asks", onclick: move |_| asks.retry += 1 }
+            }
+            if ask_more {
+                ActionButton { label: "Load older asks", busy: asks.state.read().loading,
+                    onclick: move |_| { if let Some(id) = ui.peek().selected_node.clone() { asks.load_older(id); } } }
+            }
+            Composer { display, on_intent: on_composer, on_attachments }
+        },
+        overlays: rsx! {
+            if let Some(question) = secure { SecureForm { key: "{session_revision}-{question.callback_id}", question, answers: AnswersProps(answers) } }
+            if let Some(target) = ask_target { AskForm { key: "{session_revision}-{target}", target, asks: AsksProps(asks) } }
+            if let Some(attachment) = preview_display { AttachmentPreview { id: "production-file-preview", attachment, on_close: move |_| preview.set(None) } }
+        },
+        phase: if selected.is_none() {
+            StartPhase::Start
+        } else if busy {
+            StartPhase::Transitioning
+        } else {
+            StartPhase::Chat
+        },
+        operation: match operation {
+            Operation::Ready => StartOperation::Ready,
+            Operation::Creating => StartOperation::Creating,
+            Operation::CreateFailed => StartOperation::CreateFailed,
+            Operation::Sending => StartOperation::Sending,
+            Operation::SendFailed => StartOperation::SendFailed,
+        },
+        needs_you,
+        on_shell_intent,
+    }
+}
+
+fn local_id(id: &str) -> Option<usize> {
+    id.strip_prefix("draft-")?.parse().ok()
+}
+fn find_attachment(history: &history::History, id: &str) -> Option<AttachmentDisplay> {
+    let path = id.strip_prefix("file:")?;
+    history
+        .files
+        .peek()
+        .files
+        .iter()
+        .find(|file| file.filename == path)
+        .map(|file| projection::uploaded_attachment(&file.filename, &file.mime_type))
+}
+fn open_file(path: &str) {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(window) = web_sys::window() {
+        let _ = window.open_with_url_and_target(&crate::helpers::files::upload_url(path), "_blank");
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = path;
+}
+fn focus_composer() {
+    focus_request("production-composer-text");
+}
+fn focus_request(id: &str) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::{closure::Closure, JsCast};
+        let id = id.to_owned();
+        let callback = Closure::once(move || {
+            if let Some(element) = web_sys::window()
+                .and_then(|window| window.document())
+                .and_then(|document| document.get_element_by_id(&id))
+                .and_then(|element| element.dyn_into::<web_sys::HtmlElement>().ok())
+            {
+                element.scroll_into_view_with_bool(false);
+                let _ = element.focus();
+            }
+        });
+        if let Some(window) = web_sys::window() {
+            let _ = window.request_animation_frame(callback.as_ref().unchecked_ref());
+        }
+        callback.forget();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = id;
+}

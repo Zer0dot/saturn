@@ -60,7 +60,7 @@ pub fn StagedTextEditor(
                 div { class: "ui-actions",
                     ActionButton {
                         label: "Reset",
-                        disabled: !dirty || blocked,
+                        disabled: (!dirty && state != EditorState::Conflict) || blocked,
                         onclick: move |_| on_reset.call(()),
                     }
                     ActionButton {

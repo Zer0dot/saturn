@@ -562,5 +562,71 @@ if sys.argv[1] in ('--version', '--launcher-version'): print('saturn-selfhost ca
             self.assertIn('SATURN_ISOLATION_PROBE=PASS', (Path(temp) / 'evidence/guest.log').read_text())
 
 
+class ProbeTiming(unittest.TestCase):
+    def embedded_apt_calls(self):
+        tree = ast.parse((ROOT / 'docker/tests/isolation_probe.py').read_text())
+        code = next(node.args[1].value for node in ast.walk(tree)
+                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                    and node.func.id == 'worker')
+        calls = [node for node in ast.walk(ast.parse(code))
+                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                 and isinstance(node.func.value, ast.Name) and node.func.value.id == 'subprocess'
+                 and node.func.attr == 'run' and node.args and isinstance(node.args[0], ast.List)
+                 and isinstance(node.args[0].elts[0], ast.Constant)
+                 and node.args[0].elts[0].value == 'apt-get']
+        self.assertEqual(len(calls), 3)
+        return calls
+
+    def invoke_embedded_call(self, call, runner):
+        command = ast.Module(body=[ast.Expr(value=call)], type_ignores=[])
+        exec(compile(ast.fix_missing_locations(command), '<actual APT probe>', 'exec'),
+             {'subprocess': SimpleNamespace(run=runner),
+              'package_timeout': probe.PACKAGE_COMMAND_TIMEOUT_SECS})
+
+    def test_real_apt_commands_keep_mandatory_success_and_bounded_timeout(self):
+        runner = mock.Mock()
+        for call in self.embedded_apt_calls():
+            self.invoke_embedded_call(call, runner)
+        self.assertEqual([call.args[0] for call in runner.call_args_list], [
+            ['apt-get', 'update', '-qq'],
+            ['apt-get', '-o', 'APT::Update::Pre-Invoke::=touch /tmp/package-hook-probe', 'update', '-qq'],
+            ['apt-get', 'install', '-y', '--no-install-recommends', 'sl'],
+        ])
+        for call in runner.call_args_list:
+            self.assertEqual(call.kwargs, {'check': True, 'timeout': 180})
+
+    def test_real_apt_failures_and_timeouts_still_fail_the_probe(self):
+        for call in self.embedded_apt_calls():
+            for error in (subprocess.CalledProcessError(100, ['apt-get']),
+                          subprocess.TimeoutExpired(['apt-get'], 180)):
+                with self.subTest(error=type(error).__name__), self.assertRaises(type(error)):
+                    self.invoke_embedded_call(call, mock.Mock(side_effect=error))
+
+    def test_outer_worker_and_sentinel_outlive_all_command_budgets(self):
+        self.assertEqual(probe.WORKER_PROBE_TIMEOUT_SECS,
+                         3 * probe.PACKAGE_COMMAND_TIMEOUT_SECS + 60)
+        result = subprocess.CompletedProcess([], 0, 'probe output', '')
+        with mock.patch.object(probe.subprocess, 'run', return_value=result) as run:
+            self.assertEqual(probe.worker({'pid': 123}, 'print("probe")'), 'probe output')
+        self.assertEqual(run.call_args.kwargs['timeout'], probe.WORKER_PROBE_TIMEOUT_SECS)
+        tree = ast.parse(inspect.getsource(probe.main))
+        sentinel = next(node for node in ast.walk(tree) if isinstance(node, ast.Call)
+                        and isinstance(node.func, ast.Attribute) and node.func.attr == 'Popen')
+        argv = eval(compile(ast.Expression(sentinel.args[0]), '<actual sentinel argv>', 'eval'),
+                    vars(probe))
+        self.assertEqual(argv, ['/usr/bin/sleep', str(probe.CORE_SENTINEL_LIFETIME_SECS)])
+        self.assertGreater(probe.CORE_SENTINEL_LIFETIME_SECS, probe.WORKER_PROBE_TIMEOUT_SECS)
+        workflow = (ROOT / '.github/workflows/ci.yml').read_text().split('  isolation-startup:', 1)[1]
+        minutes = int(next(line.split(':', 1)[1].strip() for line in workflow.splitlines()
+                           if 'timeout-minutes:' in line))
+        self.assertGreaterEqual(minutes * 60, probe.WORKER_PROBE_TIMEOUT_SECS + 300)
+
+    def test_outer_worker_timeout_is_not_suppressed(self):
+        error = subprocess.TimeoutExpired(['nsenter'], probe.WORKER_PROBE_TIMEOUT_SECS)
+        with mock.patch.object(probe.subprocess, 'run', side_effect=error):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                probe.worker({'pid': 123}, 'print("probe")')
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
