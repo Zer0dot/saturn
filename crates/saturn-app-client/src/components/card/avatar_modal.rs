@@ -18,7 +18,7 @@ use crate::helpers::dom::{add_listener, ListenerHandle};
 use crate::helpers::errors::report_api_error;
 use crate::helpers::files::upload_url;
 use crate::helpers::hooks::{call_if_mounted, use_mounted};
-use crate::models::{AvatarModalState, GraphState, ToastState};
+use crate::models::{AvatarModalState, AvatarWriteGuard, GraphState, ToastState};
 use crate::net::api;
 
 /// Viewport side (CSS px); the cutout circle is centered in it.
@@ -36,10 +36,18 @@ pub fn AvatarModalHost() -> Element {
         return rsx! {};
     };
 
+    let guard = state.read().write_guard.clone();
+    let identity = guard.as_ref().map(|guard| guard.identity).unwrap_or(0);
+    let close_guard = guard.clone();
     rsx! {
         AvatarModal {
-            agent_id,
-            on_close: move |_| state.write().agent_id = None,
+            key: "{identity}", agent_id, guard,
+            on_close: move |_| {
+                if guard_check(&close_guard).is_ok() {
+                    let mut value=state.write();
+                    if value.write_guard==close_guard { value.agent_id=None;value.write_guard=None; }
+                }
+            },
         }
     }
 }
@@ -53,7 +61,11 @@ enum AvatarSource {
 }
 
 #[component]
-pub fn AvatarModal(agent_id: String, on_close: EventHandler<()>) -> Element {
+pub fn AvatarModal(
+    agent_id: String,
+    on_close: EventHandler<()>,
+    #[props(default)] guard: Option<AvatarWriteGuard>,
+) -> Element {
     let mut graph = use_context::<Signal<GraphState>>();
     let mut toasts = use_context::<Signal<ToastState>>();
 
@@ -237,6 +249,7 @@ pub fn AvatarModal(agent_id: String, on_close: EventHandler<()>) -> Element {
     let save_img_id = img_id.clone();
     let save_canvas_id = canvas_id.clone();
     let mounted_remove = mounted.clone();
+    let save_guard = guard.clone();
     let on_save = move |_| {
         if *saving.peek() {
             return;
@@ -250,14 +263,32 @@ pub fn AvatarModal(agent_id: String, on_close: EventHandler<()>) -> Element {
         let (ox, oy) = *offset.peek();
         let z = *zoom.peek();
         let (cx, cy, side) = crop_rect(ox, oy, w, h, RADIUS, z);
+        if guard_check(&save_guard).is_err() {
+            return;
+        }
         saving.set(true);
+        if let Some(guard) = &save_guard {
+            if guard.mounted.get() {
+                guard.pending.call(true);
+            }
+        }
+        let guard = save_guard.clone();
 
         let id = save_agent_id.clone();
         let img_id = save_img_id.clone();
         let canvas_id = save_canvas_id.clone();
         let mounted = mounted.clone();
         wasm_bindgen_futures::spawn_local(async move {
-            let result = bake_and_save(&id, &img_id, &canvas_id, src, (cx, cy, side), z).await;
+            let result =
+                bake_and_save(&id, &img_id, &canvas_id, src, (cx, cy, side), z, &guard).await;
+            if let Some(guard) = &guard {
+                if guard.mounted.get() {
+                    guard.pending.call(false);
+                }
+            }
+            if guard_check(&guard).is_err() {
+                return;
+            }
             match result {
                 Ok(cropped_path) => {
                     // Context signal (app-lifetime): plain write, no unmount risk.
@@ -277,15 +308,43 @@ pub fn AvatarModal(agent_id: String, on_close: EventHandler<()>) -> Element {
     };
 
     let remove_agent_id = agent_id.clone();
+    let remove_guard = guard.clone();
     let on_remove = move |_| {
         if *saving.peek() {
             return;
         }
+        if guard_check(&remove_guard).is_err() {
+            return;
+        }
         saving.set(true);
+        if let Some(guard) = &remove_guard {
+            if guard.mounted.get() {
+                guard.pending.call(true);
+            }
+        }
+        let guard = remove_guard.clone();
         let id = remove_agent_id.clone();
         let mounted = mounted_remove.clone();
         wasm_bindgen_futures::spawn_local(async move {
-            match api::update_agent_avatar(&id, None, None, None).await {
+            if guard_check(&guard).is_err() {
+                if let Some(guard) = &guard {
+                    if guard.mounted.get() {
+                        guard.pending.call(false);
+                    }
+                }
+                return;
+            }
+            let result =
+                guarded_request(&guard, || api::update_agent_avatar(&id, None, None, None)).await;
+            if let Some(guard) = &guard {
+                if guard.mounted.get() {
+                    guard.pending.call(false);
+                }
+            }
+            if guard_check(&guard).is_err() {
+                return;
+            }
+            match result {
                 Ok(_) => {
                     if let Some(node) = graph.write().nodes.get_mut(&id) {
                         node.avatar_path = None;
@@ -331,12 +390,18 @@ pub fn AvatarModal(agent_id: String, on_close: EventHandler<()>) -> Element {
     let hole = RADIUS * 2.0;
     let hole_off = VIEW / 2.0 - RADIUS;
 
-    rsx! {
-        ModalBackdrop {
-            on_close: move |_| on_close.call(()),
+    let guarded = guard.is_some();
+    let request_close = Callback::new(move |_: ()| {
+        if !guarded || !*saving.peek() {
+            on_close.call(());
+        }
+    });
+    let crop = rsx! {
             div {
+                id: "avatar-editor-{agent_id}",
                 class: "relative shadow-2xl flex flex-col",
                 style: "background-color: rgba(20,26,36,0.92); backdrop-filter: blur(8px); border: 1px solid rgba(212,168,87,0.55); border-radius: 2px;",
+                if !guarded {
                 div {
                     class: "flex items-center justify-between px-4 py-3 border-b border-gray-700",
                     h3 {
@@ -346,9 +411,10 @@ pub fn AvatarModal(agent_id: String, on_close: EventHandler<()>) -> Element {
                     }
                     button {
                         class: "text-mute hover:text-cream text-lg leading-none",
-                        onclick: move |_| on_close.call(()),
+                        onclick: move |_| request_close.call(()),
                         "\u{00d7}"
                     }
+                }
                 }
 
                 div {
@@ -456,7 +522,7 @@ pub fn AvatarModal(agent_id: String, on_close: EventHandler<()>) -> Element {
                         button {
                             class: "font-mono text-[10px] font-bold px-2 py-1 border border-gray-700 text-mute hover:text-cream transition-colors",
                             style: "letter-spacing: 0.18em; border-radius: 2px;",
-                            onclick: move |_| on_close.call(()),
+                            onclick: move |_| request_close.call(()),
                             "CANCEL"
                         }
                         button {
@@ -483,7 +549,27 @@ pub fn AvatarModal(agent_id: String, on_close: EventHandler<()>) -> Element {
                     style: "display: none;",
                 }
             }
+    };
+    rsx! {AvatarPresentation {agent_id, guarded, on_close:move |_|request_close.call(()), {crop}}}
+}
+
+#[component]
+fn AvatarPresentation(
+    agent_id: String,
+    guarded: bool,
+    on_close: EventHandler<()>,
+    children: Element,
+) -> Element {
+    if guarded {
+        rsx! {
+            saturn_app_client::ui::DialogFrame {
+                id:format!("avatar-modal-{agent_id}"), title:"Profile picture",
+                class:"production-avatar-dialog", on_close,
+                {children}
+            }
         }
+    } else {
+        rsx! {ModalBackdrop {on_close, {children}}}
     }
 }
 
@@ -496,7 +582,9 @@ async fn bake_and_save(
     src: AvatarSource,
     (cx, cy, side): (f64, f64, f64),
     zoom: f64,
+    guard: &Option<AvatarWriteGuard>,
 ) -> Result<String, String> {
+    guard_check(guard)?;
     let document = web_sys::window()
         .and_then(|w| w.document())
         .ok_or("no document")?;
@@ -538,20 +626,161 @@ async fn bake_and_save(
         .and_then(|v| v.dyn_into().ok())
         .ok_or("avatar encode failed")?;
 
-    let cropped_path = api::upload_blob(&blob, "avatar.png").await?.path;
+    guard_check(guard)?;
+    let cropped_path = guarded_request(guard, || api::upload_blob(&blob, "avatar.png"))
+        .await?
+        .path;
     let source_path = match src {
         AvatarSource::Server(p) => p,
         // Content-addressed server side: re-uploading an unchanged file is a
         // no-write that returns the same path.
-        AvatarSource::Local(file) => api::upload_file(&file).await?.path,
+        AvatarSource::Local(file) => {
+            guard_check(guard)?;
+            guarded_request(guard, || api::upload_file(&file))
+                .await?
+                .path
+        }
     };
     let transform = api::AvatarTransform { x: cx, y: cy, zoom };
-    api::update_agent_avatar(
-        agent_id,
-        Some(&cropped_path),
-        Some(&source_path),
-        Some(&transform),
-    )
+    guard_check(guard)?;
+    guarded_request(guard, || {
+        api::update_agent_avatar(
+            agent_id,
+            Some(&cropped_path),
+            Some(&source_path),
+            Some(&transform),
+        )
+    })
     .await?;
     Ok(cropped_path)
+}
+
+fn guard_check(guard: &Option<AvatarWriteGuard>) -> Result<(), String> {
+    if guard
+        .as_ref()
+        .is_none_or(|guard| guard.mounted.get() && guard.valid.call(()))
+    {
+        Ok(())
+    } else {
+        Err("Avatar target is no longer current; no further request sent".into())
+    }
+}
+
+async fn guarded_request<T, F, Fut>(
+    guard: &Option<AvatarWriteGuard>,
+    request: F,
+) -> Result<T, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    guard_check(guard)?;
+    request().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::FutureExt;
+    use std::cell::Cell;
+
+    #[test]
+    fn guarded_request_rechecks_first_poll_between_stages_and_reopened_modal_identity() {
+        fn root() -> Element {
+            let current = Rc::new(Cell::new(1u64));
+            let calls = Rc::new(Cell::new(0));
+            let owner = current.clone();
+            let guard = Some(AvatarWriteGuard {
+                identity: 1,
+                mounted: crate::helpers::hooks::use_mounted(),
+                valid: Callback::new(move |_| owner.get() == 1),
+                pending: Callback::new(|_| {}),
+            });
+            let dispatched = calls.clone();
+            let request = guarded_request(&guard, move || {
+                dispatched.set(dispatched.get() + 1);
+                async { Ok(()) }
+            });
+            current.set(2);
+            assert!(request.now_or_never().unwrap().is_err());
+            assert_eq!(calls.get(), 0);
+            current.set(1);
+            let dispatched = calls.clone();
+            let request = guarded_request(&guard, move || {
+                dispatched.set(dispatched.get() + 1);
+                async { Ok(()) }
+            });
+            assert!(request.now_or_never().unwrap().is_ok());
+            assert_eq!(calls.get(), 1);
+            current.set(2);
+            let dispatched = calls.clone();
+            let request = guarded_request(&guard, move || {
+                dispatched.set(dispatched.get() + 1);
+                async { Ok(()) }
+            });
+            assert!(request.now_or_never().unwrap().is_err());
+            assert_eq!(calls.get(), 1);
+            assert!(guard_check(&guard).is_err());
+            assert!(guard_check(&None).is_ok());
+            rsx! {}
+        }
+        VirtualDom::new(root).rebuild_in_place();
+    }
+    #[test]
+    fn dropped_production_owner_never_calls_released_guard_callback() {
+        fn owner(output: Rc<RefCell<Option<AvatarWriteGuard>>>) -> Element {
+            *output.borrow_mut() = Some(AvatarWriteGuard {
+                identity: 7,
+                mounted: crate::helpers::hooks::use_mounted(),
+                valid: Callback::new(|_| true),
+                pending: Callback::new(|_| {}),
+            });
+            rsx! {}
+        }
+        let output = Rc::new(RefCell::new(None));
+        let mut dom = VirtualDom::new_with_props(owner, output.clone());
+        dom.rebuild_in_place();
+        let guard = output.borrow().clone();
+        assert!(guard_check(&guard).is_ok());
+        drop(dom);
+        assert!(!guard.as_ref().unwrap().mounted.get());
+        assert!(guard_check(&guard).is_err());
+        let calls = Cell::new(0);
+        let result = guarded_request(&guard, || {
+            calls.set(calls.get() + 1);
+            async { Ok(()) }
+        })
+        .now_or_never()
+        .unwrap();
+        assert!(result.is_err());
+        assert_eq!(calls.get(), 0);
+    }
+    #[test]
+    fn production_avatar_uses_native_modal_presentation_without_changing_legacy_backdrop() {
+        fn production() -> Element {
+            rsx! {
+                AvatarPresentation { agent_id:"agent", guarded:true, on_close:move |_|{},
+                    div {id:"test-crop", "Existing crop"}
+                }
+            }
+        }
+        fn legacy() -> Element {
+            rsx! {
+                AvatarPresentation { agent_id:"agent", guarded:false, on_close:move |_|{},
+                    div {id:"test-crop", "Existing crop"}
+                }
+            }
+        }
+        let mut dom = VirtualDom::new(production);
+        dom.rebuild_in_place();
+        let guarded = dioxus_ssr::render(&dom);
+        assert!(guarded.contains("<dialog"));
+        assert!(guarded.contains("id=\"avatar-modal-agent\""));
+        assert!(guarded.contains("id=\"test-crop\""));
+        let mut dom = VirtualDom::new(legacy);
+        dom.rebuild_in_place();
+        let legacy = dioxus_ssr::render(&dom);
+        assert!(!legacy.contains("<dialog"));
+        assert!(legacy.contains("id=\"test-crop\""));
+    }
 }

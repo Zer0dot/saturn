@@ -40,6 +40,7 @@ pub enum IntegrationScope {
 pub enum HttpAuthKind {
     None,
     Bearer,
+    Bot,
     ApiKey,
     Basic,
     /// Credential substituted into the URL via `{{$credential}}` (e.g. a
@@ -210,4 +211,23 @@ pub struct IntegrationSummary {
     pub created_by_agent: Option<String>,
     pub created_at: i64,
     pub status: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn actual_tool_created_bot_http_detail_decodes_without_auth_downgrade() {
+        let config: IntegrationConfig = serde_json::from_value(serde_json::json!({
+            "kind":"http", "url":"https://example.com", "method":"POST", "headers":{},
+            "body_schema":{}, "auth_kind":"bot", "credential_status":"set", "tool_name":"send_message",
+            "tool_description":"Sends a message", "response_mode":"inline", "max_response_bytes":1048576
+        })).unwrap();
+        let IntegrationConfig::Http(http) = config else {
+            panic!("HTTP config expected")
+        };
+        assert_eq!(http.auth_kind, HttpAuthKind::Bot);
+        assert_eq!(http.credential_status, CredentialStatus::Set);
+    }
 }

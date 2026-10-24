@@ -231,6 +231,7 @@ mod tests {
 
     fn row(seq: i64) -> HistoryEntry {
         HistoryEntry {
+            msg_type: None,
             message_id: None,
             role: "assistant".into(),
             content: Value::String(seq.to_string()),

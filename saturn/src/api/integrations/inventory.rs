@@ -1,0 +1,130 @@
+//! Canvas inventory is metadata, not a config/credential/test-output dump.
+use super::derive_status;
+use crate::api::{db_error, AppState};
+use crate::db;
+use axum::{
+    extract::State,
+    response::{IntoResponse, Response},
+    Json,
+};
+use serde::Serialize;
+
+#[derive(Serialize)]
+struct InventoryEntry {
+    id: String,
+    kind: String,
+    name: String,
+    scope: String,
+    created_by_kind: String,
+    created_by_id: String,
+    created_at: i64,
+    agents: Vec<String>,
+    status: String,
+    /// Only explicitly allowlisted runtime facts; no free-form output or URL.
+    diagnostics: Vec<(String, String)>,
+    editable: bool,
+    attach_supported: bool,
+    artifact_owner_id: Option<String>,
+}
+
+pub(super) async fn list_inventory(State(state): State<AppState>) -> Response {
+    let rows = match db::list_integrations(&state.pool).await {
+        Ok(rows) => rows,
+        Err(e) => return db_error(e),
+    };
+    let ids = rows.iter().map(|row| row.id.clone()).collect::<Vec<_>>();
+    let mut associations = match db::list_agents_for_integrations(&state.pool, &ids).await {
+        Ok(rows) => rows,
+        Err(e) => return db_error(e),
+    };
+    let entries = rows
+        .into_iter()
+        .map(|row| {
+            let diagnostics = diagnostics(&row);
+            let artifact_owner_id = (row.config.get("response_mode").and_then(|v| v.as_str())
+                == Some("private_artifact"))
+            .then(|| {
+                row.config
+                    .get("artifact_owner_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+            })
+            .flatten();
+            InventoryEntry {
+                agents: associations.remove(&row.id).unwrap_or_default(),
+                status: derive_status(&row.kind, &row.config),
+                editable: row.kind == "http",
+                attach_supported: matches!(
+                    row.kind.as_str(),
+                    "http" | "mcp" | "schedule" | "webhook"
+                ),
+                artifact_owner_id,
+                id: row.id,
+                kind: row.kind,
+                name: row.title,
+                scope: row.scope,
+                created_by_kind: row.created_by_kind,
+                created_by_id: row.created_by_id,
+                created_at: row.created_at,
+                diagnostics,
+            }
+        })
+        .collect::<Vec<_>>();
+    Json(entries).into_response()
+}
+
+pub(super) fn diagnostics(row: &db::Integration) -> Vec<(String, String)> {
+    let mut facts = Vec::new();
+    let config = &row.config;
+    for field in ["enabled", "persistent", "ephemeral", "oneshot"] {
+        if let Some(value) = config.get(field).and_then(|v| v.as_bool()) {
+            facts.push((field.to_owned(), value.to_string()));
+        }
+    }
+    for field in [
+        "last_polled_at",
+        "last_received_at",
+        "last_triggered_at",
+        "last_poll_duration_ms",
+        "consecutive_errors",
+        "interval_seconds",
+        "timeout_seconds",
+        "max_response_bytes",
+    ] {
+        if let Some(value) = config.get(field).and_then(|v| v.as_i64()) {
+            facts.push((field.to_owned(), value.to_string()));
+        }
+    }
+    if let Some(next) = row.next_fire_at {
+        facts.push(("next_fire_at".into(), next.to_string()));
+    }
+    if let Some(tools) = config.get("available_tools").and_then(|v| v.as_array()) {
+        facts.push(("available_tool_count".into(), tools.len().to_string()));
+    }
+    // Status/outcome strings must be known enum values, not arbitrary provider error text.
+    if let Some(value) = config
+        .get("last_poll_outcome")
+        .and_then(|v| v.as_str())
+        .filter(|v| {
+            matches!(
+                *v,
+                "fired"
+                    | "no_fire"
+                    | "error"
+                    | "timeout"
+                    | "credential_error"
+                    | "skipped_no_target"
+            )
+        })
+    {
+        facts.push(("last_poll_outcome".into(), value.to_owned()));
+    }
+    if let Some(value) = config
+        .get("response_mode")
+        .and_then(|v| v.as_str())
+        .filter(|v| matches!(*v, "inline" | "private_artifact"))
+    {
+        facts.push(("response_mode".into(), value.to_owned()));
+    }
+    facts
+}

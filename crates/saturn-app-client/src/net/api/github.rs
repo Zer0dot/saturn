@@ -58,6 +58,7 @@ struct GithubStatusResponse {
 /// Combined GitHub state: the App connect-panel half + the PAT half.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GithubStatus {
+    pub app_source: Option<String>,
     pub auth: GithubAuthState,
     pub pat: GithubPatState,
 }
@@ -139,6 +140,7 @@ pub async fn fetch_github_status(force: bool) -> Result<GithubStatus, String> {
         .map_err(|e| format!("fetch_github_status parse failed: {e}"))?;
 
     Ok(GithubStatus {
+        app_source: body.source.clone(),
         pat: map_github_pat(&body),
         auth: map_github_status(body),
     })

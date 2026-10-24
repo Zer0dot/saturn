@@ -89,6 +89,8 @@ fn ask(answer: Option<&str>) -> ActivityEvent {
         id: "ask-1".into(),
         arrival_label: "Atlas asked Juniper a question".into(),
         detail: ActivityDetail::Ask(AgentAsk {
+            failure: None,
+            continue_id: None,
             asker: "Atlas".into(),
             respondent: "Juniper".into(),
             question: "Which checks should we run before the handoff?".into(),
@@ -144,7 +146,7 @@ impl ConversationFixture {
                 ActivityEvent { id: "system-1".into(), arrival_label: "Instructions updated".into(), detail: ActivityDetail::System { origin: "Configuration".into(), detail: "Canvas instructions were applied.".into() } },
                 ActivityEvent { id: "scout-1".into(), arrival_label: "Attached accessibility review".into(), detail: ActivityDetail::System { origin: "Skill Scout".into(), detail: "Attached accessibility review.".into() } },
             ] }),
-            TranscriptEntry::Assistant { id: "assistant-1".into(), text: "The compact layout is a better starting point. It keeps the conversation in focus while leaving room for the controls you use most.\n\nI’ll check the narrow-window behavior before the handoff.".into(), streaming: false },
+            TranscriptEntry::Assistant { id: "assistant-1".into(), text: "The compact layout is a better starting point. It keeps the conversation in focus while leaving room for the controls you use most.\n\nI’ll check the narrow-window behavior before the handoff.".into(), attachments: vec![], streaming: false },
             TranscriptEntry::Activity(ActivityBlock { id: "activity-2".into(), events: vec![ActivityEvent {
                 id: "answer-1".into(), arrival_label: "Juniper answered Atlas".into(), detail: ask(Some("Run the keyboard path, narrow viewport, reduced-motion check and long-content cases.")).detail,
             }] }),
@@ -157,11 +159,13 @@ impl ConversationFixture {
                 entries,
                 queue: vec![
                     QueuedMessage {
+                        can_delete: false,
                         message: human("queued-1", "Please include a narrow-window screenshot."),
                         state: QueueState::Queued,
                         can_send_now: true,
                     },
                     QueuedMessage {
+                        can_delete: false,
                         message: human("queued-2", "Keep the existing shortcuts."),
                         state: QueueState::Queued,
                         can_send_now: true,
@@ -175,12 +179,15 @@ impl ConversationFixture {
                 scroll: ScrollState::Following,
             },
             composer: ComposerDisplay {
+                height_owner: "fixture".into(),
+                manual_height: None,
                 id: "conversation-fixture-composer".into(),
                 text: String::new(),
                 attachments: vec![],
                 phase: ComposerPhase::Ready,
                 sync: DraftSync::Synced,
                 agent_working: true,
+                priority: true,
                 readonly: false,
             },
             scenario: scenario.into(),
@@ -217,7 +224,7 @@ impl ConversationFixture {
                     upload(
                         "upload-1",
                         "layout-notes.txt",
-                        AttachmentState::Uploading { percent: 46 },
+                        AttachmentState::Uploading { percent: Some(46) },
                     ),
                     AttachmentDisplay {
                         image_src: Some(asset!("/assets/favicon.svg").to_string()),
@@ -286,6 +293,7 @@ impl ConversationFixture {
                             "Long content remains readable without widening the chat. ".repeat(30),
                             "unbroken_path_".repeat(35)
                         ),
+                        attachments: vec![],
                         streaming: true,
                     });
                 fixture
@@ -320,7 +328,7 @@ impl ConversationFixture {
                 self.composer.attachments.push(upload(
                     &id,
                     &name,
-                    AttachmentState::Uploading { percent: 20 },
+                    AttachmentState::Uploading { percent: Some(20) },
                 ));
             }
             self.composer.sync = DraftSync::LocalUploads;
@@ -389,7 +397,7 @@ impl ConversationFixture {
                     }
                     if !failed {
                         let id = self.id("rerun");
-                        self.conversation.entries.push(TranscriptEntry::Assistant { id, text: "Fixture rerun from the edited message.".into(), streaming: false });
+                        self.conversation.entries.push(TranscriptEntry::Assistant { id, text: "Fixture rerun from the edited message.".into(), attachments: vec![], streaming: false });
                     }
                 }
             }
@@ -411,7 +419,7 @@ impl ConversationFixture {
             }
             ConversationIntent::LoadOlder => {
                 let id = self.id("older");
-                self.conversation.entries.insert(0, TranscriptEntry::Assistant { id, text: "An older retained message.".into(), streaming: false });
+                self.conversation.entries.insert(0, TranscriptEntry::Assistant { id, text: "An older retained message.".into(), attachments: vec![], streaming: false });
                 self.conversation.history = HistoryState::Ready { has_older: false, loading_older: false };
             }
             ConversationIntent::RetryHistory => { self.conversation.history = HistoryState::Ready { has_older: false, loading_older: false }; }
@@ -441,6 +449,9 @@ impl ConversationFixture {
                     TranscriptEntry::Human(message) => message.attachments.iter().find(|file| file.id == id).cloned(), _ => None,
                 });
             }
+            ConversationIntent::ClearQueue => self.conversation.queue.clear(),
+            ConversationIntent::ForkFrom(id) => self.output = format!("Fork intent for {id} · local fixture"),
+            ConversationIntent::ContinueAsk(id) => self.output = format!("Continue intent for {id} · local fixture; no agent created"),
             ConversationIntent::DownloadAttachment(id) => self.output = format!("Download intent for {id} · local fixture; no download request"),
         }
     }
@@ -459,7 +470,9 @@ impl ConversationFixture {
     pub fn composer_intent(&mut self, intent: ComposerIntent) {
         self.output = format!("Fixture intent: {intent:?}");
         match intent {
+            ComposerIntent::SetHeight(height) => self.composer.manual_height = height,
             ComposerIntent::DraftChanged(text) => self.composer.text = text,
+            ComposerIntent::SetPriority(priority) => self.composer.priority = priority,
             ComposerIntent::Submit if self.composer.can_submit() => {
                 if self
                     .composer
@@ -480,7 +493,7 @@ impl ConversationFixture {
                     .iter_mut()
                     .find(|file| file.id == id)
                 {
-                    file.state = AttachmentState::Uploading { percent: 10 };
+                    file.state = AttachmentState::Uploading { percent: Some(10) };
                 }
             }
             ComposerIntent::RemoveAttachment(id) => {
@@ -534,6 +547,7 @@ impl ConversationFixture {
             };
             if self.composer.agent_working {
                 self.conversation.queue.push(QueuedMessage {
+                    can_delete: false,
                     message,
                     state: QueueState::Queued,
                     can_send_now: true,
@@ -653,7 +667,7 @@ pub fn ConversationPreview() -> Element {
                 ActionButton { label: "Append message", onclick: move |_| {
                     let mut fixture = fixture.write();
                     let id = fixture.id("assistant");
-                    fixture.conversation.entries.push(TranscriptEntry::Assistant { id, text: "An intervening assistant message.".into(), streaming: false });
+                    fixture.conversation.entries.push(TranscriptEntry::Assistant { id, text: "An intervening assistant message.".into(), attachments: vec![], streaming: false });
                     if let ScrollState::Reading { unseen } = &mut fixture.conversation.scroll { *unseen += 1; }
                 } }
                 ActionButton { label: "Read older", onclick: move |_| fixture.write().conversation.scroll = ScrollState::Reading { unseen: 0 } }
@@ -775,6 +789,7 @@ mod tests {
             .push(TranscriptEntry::Assistant {
                 id: "intervening".into(),
                 text: "Content".into(),
+                attachments: vec![],
                 streaming: false,
             });
         fixture.append_activity(true);

@@ -6,13 +6,13 @@ use saturn_app_client::surfaces::conversation::*;
 
 use super::actions::Actions;
 use super::flow::{ReadIdentity, Session};
-use super::projection::history_entries;
+
 use super::queue::QueueLedger;
 use super::timeline::{chronological, Timed};
 use crate::helpers::files::parse_file_refs;
 use crate::models::{
     history_now_ms, FilesState, HistoryEpoch, HistorySnapshot, HistoryStreamState, InboxMessage,
-    InboxStreamState, StreamingState, HISTORY_PAGE_SIZE,
+    InboxStreamState, SimState, StreamingState,
 };
 use crate::net::api;
 
@@ -39,7 +39,8 @@ pub(super) struct View {
 #[derive(Clone)]
 pub(super) struct History {
     pub view: Signal<View>,
-    handoff: Signal<super::handoff::Handoff>,
+    pub handoff: Signal<super::handoff::Handoff>,
+    batch: Signal<SimState>,
     pub stream: Signal<HistoryStreamState>,
     pub inbox_stream: Signal<InboxStreamState>,
     pub retry: Signal<u64>,
@@ -48,7 +49,52 @@ pub(super) struct History {
     pub actions: Actions,
 }
 
+// Inbox management authority matches the existing API and legacy per-item Delete.
+fn deletable(message: &InboxMessage) -> bool {
+    !message.processed
+}
+
 impl History {
+    pub fn queued_delete_warning(&self, id: &str) -> Option<String> {
+        let view = self.view.peek();
+        let message = view
+            .inbox
+            .iter()
+            .find(|message| message.id == id && deletable(message))?;
+        if message.msg_type == crate::models::MessageType::CallbackRequest {
+            Some("Delete this queued callback request? Its callback will fail, the asker will be notified, and any ephemeral respondent fork may be terminated. This affects only this item, not the rest of the queue.".into())
+        } else if message
+            .sender
+            .as_ref()
+            .is_some_and(|sender| sender.kind == "user")
+        {
+            Some("Delete this queued message from another person? It will not be processed. This affects only this item, not the rest of the queue.".into())
+        } else {
+            Some("Delete this queued message? It will not be processed. This affects only this item, not the rest of the queue.".into())
+        }
+    }
+    pub fn queued_delete_current(&self, id: &str, epoch: HistoryEpoch, generation: u64) -> bool {
+        let view = self.view.peek();
+        self.actions.live()
+            && self.actions.send_capable(&view.id)
+            && self.current(&view.id, epoch, generation)
+            && view
+                .inbox
+                .iter()
+                .any(|message| message.id == id && deletable(message))
+            && self
+                .inbox_stream
+                .peek()
+                .processed_ids
+                .get(&view.id)
+                .is_none_or(|ids| !ids.iter().any(|held| held == id))
+            && self
+                .inbox_stream
+                .peek()
+                .removed_ids
+                .get(&view.id)
+                .is_none_or(|ids| !ids.iter().any(|held| held == id))
+    }
     fn current(&self, id: &str, epoch: HistoryEpoch, generation: u64) -> bool {
         let (Ok(ui), Ok(stream), Ok(view)) = (
             self.actions.ui.try_peek(),
@@ -92,6 +138,7 @@ impl History {
                 view.snapshot.offset,
             )
         };
+        let limit = self.batch.peek().params.history_batch_size.clamp(10, 50);
         self.view.write().older = true;
         spawn(async move {
             let result = self
@@ -99,7 +146,7 @@ impl History {
                 .load(api::HistoryRequest {
                     agent_id: id.clone(),
                     epoch,
-                    limit: HISTORY_PAGE_SIZE,
+                    limit,
                     offset,
                     before_seq,
                 })
@@ -116,7 +163,7 @@ impl History {
                         }
                     }
                     let mut view = self.view.write();
-                    view.snapshot.all_loaded = batch.len() < HISTORY_PAGE_SIZE as usize;
+                    view.snapshot.all_loaded = batch.len() < limit as usize;
                     let fresh =
                         crate::models::merge_history_entries(&mut view.snapshot.entries, batch);
                     view.snapshot.offset = view.snapshot.offset.saturating_add(fresh.len() as u32);
@@ -143,16 +190,15 @@ impl History {
     ) -> bool {
         self.actions.session_current(session)
             && self.actions.live()
+            && self.actions.send_capable(agent)
+            && self.stream.try_peek().is_ok_and(|stream| stream.connected)
             && self.current(agent, epoch, generation)
             && self.view.try_peek().is_ok_and(|view| {
                 view.removing.contains(id)
-                    && view.inbox.iter().any(|message| {
-                        message.id == id
-                            && !message.processed
-                            && message.sender.as_ref().is_some_and(|sender| {
-                                sender.kind == "user" && sender.id == session.user
-                            })
-                    })
+                    && view
+                        .inbox
+                        .iter()
+                        .any(|message| message.id == id && deletable(message))
             })
             && self.inbox_stream.try_peek().is_ok_and(|stream| {
                 stream
@@ -178,22 +224,8 @@ impl History {
             let Some(epoch) = view.epoch else {
                 return;
             };
-            let user = self
-                .actions
-                .user
-                .peek()
-                .user
-                .as_ref()
-                .map(|user| user.id.clone());
-            // Never authorize from display labels. Only an actual user sender id qualifies.
             if view.removing.contains(&id)
-                || !view.inbox.iter().any(|message| {
-                    message.id == id
-                        && !message.processed
-                        && message.sender.as_ref().is_some_and(|sender| {
-                            sender.kind == "user" && user.is_some() && sender.id == user
-                        })
-                })
+                || !self.queued_delete_current(&id, epoch, view.generation)
             {
                 return;
             }
@@ -246,9 +278,11 @@ pub(super) fn use_history(actions: Actions) -> History {
     let retry = use_signal(|| 0);
     let requests = use_context::<api::HistoryRequests>();
     let files = use_context::<Signal<FilesState>>();
+    let batch = use_context::<Signal<SimState>>();
     let mut history = History {
         view,
         handoff,
+        batch,
         stream,
         inbox_stream,
         retry,
@@ -270,6 +304,7 @@ pub(super) fn use_history(actions: Actions) -> History {
     use_resource(move || {
         let (id, epoch, online, _retry, session) = request_key();
         let requests = initial.requests.clone();
+        let limit = batch.peek().params.history_batch_size.clamp(10, 50);
         // State writes are not dependencies of this resource; no fetch-on-render loop.
         let generation = {
             let mut view = initial.view.write();
@@ -304,13 +339,13 @@ pub(super) fn use_history(actions: Actions) -> History {
                     .load(api::HistoryRequest {
                         agent_id: id.clone(),
                         epoch,
-                        limit: HISTORY_PAGE_SIZE,
+                        limit,
                         offset: 0,
                         before_seq: None,
                     })
                     .await
                     .map(|batch| HistorySnapshot {
-                        all_loaded: batch.len() < HISTORY_PAGE_SIZE as usize,
+                        all_loaded: batch.len() < limit as usize,
                         offset: batch.len() as u32,
                         entries: batch,
                     }),
@@ -498,6 +533,7 @@ pub(super) fn use_history(actions: Actions) -> History {
     History {
         view,
         handoff,
+        batch,
         stream,
         inbox_stream,
         retry,
@@ -549,6 +585,7 @@ fn fold_inbox(
 pub(super) fn display(
     history: &History,
     streaming: Signal<StreamingState>,
+    visible_stream: Option<String>,
     asks: Vec<Timed<TranscriptEntry>>,
 ) -> ConversationDisplay {
     let view = history.view.read();
@@ -586,19 +623,37 @@ pub(super) fn display(
         .map(|node| node.title.clone())
         .unwrap_or_default();
     let stream_snapshot = streaming.read();
-    let handoff = history.handoff.read();
     let mut entries = entries_with_stream(
         &view.snapshot.entries,
         asks,
         &view.id,
         &name,
         me,
-        stream_snapshot
-            .streams
-            .get(&view.id)
-            .map(String::as_str)
-            .or_else(|| handoff.text_for(&view.id)),
+        visible_stream.as_deref(),
     );
+    if let Some(reasoning) = stream_snapshot
+        .reasoning
+        .get(&view.id)
+        .filter(|text| !text.is_empty())
+    {
+        let item = TranscriptEntry::Activity(ActivityBlock {
+            id: format!("stream-reasoning-{}", view.id),
+            events: vec![ActivityEvent {
+                id: format!("stream-reasoning-{}", view.id),
+                arrival_label: "Thinking".into(),
+                detail: ActivityDetail::System {
+                    origin: "Reasoning".into(),
+                    detail: reasoning.clone(),
+                },
+            }],
+        });
+        let index = if stream_snapshot.streams.contains_key(&view.id) {
+            entries.len().saturating_sub(1)
+        } else {
+            entries.len()
+        };
+        entries.insert(index, item);
+    }
     drop(stream_snapshot);
     let history_ids: HashSet<_> = view
         .snapshot
@@ -650,6 +705,7 @@ pub(super) fn display(
         };
         if place == Placement::Queue {
             queue.push(QueuedMessage {
+                can_delete: !own && deletable(message) && !view.removing.contains(&message.id),
                 message: human,
                 state: QueueState::Queued,
                 can_send_now: false,
@@ -695,12 +751,19 @@ fn entries_with_stream(
 ) -> Vec<TranscriptEntry> {
     // A block may collect details from ONE canonical row, never multiple rows
     // across an intervening Ask/answer that has not yet been merged.
+    let names = super::projection::tool_names(rows);
     let mut timed: Vec<_> = rows
         .iter()
         .flat_map(|row| {
-            history_entries(std::slice::from_ref(row), agent, name, me)
-                .into_iter()
-                .map(|entry| Timed::seconds(row.created_at, entry))
+            super::projection::history_entries_named(
+                std::slice::from_ref(row),
+                agent,
+                name,
+                me,
+                &names,
+            )
+            .into_iter()
+            .map(|entry| Timed::seconds(row.created_at, entry))
         })
         .collect();
     timed.append(&mut asks);
@@ -712,6 +775,7 @@ fn entries_with_stream(
         entries.push(TranscriptEntry::Assistant {
             id: format!("{agent}-stream"),
             text: text.to_owned(),
+            attachments: vec![],
             streaming: true,
         });
     }
@@ -749,6 +813,7 @@ mod timeline_projection_tests {
     }
     fn row(seq: i64, at: f64) -> HistoryEntry {
         HistoryEntry {
+            msg_type: None,
             message_id: None,
             role: "user".into(),
             content: serde_json::Value::String(format!("message-{seq}")),
@@ -822,6 +887,7 @@ mod timeline_projection_tests {
     }
     fn tool(seq: i64, at: f64, completed: bool) -> HistoryEntry {
         HistoryEntry {
+            msg_type: None,
             message_id: None,
             role: if completed { "tool" } else { "assistant" }.into(),
             content: if completed {
@@ -964,5 +1030,45 @@ mod timeline_projection_tests {
                 1
             )
         );
+    }
+}
+
+#[cfg(test)]
+mod queue_delete_tests {
+    use super::*;
+    #[test]
+    fn management_deletes_all_actual_unprocessed_senders_and_unknown_metadata_but_not_claimed() {
+        let make = |sender, kind, callback| {
+            serde_json::from_value::<InboxMessage>(serde_json::json!({
+                "id":"canonical-id", "sender":{"kind":sender,"id":"other"}, "msg_type":kind,
+                "urgency":"normal", "payload":"identical payload", "processed":false,
+                "created_at":1, "callback_id":callback,
+            }))
+            .unwrap()
+        };
+        let agent = make("agent", "standard", serde_json::Value::Null);
+        let callback = make("agent", "callback_request", serde_json::json!("cb"));
+        let unknown = InboxMessage {
+            sender: None,
+            from_agent: None,
+            ..agent.clone()
+        };
+        assert!(deletable(&unknown));
+        assert!(deletable(&agent));
+        assert!(deletable(&callback));
+        assert!(deletable(&make(
+            "user",
+            "standard",
+            serde_json::Value::Null
+        )));
+        assert!(!deletable(&InboxMessage {
+            processed: true,
+            ..callback
+        }));
+        assert!(deletable(&make(
+            "system",
+            "system",
+            serde_json::Value::Null
+        )));
     }
 }

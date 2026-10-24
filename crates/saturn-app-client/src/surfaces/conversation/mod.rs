@@ -2,6 +2,7 @@
 mod focus;
 mod model;
 mod scroll;
+mod sizing;
 mod views;
 
 pub use model::*;

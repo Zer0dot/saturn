@@ -47,6 +47,7 @@ pub async fn create_http_integration(
     let auth_str = match auth_kind {
         HttpAuthKind::None => "none",
         HttpAuthKind::Bearer => "bearer",
+        HttpAuthKind::Bot => "bot",
         HttpAuthKind::ApiKey => "api_key",
         HttpAuthKind::Basic => "basic",
         HttpAuthKind::UrlInline => "url_inline",
@@ -148,6 +149,151 @@ pub async fn test_http_integration(
         Some(&body),
         "test_http_integration",
         true,
+    )
+    .await
+}
+
+#[cfg(feature = "ui-production")]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct IntegrationInventoryEntry {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    pub scope: String,
+    pub created_by_kind: String,
+    pub created_by_id: String,
+    pub created_at: i64,
+    pub agents: Vec<String>,
+    pub status: String,
+    pub diagnostics: Vec<(String, String)>,
+    pub editable: bool,
+    pub attach_supported: bool,
+    pub artifact_owner_id: Option<String>,
+}
+
+#[cfg(feature = "ui-production")]
+pub async fn fetch_integration_inventory() -> Result<Vec<IntegrationInventoryEntry>, String> {
+    api_call(
+        get(&format!("{BASE_URL}/integrations")),
+        None,
+        "integration_inventory",
+        false,
+    )
+    .await
+}
+
+#[cfg(feature = "ui-production")]
+pub async fn attach_agent_integration(agent: &str, id: &str) -> Result<(), String> {
+    api_call_unit(
+        post(&format!(
+            "{BASE_URL}/agents/{agent}/integrations/{id}/attach"
+        )),
+        None,
+        "attach_integration",
+        false,
+    )
+    .await
+}
+
+#[cfg(feature = "ui-production")]
+#[derive(Deserialize)]
+pub struct IntegrationDetachOutcome {
+    pub status: String,
+}
+
+#[cfg(feature = "ui-production")]
+pub async fn detach_agent_integration(
+    agent: &str,
+    id: &str,
+) -> Result<IntegrationDetachOutcome, String> {
+    api_call(
+        delete(&format!(
+            "{BASE_URL}/agents/{agent}/integrations/{id}/attachment"
+        )),
+        None,
+        "detach_integration",
+        false,
+    )
+    .await
+}
+
+#[cfg(feature = "ui-production")]
+pub async fn delete_integration_definition(id: &str) -> Result<(), String> {
+    api_call_unit(
+        delete(&format!("{BASE_URL}/integrations/{id}")),
+        None,
+        "delete_integration_definition",
+        false,
+    )
+    .await
+}
+
+#[cfg(feature = "ui-production")]
+pub async fn create_http_definition(
+    agent: &str,
+    body: &serde_json::Value,
+) -> Result<HttpDefinition, String> {
+    api_call(
+        post(&format!("{BASE_URL}/agents/{agent}/integrations")),
+        Some(body),
+        "create_http_definition",
+        false,
+    )
+    .await
+}
+
+#[cfg(feature = "ui-production")]
+#[derive(Clone, Debug, Deserialize)]
+pub struct HttpDefinition {
+    pub id: String,
+    pub name: String,
+    pub config: serde_json::Value,
+}
+
+#[cfg(feature = "ui-production")]
+pub async fn fetch_http_definition(agent: &str, id: &str) -> Result<HttpDefinition, String> {
+    api_call(
+        get(&format!("{BASE_URL}/agents/{agent}/integrations/{id}")),
+        None,
+        "http_definition",
+        false,
+    )
+    .await
+}
+
+#[cfg(feature = "ui-production")]
+pub async fn save_http_definition(
+    agent: &str,
+    id: &str,
+    name: &str,
+    patch: &serde_json::Value,
+) -> Result<HttpDefinition, String> {
+    api_call(
+        put(&format!("{BASE_URL}/agents/{agent}/integrations/{id}")),
+        Some(&serde_json::json!({"name":name, "config_patch":patch})),
+        "save_http_definition",
+        false,
+    )
+    .await
+}
+
+#[cfg(feature = "ui-production")]
+#[derive(Clone, Debug, Deserialize)]
+pub struct SafeIntegrationDetail {
+    pub id: String,
+    pub kind: String,
+    pub status: String,
+    pub fields: Vec<(String, serde_json::Value)>,
+    pub content_withheld: bool,
+}
+
+#[cfg(feature = "ui-production")]
+pub async fn fetch_safe_integration_detail(id: &str) -> Result<SafeIntegrationDetail, String> {
+    api_call(
+        get(&format!("{BASE_URL}/integrations/{id}")),
+        None,
+        "safe_integration_detail",
+        false,
     )
     .await
 }

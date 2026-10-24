@@ -375,6 +375,23 @@ pub fn fixture_editor(request: EditorRequest) -> SharedEditorModel {
             CredentialStatus::NotRequired,
             None,
         ),
+        EditorKind::Webhook => (
+            "Webhook · read only",
+            EditorDraft::Http(HttpDraft {
+                name: String::new(),
+                url: String::new(),
+                method: "GET".into(),
+                headers: "{}".into(),
+                body_schema: "{}".into(),
+                tool_name: String::new(),
+                description: String::new(),
+                auth_kind: "none".into(),
+                response_mode: "inline".into(),
+                max_response_bytes: "2097152".into(),
+            }),
+            CredentialStatus::Unavailable,
+            Some("Webhook authoring is unavailable in this editor".into()),
+        ),
         EditorKind::Http => (
             "Example HTTP",
             EditorDraft::Http(HttpDraft {

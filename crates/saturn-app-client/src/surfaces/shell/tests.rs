@@ -8,6 +8,7 @@ fn render(root: fn() -> Element) -> String {
 }
 fn agent() -> AgentRow {
     AgentRow {
+        avatar_src: None,
         id: "atlas".into(),
         name: "Atlas".into(),
         role: "Research".into(),
@@ -145,12 +146,14 @@ fn favorites_follow_needs_with_plain_count_and_separate_shortcut_content() {
         let mut atlas = agent();
         atlas.favorite = true;
         let sable = AgentRow {
+            avatar_src: None,
             id: "sable".into(),
             name: "Sable".into(),
             depth: 1,
             ..agent()
         };
         let iris = AgentRow {
+            avatar_src: None,
             id: "iris".into(),
             name: "Iris".into(),
             role: "Builder".into(),
@@ -348,4 +351,48 @@ fn approved_art_keeps_opaque_suffixes_and_full_source_animation() {
     assert_eq!(offset, webp.len());
     assert_eq!(frames, 120);
     assert_eq!(duration_ms, 36_000);
+}
+
+#[test]
+fn shortcut_hint_visibility_is_controlled_not_only_persisted() {
+    fn hidden() -> Element {
+        rsx! { ShellFrame {
+            id:"hint-shell", navigation:NavigationModel::default(), header:None,
+            phase:StartPhase::Start, on_intent: |_| {},
+            sidebar:SidebarState::default(), show_hotkey_hints:false,
+            conversation:rsx!{}, composer:rsx!{}, loadout:rsx!{}
+        } }
+    }
+    let html = render(hidden);
+    assert!(!html.contains("<kbd"), "{html}");
+}
+
+#[test]
+fn stored_avatar_is_displayed_without_replacing_execution_status_orbit() {
+    fn image() -> Element {
+        let mut value = agent();
+        value.avatar_src = Some("/api/v1/files/stored-avatar.png".into());
+        rsx! { AgentAvatar { agent:value } }
+    }
+    let html = render(image);
+    assert!(html.contains("ui-shell-avatar-image"));
+    assert!(html.contains("/api/v1/files/stored-avatar.png"));
+    assert!(html.contains("ui-shell-orbit-front"));
+    assert!(html.contains("ui-shell-orbit-back"));
+}
+
+#[test]
+fn management_and_avatar_controls_require_explicit_controller_capabilities() {
+    fn management() -> Element {
+        rsx! {
+            ShellNavigation { id:"managed-navigation", sidebar:SidebarState::default(),
+                navigation:NavigationModel { can_manage_agents:true, ..Default::default() }, on_intent: |_| {} }
+            ShellHeader { id:"managed-header", model:HeaderModel { agent:agent(), menu_open:true,busy:false,error:None,
+                capabilities:AgentCapabilities {avatar:true,delete:true,..Default::default()} }, on_intent: |_| {} }
+        }
+    }
+    let html = render(management);
+    assert!(html.contains("Manage agents"));
+    assert!(html.contains("Edit avatar"));
+    assert!(html.contains("Terminate"));
 }

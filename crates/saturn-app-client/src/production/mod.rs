@@ -3,6 +3,7 @@
 mod configuration;
 mod contract;
 mod conversation;
+mod management;
 mod navigation;
 mod shortcuts;
 
@@ -45,30 +46,75 @@ fn query_requested(search: &str) -> bool {
 #[component]
 pub(crate) fn ProductionRoot() -> Element {
     // All hooks are unconditional; the existing App is the only context/bootstrap.
-    let chat = conversation::use_conversation();
-    let nav = navigation::use_navigation(chat.needs_you.clone());
-    let config = configuration::use_configuration();
+    let preferences = use_context::<Signal<crate::models::UiState>>();
+    let keymap = use_context::<Signal<crate::models::Keymap>>();
+    let font_scale = preferences.read().agent_panel_font_scale.clamp(0.5, 2.0);
+    let show_hints = preferences.read().show_hotkey_hints;
+    let launcher_hint = keymap
+        .read()
+        .binding(crate::models::Action::ToggleAgentLauncher)
+        .display();
+    let user = use_context::<Signal<crate::models::CurrentUserState>>();
+    let graph = use_context::<Signal<crate::models::GraphState>>();
+    let mut create_resolver = use_signal(|| {
+        Callback::new(|_: contract::CreateTarget| Some(contract::CreateOptions::default()))
+    });
+    let mut create_committed = use_signal(|| EventHandler::new(|_: contract::CreateCommitted| {}));
+    let mut resume_route = use_signal(|| EventHandler::new(|_: ShellIntent| {}));
+    let mut reconciled_management = use_signal(|| None::<management::ManagementCommitted>);
+    let chat = conversation::use_conversation(create_resolver, create_committed);
+    let mut nav = navigation::use_navigation(chat.needs_you.clone());
+    let on_management_committed =
+        EventHandler::new(move |completion: management::ManagementCommitted| {
+            // The leaf has already rechecked its session. The sole selection owner
+            // still waits for canonical graph liveness rather than optimistic removal.
+            if user
+                .peek()
+                .user
+                .as_ref()
+                .is_some_and(|current| current.id == completion.session.user_id)
+            {
+                reconciled_management.set(Some(completion));
+            }
+        });
+    let config = configuration::use_configuration_with_controls(
+        chat.create.clone(),
+        on_management_committed,
+        EventHandler::new(move |intent| resume_route.peek().call(intent)),
+    );
+    create_resolver.set(config.resolve_create);
+    create_committed.set(config.on_create_committed);
+    nav.navigation.can_manage_agents = user.read().user.is_some();
+    if let Some(header) = nav.header.as_mut() {
+        header.capabilities.delete = header.capabilities.loadout;
+        header.capabilities.avatar = header.capabilities.loadout;
+    }
     let on_chat = chat.on_shell_intent;
     let on_nav = nav.on_shell_intent;
     let on_config = config.on_shell_intent;
-    let on_unhandled_escape = shortcuts::use_shortcuts(shortcuts::Routes {
-        chat: on_chat,
-        navigation: on_nav,
-        configuration: on_config,
-        selected: nav.navigation.selected_agent.clone(),
-        menu_open: nav.header.as_ref().is_some_and(|h| h.menu_open),
-        launcher_open: nav.navigation.launcher_open,
-        loadout_open: config.loadout_open,
-    });
-    let route = move |intent: ShellIntent| match intent {
+    let on_management = config.on_management;
+    let dispatch = EventHandler::new(move |intent: ShellIntent| match intent {
         ShellIntent::SelectAgent(_) => {
-            // Chat owns selection; navigation owns successful palette activation
-            // even when the selected agent is already current.
             on_nav.call(intent.clone());
             on_chat.call(intent);
         }
+        ShellIntent::CreateAgent => {
+            // C/+ enters optional pre-create configuration; only chat's creator
+            // later allocates an id. New chat itself remains frictionless.
+            on_chat.call(ShellIntent::NewChat);
+            on_config.call(ShellIntent::CreateAgent);
+        }
+        ShellIntent::ManageAgents => on_management.call(management::ManagementIntent::Open),
+        ShellIntent::AgentAction {
+            agent_id,
+            action: AgentAction::Avatar,
+        } => on_management.call(management::ManagementIntent::EditAvatar(agent_id)),
+        ShellIntent::AgentAction {
+            agent_id,
+            action: AgentAction::Delete,
+        } => on_management.call(management::ManagementIntent::Terminate(vec![agent_id])),
         ShellIntent::NewChat
-        | ShellIntent::CreateAgent
+        | ShellIntent::Files
         | ShellIntent::OpenRequest { .. }
         | ShellIntent::AgentAction {
             action: AgentAction::Ask,
@@ -81,13 +127,66 @@ pub(crate) fn ProductionRoot() -> Element {
             ..
         } => on_config.call(intent),
         _ => on_nav.call(intent),
-    };
+    });
+    // A resumed guard action was already admitted after explicit discard. Do not
+    // send it through the guard a second time or select behind the user's dialog.
+    resume_route.set(dispatch);
+    let request_navigation = config.request_navigation;
+    let route = EventHandler::new(move |intent: ShellIntent| {
+        if request_navigation.call(intent.clone()) {
+            dispatch.call(intent);
+        }
+    });
+    navigation::routes::use_routes(Callback::new(move |intent: ShellIntent| {
+        if request_navigation.call(intent.clone()) {
+            dispatch.call(intent);
+            true
+        } else {
+            false
+        }
+    }));
+    use_effect(move || {
+        let current_user = user.read().user.as_ref().map(|user| user.id.clone());
+        let selected = preferences.read().selected_node.clone();
+        let graph = graph.read();
+        let pending = reconciled_management.read().clone();
+        let Some(pending) = pending else {
+            return;
+        };
+        if current_user.as_deref() != Some(&pending.session.user_id)
+            || selected != pending.selected_at_request
+        {
+            reconciled_management.set(None);
+            return;
+        }
+        let Some(id) = selected.filter(|id| pending.affected_ids.contains(id)) else {
+            return;
+        };
+        if graph
+            .nodes
+            .get(&id)
+            .is_none_or(|node| node.status == crate::models::AgentStatus::Terminated)
+        {
+            reconciled_management.set(None);
+            on_chat.call(ShellIntent::NewChat);
+        }
+    });
+    let on_unhandled_escape = shortcuts::use_shortcuts(shortcuts::Routes {
+        chat: route,
+        navigation: route,
+        configuration: route,
+        selected: nav.navigation.selected_agent.clone(),
+        menu_open: nav.header.as_ref().is_some_and(|h| h.menu_open),
+        launcher_open: nav.navigation.launcher_open,
+        loadout_open: config.loadout_open,
+    });
     rsx! {
         UiTheme {
             div { "data-production-ui": "opt-in",
                 // Shared foundation owns tokens/controls; this host owns only
                 // the viewport bound required by percentage-height Shell.
-                style: "height:100dvh;min-height:0;width:100%;overflow:hidden",
+                style: "height:100dvh;min-height:0;width:100%;overflow:hidden;--cv-scale:{font_scale}",
+                "data-hotkey-hints": show_hints.to_string(),
                 ShellFrame {
                 id: "production-shell", navigation: nav.navigation, header: nav.header,
                 sidebar: nav.sidebar, phase: chat.phase, operation: chat.operation,
@@ -96,7 +195,7 @@ pub(crate) fn ProductionRoot() -> Element {
                 reduced_motion: config.reduced_motion, loadout_open: config.loadout_open,
                 conversation: chat.history, composer: chat.composer, loadout: config.loadout,
                 on_intent: route,
-                keyboard_shortcuts: false, on_unhandled_escape,
+                keyboard_shortcuts: false, launcher_hint, show_hotkey_hints: show_hints, on_unhandled_escape,
             }
             {chat.overlays}
             {nav.overlays}

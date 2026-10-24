@@ -44,6 +44,8 @@ pub fn ShellFrame(
     #[props(default)] loadout_open: bool,
     #[props(default)] reduced_motion: bool,
     #[props(default = true)] keyboard_shortcuts: bool,
+    #[props(default = "Ctrl+E".to_owned())] launcher_hint: String,
+    #[props(default = true)] show_hotkey_hints: bool,
     #[props(default)] on_unhandled_escape: Option<EventHandler<()>>,
 ) -> Element {
     let resize_id = format!("{id}-resize");
@@ -140,7 +142,7 @@ pub fn ShellFrame(
             },
             div { class: "ui-shell-product", inert: (loadout_open && narrow).then_some(""), aria_hidden: (loadout_open && narrow).to_string(),
             StartScene { planet_src, planet_still_src, phase, operation }
-            ShellNavigation { id: id.clone(), navigation: navigation.clone(), sidebar, preserve_input_focus: !compact, on_intent }
+            ShellNavigation { id: id.clone(), navigation: navigation.clone(), sidebar, preserve_input_focus: !compact, launcher_hint, show_hotkey_hints, on_intent }
             div {
                 id: resize_id, class: "ui-shell-resize", role: "separator", tabindex: "0",
                 aria_label: "Resize sidebar", aria_orientation: "vertical",

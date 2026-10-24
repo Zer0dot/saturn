@@ -4060,6 +4060,7 @@ dependencies = [
  "gloo-timers",
  "js-sys",
  "pulldown-cmark",
+ "regex",
  "serde",
  "serde_json",
  "unicode-segmentation",

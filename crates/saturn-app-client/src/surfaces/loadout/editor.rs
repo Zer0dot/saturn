@@ -13,6 +13,8 @@ pub fn SharedEditor(
     #[props(default = true)] allow_response_settings: bool,
     #[props(default = true)] allow_supporting_file_edit: bool,
     #[props(default)] http_auth_kinds: Option<Vec<String>>,
+    #[props(default)] allow_http_test: bool,
+    #[props(default = true)] allow_credential_management: bool,
 ) -> Element {
     let prefix = model.instance_id.clone();
     let blocked = model.blocked();
@@ -59,7 +61,9 @@ pub fn SharedEditor(
                             if model.credentials != CredentialStatus::NotRequired { p { class: "ui-secondary", "Credential access is verified separately; secrets aren’t copied." } }
                         }
                     }
-                    if model.request.kind != model.draft.kind() {
+                    if model.request.kind == crate::surfaces::EditorKind::Webhook {
+                        p { class: "ui-secondary", "Webhook details are read only. Use the integrations inventory to inspect or remove this definition." }
+                    } else if model.request.kind != model.draft.kind() {
                         p { role: "alert", class: "ui-error", "Editor destination does not match this draft." }
                     } else {
                         match model.draft.clone() {
@@ -75,7 +79,7 @@ pub fn SharedEditor(
                             h3 { "Protected credentials" }
                             p { "{model.credentials.label()}" }
                             if model.credentials != CredentialStatus::NotRequired {
-                                ActionButton { label: "Manage protected credentials", disabled: blocked || model.credentials == CredentialStatus::Unavailable,
+                                ActionButton { label: "Manage protected credentials", disabled: blocked || !allow_credential_management || model.credentials == CredentialStatus::Unavailable,
                                     onclick: move |_| on_intent.call(EditorIntent::RequestProtectedCredentials), }
                             }
                         }
@@ -104,6 +108,9 @@ pub fn SharedEditor(
                 } else {
                     Feedback { state: feedback }
                     div { class: "ui-actions",
+                        if allow_http_test && model.request.kind == crate::surfaces::EditorKind::Http && model.mode == CommitMode::Edit {
+                            ActionButton { label: "Test saved HTTP definition", disabled: blocked || model.dirty(), onclick: move |_| on_intent.call(EditorIntent::TestHttp) }
+                        }
                         ActionButton { label: "Cancel", disabled: model.state.is_busy(), onclick: move |_| on_intent.call(EditorIntent::RequestClose) }
                         ActionButton { label: "Reset", disabled: (!model.dirty() && model.state != EditorState::Conflict) || blocked, onclick: move |_| on_intent.call(EditorIntent::Reset) }
                         ActionButton { label: if model.state.is_busy() { "Applying…" } else if model.mode == CommitMode::Create { "Create" } else { "Apply" },
@@ -197,6 +204,7 @@ fn HttpForm(
         ("bot", "Bot"),
         ("api_key", "API key"),
         ("basic", "Basic"),
+        ("url_inline", "URL inline · existing credential"),
     ])
     .into_iter()
     .filter(|kind| {

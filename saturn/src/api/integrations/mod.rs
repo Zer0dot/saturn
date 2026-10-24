@@ -11,7 +11,10 @@ mod crud;
 
 #[cfg(test)]
 pub(crate) use crud::delete_integration as test_delete_integration;
+mod detail;
 mod helpers;
+mod inventory;
+mod membership;
 mod read;
 mod test_runner;
 
@@ -451,6 +454,19 @@ pub struct TestResponse {
 
 pub fn routes() -> axum::Router<AppState> {
     axum::Router::new()
+        .route("/integrations", get(inventory::list_inventory))
+        .route(
+            "/integrations/{int_id}",
+            get(detail::get_detail).delete(membership::delete_definition),
+        )
+        .route(
+            "/agents/{id}/integrations/{int_id}/attach",
+            post(membership::attach),
+        )
+        .route(
+            "/agents/{id}/integrations/{int_id}/attachment",
+            axum::routing::delete(membership::detach),
+        )
         .route(
             "/agents/{id}/integrations",
             get(list_integrations).post(create_integration),

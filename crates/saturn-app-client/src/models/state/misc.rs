@@ -668,6 +668,31 @@ pub struct LightboxState {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AvatarModalState {
     pub agent_id: Option<String>,
+    pub write_guard: Option<AvatarWriteGuard>,
+}
+
+#[derive(Clone)]
+pub struct AvatarWriteGuard {
+    pub identity: u64,
+    pub mounted: crate::helpers::hooks::Mounted,
+    pub valid: dioxus::prelude::Callback<(), bool>,
+    pub pending: dioxus::prelude::Callback<bool>,
+}
+
+impl PartialEq for AvatarWriteGuard {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity == other.identity
+            && self.valid == other.valid
+            && self.pending == other.pending
+    }
+}
+
+impl std::fmt::Debug for AvatarWriteGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AvatarWriteGuard")
+            .field("identity", &self.identity)
+            .finish_non_exhaustive()
+    }
 }
 
 /// One live installation of the App on GitHub, offered by the picker when

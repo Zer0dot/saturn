@@ -1,0 +1,302 @@
+use super::super::sections::{SectionSession, SectionTarget};
+use super::guard::Guards;
+use crate::models::*;
+use saturn_app_client::surfaces::settings::providers::{CustomProviderDraft, FormStatus};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const BUILTINS: [(&str, &str); 8] = [
+    ("anthropic", "Anthropic"),
+    ("openai", "OpenAI"),
+    ("gemini", "Gemini"),
+    ("groq", "Groq"),
+    ("cohere", "Cohere"),
+    ("xai", "xAI"),
+    ("deepseek", "DeepSeek"),
+    ("moonshot", "Moonshot"),
+];
+#[derive(Clone, Default)]
+pub struct Snapshot {
+    pub keys: ProviderKeysSummary,
+    pub custom: Vec<CustomProvider>,
+    pub models: Vec<ModelEntry>,
+    pub tiers: TierModels,
+    pub default_tier: TierName,
+    pub effort: String,
+    pub context: ModelContextResponse,
+    pub codex: Option<CodexStatus>,
+}
+#[derive(Clone, Default)]
+pub struct ContextDraft {
+    pub baseline: ModelContextOverride,
+    pub max: String,
+    pub threshold: String,
+    pub retain: String,
+}
+impl ContextDraft {
+    pub fn new(baseline: ModelContextOverride) -> Self {
+        Self {
+            max: baseline
+                .max_tokens
+                .map(|value| value.to_string())
+                .unwrap_or_default(),
+            threshold: baseline
+                .compact_threshold
+                .map(|value| value.to_string())
+                .unwrap_or_default(),
+            retain: baseline
+                .retain_percent
+                .map(|value| value.to_string())
+                .unwrap_or_default(),
+            baseline,
+        }
+    }
+    pub fn dirty(&self) -> bool {
+        let original = Self::new(self.baseline.clone());
+        (&self.max, &self.threshold, &self.retain)
+            != (&original.max, &original.threshold, &original.retain)
+    }
+}
+#[derive(Clone, Default)]
+pub struct State {
+    pub session: Option<SectionSession>,
+    pub guards: Guards,
+    pub snapshot: Option<Snapshot>,
+    pub loading: bool,
+    pub load_generation: u64,
+    pub error: Option<String>,
+    pub testing: bool,
+    pub(super) test_generation: u64,
+    pub created_provider: Option<String>,
+    pub query: String,
+    pub chosen: String,
+    pub keys: BTreeMap<String, String>,
+    pub custom: CustomProviderDraft,
+    pub selected: BTreeSet<String>,
+    pub model_drafts: BTreeMap<String, (String, String)>,
+    pub contexts: BTreeMap<String, ContextDraft>,
+    pub redirect: String,
+    pub authorize_url: Option<String>,
+}
+impl State {
+    pub fn reset_session(&mut self, session: Option<SectionSession>) {
+        *self = Self {
+            session,
+            ..Default::default()
+        };
+    }
+    pub fn begin_test(&mut self) -> Option<u64> {
+        if self.testing || self.guards.busy() {
+            return None;
+        }
+        self.test_generation += 1;
+        self.testing = true;
+        self.guards.targets.entry("custom:new".into()).or_default();
+        Some(self.test_generation)
+    }
+    pub fn current_test(&self, ticket: u64) -> bool {
+        self.testing && self.test_generation == ticket
+    }
+    pub fn cancel_test(&mut self, ticket: u64) -> bool {
+        if !self.current_test(ticket) {
+            return false;
+        }
+        self.testing = false;
+        true
+    }
+    pub fn finish_test(&mut self, ticket: u64, result: Result<Vec<String>, ()>) -> bool {
+        if !self.current_test(ticket) {
+            return false;
+        }
+        self.testing = false;
+        let form = self.guards.targets.entry("custom:new".into()).or_default();
+        match result {
+            Ok(models) => {
+                form.error = None;
+                form.note = Some(format!("Model-list request succeeded ({} models). This does not verify inference or every model.", models.len()));
+                self.custom.discovered = models.into_iter().map(|id| (id, false)).collect();
+                self.selected.clear();
+            }
+            Err(()) => {
+                form.note = None;
+                form.error = Some("Connection/model-list check failed. Existing configuration is unchanged; manual model entry remains available after saving.".into());
+            }
+        }
+        true
+    }
+    pub fn status(&self, id: &str) -> FormStatus {
+        let target = self.guards.targets.get(id).cloned().unwrap_or_default();
+        FormStatus {
+            pending: self.guards.busy() || self.loading,
+            dirty: target.dirty,
+            error: target.error,
+            note: target.note,
+        }
+    }
+    pub fn targets(&self) -> Vec<SectionTarget> {
+        self.guards
+            .targets
+            .iter()
+            .map(|(id, target)| SectionTarget {
+                id: id.clone(),
+                label: label(id),
+                dirty: target.dirty,
+                pending: target.pending,
+                needs_guard: target.unknown,
+                error: target.error.clone(),
+            })
+            .collect()
+    }
+    pub fn discard(&mut self, id: &str) -> bool {
+        if !self.guards.discard(id) {
+            return false;
+        }
+        self.keys.remove(id);
+        if id == "custom:new" {
+            self.testing = false;
+            self.test_generation += 1;
+            self.custom = CustomProviderDraft::default();
+            self.created_provider = None;
+            self.selected.clear();
+        }
+        if id == "codex:login" {
+            self.redirect.clear();
+            self.authorize_url = None;
+        }
+        if let Some(provider) = id.strip_prefix("custom-model:") {
+            self.model_drafts.remove(provider);
+        }
+        if let Some(key) = id.strip_prefix("context:") {
+            self.contexts.remove(key);
+        }
+        true
+    }
+}
+pub fn same_session(current: &Option<SectionSession>, expected: &SectionSession) -> bool {
+    current.as_ref() == Some(expected)
+}
+
+pub fn label(id: &str) -> String {
+    if id.starts_with("context:") {
+        "Model context override".into()
+    } else if id.starts_with("provider:") {
+        "Provider key".into()
+    } else if id.starts_with("custom:") {
+        "Custom provider".into()
+    } else if id.starts_with("custom-model:") {
+        "Custom model".into()
+    } else if id.starts_with("tier:") {
+        "Tier model setting".into()
+    } else if id.starts_with("codex:") {
+        "Codex sign-in".into()
+    } else {
+        "Model setting".into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn context_drafts_preserve_blank_inheritance_and_compare_all_siblings() {
+        let mut draft = ContextDraft::new(ModelContextOverride {
+            max_tokens: Some(8000),
+            ..Default::default()
+        });
+        assert!(!draft.dirty());
+        assert!(draft.threshold.is_empty());
+        draft.retain = "30".into();
+        assert!(draft.dirty());
+        assert_eq!(draft.max, "8000");
+    }
+
+    #[test]
+    fn session_replacement_clears_all_credentials_and_invalidates_reused_ticket_number() {
+        let first = SectionSession {
+            user_id: "human".into(),
+            epoch: 1,
+        };
+        let next = SectionSession {
+            user_id: "human".into(),
+            epoch: 2,
+        };
+        let mut state = State {
+            session: Some(first.clone()),
+            ..Default::default()
+        };
+        state
+            .keys
+            .insert("provider:openai".into(), "synthetic-secret".into());
+        state.custom.key = "synthetic-secret".into();
+        state.redirect = "synthetic-code".into();
+        let old_ticket = state.guards.begin("provider:openai").unwrap();
+        state.reset_session(Some(next.clone()));
+        let reused_ticket = state.guards.begin("provider:openai").unwrap();
+        assert_eq!(old_ticket, reused_ticket);
+        assert!(!same_session(&state.session, &first));
+        assert!(same_session(&state.session, &next));
+        assert!(state.keys.is_empty());
+        assert!(state.custom.key.is_empty());
+        assert!(state.redirect.is_empty());
+    }
+    #[test]
+    fn root_discard_invalidates_held_test_success_and_failure_before_a_new_draft() {
+        for response in [Ok(vec!["stale-model".to_string()]), Err(())] {
+            let mut state = State::default();
+            state.custom.name = "old draft".into();
+            state.custom.key = "synthetic-old-secret".into();
+            state.guards.edit("custom:new", true);
+            let old = state.begin_test().unwrap();
+            assert!(
+                !state.targets()[0].pending,
+                "read/test is not a pending write"
+            );
+            assert!(
+                state.discard("custom:new"),
+                "root guard can acknowledge discard"
+            );
+            assert!(!state.testing);
+            assert!(state.custom.key.is_empty());
+            state.custom.name = "new draft".into();
+            state.guards.edit("custom:new", true);
+            assert!(!state.finish_test(old, response.clone()));
+            assert!(state.custom.discovered.is_empty());
+            assert!(state.guards.targets["custom:new"].note.is_none());
+            assert!(state.guards.targets["custom:new"].error.is_none());
+            let new = state.begin_test().unwrap();
+            assert_ne!(old, new);
+            assert!(!state.finish_test(old, response));
+            assert!(
+                state.current_test(new),
+                "old response cannot release newer test"
+            );
+            assert_eq!(state.custom.name, "new draft");
+            assert!(state.finish_test(new, Ok(vec!["new-model".into()])));
+            assert!(!state.testing);
+            assert_eq!(state.custom.discovered, vec![("new-model".into(), false)]);
+        }
+    }
+    #[test]
+    fn test_failure_releases_only_its_own_ticket_and_keeps_draft() {
+        let mut state = State::default();
+        state.custom.name = "draft".into();
+        let ticket = state.begin_test().unwrap();
+        assert!(state.begin_test().is_none());
+        assert!(state.finish_test(ticket, Err(())));
+        assert!(!state.testing);
+        assert_eq!(state.custom.name, "draft");
+        assert!(state.guards.targets["custom:new"].error.is_some());
+        assert!(!state.guards.targets["custom:new"].unknown);
+        assert!(!state.finish_test(ticket, Ok(vec!["late".into()])));
+    }
+    #[test]
+    fn target_summary_does_not_include_credential_input() {
+        let mut state = State::default();
+        state
+            .keys
+            .insert("provider:openai".into(), "synthetic-secret".into());
+        state.guards.edit("provider:openai", true);
+        assert!(!format!("{:?}", state.targets()).contains("synthetic-secret"));
+        assert!(state.discard("provider:openai"));
+        assert!(state.keys.is_empty());
+    }
+}

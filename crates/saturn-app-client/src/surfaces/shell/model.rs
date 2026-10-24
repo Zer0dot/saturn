@@ -115,6 +115,7 @@ pub struct AgentRow {
     pub name: String,
     pub role: String,
     pub initial: String,
+    pub avatar_src: Option<String>,
     pub shape: AvatarShape,
     pub depth: u8,
     pub status: AgentStatus,
@@ -135,6 +136,7 @@ pub fn needs_you_total(rows: &[NeedsYouRow]) -> usize {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct NavigationModel {
+    pub can_manage_agents: bool,
     pub user_name: String,
     pub agents: Vec<AgentRow>,
     pub needs_you: Vec<NeedsYouRow>,
@@ -149,6 +151,7 @@ pub struct NavigationModel {
 impl Default for NavigationModel {
     fn default() -> Self {
         Self {
+            can_manage_agents: false,
             user_name: String::new(),
             agents: Vec::new(),
             needs_you: Vec::new(),
@@ -172,6 +175,7 @@ pub struct AgentCapabilities {
     pub delete: bool,
     pub retry: bool,
     pub favorite: bool,
+    pub avatar: bool,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct HeaderModel {
@@ -183,6 +187,7 @@ pub struct HeaderModel {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AgentAction {
+    Avatar,
     Loadout,
     Ask,
     Stop,
@@ -194,7 +199,9 @@ pub enum AgentAction {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum ShellIntent {
+    ManageAgents,
     NewChat,
+    Files,
     CreateAgent,
     SelectAgent(String),
     OpenRequest {
@@ -221,7 +228,12 @@ impl ShellIntent {
     pub fn closes_compact_navigation(&self) -> bool {
         matches!(
             self,
-            Self::NewChat | Self::SelectAgent(_) | Self::OpenRequest { .. } | Self::Settings
+            Self::NewChat
+                | Self::ManageAgents
+                | Self::Files
+                | Self::SelectAgent(_)
+                | Self::OpenRequest { .. }
+                | Self::Settings
         )
     }
 }

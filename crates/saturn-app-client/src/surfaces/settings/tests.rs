@@ -636,7 +636,7 @@ fn restricted_settings_omit_unsupported_forms_fields_and_categories() {
                 categories: Some(vec![Category::Account, Category::Models, Category::Instructions]),
                 forms: Some(vec![FormId::Account, FormId::Tier, FormId::Instructions]),
                 inventory_create: false, inventory_associations: false, role_badge: false, account_auth_actions: false,
-                tier_metadata: false, tier_fallback: false,
+                tier_metadata: false, tier_fallback: false, controls: None,
             }
         } }
     }
@@ -711,4 +711,45 @@ fn unknown_inventory_membership_is_not_rendered_as_unattached_or_filtered() {
         assert!(!html.contains("No matching definitions"));
         assert!(!html.contains("settings-filter\">Agent"));
     }
+}
+
+#[test]
+fn production_search_only_exposes_supplied_live_controls() {
+    let capabilities = SettingsCapabilities {
+        controls: Some(vec![ControlDestination {
+            category: Category::General,
+            id: "display",
+            label: "Conversation display",
+            keywords: "font history batch",
+        }]),
+        ..Default::default()
+    };
+    assert_eq!(capabilities.search("font")[0].id, "display");
+    for unavailable in ["password", "retention", "alerts", "invite", "appearance"] {
+        assert!(capabilities.search(unavailable).is_empty());
+    }
+}
+
+#[cfg(feature = "ui-gallery")]
+#[test]
+fn controlled_category_slot_replaces_fixture_controls_without_replacing_shell() {
+    use dioxus::prelude::*;
+    fn root() -> Element {
+        let data = SettingsData {
+            open: true,
+            category: Category::General,
+            ..preview::SettingsFixture::default().data
+        };
+        rsx! { SettingsView {
+            data, on_intent: |_| {}, on_editor_request: |_| {},
+            category_content: Some(rsx! { section { id: "live-preferences", "Actual browser preferences" } }),
+        } }
+    }
+    let mut dom = VirtualDom::new(root);
+    dom.rebuild_in_place();
+    let html = dioxus_ssr::render(&dom);
+    assert!(html.contains("Actual browser preferences"));
+    assert!(html.contains("Search settings controls"));
+    assert!(!html.contains("Needs you desktop alerts"));
+    assert!(!html.contains("Follow system"));
 }

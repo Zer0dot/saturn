@@ -772,6 +772,20 @@ async fn put_tool_name_unchanged_is_accepted() {
 #[cfg(unix)]
 #[tokio::test]
 async fn rest_delete_watcher_cancels_in_flight_poll_subprocess() {
+    watcher_delete_cancels("legacy").await;
+}
+
+#[tokio::test]
+async fn global_delete_watcher_cancels_in_flight_poll_subprocess() {
+    watcher_delete_cancels("global").await;
+}
+
+#[tokio::test]
+async fn final_detach_watcher_cancels_in_flight_poll_subprocess() {
+    watcher_delete_cancels("attachment").await;
+}
+
+async fn watcher_delete_cancels(route: &str) {
     for bin in ["bash", "kill"] {
         if std::process::Command::new(bin)
             .arg("--version")
@@ -880,15 +894,29 @@ async fn rest_delete_watcher_cancels_in_flight_poll_subprocess() {
         .clone()
         .oneshot(crate::common::req(
             Method::DELETE,
-            &format!(
-                "/api/v1/agents/{}/integrations/{}",
-                agent.id, integration.id
-            ),
+            &match route {
+                "global" => format!("/api/v1/integrations/{}", integration.id),
+                "attachment" => format!(
+                    "/api/v1/agents/{}/integrations/{}/attachment",
+                    agent.id, integration.id
+                ),
+                _ => format!(
+                    "/api/v1/agents/{}/integrations/{}",
+                    agent.id, integration.id
+                ),
+            },
             &cookie,
         ))
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        resp.status(),
+        if route == "attachment" {
+            StatusCode::OK
+        } else {
+            StatusCode::NO_CONTENT
+        }
+    );
 
     // Subprocess must be reaped: cancel → abort → drop → group-kill.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);

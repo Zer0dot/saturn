@@ -4,9 +4,15 @@ use dioxus::prelude::*;
 #[component]
 pub fn AgentAvatar(agent: AgentRow) -> Element {
     let class = format!("ui-shell-avatar ui-shell-avatar-{}", agent.status.class());
+    let mut failed_src = use_signal(|| None::<String>);
+    let source = agent
+        .avatar_src
+        .filter(|src| failed_src.read().as_ref() != Some(src));
     rsx! { span { class, aria_hidden: "true",
         if agent.status == AgentStatus::Working { AvatarOrbit { front: false } }
-        span { class: "ui-shell-avatar-glyph", "{agent.initial}" }
+        if let Some(src) = source {
+            img { class:"ui-shell-avatar-image", src:src.clone(), alt:"", onerror:move |_| failed_src.set(Some(src.clone())) }
+        } else { span { class: "ui-shell-avatar-glyph", "{agent.initial}" } }
         if agent.status == AgentStatus::Working { AvatarOrbit { front: true } }
     } }
 }
@@ -56,6 +62,8 @@ pub fn ShellNavigation(
     navigation: NavigationModel,
     sidebar: SidebarState,
     #[props(default = true)] preserve_input_focus: bool,
+    #[props(default = "Ctrl+E".to_owned())] launcher_hint: String,
+    #[props(default = true)] show_hotkey_hints: bool,
     on_intent: EventHandler<ShellIntent>,
 ) -> Element {
     let needs_id = format!("{id}-needs");
@@ -86,13 +94,23 @@ pub fn ShellNavigation(
                     onclick: move |_| on_intent.call(ShellIntent::NewChat),
                     span { class: "ui-shell-nav-icon", aria_hidden: "true", "+" }
                     span { class: "ui-shell-label", "New chat" }
-                    kbd { class: "ui-shell-label", "G" }
+                    if show_hotkey_hints { kbd { class: "ui-shell-label", "G" } }
                 }
                 button { class: "ui-shell-nav-row", title: "Find agent", aria_label: "Find agent",
                     onclick: move |_| on_intent.call(ShellIntent::ToggleLauncher),
                     span { class: "ui-shell-nav-icon", aria_hidden: "true", "⌕" }
                     span { class: "ui-shell-label", "Find agent" }
-                    kbd { class: "ui-shell-label", "⌃ E" }
+                    if show_hotkey_hints { kbd { class: "ui-shell-label", "{launcher_hint}" } }
+                }
+                button { class:"ui-shell-nav-row", title:"Files", aria_label:"Files", onclick:move |_| on_intent.call(ShellIntent::Files),
+                    span { class:"ui-shell-nav-icon", aria_hidden:"true", "▤" }
+                    span { class:"ui-shell-label", "Files" }
+                }
+                if navigation.can_manage_agents {
+                    button { class:"ui-shell-nav-row", title:"Manage agents", aria_label:"Manage agents", onclick:move |_| on_intent.call(ShellIntent::ManageAgents),
+                        span { class:"ui-shell-nav-icon", aria_hidden:"true", "☷" }
+                        span { class:"ui-shell-label", "Manage agents" }
+                    }
                 }
                 section { class: "ui-shell-needs", aria_label: "Needs you",
                     button { class: "ui-shell-section-toggle", aria_expanded: navigation.needs_open.to_string(), aria_controls: needs_id.clone(),
@@ -311,7 +329,7 @@ pub fn ShellHeader(
                 if capabilities.resume { HeaderAction { label: "Resume", disabled: model.busy, onclick: move |_| act.call(AgentAction::Resume) } }
                 if capabilities.retry && model.agent.status == AgentStatus::Error { HeaderAction { label: "Retry", disabled: model.busy, onclick: move |_| act.call(AgentAction::Retry) } }
                 if capabilities.loadout { HeaderAction { label: "Loadout", onclick: move |_| act.call(AgentAction::Loadout) } }
-                if capabilities.duplicate || capabilities.delete || capabilities.favorite {
+                if capabilities.duplicate || capabilities.delete || capabilities.favorite || capabilities.avatar {
                     button { class: "ui-shell-header-button", aria_label: "Agent actions", aria_expanded: model.menu_open.to_string(), aria_controls: format!("{id}-menu"),
                         onclick: move |_| on_intent.call(ShellIntent::ToggleAgentMenu), "•••" }
                 }
@@ -321,7 +339,8 @@ pub fn ShellHeader(
                 div { id: format!("{id}-menu"), class: "ui-shell-agent-menu", role: "group", aria_label: "Agent actions",
                     if capabilities.favorite { HeaderAction { label: if model.agent.favorite { "Remove favorite" } else { "Favorite" }, disabled: model.busy, onclick: move |_| act.call(AgentAction::ToggleFavorite) } }
                     if capabilities.duplicate { HeaderAction { label: "Duplicate", disabled: model.busy, onclick: move |_| act.call(AgentAction::Duplicate) } }
-                    if capabilities.delete { HeaderAction { label: "Delete", disabled: model.busy, onclick: move |_| act.call(AgentAction::Delete) } }
+                    if capabilities.avatar { HeaderAction { label:"Edit avatar", disabled:model.busy, onclick:move |_| act.call(AgentAction::Avatar) } }
+                    if capabilities.delete { HeaderAction { label: "Terminate", disabled: model.busy, onclick: move |_| act.call(AgentAction::Delete) } }
                 }
             }
         }

@@ -264,6 +264,7 @@ mod lost_fresh_tests {
 
     fn row(from: &str, content: &str, seq: i64) -> HistoryEntry {
         HistoryEntry {
+            msg_type: None,
             message_id: None,
             role: "user".to_string(),
             content: serde_json::Value::String(content.to_string()),
@@ -324,6 +325,7 @@ mod merge_history_tests {
 
     fn entry(seq: Option<i64>, content: &str, ts: f64) -> HistoryEntry {
         HistoryEntry {
+            msg_type: None,
             message_id: None,
             role: "user".to_string(),
             content: serde_json::Value::String(content.to_string()),
@@ -466,6 +468,7 @@ mod history_cache_stream_tests {
 
     fn row(seq: i64) -> HistoryEntry {
         HistoryEntry {
+            msg_type: None,
             message_id: None,
             role: "assistant".into(),
             content: serde_json::json!(seq),
@@ -567,6 +570,7 @@ mod page_admission_race_tests {
 
     fn row(seq: i64) -> HistoryEntry {
         HistoryEntry {
+            msg_type: None,
             message_id: None,
             role: "Assistant".into(),
             content: serde_json::json!(seq),

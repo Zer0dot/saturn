@@ -12,18 +12,24 @@ use crate::{
     net::api,
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Context {
     pub state: Signal<ConfigurationState>,
     pub graph: Signal<GraphState>,
     pub user: Signal<CurrentUserState>,
     pub ui: Signal<UiState>,
+    pub sections: Signal<super::sections::SectionCoordinator>,
+    pub on_navigate: EventHandler<saturn_app_client::surfaces::shell::ShellIntent>,
 }
 
 impl Context {
-    fn session_ready(self) -> bool {
+    pub(super) fn session_ready(self) -> bool {
         let user = self.user_id();
-        user.is_some() && self.state.try_peek().is_ok_and(|state| state.user == user)
+        user.is_some()
+            && self
+                .state
+                .try_peek()
+                .is_ok_and(|state| state.user == user && !state.signing_out)
     }
     pub fn in_session(self, session: u64) -> bool {
         self.session_ready()
@@ -40,7 +46,7 @@ impl Context {
             .as_ref()
             .map(|user| user.id.clone())
     }
-    fn valid(self, ticket: &Ticket, write: bool) -> bool {
+    pub(super) fn valid(self, ticket: &Ticket, write: bool) -> bool {
         let Ok(state) = self.state.try_peek() else {
             return false;
         };
@@ -54,7 +60,7 @@ impl Context {
     }
     // Called inside each spawned operation immediately before its first API and
     // every mutation boundary, not merely when the event was admitted.
-    fn before_write(mut self, ticket: &Ticket) -> bool {
+    pub(super) fn before_write(mut self, ticket: &Ticket) -> bool {
         if !self.valid(ticket, true) {
             return false;
         }
@@ -64,7 +70,7 @@ impl Context {
                     node.status != AgentStatus::Terminated && !node.is_ephemeral()
                 })
             }),
-            Target::Settings | Target::Skill(_) => true,
+            Target::Settings | Target::Skill(_) | Target::Integration(_) => true,
         };
         let allowed = self
             .state
@@ -86,33 +92,98 @@ impl Context {
         allowed
     }
 
-    fn selected(self) -> Option<String> {
+    pub(super) fn selected(self) -> Option<String> {
         self.ui.peek().selected_node.clone()
     }
 
-    pub fn navigate(mut self, destination: Destination) {
+    pub fn navigate(self, destination: Destination) {
+        if self.admit_navigation(destination.clone()) {
+            self.perform(destination);
+        }
+    }
+
+    pub fn request_navigation(
+        mut self,
+        intent: saturn_app_client::surfaces::shell::ShellIntent,
+    ) -> bool {
+        use saturn_app_client::surfaces::shell::{AgentAction, ShellIntent};
+        if !matches!(
+            intent,
+            ShellIntent::NewChat
+                | ShellIntent::CreateAgent
+                | ShellIntent::SelectAgent(_)
+                | ShellIntent::OpenRequest { .. }
+                | ShellIntent::AgentAction {
+                    action: AgentAction::Ask | AgentAction::Duplicate,
+                    ..
+                }
+        ) {
+            return true;
+        }
+        if !self.admit_navigation(Destination::ExternalNavigation(intent)) {
+            return false;
+        }
+        let mut state = self.state.write();
+        state.editor = None;
+        state.settings.open = false;
+        state.loadout = false;
+        true
+    }
+
+    fn admit_navigation(mut self, destination: Destination) -> bool {
         if !self.session_ready() {
-            return;
+            return false;
+        }
+        if self.state.peek().deferred.is_some() {
+            return false;
         }
         let targets = self
             .state
             .peek()
             .closing_targets(&destination, self.selected().as_deref());
+        if targets.contains(&Target::Settings)
+            || matches!(destination, Destination::ExternalNavigation(_))
+        {
+            if let Some(target) = self
+                .sections
+                .peek()
+                .targets()
+                .into_iter()
+                .find(|target| target.blocks_close())
+            {
+                let mut state = self.state.write();
+                state.section_guard = Some(target.id);
+                state.deferred = Some(destination);
+                return false;
+            }
+        }
         {
             let mut state = self.state.write();
             state.sync_dirty();
             for target in targets {
                 if !state.life.request_close(target) {
                     state.deferred = Some(destination);
-                    return;
+                    return false;
                 }
             }
         }
-        self.perform(destination);
+        true
     }
 
     fn perform(mut self, destination: Destination) {
         match destination {
+            Destination::ExternalNavigation(intent) => {
+                {
+                    let mut state = self.state.write();
+                    state.deferred = None;
+                    state.editor = None;
+                    state.loadout = false;
+                    state.settings.open = false;
+                }
+                if self.session_ready() {
+                    self.on_navigate.call(intent);
+                }
+            }
             Destination::Settings => {
                 {
                     let mut state = self.state.write();
@@ -122,6 +193,7 @@ impl Context {
                 }
                 self.load_settings();
                 self.load_skills();
+                self.load_integration_inventory();
             }
             Destination::Loadout(id) => {
                 {
@@ -130,7 +202,11 @@ impl Context {
                     state.settings.open = false;
                     state.loadout = true;
                 }
-                self.ui.write().selected_node = Some(id.clone());
+                if self.selected().as_ref() != Some(&id) {
+                    self.on_navigate.call(
+                        saturn_app_client::surfaces::shell::ShellIntent::SelectAgent(id.clone()),
+                    );
+                }
                 self.load_agent(id, false);
             }
             Destination::CloseLoadout => {
@@ -157,13 +233,64 @@ impl Context {
                 }
             }
             Destination::CloseEditor => self.state.write().editor = None,
+            Destination::SignOut => {
+                let epoch = self.state.peek().life.session;
+                self.state.write().signing_out = true;
+                spawn(async move {
+                    let valid = || {
+                        self.state.try_peek().is_ok_and(|state| {
+                            state.life.session == epoch && state.user == self.user_id()
+                        })
+                    };
+                    if !valid() {
+                        return;
+                    }
+                    let _ = api::logout().await;
+                    if valid() {
+                        let mut user = self.user.write();
+                        user.user = None;
+                        user.error = None;
+                    }
+                });
+            }
         }
     }
 
     pub fn keep_editing(mut self) {
         let mut state = self.state.write();
         state.life.cancel_close();
+        state.section_guard = None;
         state.deferred = None;
+    }
+
+    pub fn discard_section(mut self, id: String) {
+        if self.state.peek().section_guard.as_ref() != Some(&id) {
+            return;
+        }
+        let target = self
+            .sections
+            .peek()
+            .targets()
+            .into_iter()
+            .find(|target| target.id == id);
+        if target.is_some_and(|target| !target.can_discard()) {
+            return;
+        }
+        if !self
+            .sections
+            .peek()
+            .command(super::sections::SectionGuardCommand::Discard(id))
+        {
+            return;
+        }
+        let next = {
+            let mut state = self.state.write();
+            state.section_guard = None;
+            state.deferred.take()
+        };
+        if let Some(next) = next {
+            self.navigate(next);
+        }
     }
 
     pub fn discard(mut self, expected: Target) {
@@ -267,7 +394,16 @@ impl Context {
                         .map(|skill| AttachedItem {
                             id: skill.name.clone(),
                             name: skill.name,
-                            detail: skill.description,
+                            detail: format!(
+                                "{} · attached by {} · uses {} · last {}",
+                                skill.description,
+                                skill.attached_by,
+                                skill.use_count,
+                                skill
+                                    .attachment_last_used_at
+                                    .map(|v| v.to_string())
+                                    .unwrap_or_else(|| "never".into())
+                            ),
                             kind: EditorKind::Skill,
                             human_pinned: skill.attached_by == "user",
                         })
@@ -283,21 +419,21 @@ impl Context {
                 Ok(items) => {
                     draft.integrations = items
                         .into_iter()
-                        .filter_map(|item| {
+                        .map(|item| {
                             let kind = match item.kind {
                                 crate::models::IntegrationKind::Http => EditorKind::Http,
                                 crate::models::IntegrationKind::Mcp => EditorKind::Mcp,
                                 crate::models::IntegrationKind::Schedule => EditorKind::Schedule,
                                 crate::models::IntegrationKind::Watcher => EditorKind::Watcher,
-                                crate::models::IntegrationKind::Webhook => return None,
+                                crate::models::IntegrationKind::Webhook => EditorKind::Webhook,
                             };
-                            Some(AttachedItem {
+                            AttachedItem {
                                 id: item.id,
                                 name: item.name,
-                                detail: item.status,
+                                detail: format!("{:?} · {}", item.kind, item.status),
                                 kind,
                                 human_pinned: false,
-                            })
+                            }
                         })
                         .collect()
                 }
@@ -364,13 +500,13 @@ impl Context {
             SettingsIntent::KeepEditing => self.keep_editing(),
             SettingsIntent::DiscardAndClose => self.discard(Target::Settings),
             SettingsIntent::Navigate(category)
-                if matches!(category, Category::Instructions | Category::Skills) =>
+                if super::data::LIVE_SETTINGS_CATEGORIES.contains(&category) =>
             {
                 self.state.write().settings.category = category;
             }
             SettingsIntent::Search(query) => self.state.write().settings.query = query,
             SettingsIntent::SearchResult(category, highlight)
-                if matches!(category, Category::Instructions | Category::Skills) =>
+                if super::data::LIVE_SETTINGS_CATEGORIES.contains(&category) =>
             {
                 let mut state = self.state.write();
                 state.settings.category = category;
@@ -402,23 +538,33 @@ impl Context {
             SettingsIntent::RetryLoad => {
                 self.load_settings();
                 self.load_skills();
+                self.load_integration_inventory();
             }
             SettingsIntent::InventorySearch(query) => {
-                if let Some(inventory) = self.state.write().settings.inventories.first_mut() {
+                if let Some(inventory) = self.state.write().settings.inventory_mut() {
                     inventory.query = query;
                 }
             }
             SettingsIntent::InventorySelect(selected) => {
-                if let Some(inventory) = self.state.write().settings.inventories.first_mut() {
-                    inventory.selected = selected;
+                if let Some(inventory) = self.state.write().settings.inventory_mut() {
+                    inventory.selected = selected.clone();
+                }
+                if let Some(id) = selected {
+                    let category = self.state.peek().settings.category;
+                    match category {
+                        Category::Skills => self.load_skill_detail(id),
+                        Category::Integrations => self.load_integration_detail(id),
+                        _ => {}
+                    }
                 }
             }
             SettingsIntent::InventoryFilter(key, value) => {
-                if let Some(inventory) = self.state.write().settings.inventories.first_mut() {
+                if let Some(inventory) = self.state.write().settings.inventory_mut() {
                     match key.as_str() {
                         "kind" => inventory.kind = value,
                         "origin" => inventory.origin = value,
                         "status" => inventory.status = value,
+                        "association" => inventory.association = value,
                         _ => {}
                     }
                 }
@@ -540,6 +686,7 @@ impl Context {
             }
             LoadoutIntent::Edit(request) => self.navigate(Destination::Editor(request)),
             LoadoutIntent::OpenPicker(PickerKind::Skills) => self.open_skill_picker(id),
+            LoadoutIntent::OpenPicker(PickerKind::Integrations) => self.open_integration_picker(id),
             LoadoutIntent::SearchPicker(query) => {
                 if let Some(picker) = self
                     .state
@@ -556,11 +703,30 @@ impl Context {
                     draft.picker = None;
                 }
             }
-            LoadoutIntent::Attach(name) => self.attach_skill(id, name, false),
+            LoadoutIntent::Attach(name) => {
+                let integration = self
+                    .state
+                    .peek()
+                    .agents
+                    .get(&id)
+                    .and_then(|draft| draft.picker.as_ref())
+                    .is_some_and(|picker| picker.kind == PickerKind::Integrations);
+                if integration {
+                    self.attach_integration(id, name);
+                } else {
+                    self.attach_skill(id, name, false);
+                }
+            }
             LoadoutIntent::Remove {
                 kind: EditorKind::Skill,
                 item_id,
             } => self.attach_skill(id, item_id, true),
+            LoadoutIntent::Remove { kind: _, item_id } => {
+                self.confirm_integration(super::integrations::Mutation::Detach {
+                    agent: id,
+                    id: item_id,
+                })
+            }
             _ => {
                 let mut state = self.state.write();
                 let Some(draft) = state.agents.get_mut(&id) else {
@@ -757,3 +923,117 @@ fn override_ref(value: &Override<String>) -> Option<Option<&str>> {
 }
 
 mod skills;
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::super::sections::{SectionCoordinator, SectionGuardCommand, SectionTarget};
+    use super::*;
+    use crate::models::User;
+    use saturn_app_client::surfaces::shell::ShellIntent;
+    #[test]
+    fn external_navigation_keeps_one_intent_rechecks_live_guards_and_resumes_once() {
+        fn root() -> Element {
+            let mut dirty = use_signal(|| true);
+            let mut pending = use_signal(|| false);
+            let mut resumes = use_signal(Vec::<ShellIntent>::new);
+            let state = use_signal(|| ConfigurationState {
+                user: Some("u".into()),
+                ..Default::default()
+            });
+            let sections = use_signal(|| SectionCoordinator {
+                readers: vec![Callback::new(move |_| {
+                    vec![SectionTarget {
+                        id: "personal".into(),
+                        dirty: *dirty.peek(),
+                        pending: *pending.peek(),
+                        ..Default::default()
+                    }]
+                })],
+                guards: vec![Callback::new(move |command| {
+                    if !matches!(command, SectionGuardCommand::Discard(_)) || *pending.peek() {
+                        return false;
+                    }
+                    dirty.set(false);
+                    true
+                })],
+            });
+            let mut context = Context {
+                state,
+                sections,
+                graph: use_signal(GraphState::default),
+                user: use_signal(|| CurrentUserState {
+                    user: Some(User {
+                        id: "u".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ui: use_signal(UiState::default),
+                on_navigate: EventHandler::new(move |intent| resumes.write().push(intent)),
+            };
+            assert!(!context.request_navigation(ShellIntent::SelectAgent("a".into())));
+            assert!(!context.request_navigation(ShellIntent::SelectAgent("b".into())));
+            assert!(
+                matches!(state.peek().deferred,Some(Destination::ExternalNavigation(ShellIntent::SelectAgent(ref id))) if id=="a")
+            );
+            pending.set(true);
+            context.discard_section("personal".into());
+            assert!(resumes.peek().is_empty());
+            pending.set(false);
+            context.discard_section("personal".into());
+            assert_eq!(&*resumes.peek(), &[ShellIntent::SelectAgent("a".into())]);
+            context.discard_section("personal".into());
+            assert_eq!(resumes.peek().len(), 1);
+            dirty.set(true);
+            assert!(!context.request_navigation(ShellIntent::NewChat));
+            context.keep_editing();
+            assert!(state.peek().deferred.is_none());
+            assert!(*dirty.peek());
+            dirty.set(false);
+            context.ui.write().selected_node = Some("current".into());
+            context.navigate(Destination::Loadout("other".into()));
+            assert_eq!(context.ui.peek().selected_node.as_deref(), Some("current"));
+            assert_eq!(
+                resumes.peek().last(),
+                Some(&ShellIntent::SelectAgent("other".into()))
+            );
+            rsx! {}
+        }
+        VirtualDom::new(root).rebuild_in_place();
+    }
+    #[test]
+    fn every_exposed_settings_category_supports_direct_and_search_navigation() {
+        fn root() -> Element {
+            let mut state = use_signal(ConfigurationState::default);
+            let context = Context {
+                state,
+                sections: use_signal(SectionCoordinator::default),
+                graph: use_signal(GraphState::default),
+                user: use_signal(CurrentUserState::default),
+                ui: use_signal(UiState::default),
+                on_navigate: EventHandler::new(|_| {}),
+            };
+            for category in super::super::data::LIVE_SETTINGS_CATEGORIES {
+                context.settings_intent(SettingsIntent::Navigate(category));
+                assert_eq!(state.peek().settings.category, category);
+                state.write().settings.query = "search".into();
+                context.settings_intent(SettingsIntent::SearchResult(category, "control".into()));
+                assert_eq!(state.peek().settings.category, category);
+                assert_eq!(state.peek().settings.highlight.as_deref(), Some("control"));
+                assert!(state.peek().settings.query.is_empty());
+            }
+            for category in Category::ALL {
+                if super::super::data::LIVE_SETTINGS_CATEGORIES.contains(&category) {
+                    continue;
+                }
+                let before = state.peek().settings.category;
+                context.settings_intent(SettingsIntent::Navigate(category));
+                context
+                    .settings_intent(SettingsIntent::SearchResult(category, "unsupported".into()));
+                assert_eq!(state.peek().settings.category, before);
+            }
+            rsx! {}
+        }
+        VirtualDom::new(root).rebuild_in_place();
+    }
+}

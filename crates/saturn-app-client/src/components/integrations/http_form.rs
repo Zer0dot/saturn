@@ -418,6 +418,7 @@ fn auth_kind_str(k: HttpAuthKind) -> &'static str {
     match k {
         HttpAuthKind::None => "none",
         HttpAuthKind::Bearer => "bearer",
+        HttpAuthKind::Bot => "bot",
         HttpAuthKind::ApiKey => "api_key",
         HttpAuthKind::Basic => "basic",
         HttpAuthKind::UrlInline => "url_inline",

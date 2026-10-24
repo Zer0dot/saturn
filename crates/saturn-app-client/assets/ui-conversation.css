@@ -1,4 +1,4 @@
-.saturn-ui .ui-conversation { color: var(--ui-text); min-width: 0; font: 13px/1.45 var(--ui-font); }
+.saturn-ui .ui-conversation { color: var(--ui-text); min-width: 0; font: calc(13px * var(--cv-scale, 1))/1.45 var(--ui-font); }
 .saturn-ui .ui-conversation .cv-transcript { max-height: 62dvh; overflow: auto; scrollbar-width: thin; scrollbar-color: var(--ui-border) transparent; padding: 16px 0 36px; overflow-anchor: none; }
 /* An embedded conversation owns its one bounded history scrollport. It must
    not combine the standalone 62dvh cap with a second parent scroll boundary. */
@@ -10,6 +10,7 @@
 .saturn-ui .ui-conversation .cv-entry { max-width: 740px; margin: 0 auto 24px; min-width: 0; }
 .saturn-ui .ui-conversation .cv-message-entry { margin-bottom: 39px; }
 .saturn-ui .ui-conversation .cv-prose { white-space: pre-wrap; overflow-wrap: anywhere; }
+.saturn-ui .ui-conversation .cv-markdown { white-space: normal; }
 .saturn-ui .ui-conversation .cv-human { position: relative; display: flex; flex-direction: column; align-items: flex-end; margin: 2px 0 0; }
 .saturn-ui .ui-conversation .cv-human-bubble { max-width: 76%; background: #151617; padding: 10px 14px; border-radius: 15px; }
 .saturn-ui .ui-conversation .cv-assistant { position: relative; padding: 0; line-height: 1.45; }
@@ -42,7 +43,7 @@
 .saturn-ui .ui-conversation .cv-rewind-info p { margin: 8px; }
 /* The same input rests at the canonical chat dimensions; Shell supplies the
    78px / 15px-radius starting pose. Extra files shrink/scroll above the same input. */
-.saturn-ui .ui-conversation.cv-composer { display: flex; flex-direction: column; justify-content: center; min-height: var(--ui-composer-min-height,48px); max-height: var(--ui-composer-max-height,none); max-width: 740px; margin: 0 auto; border: 1px solid var(--ui-composer-border,#393631); border-radius: var(--ui-composer-radius,8px); padding: 6px var(--ui-composer-pad-x,14px); background: var(--ui-composer-bg,var(--ui-surface)); transition: min-height 650ms cubic-bezier(.2,.75,.2,1), border-radius 650ms cubic-bezier(.2,.75,.2,1), background-color 650ms cubic-bezier(.2,.75,.2,1); }
+.saturn-ui .ui-conversation.cv-composer { position: relative; display: flex; flex-direction: column; justify-content: center; min-height: var(--ui-composer-min-height,48px); max-height: var(--ui-composer-max-height,none); max-width: 740px; margin: 0 auto; border: 1px solid var(--ui-composer-border,#393631); border-radius: var(--ui-composer-radius,8px); padding: 6px var(--ui-composer-pad-x,14px); background: var(--ui-composer-bg,var(--ui-surface)); transition: min-height 650ms cubic-bezier(.2,.75,.2,1), border-radius 650ms cubic-bezier(.2,.75,.2,1), background-color 650ms cubic-bezier(.2,.75,.2,1); }
 .saturn-ui .ui-conversation.cv-composer:focus-within { border-color: #74634b; }
 .saturn-ui .ui-conversation .cv-composer-text { flex: 0 1 auto; height: 34px; min-height: var(--ui-composer-input-min-height,34px); max-height: 320px; min-width: 0; padding: 6px 78px 6px 0; overflow: auto; resize: none; font: 400 var(--ui-composer-font-size,12.5px)/22px var(--ui-font); letter-spacing: -.015em; color: #e6e1d8; }
 .saturn-ui .ui-conversation .cv-composer-text::placeholder { color: #89847c; opacity: 1; }
@@ -139,3 +140,18 @@
 @media (hover: none) {
     .saturn-ui .ui-conversation .cv-message-actions { opacity: 1; pointer-events: auto; }
 }
+
+.saturn-ui .ui-conversation .cv-priority { display: inline-flex; gap: 6px; align-items: center; color: var(--ui-muted); font-size: 11px; cursor: pointer; }
+.saturn-ui .ui-conversation .cv-priority input { accent-color: var(--ui-accent); }
+.saturn-ui .ui-conversation .cv-composer-footer .cv-priority { grid-column: 1; grid-row: 1; justify-self: end; pointer-events: auto; }
+.saturn-ui .ui-conversation .cv-composer-text { padding-right: 170px; }
+@media (max-width: 640px) {
+    .saturn-ui .ui-conversation .cv-composer-footer .cv-priority { grid-column: 2; }
+    .saturn-ui .ui-conversation .cv-composer-text { padding-right: 0; }
+}
+
+/* Minimal top-edge resize grip: no added layout row or send-transition height. */
+.saturn-ui .ui-conversation .cv-resize { position:absolute; top:-8px; right:12px; width:24px; height:16px; border:0; border-radius:4px; padding:0; color:var(--ui-muted); background:var(--ui-surface); cursor:ns-resize; font-size:12px; line-height:14px; touch-action:none; }
+.saturn-ui .ui-conversation .cv-resize:focus-visible { outline:1px solid var(--ui-accent); }
+.saturn-ui .ui-conversation .cv-auto-size { position:absolute; top:-18px; right:44px; border:0; background:var(--ui-surface); color:var(--ui-muted); font-size:10px; border-radius:3px; }
+.saturn-ui .ui-conversation .cv-composer-text { max-height:min(360px,45dvh); }

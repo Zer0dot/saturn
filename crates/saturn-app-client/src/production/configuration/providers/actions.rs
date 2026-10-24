@@ -1,0 +1,490 @@
+use super::*;
+use crate::helpers::provider_models::{prefill_tiers, supports_discovery};
+use crate::models::parse_override_inputs;
+
+pub(crate) fn confirm(message: &str) -> bool {
+    web_sys::window()
+        .and_then(|window| window.confirm_with_message(message).ok())
+        .unwrap_or(false)
+}
+fn target(action: &ProviderIntent) -> Option<String> {
+    use ProviderIntent::*;
+    Some(match action {
+        SaveKey(id) | RemoveKey(id) | Discover(id) if BUILTIN_IDS.contains(&id.as_str()) => {
+            format!("provider:{id}")
+        }
+        SaveCustomKey(id) | RemoveCustom(id) => format!("custom:{id}"),
+        AddModel(id) => format!("custom-model:{id}"),
+        RemoveModel(id) => format!("model:{id}"),
+        CreateCustom | TestCustom => "custom:new".into(),
+        CodexStart | CodexComplete | CodexRefresh | CodexLogout => "codex:login".into(),
+        Tier(name, _) | ResetTier(name) if project::tier(name).is_some() => format!("tier:{name}"),
+        Prefill => "tier:prefill".into(),
+        DefaultTier(_) => "models:default".into(),
+        Effort(_) => "models:effort".into(),
+        SaveContext(key) | ResetContext(key) => format!("context:{key}"),
+        _ => return None,
+    })
+}
+#[derive(Default)]
+struct Outcome {
+    note: String,
+    authorization: Option<String>,
+}
+impl Context {
+    pub(super) fn action(mut self, action: ProviderIntent) {
+        if !self.live() || self.state.peek().loading {
+            return;
+        }
+        let Some(target) = target(&action) else {
+            return;
+        };
+        use ProviderIntent::*;
+        let confirmation = match &action {
+            RemoveKey(_) => Some("Remove Saturn's stored provider key? A deployment-supplied key may remain active. Models and future requests may be affected; this does not revoke the remote key."),
+            RemoveCustom(_) => Some("Remove this custom provider and its models? Future requests using them may be affected. This does not revoke the upstream credential."),
+            RemoveModel(_) => Some("Remove this custom model? Saturn applies its existing reference-healing behavior to future requests."),
+            CodexLogout => Some("Disconnect ChatGPT from Saturn? Future Codex requests will require sign-in again."),
+            _ => None,
+        };
+        if confirmation.is_some_and(|message| !confirm(message)) || !self.live() {
+            return;
+        }
+        if matches!(action, CreateCustom) && self.state.peek().testing {
+            return;
+        }
+        if matches!(action, TestCustom) {
+            self.test();
+            return;
+        }
+        if matches!(action, CreateCustom)
+            && (self.state.peek().created_provider.is_some()
+                || self
+                    .state
+                    .peek()
+                    .guards
+                    .targets
+                    .get(&target)
+                    .is_some_and(|status| status.unknown))
+        {
+            self.state.write().guards.targets.entry(target).or_default().error = Some("A previous create outcome needs reconciliation. Refresh to inspect saved providers, then discard this draft before starting another provider; no duplicate create was sent.".into());
+            return;
+        }
+        let Some(ticket) = self.state.write().guards.begin(&target) else {
+            return;
+        };
+        let Some(expected) = self.state.peek().session.clone() else {
+            return;
+        };
+        spawn(async move {
+            if !self.current(&expected, &target, ticket) {
+                return;
+            }
+            let result = self.perform(action, &expected, &target, ticket).await;
+            if !self.current(&expected, &target, ticket) {
+                return;
+            }
+            match result {
+                Ok(outcome) => {
+                    let fresh = fetch().await;
+                    if !self.current(&expected, &target, ticket) {
+                        return;
+                    }
+                    let mut state = self.state;
+                    let mut state = state.write();
+                    match fresh {
+                        Ok(fresh) => {
+                            state.snapshot = Some(fresh);
+                            {
+                                state.keys.remove(&target);
+                                if target == "custom:new" {
+                                    state.custom = Default::default();
+                                    state.created_provider = None;
+                                    state.selected.clear();
+                                }
+                                if let Some(id) = target.strip_prefix("custom-model:") {
+                                    state.model_drafts.remove(id);
+                                }
+                                if let Some(key) = target.strip_prefix("context:") {
+                                    state.contexts.remove(key);
+                                }
+                                if target == "codex:login" {
+                                    state.redirect.clear();
+                                }
+                            }
+                            if let Some(url) = outcome.authorization {
+                                state.authorize_url = Some(url);
+                            }
+                            state.guards.finish(&target, ticket, Ok(outcome.note));
+                        }
+                        Err(_) => {
+                            state.guards.finish(&target, ticket, Err("The request may have applied, but canonical refresh failed. Draft retained; reload before retrying.".into()));
+                        }
+                    }
+                }
+                Err(message) => {
+                    self.state
+                        .write()
+                        .guards
+                        .finish(&target, ticket, Err(message));
+                }
+            }
+        });
+    }
+    async fn perform(
+        mut self,
+        action: ProviderIntent,
+        expected: &SectionSession,
+        target: &str,
+        ticket: u64,
+    ) -> Result<Outcome, String> {
+        let fresh = fetch().await.map_err(|_| {
+            "Preflight refresh failed. Nothing was changed; draft retained.".to_string()
+        })?;
+        if !self.current(expected, target, ticket) {
+            return Err("Session or target changed.".into());
+        }
+        let draft = {
+            let state = self.state.peek();
+            State {
+                keys: state
+                    .keys
+                    .get(target)
+                    .map(|key| [(target.to_string(), key.clone())].into_iter().collect())
+                    .unwrap_or_default(),
+                custom: if matches!(&action, ProviderIntent::CreateCustom) {
+                    state.custom.clone()
+                } else {
+                    Default::default()
+                },
+                selected: if matches!(&action, ProviderIntent::CreateCustom) {
+                    state.selected.clone()
+                } else {
+                    Default::default()
+                },
+                redirect: if matches!(&action, ProviderIntent::CodexComplete) {
+                    state.redirect.clone()
+                } else {
+                    String::new()
+                },
+                model_drafts: match &action {
+                    ProviderIntent::AddModel(id) => state
+                        .model_drafts
+                        .get(id)
+                        .map(|draft| [(id.clone(), draft.clone())].into_iter().collect())
+                        .unwrap_or_default(),
+                    _ => Default::default(),
+                },
+                contexts: match &action {
+                    ProviderIntent::SaveContext(key) => state
+                        .contexts
+                        .get(key)
+                        .map(|draft| [(key.clone(), draft.clone())].into_iter().collect())
+                        .unwrap_or_default(),
+                    _ => Default::default(),
+                },
+                ..Default::default()
+            }
+        };
+        use ProviderIntent::*;
+        let mut outcome = Outcome {
+            note: "Saved and refreshed from Saturn.".into(),
+            ..Default::default()
+        };
+        let result = match action {
+            SaveKey(id) => {
+                let key = draft
+                    .keys
+                    .get(target)
+                    .filter(|key| !key.trim().is_empty())
+                    .ok_or("Enter a new key.")?;
+                outcome.note = "Key saved; connectivity not tested.".into();
+                api::set_provider_key(&id, key).await
+            }
+            RemoveKey(id) => {
+                outcome.note = "Stored key removed; effective configuration refreshed.".into();
+                api::delete_provider_key(&id).await
+            }
+            Discover(id) => {
+                if !supports_discovery(&id) {
+                    return Err(
+                        "This provider does not support model discovery; use its current catalog."
+                            .into(),
+                    );
+                }
+                let changed = api::discover_provider_models(&id).await.map_err(|_| {
+                    "Model discovery failed; existing catalog retained.".to_string()
+                })?;
+                outcome.note = if changed {
+                    "Model catalog updated."
+                } else {
+                    "Model catalog already current."
+                }
+                .into();
+                Ok(())
+            }
+            CreateCustom => {
+                let custom = &draft.custom;
+                if custom.name.trim().is_empty() || custom.url.trim().is_empty() {
+                    return Err("Display name and base URL are required.".into());
+                }
+                let protocol = if custom.protocol.is_empty() {
+                    "openai"
+                } else {
+                    &custom.protocol
+                };
+                if !["openai", "openai_resp", "anthropic", "gemini"].contains(&protocol) {
+                    return Err("Choose a supported protocol.".into());
+                }
+                let id = api::create_custom_provider(&custom.name, &custom.url, protocol, &custom.key).await.map_err(|_| "Provider could not be saved; draft retained. No successful connection test is implied.".to_string())?;
+                if !self.current(expected, target, ticket) {
+                    return Err(
+                        "Session changed after provider creation; refresh to inspect the result."
+                            .into(),
+                    );
+                }
+                self.state.write().created_provider = Some(id.clone());
+                let mut failed = Vec::new();
+                for model in &draft.selected {
+                    if !self.current(expected, target, ticket) {
+                        return Err("Session changed after provider creation; reload to inspect the result.".into());
+                    }
+                    if api::add_custom_model(&id, model, model).await.is_err() {
+                        failed.push(model.clone());
+                    }
+                }
+                outcome.note = if failed.is_empty() {
+                    "Provider and selected models saved; connectivity is not verified by saving."
+                        .into()
+                } else {
+                    format!("Provider saved; these model IDs failed: {}. Add them manually in the saved provider.", failed.join(", "))
+                };
+                Ok(())
+            }
+            SaveCustomKey(id) => {
+                let provider = fresh
+                    .custom
+                    .iter()
+                    .find(|provider| provider.id == id && provider.managed_by.is_none())
+                    .ok_or("Provider no longer exists or is managed by sign-in.")?;
+                let key = draft
+                    .keys
+                    .get(target)
+                    .filter(|key| !key.trim().is_empty())
+                    .ok_or("Enter a replacement key.")?;
+                api::update_custom_provider_key(
+                    &id,
+                    &provider.display_name,
+                    &provider.base_url,
+                    &provider.wire_protocol,
+                    key,
+                )
+                .await
+            }
+            RemoveCustom(id) => {
+                if !fresh
+                    .custom
+                    .iter()
+                    .any(|provider| provider.id == id && provider.managed_by.is_none())
+                {
+                    return Err("Provider no longer exists or is sign-in managed.".into());
+                }
+                api::delete_custom_provider(&id).await
+            }
+            AddModel(id) => {
+                if !fresh
+                    .custom
+                    .iter()
+                    .any(|provider| provider.id == id && provider.managed_by.is_none())
+                {
+                    return Err("Provider no longer exists or is sign-in managed.".into());
+                }
+                let (model, label) = draft.model_drafts.get(&id).ok_or("Enter a model ID.")?;
+                if model.trim().is_empty() {
+                    return Err("Enter a model ID.".into());
+                }
+                api::add_custom_model(
+                    &id,
+                    model.trim(),
+                    if label.trim().is_empty() {
+                        model.trim()
+                    } else {
+                        label.trim()
+                    },
+                )
+                .await
+                .map(|_| ())
+            }
+            RemoveModel(id) => {
+                if !fresh.custom.iter().any(|provider| {
+                    provider.managed_by.is_none()
+                        && provider.models.iter().any(|model| model.id == id)
+                }) {
+                    return Err("Model no longer exists or is sign-in managed.".into());
+                }
+                api::delete_custom_model(&id).await
+            }
+            CodexStart => {
+                let url = api::start_codex_login().await.map_err(|_| "Could not start Codex sign-in. Callback port may be busy; refresh status and retry.".to_string())?;
+                if !url.starts_with("https://") {
+                    return Err("Unexpected consent URL; sign-in was not opened.".into());
+                }
+                outcome.authorization = Some(url);
+                outcome.note = "Sign-in started, not completed. Open provider consent, then refresh or paste the redirect address.".into();
+                Ok(())
+            }
+            CodexComplete => {
+                if draft.redirect.trim().is_empty() {
+                    return Err("Paste the complete redirect address.".into());
+                }
+                api::complete_codex_login(draft.redirect.trim()).await
+            }
+            CodexRefresh => {
+                let result = api::refresh_codex_models().await.map_err(|_| "Codex model refresh failed; saved models retained. Reconnect if sign-in expired.".to_string())?;
+                outcome.note = format!(
+                    "{} Codex models; catalog {}.",
+                    result.count,
+                    if result.changed {
+                        "updated"
+                    } else {
+                        "unchanged"
+                    }
+                );
+                Ok(())
+            }
+            CodexLogout => {
+                self.state.write().authorize_url = None;
+                api::logout_codex().await
+            }
+            Tier(name, model) => {
+                if !fresh
+                    .models
+                    .iter()
+                    .any(|entry| entry.id == model && entry.dispatchable)
+                {
+                    return Err("Choose a currently available model.".into());
+                }
+                api::set_tier_models(
+                    (name == "cheap").then_some(model.as_str()),
+                    (name == "normal").then_some(model.as_str()),
+                    (name == "powerful").then_some(model.as_str()),
+                )
+                .await
+            }
+            ResetTier(name) => {
+                api::delete_tier_model(project::tier(&name).ok_or("Unknown tier.")?).await
+            }
+            DefaultTier(name) => {
+                api::set_default_tier(project::tier(&name).ok_or("Unknown tier.")?).await
+            }
+            Effort(value) => {
+                if !["off", "low", "medium", "high", "xhigh", "max"].contains(&value.as_str()) {
+                    return Err("Unknown reasoning effort.".into());
+                }
+                api::set_default_reasoning_effort(&value).await
+            }
+            Prefill => {
+                let (cheap, normal, powerful) = prefill_tiers(&fresh.keys);
+                if ![cheap, normal, powerful].iter().flatten().all(|id| {
+                    fresh
+                        .models
+                        .iter()
+                        .any(|model| model.id == *id && model.dispatchable)
+                }) {
+                    return Err("Recommended model catalog is not available yet.".into());
+                }
+                api::set_tier_models(cheap, normal, powerful).await
+            }
+            SaveContext(key) => {
+                let context = draft
+                    .contexts
+                    .get(&key)
+                    .ok_or("No context draft to apply.")?;
+                if fresh
+                    .context
+                    .overrides
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_default()
+                    != context.baseline
+                {
+                    return Err("This model's saved overrides changed. Reload this draft before applying; input retained.".into());
+                }
+                let fallback = fresh
+                    .context
+                    .discovered
+                    .get(&key)
+                    .map(|value| value.max_tokens)
+                    .unwrap_or(fresh.context.global.max_tokens);
+                let value = parse_override_inputs(
+                    &context.max,
+                    &context.threshold,
+                    &context.retain,
+                    fallback,
+                )?;
+                if value.max_tokens.is_none()
+                    && value.compact_threshold.is_none()
+                    && value.retain_percent.is_none()
+                {
+                    api::delete_model_context(&key).await
+                } else {
+                    api::set_model_context(
+                        &key,
+                        value.max_tokens,
+                        value.compact_threshold,
+                        value.retain_percent,
+                    )
+                    .await
+                }
+            }
+            ResetContext(key) => api::delete_model_context(&key).await,
+            _ => return Err("Unsupported action.".into()),
+        };
+        result.map_err(|_| "Request failed or its outcome is uncertain. Draft retained; reload to reconcile before retrying.".to_string())?;
+        Ok(outcome)
+    }
+    fn cancel_test(mut self, expected: &SectionSession, ticket: u64) {
+        let owns_session = state::same_session(&self.state.peek().session, expected);
+        if owns_session {
+            self.state.write().cancel_test(ticket);
+        }
+    }
+    fn test(mut self) {
+        if !self.live() || self.state.peek().guards.busy() {
+            return;
+        }
+        let draft = self.state.peek().custom.clone();
+        if draft.url.trim().is_empty() {
+            self.state
+                .write()
+                .guards
+                .targets
+                .entry("custom:new".into())
+                .or_default()
+                .error = Some("Enter a base URL before checking the connection.".into());
+            return;
+        }
+        let Some(expected) = self.state.peek().session.clone() else {
+            return;
+        };
+        let Some(ticket) = self.state.write().begin_test() else {
+            return;
+        };
+        spawn(async move {
+            if !self.accepts(&expected) || !self.state.peek().current_test(ticket) {
+                self.cancel_test(&expected, ticket);
+                return;
+            }
+            let result = api::test_custom_provider(&draft.url, &draft.key).await;
+            if !self.accepts(&expected) || !self.state.peek().current_test(ticket) {
+                self.cancel_test(&expected, ticket);
+                return;
+            }
+            let models = match result {
+                Ok(result) if result.ok => Ok(result.models),
+                _ => Err(()),
+            };
+            self.state.write().finish_test(ticket, models);
+        });
+    }
+}

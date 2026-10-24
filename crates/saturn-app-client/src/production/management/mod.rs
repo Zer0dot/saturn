@@ -1,0 +1,264 @@
+mod avatar;
+pub(super) mod contract;
+mod mutate;
+#[cfg(test)]
+mod tests;
+mod view;
+
+use crate::{
+    models::{AvatarModalState, GraphState, UiState},
+    net::api,
+    production::configuration::sections::{SectionSession, SectionsInput},
+};
+pub(super) use contract::{ManagementCommitted, ManagementIntent};
+use dioxus::prelude::*;
+use std::collections::BTreeSet;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    Terminate,
+    Restore,
+    StopAll,
+    ClearPending,
+}
+#[derive(Clone)]
+struct Plan {
+    action: Action,
+    targets: Vec<String>,
+    selected: Option<String>,
+}
+#[derive(Default)]
+struct State {
+    session: Option<SectionSession>,
+    open: bool,
+    generation: u64,
+    loading: bool,
+    terminated: Vec<api::TerminatedAgent>,
+    selected: BTreeSet<String>,
+    confirmation: Option<Plan>,
+    pending: Option<u64>,
+    results: Vec<(String, Result<String, String>)>,
+    error: Option<String>,
+    avatar_identity: u64,
+    avatar_pending: bool,
+}
+#[derive(Clone, Copy, PartialEq)]
+struct Controller {
+    input: Signal<SectionsInput>,
+    state: Signal<State>,
+    graph: Signal<GraphState>,
+    ui: Signal<UiState>,
+    avatar: Signal<AvatarModalState>,
+    on_committed: EventHandler<ManagementCommitted>,
+    mounted: Signal<crate::helpers::hooks::Mounted>,
+    avatar_owner: Signal<std::rc::Rc<std::cell::RefCell<Option<crate::models::AvatarWriteGuard>>>>,
+}
+impl Controller {
+    fn live(self, expected: &SectionSession) -> bool {
+        self.state
+            .try_peek()
+            .is_ok_and(|state| state.session.as_ref() == Some(expected))
+            && self
+                .input
+                .try_peek()
+                .is_ok_and(|input| input.accepts(expected))
+    }
+    fn current(self, expected: &SectionSession, ticket: u64) -> bool {
+        self.live(expected)
+            && self
+                .state
+                .try_peek()
+                .is_ok_and(|state| state.pending == Some(ticket))
+    }
+    fn load(mut self) {
+        let Some(session) = self
+            .state
+            .peek()
+            .session
+            .clone()
+            .filter(|session| self.live(session))
+        else {
+            return;
+        };
+        if self.state.peek().loading {
+            return;
+        }
+        let generation = {
+            let mut state = self.state.write();
+            state.generation = state.generation.wrapping_add(1);
+            state.loading = true;
+            state.generation
+        };
+        spawn(async move {
+            if !self.live(&session) {
+                return;
+            }
+            let result = api::fetch_terminated_agents().await;
+            if !self.live(&session) || self.state.peek().generation != generation {
+                return;
+            }
+            let mut state = self.state.write();
+            state.loading = false;
+            match result {
+                Ok(mut rows) => {
+                    rows.retain(|row| row.ephemeral_parent_id.is_none());
+                    rows.sort_by(|a, b| {
+                        a.title
+                            .to_lowercase()
+                            .cmp(&b.title.to_lowercase())
+                            .then(a.id.cmp(&b.id))
+                    });
+                    state.terminated = rows;
+                    state.error = None;
+                }
+                Err(error) => {
+                    state.error = Some(format!("Could not load terminated agents: {error}"))
+                }
+            }
+        });
+    }
+    fn request(mut self, intent: ManagementIntent) {
+        let Some(session) = self
+            .state
+            .peek()
+            .session
+            .clone()
+            .filter(|session| self.live(session))
+        else {
+            return;
+        };
+        match intent {
+            ManagementIntent::Open => {
+                self.state.write().open = true;
+                self.load();
+            }
+            ManagementIntent::EditAvatar(id) => self.edit_avatar(session, id),
+            other => {
+                if self.state.peek().pending.is_some() || self.state.peek().confirmation.is_some() {
+                    return;
+                }
+                let (action, mut targets) = match other {
+                    ManagementIntent::Terminate(ids) => (Action::Terminate, ids),
+                    ManagementIntent::Restore(ids) => (Action::Restore, ids),
+                    ManagementIntent::StopAll => (Action::StopAll, vec![]),
+                    ManagementIntent::ClearPending => (Action::ClearPending, vec![]),
+                    _ => return,
+                };
+                targets.sort();
+                targets.dedup();
+                targets.retain(|id| self.capable(action, id));
+                if matches!(action, Action::Terminate | Action::Restore) && targets.is_empty() {
+                    return;
+                }
+                self.state.write().confirmation = Some(Plan {
+                    action,
+                    targets,
+                    selected: self.ui.peek().selected_node.clone(),
+                });
+            }
+        }
+    }
+    fn capable(self, action: Action, id: &str) -> bool {
+        if id.starts_with("local-") {
+            return false;
+        }
+        let graph = self.graph.peek();
+        match action {
+            Action::Terminate => graph
+                .nodes
+                .get(id)
+                .is_some_and(|node| node.status != crate::models::AgentStatus::Terminated),
+            Action::Restore => {
+                graph.nodes.get(id).is_none_or(|node| {
+                    node.status == crate::models::AgentStatus::Terminated && !node.is_ephemeral()
+                }) && self
+                    .state
+                    .peek()
+                    .terminated
+                    .iter()
+                    .any(|row| row.id == id && row.ephemeral_parent_id.is_none())
+            }
+            _ => true,
+        }
+    }
+}
+pub(super) struct ManagementOutput {
+    pub content: Element,
+    pub overlays: Element,
+    pub on_intent: EventHandler<ManagementIntent>,
+}
+pub(super) fn use_management(
+    input: SectionsInput,
+    on_committed: EventHandler<ManagementCommitted>,
+) -> ManagementOutput {
+    let mut active = use_signal(|| input.clone());
+    active.set(input.clone());
+    let mut state = use_signal(State::default);
+    let mounted = crate::helpers::hooks::use_mounted();
+    let mounted = use_signal(|| mounted);
+    let avatar_owner = use_hook(|| {
+        std::rc::Rc::new(std::cell::RefCell::new(
+            None::<crate::models::AvatarWriteGuard>,
+        ))
+    });
+    let mut avatar = use_context::<Signal<AvatarModalState>>();
+    use_drop({
+        let owner = avatar_owner.clone();
+        move || {
+            if let Some(guard) = owner.borrow().as_ref() {
+                if let Ok(mut value) = avatar.try_write() {
+                    if value.write_guard.as_ref() == Some(guard) {
+                        *value = AvatarModalState::default();
+                    }
+                }
+            }
+        }
+    });
+    let avatar_owner = use_signal(|| avatar_owner);
+    let controller = Controller {
+        input: active,
+        state,
+        graph: use_context::<Signal<GraphState>>(),
+        ui: use_context::<Signal<UiState>>(),
+        avatar,
+        on_committed,
+        mounted,
+        avatar_owner,
+    };
+    let session = input.session.clone();
+    use_effect(use_reactive((&session,), move |(session,)| {
+        if state.peek().session != session {
+            let generation = state.peek().generation.wrapping_add(1);
+            *state.write() = State {
+                session,
+                generation,
+                avatar_identity: generation,
+                ..Default::default()
+            };
+            let mut avatar = controller.avatar;
+            if avatar.peek().write_guard.is_some() {
+                *avatar.write() = AvatarModalState::default();
+            }
+        }
+    }));
+    use_effect(move || {
+        let _ = controller.graph.read().nodes.len();
+        let current = controller.avatar.read().write_guard.clone();
+        if current
+            .as_ref()
+            .is_some_and(|guard| !guard.mounted.get() || !guard.valid.call(()))
+        {
+            let mut avatar = controller.avatar;
+            if avatar.peek().write_guard == current {
+                *avatar.write() = AvatarModalState::default();
+                state.write().avatar_pending = false;
+            }
+        }
+    });
+    let on_intent = EventHandler::new(move |intent| controller.request(intent));
+    ManagementOutput {
+        content: rsx! {view::ManagementSummary{controller}},
+        overlays: rsx! {view::ManagementDialogs{controller}},
+        on_intent,
+    }
+}

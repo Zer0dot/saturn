@@ -910,6 +910,7 @@ mod tests {
 
     fn entry(role: &str, content: Value, ts: f64) -> HistoryEntry {
         HistoryEntry {
+            msg_type: None,
             message_id: None,
             role: role.to_string(),
             content,
@@ -1582,6 +1583,7 @@ mod can_edit_tests {
 
     fn entry(from: Option<&str>, seq: Option<i64>) -> HistoryEntry {
         HistoryEntry {
+            msg_type: None,
             message_id: None,
             role: "user".to_string(),
             content: json!("hi"),

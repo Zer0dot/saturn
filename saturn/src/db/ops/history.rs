@@ -13,6 +13,7 @@ pub struct AppendedHistoryRow {
     pub seq: i64,
     pub created_at: i64,
     pub message_id: Option<String>,
+    pub msg_type: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,10 +116,20 @@ pub async fn append_history_message(
     .execute(pool)
     .await?;
 
+    let msg_type = match message_id {
+        Some(id) => {
+            sqlx::query_scalar::<_, String>("SELECT msg_type FROM messages WHERE id = ?")
+                .bind(id)
+                .fetch_optional(pool)
+                .await?
+        }
+        None => None,
+    };
     Ok(AppendedHistoryRow {
         seq: result.last_insert_rowid(),
         created_at: ts,
         message_id: message_id.map(str::to_owned),
+        msg_type,
     })
 }
 
@@ -426,16 +437,27 @@ pub async fn get_history_entries_before(
         HistoryOrder::Desc => "DESC",
     };
     let bound = if before_seq.is_some() {
-        " AND seq < ?"
+        " AND h.seq < ?"
     } else {
         ""
     };
     let query = format!(
-        "SELECT message_json, created_at, from_label, seq, message_id FROM agent_history
-         WHERE agent_id = ?{bound} ORDER BY seq {direction} LIMIT ? OFFSET ?"
+        "SELECT h.message_json, h.created_at, h.from_label, h.seq, h.message_id, m.msg_type
+         FROM agent_history h LEFT JOIN messages m ON m.id = h.message_id
+         WHERE h.agent_id = ?{bound} ORDER BY h.seq {direction} LIMIT ? OFFSET ?"
     );
-    let mut query = sqlx::query_as::<_, (String, i64, Option<String>, i64, Option<String>)>(&query)
-        .bind(agent_id);
+    let mut query = sqlx::query_as::<
+        _,
+        (
+            String,
+            i64,
+            Option<String>,
+            i64,
+            Option<String>,
+            Option<String>,
+        ),
+    >(&query)
+    .bind(agent_id);
     if let Some(seq) = before_seq {
         query = query.bind(seq);
     }
@@ -443,25 +465,30 @@ pub async fn get_history_entries_before(
 
     Ok(rows
         .into_iter()
-        .filter_map(|(json, created_at, from_label, rowid, message_id)| {
-            let mut val: serde_json::Value = serde_json::from_str(&json)
+        .filter_map(
+            |(json, created_at, from_label, rowid, message_id, msg_type)| {
+                let mut val: serde_json::Value = serde_json::from_str(&json)
                 .map_err(|e| {
                     warn!(agent_id = %agent_id, error = %e, "Corrupted history entry, skipping");
                     e
                 })
                 .ok()?;
-            if let Some(obj) = val.as_object_mut() {
-                obj.insert("created_at".to_string(), serde_json::json!(created_at));
-                obj.insert("seq".to_string(), serde_json::json!(rowid));
-                if let Some(id) = message_id {
-                    obj.insert("message_id".to_string(), serde_json::json!(id));
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("created_at".to_string(), serde_json::json!(created_at));
+                    obj.insert("seq".to_string(), serde_json::json!(rowid));
+                    if let Some(kind) = msg_type {
+                        obj.insert("msg_type".into(), serde_json::json!(kind));
+                    }
+                    if let Some(id) = message_id {
+                        obj.insert("message_id".to_string(), serde_json::json!(id));
+                    }
+                    if let Some(from) = from_label {
+                        obj.insert("from".to_string(), serde_json::json!(from));
+                    }
                 }
-                if let Some(from) = from_label {
-                    obj.insert("from".to_string(), serde_json::json!(from));
-                }
-            }
-            Some(val)
-        })
+                Some(val)
+            },
+        )
         .collect())
 }
 
@@ -520,6 +547,49 @@ pub async fn get_history_row_seq_by_id(
         .await
 }
 
+/// Resolve a standard human message to one authenticated sender-owned history row.
+pub async fn get_owned_history_anchor(
+    pool: &SqlitePool,
+    agent_id: &str,
+    message_id: &str,
+    user_id: &str,
+) -> Result<Option<(String, i64)>, sqlx::Error> {
+    owned_history_anchor(&mut *pool.acquire().await?, agent_id, message_id, user_id).await
+}
+
+async fn owned_history_anchor(
+    conn: &mut SqliteConnection,
+    agent_id: &str,
+    message_id: &str,
+    user_id: &str,
+) -> Result<Option<(String, i64)>, sqlx::Error> {
+    let rows: Vec<(String, i64, String, Option<String>)> = sqlx::query_as(
+        "SELECT h.id, h.rowid, h.message_json, h.from_label
+         FROM agent_history h JOIN messages m ON h.message_id = m.id
+         WHERE h.agent_id = ? AND h.message_id = ?
+           AND m.sender_kind = 'user' AND m.sender_id = ?
+           AND m.msg_type = 'standard' AND m.callback_id IS NULL LIMIT 2",
+    )
+    .bind(agent_id)
+    .bind(message_id)
+    .bind(user_id)
+    .fetch_all(conn)
+    .await?;
+    let [(id, seq, json, from)] = rows.as_slice() else {
+        return Ok(None);
+    };
+    let sender = format!("user:{user_id}");
+    let is_sender = from.as_ref().is_some_and(|from| {
+        from == &sender
+            || from
+                .strip_prefix(&sender)
+                .is_some_and(|tail| tail.starts_with(':'))
+    });
+    let is_human = serde_json::from_str::<ChatMessage>(json)
+        .is_ok_and(|message| matches!(message.role, genai::chat::ChatRole::User));
+    Ok((is_sender && is_human).then(|| (id.clone(), *seq)))
+}
+
 /// Resolve a captured row UUID and delete from its current seq atomically.
 /// `None` means compaction summarized the anchor; callers must not fall back
 /// to its stale numeric seq.
@@ -528,9 +598,36 @@ pub async fn revert_history_from_row_id(
     agent_id: &str,
     row_id: &str,
 ) -> Result<Option<(u64, i64)>, sqlx::Error> {
+    revert_history_from_anchor(pool, agent_id, row_id, None).await
+}
+
+pub async fn revert_owned_history_from_anchor(
+    pool: &SqlitePool,
+    agent_id: &str,
+    row_id: &str,
+    message_id: &str,
+    user_id: &str,
+) -> Result<Option<(u64, i64)>, sqlx::Error> {
+    revert_history_from_anchor(pool, agent_id, row_id, Some((message_id, user_id))).await
+}
+
+async fn revert_history_from_anchor(
+    pool: &SqlitePool,
+    agent_id: &str,
+    row_id: &str,
+    owner: Option<(&str, &str)>,
+) -> Result<Option<(u64, i64)>, sqlx::Error> {
     let mut conn = pool.acquire().await?;
     sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
     let result = async {
+        if let Some((message_id, user_id)) = owner {
+            if owned_history_anchor(&mut conn, agent_id, message_id, user_id)
+                .await?
+                .is_none_or(|(id, _)| id != row_id)
+            {
+                return Ok(None);
+            }
+        }
         let seq: Option<i64> =
             sqlx::query_scalar("SELECT rowid FROM agent_history WHERE agent_id = ? AND id = ?")
                 .bind(agent_id)

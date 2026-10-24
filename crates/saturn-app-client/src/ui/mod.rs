@@ -1,6 +1,7 @@
 mod controls;
 mod dialog;
 mod editor;
+pub mod markdown;
 
 pub use controls::{ActionButton, ButtonTone, Feedback, FeedbackState, ToggleField, UiTheme};
 pub use dialog::DialogFrame;

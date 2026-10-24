@@ -1105,7 +1105,61 @@ pub(super) async fn revert_agent_handler(
         Err(error) => return db_error(error),
     };
 
+    reset_history(state, id, anchor_id, body.from_seq, None).await
+}
+
+/// `POST /agents/{id}/history/{message_id}/rewind` prepares one's own ordinary message for editing.
+pub(super) async fn rewind_owned_message_handler(
+    State(state): State<AppState>,
+    crate::api::auth::CurrentUser(user): crate::api::auth::CurrentUser,
+    Path((id, message_id)): Path<(String, String)>,
+) -> Response {
+    if let Err(response) = crate::api::require_live_persistent_agent(
+        &state.pool,
+        &id,
+        "revert_target",
+        "Agent not found",
+        "Cannot revert a terminated agent — restore it first",
+        "Cannot revert an ephemeral fork",
+    )
+    .await
+    {
+        return response;
+    }
+    let (anchor_id, seq) =
+        match db::get_owned_history_anchor(&state.pool, &id, &message_id, &user.id).await {
+            Ok(Some(anchor)) => anchor,
+            Ok(None) => {
+                return error_response(
+                    StatusCode::NOT_FOUND,
+                    "editable_message_not_found",
+                    "Editable message not found — refresh the conversation",
+                )
+            }
+            Err(error) => return db_error(error),
+        };
+    reset_history(state, id, Some(anchor_id), seq, Some((message_id, user.id))).await
+}
+
+async fn reset_history(
+    state: AppState,
+    id: String,
+    anchor_id: Option<String>,
+    from_seq: i64,
+    owner: Option<(String, String)>,
+) -> Response {
     let finalization = crate::interrupt::lock_finalization(&state.interrupt_map, &id).await;
+    if let Some((message_id, user_id)) = &owner {
+        match db::get_owned_history_anchor(&state.pool, &id, message_id, user_id).await {
+            Ok(Some((actual, _))) if Some(&actual) == anchor_id.as_ref() => {}
+            Ok(_) => return error_response(
+                StatusCode::CONFLICT,
+                "revert_anchor_changed",
+                "Editable message changed before the reset could stop the turn — refresh and retry",
+            ),
+            Err(error) => return db_error(error),
+        }
+    }
     if let Some(anchor_id) = anchor_id.as_deref() {
         match db::get_history_row_seq_by_id(&state.pool, &id, anchor_id).await {
             Ok(Some(_)) => {}
@@ -1160,6 +1214,19 @@ pub(super) async fn revert_agent_handler(
                 Err(e) => return db_error(e),
             }
         }
+        if let Some((message_id, user_id)) = &owner {
+            match db::get_owned_history_anchor(&state.pool, &id, message_id, user_id).await {
+                Ok(Some((actual, _))) if Some(&actual) == anchor_id.as_ref() => {}
+                Ok(_) => {
+                    return error_response(
+                        StatusCode::CONFLICT,
+                        "revert_anchor_changed",
+                        "Editable message changed while the turn settled — refresh and retry",
+                    )
+                }
+                Err(error) => return db_error(error),
+            }
+        }
         match crate::api::messages::clear_inbox_inner(&state, &id).await {
             Ok(o) => inbox_cleared += o.deleted,
             Err(e) => return db_error(e),
@@ -1206,8 +1273,19 @@ pub(super) async fn revert_agent_handler(
     }
 
     let (deleted, effective_from_seq) = match anchor_id {
-        Some(anchor_id) => match db::revert_history_from_row_id(&state.pool, &id, &anchor_id).await
-        {
+        Some(anchor_id) => match match &owner {
+            Some((message_id, user_id)) => {
+                db::revert_owned_history_from_anchor(
+                    &state.pool,
+                    &id,
+                    &anchor_id,
+                    message_id,
+                    user_id,
+                )
+                .await
+            }
+            None => db::revert_history_from_row_id(&state.pool, &id, &anchor_id).await,
+        } {
             Ok(Some(outcome)) => outcome,
             Ok(None) => {
                 return error_response(
@@ -1218,7 +1296,7 @@ pub(super) async fn revert_agent_handler(
             }
             Err(error) => return db_error(error),
         },
-        None => (0, body.from_seq),
+        None => (0, from_seq),
     };
 
     // The turn that poisoned an errored agent was just deleted — make it

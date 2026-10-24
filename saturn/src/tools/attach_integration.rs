@@ -36,7 +36,17 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         return ToolResult::Error("Missing 'integration_id'".into());
     };
 
-    let integration = match db::get_integration(ctx.pool, integration_id).await {
+    attach(ctx.pool, ctx.agent_id, integration_id).await
+}
+
+/// Existing four-kind attachment semantics shared by the agent tool and human REST.
+/// Scope is a discovery filter, not a new attach ACL.
+pub(crate) async fn attach(
+    pool: &sqlx::SqlitePool,
+    agent_id: &str,
+    integration_id: &str,
+) -> ToolResult {
+    let integration = match db::get_integration(pool, integration_id).await {
         Ok(Some(i)) => i,
         Ok(None) => {
             return ToolResult::Error(format!("Integration '{}' not found", integration_id))
@@ -44,7 +54,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         Err(e) => return ToolResult::Error(format!("DB error: {}", e)),
     };
 
-    let existing = match db::get_integrations_for_agent(ctx.pool, ctx.agent_id).await {
+    let existing = match db::get_integrations_for_agent(pool, agent_id).await {
         Ok(rows) => rows,
         Err(e) => return ToolResult::Error(format!("DB error checking existing: {}", e)),
     };
@@ -73,7 +83,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                 }
             };
             if let Err(msg) =
-                super::validate_http_integration_tool_name(ctx.pool, ctx.agent_id, tool_name).await
+                super::validate_http_integration_tool_name(pool, agent_id, tool_name).await
             {
                 return ToolResult::Error(msg);
             }
@@ -183,7 +193,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         }
     };
 
-    if let Err(e) = db::create_agent_integration(ctx.pool, ctx.agent_id, integration_id).await {
+    if let Err(e) = db::create_agent_integration(pool, agent_id, integration_id).await {
         return ToolResult::Error(format!("Failed to attach: {}", e));
     }
 

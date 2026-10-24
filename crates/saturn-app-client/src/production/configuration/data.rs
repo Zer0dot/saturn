@@ -23,6 +23,18 @@ impl AgentValues {
     }
 }
 
+pub(super) const LIVE_SETTINGS_CATEGORIES: [Category; 9] = [
+    Category::General,
+    Category::Account,
+    Category::Keyboard,
+    Category::Models,
+    Category::Instructions,
+    Category::Connections,
+    Category::Integrations,
+    Category::Skills,
+    Category::Runtime,
+];
+
 #[derive(Clone)]
 pub struct AgentDraft {
     pub baseline: AgentValues,
@@ -192,6 +204,12 @@ pub struct ConfigurationState {
     pub loadout: bool,
     pub editor: Option<SharedEditorModel>,
     pub deferred: Option<Destination>,
+    pub section_guard: Option<String>,
+    pub signing_out: bool,
+    pub integration_inventory: Vec<crate::net::api::IntegrationInventoryEntry>,
+    pub integration_confirmation: Option<super::integrations::Mutation>,
+    pub integration_error: Option<String>,
+    pub integration_confirm_loading: bool,
 }
 
 #[derive(Clone)]
@@ -200,8 +218,10 @@ pub enum Destination {
     Loadout(String),
     CloseLoadout,
     CloseSettings,
+    SignOut,
     Editor(saturn_app_client::surfaces::EditorRequest),
     CloseEditor,
+    ExternalNavigation(saturn_app_client::surfaces::shell::ShellIntent),
 }
 
 impl Default for ConfigurationState {
@@ -214,7 +234,21 @@ impl Default for ConfigurationState {
             loadout: false,
             editor: None,
             deferred: None,
+            section_guard: None,
+            signing_out: false,
+            integration_inventory: Vec::new(),
+            integration_confirmation: None,
+            integration_error: None,
+            integration_confirm_loading: false,
         }
+    }
+}
+
+pub fn editor_target(request: &saturn_app_client::surfaces::EditorRequest) -> Target {
+    if request.kind == saturn_app_client::surfaces::EditorKind::Skill {
+        Target::Skill(request.item_id.clone())
+    } else {
+        Target::Integration(request.item_id.clone())
     }
 }
 
@@ -235,19 +269,25 @@ impl ConfigurationState {
         };
         if close_editor {
             if let Some(editor) = &self.editor {
-                targets.push(Target::Skill(editor.request.item_id.clone()));
+                targets.push(editor_target(&editor.request));
             }
         }
         if self.settings.open
             && matches!(
                 destination,
-                Destination::Loadout(_) | Destination::CloseSettings
+                Destination::Loadout(_)
+                    | Destination::CloseSettings
+                    | Destination::SignOut
+                    | Destination::ExternalNavigation(_)
             )
         {
             targets.push(Target::Settings);
         }
         let close_agent = match destination {
-            Destination::Settings | Destination::CloseLoadout => true,
+            Destination::Settings
+            | Destination::CloseLoadout
+            | Destination::SignOut
+            | Destination::ExternalNavigation(_) => true,
             Destination::Loadout(id) => selected != Some(id.as_str()),
             _ => false,
         };
@@ -266,10 +306,8 @@ impl ConfigurationState {
                 .set_dirty(Target::Agent(id.clone()), agent.dirty());
         }
         if let Some(editor) = &self.editor {
-            self.life.set_dirty(
-                Target::Skill(editor.request.item_id.clone()),
-                editor.dirty(),
-            );
+            self.life
+                .set_dirty(editor_target(&editor.request), editor.dirty());
         }
         let has_error =
             |state: &EditorState| matches!(state, EditorState::Failed(_) | EditorState::Conflict);
@@ -283,7 +321,7 @@ impl ConfigurationState {
                 .agents
                 .get(id)
                 .is_some_and(|draft| has_error(&draft.state) || draft.notice.is_some()),
-            Target::Skill(id) => self
+            Target::Skill(id) | Target::Integration(id) => self
                 .editor
                 .as_ref()
                 .is_some_and(|editor| &editor.request.item_id == id && has_error(&editor.state)),
@@ -308,7 +346,7 @@ impl ConfigurationState {
                     agent.notice = None;
                 }
             }
-            Target::Skill(id) => {
+            Target::Skill(id) | Target::Integration(id) => {
                 if let Some(editor) = &mut self.editor {
                     if &editor.request.item_id == id {
                         editor.draft = editor.baseline.clone();
@@ -334,10 +372,7 @@ fn settings_data() -> SettingsData {
         forms: BTreeMap::new(),
         close_guard: false,
         feedback: FeedbackState::Idle,
-        notice: Some(
-            "Canvas-wide instructions and shared skills. Other settings remain in the legacy UI."
-                .into(),
-        ),
+        notice: None,
         reduce_motion: false,
         desktop_alerts: false,
         alert_permission: String::new(),
@@ -357,17 +392,20 @@ fn settings_data() -> SettingsData {
         repository_grants: Vec::new(),
         tiers: Vec::new(),
         hosts: Vec::new(),
-        inventories: vec![Inventory {
-            category: Category::Skills,
-            state: LoadState::Loading,
-            query: String::new(),
-            kind: String::new(),
-            association: String::new(),
-            origin: String::new(),
-            status: String::new(),
-            selected: None,
-            items: Vec::new(),
-        }],
+        inventories: [Category::Skills, Category::Integrations]
+            .into_iter()
+            .map(|category| Inventory {
+                category,
+                state: LoadState::Loading,
+                query: String::new(),
+                kind: String::new(),
+                association: String::new(),
+                origin: String::new(),
+                status: String::new(),
+                selected: None,
+                items: Vec::new(),
+            })
+            .collect(),
         base_instructions: "Base instructions are not returned by this settings endpoint.".into(),
         paused: false,
         concurrency: String::new(),
@@ -680,6 +718,23 @@ mod tests {
             vec![
                 Target::Skill("skill-a".into()),
                 Target::Agent("agent-a".into())
+            ]
+        );
+    }
+    #[test]
+    fn sign_out_visits_each_open_configuration_target_before_session_mutation() {
+        let mut state = ConfigurationState {
+            loadout: true,
+            editor: Some(editor("skill-a")),
+            ..Default::default()
+        };
+        state.settings.open = true;
+        assert_eq!(
+            state.closing_targets(&Destination::SignOut, Some("agent-a")),
+            vec![
+                Target::Skill("skill-a".into()),
+                Target::Settings,
+                Target::Agent("agent-a".into()),
             ]
         );
     }

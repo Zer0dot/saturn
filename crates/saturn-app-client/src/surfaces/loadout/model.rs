@@ -368,7 +368,8 @@ impl EditorDraft {
                     "Use 1–64 letters, digits, underscores or hyphens.",
                 );
                 check(
-                    ["none", "bearer", "bot", "api_key", "basic"].contains(&d.auth_kind.as_str()),
+                    ["none", "bearer", "bot", "api_key", "basic", "url_inline"]
+                        .contains(&d.auth_kind.as_str()),
                     "Authentication",
                     "Choose an authentication kind.",
                 );
@@ -626,6 +627,7 @@ pub enum EditorIntent {
     KeepEditing,
     DiscardAndClose,
     RequestProtectedCredentials,
+    TestHttp,
 }
 
 /// Verified action availability, not a permission claim or mutation policy.

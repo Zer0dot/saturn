@@ -5,6 +5,7 @@ pub enum Target {
     Settings,
     Agent(String),
     Skill(String),
+    Integration(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

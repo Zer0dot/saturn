@@ -252,6 +252,8 @@ pub(super) fn project_ask(
             id.clone(),
             format!("{name} asked {respondent}"),
             ActivityDetail::Ask(AgentAsk {
+                failure: None,
+                continue_id: None,
                 asker: name.clone(),
                 respondent: respondent.clone(),
                 question: question.question.clone(),
@@ -273,6 +275,8 @@ pub(super) fn project_ask(
                 format!("{id}-answer"),
                 format!("{respondent} answered {name}"),
                 ActivityDetail::Ask(AgentAsk {
+                    failure: None,
+                    continue_id: Some(question.callback_id.clone()),
                     asker: name,
                     respondent,
                     question: question.question,
@@ -282,15 +286,23 @@ pub(super) fn project_ask(
                 }),
             ),
         )),
-        AskedQuestionStatus::Failed { at, .. } => entries.push(Timed::millis(
+        AskedQuestionStatus::Failed { at, reason } => entries.push(Timed::millis(
             at.max(question.asked_at),
             ask_event(
                 format!("{id}-failed"),
                 format!("{name}'s ask failed"),
-                ActivityDetail::System {
-                    origin: name,
-                    detail: "The read-only-context ask did not complete.".into(),
-                },
+                ActivityDetail::Ask(AgentAsk {
+                    failure: Some(
+                        crate::helpers::format::friendly_callback_reason(&reason).to_owned(),
+                    ),
+                    continue_id: Some(question.callback_id.clone()),
+                    asker: name,
+                    respondent,
+                    question: question.question,
+                    answer: None,
+                    delivery: AskDelivery::Snapshot,
+                    presentation: AskPresentation::SeparateFailure,
+                }),
             ),
         )),
         AskedQuestionStatus::Pending => {}
@@ -449,7 +461,7 @@ mod chronology_tests {
         );
         let failed = project_ask(
             question(AskedQuestionStatus::Failed {
-                reason: "failed".into(),
+                reason: "responder_terminated".into(),
                 at: 4_000.0,
             }),
             "Asker".into(),
@@ -468,5 +480,21 @@ mod chronology_tests {
         assert_eq!(resolved[1].at_ms, 3_000.0);
         assert_eq!(block(&failed[1]).id, "ask-stable-callback-failed");
         assert_eq!(failed[1].at_ms, 4_000.0);
+        let ActivityDetail::Ask(ask) = &block(&failed[1]).events[0].detail else {
+            panic!("failed Ask");
+        };
+        assert_eq!(ask.continue_id.as_deref(), Some("stable-callback"));
+        assert_eq!(ask.presentation, AskPresentation::SeparateFailure);
+        assert_eq!(
+            ask.failure.as_deref(),
+            Some(crate::helpers::format::friendly_callback_reason(
+                "responder_terminated"
+            ))
+        );
+        assert!(ask.answer.is_none());
+        let ActivityDetail::Ask(pending) = &block(&pending[0]).events[0].detail else {
+            panic!("pending Ask");
+        };
+        assert!(pending.continue_id.is_none());
     }
 }

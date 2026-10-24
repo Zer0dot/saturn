@@ -100,8 +100,19 @@ impl InboxMessage {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistorySourceType {
+    Standard,
+    #[serde(other)]
+    Other,
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct HistoryEntry {
+    /// Optional canonical source type; unknown/missing cannot authorize generic Edit.
+    #[serde(default)]
+    pub msg_type: Option<HistorySourceType>,
     /// Canonical inbox identity, absent on older runtimes and non-inbox rows.
     #[serde(default)]
     pub message_id: Option<String>,

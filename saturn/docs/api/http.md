@@ -925,6 +925,24 @@ there. Thus a compacted prefix survives; if compaction consumed the anchor, reve
 `agent.history_reverted`; clients refetch. Live child forks inherit surviving rows; snapshot
 bounds are not remapped.
 
+### POST /agents/{id}/history/{message_id}/rewind
+
+Sender-owned edit preparation for a live persistent agent. No request body. `message_id` is the
+canonical inbox message UUID carried by the human history row, not its sequence or display key.
+Only the authenticated sender's ordinary human message is eligible; missing, foreign, nonhuman,
+protected callback, or compacted anchors return `404 editable_message_not_found` before stopping
+work or clearing the queue. An anchor invalidated while waiting returns `409 revert_anchor_changed`.
+
+Uses the same stop, settlement, queue clearing, and history truncation as `/revert`, with ownership
+rechecked before stopping and in the deletion transaction. Response and live events match `/revert`.
+No replacement message is sent: clients prefill the composer and require an explicit send. A failure
+after reset begins can leave the turn stopped or queue cleared, as with `/revert`.
+
+A copied history row from Duplicate/Fork From may still refer to a standard message originally
+delivered to another agent. Its actual sender still governs ownership; rewind affects only the
+requested copy's run, pending inbox, and history. The original message, agent run, inbox, and
+history are not changed. Ambiguous copied identities are rejected before stopping either agent.
+
 ---
 
 ## Messages

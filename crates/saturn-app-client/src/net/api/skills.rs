@@ -29,6 +29,24 @@ mod shared {
     pub struct SkillSummary {
         pub name: String,
         pub description: String,
+        pub when_to_use: Option<String>,
+        pub argument_hint: Option<String>,
+        pub disable_model_invocation: bool,
+        pub user_invocable: bool,
+        pub created_by_agent_id: Option<String>,
+        pub created_at: i64,
+        pub updated_at: i64,
+        pub last_used_at: Option<i64>,
+        pub associations: Vec<SkillAssociation>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+    pub struct SkillAssociation {
+        pub agent_id: String,
+        pub attached_by: String,
+        pub attached_at: i64,
+        pub last_used_at: Option<i64>,
+        pub use_count: i64,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -91,6 +109,27 @@ mod shared {
         api_call(get(&skill_url(name)?), None, "fetch_skill", false).await
     }
 
+    pub async fn fetch_skill_file(name: &str, file_path: &str) -> Result<String, String> {
+        if !saturn_app_client::surfaces::loadout::valid_support_path(file_path) {
+            return Err("Only contained supporting text files can be opened here".into());
+        }
+        let path = file_path
+            .split('/')
+            .map(skill_segment)
+            .collect::<Vec<_>>()
+            .join("/");
+        super::super::api_send(
+            get(&format!("{}/files/{path}", skill_url(name)?)),
+            None,
+            "skill_file",
+            false,
+        )
+        .await?
+        .text()
+        .await
+        .map_err(|_| "Could not read supporting text".into())
+    }
+
     /// One shared-body write only; does not rename the skill or rewrite files or metadata.
     pub async fn update_skill_body(name: &str, body: &str) -> Result<(), String> {
         super::super::api_send(
@@ -150,7 +189,8 @@ mod shared {
         fn skill_detail_matches_flattened_existing_wire() {
             let detail: SkillDetail = serde_json::from_value(serde_json::json!({
             "name":"review", "description":"Review carefully", "body":"Instructions",
-            "files":[{"path":"reference.md","size_bytes":12}], "frontmatter":{"name":"review"}, "updated_at":5
+            "files":[{"path":"reference.md","size_bytes":12}], "frontmatter":{"name":"review"}, "updated_at":5,
+            "disable_model_invocation":false, "user_invocable":true, "created_at":1, "associations":[]
         })).unwrap();
             assert_eq!(detail.summary.name, "review");
             assert_eq!(detail.body, "Instructions");

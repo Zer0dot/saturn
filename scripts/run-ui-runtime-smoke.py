@@ -82,6 +82,15 @@ def main():
                                      for p in sorted(site.rglob('*')) if p.is_file()}}
         if args.runtime_binary:
             identity['runtime_binary_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
+        review_manifest = output / 'compiled-site-manifest.json'
+        if review_manifest.is_file():
+            exported = json.loads(review_manifest.read_text())
+            assert exported['source_head'] == head, 'review artifact must use the same source head'
+            assert {name: item['sha256'] for name, item in exported['files'].items()} == identity['client_files'], \
+                'review archive must describe the exact delivered static files'
+            receipt = json.loads((output / 'compiled-site-receipt.json').read_text())
+            assert hashlib.sha256(review_manifest.read_bytes()).hexdigest() == receipt['manifest']['sha256']
+            identity['review_static_artifact'] = receipt
         (output / 'identity.json').write_text(json.dumps(identity, indent=2) + '\n')
         docker('start', container)
         docker('exec', '-d', container, '/usr/bin/python3', '/app/ui-runtime-provider.py', '--port', '18765')
@@ -110,11 +119,16 @@ def main():
         docker('exec', container, 'test', '-d', f'/proc/{manifest["pid"]}/ns')
         delivered = docker('exec', container, 'sha256sum', '/app/static/web/public/index.html').split()[0]
         assert delivered == identity['client_files']['index.html']
+        # Health implies migrations completed; seed only the fresh managed disposable DB.
+        docker('cp', ROOT / 'scripts/seed-ui-configuration-fixtures.py', container + ':/app/ui-configuration-fixtures.py')
+        fixture_receipt = docker('exec', container, '/usr/bin/python3', '/app/ui-configuration-fixtures.py',
+                                 '--disposable-ui-fixture', '/data/state/saturn.db')
+        (output / 'configuration-seed.json').write_text(fixture_receipt + '\n')
         child_env = os.environ.copy()
         child_env.update({'UI_RUNTIME_URL': url, 'UI_RUNTIME_EVIDENCE': str(output),
                           'UI_RUNTIME_OPERATOR_TOKEN': token})
         result = subprocess.run(['node', str(ROOT / 'scripts/ui-production-runtime-smoke.cjs')],
-                                cwd=ROOT, env=child_env, timeout=150).returncode
+                                cwd=ROOT, env=child_env, timeout=1200).returncode
     finally:
         logs = subprocess.run(['docker', 'logs', container], text=True, capture_output=True)
         text = (logs.stdout + logs.stderr)[-50000:]

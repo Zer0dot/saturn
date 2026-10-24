@@ -11,6 +11,7 @@ use crate::models::{
     ProviderKeysState, UiState, UploadStatus,
 };
 use crate::net::api;
+use crate::production::contract::{CreateCommitted, CreateOptions, CreateTarget};
 
 #[derive(Clone)]
 pub(super) struct UploadJob {
@@ -19,7 +20,7 @@ pub(super) struct UploadJob {
 }
 pub(super) type UploadFiles = HashMap<(String, usize), UploadJob>;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct Actions {
     pub flow: Signal<Flow>,
     pub drafts: Signal<DraftsState>,
@@ -29,6 +30,8 @@ pub(super) struct Actions {
     pub uploads: Signal<UploadFiles>,
     pub provider_keys: Signal<ProviderKeysState>,
     pub models: Signal<ModelsState>,
+    pub create_resolver: Signal<Callback<CreateTarget, Option<CreateOptions>>>,
+    pub create_committed: Signal<EventHandler<CreateCommitted>>,
 }
 
 impl Actions {
@@ -118,7 +121,27 @@ impl Actions {
             .unwrap_or_else(|| self.flow.peek().new_key.clone())
     }
 
-    pub fn submit(mut self, key: String) {
+    pub fn create_target(&self) -> Option<CreateTarget> {
+        let flow = self.flow.peek();
+        Some(CreateTarget {
+            user_id: flow.session.user.clone()?,
+            epoch: flow.session.revision,
+            new_key: flow.new_key.clone(),
+        })
+    }
+
+    pub fn create_only(self, target: CreateTarget) {
+        if self.ui.peek().selected_node.is_none() && self.create_target().as_ref() == Some(&target)
+        {
+            self.submit_kind(target.new_key, true);
+        }
+    }
+
+    pub fn submit(self, key: String) {
+        self.submit_kind(key, false);
+    }
+
+    fn submit_kind(mut self, key: String, only_create: bool) {
         if !self.session_current(&self.flow.peek().session) {
             return;
         }
@@ -132,7 +155,7 @@ impl Actions {
             .get(&key)
             .cloned()
             .unwrap_or_default();
-        if draft.text.trim().is_empty() && draft.files.is_empty() {
+        if !only_create && draft.text.trim().is_empty() && draft.files.is_empty() {
             return;
         }
         if draft
@@ -151,7 +174,15 @@ impl Actions {
             .iter()
             .any(|file| file.status == UploadStatus::Uploading)
         {
-            self.flow.write().waiting.insert(key);
+            if only_create {
+                self.flow.write().errors.insert(
+                    key,
+                    "Wait for uploads to finish, or remove them, before creating. Draft kept."
+                        .into(),
+                );
+            } else {
+                self.flow.write().waiting.insert(key);
+            }
             return;
         }
         let create = self.flow.peek().new_key == key;
@@ -173,6 +204,24 @@ impl Actions {
         {
             return;
         }
+        if only_create && !create {
+            return;
+        }
+        let create_snapshot = if create {
+            let Some(target) = self.create_target() else {
+                return;
+            };
+            let Some(options) = self.create_resolver.peek().call(target.clone()) else {
+                self.flow
+                    .write()
+                    .errors
+                    .insert(key, "Creation settings are not ready. Draft kept.".into());
+                return;
+            };
+            Some((target, options))
+        } else {
+            None
+        };
         let Some(mut ticket) = self.flow.write().begin(&key, create) else {
             return;
         };
@@ -183,16 +232,37 @@ impl Actions {
         let priority = draft.is_priority;
         spawn(async move {
             if create {
-                let title = super::flow::automatic_name(
-                    self.graph
-                        .peek()
-                        .nodes
-                        .values()
-                        .map(|node| node.title.as_str()),
-                );
+                let (create_target, options) =
+                    create_snapshot.as_ref().expect("create has a snapshot");
+                let title = options.title.clone().unwrap_or_else(|| {
+                    super::flow::automatic_name(
+                        self.graph
+                            .peek()
+                            .nodes
+                            .values()
+                            .map(|node| node.title.as_str()),
+                    )
+                });
                 let Some(created) = super::dispatch::if_current(
-                    || self.create_current(&ticket),
-                    || api::create_agent(&title, None, None, None),
+                    || {
+                        self.create_current(&ticket)
+                            && self.ui.peek().selected_node.is_none()
+                            && self.create_target().as_ref() == Some(create_target)
+                            && self
+                                .create_resolver
+                                .peek()
+                                .call(create_target.clone())
+                                .as_ref()
+                                == Some(options)
+                    },
+                    || {
+                        api::create_agent(
+                            &title,
+                            options.system_prompt.as_deref(),
+                            options.model.as_deref(),
+                            options.reasoning_effort.as_deref(),
+                        )
+                    },
                 )
                 .await
                 else {
@@ -225,7 +295,14 @@ impl Actions {
                 for (local, file) in retained {
                     self.uploads.write().insert((id.clone(), local), file);
                 }
-                let mut node = AgentNode::new(id.clone(), title, None, None, None);
+                let mut node = AgentNode::new(
+                    id.clone(),
+                    response.title.unwrap_or(title),
+                    None,
+                    None,
+                    None,
+                );
+                node.prompt_addendum = response.system_prompt;
                 node.model = response.model;
                 node.reasoning_effort = response.reasoning_effort;
                 node.skill_scout_model = response.skill_scout_model;
@@ -237,7 +314,16 @@ impl Actions {
                     return;
                 }
                 if should_select {
-                    self.ui.write().selected_node = Some(id);
+                    self.ui.write().selected_node = Some(id.clone());
+                }
+                self.create_committed.peek().call(CreateCommitted {
+                    target: create_target.clone(),
+                    revision: options.revision,
+                    agent_id: id,
+                });
+                if only_create {
+                    self.flow.write().finish(&ticket, None, false);
+                    return;
                 }
             }
             if !self.ticket_current(&ticket) || !self.live() || !self.send_capable(&ticket.key) {
@@ -407,7 +493,7 @@ pub(super) fn draft_attachment(file: &crate::models::PendingFile) -> AttachmentD
         name: file.name.clone(),
         detail: format!("{} bytes", file.size_bytes),
         state: match &file.status {
-            UploadStatus::Uploading => AttachmentState::Uploading { percent: 0 },
+            UploadStatus::Uploading => AttachmentState::Uploading { percent: None },
             UploadStatus::Done => AttachmentState::Ready,
             UploadStatus::Error(error) => AttachmentState::Failed(error.clone()),
         },

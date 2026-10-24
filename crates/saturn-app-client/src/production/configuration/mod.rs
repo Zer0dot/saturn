@@ -1,18 +1,28 @@
+#[allow(dead_code)]
+mod connections;
 mod data;
 mod draft;
+mod integrations;
 mod lifecycle;
+mod personal;
+mod precreate;
+#[allow(dead_code)]
+mod providers;
+#[allow(dead_code)]
+pub(super) mod sections;
 mod transport;
 
 use dioxus::prelude::*;
 use saturn_app_client::surfaces::{
-    loadout::{LoadoutCapabilities, LoadoutView, SharedEditor},
+    loadout::{CommitMode, LoadoutCapabilities, LoadoutView, SharedEditor},
     settings::{Category, FormId, SettingsCapabilities, SettingsView},
     shell::{AgentAction, ShellIntent},
     EditorKind, EditorRequest,
 };
 use saturn_app_client::ui::{ActionButton, ButtonTone, DialogFrame};
 
-use super::contract::ConfigurationAdapter;
+use super::contract::{ConfigurationAdapter, CreateControls};
+use super::management::{self, contract::ManagementCommitted};
 use crate::models::{
     CurrentUserState, GraphState, ModelsState, SkillLoadoutRevision, TierModelsState, UiState,
 };
@@ -21,10 +31,31 @@ use draft::SavePart;
 use lifecycle::Target;
 use transport::Context;
 
+#[allow(dead_code)]
 pub(super) fn use_configuration() -> ConfigurationAdapter {
+    use_configuration_with_controls(
+        CreateControls {
+            target: None,
+            pending: false,
+            error: None,
+            on_create_only: EventHandler::new(|_| {}),
+        },
+        EventHandler::new(|_: ManagementCommitted| {}),
+        EventHandler::new(|_: ShellIntent| {}),
+    )
+}
+
+pub(super) fn use_configuration_with_controls(
+    create: CreateControls,
+    on_management_committed: EventHandler<ManagementCommitted>,
+    on_navigate: EventHandler<ShellIntent>,
+) -> ConfigurationAdapter {
     let state = use_signal(ConfigurationState::default);
+    let mut section_coordinator = use_signal(sections::SectionCoordinator::default);
     let context = Context {
         state,
+        sections: section_coordinator,
+        on_navigate,
         graph: use_context::<Signal<GraphState>>(),
         user: use_context::<Signal<CurrentUserState>>(),
         ui: use_context::<Signal<UiState>>(),
@@ -84,12 +115,78 @@ pub(super) fn use_configuration() -> ConfigurationAdapter {
         }
     });
 
+    let section_input = sections::SectionsInput {
+        session: state
+            .read()
+            .user
+            .clone()
+            .map(|user_id| sections::SectionSession {
+                user_id,
+                epoch: state.peek().life.session,
+            }),
+        active: state
+            .read()
+            .settings
+            .open
+            .then_some(state.read().settings.category),
+        is_current: Callback::new(move |expected: sections::SectionSession| {
+            context.in_session(expected.epoch)
+                && context.state.peek().user.as_ref() == Some(&expected.user_id)
+        }),
+    };
+    let sign_out = EventHandler::new(move |_| {
+        if context.in_session(state.peek().life.session) {
+            context.navigate(Destination::SignOut);
+        }
+    });
+    let personal =
+        personal::use_personal(section_input.clone(), sign_out, state.read().signing_out);
+    let precreate = precreate::use_precreate(section_input.clone(), create);
+    let management = management::use_management(section_input.clone(), on_management_committed);
+    let provider_sections = providers::use_sections(section_input);
+    let section_targets: Vec<_> = personal
+        .targets
+        .iter()
+        .chain(provider_sections.targets.iter())
+        .chain(precreate.targets.iter())
+        .cloned()
+        .collect();
+    use_effect(use_reactive((&section_targets,), move |(targets,)| {
+        let guard = state.peek().section_guard.clone();
+        if let Some(id) = guard {
+            if targets
+                .iter()
+                .find(|target| target.id == id)
+                .is_some_and(|target| !target.blocks_close() && target.error.is_none())
+            {
+                let mut state = state;
+                let mut current = state.write();
+                current.section_guard = None;
+                current.deferred = None;
+            }
+        }
+    }));
+    section_coordinator.set(sections::SectionCoordinator {
+        readers: vec![
+            personal.read_targets,
+            provider_sections.read_targets,
+            precreate.read_targets,
+        ],
+        guards: vec![
+            personal.on_guard,
+            provider_sections.on_guard,
+            precreate.on_guard,
+        ],
+    });
+
     let session = state.peek().life.session;
+    let open_precreate = precreate.on_open;
     let on_shell_intent = EventHandler::new(move |intent| {
         if !context.in_session(session) {
             return;
         }
         match intent {
+            ShellIntent::CreateAgent => open_precreate.call(()),
             ShellIntent::Settings => {
                 let destination = if context.state.peek().settings.open {
                     Destination::CloseSettings
@@ -154,8 +251,8 @@ pub(super) fn use_configuration() -> ConfigurationAdapter {
             LoadoutView { model, show_heading: false, on_intent: on_loadout,
                 capabilities: LoadoutCapabilities {
                     role: false, fallback: false, keep_workspace: false,
-                    integration_attach: false, integration_remove: false, integration_edit: false,
-                    edit_kinds: Some(vec![EditorKind::Skill]), ..Default::default()
+                    integration_attach: true, integration_remove: true, integration_edit: true,
+                    edit_kinds: Some(vec![EditorKind::Skill, EditorKind::Http]), ..Default::default()
                 }
             }
             div { class: "ui-actions",
@@ -176,26 +273,62 @@ pub(super) fn use_configuration() -> ConfigurationAdapter {
         rsx! { p { "Select an existing agent to view its Loadout." } }
     };
     let mut settings_data = snapshot.settings.clone();
-    if settings_data.category == Category::Skills {
+    let category_content = match settings_data.category {
+        Category::Models => Some(provider_sections.models),
+        Category::Connections => Some(provider_sections.connections),
+        Category::Integrations => Some(
+            rsx! { integrations::InventoryActions { context, data: settings_data.clone(), session, on_intent: on_settings, on_editor_request: request_editor } },
+        ),
+        Category::Runtime => Some(rsx! {{personal.content}{management.content}}),
+        _ => personal.content,
+    };
+    if settings_data.category == Category::Skills || category_content.is_some() {
         settings_data.load = saturn_app_client::surfaces::settings::LoadState::Ready;
     }
     let editor = snapshot.editor.clone();
     let guard = snapshot.life.guard.clone();
     let pending = snapshot.life.any_pending();
+    let section_guard = snapshot.section_guard.clone().and_then(|id| {
+        section_coordinator
+            .peek()
+            .targets()
+            .into_iter()
+            .find(|target| target.id == id)
+    });
     drop(snapshot);
 
     let overlays = rsx! {
-        SettingsView { data: settings_data, on_intent: on_settings, on_editor_request: request_editor,
+        SettingsView { data: settings_data, category_content, on_intent: on_settings, on_editor_request: request_editor,
             capabilities: SettingsCapabilities {
-                categories: Some(vec![Category::Instructions, Category::Skills]),
-                forms: Some(vec![FormId::Instructions]), inventory_create: false,
-                inventory_associations: false, role_badge: false,
+                categories: Some(data::LIVE_SETTINGS_CATEGORIES.to_vec()),
+                forms: Some(vec![FormId::Account, FormId::Provider, FormId::Tier, FormId::Model, FormId::Instructions]),
+                controls: Some(personal_controls()), inventory_create: false,
+                inventory_associations: true, role_badge: false,
                 tier_metadata: false, tier_fallback: false, ..Default::default()
+            }
+        }
+        {provider_sections.overlays}
+        {precreate.overlays}
+        {management.overlays}
+        integrations::Confirmation { context, session }
+        if let Some(target) = section_guard {
+            DialogFrame { id: "production-settings-close", title: "Unapplied changes", class: "loadout-dialog",
+                on_close: move |_| { if context.in_session(session) { context.keep_editing(); } },
+                p { "{target.label}: keep editing, or discard this target only." }
+                if target.pending { p { role: "status", "An operation is pending. Wait for it to finish." } }
+                if let Some(error) = &target.error { p { class: "ui-error", "{error}" } }
+                div { class: "ui-actions",
+                    ActionButton { label: "Keep editing", onclick: move |_| { if context.in_session(session) { context.keep_editing(); } } }
+                    ActionButton { label: "Discard and continue", tone: ButtonTone::Danger, disabled: !target.can_discard(),
+                        onclick: { let id = target.id.clone(); move |_| { if context.in_session(session) { context.discard_section(id.clone()); } } } }
+                }
             }
         }
         if let Some(model) = editor {
             SharedEditor { model: model.clone(), allow_agent_variant: false,
-                allow_supporting_file_edit: false, allow_response_settings: false,
+                allow_supporting_file_edit: false, allow_response_settings: true, allow_credential_management: false,
+                allow_http_test: model.request.kind == EditorKind::Http,
+                http_auth_kinds: Some(if model.mode == CommitMode::Create {vec!["none", "bearer", "bot", "api_key", "basic"]} else {vec!["none", "bearer", "bot", "api_key", "basic", "url_inline"]}.into_iter().map(str::to_string).collect()),
                 on_intent: { let request = model.request.clone(); move |intent| { if context.in_session(session) { context.editor_intent(request.clone(), intent); } } }
             }
         }
@@ -218,7 +351,63 @@ pub(super) fn use_configuration() -> ConfigurationAdapter {
         loadout_open,
         reduced_motion,
         on_shell_intent,
+        resolve_create: precreate.resolve_create,
+        on_create_committed: precreate.on_create_committed,
+        on_management: management.on_intent,
+        request_navigation: Callback::new(move |intent| context.request_navigation(intent)),
     }
 }
 
 mod motion;
+
+fn personal_controls() -> Vec<saturn_app_client::surfaces::settings::ControlDestination> {
+    use saturn_app_client::surfaces::settings::{ControlDestination, CONTROLS};
+    let mut controls: Vec<_> = CONTROLS
+        .iter()
+        .copied()
+        .filter(|control| {
+            [
+                "display-name",
+                "identity",
+                "bindings",
+                "provider",
+                "tier",
+                "context",
+                "guidance",
+                "search",
+                "github",
+                "hosts",
+                "execution",
+                "backup",
+                "diagnostics",
+            ]
+            .contains(&control.id)
+        })
+        .collect();
+    for control in &mut controls {
+        if control.id == "context" {
+            control.keywords = "tokens compaction limits";
+        }
+        if control.id == "tier" {
+            control.keywords = "model effort default";
+        }
+        if control.id == "execution" {
+            control.keywords = "pause resume concurrency cap pending";
+        }
+    }
+    controls.extend([
+        ControlDestination {
+            category: Category::General,
+            id: "display",
+            label: "Conversation display",
+            keywords: "font size history batch",
+        },
+        ControlDestination {
+            category: Category::General,
+            id: "streaming",
+            label: "Streaming",
+            keywords: "typewriter rate drain speed",
+        },
+    ]);
+    controls
+}

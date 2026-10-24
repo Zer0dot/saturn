@@ -8,6 +8,7 @@ use saturn_app_client::surfaces::shell::{
 /// Conversation is the sole owner of selection/request targeting and first send.
 /// Slots use real adapter models/handlers; never the fixture controllers.
 pub(super) struct ConversationAdapter {
+    pub create: CreateControls,
     pub history: Element,
     pub composer: Element,
     pub overlays: Element,
@@ -28,9 +29,41 @@ pub(super) struct NavigationAdapter {
 
 /// One owner for Settings / per-agent Loadout / shared-editor draft lifecycle.
 pub(super) struct ConfigurationAdapter {
+    pub resolve_create: Callback<CreateTarget, Option<CreateOptions>>,
+    pub on_create_committed: EventHandler<CreateCommitted>,
+    pub on_management: EventHandler<super::management::ManagementIntent>,
+    pub request_navigation: Callback<ShellIntent, bool>,
     pub loadout: Element,
     pub overlays: Element,
     pub loadout_open: bool,
     pub reduced_motion: bool,
     pub on_shell_intent: EventHandler<ShellIntent>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CreateTarget {
+    pub user_id: String,
+    pub epoch: u64,
+    pub new_key: String,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct CreateOptions {
+    pub title: Option<String>,
+    pub system_prompt: Option<String>,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub revision: u64,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CreateCommitted {
+    pub target: CreateTarget,
+    pub revision: u64,
+    pub agent_id: String,
+}
+#[derive(Clone, PartialEq)]
+pub(super) struct CreateControls {
+    pub target: Option<CreateTarget>,
+    pub pending: bool,
+    pub error: Option<String>,
+    pub on_create_only: EventHandler<CreateTarget>,
 }

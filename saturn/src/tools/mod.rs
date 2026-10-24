@@ -6,7 +6,7 @@ pub(crate) mod agent_fs;
 pub mod agent_ns;
 mod ask_agent;
 mod ask_user;
-mod attach_integration;
+pub(crate) mod attach_integration;
 mod attach_skill;
 pub(crate) mod bash;
 mod bash_rtk;

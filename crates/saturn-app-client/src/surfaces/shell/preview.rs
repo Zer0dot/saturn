@@ -61,6 +61,7 @@ impl StartFixture {
 }
 pub fn fixture_navigation(dense: bool) -> NavigationModel {
     let agent = |id: &str, name: &str, role: &str, depth, shape, status, favorite| AgentRow {
+        avatar_src: None,
         id: id.into(),
         name: name.into(),
         role: role.into(),
@@ -72,6 +73,7 @@ pub fn fixture_navigation(dense: bool) -> NavigationModel {
         favorite,
     };
     NavigationModel {
+        can_manage_agents: false,
         user_name: "Alice".into(),
         agents: if dense {
             vec![
@@ -277,7 +279,7 @@ pub fn ShellPreview(
                     if let Some(id) = start.read().created_agent.clone() {
                         if !navigation.read().agents.iter().any(|agent| agent.id == id) {
                             navigation.write().agents.push(AgentRow {
-                                id: id.clone(), name: "New agent".into(), role: String::new(), initial: "N".into(),
+                                avatar_src: None, id: id.clone(), name: "New agent".into(), role: String::new(), initial: "N".into(),
                                 shape: AvatarShape::Circle, depth: 0, status: AgentStatus::Idle, stale: false, favorite: false,
                             });
                         }

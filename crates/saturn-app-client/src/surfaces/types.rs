@@ -6,6 +6,7 @@ pub enum EditorKind {
     Mcp,
     Schedule,
     Watcher,
+    Webhook,
 }
 
 /// An editor-opening intent, not a grant or a runtime mutation.

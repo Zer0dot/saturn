@@ -198,6 +198,7 @@ mod tests {
     use super::*;
     fn agent(id: &str, name: &str) -> AgentRow {
         AgentRow {
+            avatar_src: None,
             id: id.into(),
             name: name.into(),
             role: String::new(),

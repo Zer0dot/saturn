@@ -35,6 +35,7 @@ pub enum TranscriptEntry {
         id: String,
         text: String,
         streaming: bool,
+        attachments: Vec<AttachmentDisplay>,
     },
     Activity(ActivityBlock),
     Request(HumanRequest),
@@ -91,6 +92,8 @@ pub struct HumanMessage {
 
 #[derive(Clone, PartialEq)]
 pub struct QueuedMessage {
+    /// Operator-authorized non-human item deletion; independent of Clear all.
+    pub can_delete: bool,
     pub message: HumanMessage,
     pub state: QueueState,
     pub can_send_now: bool,
@@ -149,12 +152,15 @@ impl HumanMessage {
 
 #[derive(Clone, PartialEq)]
 pub struct ComposerDisplay {
+    pub height_owner: String,
+    pub manual_height: Option<f64>,
     pub id: String,
     pub text: String,
     pub attachments: Vec<AttachmentDisplay>,
     pub phase: ComposerPhase,
     pub sync: DraftSync,
     pub agent_working: bool,
+    pub priority: bool,
     pub readonly: bool,
 }
 
@@ -162,6 +168,10 @@ impl ComposerDisplay {
     pub fn can_submit(&self) -> bool {
         !self.readonly
             && self.phase == ComposerPhase::Ready
+            && !self
+                .attachments
+                .iter()
+                .any(|file| matches!(file.state, AttachmentState::Failed(_)))
             && (!self.text.trim().is_empty() || !self.attachments.is_empty())
     }
 }
@@ -192,7 +202,7 @@ pub struct AttachmentDisplay {
 
 #[derive(Clone, PartialEq)]
 pub enum AttachmentState {
-    Uploading { percent: u8 },
+    Uploading { percent: Option<u8> },
     Ready,
     Failed(String),
     Unavailable,
@@ -228,6 +238,8 @@ pub enum ActivityDetail {
 
 #[derive(Clone, PartialEq)]
 pub struct AgentAsk {
+    pub failure: Option<String>,
+    pub continue_id: Option<String>,
     pub asker: String,
     pub respondent: String,
     pub question: String,
@@ -242,6 +254,7 @@ pub enum AskPresentation {
     ContextAnswer,
     SeparateQuestion { answer_follows: bool },
     SeparateAnswer,
+    SeparateFailure,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -307,6 +320,9 @@ pub enum ConversationIntent {
         mode: EditMode,
     },
     RemoveQueued(String),
+    ClearQueue,
+    ContinueAsk(String),
+    ForkFrom(String),
     SendNow(String),
     DismissFailedSend(String),
     AnswerDraft {
@@ -324,6 +340,8 @@ pub enum ConversationIntent {
 pub enum ComposerIntent {
     Dismiss,
     DraftChanged(String),
+    SetHeight(Option<f64>),
+    SetPriority(bool),
     Submit,
     CancelUploadWait,
     RetryUpload(String),

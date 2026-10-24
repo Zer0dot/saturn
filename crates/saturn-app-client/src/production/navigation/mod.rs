@@ -1,5 +1,8 @@
 //! Production graph/header/navigation adapter. Existing App contexts and transport only.
+#[cfg(any(target_arch = "wasm32", test))]
+mod browser_history;
 mod projection;
+pub(super) mod routes;
 mod state;
 
 use super::contract::NavigationAdapter;
@@ -346,6 +349,7 @@ pub(super) fn use_navigation(needs_you: Vec<NeedsYouRow>) -> NavigationAdapter {
     let confirmation_value = confirmation();
     NavigationAdapter {
         navigation: NavigationModel {
+            can_manage_agents: false,
             user_name,
             agents,
             needs_you,

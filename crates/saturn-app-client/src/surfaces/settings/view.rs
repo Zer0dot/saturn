@@ -34,6 +34,7 @@ pub fn SettingsView(
     on_intent: EventHandler<SettingsIntent>,
     on_editor_request: EventHandler<EditorRequest>,
     #[props(default)] capabilities: SettingsCapabilities,
+    #[props(default)] category_content: Option<Element>,
 ) -> Element {
     let category = data.category;
     let categories: Vec<_> = Category::ALL
@@ -111,7 +112,7 @@ pub fn SettingsView(
                                 LoadState::Unavailable => rsx! { p { class: "ui-secondary", "Not available on this backend" } },
                                 LoadState::Ready => rsx! {
                                     div { class: "settings-category-page", onmounted: { let highlight = data.highlight.clone(); move |_| reveal_control(highlight.clone()) },
-                                    match category {
+                                    if let Some(content) = category_content.clone() { {content} } else { match category {
                                         Category::General => rsx! { General { data: data.clone(), on_intent } },
                                         Category::Account if capabilities.allows_form(FormId::Account) => rsx! { Account { data: data.clone(), on_intent, allow_auth_actions: capabilities.account_auth_actions } },
                                         Category::Keyboard => rsx! { Keyboard { data: data.clone(), on_intent } },
@@ -122,7 +123,7 @@ pub fn SettingsView(
                                         Category::Runtime => rsx! { Runtime { data: data.clone(), on_intent } },
                                         Category::Account | Category::Instructions => rsx! { p { "Not available on this backend" } },
                                         _ => rsx! { InventoryView { data: data.clone(), show_associations: capabilities.inventory_associations, on_intent, on_editor_request } },
-                                    }
+                                    } }
                                     }
                                 },
                             } }
@@ -696,7 +697,7 @@ fn Runtime(data: SettingsData, on_intent: EventHandler<SettingsIntent>) -> Eleme
 }
 
 #[component]
-fn InventoryView(
+pub fn InventoryView(
     data: SettingsData,
     show_associations: bool,
     on_intent: EventHandler<SettingsIntent>,

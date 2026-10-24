@@ -1,6 +1,6 @@
 use super::{
-    db_error, enforce_enabled, skills_root, storage_error, SkillDetail, SkillSummary,
-    SupportingFileEntry,
+    db_error, enforce_enabled, skills_root, storage_error, SkillAssociation, SkillDetail,
+    SkillSummary, SupportingFileEntry,
 };
 use crate::api::{error_response, AppState};
 use crate::db;
@@ -19,7 +19,28 @@ pub(super) async fn list_skills(State(state): State<AppState>) -> Response {
         Ok(s) => s,
         Err(e) => return db_error(e),
     };
-    let summaries: Vec<SkillSummary> = skills.iter().map(SkillSummary::from).collect();
+    let associations = match db::list_skill_associations(&state.pool).await {
+        Ok(rows) => rows,
+        Err(error) => return db_error(error),
+    };
+    let summaries: Vec<SkillSummary> = skills
+        .iter()
+        .map(|skill| {
+            let mut summary = SkillSummary::from(skill);
+            summary.associations = associations
+                .iter()
+                .filter(|row| row.0 == skill.name)
+                .map(|row| SkillAssociation {
+                    agent_id: row.1.clone(),
+                    attached_by: row.2.clone(),
+                    attached_at: row.3,
+                    last_used_at: row.4,
+                    use_count: row.5,
+                })
+                .collect();
+            summary
+        })
+        .collect();
     (StatusCode::OK, Json(summaries)).into_response()
 }
 
@@ -55,8 +76,23 @@ pub(super) async fn get_skill(State(state): State<AppState>, Path(name): Path<St
         Err(_) => Vec::new(),
     };
     let frontmatter = serde_json::to_value(&parsed.frontmatter).unwrap_or(serde_json::Value::Null);
+    let mut summary = SkillSummary::from(&row);
+    summary.associations = match db::list_skill_associations(&state.pool).await {
+        Ok(rows) => rows
+            .into_iter()
+            .filter(|a| a.0 == name)
+            .map(|a| SkillAssociation {
+                agent_id: a.1,
+                attached_by: a.2,
+                attached_at: a.3,
+                last_used_at: a.4,
+                use_count: a.5,
+            })
+            .collect(),
+        Err(error) => return db_error(error),
+    };
     let detail = SkillDetail {
-        summary: SkillSummary::from(&row),
+        summary,
         body: parsed.body,
         frontmatter,
         files,

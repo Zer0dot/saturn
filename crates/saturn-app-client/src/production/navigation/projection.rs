@@ -22,6 +22,8 @@ pub fn capabilities(node: &AgentNode) -> AgentCapabilities {
         retry: persistent && node.status == RuntimeStatus::Errored,
         duplicate: persistent,
         favorite: visible(node) && !node.id.starts_with("local-"),
+        // Root enables after the management controller is mounted.
+        avatar: false,
         // No per-agent paused state, approved subtree Delete/Restore, or per-user sync API.
         resume: false,
         delete: false,
@@ -84,6 +86,10 @@ pub fn rows(graph: &GraphState, favorites: &HashSet<String>, connected: bool) ->
             return;
         }
         result.push(AgentRow {
+            avatar_src: node
+                .avatar_path
+                .as_deref()
+                .map(crate::helpers::files::upload_url),
             id: node.id.clone(),
             name: node.title.clone(),
             role: node.role.clone().unwrap_or_default(),
@@ -191,6 +197,20 @@ mod tests {
         assert!(r[0].favorite);
         assert_eq!(r[0].status, AgentStatus::Working);
     }
+    #[test]
+    fn stored_avatar_projection_uses_the_existing_authenticated_upload_route() {
+        let mut graph = GraphState::default();
+        let mut value = node("a", "A", None);
+        value.avatar_path = Some("/data/uploads/stored-avatar.png".into());
+        graph.nodes.insert("a".into(), value);
+        assert_eq!(
+            rows(&graph, &HashSet::new(), true)[0].avatar_src.as_deref(),
+            Some("/api/v1/files/stored-avatar.png")
+        );
+        graph.nodes.get_mut("a").unwrap().avatar_path = None;
+        assert!(rows(&graph, &HashSet::new(), true)[0].avatar_src.is_none());
+    }
+
     #[test]
     fn no_fake_resume_delete_or_lifecycle_on_local_ephemeral() {
         let mut n = node("a", "A", None);

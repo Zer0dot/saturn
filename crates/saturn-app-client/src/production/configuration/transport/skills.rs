@@ -18,30 +18,36 @@ impl Context {
                 return;
             }
             let mut state = self.state.write();
-            let Some(inventory) = state.settings.inventories.first_mut() else {
+            let Some(inventory) = state
+                .settings
+                .inventories
+                .iter_mut()
+                .find(|inventory| inventory.category == Category::Skills)
+            else {
                 return;
             };
             match result {
                 Ok(skills) => {
                     inventory.items = skills
                         .into_iter()
-                        .map(|skill| InventoryItem {
-                            id: skill.name.clone(),
-                            name: skill.name,
-                            description: skill.description,
-                            kind: "Skill".into(),
-                            status: "Available".into(),
-                            origin: "Shared catalog".into(),
-                            agents: Vec::new(),
-                            details: vec![(
-                                "Scope".into(),
-                                "Shared definition; changes affect all uses".into(),
-                            )],
-                            instructions: None,
-                            files: Vec::new(),
-                            editor: Some(EditorKind::Skill),
-                            modification_route:
-                                "Shared body editor. Supporting files remain unchanged.".into(),
+                        .map(|skill| {
+                            let graph = self.graph.peek();
+                            let agents = skill.associations.iter().map(|a| (a.agent_id.clone(), graph.nodes.get(&a.agent_id).map(|node| node.title.clone()).unwrap_or_else(|| a.agent_id.clone()))).collect();
+                            let details = vec![
+                                ("Scope".into(), "Shared definition; changes affect all uses".into()),
+                                ("Created".into(), skill.created_at.to_string()), ("Updated".into(), skill.updated_at.to_string()),
+                                ("Last used".into(), skill.last_used_at.map(|v|v.to_string()).unwrap_or_else(||"Never".into())),
+                                ("Agent invocable".into(), (!skill.disable_model_invocation).to_string()),
+                                ("User invocable".into(), skill.user_invocable.to_string()),
+                                ("When to use".into(), skill.when_to_use.unwrap_or_default()),
+                                ("Arguments".into(), skill.argument_hint.unwrap_or_default()),
+                                ("Attachment provenance and usage".into(), skill.associations.iter().map(|a| format!("{}: by {} at {}, uses {}, last {}", a.agent_id, a.attached_by, a.attached_at, a.use_count, a.last_used_at.map(|v|v.to_string()).unwrap_or_else(||"never".into()))).collect::<Vec<_>>().join("; ")),
+                            ];
+                            InventoryItem { id:skill.name.clone(), name:skill.name, description:skill.description, kind:"Skill".into(), status:"Available".into(),
+                                origin:skill.created_by_agent_id.map(|id|format!("Agent {id}")).unwrap_or_else(||"Operator / imported".into()),
+                                agents, details, instructions:None, files:Vec::new(), editor:Some(EditorKind::Skill),
+                                modification_route:"Shared body editor. Supporting text files are read only and remain unchanged.".into(),
+                            }
                         })
                         .collect();
                     inventory.state = LoadState::Ready;
@@ -51,6 +57,47 @@ impl Context {
                         "Could not load the shared skill catalog. Try again.".into(),
                     )
                 }
+            }
+        });
+    }
+
+    pub(super) fn load_skill_detail(mut self, name: String) {
+        if !self.session_ready() {
+            return;
+        }
+        let ticket = self
+            .state
+            .write()
+            .life
+            .begin_read(Target::Skill("inventory-detail".into()));
+        spawn(async move {
+            if !self.valid(&ticket, false) {
+                return;
+            }
+            let result = api::fetch_skill(&name).await;
+            let files = if let Ok(detail) = &result {
+                read_support_files(&name, &detail.files).await
+            } else {
+                Vec::new()
+            };
+            if !self.valid(&ticket, false) {
+                return;
+            }
+            let mut state = self.state.write();
+            let Some(inventory) = state
+                .settings
+                .inventories
+                .iter_mut()
+                .find(|i| i.category == Category::Skills && i.selected.as_ref() == Some(&name))
+            else {
+                return;
+            };
+            let Some(item) = inventory.items.iter_mut().find(|i| i.id == name) else {
+                return;
+            };
+            match result {
+                Ok(detail) => { item.instructions = Some(detail.body); item.files = files.into_iter().map(|f| (f.path, f.content)).collect(); }
+                Err(_) => item.instructions = Some("Could not read current skill instructions/supporting files. Return to all items and retry.".into()),
             }
         });
     }
@@ -189,6 +236,10 @@ impl Context {
         if !self.session_ready() {
             return;
         }
+        if request.kind == EditorKind::Http {
+            self.open_http_editor(request);
+            return;
+        }
         if request.kind != EditorKind::Skill || request.item_id.is_empty() {
             return;
         }
@@ -228,6 +279,11 @@ impl Context {
                 return;
             }
             let result = api::fetch_skill(&request.item_id).await;
+            let files = if let Ok(skill) = &result {
+                read_support_files(&request.item_id, &skill.files).await
+            } else {
+                Vec::new()
+            };
             if !self.valid(&ticket, false) {
                 return;
             }
@@ -244,7 +300,7 @@ impl Context {
                 Ok(skill) => {
                     let draft = EditorDraft::Skill(SkillDraft {
                         body: skill.body,
-                        files: Vec::new(),
+                        files,
                     });
                     editor.baseline = draft.clone();
                     editor.draft = draft;
@@ -282,10 +338,27 @@ impl Context {
                     .peek()
                     .editor
                     .as_ref()
-                    .map(|editor| Target::Skill(editor.request.item_id.clone()));
+                    .map(|editor| super::super::data::editor_target(&editor.request));
                 if let Some(target) = target {
                     self.discard(target);
                 }
+            }
+            EditorIntent::Apply if request.kind == EditorKind::Http => self.save_http(),
+            EditorIntent::TestHttp if request.kind == EditorKind::Http => self.test_http(),
+            EditorIntent::Field(field, value) if request.kind == EditorKind::Http => {
+                let mut state = self.state.write();
+                if let Some(editor) = state.editor.as_mut() {
+                    if editor.blocked()
+                        || (field == EditorField::AuthKind && editor.mode == CommitMode::Edit)
+                    {
+                        return;
+                    }
+                    editor.draft.set_field(field, value);
+                    if editor.state != EditorState::Conflict {
+                        editor.state = EditorState::Ready;
+                    }
+                }
+                state.sync_dirty();
             }
             EditorIntent::Apply => self.save_skill(),
             EditorIntent::Field(EditorField::Body, body) => {
@@ -392,6 +465,14 @@ impl Context {
             if !self.valid(&ticket, true) {
                 return;
             }
+            let files = if let Ok(skill) = &result {
+                read_support_files(&name, &skill.files).await
+            } else {
+                Vec::new()
+            };
+            if !self.valid(&ticket, true) {
+                return;
+            }
             let mut state = self.state.write();
             let success = result.is_ok();
             if let Some(editor) = state
@@ -403,7 +484,7 @@ impl Context {
                     Ok(skill) => {
                         let draft = EditorDraft::Skill(SkillDraft {
                             body: skill.body,
-                            files: Vec::new(),
+                            files,
                         });
                         editor.baseline = draft.clone();
                         editor.draft = draft;
@@ -424,4 +505,35 @@ impl Context {
             }
         });
     }
+}
+
+async fn read_support_files(name: &str, files: &[api::SupportingFileEntry]) -> Vec<SupportFile> {
+    let mut remaining = 524_288u64;
+    let mut entries = Vec::new();
+    for file in files {
+        let content = if file.size_bytes > 262_144
+            || file.size_bytes > remaining
+            || !valid_support_path(&file.path)
+        {
+            format!(
+                "{} bytes · preview unavailable (text/size limit). File remains unchanged.",
+                file.size_bytes
+            )
+        } else {
+            remaining -= file.size_bytes;
+            api::fetch_skill_file(name, &file.path)
+                .await
+                .unwrap_or_else(|_| {
+                    format!(
+                        "{} bytes · could not read supporting text. File remains unchanged.",
+                        file.size_bytes
+                    )
+                })
+        };
+        entries.push(SupportFile {
+            path: file.path.clone(),
+            content,
+        });
+    }
+    entries
 }

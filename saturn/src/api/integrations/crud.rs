@@ -331,24 +331,13 @@ pub(crate) async fn delete_integration(
 
     match db::delete_integration(&state.pool, &int_id).await {
         Ok(true) => {
-            crate::tools::integration_auth::reap_unreferenced_credentials_for_integration(
-                &state.pool,
+            super::membership::finish_delete(
+                &state,
                 &existing,
+                agent_id.clone(),
+                IntegrationActor::User(user.id.clone()),
             )
             .await;
-            // Reap watcher's in-flight poll now rather than at timeout_seconds.
-            if existing.kind == "watcher" {
-                state.watcher.cancel(&int_id);
-            }
-            events::emit(
-                &state.events,
-                SystemEvent::IntegrationDeleted {
-                    id: int_id.clone(),
-                    agent_id: agent_id.clone(),
-                    kind: existing.kind.clone(),
-                    by: IntegrationActor::User(user.id.clone()),
-                },
-            );
             StatusCode::NO_CONTENT.into_response()
         }
         Ok(false) => error_response(StatusCode::NOT_FOUND, "not_found", "Integration not found"),

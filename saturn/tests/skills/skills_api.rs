@@ -1116,3 +1116,54 @@ async fn user_invocation_unknown_skill_404() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn skill_read_metadata_preserves_actual_provenance_usage_and_terminated_associations() {
+    let tmp = TempDir::new().unwrap();
+    let (app, pool) = test_app_with_config(config_with_skills_dir(tmp.path())).await;
+    let cookie = make_test_cookie(&app, "metadata").await.unwrap();
+    create_skill_json(&app, &cookie, serde_json::json!({"name":"metadata-proof", "description":"proof", "body":"Shared instructions", "when_to_use":"During proof", "argument_hint":"source"})).await;
+    let agent = crate::common::create_test_agent(&pool, "metadata agent", None).await;
+    db::attach_skill(
+        &pool,
+        &agent.id,
+        "metadata-proof",
+        db::AttachedBy::User,
+        100,
+    )
+    .await
+    .unwrap();
+    db::bump_skill_usage(&pool, &agent.id, "metadata-proof", 200)
+        .await
+        .unwrap();
+    db::force_terminate_agent(&pool, &agent.id).await.unwrap();
+    for path in ["/api/v1/skills", "/api/v1/skills/metadata-proof"] {
+        let response = app
+            .clone()
+            .oneshot(crate::common::get_req(path, &cookie))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        let item = if body.is_array() { &body[0] } else { &body };
+        assert_eq!(item["when_to_use"], "During proof");
+        assert_eq!(item["associations"][0]["agent_id"], agent.id);
+        assert_eq!(item["associations"][0]["attached_by"], "user");
+        assert_eq!(item["associations"][0]["use_count"], 1);
+        assert_eq!(item["associations"][0]["last_used_at"], 200);
+    }
+    sqlx::query("DROP TABLE agent_skills")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let response = app
+        .clone()
+        .oneshot(crate::common::get_req("/api/v1/skills", &cookie))
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "failed association reads must not claim empty membership"
+    );
+}

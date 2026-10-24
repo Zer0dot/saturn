@@ -44,6 +44,7 @@ impl ComposedFixture {
         let agents: Vec<_> = [("atlas-fixture", "Atlas"), ("lyra-fixture", "Lyra")]
             .into_iter()
             .map(|(id, name)| AgentRow {
+                avatar_src: None,
                 id: id.into(),
                 name: name.into(),
                 role: "Fixture agent".into(),
@@ -236,6 +237,7 @@ impl ComposedFixture {
             self.loadout.agents.insert(id.clone(), model);
             self.loadout.selected = id.clone();
             self.navigation.agents.push(AgentRow {
+                avatar_src: None,
                 id: id.clone(),
                 name,
                 role: String::new(),
@@ -728,7 +730,7 @@ mod tests {
             id: "pending".into(),
             name: "notes.txt".into(),
             detail: "Local fixture".into(),
-            state: AttachmentState::Uploading { percent: 20 },
+            state: AttachmentState::Uploading { percent: Some(20) },
             image_src: None,
         }
     }

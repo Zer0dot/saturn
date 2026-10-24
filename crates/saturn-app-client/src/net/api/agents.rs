@@ -139,8 +139,21 @@ pub async fn duplicate_agent(
     .await
 }
 
-/// Rewind an agent's conversation to just before `from_seq`: stops any
-/// in-flight turn, clears the queued inbox, deletes rows `seq >= from_seq`.
+/// Sender-owned rewind; ordinary human messages only. Never automatically resends.
+#[cfg(feature = "ui-production")]
+pub async fn rewind_owned_message(agent_id: &str, message_id: &str) -> Result<(), String> {
+    api_call_unit(
+        post(&format!(
+            "{BASE_URL}/agents/{agent_id}/history/{message_id}/rewind"
+        )),
+        None,
+        "rewind_owned_message",
+        true,
+    )
+    .await
+}
+
+/// Administrative legacy reset; stops the turn, drains the queue, and deletes from `from_seq`.
 pub async fn revert_agent(agent_id: &str, from_seq: i64) -> Result<(), String> {
     api_call_unit(
         post(&format!("{BASE_URL}/agents/{agent_id}/revert")),

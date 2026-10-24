@@ -11,6 +11,7 @@ mod ephemeral_spawn;
 mod fork_answers;
 mod lifecycle;
 mod orphaned_forks;
+mod owned_rewind;
 mod restore;
 mod revert;
 mod search_agents;

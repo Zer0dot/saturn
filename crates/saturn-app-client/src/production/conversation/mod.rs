@@ -3,7 +3,10 @@ mod actions;
 mod answers;
 mod asks;
 mod clipboard;
+mod controls;
+mod detail;
 mod dispatch;
+mod files;
 mod flow;
 mod handoff;
 mod history;
@@ -11,10 +14,13 @@ mod projection;
 mod queue;
 mod reconciliation;
 mod timeline;
+mod typing;
 // Shared pure marker resolver; neither caller mounts the other's controller.
 use crate::helpers::message_markers as markers;
 
-use super::contract::ConversationAdapter;
+use super::contract::{
+    ConversationAdapter, CreateCommitted, CreateControls, CreateOptions, CreateTarget,
+};
 use crate::models::{
     AgentStatus, AskUserState, CurrentUserState, DraftsState, GraphState, ModelsState,
     ProviderKeysState, StreamingState, UiState, UploadStatus,
@@ -28,7 +34,10 @@ use saturn_app_client::surfaces::conversation::*;
 use saturn_app_client::surfaces::shell::{AgentAction, ShellIntent, StartOperation, StartPhase};
 use saturn_app_client::ui::ActionButton;
 
-pub(super) fn use_conversation() -> ConversationAdapter {
+pub(super) fn use_conversation(
+    create_resolver: Signal<Callback<CreateTarget, Option<CreateOptions>>>,
+    create_committed: Signal<EventHandler<CreateCommitted>>,
+) -> ConversationAdapter {
     let mut flow = use_signal(Flow::default);
     let mut ui = use_context::<Signal<UiState>>();
     let mut drafts = use_context::<Signal<DraftsState>>();
@@ -74,6 +83,8 @@ pub(super) fn use_conversation() -> ConversationAdapter {
         uploads,
         provider_keys,
         models,
+        create_resolver,
+        create_committed,
     };
     let answers = Answers {
         state: answer_state,
@@ -82,6 +93,7 @@ pub(super) fn use_conversation() -> ConversationAdapter {
     };
     let mut asks = asks::use_asks(actions);
     let history = history::use_history(actions);
+    let visible_stream = typing::use_typing(history.clone(), streaming);
     let shell_answers = answers;
     let on_shell_intent = use_callback(move |intent: ShellIntent| match intent {
         ShellIntent::NewChat => {
@@ -135,6 +147,8 @@ pub(super) fn use_conversation() -> ConversationAdapter {
         }
         _ => {}
     });
+    let controls = controls::use_controls(history.clone());
+    let on_controls = controls.on_intent;
     let conv_answers = answers;
     let mut conv_history = history.clone();
     let on_conversation = use_callback(move |intent: ConversationIntent| {
@@ -160,7 +174,11 @@ pub(super) fn use_conversation() -> ConversationAdapter {
                     }
                 }
             }
-            ConversationIntent::RemoveQueued(id) => conv_history.clone().remove_queued(id),
+            intent @ (ConversationIntent::BeginEdit(_)
+            | ConversationIntent::ForkFrom(_)
+            | ConversationIntent::ClearQueue
+            | ConversationIntent::ContinueAsk(_)
+            | ConversationIntent::RemoveQueued(_)) => on_controls.call(intent),
             ConversationIntent::DismissFailedSend(_) => {}
             ConversationIntent::AnswerDraft {
                 request_id,
@@ -188,6 +206,15 @@ pub(super) fn use_conversation() -> ConversationAdapter {
             _ => {}
         }
     });
+    let files = files::use_files(actions, history.clone(), on_conversation);
+    let on_files = files.open;
+    let on_shell_intent = use_callback(move |intent: ShellIntent| {
+        if intent == ShellIntent::Files {
+            on_files.call(());
+        } else {
+            on_shell_intent.call(intent);
+        }
+    });
     let composer_actions = actions;
     let composer_key = actions.key();
     let on_composer = use_callback(move |intent: ComposerIntent| {
@@ -196,8 +223,20 @@ pub(super) fn use_conversation() -> ConversationAdapter {
             return;
         }
         match intent {
+            ComposerIntent::SetHeight(height)
+                if !flow.peek().busy(&key) && !flow.peek().waiting.contains(&key) =>
+            {
+                drafts.write().chat_mut(&key).manual_height = height
+                    .filter(|height| height.is_finite())
+                    .map(|height| height.clamp(24.0, 360.0));
+            }
             ComposerIntent::DraftChanged(text) if !flow.peek().busy(&key) => {
                 drafts.write().set_chat_text(&key, text);
+            }
+            ComposerIntent::SetPriority(priority)
+                if !flow.peek().busy(&key) && !flow.peek().waiting.contains(&key) =>
+            {
+                drafts.write().chat_mut(&key).is_priority = priority;
             }
             ComposerIntent::Submit => composer_actions.submit(key),
             ComposerIntent::CancelUploadWait => {
@@ -252,7 +291,11 @@ pub(super) fn use_conversation() -> ConversationAdapter {
             AttachmentSelection::Paste(event) => {
                 #[cfg(target_arch = "wasm32")]
                 if let Some(files) = event
-                    .downcast::<web_sys::ClipboardEvent>()
+                    .downcast::<web_sys::Event>()
+                    .and_then(|event| {
+                        use wasm_bindgen::JsCast;
+                        event.dyn_ref::<web_sys::ClipboardEvent>()
+                    })
                     .and_then(|event| event.clipboard_data())
                     .and_then(|data| data.files())
                 {
@@ -315,6 +358,8 @@ pub(super) fn use_conversation() -> ConversationAdapter {
         })
     });
     let display = ComposerDisplay {
+        height_owner: format!("{}:{key}", flow.peek().session.revision),
+        manual_height: draft.manual_height,
         id: "production-composer".into(),
         text: draft.text,
         attachments: draft.files.iter().map(actions::draft_attachment).collect(),
@@ -334,14 +379,15 @@ pub(super) fn use_conversation() -> ConversationAdapter {
         } else {
             DraftSync::Synced
         },
-        agent_working: agent_working && !draft.is_priority,
+        agent_working,
+        priority: draft.is_priority,
         readonly,
     };
     let ask_entries = selected
         .as_ref()
         .map(|id| asks.entries(id))
         .unwrap_or_default();
-    let mut conversation = history::display(&history, streaming, ask_entries);
+    let mut conversation = history::display(&history, streaming, visible_stream(), ask_entries);
     if let Some(id) = &selected {
         conversation.entries.extend(answers.entries(id));
     }
@@ -369,9 +415,21 @@ pub(super) fn use_conversation() -> ConversationAdapter {
     let on_copy = use_callback(move |request| clipboard::copy(clipboard, request));
     let session_revision = flow.read().session.revision;
     let mut retry_history = history.clone();
+    let create_key = actions.flow.read().new_key.clone();
+    let create_controls = CreateControls {
+        target: selected
+            .is_none()
+            .then(|| actions.create_target())
+            .flatten(),
+        pending: actions.flow.read().busy(&create_key),
+        error: actions.flow.read().errors.get(&create_key).cloned(),
+        on_create_only: EventHandler::new(move |target| actions.create_only(target)),
+    };
     ConversationAdapter {
-        history: rsx! { Conversation { display: conversation, fill_parent: true, on_intent: on_conversation, copy_feedback, on_copy } },
+        create: create_controls,
+        history: rsx! { Conversation { display: conversation, fill_parent: true, can_fork: !readonly, can_clear_queue: !readonly, on_intent: on_conversation, copy_feedback, on_copy } },
         composer: rsx! {
+            {controls.feedback}
             if placement_notice() {
                 p { role: "status", "Canvas agent placement is not available in this opt-in shell yet. No agent was created. Use the legacy canvas to place an agent; New chat is separate." }
                 ActionButton { label: "Dismiss placement notice", onclick: move |_| placement_notice.set(false) }
@@ -393,14 +451,14 @@ pub(super) fn use_conversation() -> ConversationAdapter {
             Composer { display, on_intent: on_composer, on_attachments }
         },
         overlays: rsx! {
+            {controls.overlays}
+            {files.overlays}
             if let Some(question) = secure { SecureForm { key: "{session_revision}-{question.callback_id}", question, answers: AnswersProps(answers) } }
             if let Some(target) = ask_target { AskForm { key: "{session_revision}-{target}", target, asks: AsksProps(asks) } }
             if let Some(attachment) = preview_display { AttachmentPreview { id: "production-file-preview", attachment, on_close: move |_| preview.set(None) } }
         },
         phase: if selected.is_none() {
             StartPhase::Start
-        } else if busy {
-            StartPhase::Transitioning
         } else {
             StartPhase::Chat
         },

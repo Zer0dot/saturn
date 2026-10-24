@@ -64,6 +64,7 @@ struct SkillSummary {
     created_at: i64,
     updated_at: i64,
     last_used_at: Option<i64>,
+    associations: Vec<SkillAssociation>,
 }
 
 impl From<&Skill> for SkillSummary {
@@ -81,8 +82,18 @@ impl From<&Skill> for SkillSummary {
             created_at: s.created_at,
             updated_at: s.updated_at,
             last_used_at: s.last_used_at,
+            associations: Vec::new(),
         }
     }
+}
+
+#[derive(serde::Serialize)]
+struct SkillAssociation {
+    agent_id: String,
+    attached_by: String,
+    attached_at: i64,
+    last_used_at: Option<i64>,
+    use_count: i64,
 }
 
 #[derive(serde::Serialize)]

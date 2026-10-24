@@ -1,9 +1,11 @@
 //! Controlled Settings presentation and intent-only shared-editor entry points.
+pub mod connections;
 mod model;
+pub mod providers;
 mod view;
 
 pub use model::*;
-pub use view::{SettingsView, SettingsViewProps};
+pub use view::{InventoryView, InventoryViewProps, SettingsView, SettingsViewProps};
 
 #[cfg(feature = "ui-gallery")]
 pub mod preview;

@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const {chromium} = require('playwright-core');
+const {withResponse} = require('./ui-observe-response.cjs');
 const base = new URL(process.env.UI_RUNTIME_URL);
 assert.equal(base.hostname, '127.0.0.1', 'disposable loopback gateway only');
 const output = path.resolve(process.env.UI_RUNTIME_EVIDENCE);
@@ -21,10 +22,11 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
   (Array.isArray(row.content) ? row.content : [row.content])
     .map(part => part?.Text || part?.text || '').join('\n');
 (async () => {
-  const failures = [], requests = [], history = [], errors = [];
+  const failures = [], requests = [], history = [], errors = [], traces = [], uploads = [], files = [], suiteReports = [], checks = [];
   const browser = await chromium.launch({headless: true,
     ...(process.env.CHROMIUM_PATH ? {executablePath: process.env.CHROMIUM_PATH} : {})});
-  const context = await browser.newContext({viewport: {width: 1440, height: 1000}});
+  const context = await browser.newContext({viewport: {width: 1440, height: 1000},
+    recordVideo: {dir: output, size: {width: 1440, height: 1000}}});
   const api = async (method, endpoint, data) => {
     const response = await context.request.fetch(new URL('/api/v1/' + endpoint, base).href,
       {method, data, headers: {Origin: base.origin}});
@@ -32,19 +34,62 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
     return response.status() === 204 ? null : response.json();
   };
   const check = async (name, action) => {
-    try { await action(); console.log('PASS ' + name); }
-    catch (error) { failures.push({name, error: error.message}); console.error('FAIL ' + name + ': ' + error.message); }
+    try { await action(); checks.push({name, passed:true}); console.log('PASS ' + name); }
+    catch (error) {
+      failures.push({name, error: error.message}); checks.push({name, passed:false, error:error.message});
+      console.error('FAIL ' + name + ': ' + error.message);
+    } finally {
+      // Preserve completed case evidence even if an unrelated async harness error aborts Node.
+      fs.writeFileSync(path.join(output,'check-results.json'), JSON.stringify({checks,failures},null,2));
+    }
   };
   const page = await context.newPage();
   page.on('pageerror', error => errors.push(error.message));
   page.on('request', request => {
     const url = new URL(request.url());
-    if (request.method() === 'POST' && /\/agents(?:\/[^/]+\/(?:priority|inbox))?$/.test(url.pathname))
-      requests.push({method: request.method(), path: url.pathname});
+    if (request.method() === 'POST' && /\/agents(?:\/|$)/.test(url.pathname))
+      requests.push({method: request.method(), path: url.pathname, at: Date.now()});
+  });
+  page.on('response', async response => {
+    const url = new URL(response.url());
+    if (url.pathname === '/api/v1/files' && response.request().method() === 'POST') {
+      uploads.push({status: response.status(), ...(response.ok() ? await response.json() : {})});
+    } else if (url.pathname.startsWith('/api/v1/files/')) {
+      files.push({path: url.pathname, status: response.status()});
+    }
   });
   await context.addInitScript(() => {
     localStorage.setItem('saturn_viz_tutorial_v2', JSON.stringify({completed: true}));
-    window.lifecycle = {events: [], duplicates: []};
+    window.lifecycle = {events: [], duplicates: [], frames: [], sampling: false};
+    const nodes = new WeakMap();
+    let serial = 0;
+    const describe = selector => {
+      const node = document.querySelector(selector);
+      if (!node) return null;
+      if (!nodes.has(node)) nodes.set(node, ++serial);
+      const rect = node.getBoundingClientRect(), style = getComputedStyle(node);
+      return {node: nodes.get(node), x: Math.round(rect.x), y: Math.round(rect.y),
+        width: Math.round(rect.width), height: Math.round(rect.height),
+        opacity: style.opacity, visibility: style.visibility, scroll: node.scrollTop};
+    };
+    const sample = () => {
+      if (!window.lifecycle.sampling) return;
+      const frame = {phase: document.querySelector('.ui-shell')?.dataset.phase,
+        shell: describe('.ui-shell-conversation'), composer: describe('.cv-composer'),
+        transcript: describe('.cv-transcript'),
+        human: [...document.querySelectorAll('.cv-transcript .cv-human')].map(n => n.dataset.messageId),
+        assistant: [...document.querySelectorAll('.cv-transcript .cv-assistant')].map(n => n.textContent),
+        entries: [...document.querySelectorAll('.cv-transcript .cv-entry')].map(n => n.dataset.entryId),
+        status: [...document.querySelectorAll('.cv-transcript [role=status]')].map(n => n.textContent)};
+      const key = JSON.stringify(frame);
+      if (window.lifecycle.lastFrame !== key) {
+        window.lifecycle.lastFrame = key;
+        window.lifecycle.frames.push({at: Date.now(), ...frame});
+        window.lifecycle.frames = window.lifecycle.frames.slice(-1600);
+      }
+    };
+    const animate = () => { sample(); requestAnimationFrame(animate); };
+    requestAnimationFrame(animate);
     const Native = window.EventSource;
     window.EventSource = class extends Native {
       constructor(...args) {
@@ -53,7 +98,7 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
           'agent.history_updated', 'agent.stream_chunk', 'agent.stream_end', 'agent.status_changed']) {
           this.addEventListener(type, event => {
             const data = JSON.parse(event.data);
-            window.lifecycle.events.push({type, id: data.id, agent_id: data.agent_id,
+            window.lifecycle.events.push({at: Date.now(), type, id: data.id, agent_id: data.agent_id,
               status: data.status, urgency: data.urgency,
               entry: data.entry && {role: data.entry.role, from: data.entry.from,
                 seq: data.entry.seq, message_id: data.entry.message_id}});
@@ -64,6 +109,7 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
     };
     window.addEventListener('DOMContentLoaded', () => {
       new MutationObserver(() => {
+        sample();
         const human = [...document.querySelectorAll('.cv-transcript .cv-human[data-message-id]')]
           .map(element => element.dataset.messageId);
         const queued = [...document.querySelectorAll('.cv-queue .cv-human[data-message-id]')]
@@ -85,6 +131,30 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
       seq: row.seq, message_id: row.message_id, text: bodyText(row).slice(0, 500)})));
     return result;
   };
+  const beginTrace = async label => page.evaluate(label => {
+    window.lifecycle.frames = []; window.lifecycle.lastFrame = null;
+    window.lifecycle.sampling = true; window.lifecycle.label = label;
+  }, label);
+  const endTrace = async () => {
+    traces.push(await page.evaluate(() => {
+      window.lifecycle.sampling = false;
+      return {label: window.lifecycle.label, frames: window.lifecycle.frames, events: window.lifecycle.events};
+    }));
+  };
+  const awaitProcessed = async id => until(() => page.evaluate(id => window.lifecycle.events.some(
+    event => event.type === 'message.processed' && event.id === id), id), Boolean, 'canonical processed ' + id);
+  const sendAndProcess = async (text, submit = true) => {
+    if (submit) await page.locator('.cv-composer-text').fill(text);
+    const response = await withResponse(page, response => response.request().method() === 'POST' &&
+      new URL(response.url()).pathname === `/api/v1/agents/${agent.id}/priority`,
+      async () => { if (submit) await page.locator('.cv-send').click(); });
+    const message = await response.json();
+    assert(message.id, 'canonical send response');
+    await awaitProcessed(message.id);
+    await until(rows, value => value.some(row => row.role.toLowerCase() === 'assistant' &&
+      bodyText(row).includes(reply(text.split('\n')[0]))), 'provider completed ' + text);
+    return message;
+  };
   try {
     await api('POST', 'operator/session', {token: process.env.UI_RUNTIME_OPERATOR_TOKEN});
     await api('POST', 'login', {display_name: 'UI lifecycle tester', existing: true});
@@ -105,11 +175,11 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
       const response = await route.fetch(); await sleep(350);
       await route.fulfill({response});
     });
+    await beginTrace('first-send');
     await input.fill(first);
-    const created = page.waitForResponse(response => response.request().method() === 'POST' &&
-      new URL(response.url()).pathname === '/api/v1/agents');
-    await page.locator('.cv-send').click();
-    agent = await (await created).json();
+    const created = await withResponse(page, response => response.request().method() === 'POST' &&
+      new URL(response.url()).pathname === '/api/v1/agents', () => page.locator('.cv-send').click());
+    agent = await created.json();
     assert(agent.id, 'actual create response supplies agent identity');
     await until(rows, value => value.some(row => bodyText(row).includes(reply(first))), 'first reply persisted');
     await check('one create and one composer', async () => {
@@ -129,6 +199,7 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
       assert.match(agent.title, /^Agent \d+$/);
       assert(!agent.title.includes(first));
     });
+    await endTrace();
     await page.reload();
     await page.locator('[data-production-ui="opt-in"]').waitFor();
     await page.locator('.ui-shell-agent-row').filter({hasText: agent.title}).first().click();
@@ -136,6 +207,10 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
       await until(() => transcript().innerText(), value => value.includes(reply(first)), 'reply after reload', 1500);
     });
 
+    const stableHuman = await page.locator('.cv-transcript .cv-human').first().getAttribute('data-message-id');
+    await until(() => page.locator('.ui-shell-conversation').evaluate(node =>
+      node.getBoundingClientRect().y), y => Math.abs(y - 92) < 0.5, 'chat selection transition settled');
+    await beginTrace('existing-agent-idle-and-working-send');
     const working = 'UI lifecycle working priority first.';
     const urgent = 'UI lifecycle working priority second.';
     await input.fill(working); await page.locator('.cv-send').click();
@@ -150,9 +225,24 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
       assert.deepEqual(await page.evaluate(() => window.lifecycle.duplicates), []);
     });
 
+    await endTrace();
+    await check('sending preserves earlier human row throughout rendered frames', async () => {
+      const trace = traces.find(trace => trace.label === 'existing-agent-idle-and-working-send');
+      assert(trace.frames.length > 3, 'frame observations captured');
+      assert(trace.frames.every(frame => frame.human.includes(stableHuman)), 'previous conversation never disappears');
+      assert(trace.frames.every(frame => frame.phase === 'chat'), 'existing chat never re-enters start transition');
+      const bottoms = trace.frames.map(frame => frame.composer.y + frame.composer.height);
+      assert(Math.max(...bottoms) - Math.min(...bottoms) <= 1, 'composer stays bottom anchored');
+      const heights = trace.frames.map(frame => frame.composer.height);
+      assert(Math.max(...heights) - Math.min(...heights) <= 1, 'sending status never bounces composer height');
+    });
     await api('POST', 'dispatcher/pause');
     const normal = 'UI lifecycle explicitly normal send.';
-    const queued = await api('POST', `agents/${agent.id}/inbox`, {payload: normal});
+    await page.getByLabel('Priority', {exact: true}).uncheck();
+    await input.fill(normal);
+    const normalResponse = await withResponse(page, response => response.request().method() === 'POST' &&
+      new URL(response.url()).pathname === `/api/v1/agents/${agent.id}/inbox`, () => page.locator('.cv-send').click());
+    const queued = await normalResponse.json();
     await until(() => page.locator('.cv-queue-item').count(), count => count === 1, 'normal message queued');
     await check('explicit normal pending message is queue-only', async () => {
       assert(!(await transcript().innerText()).includes(normal));
@@ -170,6 +260,7 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
       const row = (await rows()).find(row => bodyText(row).includes(normal) && row.role.toLowerCase() === 'user');
       assert.equal(row.message_id, queued.id);
     });
+    await page.getByLabel('Priority', {exact: true}).check();
     // Distinct identical payloads must survive successful turns, not just the
     // early user-history append. Pause creates two canonical queued identities;
     // deleting one must preserve its equal-text sibling exactly.
@@ -214,6 +305,225 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
       for (const message of twins) await until(() => page.locator(
         `.cv-transcript .cv-human[data-message-id="${message.id}"]`).count(), n => n === 1, 'canonical bubble after reload');
     });
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4f4ABiBggFAA07gb9+8LqrwAAAABJRU5ErkJggg==', 'base64');
+    const pdf = Buffer.from('%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\ntrailer << /Root 1 0 R >>\n%%EOF\n');
+    const draftFiles = () => page.locator('.cv-draft-attachment');
+    const imageLoaded = locator => until(() => locator.evaluateAll(images =>
+      images.length > 0 && images.every(image => image.complete && image.naturalWidth > 0)), Boolean, 'actual image loaded');
+    let pickerMessage, fileMessage;
+    await check('picker image preview, upload wait cancellation and one automatic send', async () => {
+      const label = 'UI lifecycle attachment picker.';
+      let release;
+      const gate = new Promise(resolve => { release = resolve; });
+      await page.route('**/api/v1/files', async route => {
+        const response = await route.fetch();
+        await gate;
+        await route.fulfill({response});
+      });
+      await beginTrace('picker-upload-wait-cancel-and-send');
+      try {
+        await input.fill(label);
+        await page.locator('.cv-file-input').setInputFiles({name: 'pixel.png', mimeType: 'image/png', buffer: png});
+        await until(() => draftFiles().count(), count => count === 1, 'picker draft file');
+        await imageLoaded(draftFiles().locator('img'));
+        assert.equal(await draftFiles().locator('progress').count(), 1);
+        assert.equal(await draftFiles().locator('progress').getAttribute('value'), null, 'unmeasured upload is indeterminate, never invented 0%');
+        await page.screenshot({path: path.join(output, 'picker-uploading.png')});
+        const mark = requests.length;
+        await page.locator('.cv-send').click();
+        await page.getByText('Waiting for uploads', {exact: true}).waitFor();
+        await page.locator('.cv-composer').getByRole('button', {name: 'Cancel', exact: true}).click();
+        assert.equal(await input.inputValue(), label);
+        assert.equal(requests.length, mark, 'cancelled upload wait sends nothing');
+        await page.locator('.cv-send').click();
+        await page.getByText('Waiting for uploads', {exact: true}).waitFor();
+        const sent = sendAndProcess(label, false);
+        release();
+        pickerMessage = await sent;
+        assert.equal(requests.slice(mark).filter(request => request.path.endsWith('/priority')).length, 1);
+      } finally {
+        release();
+        await page.unroute('**/api/v1/files');
+        await endTrace();
+      }
+      const bubble = page.locator(`.cv-transcript .cv-human[data-message-id="${pickerMessage.id}"]`);
+      await imageLoaded(bubble.locator('img'));
+      await bubble.getByRole('button', {name: /^Preview /}).click();
+      const preview = page.getByRole('dialog');
+      await imageLoaded(preview.locator('img'));
+      await page.screenshot({path: path.join(output, 'sent-image-preview.png')});
+      await preview.getByRole('button', {name: /^Close /}).click();
+      await page.reload();
+      await page.locator('[data-production-ui="opt-in"]').waitFor();
+      await page.locator('.ui-shell-agent-row').filter({hasText: agent.title}).first().click();
+      await imageLoaded(bubble.locator('img'));
+    });
+    await check('paste image uploads and previews a real clipboard File', async () => {
+      const label = 'UI lifecycle attachment paste and drop.';
+      await input.fill(label);
+      await input.evaluate((node, encoded) => {
+        const data = new DataTransfer();
+        data.items.add(new File([Uint8Array.from(atob(encoded), value => value.charCodeAt(0))], 'pasted.png', {type: 'image/png'}));
+        node.dispatchEvent(new ClipboardEvent('paste', {clipboardData: data, bubbles: true, cancelable: true}));
+      }, png.toString('base64'));
+      await until(() => draftFiles().filter({hasText: 'Uploaded'}).count(), count => count === 1, 'pasted image uploaded');
+      await imageLoaded(draftFiles().locator('img'));
+    });
+    await check('drop PDF failure Retry and Remove, sent cards survive reload', async () => {
+      try {
+      const label = 'UI lifecycle attachment paste and drop.';
+      await input.fill(label);
+      const existing = await draftFiles().count();
+      await page.route('**/api/v1/files', route => route.abort('failed'));
+      await page.locator('.cv-composer').evaluate((node, encoded) => {
+        const data = new DataTransfer();
+        data.items.add(new File([Uint8Array.from(atob(encoded), value => value.charCodeAt(0))], 'dropped.pdf', {type: 'application/pdf'}));
+        node.dispatchEvent(new DragEvent('drop', {dataTransfer: data, bubbles: true, cancelable: true}));
+      }, pdf.toString('base64'));
+      await draftFiles().getByRole('button', {name: 'Retry upload', exact: true}).waitFor();
+      assert(await page.locator('.cv-send').isDisabled(), 'upload failure holds the whole send');
+      assert.equal(await input.inputValue(), label);
+      await page.screenshot({path: path.join(output, 'drop-upload-failed.png')});
+      await page.unroute('**/api/v1/files');
+      await draftFiles().getByRole('button', {name: 'Retry upload', exact: true}).click();
+      await until(() => draftFiles().filter({hasText: 'Uploaded'}).count(), count => count === existing + 1, 'PDF retry uploaded');
+      await page.route('**/api/v1/files', route => route.abort('failed'));
+      await page.locator('.cv-file-input').setInputFiles({name: 'remove.txt', mimeType: 'text/plain', buffer: Buffer.from('synthetic removal')});
+      const failed = draftFiles().filter({hasText: 'remove.txt'});
+      await failed.getByRole('button', {name: 'Retry upload', exact: true}).waitFor();
+      await failed.getByRole('button', {name: 'Remove', exact: true}).click();
+      await page.unroute('**/api/v1/files');
+      assert.equal(await draftFiles().count(), existing + 1);
+      fileMessage = await sendAndProcess(label);
+      const bubble = page.locator(`.cv-transcript .cv-human[data-message-id="${fileMessage.id}"]`);
+      if (existing > 0) await imageLoaded(bubble.locator('img'));
+      await bubble.getByRole('button', {name: /^Download /}).waitFor();
+      for (const [mime, bytes] of [['image/png', png], ['application/pdf', pdf]]) {
+        const upload = uploads.find(upload => upload.mime_type === mime);
+        assert(upload?.path, 'real upload supplies canonical path');
+        const result = await context.request.get(new URL('/api/v1/files/' + upload.path.split('/').pop(), base).href);
+        assert(result.ok(), 'real download available');
+        assert.deepEqual(await result.body(), bytes, 'download returns uploaded bytes');
+      }
+      await page.screenshot({path: path.join(output, 'sent-image-and-pdf.png')});
+      await page.reload();
+      await page.locator('[data-production-ui="opt-in"]').waitFor();
+      await page.locator('.ui-shell-agent-row').filter({hasText: agent.title}).first().click();
+      if (existing > 0) await imageLoaded(bubble.locator('img'));
+      await bubble.getByRole('button', {name: /^Download /}).waitFor();
+      } finally {
+        await page.unroute('**/api/v1/files');
+        for (let n = 0; n < 10 && await draftFiles().count(); n++) {
+          await draftFiles().first().getByRole('button', {name:'Remove',exact:true}).click();
+        }
+      }
+    });
+    await check('actual provider-returned file markers render as preview and card', async () => {
+      const fixture = async (name, mimeType, buffer) => {
+        const existing = uploads.find(upload => upload.mime_type === mimeType);
+        if (existing?.path) return existing;
+        const response = await context.request.post(new URL('/api/v1/files', base).href,
+          {headers: {Origin: base.origin}, multipart: {file: {name, mimeType, buffer}}});
+        assert(response.ok(), 'independent actual uploaded fixture');
+        const uploaded = {...await response.json(), fixture: true};
+        uploads.push(uploaded); return uploaded;
+      };
+      const image = await fixture('artifact.png', 'image/png', png);
+      const document = await fixture('artifact.pdf', 'application/pdf', pdf);
+      const text = `UI lifecycle artifact markers.\n[File: ${image.path} (image/png)]\n[File: ${document.path} (application/pdf)]`;
+      await sendAndProcess(text);
+      const assistant = page.locator('.cv-assistant').filter({hasText: 'Runtime reply retained for: UI lifecycle artifact markers.'});
+      await assistant.waitFor();
+      await page.screenshot({path: path.join(output, 'agent-returned-files.png')});
+      assert.equal(await assistant.locator('img').count(), 1, 'agent-returned image gets a thumbnail');
+      assert.equal(await assistant.getByRole('button', {name: /^Download /}).count(), 1, 'agent-returned document gets a card');
+    });
+    await check('missing sent image reports unavailable after real 404', async () => {
+      const missing = await sendAndProcess('UI lifecycle missing file.\n[File: ui-lifecycle-missing.png (image/png)]');
+      const bubble = page.locator(`.cv-human[data-message-id="${missing.id}"]`);
+      await until(() => files, values => values.some(file => file.path.endsWith('/ui-lifecycle-missing.png') && file.status === 404), 'actual missing upload 404');
+      await until(() => bubble.innerText(), text => /unavailable/i.test(text), 'truthful unavailable state');
+      await bubble.scrollIntoViewIfNeeded();
+      await page.screenshot({path: path.join(output, 'missing-file.png')});
+      assert.match(await bubble.innerText(), /unavailable/i);
+    });
+    await page.emulateMedia({reducedMotion: 'reduce'});
+    await beginTrace('reduced-motion-existing-send');
+    await sendAndProcess('UI lifecycle reduced motion send.');
+    await endTrace();
+    await page.emulateMedia({reducedMotion: 'no-preference'});
+    await check('clear all queue is confirmed and preserves delivered history', async () => {
+      await api('POST', 'dispatcher/pause');
+      try {
+        await api('POST', `agents/${agent.id}/inbox`, {payload: 'UI lifecycle queued clear one.'});
+        await api('POST', `agents/${agent.id}/inbox`, {payload: 'UI lifecycle queued clear two.'});
+        await until(() => page.locator('.cv-queue-item').count(), count => count === 2, 'two pending messages');
+        const before = (await rows()).map(row => row.seq);
+        await page.locator('.cv-queue').getByRole('button', {name: 'Clear all', exact: true}).click();
+        const dialog = page.getByRole('dialog', {name: 'Clear queued messages', exact: true});
+        assert.match(await dialog.innerText(), /callbacks may fail/i);
+        await dialog.getByRole('button', {name: 'Cancel', exact: true}).click();
+        assert.equal(await page.locator('.cv-queue-item').count(), 2);
+        await page.locator('.cv-queue').getByRole('button', {name: 'Clear all', exact: true}).click();
+        await dialog.getByRole('button', {name: 'Clear queue', exact: true}).click();
+        await until(() => page.locator('.cv-queue-item').count(), count => count === 0, 'SSE removed cleared queue');
+        assert.equal((await api('GET', `agents/${agent.id}/inbox`)).length, 0);
+        assert.deepEqual((await rows()).map(row => row.seq), before);
+      } finally { await api('POST', 'dispatcher/resume'); }
+    });
+    const editedText = 'UI lifecycle manually edited after rewind.';
+    await check('owned Edit rewinds through checked route then prefills without rerun', async () => {
+      await api('POST', 'dispatcher/pause');
+      try {
+        const originalText = 'UI lifecycle reduced motion send.';
+        const original = (await rows()).find(row => row.role.toLowerCase() === 'user' && bodyText(row).endsWith('\n\n' + originalText));
+        assert(original?.message_id);
+        await api('POST', `agents/${agent.id}/inbox`, {payload: 'UI lifecycle queued before rewind.'});
+        await input.fill('unsent draft that explicit confirmation replaces');
+        const bubble = page.locator(`.cv-human[data-message-id="${original.message_id}"]`);
+        await bubble.hover();
+        await bubble.getByRole('button', {name: 'Edit', exact: true}).click();
+        const dialog = page.getByRole('dialog', {name: 'Rewind to edit this message', exact: true});
+        assert.match(await dialog.innerText(), /clears the queue/);
+        assert.match(await dialog.innerText(), /nothing reruns automatically/);
+        const mark = requests.length;
+        const rewound = await withResponse(page, response => new URL(response.url()).pathname ===
+          `/api/v1/agents/${agent.id}/history/${original.message_id}/rewind`,
+          () => dialog.getByRole('button', {name: 'Rewind and edit', exact: true}).click());
+        assert(rewound.ok(), 'sender-owned route accepted');
+        await until(() => input.inputValue(), text => text === originalText, 'prefilled canonical human text');
+        assert(!requests.slice(mark).some(request => /\/(?:priority|inbox)$/.test(request.path)), 'rewind never reruns');
+        assert(!(await rows()).some(row => row.message_id === original.message_id));
+        assert.equal((await api('GET', `agents/${agent.id}/inbox`)).length, 0);
+        assert((await transcript().innerText()).includes(first));
+      } finally { await api('POST', 'dispatcher/resume'); }
+      await sendAndProcess(editedText);
+    });
+    await check('Fork From human excludes anchor and prefills new composer without sending', async () => {
+      const sourceRows = await rows();
+      const human = sourceRows.find(row => row.role.toLowerCase() === 'user' && bodyText(row).endsWith('\n\n' + editedText));
+      assert(human?.message_id, 'edited human canonical row available');
+      const entry = page.locator(`.cv-entry[data-entry-id="${human.message_id}"]`);
+      await entry.getByRole('button', {name: 'Fork from here', exact: true}).click();
+      const dialog = page.getByRole('dialog', {name: 'Fork from this message', exact: true});
+      const mark = requests.length;
+      const created = await withResponse(page, response => new URL(response.url()).pathname === `/api/v1/agents/${agent.id}/duplicate`,
+        () => dialog.getByRole('button', {name: 'Create fork', exact: true}).click());
+      const fork = await created.json();
+      assert(fork.id && fork.id !== agent.id);
+      await until(() => input.inputValue(), text => text === editedText, 'fork prefill');
+      const forkRows = await api('GET', `agents/${fork.id}/history?limit=100&order=asc`);
+      assert(!forkRows.some(row => row.message_id === human.message_id));
+      assert(!forkRows.some(row => row.role.toLowerCase() === 'user' && bodyText(row).endsWith('\n\n' + editedText)));
+      assert(!requests.slice(mark).some(request => /\/(?:priority|inbox)$/.test(request.path)), 'fork never sends');
+      assert.deepEqual((await rows()).map(row => row.seq), sourceRows.map(row => row.seq));
+      await page.locator('.ui-shell-agent-row').filter({hasText: agent.title}).first().click();
+      await until(() => transcript().innerText(), text => text.includes(editedText), 'original selected again');
+    });
+
+    await require('./ui-production-conversation-runtime.cjs').runConversationParity({page, context, api, check, until, output, agent, uploads, sendAndProcess, rows, awaitProcessed});
+    await check('navigation and reading real-runtime suite', () =>
+      require('./ui-production-navigation-runtime.cjs').runNavigationParity({page, api, check, until, agent, awaitProcessed}));
     await api('POST', 'agents', {title: 'Launcher Alpha'});
     const beta = await api('POST', 'agents', {title: 'Launcher Beta'});
     await page.locator('.ui-shell-agent-row').filter({hasText:'Launcher Beta'}).waitFor();
@@ -310,7 +620,8 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
       await page.locator('.ui-shell-agent-row').filter({hasText:'Review 20'}).waitFor();
       const opener=page.getByRole('button',{name:'Find agent',exact:true});
       await opener.focus();await page.keyboard.press('Control+e');await palette.waitFor();
-      await search.fill('');
+      await search.fill('Review');
+      await until(()=>palette.getByRole('option').count(),n=>n===20,'scoped Review matches');
       const first=palette.getByRole('option').first();await first.hover();await search.focus();
       await search.press('ArrowUp');await sleep(150);
       assert.match(await palette.getByRole('option',{selected:true}).textContent(),/Review 20/);
@@ -331,6 +642,47 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
       await pointerChoice.click();await until(()=>palette.count(),n=>n===0,'real pointer click closes');
       assert((await page.locator('.ui-shell-header').innerText()).includes('Review 12'));
     });
+    await check('C1 configuration suite completes independently', async () => {
+      const configurationContext = await browser.newContext({
+        storageState:await context.storageState(), viewport:{width:1440,height:1000},
+        recordVideo:{dir:output,size:{width:1440,height:1000}},
+      });
+      await configurationContext.addInitScript(()=>localStorage.setItem('saturn_viz_tutorial_v2',JSON.stringify({completed:true})));
+      const configurationPage = await configurationContext.newPage();
+      configurationPage.on('pageerror',error=>errors.push(error.message));
+      const configurationApi = async (method, endpoint, data) => {
+        const response = await configurationContext.request.fetch(new URL('/api/v1/'+endpoint,base).href,
+          {method,data,headers:{Origin:base.origin}});
+        assert(response.ok(),`${method} ${endpoint}: ${response.status()} ${await response.text()}`);
+        return response.status()===204 ? null : response.json();
+      };
+      try {
+        await configurationPage.goto(url.href);
+        await configurationPage.locator('[data-production-ui="opt-in"]').waitFor();
+        await require('./ui-production-configuration-runtime.cjs')
+          .runConfiguration({page:configurationPage, api:configurationApi, check, until, output});
+      } finally { await configurationContext.close(); }
+    });
+    await check('C2 provider and connections real-runtime suite', async () => {
+      // A clean page avoids retained Settings drafts from an earlier failed assertion.
+      const providerPage = await context.newPage();
+      try {
+        await providerPage.goto(url.href); await providerPage.locator('[data-production-ui="opt-in"]').waitFor();
+        suiteReports.push(await require('./ui-production-providers-runtime.cjs')
+          .runProvidersRuntime({page:providerPage, baseURL:base.href, isolated:true}));
+      } finally { await providerPage.close(); }
+    });
+    // These are explicitly response fixtures, not backend or remote consent proof.
+    for (const [suite, run] of [
+      ['C2 GitHub and private-host response projections', require('./ui-production-connections-fixtures.cjs').runConnectionsFixtures],
+      ['C2 discovery and Codex response projections', require('./ui-production-providers-runtime.cjs').runProvidersFixtures],
+    ]) await check(suite + ' (response-fixture-only)', async () => {
+      const fixturePage = await context.newPage();
+      try {
+        await fixturePage.goto(url.href); await fixturePage.locator('[data-production-ui="opt-in"]').waitFor();
+        suiteReports.push(await run({page:fixturePage,isolated:true}));
+      } finally { await fixturePage.close(); }
+    });
     await check('no uncaught browser error', async () => assert.deepEqual(errors, []));
     await page.screenshot({path: path.join(output, 'completed-chat.png')});
   } catch (error) {
@@ -341,7 +693,8 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
     await page.screenshot({path: path.join(output, 'final-browser.png')}).catch(() => {});
     fs.writeFileSync(path.join(output, 'browser.json'), JSON.stringify({agent: agent &&
       {id: agent.id, title: agent.title}, requests, history, observed, errors, failures,
-      visible: visible.slice(0, 12000)}, null, 2));
+      traces, uploads, files, suiteReports, checks, visible: visible.slice(0, 12000)}, null, 2));
+    await context.close();
     await browser.close();
   }
   assert.deepEqual(failures, [], 'actual runtime lifecycle regressions');

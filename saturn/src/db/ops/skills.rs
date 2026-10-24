@@ -221,3 +221,11 @@ pub async fn bump_skill_usage(
         .await?;
     Ok(())
 }
+
+/// Complete membership metadata, including terminated agents; no active-agent union.
+pub async fn list_skill_associations(
+    pool: &SqlitePool,
+) -> Result<Vec<(String, String, String, i64, Option<i64>, i64)>, sqlx::Error> {
+    sqlx::query_as("SELECT skill_name, agent_id, attached_by, attached_at, last_used_at, use_count FROM agent_skills ORDER BY skill_name, agent_id")
+        .fetch_all(pool).await
+}

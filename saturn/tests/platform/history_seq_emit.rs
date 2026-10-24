@@ -68,3 +68,37 @@ async fn history_rest_and_sse_keep_equal_text_message_identities_distinct() {
     assert!(rows[2].get("message_id").is_none());
     assert_ne!(rows[0]["seq"], rows[1]["seq"]);
 }
+
+#[tokio::test]
+async fn source_message_type_matches_rest_and_sse_for_standard_and_callback_rows() {
+    let (_app, pool, _events_tx) = crate::common::test_app_with_events().await;
+    let agent = crate::common::create_test_agent(&pool, "source-type", None).await;
+    for kind in [db::MessageType::Standard, db::MessageType::CallbackResponse] {
+        let message = db::create_message(
+            &pool,
+            &db::MessageSender::User("u".into()),
+            &agent.id,
+            kind.clone(),
+            db::Urgency::Normal,
+            None,
+            "same human text",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let chat = ChatMessage::user("same human text");
+        let row =
+            db::append_history_message(&pool, &agent.id, &chat, Some(&message.id), Some("user:u"))
+                .await
+                .unwrap();
+        let sse = events::history_entry_json(&chat, "user:u", &row).unwrap();
+        let rest = db::get_history_entries(&pool, &agent.id, 1, 0, db::HistoryOrder::Desc)
+            .await
+            .unwrap();
+        assert_eq!(sse["msg_type"], kind.as_str());
+        for field in ["message_id", "msg_type", "seq", "from", "created_at"] {
+            assert_eq!(sse[field], rest[0][field], "{field}");
+        }
+    }
+}

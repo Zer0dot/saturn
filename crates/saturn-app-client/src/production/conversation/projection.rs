@@ -1,4 +1,4 @@
-//! Allowlisted history projection: never stringify arbitrary tool/credential payloads.
+//! History projection with bounded tool detail and protected credential handling.
 use saturn_app_client::surfaces::conversation::*;
 use saturn_app_client::surfaces::shell::NeedsYouRow;
 use serde_json::Value;
@@ -138,7 +138,17 @@ pub(super) fn own_sender(from: Option<&str>, me: Option<&str>) -> bool {
         })
 }
 
-fn stable_id(entry: &HistoryEntry) -> String {
+pub(super) fn can_edit(entry: &HistoryEntry, me: &str) -> bool {
+    entry.role.eq_ignore_ascii_case("user")
+        && entry.message_id.is_some()
+        && entry.msg_type == Some(crate::models::HistorySourceType::Standard)
+        && entry
+            .from
+            .as_deref()
+            .is_some_and(|from| from.starts_with("user:") && own_sender(Some(from), Some(me)))
+}
+
+pub(super) fn stable_id(entry: &HistoryEntry) -> String {
     if let Some(id) = &entry.message_id {
         return id.clone();
     }
@@ -154,11 +164,36 @@ fn stable_id(entry: &HistoryEntry) -> String {
     format!("legacy-{:x}", hasher.finish())
 }
 
+pub(super) fn tool_names(entries: &[HistoryEntry]) -> std::collections::HashMap<String, String> {
+    entries
+        .iter()
+        .flat_map(|entry| entry.content.as_array().into_iter().flatten())
+        .filter_map(|part| part.get("ToolCall").or_else(|| part.get("tool_call")))
+        .filter_map(|call| {
+            Some((
+                call.get("call_id")?.as_str()?.to_owned(),
+                call.get("fn_name")?.as_str()?.to_owned(),
+            ))
+        })
+        .collect()
+}
+
+#[cfg(test)]
 pub(super) fn history_entries(
     entries: &[HistoryEntry],
     agent: &str,
     name: &str,
     me: &str,
+) -> Vec<TranscriptEntry> {
+    history_entries_named(entries, agent, name, me, &tool_names(entries))
+}
+
+pub(super) fn history_entries_named(
+    entries: &[HistoryEntry],
+    agent: &str,
+    name: &str,
+    me: &str,
+    names: &std::collections::HashMap<String, String>,
 ) -> Vec<TranscriptEntry> {
     let mut output = Vec::new();
     for entry in entries {
@@ -167,16 +202,42 @@ pub(super) fn history_entries(
         let role = entry.role.to_ascii_lowercase();
         let from = entry.from.as_deref();
         if role == "assistant" || from == Some("self:delivered") {
+            let reasoning = entry
+                .content
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|part| part.get("ReasoningContent").and_then(Value::as_str))
+                .filter(|text| !text.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            if !reasoning.is_empty() {
+                activity(
+                    &mut output,
+                    ActivityEvent {
+                        id: format!("{id}-reasoning"),
+                        arrival_label: "Thinking".into(),
+                        detail: ActivityDetail::System {
+                            origin: "Reasoning".into(),
+                            detail: reasoning,
+                        },
+                    },
+                );
+            }
             if !body.is_empty() {
                 output.push(TranscriptEntry::Assistant {
                     id: id.clone(),
                     text: body,
                     streaming: false,
+                    attachments: parse_file_refs(entry, agent)
+                        .iter()
+                        .map(|file| uploaded_attachment(&file.filename, &file.mime_type))
+                        .collect(),
                 });
             }
-            tool_events(&mut output, &entry.content, &id);
+            tool_events(&mut output, &entry.content, &id, names);
         } else if role == "tool" {
-            tool_events(&mut output, &entry.content, &id);
+            tool_events(&mut output, &entry.content, &id, names);
         } else if role == "system" || from == Some("system") {
             if !body.is_empty() {
                 activity(
@@ -217,7 +278,7 @@ pub(super) fn history_entries(
                     .map(|file| uploaded_attachment(&file.filename, &file.mime_type))
                     .collect(),
                 edit: None,
-                can_edit: false,
+                can_edit: can_edit(entry, me),
             }));
         } else if !body.is_empty() {
             let sender = from.unwrap_or("Agent");
@@ -249,20 +310,40 @@ fn activity(output: &mut Vec<TranscriptEntry>, event: ActivityEvent) {
     }
 }
 
-fn tool_events(output: &mut Vec<TranscriptEntry>, content: &Value, row: &str) {
+fn tool_events(
+    output: &mut Vec<TranscriptEntry>,
+    content: &Value,
+    row: &str,
+    names: &std::collections::HashMap<String, String>,
+) {
     let parts: Vec<&Value> = content
         .as_array()
         .map(|parts| parts.iter().collect())
         .unwrap_or_else(|| vec![content]);
     for (index, part) in parts.into_iter().enumerate() {
-        let (value, status) =
+        let (value, status, payload) =
             if let Some(call) = part.get("ToolCall").or_else(|| part.get("tool_call")) {
-                (call, "Called")
+                (
+                    call,
+                    "Called",
+                    call.get("fn_arguments")
+                        .or_else(|| call.get("arguments"))
+                        .unwrap_or(&Value::Null),
+                )
             } else if let Some(result) = part
                 .get("ToolResponse")
                 .or_else(|| part.get("tool_response"))
             {
-                (result, "Completed")
+                let payload = result.get("content").unwrap_or(&Value::Null);
+                (
+                    result,
+                    if super::detail::failed(payload) {
+                        "Failed"
+                    } else {
+                        "Completed"
+                    },
+                    payload,
+                )
             } else {
                 continue;
             };
@@ -271,10 +352,14 @@ fn tool_events(output: &mut Vec<TranscriptEntry>, content: &Value, row: &str) {
             .or_else(|| value.get("tool_name"))
             .or_else(|| value.get("name"))
             .and_then(Value::as_str)
+            .or_else(|| {
+                value
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .and_then(|id| names.get(id).map(String::as_str))
+            })
             .unwrap_or("Tool");
         let id = format!("{row}-tool-{index}");
-        // Arbitrary tool parameters/results can contain credentials. Only the name/status
-        // are projected. Verified ask_agent relationships are projected from Asked state.
         activity(
             output,
             ActivityEvent {
@@ -283,7 +368,7 @@ fn tool_events(output: &mut Vec<TranscriptEntry>, content: &Value, row: &str) {
                 detail: ActivityDetail::Tool {
                     name: name.to_owned(),
                     status: status.to_owned(),
-                    detail: "Tool payload is not shown in this view.".into(),
+                    detail: super::detail::display(payload),
                 },
             },
         );
@@ -315,6 +400,25 @@ mod tests {
         assert!(row.message_id.is_none());
         let output = history_entries(&[row], "a", "Agent 1", "u");
         assert!(matches!(&output[0], TranscriptEntry::Assistant{text,..} if text=="durable reply"));
+    }
+    #[test]
+    fn only_explicit_standard_own_canonical_human_rows_can_edit() {
+        for kind in [
+            None,
+            Some("callback_response"),
+            Some("system"),
+            Some("unknown"),
+            Some("standard"),
+        ] {
+            for owner in ["user:u:Me", "user:other:Other", "user"] {
+                let row: HistoryEntry = serde_json::from_value(serde_json::json!({"role":"User", "from":owner,
+                    "content":"same human text", "message_id":"id", "msg_type":kind, "created_at":1.0})).unwrap();
+                let output = history_entries(&[row], "a", "Agent", "u");
+                assert!(
+                    matches!(&output[0], TranscriptEntry::Human(row) if row.can_edit == (kind == Some("standard") && owner == "user:u:Me"))
+                );
+            }
+        }
     }
     #[test]
     fn equal_text_messages_with_distinct_canonical_ids_remain_distinct() {
@@ -351,8 +455,9 @@ mod tests {
     }
 
     #[test]
-    fn tool_parameters_and_results_never_enter_visible_projection() {
+    fn known_secrets_never_enter_visible_projection() {
         let row = HistoryEntry {
+            msg_type: None,
             message_id: None,
             role: "Assistant".into(),
             from: None,
@@ -371,8 +476,31 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_tool_names_arguments_and_failures_remain_inspectable() {
+        let rows: Vec<HistoryEntry> = serde_json::from_value(serde_json::json!([
+            {"role":"Assistant", "content":[
+                {"ReasoningContent":"Plan before editing"},
+                {"ToolCall":{"call_id":"call-1", "fn_name":"bash", "fn_arguments":{"command":"cargo test", "api_key":"HIDDEN"}}}
+            ], "seq":1, "created_at":1.0},
+            {"role":"Tool", "content":[{"ToolResponse":{"call_id":"call-1", "content":"{\"stdout\":\"failed tests\",\"error\":\"permission denied\"}"}}], "seq":2, "created_at":2.0}
+        ])).unwrap();
+        let output = history_entries(&rows, "a", "Agent", "u");
+        let events: Vec<_> = output
+            .iter()
+            .flat_map(|entry| match entry {
+                TranscriptEntry::Activity(block) => block.events.iter().collect(),
+                _ => vec![],
+            })
+            .collect();
+        assert!(events.iter().any(|event| matches!(&event.detail, ActivityDetail::System{origin, detail} if origin == "Reasoning" && detail == "Plan before editing")));
+        assert!(events.iter().any(|event| matches!(&event.detail, ActivityDetail::Tool{name, detail, ..} if name == "bash" && detail.contains("cargo test") && !detail.contains("HIDDEN"))));
+        assert!(events.iter().any(|event| matches!(&event.detail, ActivityDetail::Tool{name, status, detail} if name == "bash" && status == "Failed" && detail.contains("permission denied"))));
+    }
+
+    #[test]
     fn same_second_rows_have_distinct_sequence_keys() {
         let mut row = HistoryEntry {
+            msg_type: None,
             message_id: None,
             role: "Assistant".into(),
             from: None,

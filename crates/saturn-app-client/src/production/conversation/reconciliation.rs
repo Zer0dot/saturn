@@ -61,6 +61,7 @@ mod tests {
             id: Some("u".into()),
         };
         let row = |from: &str, id: Option<&str>| crate::models::HistoryEntry {
+            msg_type: None,
             role: "User".into(),
             from: Some(from.into()),
             message_id: id.map(str::to_owned),

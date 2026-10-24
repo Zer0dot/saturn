@@ -371,6 +371,11 @@ impl SettingsData {
             .iter()
             .find(|inventory| inventory.category == self.category)
     }
+    pub fn inventory_mut(&mut self) -> Option<&mut Inventory> {
+        self.inventories
+            .iter_mut()
+            .find(|inventory| inventory.category == self.category)
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -427,7 +432,7 @@ pub enum SettingsIntent {
     RetryLoad,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ControlDestination {
     pub category: Category,
     pub id: &'static str,
@@ -596,6 +601,7 @@ pub fn protected_shortcut(binding: &str) -> bool {
 /// production adapters explicitly restrict unavailable controls and search routes.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SettingsCapabilities {
+    pub controls: Option<Vec<ControlDestination>>,
     pub categories: Option<Vec<Category>>,
     pub forms: Option<Vec<FormId>>,
     pub inventory_create: bool,
@@ -608,6 +614,7 @@ pub struct SettingsCapabilities {
 impl Default for SettingsCapabilities {
     fn default() -> Self {
         Self {
+            controls: None,
             categories: None,
             forms: None,
             inventory_create: true,
@@ -629,7 +636,27 @@ impl SettingsCapabilities {
         self.forms.as_ref().is_none_or(|v| v.contains(&form))
     }
     pub fn search(&self, query: &str) -> Vec<ControlDestination> {
-        search_controls(query)
+        self.controls
+            .as_ref()
+            .map(|controls| {
+                let query = query.trim().to_lowercase();
+                controls
+                    .iter()
+                    .copied()
+                    .filter(|control| {
+                        !query.is_empty()
+                            && format!(
+                                "{} {} {}",
+                                control.category.label(),
+                                control.label,
+                                control.keywords
+                            )
+                            .to_lowercase()
+                            .contains(&query)
+                    })
+                    .collect()
+            })
+            .unwrap_or_else(|| search_controls(query))
             .into_iter()
             .filter(|c| {
                 self.allows(c.category)

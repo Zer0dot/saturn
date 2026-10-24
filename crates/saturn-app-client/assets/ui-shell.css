@@ -263,3 +263,7 @@
 .saturn-ui .ui-shell-rail .ui-shell-user-gear { margin-left: 1.5px; flex-basis: 28px; width: 28px; }
 /* Beat only the shell-owned `font:inherit` reset, not slotted controls. */
 .saturn-ui .ui-shell .ui-shell-user-gear { font-size: 16px; color: #918c84; }
+
+.saturn-ui [data-hotkey-hints="false"] .ui-shell :is(kbd,.ui-shell-launcher-footer-note) { display: none; }
+
+.saturn-ui .ui-shell-avatar-image { position:relative; z-index:3; width:31px; height:31px; border-radius:inherit; object-fit:cover; }

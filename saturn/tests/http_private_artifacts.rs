@@ -610,3 +610,76 @@ async fn concurrent_rest_updates_cannot_undo_private_policy() {
         assert_eq!(stored.config["artifact_owner_id"], owner.id);
     }
 }
+
+#[tokio::test]
+async fn attachment_tool_preserves_four_kind_namespace_and_discovery_only_scope_semantics() {
+    let pool = common::test_pool().await;
+    let owner = common::create_test_agent(&pool, "original owner", None).await;
+    let agent = common::create_test_agent(&pool, "new attachment", None).await;
+    let root = tempfile::tempdir().unwrap();
+    for kind in ["http", "mcp", "schedule", "webhook"] {
+        let row = db::create_integration(&pool, kind, kind, kind,
+            &json!({"tool_name":"attach_test_tool", "status":"connected", "available_tools":["one"]}).to_string(),
+            true, "self_only", "agent", &owner.id).await.unwrap();
+        for status in ["connected", "already_connected"] {
+            let result = run(
+                &pool,
+                &agent.id,
+                root.path(),
+                &[],
+                "attach_integration",
+                json!({"integration_id":row.id}),
+                None,
+            )
+            .await;
+            assert_eq!(value(result)["status"], status, "kind={kind}");
+        }
+    }
+    let row = db::create_integration(
+        &pool,
+        "http",
+        "http",
+        "conflict",
+        &json!({"tool_name":"attach_test_tool"}).to_string(),
+        true,
+        "shared",
+        "agent",
+        &owner.id,
+    )
+    .await
+    .unwrap();
+    let result = run(
+        &pool,
+        &agent.id,
+        root.path(),
+        &[],
+        "attach_integration",
+        json!({"integration_id":row.id}),
+        None,
+    )
+    .await;
+    assert!(value(result)["error"]
+        .as_str()
+        .unwrap()
+        .contains("tool_name"));
+    let watcher = db::create_integration(
+        &pool, "watcher", "watcher", "watcher", "{}", true, "shared", "agent", &owner.id,
+    )
+    .await
+    .unwrap();
+    assert!(value(
+        run(
+            &pool,
+            &agent.id,
+            root.path(),
+            &[],
+            "attach_integration",
+            json!({"integration_id":watcher.id}),
+            None
+        )
+        .await
+    )["error"]
+        .as_str()
+        .unwrap()
+        .contains("Unsupported"));
+}
