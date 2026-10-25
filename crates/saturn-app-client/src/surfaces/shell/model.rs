@@ -202,6 +202,12 @@ pub enum ShellIntent {
     ManageAgents,
     NewChat,
     Files,
+    FilesGoToMessage {
+        agent_id: String,
+        filename: String,
+        mime_type: String,
+        created_at: f64,
+    },
     CreateAgent,
     SelectAgent(String),
     OpenRequest {
@@ -231,6 +237,7 @@ impl ShellIntent {
             Self::NewChat
                 | Self::ManageAgents
                 | Self::Files
+                | Self::FilesGoToMessage { .. }
                 | Self::SelectAgent(_)
                 | Self::OpenRequest { .. }
                 | Self::Settings

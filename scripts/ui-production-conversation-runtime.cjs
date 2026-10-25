@@ -9,27 +9,56 @@ module.exports.runConversationParity = async ({page, context, api, check, until,
     await until(() => page.locator('.ui-shell-header').innerText(), text => text.includes(agent.title), 'original conversation selected');
   };
   await select();
-  await check('Files inventory previews and jumps to its actual source message', async () => {
-    try {
-    const uploaded = uploads.find(upload => upload.mime_type === 'image/png' && upload.path);
-    assert(uploaded);
-    await page.getByRole('button',{name:'Files',exact:true}).click();
-    const dialog = page.getByRole('dialog',{name:'Files',exact:true});
-    const file = dialog.locator('.production-file-row').filter({hasText:uploaded.path.split('/').pop()}).first();
-    await file.getByRole('button',{name:'Preview',exact:true}).click();
-    await page.locator('#production-file-preview').waitFor();
-    await page.locator('#production-file-preview').getByRole('button',{name:/^Close /}).click();
-    await page.getByRole('button',{name:'Files',exact:true}).click();
-    await file.getByRole('button',{name:'Go to message',exact:true}).click();
-    await dialog.waitFor({state:'detached'});
-    await until(() => page.evaluate(name => {
-      const entry=document.activeElement?.closest('[data-entry-id]');
-      return !!entry && [...entry.querySelectorAll('.cv-attachment img')].some(image=>image.alt===name);
-    },uploaded.path.split('/').pop()),Boolean,'actual file origin focused by canonical filename');
-    } finally {
-      for (const id of ['production-file-preview', 'production-files']) {
-        const dialog = page.locator('#' + id);
-        if (await dialog.isVisible()) await dialog.getByRole('button',{name:/^Close /}).click();
+  await check('Settings Files search previews, downloads and guards actual origin navigation', async () => {
+    const settings=()=>page.locator('#settings-lane-dialog');
+    const category=async name=>{const select=settings().locator('#settings-category');if(await select.isVisible())await select.selectOption({label:name});else await settings().getByRole('button',{name,exact:true}).click();await settings().getByRole('heading',{name,exact:true}).waitFor();};
+    const uploaded=uploads.find(upload=>upload.mime_type==='image/png' && upload.path);assert(uploaded);
+    const original=await api('GET','me');
+    let downloaded,other;
+    const popup=async request=>{if(request.isNavigationRequest() && new URL(request.url()).pathname==='/api/v1/files/'+uploaded.path.split('/').pop())downloaded=request.url();};
+    context.on('request',popup);
+    try{
+      other=await api('POST','agents',{title:'UI Files navigation guard target'});assert(other.id);
+      await page.locator(`.ui-shell-agent-row[data-agent-id="${other.id}"]`).click();
+      await until(()=>page.locator('.ui-shell-header').innerText(),text=>text.includes(other.title),'independent conversation selected before Files navigation');
+      assert.equal(await page.locator('.ui-shell-sidebar').getByRole('button',{name:'Files',exact:true}).count(),0);
+      assert.equal(await page.locator('.ui-shell-sidebar').getByRole('button',{name:'Manage agents',exact:true}).count(),0);
+      await page.getByRole('button',{name:'Open Settings',exact:true}).click();
+      const search=settings().getByRole('searchbox',{name:'Search settings controls'});
+      await search.fill('download');
+      await settings().getByRole('button',{name:'Conversation files Files',exact:true}).click();
+      const file=settings().locator('.production-file-row').filter({hasText:uploaded.path.split('/').pop()}).first();
+      await file.getByRole('button',{name:'Preview',exact:true}).click();
+      const preview=page.locator('#production-file-preview');await preview.waitFor();
+      assert(await preview.evaluate(dialog=>dialog.matches(':modal')));assert(await settings().isVisible());
+      await preview.getByRole('button',{name:/^Close /}).click();
+      await until(()=>file.getByRole('button',{name:'Preview',exact:true}).evaluate(button=>button===document.activeElement),Boolean,'preview focus restored to embedded Files');
+      await file.getByRole('button',{name:'Download',exact:true}).click();
+      await until(()=>downloaded,Boolean,'download uses canonical file route');
+      await category('Account');await page.locator('#production-display-name').fill('Unapplied Files navigation guard');
+      await category('Files');
+      const before=page.url();
+      await file.getByRole('button',{name:'Go to message',exact:true}).click();
+      const guard=page.locator('#production-settings-close');await guard.waitFor();
+      assert.equal(page.url(),before);assert(await settings().isVisible());
+      assert((await page.locator('.ui-shell-header').innerText()).includes(other.title));
+      await guard.getByRole('button',{name:'Keep editing',exact:true}).click();
+      await category('Account');assert.equal(await page.locator('#production-display-name').inputValue(),'Unapplied Files navigation guard');
+      await category('Files');await file.getByRole('button',{name:'Go to message',exact:true}).click();
+      await guard.getByRole('button',{name:'Discard and continue',exact:true}).click();
+      await settings().waitFor({state:'detached'});
+      await until(()=>page.evaluate(name=>{const entry=document.activeElement?.closest('[data-entry-id]');return !!entry && [...entry.querySelectorAll('.cv-attachment img')].some(image=>image.alt===name);},uploaded.path.split('/').pop()),Boolean,'actual file origin focused after admitted Settings teardown');
+      assert((await page.locator('.ui-shell-header').innerText()).includes(agent.title));
+      assert.equal((await api('GET','me')).display_name,original.display_name);
+    }finally{
+      context.off('request',popup);
+      if(other?.id)await api('POST',`agents/${other.id}/terminate`);
+      for(const popup of context.pages())if(popup!==page)await popup.close();
+      for(const id of ['production-file-preview','production-settings-close','settings-lane-dialog']){
+        const dialog=page.locator('#'+id);if(await dialog.isVisible()){
+          if(id==='production-settings-close')await dialog.getByRole('button',{name:'Keep editing',exact:true}).click();
+          else await dialog.getByRole('button',{name:/^Close /}).click();
+        }
       }
     }
   });

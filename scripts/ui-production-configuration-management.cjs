@@ -7,7 +7,7 @@ const {cleanupAgents} = require('./ui-cleanup-agents.cjs');
 const {withResponse, withResponses} = require('./ui-observe-response.cjs');
 module.exports.runManagementConfiguration = async ({page, api, check, until, settings, open, category, close, output}) => {
   const precreate = () => page.locator('#production-precreate-dialog');
-  const management = () => page.locator('#production-agent-management');
+  const management = () => settings().locator('#settings-agent-management');
   const confirm = () => page.locator('#production-management-confirm');
   const results = () => page.locator('#production-management-results');
   const created = [];
@@ -28,8 +28,7 @@ module.exports.runManagementConfiguration = async ({page, api, check, until, set
   const row = id => management().locator(`[data-management-agent="${id}"]`);
   const closeResults = async () => { await results().getByRole('button',{name:'Close results',exact:true}).click(); await results().waitFor({state:'detached'}); };
   const manage = async () => {
-    await open(); await category('Runtime & data');
-    await settings().getByRole('button',{name:'Manage agents',exact:true}).click();
+    await open(); await category('Manage agents');
     await management().waitFor({state:'visible'});
   };
   try {
@@ -143,11 +142,33 @@ module.exports.runManagementConfiguration = async ({page, api, check, until, set
           await avatar().getByRole('button',{name:'CANCEL',exact:true}).click();await avatar().waitFor({state:'detached'});
         }finally{await delayed.release();}
       }finally{page.off('request',track);}
-      await management().getByRole('button',{name:'Close Manage agents',exact:true}).click();
+      await close();await settings().waitFor({state:'detached'});
       completed=true;
       }finally{
         if(!completed){await page.reload();await page.locator('[data-production-ui="opt-in"]').waitFor();}
       }
+    });
+    await check('embedded management survives category switches and blocks Settings close during a real mutation',async()=>{
+      await manage();const id=created[1];assert(id);await row(id).getByRole('checkbox').check();
+      const delayed=await holdRealResponse(page,'**/api/v1/agents/stop-all',request=>request.method()==='POST');
+      try{
+        await management().getByRole('button',{name:'Stop all agents',exact:true}).click();
+        await confirm().getByRole('button',{name:'Confirm operation',exact:true}).click();
+        await until(delayed.captured,Boolean,'real management response held');
+        await category('Files');
+        await close();const guard=page.locator('#production-settings-close');await guard.waitFor();
+        assert(await guard.getByRole('button',{name:'Discard and continue',exact:true}).isDisabled());
+        assert((await guard.innerText()).includes('operation is pending'));
+        await guard.getByRole('button',{name:'Keep editing',exact:true}).click();
+        await category('Manage agents');assert(await row(id).getByRole('checkbox').isChecked());
+        assert(await management().getByRole('button',{name:'Terminate selected',exact:true}).isDisabled());
+        await delayed.release();
+        await until(()=>results().getByRole('button',{name:'Close results',exact:true}).isEnabled(),Boolean,'management settled');
+        await closeResults();
+        assert(await settings().isVisible());assert(await row(id).getByRole('checkbox').isChecked());
+        await row(id).getByRole('checkbox').uncheck();
+        await close();await settings().waitFor({state:'detached'});
+      }finally{await delayed.release();}
     });
     await check('bulk termination reports each target and restores use retained history with empty-workspace semantics',async()=>{
       await manage();
@@ -166,9 +187,10 @@ module.exports.runManagementConfiguration = async ({page, api, check, until, set
       await until(()=>results().innerText(),text=>text.includes('live agent now has that name') && text.includes('Restored with an empty workspace'),'per-target partial restore result');
       assert.equal((await api('GET',`agents/${created[0]}`)).status,'terminated');assert.equal((await api('GET',`agents/${created[1]}`)).status,'idle');
       await closeResults();
-      await management().getByRole('button',{name:'Close Manage agents',exact:true}).click();
+      await close();await settings().waitFor({state:'detached'});
     });
     await check('Stop-all and Clear-pending require explicit confirmation and show actual counters',async()=>{
+      await manage();
       for(const label of ['Stop all agents','Clear all pending inboxes']){
         await settings().getByRole('button',{name:label,exact:true}).click();
         await confirm().getByRole('button',{name:'Cancel',exact:true}).click();

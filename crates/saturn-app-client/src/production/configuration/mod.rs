@@ -40,6 +40,7 @@ pub(super) fn use_configuration() -> ConfigurationAdapter {
             error: None,
             on_create_only: EventHandler::new(|_| {}),
         },
+        rsx! {},
         EventHandler::new(|_: ManagementCommitted| {}),
         EventHandler::new(|_: ShellIntent| {}),
     )
@@ -47,6 +48,7 @@ pub(super) fn use_configuration() -> ConfigurationAdapter {
 
 pub(super) fn use_configuration_with_controls(
     create: CreateControls,
+    files: Element,
     on_management_committed: EventHandler<ManagementCommitted>,
     on_navigate: EventHandler<ShellIntent>,
 ) -> ConfigurationAdapter {
@@ -149,6 +151,7 @@ pub(super) fn use_configuration_with_controls(
         .iter()
         .chain(provider_sections.targets.iter())
         .chain(precreate.targets.iter())
+        .chain(management.targets.iter())
         .cloned()
         .collect();
     use_effect(use_reactive((&section_targets,), move |(targets,)| {
@@ -171,11 +174,13 @@ pub(super) fn use_configuration_with_controls(
             personal.read_targets,
             provider_sections.read_targets,
             precreate.read_targets,
+            management.read_targets,
         ],
         guards: vec![
             personal.on_guard,
             provider_sections.on_guard,
             precreate.on_guard,
+            management.on_guard,
         ],
     });
 
@@ -187,6 +192,10 @@ pub(super) fn use_configuration_with_controls(
         }
         match intent {
             ShellIntent::CreateAgent => open_precreate.call(()),
+            ShellIntent::Files => context.navigate(Destination::SettingsCategory(Category::Files)),
+            ShellIntent::ManageAgents => {
+                context.navigate(Destination::SettingsCategory(Category::Agents))
+            }
             ShellIntent::Settings => {
                 let destination = if context.state.peek().settings.open {
                     Destination::CloseSettings
@@ -279,7 +288,8 @@ pub(super) fn use_configuration_with_controls(
         Category::Integrations => Some(
             rsx! { integrations::InventoryActions { context, data: settings_data.clone(), session, on_intent: on_settings, on_editor_request: request_editor } },
         ),
-        Category::Runtime => Some(rsx! {{personal.content}{management.content}}),
+        Category::Files => Some(files),
+        Category::Agents => Some(management.content),
         _ => personal.content,
     };
     if settings_data.category == Category::Skills || category_content.is_some() {
@@ -380,6 +390,8 @@ fn personal_controls() -> Vec<saturn_app_client::surfaces::settings::ControlDest
                 "execution",
                 "backup",
                 "diagnostics",
+                "files",
+                "agent-management",
             ]
             .contains(&control.id)
         })

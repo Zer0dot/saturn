@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn settings_has_exact_confirmed_categories_and_controls_only_search() {
-    assert_eq!(Category::ALL.len(), 11);
+    assert_eq!(Category::ALL.len(), 13);
     assert_eq!(
         Category::ALL
             .iter()
@@ -752,4 +752,36 @@ fn controlled_category_slot_replaces_fixture_controls_without_replacing_shell() 
     assert!(html.contains("Search settings controls"));
     assert!(!html.contains("Needs you desktop alerts"));
     assert!(!html.contains("Follow system"));
+}
+
+#[cfg(feature = "ui-gallery")]
+#[test]
+fn files_and_agents_are_real_searchable_capability_filtered_sections() {
+    for (query, category, id) in [
+        ("download", Category::Files, "files"),
+        ("restore", Category::Agents, "agent-management"),
+    ] {
+        let results = SettingsCapabilities::default().search(query);
+        assert!(results
+            .iter()
+            .any(|result| result.category == category && result.id == id));
+        assert!(SettingsCapabilities {
+            categories: Some(vec![Category::General]),
+            ..Default::default()
+        }
+        .search(query)
+        .is_empty());
+    }
+    fn root() -> dioxus::prelude::Element {
+        use dioxus::prelude::*;
+        let mut data = super::preview::SettingsFixture::default().data;
+        data.open = true;
+        data.category = Category::Files;
+        rsx! { SettingsView { data, on_intent: |_| {}, on_editor_request: |_| {}, category_content: rsx! { section { id:"settings-files", "Live inventory" } } } }
+    }
+    let mut dom = dioxus::prelude::VirtualDom::new(root);
+    dom.rebuild_in_place();
+    let html = dioxus_ssr::render(&dom);
+    assert!(html.contains("Live inventory"));
+    assert!(html.contains("settings-files"));
 }

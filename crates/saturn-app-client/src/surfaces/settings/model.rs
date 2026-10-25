@@ -13,11 +13,13 @@ pub enum Category {
     Integrations,
     Skills,
     GeneratedTools,
+    Files,
+    Agents,
     Runtime,
 }
 
 impl Category {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 13] = [
         Self::General,
         Self::Account,
         Self::Keyboard,
@@ -28,6 +30,8 @@ impl Category {
         Self::Integrations,
         Self::Skills,
         Self::GeneratedTools,
+        Self::Files,
+        Self::Agents,
         Self::Runtime,
     ];
 
@@ -43,6 +47,8 @@ impl Category {
             Self::Integrations => "Integrations",
             Self::Skills => "Skills",
             Self::GeneratedTools => "Generated tools",
+            Self::Files => "Files",
+            Self::Agents => "Manage agents",
             Self::Runtime => "Runtime & data",
         }
     }
@@ -59,6 +65,8 @@ impl Category {
             Self::Integrations => "integrations",
             Self::Skills => "skills",
             Self::GeneratedTools => "generated",
+            Self::Files => "files",
+            Self::Agents => "agents",
             Self::Runtime => "runtime",
         }
     }
@@ -441,6 +449,18 @@ pub struct ControlDestination {
 }
 
 pub const CONTROLS: &[ControlDestination] = &[
+    ControlDestination {
+        category: Category::Files,
+        id: "files",
+        label: "Conversation files",
+        keywords: "files attachments preview download source message",
+    },
+    ControlDestination {
+        category: Category::Agents,
+        id: "agent-management",
+        label: "Manage agents",
+        keywords: "agents terminate restore avatar bulk stop pending inboxes",
+    },
     ControlDestination {
         category: Category::General,
         id: "appearance",

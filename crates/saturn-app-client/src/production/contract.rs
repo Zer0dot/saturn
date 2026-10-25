@@ -9,6 +9,7 @@ use saturn_app_client::surfaces::shell::{
 /// Slots use real adapter models/handlers; never the fixture controllers.
 pub(super) struct ConversationAdapter {
     pub create: CreateControls,
+    pub files: Element,
     pub history: Element,
     pub composer: Element,
     pub overlays: Element,

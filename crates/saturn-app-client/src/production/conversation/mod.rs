@@ -37,6 +37,7 @@ use saturn_app_client::ui::ActionButton;
 pub(super) fn use_conversation(
     create_resolver: Signal<Callback<CreateTarget, Option<CreateOptions>>>,
     create_committed: Signal<EventHandler<CreateCommitted>>,
+    file_navigation: Signal<EventHandler<ShellIntent>>,
 ) -> ConversationAdapter {
     let mut flow = use_signal(Flow::default);
     let mut ui = use_context::<Signal<UiState>>();
@@ -206,11 +207,23 @@ pub(super) fn use_conversation(
             _ => {}
         }
     });
-    let files = files::use_files(actions, history.clone(), on_conversation);
-    let on_files = files.open;
+    let files = files::use_files(actions, history.clone(), on_conversation, file_navigation);
+    let on_file_jump = files.on_jump;
     let on_shell_intent = use_callback(move |intent: ShellIntent| {
-        if intent == ShellIntent::Files {
-            on_files.call(());
+        if let ShellIntent::FilesGoToMessage {
+            agent_id,
+            filename,
+            mime_type,
+            created_at,
+        } = intent
+        {
+            on_shell_intent.call(ShellIntent::SelectAgent(agent_id.clone()));
+            on_file_jump.call(crate::models::FileRef {
+                agent_id,
+                filename,
+                mime_type,
+                created_at,
+            });
         } else {
             on_shell_intent.call(intent);
         }
@@ -428,8 +441,10 @@ pub(super) fn use_conversation(
     };
     ConversationAdapter {
         create: create_controls,
+        files: files.content,
         history: rsx! { Conversation { display: conversation, fill_parent: true, can_fork: !readonly, can_clear_queue: !readonly, on_intent: on_conversation, copy_feedback, on_copy } },
         composer: rsx! {
+            {files.feedback}
             {controls.feedback}
             if placement_notice() {
                 p { role: "status", "Canvas agent placement is not available in this opt-in shell yet. No agent was created. Use the legacy canvas to place an agent; New chat is separate." }
@@ -453,7 +468,6 @@ pub(super) fn use_conversation(
         },
         overlays: rsx! {
             {controls.overlays}
-            {files.overlays}
             if let Some(question) = secure { SecureForm { key: "{session_revision}-{question.callback_id}", question, answers: AnswersProps(answers) } }
             if let Some(target) = ask_target { AskForm { key: "{session_revision}-{target}", target, asks: AsksProps(asks) } }
             if let Some(attachment) = preview_display { AttachmentPreview { id: "production-file-preview", attachment, on_close: move |_| preview.set(None) } }

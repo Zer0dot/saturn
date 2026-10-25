@@ -62,7 +62,8 @@ pub(crate) fn ProductionRoot() -> Element {
     let mut create_committed = use_signal(|| EventHandler::new(|_: contract::CreateCommitted| {}));
     let mut resume_route = use_signal(|| EventHandler::new(|_: ShellIntent| {}));
     let mut reconciled_management = use_signal(|| None::<management::ManagementCommitted>);
-    let chat = conversation::use_conversation(create_resolver, create_committed);
+    let mut file_navigation = use_signal(|| EventHandler::new(|_: ShellIntent| {}));
+    let chat = conversation::use_conversation(create_resolver, create_committed, file_navigation);
     let mut nav = navigation::use_navigation(chat.needs_you.clone());
     let on_management_committed =
         EventHandler::new(move |completion: management::ManagementCommitted| {
@@ -79,6 +80,7 @@ pub(crate) fn ProductionRoot() -> Element {
         });
     let config = configuration::use_configuration_with_controls(
         chat.create.clone(),
+        chat.files.clone(),
         on_management_committed,
         EventHandler::new(move |intent| resume_route.peek().call(intent)),
     );
@@ -104,7 +106,7 @@ pub(crate) fn ProductionRoot() -> Element {
             on_chat.call(ShellIntent::NewChat);
             on_config.call(ShellIntent::CreateAgent);
         }
-        ShellIntent::ManageAgents => on_management.call(management::ManagementIntent::Open),
+        ShellIntent::ManageAgents | ShellIntent::Files => on_config.call(intent),
         ShellIntent::AgentAction {
             agent_id,
             action: AgentAction::Avatar,
@@ -114,7 +116,7 @@ pub(crate) fn ProductionRoot() -> Element {
             action: AgentAction::Delete,
         } => on_management.call(management::ManagementIntent::Terminate(vec![agent_id])),
         ShellIntent::NewChat
-        | ShellIntent::Files
+        | ShellIntent::FilesGoToMessage { .. }
         | ShellIntent::OpenRequest { .. }
         | ShellIntent::AgentAction {
             action: AgentAction::Ask,
@@ -137,6 +139,7 @@ pub(crate) fn ProductionRoot() -> Element {
             dispatch.call(intent);
         }
     });
+    file_navigation.set(route);
     navigation::routes::use_routes(Callback::new(move |intent: ShellIntent| {
         if request_navigation.call(intent.clone()) {
             dispatch.call(intent);

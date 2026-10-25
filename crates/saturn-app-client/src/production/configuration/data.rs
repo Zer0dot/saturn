@@ -23,7 +23,7 @@ impl AgentValues {
     }
 }
 
-pub(super) const LIVE_SETTINGS_CATEGORIES: [Category; 9] = [
+pub(super) const LIVE_SETTINGS_CATEGORIES: [Category; 11] = [
     Category::General,
     Category::Account,
     Category::Keyboard,
@@ -32,6 +32,8 @@ pub(super) const LIVE_SETTINGS_CATEGORIES: [Category; 9] = [
     Category::Connections,
     Category::Integrations,
     Category::Skills,
+    Category::Files,
+    Category::Agents,
     Category::Runtime,
 ];
 
@@ -215,6 +217,7 @@ pub struct ConfigurationState {
 #[derive(Clone)]
 pub enum Destination {
     Settings,
+    SettingsCategory(Category),
     Loadout(String),
     CloseLoadout,
     CloseSettings,
@@ -285,6 +288,7 @@ impl ConfigurationState {
         }
         let close_agent = match destination {
             Destination::Settings
+            | Destination::SettingsCategory(_)
             | Destination::CloseLoadout
             | Destination::SignOut
             | Destination::ExternalNavigation(_) => true,

@@ -99,3 +99,20 @@ fn live_capabilities_and_operation_identity_are_rechecked_without_mutating_graph
     }
     VirtualDom::new(root).rebuild_in_place();
 }
+
+#[test]
+fn operation_target_guards_writes_and_avatar_not_local_selection_or_reads() {
+    let mut state = State::default();
+    state.selected.insert("a".into());
+    state.loading = true;
+    state.error = Some("Read failed".into());
+    assert!(!operation_target(&state).blocks_close());
+    state.pending = Some(1);
+    assert!(operation_target(&state).blocks_close());
+    assert!(!operation_target(&state).can_discard());
+    state.pending = None;
+    state.avatar_pending = true;
+    assert!(!operation_target(&state).can_discard());
+    state.avatar_pending = false;
+    assert!(!operation_target(&state).blocks_close());
+}

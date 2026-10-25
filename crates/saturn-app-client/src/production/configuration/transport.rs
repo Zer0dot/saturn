@@ -112,6 +112,7 @@ impl Context {
             ShellIntent::NewChat
                 | ShellIntent::CreateAgent
                 | ShellIntent::SelectAgent(_)
+                | ShellIntent::FilesGoToMessage { .. }
                 | ShellIntent::OpenRequest { .. }
                 | ShellIntent::AgentAction {
                     action: AgentAction::Ask | AgentAction::Duplicate,
@@ -184,12 +185,17 @@ impl Context {
                     self.on_navigate.call(intent);
                 }
             }
-            Destination::Settings => {
+            destination @ (Destination::Settings | Destination::SettingsCategory(_)) => {
                 {
                     let mut state = self.state.write();
                     state.editor = None;
                     state.loadout = false;
                     state.settings.open = true;
+                    if let Destination::SettingsCategory(category) = destination {
+                        state.settings.category = category;
+                        state.settings.query.clear();
+                        state.settings.highlight = None;
+                    }
                 }
                 self.load_settings();
                 self.load_skills();
@@ -1001,6 +1007,80 @@ mod navigation_tests {
         }
         VirtualDom::new(root).rebuild_in_place();
     }
+    #[test]
+    fn file_origin_is_deferred_whole_kept_or_resumed_only_after_live_guard_admission() {
+        fn root() -> Element {
+            let mut pending = use_signal(|| false);
+            let mut dirty = use_signal(|| true);
+            let mut state = use_signal(|| ConfigurationState {
+                user: Some("u".into()),
+                ..Default::default()
+            });
+            state.write().settings.open = true;
+            let mut resumes = use_signal(Vec::<ShellIntent>::new);
+            let context = Context {
+                state,
+                sections: use_signal(|| SectionCoordinator {
+                    readers: vec![Callback::new(move |_| {
+                        vec![SectionTarget {
+                            id: "management:operation".into(),
+                            pending: *pending.peek(),
+                            dirty: *dirty.peek(),
+                            ..Default::default()
+                        }]
+                    })],
+                    guards: vec![Callback::new(move |command| {
+                        if command != SectionGuardCommand::Discard("management:operation".into())
+                            || *pending.peek()
+                        {
+                            return false;
+                        }
+                        dirty.set(false);
+                        true
+                    })],
+                }),
+                graph: use_signal(GraphState::default),
+                user: use_signal(|| CurrentUserState {
+                    user: Some(User {
+                        id: "u".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ui: use_signal(|| UiState {
+                    selected_node: Some("current".into()),
+                    ..Default::default()
+                }),
+                on_navigate: EventHandler::new(move |intent| resumes.write().push(intent)),
+            };
+            let intent = ShellIntent::FilesGoToMessage {
+                agent_id: "source".into(),
+                filename: "exact.png".into(),
+                mime_type: "image/png".into(),
+                created_at: 10.2,
+            };
+            assert!(!context.request_navigation(intent.clone()));
+            assert!(resumes.peek().is_empty());
+            assert!(state.peek().settings.open);
+            assert_eq!(context.ui.peek().selected_node.as_deref(), Some("current"));
+            context.keep_editing();
+            assert!(state.peek().deferred.is_none());
+            assert!(*dirty.peek());
+            assert!(!context.request_navigation(intent.clone()));
+            pending.set(true);
+            context.discard_section("management:operation".into());
+            assert!(resumes.peek().is_empty());
+            pending.set(false);
+            context.discard_section("management:operation".into());
+            assert_eq!(&*resumes.peek(), &[intent]);
+            assert!(!state.peek().settings.open);
+            context.discard_section("management:operation".into());
+            assert_eq!(resumes.peek().len(), 1);
+            rsx! {}
+        }
+        VirtualDom::new(root).rebuild_in_place();
+    }
+
     #[test]
     fn every_exposed_settings_category_supports_direct_and_search_navigation() {
         fn root() -> Element {

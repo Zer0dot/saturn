@@ -3,25 +3,40 @@ use crate::models::AgentStatus;
 use saturn_app_client::ui::{ActionButton, ButtonTone, DialogFrame};
 
 #[component]
-pub(super) fn ManagementSummary(controller: Controller) -> Element {
-    rsx! {
-        section {class:"settings-section",id:"settings-agent-management",
-            h3 {"Agent management"}
-            p {class:"ui-secondary","Terminate and restore agents, including bulk selections. Termination removes the workspace; restore retains history but creates an empty workspace."}
-            div {class:"ui-actions",
-                ActionButton {label:"Manage agents",onclick:move |_|controller.request(ManagementIntent::Open)}
-                ActionButton {label:"Stop all agents",onclick:move |_|controller.request(ManagementIntent::StopAll)}
-                ActionButton {label:"Clear all pending inboxes",tone:ButtonTone::Danger,onclick:move |_|controller.request(ManagementIntent::ClearPending)}
+pub(super) fn ManagementBody(mut controller: Controller) -> Element {
+    let mut avatar_return = use_signal(|| None::<AvatarReturn>);
+    use_effect(move || {
+        let avatar = controller.avatar.read();
+        let state = controller.state.read();
+        if let Some((id, session)) =
+            avatar
+                .agent_id
+                .as_ref()
+                .zip(state.session.as_ref())
+                .filter(|_| {
+                    avatar
+                        .write_guard
+                        .as_ref()
+                        .is_some_and(|guard| guard.identity == state.avatar_identity)
+                })
+        {
+            let target = AvatarReturn {
+                id: id.clone(),
+                session: session.clone(),
+                identity: state.avatar_identity,
+            };
+            if avatar_return.peek().as_ref() != Some(&target) {
+                avatar_return.set(Some(target));
+            }
+        } else if !state.avatar_pending {
+            let target = avatar_return.write().take();
+            if let Some(target) = target {
+                defer_avatar_focus(controller, target);
             }
         }
-    }
-}
-#[component]
-pub(super) fn ManagementDialogs(mut controller: Controller) -> Element {
+    });
     let state = controller.state.read();
-    let open = state.open;
-    let pending = state.pending.is_some();
-    let confirmation = state.confirmation.clone();
+    let pending = state.pending.is_some() || state.avatar_pending;
     let rows: Vec<_> = {
         let graph = controller.graph.read();
         let mut rows: Vec<_> = graph
@@ -56,7 +71,6 @@ pub(super) fn ManagementDialogs(mut controller: Controller) -> Element {
     let selected = state.selected.clone();
     let loading = state.loading;
     let error = state.error.clone();
-    let results = state.results.clone();
     drop(state);
     let selected_live: Vec<_> = rows
         .iter()
@@ -69,11 +83,12 @@ pub(super) fn ManagementDialogs(mut controller: Controller) -> Element {
         .map(|(id, _, _)| id.clone())
         .collect();
     rsx! {
-        if open {
-            DialogFrame {id:"production-agent-management",title:"Manage agents",class:"loadout-dialog",on_close:move |_|{if controller.state.peek().pending.is_none(){controller.state.write().open=false;}},
+        section {id:"settings-agent-management",class:"settings-section",
                 p {class:"ui-secondary","Selection is local. Each bulk request runs independently and reports partial failures. Restoring never recovers old workspace files."}
                 div {class:"ui-actions",
                     ActionButton {label:"Refresh agents",disabled:pending || loading,onclick:move |_|controller.load()}
+                    ActionButton {label:"Stop all agents",disabled:pending,onclick:move |_|controller.request(ManagementIntent::StopAll)}
+                    ActionButton {label:"Clear all pending inboxes",disabled:pending,tone:ButtonTone::Danger,onclick:move |_|controller.request(ManagementIntent::ClearPending)}
                     ActionButton {label:"Terminate selected",disabled:pending || selected_live.is_empty(),tone:ButtonTone::Danger,onclick:move |_|controller.request(ManagementIntent::Terminate(selected_live.clone()))}
                     ActionButton {label:"Restore selected",disabled:pending || selected_dead.is_empty(),onclick:move |_|controller.request(ManagementIntent::Restore(selected_dead.clone()))}
                 }
@@ -101,7 +116,17 @@ pub(super) fn ManagementDialogs(mut controller: Controller) -> Element {
                     }
                 }
             }
-        }
+    }
+}
+
+#[component]
+pub(super) fn ManagementDialogs(mut controller: Controller) -> Element {
+    let state = controller.state.read();
+    let pending = state.pending.is_some() || state.avatar_pending;
+    let confirmation = state.confirmation.clone();
+    let results = state.results.clone();
+    drop(state);
+    rsx! {
         if let Some(plan)=confirmation {
             DialogFrame {id:"production-management-confirm",title:match plan.action{Action::Terminate=>"Terminate agents?",Action::Restore=>"Restore agents?",Action::StopAll=>"Stop all agents?",Action::ClearPending=>"Clear all pending inboxes?"},class:"loadout-dialog",on_close:move |_|controller.state.write().confirmation=None,
                 p {match plan.action {
@@ -128,5 +153,143 @@ pub(super) fn ManagementDialogs(mut controller: Controller) -> Element {
                 ActionButton {label:"Close results",disabled:pending,onclick:move |_|controller.state.write().results.clear()}
             }
         }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AvatarReturn {
+    id: String,
+    session: SectionSession,
+    identity: u64,
+}
+impl AvatarReturn {
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn current(&self, state: &State, avatar_open: bool) -> bool {
+        state.session.as_ref() == Some(&self.session)
+            && state.avatar_identity == self.identity
+            && !state.avatar_pending
+            && state.pending.is_none()
+            && !avatar_open
+    }
+}
+
+fn defer_avatar_focus(controller: Controller, target: AvatarReturn) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::{closure::Closure, JsCast};
+        let Some(window) = web_sys::window() else {
+            return;
+        };
+        let callback = Closure::once(move || {
+            if !controller.live(&target.session)
+                || !controller.graph.try_peek().is_ok_and(|graph| {
+                    graph.nodes.get(&target.id).is_some_and(|node| {
+                        !node.is_ephemeral() && node.status != AgentStatus::Terminated
+                    })
+                })
+                || !controller.state.try_peek().is_ok_and(|state| {
+                    controller
+                        .avatar
+                        .try_peek()
+                        .is_ok_and(|avatar| target.current(&state, avatar.agent_id.is_some()))
+                })
+            {
+                return;
+            }
+            let Some(document) = web_sys::window().and_then(|window| window.document()) else {
+                return;
+            };
+            if document
+                .active_element()
+                .is_some_and(|active| !matches!(active.tag_name().as_str(), "BODY" | "HTML"))
+            {
+                return;
+            }
+            let Ok(modals) = document.query_selector_all("dialog:modal") else {
+                return;
+            };
+            if modals.length() != 1
+                || !modals.item(0).is_some_and(|modal| {
+                    modal.is_same_node(
+                        document
+                            .get_element_by_id("settings-lane-dialog")
+                            .as_ref()
+                            .map(|element| element.as_ref()),
+                    )
+                })
+            {
+                return;
+            }
+            let Some(root) = document.get_element_by_id("settings-agent-management") else {
+                return;
+            };
+            let Ok(rows) = root.query_selector_all("[data-management-agent]") else {
+                return;
+            };
+            for index in 0..rows.length() {
+                let Some(row) = rows
+                    .item(index)
+                    .and_then(|row| row.dyn_into::<web_sys::Element>().ok())
+                else {
+                    continue;
+                };
+                if row.get_attribute("data-management-agent").as_deref() != Some(&target.id) {
+                    continue;
+                }
+                let Some(button) = row
+                    .query_selector("button:not(:disabled)")
+                    .ok()
+                    .flatten()
+                    .filter(|button| button.text_content().as_deref() == Some("Edit avatar"))
+                    .and_then(|button| button.dyn_into::<web_sys::HtmlElement>().ok())
+                else {
+                    return;
+                };
+                let _ = button.focus();
+                break;
+            }
+        });
+        if window
+            .request_animation_frame(callback.as_ref().unchecked_ref())
+            .is_ok()
+        {
+            callback.forget();
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (controller, target);
+    }
+}
+
+#[cfg(test)]
+mod focus_tests {
+    use super::*;
+    #[test]
+    fn avatar_return_requires_same_session_identity_and_settled_closed_owner() {
+        let session = SectionSession {
+            user_id: "u".into(),
+            epoch: 3,
+        };
+        let target = AvatarReturn {
+            id: "a".into(),
+            session: session.clone(),
+            identity: 7,
+        };
+        let mut state = State {
+            session: Some(session),
+            avatar_identity: 7,
+            ..Default::default()
+        };
+        assert!(target.current(&state, false));
+        assert!(!target.current(&state, true));
+        state.avatar_pending = true;
+        assert!(!target.current(&state, false));
+        state.avatar_pending = false;
+        state.avatar_identity += 1;
+        assert!(!target.current(&state, false));
+        state.avatar_identity = 7;
+        state.session.as_mut().unwrap().epoch += 1;
+        assert!(!target.current(&state, false));
     }
 }

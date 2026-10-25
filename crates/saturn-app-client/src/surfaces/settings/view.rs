@@ -121,7 +121,7 @@ pub fn SettingsView(
                                         Category::Instructions if capabilities.allows_form(FormId::Instructions) => rsx! { Instructions { data: data.clone(), on_intent } },
                                         Category::Connections => rsx! { Connections { data: data.clone(), on_intent } },
                                         Category::Runtime => rsx! { Runtime { data: data.clone(), on_intent } },
-                                        Category::Account | Category::Instructions => rsx! { p { "Not available on this backend" } },
+                                        Category::Account | Category::Instructions | Category::Files | Category::Agents => rsx! { p { "Not available on this backend" } },
                                         _ => rsx! { InventoryView { data: data.clone(), show_associations: capabilities.inventory_associations, on_intent, on_editor_request } },
                                     } }
                                     }

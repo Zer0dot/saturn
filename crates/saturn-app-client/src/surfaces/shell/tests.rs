@@ -382,7 +382,7 @@ fn stored_avatar_is_displayed_without_replacing_execution_status_orbit() {
 }
 
 #[test]
-fn management_and_avatar_controls_require_explicit_controller_capabilities() {
+fn sidebar_management_moves_to_settings_while_per_agent_actions_keep_capabilities() {
     fn management() -> Element {
         rsx! {
             ShellNavigation { id:"managed-navigation", sidebar:SidebarState::default(),
@@ -392,7 +392,9 @@ fn management_and_avatar_controls_require_explicit_controller_capabilities() {
         }
     }
     let html = render(management);
-    assert!(html.contains("Manage agents"));
+    assert!(!html.contains("Manage agents"));
+    assert!(!html.contains("aria-label=\"Files\""));
+    assert!(html.contains("Open Settings"));
     assert!(html.contains("Edit avatar"));
     assert!(html.contains("Terminate"));
 }

@@ -102,16 +102,6 @@ pub fn ShellNavigation(
                     span { class: "ui-shell-label", "Find agent" }
                     if show_hotkey_hints { kbd { class: "ui-shell-label", "{launcher_hint}" } }
                 }
-                button { class:"ui-shell-nav-row", title:"Files", aria_label:"Files", onclick:move |_| on_intent.call(ShellIntent::Files),
-                    span { class:"ui-shell-nav-icon", aria_hidden:"true", "▤" }
-                    span { class:"ui-shell-label", "Files" }
-                }
-                if navigation.can_manage_agents {
-                    button { class:"ui-shell-nav-row", title:"Manage agents", aria_label:"Manage agents", onclick:move |_| on_intent.call(ShellIntent::ManageAgents),
-                        span { class:"ui-shell-nav-icon", aria_hidden:"true", "☷" }
-                        span { class:"ui-shell-label", "Manage agents" }
-                    }
-                }
                 section { class: "ui-shell-needs", aria_label: "Needs you",
                     button { class: "ui-shell-section-toggle", aria_expanded: navigation.needs_open.to_string(), aria_controls: needs_id.clone(),
                         aria_label: format!("Needs you · {total} requests"),

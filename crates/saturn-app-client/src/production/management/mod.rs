@@ -8,7 +8,9 @@ mod view;
 use crate::{
     models::{AvatarModalState, GraphState, UiState},
     net::api,
-    production::configuration::sections::{SectionSession, SectionsInput},
+    production::configuration::sections::{
+        SectionGuardCommand, SectionSession, SectionTarget, SectionsInput,
+    },
 };
 pub(super) use contract::{ManagementCommitted, ManagementIntent};
 use dioxus::prelude::*;
@@ -30,7 +32,6 @@ struct Plan {
 #[derive(Default)]
 struct State {
     session: Option<SectionSession>,
-    open: bool,
     generation: u64,
     loading: bool,
     terminated: Vec<api::TerminatedAgent>,
@@ -129,7 +130,6 @@ impl Controller {
         };
         match intent {
             ManagementIntent::Open => {
-                self.state.write().open = true;
                 self.load();
             }
             ManagementIntent::EditAvatar(id) => self.edit_avatar(session, id),
@@ -186,6 +186,9 @@ pub(super) struct ManagementOutput {
     pub content: Element,
     pub overlays: Element,
     pub on_intent: EventHandler<ManagementIntent>,
+    pub targets: Vec<SectionTarget>,
+    pub read_targets: Callback<(), Vec<SectionTarget>>,
+    pub on_guard: Callback<SectionGuardCommand, bool>,
 }
 pub(super) fn use_management(
     input: SectionsInput,
@@ -255,10 +258,42 @@ pub(super) fn use_management(
             }
         }
     });
+    let visible = input.active == Some(saturn_app_client::surfaces::settings::Category::Agents);
+    use_effect(use_reactive((&visible,), move |(visible,)| {
+        if visible {
+            controller.request(ManagementIntent::Open);
+        }
+    }));
     let on_intent = EventHandler::new(move |intent| controller.request(intent));
+    let targets = vec![operation_target(&state.read())];
+    let read_targets = Callback::new(move |_| vec![operation_target(&state.peek())]);
+    let on_guard = Callback::new(move |command| {
+        let SectionGuardCommand::Discard(id) = command else {
+            return false;
+        };
+        id == "management:operation"
+            && state
+                .peek()
+                .session
+                .as_ref()
+                .is_some_and(|session| controller.live(session))
+            && !operation_target(&state.peek()).pending
+    });
     ManagementOutput {
-        content: rsx! {view::ManagementSummary{controller}},
+        content: rsx! {view::ManagementBody{controller}},
         overlays: rsx! {view::ManagementDialogs{controller}},
         on_intent,
+        targets,
+        read_targets,
+        on_guard,
+    }
+}
+
+fn operation_target(state: &State) -> SectionTarget {
+    SectionTarget {
+        id: "management:operation".into(),
+        label: "Agent management".into(),
+        pending: state.pending.is_some() || state.avatar_pending,
+        ..Default::default()
     }
 }
