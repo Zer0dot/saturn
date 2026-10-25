@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use saturn_app_client::surfaces::{loadout::*, settings::*};
+use saturn_app_client::surfaces::{loadout::*, settings::*, EditorKind};
 use saturn_app_client::ui::{EditorState, FeedbackState};
 
 use crate::models::{AgentNode, ModelsState, TierModelsState};
@@ -44,6 +44,7 @@ pub struct AgentDraft {
     pub hydrated: bool,
     pub loading: bool,
     pub skills: Vec<AttachedItem>,
+    pub skills_ready: bool,
     pub integrations: Vec<AttachedItem>,
     pub state: EditorState,
     pub notice: Option<String>,
@@ -62,11 +63,27 @@ impl AgentDraft {
             hydrated: false,
             loading: true,
             skills: Vec::new(),
+            skills_ready: false,
             integrations: Vec::new(),
             state: EditorState::Ready,
             notice: None,
             picker: None,
         }
+    }
+
+    pub fn slash_skills(&self) -> Vec<saturn_app_client::surfaces::conversation::SlashCommand> {
+        if !self.skills_ready {
+            return Vec::new();
+        }
+        self.skills
+            .iter()
+            .map(
+                |skill| saturn_app_client::surfaces::conversation::SlashCommand {
+                    name: skill.name.clone(),
+                    description: skill.detail.clone(),
+                },
+            )
+            .collect()
     }
 
     pub fn dirty(&self) -> bool {
@@ -256,6 +273,51 @@ pub fn editor_target(request: &saturn_app_client::surfaces::EditorRequest) -> Ta
 }
 
 impl ConfigurationState {
+    pub fn complete_skills(
+        &mut self,
+        ticket: &super::lifecycle::Ticket,
+        result: Result<Vec<crate::models::AttachedSkillEntry>, String>,
+    ) -> bool {
+        if !self.life.current_read(ticket) {
+            return false;
+        }
+        let Target::Agent(id) = &ticket.target else {
+            return false;
+        };
+        let Some(draft) = self.agents.get_mut(id) else {
+            return false;
+        };
+        draft.skills_ready = result.is_ok();
+        match result {
+            Ok(skills) => {
+                draft.skills = skills
+                    .into_iter()
+                    .map(|skill| AttachedItem {
+                        id: skill.name.clone(),
+                        name: skill.name,
+                        detail: format!(
+                            "{} · attached by {} · uses {} · last {}",
+                            skill.description,
+                            skill.attached_by,
+                            skill.use_count,
+                            skill
+                                .attachment_last_used_at
+                                .map(|v| v.to_string())
+                                .unwrap_or_else(|| "never".into())
+                        ),
+                        kind: EditorKind::Skill,
+                        human_pinned: skill.attached_by == "user",
+                    })
+                    .collect()
+            }
+            Err(_) => {
+                draft.notice =
+                    Some("Could not refresh attached skills. Existing rows are retained.".into())
+            }
+        }
+        true
+    }
+
     pub fn closing_targets(
         &self,
         destination: &Destination,
@@ -553,6 +615,7 @@ mod tests {
             hydrated: true,
             loading: false,
             skills: Vec::new(),
+            skills_ready: false,
             integrations: Vec::new(),
             state: EditorState::Ready,
             notice: Some("Membership canonical refresh failed".into()),
@@ -587,6 +650,7 @@ mod tests {
             hydrated: true,
             loading: false,
             skills: Vec::new(),
+            skills_ready: false,
             integrations: Vec::new(),
             state: EditorState::Ready,
             notice: None,
@@ -740,6 +804,43 @@ mod tests {
                 Target::Settings,
                 Target::Agent("agent-a".into()),
             ]
+        );
+    }
+    #[test]
+    fn skill_catalog_readiness_is_current_ticket_only_and_never_replaces_editor_drafts() {
+        let mut state = ConfigurationState::default();
+        let mut agent = canonical_agent("high", "max");
+        agent.values.instructions = "Unapplied instruction draft".into();
+        state.agents.insert("agent-a".into(), agent);
+        state
+            .agents
+            .insert("agent-b".into(), canonical_agent("high", "max"));
+        let target = Target::Agent("agent-a".into());
+        let old = state.life.begin_read(target.clone());
+        let current = state.life.begin_read(target.clone());
+        let skill = || {
+            serde_json::from_value(serde_json::json!({"name":"notes", "description":"Summarize notes", "attached_at":10, "attached_by":"user"})).unwrap()
+        };
+        assert!(!state.complete_skills(&old, Ok(vec![skill()])));
+        assert!(state.agents["agent-a"].slash_skills().is_empty());
+        assert!(state.complete_skills(&current, Ok(vec![skill()])));
+        assert_eq!(state.agents["agent-a"].slash_skills()[0].name, "notes");
+        assert!(state.agents["agent-b"].slash_skills().is_empty());
+        assert_eq!(
+            state.agents["agent-a"].values.instructions,
+            "Unapplied instruction draft"
+        );
+        state.agents.get_mut("agent-a").unwrap().skills_ready = false;
+        assert!(state.agents["agent-a"].slash_skills().is_empty());
+        let retry = state.life.begin_read(target.clone());
+        assert!(state.complete_skills(&retry, Err("offline".into())));
+        assert!(state.agents["agent-a"].slash_skills().is_empty());
+        assert_eq!(state.agents["agent-a"].skills.len(), 1);
+        state.life.change_session();
+        assert!(!state.complete_skills(&retry, Ok(vec![skill()])));
+        assert_eq!(
+            state.agents["agent-a"].values.instructions,
+            "Unapplied instruction draft"
         );
     }
 }

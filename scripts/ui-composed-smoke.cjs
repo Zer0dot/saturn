@@ -71,19 +71,19 @@ const { chromium } = require('playwright-core');
     await page.goForward();
     await page.waitForFunction(() => location.hash.endsWith('/atlas-fixture'));
     assert.equal(await draft.inputValue(), 'Atlas private draft');
-    await button('Loadout').click();
-    assert.equal(await shell.locator('.ui-shell-loadout').getByRole('heading', { name:'Loadout', exact:true }).count(), 1, 'composed Loadout has one title');
+    await button('Open Loadout').click();
+    assert.equal(await shell.locator('.ui-shell-loadout').getByRole('heading', { name:'Atlas', exact:true }).count(), 1, 'composed Loadout has one title');
     assert.equal(await shell.locator('.loadout-panel').evaluate(e => getComputedStyle(e).overflowY), 'visible', 'outer frame owns one Loadout scroller');
     const instructions = root.getByRole('textbox', { name: 'Agent instructions', exact: true });
     await instructions.fill('Retain this agent instruction draft');
-    await button('Close Loadout').click();
-    await button('Loadout').click();
+    await shell.locator('.ui-shell-loadout').getByRole('button',{name:'Close Loadout',exact:true}).click();
+    await button('Open Loadout').click();
     assert.equal(await instructions.inputValue(), 'Retain this agent instruction draft');
     await choose('Lyra');
     assert.notEqual(await instructions.inputValue(), 'Retain this agent instruction draft');
     await choose('Atlas');
     assert.equal(await instructions.inputValue(), 'Retain this agent instruction draft');
-    await button('Close Loadout').click();
+    await shell.locator('.ui-shell-loadout').getByRole('button',{name:'Close Loadout',exact:true}).click();
     const needs = shell.locator('.ui-shell-request-row').first();
     await needs.click();
     await page.waitForFunction(() => document.activeElement?.id === 'request-1');
@@ -107,7 +107,7 @@ const { chromium } = require('playwright-core');
     assert.equal(await root.getByRole('article', { name: 'Failed message', exact: true }).count(), 1);
     assert.equal(await button('Retry').count(), 0);
     await page.setViewportSize({ width: 720, height: 700 });
-    await button('Loadout').click();
+    await button('Open Loadout').click();
     const drawer = root.getByRole('dialog', { name: 'Loadout', exact: true }); await drawer.waitFor();
     await page.waitForFunction(() => document.activeElement?.closest('.ui-shell-loadout') !== null);
     assert.equal(await shell.locator('.ui-shell-product').evaluate(e => e.inert), true);
@@ -146,7 +146,7 @@ const { chromium } = require('playwright-core');
       // jump row must not create a second scrolling ancestor in Shell.
       const history = shell.locator('.cv-transcript');
       const scrollBounds = await history.evaluate(e => {
-        const slot = e.closest('.ui-shell-conversation'), root = e.parentElement;
+        const slot = e.closest('.ui-shell-conversation'), root = e.closest('.cv-fill-parent');
         return {fill:root.classList.contains('cv-fill-parent'), history:e.clientHeight,
           rootHeight:root.clientHeight, slotHeight:slot.clientHeight,
           rootOverflow:root.scrollHeight-root.clientHeight, slotOverflow:slot.scrollHeight-slot.clientHeight,
@@ -158,7 +158,7 @@ const { chromium } = require('playwright-core');
         `one history scrollport; no second clipping ancestor at ${size.width}: ${JSON.stringify(scrollBounds)}`);
       assert.ok(scrollBounds.horizontal <= 1, 'cards do not create a horizontal scrollbar');
       // Enter reading mode first so the explicit Jump control has settled
-      // before centering a target (its appearance changes the history track).
+      // before centering a target; Jump is an overlay and reserves no track.
       await history.evaluate(e => { e.scrollTop = 0; });
       await page.waitForTimeout(100);
       const submit = history.getByRole('button', {name:'Submit answer',exact:true});

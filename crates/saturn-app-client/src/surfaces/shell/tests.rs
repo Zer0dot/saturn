@@ -66,6 +66,114 @@ fn frame_owns_one_composer_slot_and_no_editor_or_goals_navigation() {
     assert!(!html.contains("class=\"ui-shell-product\" inert"));
 }
 #[test]
+fn restored_header_has_info_and_only_supported_stop_or_error_retry() {
+    fn header() -> Element {
+        rsx! { ShellHeader {
+            id: "canonical-header", drawer_active: true,
+            model: HeaderModel {
+                agent: AgentRow { status: AgentStatus::Error, ..agent() }, menu_open: true, busy: false, error: None,
+                capabilities: AgentCapabilities { loadout: true, ask: true, stop: true, resume: true, duplicate: true, delete: true, retry: true, favorite: true, avatar: true },
+            }, on_intent: |_| {},
+        } }
+    }
+    let html = render(header);
+    assert!(html.contains("aria-label=\"Open Loadout\""));
+    assert!(html.contains("title=\"Agent context\""));
+    assert!(html.contains("ⓘ"));
+    assert!(html.contains("inert=\"true\""), "{html}");
+    assert!(html.contains("aria-hidden=\"true\""));
+    assert!(html.contains(">Stop</button>"));
+    assert!(html.contains(">Retry</button>"));
+    for removed in [
+        ">Ask</button>",
+        ">Loadout</button>",
+        "Agent actions",
+        ">Resume</button>",
+        "•••",
+    ] {
+        assert!(!html.contains(removed));
+    }
+}
+
+#[test]
+fn inactive_info_is_not_inert_and_is_in_the_tab_order() {
+    let html = render(|| {
+        rsx! { ShellHeader {
+            id:"inactive-info", model:HeaderModel { agent:agent(), menu_open:false, busy:false, error:None,
+                capabilities:AgentCapabilities { loadout:true, ..Default::default() } }, on_intent: |_| {},
+        } }
+    });
+    assert!(html.contains("tabindex=\"0\""));
+    assert!(html.contains("aria-hidden=\"false\""));
+    assert!(!html.contains(" inert="), "{html}");
+}
+
+#[test]
+fn context_menu_uses_its_target_capabilities_not_the_selected_header_or_mock_actions() {
+    fn menu() -> Element {
+        rsx! { navigation::AgentContextMenu { id:"target-context", model:AgentMenuModel { x:20., y:80., header: HeaderModel {
+            agent: agent(), menu_open:false, busy:false, error:None,
+            capabilities:AgentCapabilities { ask:true, loadout:true, favorite:true, duplicate:true, avatar:true, delete:true, ..Default::default() }
+        } }, on_intent: |_| {} } }
+    }
+    let html = render(menu);
+    assert!(html.contains("role=\"menu\""));
+    for action in [
+        "Open conversation",
+        "Loadout",
+        "Ask agent",
+        "Favorite",
+        "Duplicate",
+        "Edit avatar",
+        "Terminate",
+    ] {
+        assert!(html.contains(action));
+    }
+    for fiction in [
+        ">Resume</button>",
+        ">Stop</button>",
+        ">Retry</button>",
+        "Focus branch",
+        "Mute",
+    ] {
+        assert!(!html.contains(fiction));
+    }
+    assert_eq!(html.matches("role=\"menuitem\"").count(), 7);
+}
+
+#[test]
+fn drawer_is_an_always_mounted_edge_panel_with_one_scrolling_configuration_slot() {
+    fn frame() -> Element {
+        rsx! { ShellFrame {
+            id: "drawer-frame", navigation: NavigationModel::default(), sidebar: SidebarState::default(), phase: StartPhase::Chat,
+            header: Some(HeaderModel { agent: agent(), capabilities: AgentCapabilities { loadout: true, ..Default::default() }, menu_open: false, busy: false, error: None }),
+            conversation: rsx! {}, composer: rsx! {}, loadout: rsx! { input { value: "kept per-agent draft" } }, on_intent: |_| {},
+        } }
+    }
+    let html = render(frame);
+    let drawer = html
+        .split("id=\"drawer-frame-loadout\"")
+        .nth(1)
+        .unwrap()
+        .split("</aside>")
+        .next()
+        .unwrap();
+    assert!(drawer.contains("data-open=\"false\""));
+    assert!(drawer.contains("aria-hidden=\"true\""));
+    assert!(drawer.contains("inert=\"true\""));
+    assert!(!drawer.contains(" hidden=\""));
+    assert_eq!(drawer.matches("ui-shell-loadout-scroll").count(), 1);
+    assert!(drawer.contains("ui-shell-loadout-inner"));
+    assert!(drawer.contains("aria-label=\"Resize Loadout\""));
+    assert!(drawer.contains("aria-valuemin=\"340\""));
+    assert!(drawer.contains("aria-valuemax=\"620\""));
+    assert!(drawer.contains("aria-valuenow=\"410\""));
+    assert!(drawer.contains("aria-label=\"Close Loadout\""));
+    assert!(drawer.contains("kept per-agent draft"));
+    assert!(!drawer.contains("role=\"tablist\""));
+}
+
+#[test]
 fn sidebar_starts_at_280_without_changing_compact_or_resize_limits() {
     let sidebar = SidebarState::default();
     assert_eq!(sidebar.expanded_width, 280.);
@@ -387,8 +495,8 @@ fn sidebar_management_moves_to_settings_while_per_agent_actions_keep_capabilitie
         rsx! {
             ShellNavigation { id:"managed-navigation", sidebar:SidebarState::default(),
                 navigation:NavigationModel { can_manage_agents:true, ..Default::default() }, on_intent: |_| {} }
-            ShellHeader { id:"managed-header", model:HeaderModel { agent:agent(), menu_open:true,busy:false,error:None,
-                capabilities:AgentCapabilities {avatar:true,delete:true,..Default::default()} }, on_intent: |_| {} }
+            navigation::AgentContextMenu { id:"managed-context", model:AgentMenuModel { x:20.,y:80., header:HeaderModel { agent:agent(), menu_open:true,busy:false,error:None,
+                capabilities:AgentCapabilities {avatar:true,delete:true,..Default::default()} } }, on_intent: |_| {} }
         }
     }
     let html = render(management);

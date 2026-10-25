@@ -136,6 +136,7 @@ pub fn needs_you_total(rows: &[NeedsYouRow]) -> usize {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct NavigationModel {
+    pub agent_menu: Option<AgentMenuModel>,
     pub can_manage_agents: bool,
     pub user_name: String,
     pub agents: Vec<AgentRow>,
@@ -151,6 +152,7 @@ pub struct NavigationModel {
 impl Default for NavigationModel {
     fn default() -> Self {
         Self {
+            agent_menu: None,
             can_manage_agents: false,
             user_name: String::new(),
             agents: Vec::new(),
@@ -185,6 +187,13 @@ pub struct HeaderModel {
     pub busy: bool,
     pub error: Option<String>,
 }
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgentMenuModel {
+    pub header: HeaderModel,
+    pub x: f64,
+    pub y: f64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AgentAction {
     Avatar,
@@ -199,6 +208,12 @@ pub enum AgentAction {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum ShellIntent {
+    OpenAgentMenu {
+        agent_id: String,
+        x: f64,
+        y: f64,
+    },
+    CloseAgentMenu,
     ManageAgents,
     NewChat,
     Files,
@@ -266,8 +281,22 @@ impl StartOperation {
 }
 /// Pure geometry contract, mirrored by scoped CSS. `wide_loadout` is adapter layout state.
 pub fn content_bounds(viewport: f64, sidebar: f64, wide_loadout: bool) -> (f64, f64) {
-    let drawer = if wide_loadout && viewport >= 1440. {
-        410.
+    content_bounds_with_drawer(
+        viewport,
+        sidebar,
+        if wide_loadout { Some(410.) } else { None },
+    )
+}
+
+pub fn content_bounds_with_drawer(
+    viewport: f64,
+    sidebar: f64,
+    configured_width: Option<f64>,
+) -> (f64, f64) {
+    let drawer = if viewport > 1120. {
+        configured_width
+            .map(|width| width.clamp(340., 620.).min(viewport))
+            .unwrap_or(0.)
     } else {
         0.
     };
@@ -339,8 +368,8 @@ mod tests {
         assert_eq!(content_bounds(1440., 280., true), (306., 700.));
         assert_eq!(content_bounds(1440., 480., true), (504., 502.));
         assert_eq!(
-            content_bounds(1439., 280., true),
-            content_bounds(1439., 280., false)
+            content_bounds(1120., 280., true),
+            content_bounds(1120., 280., false)
         );
         assert_eq!(
             content_bounds(390., 280., true),
@@ -391,5 +420,27 @@ mod tests {
                 request_id: "first".into()
             }
         );
+    }
+    #[test]
+    fn resizable_inspector_uses_actual_width_and_only_clamps_the_stationary_column_when_needed() {
+        assert_eq!(
+            content_bounds_with_drawer(1120., 280., Some(527.)),
+            content_bounds(1120., 280., false)
+        );
+        assert_ne!(
+            content_bounds_with_drawer(1121., 280., Some(527.)),
+            content_bounds(1121., 280., false)
+        );
+        for viewport in [1440., 1600., 1800., 2000.] {
+            for drawer in [340., 410., 525., 527., 620.] {
+                let (left, width) = content_bounds_with_drawer(viewport, 280., Some(drawer));
+                assert!(left >= 304.);
+                assert!(left + width <= viewport - drawer - 24.);
+                let centered = (viewport - 700.) / 2.;
+                if centered >= 304. && centered + 700. <= viewport - drawer - 24. {
+                    assert_eq!(left, centered);
+                }
+            }
+        }
     }
 }

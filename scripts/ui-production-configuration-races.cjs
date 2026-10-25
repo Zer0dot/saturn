@@ -9,8 +9,8 @@ async function scenario(name,run){const context=await browser.newContext({viewpo
  const control=async data=>{assert.equal((await context.request.post(new URL('/__test/control',base).href,{data})).status(),200);};
  const state=async()=>(await context.request.get(new URL('/__test/state',base).href)).json();
  await control({reset:true});const page=await context.newPage(),errors=[];page.on('pageerror',e=>errors.push(e.message));
- const select=async title=>{await page.locator('.ui-shell-agent-row').filter({hasText:title}).first().click();await page.locator('.ui-shell-header-identity').filter({hasText:title}).waitFor();};
- const open=async()=>{const url=new URL(base);url.searchParams.set('ui-production','1');await page.goto(url.href);await page.locator('[data-production-ui="opt-in"]').waitFor();await select('Atlas');await page.getByRole('button',{name:'Loadout',exact:true}).click();};
+ const select=async title=>{await page.locator('.ui-shell-agent-row').filter({hasText:title}).first().click();await page.locator('.ui-shell-agent-row[aria-current="page"]').filter({hasText:title}).first().waitFor();};
+ const open=async()=>{const url=new URL(base);url.searchParams.set('ui-production','1');await page.goto(url.href);await page.locator('[data-production-ui="opt-in"]').waitFor();await select('Atlas');await page.getByRole('button',{name:'Open Loadout',exact:true}).click();};
  try{await run({page,control,state,select,open});assert.deepEqual(errors,[]);assert.deepEqual((await state()).unexpected,[]);console.log('PASS '+name);}finally{await context.close();}
 }
 try{
@@ -19,7 +19,7 @@ try{
   await until(state,s=>s.requests.some(r=>r.path==='/agents/atlas'),'A hydration admitted');
   await select('Juniper');const input=page.locator('.ui-shell-loadout').getByLabel('Name',{exact:true});
   await until(()=>input.inputValue(),v=>v==='Juniper','B hydrated');await sleep(650);
-  assert.equal(await input.inputValue(),'Juniper');assert.equal(await page.locator('.ui-shell-header-identity strong').innerText(),'Juniper');
+  assert.equal(await input.inputValue(),'Juniper');assert.match(await page.locator('.ui-shell-agent-row[aria-current="page"]').first().innerText(),/Juniper/);
  });
  await scenario('unmount during preflight prevents PUT',async({page,control,state,open})=>{
   await open();const panel=page.locator('.ui-shell-loadout'),name=panel.getByLabel('Name',{exact:true});await until(()=>name.isEnabled(),v=>v,'hydrated');await name.fill('Never dispatched');
@@ -68,7 +68,7 @@ try{
   await until(state,s=>s.agents.atlas.reasoning_effort==='max'&&s.agents.atlas.skill_scout_reasoning_effort==='xhigh','effort write');
   assert.deepEqual((await state()).requests.filter(r=>r.method==='PUT'&&r.path==='/agents/atlas').at(-1).body,{reasoning_effort:'max',skill_scout_reasoning_effort:'xhigh'});
   await page.reload();await page.locator('[data-production-ui="opt-in"]').waitFor();
-  await page.locator('.ui-shell-agent-row').filter({hasText:'Sparse effort rename'}).first().click();await page.getByRole('button',{name:'Loadout',exact:true}).click();
+  await page.locator('.ui-shell-agent-row').filter({hasText:'Sparse effort rename'}).first().click();await page.getByRole('button',{name:'Open Loadout',exact:true}).click();
   await until(()=>name.isEnabled(),v=>v,'reloaded hydration');await panel.locator('summary').filter({hasText:'Advanced'}).click();
   assert.equal(await effort.inputValue(),'max');assert.equal(await scout.inputValue(),'xhigh');
  });

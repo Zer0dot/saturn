@@ -27,7 +27,7 @@ async function until(read, check, label) {
   page.on('pageerror',error=>errors.push(error.message));
   const select=async name=>{
     await page.locator('.ui-shell-agent-row').filter({hasText:name}).first().click();
-    await page.locator('.ui-shell-header-identity').filter({hasText:name}).waitFor();
+    await page.locator('.ui-shell-agent-row[aria-current="page"]').filter({hasText:name}).first().waitFor();
   };
   try {
     await control({reset:true});
@@ -96,9 +96,10 @@ async function until(read, check, label) {
     assert.equal((await requests('DELETE','/agents/atlas/inbox/test-queued')).length,1);
     assert.equal((await requests('POST','/agents/atlas/priority')).length,0);
 
-    await page.getByRole('button',{name:'Agent actions',exact:true}).click();
+    await page.locator('.ui-shell-agent-row[data-agent-id="atlas"]').click({button:'right'});
+    const agentMenu=page.getByRole('menu',{name:'Atlas actions',exact:true});await agentMenu.waitFor();
     assert.equal(await page.getByRole('button',{name:'Delete',exact:true}).count(),0,'unverified delete semantics hidden');
-    await page.getByRole('button',{name:'Favorite',exact:true}).click();
+    await agentMenu.getByRole('menuitem',{name:'Favorite',exact:true}).click();
     const favorites=page.getByRole('button',{name:/^Favorites · 1 agent$/});
     await favorites.waitFor();
     await favorites.click(); assert.equal(await favorites.getAttribute('aria-expanded'),'false');

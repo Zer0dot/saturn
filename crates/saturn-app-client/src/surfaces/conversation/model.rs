@@ -23,6 +23,20 @@ pub struct OlderCursor {
     pub offset: u32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OlderAsksDisplay {
+    pub cursor: OlderCursor,
+    pub has_older: bool,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+impl OlderAsksDisplay {
+    pub fn ready(&self) -> bool {
+        self.has_older && !self.loading && self.error.is_none()
+    }
+}
+
 #[derive(Clone, PartialEq)]
 pub enum HistoryState {
     Loading,
@@ -161,6 +175,50 @@ impl HumanMessage {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlashCommand {
+    pub name: String,
+    pub description: String,
+}
+
+pub fn ask_question(text: &str) -> Option<&str> {
+    let text = text.trim_start();
+    text.strip_prefix("/ask")
+        .filter(|tail| tail.is_empty() || tail.starts_with(char::is_whitespace))
+        .map(str::trim)
+}
+
+pub fn slash_query(text: &str) -> Option<&str> {
+    text.strip_prefix('/')
+        .filter(|query| !query.contains(char::is_whitespace))
+}
+
+pub fn slash_matches(
+    text: &str,
+    skills: &[SlashCommand],
+    ask_available: bool,
+) -> Vec<SlashCommand> {
+    let Some(query) = slash_query(text) else {
+        return Vec::new();
+    };
+    let mut commands = Vec::new();
+    if ask_available {
+        commands.push(SlashCommand {
+            name: "ask".into(),
+            description: "Ask a snapshot without interrupting this agent".into(),
+        });
+    }
+    commands.extend(skills.iter().filter(|skill| skill.name != "ask").cloned());
+    commands.retain(|command| {
+        command.name.to_lowercase().contains(&query.to_lowercase())
+            || command
+                .description
+                .to_lowercase()
+                .contains(&query.to_lowercase())
+    });
+    commands
+}
+
 #[derive(Clone, PartialEq)]
 pub struct ComposerDisplay {
     pub height_owner: String,
@@ -176,6 +234,13 @@ pub struct ComposerDisplay {
 }
 
 impl ComposerDisplay {
+    pub fn can_submit_command(&self, ask_available: bool) -> bool {
+        self.can_submit()
+            && ask_question(&self.text).is_none_or(|question| {
+                ask_available && !question.is_empty() && self.attachments.is_empty()
+            })
+    }
+
     pub fn can_submit(&self) -> bool {
         !self.readonly
             && self.phase == ComposerPhase::Ready
@@ -250,6 +315,7 @@ pub enum ActivityDetail {
 #[derive(Clone, PartialEq)]
 pub struct AgentAsk {
     pub failure: Option<String>,
+    pub open_id: Option<String>,
     pub continue_id: Option<String>,
     pub asker: String,
     pub respondent: String,
@@ -313,6 +379,7 @@ pub enum RequestState {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ConversationIntent {
     LoadOlder,
+    LoadOlderAsks,
     RetryHistory,
     JumpLatest,
     ReadingPositionChanged {
@@ -333,6 +400,7 @@ pub enum ConversationIntent {
     RemoveQueued(String),
     ClearQueue,
     ContinueAsk(String),
+    OpenAsk(String),
     ForkFrom(String),
     SendNow(String),
     DismissFailedSend(String),

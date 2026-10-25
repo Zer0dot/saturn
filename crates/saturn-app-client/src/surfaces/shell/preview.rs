@@ -199,6 +199,35 @@ pub fn ShellPreview(
                 navigation.write().launcher_open = !was;
             }
             ShellIntent::LauncherQuery(query) => navigation.write().launcher_query = query,
+            ShellIntent::OpenAgentMenu { agent_id, x, y } => {
+                let agent = navigation
+                    .peek()
+                    .agents
+                    .iter()
+                    .find(|agent| agent.id == agent_id)
+                    .cloned();
+                navigation.write().agent_menu = agent.map(|agent| AgentMenuModel {
+                    header: HeaderModel {
+                        capabilities: AgentCapabilities {
+                            loadout: true,
+                            ask: true,
+                            stop: agent.status == AgentStatus::Working,
+                            duplicate: true,
+                            delete: true,
+                            retry: true,
+                            favorite: true,
+                            ..Default::default()
+                        },
+                        agent,
+                        menu_open: false,
+                        busy: false,
+                        error: None,
+                    },
+                    x,
+                    y,
+                });
+            }
+            ShellIntent::CloseAgentMenu => navigation.write().agent_menu = None,
             ShellIntent::ToggleAgentMenu => {
                 let was = menu_open();
                 menu_open.set(!was);

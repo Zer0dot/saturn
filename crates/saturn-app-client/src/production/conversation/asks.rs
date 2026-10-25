@@ -1,7 +1,6 @@
 //! Verified read-only-context asks use the existing ephemeral ask API.
 use dioxus::prelude::*;
 use saturn_app_client::surfaces::conversation::*;
-use saturn_app_client::ui::{ActionButton, DialogFrame};
 
 use super::{actions::Actions, flow::Session, timeline::Timed};
 use crate::models::{
@@ -12,11 +11,19 @@ use crate::net::api;
 
 #[derive(Default)]
 pub(super) struct AskState {
-    pub target: Option<String>,
-    pub error: Option<String>,
-    pub loading: bool,
-    pub history_error: Option<String>,
+    pub docked: std::collections::HashMap<String, String>,
+    pub errors: std::collections::HashMap<String, String>,
+    loading: std::collections::HashMap<String, u64>,
+    history_errors: std::collections::HashMap<String, String>,
+    selected: Option<String>,
+    generation: u64,
     session: Option<Session>,
+}
+
+impl AskState {
+    fn current_read(&self, target: &str, generation: u64) -> bool {
+        self.selected.as_deref() == Some(target) && self.generation == generation
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -25,7 +32,6 @@ pub(super) struct Asks {
     pub asked: Signal<AskedQuestionsState>,
     pub actions: Actions,
     pub history: Signal<HistoryStreamState>,
-    pub retry: Signal<u64>,
 }
 
 impl Asks {
@@ -42,42 +48,36 @@ impl Asks {
         self.actions.ticket_current(ticket)
             && self.actions.live()
             && self.capable(target)
+            && self.actions.ui.peek().selected_node.as_deref() == Some(target)
             && self.state.try_peek().is_ok()
             && self.asked.try_peek().is_ok()
     }
 
-    pub fn submit(mut self, target: String) {
-        if !self
-            .actions
-            .session_current(&self.actions.flow.peek().session)
-        {
+    pub fn submit(mut self, target: String, source: String) {
+        let Some(text) = ask_question(&source)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+        else {
             return;
-        }
-        if !self
-            .actions
-            .graph
-            .peek()
-            .nodes
-            .get(&target)
-            .is_some_and(|node| !node.id.starts_with("local-") && !node.is_ephemeral())
+        };
+        if !self.actions.live()
+            || !self.capable(&target)
+            || self.actions.ui.peek().selected_node.as_ref() != Some(&target)
+            || !self
+                .actions
+                .drafts
+                .peek()
+                .chat
+                .get(&target)
+                .is_none_or(|draft| draft.files.is_empty())
         {
-            return;
-        }
-        let text = self
-            .actions
-            .drafts
-            .peek()
-            .ask_text(&target)
-            .trim()
-            .to_owned();
-        if text.is_empty() {
             return;
         }
         let key = format!("ask:{target}");
         let Some(ticket) = self.actions.flow.write().begin(&key, false) else {
             return;
         };
-        self.state.write().error = None;
+        self.state.write().errors.remove(&target);
         spawn(async move {
             let Some(response) = super::dispatch::if_current(
                 || self.dispatch_current(&ticket, &target),
@@ -112,7 +112,7 @@ impl Asks {
                     self.asked.write().push(
                         target.clone(),
                         AskedQuestion {
-                            callback_id: response.callback_id,
+                            callback_id: response.callback_id.clone(),
                             asker,
                             fork_id: response.fork_id,
                             question: text.clone(),
@@ -122,16 +122,21 @@ impl Asks {
                             status: AskedQuestionStatus::Pending,
                         },
                     );
-                    if self.actions.drafts.peek().ask_text(&target).trim() == text {
-                        self.actions.drafts.write().clear_ask(&target);
-                    }
-                    if self.state.peek().target.as_ref() == Some(&target) {
-                        self.state.write().target = None;
+                    self.state
+                        .write()
+                        .docked
+                        .insert(target.clone(), response.callback_id);
+                    if self.actions.drafts.peek().chat_text(&target) == source {
+                        self.actions
+                            .drafts
+                            .write()
+                            .set_chat_text(&target, String::new());
                     }
                     self.actions.flow.write().finish(&ticket, None, false);
                 }
                 Err(_) => {
-                    self.state.write().error = Some(
+                    self.state.write().errors.insert(
+                        target.clone(),
                         "Ask was not confirmed. Draft kept; inspect the asks before retrying."
                             .into(),
                     );
@@ -152,7 +157,9 @@ impl Asks {
         {
             return;
         }
-        if self.state.peek().loading {
+        if self.actions.ui.peek().selected_node.as_deref() != Some(target.as_str())
+            || self.state.peek().loading.contains_key(&target)
+        {
             return;
         }
         let page = self
@@ -165,8 +172,12 @@ impl Asks {
         if page.initial_loaded && !page.has_more {
             return;
         }
-        self.state.write().loading = true;
-        self.state.write().history_error = None;
+        let generation = self.state.peek().generation;
+        self.state
+            .write()
+            .loading
+            .insert(target.clone(), generation);
+        self.state.write().history_errors.remove(&target);
         let session = self.actions.flow.peek().session.clone();
         let epoch = self.history.peek().epoch(&target);
         spawn(async move {
@@ -179,8 +190,13 @@ impl Asks {
             if !self.actions.session_current(&session) {
                 return;
             }
-            self.state.write().loading = false;
-            if self.history.peek().epoch(&target) != epoch {
+            if self.state.peek().loading.get(&target) == Some(&generation) {
+                self.state.write().loading.remove(&target);
+            }
+            if self.history.peek().epoch(&target) != epoch
+                || !self.state.peek().current_read(&target, generation)
+                || self.actions.ui.peek().selected_node.as_deref() != Some(target.as_str())
+            {
                 return;
             }
             match result {
@@ -190,11 +206,72 @@ impl Asks {
                     ASKED_PAGE_SIZE,
                 ),
                 Err(_) => {
-                    self.state.write().history_error =
-                        Some("Could not load older asks. Retry using Load older asks.".into())
+                    self.state
+                        .write()
+                        .history_errors
+                        .insert(target, "Could not load older asks.".into());
                 }
             }
         });
+    }
+
+    pub fn pagination(&self, target: &str, mut cursor: OlderCursor) -> Option<OlderAsksDisplay> {
+        let page = self
+            .asked
+            .read()
+            .pages
+            .get(target)
+            .cloned()
+            .unwrap_or_default();
+        let state = self.state.read();
+        let error = state.history_errors.get(target).cloned();
+        let loading = state.loading.contains_key(target);
+        if !page.has_more && error.is_none() && !loading {
+            return None;
+        }
+        cursor.before_seq = None;
+        cursor.offset = page.next_offset.min(u32::MAX as usize) as u32;
+        Some(OlderAsksDisplay {
+            cursor,
+            has_older: !page.initial_loaded || page.has_more,
+            loading,
+            error,
+        })
+    }
+
+    pub fn inline(&self, target: &str) -> Option<(String, AgentAsk)> {
+        let state = self.state.read();
+        let id = state.docked.get(target)?;
+        let asked = self.asked.read();
+        let question = asked
+            .by_target
+            .get(target)?
+            .iter()
+            .find(|question| &question.callback_id == id)?;
+        let respondent = self.actions.graph.read().nodes.get(target)?.title.clone();
+        let (answer, failure) = match &question.status {
+            AskedQuestionStatus::Pending => (None, None),
+            AskedQuestionStatus::Resolved { response, .. } => (Some(response.clone()), None),
+            AskedQuestionStatus::Failed { reason, .. } => (
+                None,
+                Some(crate::helpers::format::friendly_callback_reason(reason).into()),
+            ),
+        };
+        Some((
+            id.clone(),
+            AgentAsk {
+                asker: "You".into(),
+                respondent,
+                question: question.question.clone(),
+                answer,
+                failure,
+                open_id: None,
+                continue_id: (!matches!(question.status, AskedQuestionStatus::Pending))
+                    .then(|| id.clone()),
+                delivery: AskDelivery::Snapshot,
+                presentation: AskPresentation::SeparateAnswer,
+            },
+        ))
     }
 
     pub fn entries(&self, target: &str) -> Vec<Timed<TranscriptEntry>> {
@@ -253,6 +330,7 @@ pub(super) fn project_ask(
             format!("{name} asked {respondent}"),
             ActivityDetail::Ask(AgentAsk {
                 failure: None,
+                open_id: Some(question.callback_id.clone()),
                 continue_id: None,
                 asker: name.clone(),
                 respondent: respondent.clone(),
@@ -276,6 +354,7 @@ pub(super) fn project_ask(
                 format!("{respondent} answered {name}"),
                 ActivityDetail::Ask(AgentAsk {
                     failure: None,
+                    open_id: None,
                     continue_id: Some(question.callback_id.clone()),
                     asker: name,
                     respondent,
@@ -295,6 +374,7 @@ pub(super) fn project_ask(
                     failure: Some(
                         crate::helpers::format::friendly_callback_reason(&reason).to_owned(),
                     ),
+                    open_id: None,
                     continue_id: Some(question.callback_id.clone()),
                     asker: name,
                     respondent,
@@ -319,7 +399,13 @@ pub(super) fn use_asks(actions: Actions) -> Asks {
             ..AskState::default()
         });
     }
-    let retry = use_signal(|| 0_u64);
+    let selected = actions.ui.peek().selected_node.clone();
+    if state.peek().selected != selected {
+        let mut state = state.write();
+        state.selected = selected;
+        state.generation = state.generation.wrapping_add(1);
+        state.loading.clear();
+    }
     let asked = use_context::<Signal<AskedQuestionsState>>();
     let history = use_context::<Signal<HistoryStreamState>>();
     let key = use_memo(move || {
@@ -331,7 +417,7 @@ pub(super) fn use_asks(actions: Actions) -> Asks {
             epoch,
             online,
             actions.flow.read().session.clone(),
-            *retry.read(),
+            state.read().generation,
         )
     });
     let mut asks = Asks {
@@ -339,21 +425,24 @@ pub(super) fn use_asks(actions: Actions) -> Asks {
         asked,
         actions,
         history,
-        retry,
     };
     use_resource(move || {
-        let (target, epoch, online, session, _) = key();
+        let (target, epoch, online, session, generation) = key();
         async move {
             if target.is_empty() || target.starts_with("local-") || !online {
                 return;
             }
             let result = api::fetch_asked_questions(&target, ASKED_PAGE_SIZE as u32, 0).await;
-            if !actions.session_current(&session) || history.peek().epoch(&target) != epoch {
+            if !actions.session_current(&session)
+                || history.peek().epoch(&target) != epoch
+                || !state.peek().current_read(&target, generation)
+                || actions.ui.peek().selected_node.as_deref() != Some(target.as_str())
+            {
                 return;
             }
             match result {
                 Ok(rows) => {
-                    asks.state.write().history_error = None;
+                    asks.state.write().history_errors.remove(&target);
                     let rows = rows.into_iter().map(Into::into).collect();
                     let loaded = asks
                         .asked
@@ -370,8 +459,10 @@ pub(super) fn use_asks(actions: Actions) -> Asks {
                     }
                 }
                 Err(_) => {
-                    asks.state.write().history_error =
-                        Some("Could not load asks. Retry loading asks.".into())
+                    asks.state
+                        .write()
+                        .history_errors
+                        .insert(target, "Could not load asks.".into());
                 }
             }
         }
@@ -381,45 +472,6 @@ pub(super) fn use_asks(actions: Actions) -> Asks {
         asked,
         actions,
         history,
-        retry,
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct AsksProps(pub Asks);
-impl PartialEq for AsksProps {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.state == other.0.state
-    }
-}
-
-#[component]
-pub(super) fn AskForm(target: String, asks: AsksProps) -> Element {
-    let mut owner = asks.0;
-    let busy = owner.actions.flow.read().busy(&format!("ask:{target}"));
-    let text = owner.actions.drafts.read().ask_text(&target).to_owned();
-    let error = owner.state.read().error.clone();
-    let title = owner
-        .actions
-        .graph
-        .read()
-        .nodes
-        .get(&target)
-        .map(|node| format!("Ask {}", node.title))
-        .unwrap_or_else(|| "Ask agent".into());
-    let change_target = target.clone();
-    rsx! {
-        DialogFrame { id: "production-ask-agent", title,
-            on_close: move |_| { owner.state.write().target = None; },
-            p { "Ask a read-only snapshot of this agent's context. This does not interrupt its work." }
-            label { r#for: "production-ask-text", "Question" }
-            textarea { id: "production-ask-text", value: text.clone(), disabled: busy,
-                oninput: move |event| { owner.actions.drafts.write().set_ask_text(&change_target, event.value()); }
-            }
-            if let Some(error) = error { p { role: "alert", "{error}" } }
-            ActionButton { label: "Ask", disabled: busy || text.trim().is_empty(), busy,
-                onclick: move |_| owner.submit(target.clone()) }
-        }
     }
 }
 
@@ -496,5 +548,27 @@ mod chronology_tests {
             panic!("pending Ask");
         };
         assert!(pending.continue_id.is_none());
+    }
+}
+
+#[cfg(test)]
+mod paging_identity_tests {
+    use super::AskState;
+    #[test]
+    fn old_ask_page_cannot_commit_after_selection_replacement_or_return() {
+        let mut state = AskState {
+            selected: Some("a".into()),
+            generation: 4,
+            ..Default::default()
+        };
+        assert!(state.current_read("a", 4));
+        assert!(!state.current_read("b", 4));
+        state.selected = Some("b".into());
+        state.generation += 1;
+        assert!(!state.current_read("a", 4));
+        state.selected = Some("a".into());
+        state.generation += 1;
+        assert!(!state.current_read("a", 4));
+        assert!(state.current_read("a", 6));
     }
 }

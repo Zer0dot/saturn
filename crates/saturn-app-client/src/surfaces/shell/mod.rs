@@ -1,4 +1,5 @@
 //! Controlled application frame, navigation and new-chat transition wrappers.
+mod drawer;
 mod launcher;
 mod model;
 mod navigation;
@@ -50,6 +51,22 @@ pub fn ShellFrame(
 ) -> Element {
     let resize_id = format!("{id}-resize");
     let drawer_id = format!("{id}-loadout");
+    let drawer_resize_id = format!("{id}-loadout-resize");
+    let mut drawer_width = drawer::use_width();
+    let mut drawer_pointer = use_signal(|| None::<i32>);
+    let drawer_capture_id = drawer_resize_id.clone();
+    let drawer_release_id = drawer_resize_id.clone();
+    let drawer_cancel_id = drawer_resize_id.clone();
+    let drawer_root_id = id.clone();
+    let drawer_closed_id = drawer_resize_id.clone();
+    use_effect(use_reactive!(|loadout_open| {
+        if !loadout_open {
+            if let Some(pointer) = *drawer_pointer.peek() {
+                platform::capture(&drawer_closed_id, pointer, false);
+            }
+            drawer_pointer.set(None);
+        }
+    }));
     let narrow = platform::use_narrow();
     let compact = platform::use_compact();
     // This is transient presentation only. Never overwrite the controlled desktop
@@ -73,7 +90,14 @@ pub fn ShellFrame(
         }
         on_intent.call(intent);
     });
-    platform::use_drawer_focus(drawer_id.clone(), loadout_open, narrow);
+    let drawer_paint = drawer::use_drawer_paint(drawer_id.clone());
+    platform::use_drawer_focus(
+        drawer_id.clone(),
+        loadout_open,
+        narrow,
+        drawer_paint.settled,
+        drawer_paint.visible,
+    );
     let focus_id = drawer_id.clone();
     let launcher_id = format!("{id}-launcher");
     let mut pointer = use_signal(|| None::<i32>);
@@ -97,19 +121,24 @@ pub fn ShellFrame(
         }
     );
     let style = format!(
-        "--ui-shell-width:{}px;--ui-shell-reveal:{};",
+        "--ui-shell-width:{}px;--ui-shell-reveal:{};--ui-shell-info-opacity:{};--ui-shell-inspector-width:{}px;",
         sidebar.width(),
-        if sidebar.collapsed { 0 } else { 1 }
+        if sidebar.collapsed { 0 } else { 1 },
+        1. - drawer_paint.progress,
+        drawer_width(),
     );
     let capture_id = resize_id.clone();
     let release_id = resize_id.clone();
     let lost_id = resize_id.clone();
     let keyboard_header = header.clone();
+    let menu_open = navigation.agent_menu.is_some();
+    let drawer_header = header.clone();
     rsx! {
         document::Stylesheet { href: asset!("/assets/ui-shell.css") }
         section {
             id: id.clone(), class, style,
             "data-dragging": sidebar.dragging.to_string(),
+            "data-drawer-dragging": drawer_pointer().is_some().to_string(),
             "data-phase": phase.class(),
             onkeydown: move |event: KeyboardEvent| {
                 if platform::native_dialog_active() { return; }
@@ -117,7 +146,7 @@ pub fn ShellFrame(
                     event.prevent_default(); event.stop_propagation(); return;
                 }
                 if event.key() == Key::Escape {
-                    if keyboard_header.as_ref().is_some_and(|header| header.menu_open) { on_intent.call(ShellIntent::ToggleAgentMenu); }
+                    if menu_open { on_intent.call(ShellIntent::CloseAgentMenu); }
                     else if loadout_open { on_intent.call(ShellIntent::CloseLoadout); }
                     else if compact && !sidebar.collapsed { on_intent.call(ShellIntent::ToggleSidebar); }
                     else if let Some(on_escape) = on_unhandled_escape { on_escape.call(()); }
@@ -140,7 +169,7 @@ pub fn ShellFrame(
                     }
                 }
             },
-            div { class: "ui-shell-product", inert: (loadout_open && narrow).then_some(""), aria_hidden: (loadout_open && narrow).to_string(),
+            div { class: "ui-shell-product", inert: (loadout_open && narrow).then_some("true"), aria_hidden: (loadout_open && narrow).to_string(),
             StartScene { planet_src, planet_still_src, phase, operation }
             ShellNavigation { id: id.clone(), navigation: navigation.clone(), sidebar, preserve_input_focus: !compact, launcher_hint, show_hotkey_hints, on_intent }
             div {
@@ -193,26 +222,77 @@ pub fn ShellFrame(
                     onclick: move |_| on_intent.call(ShellIntent::ToggleSidebar)
                 }
             }
-            main { class: "ui-shell-main", inert: (compact && !sidebar.collapsed).then_some(""),
+            main { class: "ui-shell-main", inert: (compact && !sidebar.collapsed).then_some("true"),
                 if let Some(header) = header {
-                    ShellHeader { id: format!("{id}-header"), model: header, on_intent }
+                    ShellHeader { id: format!("{id}-header"), model: header, drawer_active: loadout_open || drawer_paint.visible, drawer_open: loadout_open, drawer_id: Some(drawer_id.clone()), on_intent }
                 }
                 div { class: "ui-shell-conversation", "data-slot": "conversation", {conversation} }
                 div { class: "ui-shell-composer", "data-slot": "composer", {composer} StartQuote { id: format!("{id}-quote"), phase, reduced_motion } }
+            }
+            if let Some(menu) = navigation.agent_menu.clone() {
+                navigation::AgentContextMenu { key: "{menu.header.agent.id}:{menu.x}:{menu.y}", id: format!("{id}-agent-menu"), model: menu, on_intent }
             }
             }
             if loadout_open && narrow {
                 button { class: "ui-shell-drawer-backdrop", tabindex: "-1", aria_label: "Close Loadout", onclick: move |_| on_intent.call(ShellIntent::CloseLoadout) }
             }
             // Keep the slot mounted when hidden so per-agent controller drafts survive.
-            aside { id: drawer_id, class: "ui-shell-loadout", hidden: !loadout_open, inert: (!loadout_open).then_some(""), aria_hidden: (!loadout_open).to_string(), aria_label: "Loadout",
+            aside { id: drawer_id, class: "ui-shell-loadout", "data-open": loadout_open.to_string(), inert: (!loadout_open).then_some("true"), aria_hidden: (!loadout_open).to_string(), aria_label: "Loadout",
                 role: if loadout_open && narrow { "dialog" } else { "complementary" },
                 aria_modal: if loadout_open && narrow { Some("true") } else { None }, tabindex: "-1",
-                div { class: "ui-shell-loadout-heading",
-                    h2 { "Loadout" }
-                    button { class: "ui-icon-button", aria_label: "Close Loadout", onclick: move |_| on_intent.call(ShellIntent::CloseLoadout), "×" }
+                div { id: drawer_resize_id, class: "ui-shell-loadout-resize", role: "separator", tabindex: "0",
+                    aria_label: "Resize Loadout", aria_orientation: "vertical", aria_valuemin: "340", aria_valuemax: "620", aria_valuenow: drawer_width().to_string(),
+                    onpointerdown: move |event: PointerEvent| {
+                        event.prevent_default();
+                        drawer_pointer.set(Some(event.pointer_id()));
+                        platform::capture(&drawer_capture_id, event.pointer_id(), true);
+                    },
+                    onpointermove: move |event: PointerEvent| {
+                        if drawer_pointer() == Some(event.pointer_id()) {
+                            if let Some(right) = platform::right_edge(&drawer_root_id) {
+                                drawer_width.set(drawer::bounded_width(Some(right - event.client_coordinates().x)));
+                            }
+                        }
+                    },
+                    onpointerup: move |event: PointerEvent| {
+                        if drawer_pointer() == Some(event.pointer_id()) {
+                            drawer_pointer.set(None);
+                            platform::capture(&drawer_release_id, event.pointer_id(), false);
+                        }
+                    },
+                    onpointercancel: move |event: PointerEvent| {
+                        if drawer_pointer() == Some(event.pointer_id()) {
+                            drawer_pointer.set(None);
+                            platform::capture(&drawer_cancel_id, event.pointer_id(), false);
+                        }
+                    },
+                    onlostpointercapture: move |_| { drawer_pointer.set(None); },
+                    onkeydown: move |event: KeyboardEvent| {
+                        let next = match event.key() {
+                            Key::ArrowLeft => Some(drawer_width() + 20.), Key::ArrowRight => Some(drawer_width() - 20.),
+                            Key::Home => Some(340.), Key::End => Some(620.), _ => None,
+                        };
+                        if let Some(next) = next {
+                            event.prevent_default(); event.stop_propagation();
+                            drawer_width.set(drawer::bounded_width(Some(next)));
+                        }
+                    },
                 }
-                {loadout}
+                div { class: "ui-shell-loadout-inner",
+                    div { class: "ui-shell-loadout-heading",
+                        if let Some(header) = drawer_header {
+                            AgentAvatar { agent: header.agent.clone() }
+                            div { class: "ui-shell-loadout-identity",
+                                div { class: "ui-shell-loadout-name", h2 { "{header.agent.name}" }
+                                    AgentStatusView { status: header.agent.status, stale: header.agent.stale }
+                                }
+                                span { class: "ui-shell-loadout-label", "Loadout" }
+                            }
+                        } else { h2 { "Loadout" } }
+                        button { class: "ui-shell-loadout-close", r#type: "button", aria_label: "Close Loadout", onclick: move |_| on_intent.call(ShellIntent::CloseLoadout), "×" }
+                    }
+                    div { class: "ui-shell-loadout-scroll", {loadout} }
+                }
             }
             if navigation.launcher_open {
                 launcher::AgentLauncher { id: launcher_id, navigation: navigation.clone(), on_intent }

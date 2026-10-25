@@ -145,6 +145,30 @@ impl ComposedFixture {
             ShellIntent::ToggleLauncher => {
                 self.navigation.launcher_open = !self.navigation.launcher_open
             }
+            ShellIntent::OpenAgentMenu { agent_id, x, y } => {
+                self.navigation.agent_menu = self
+                    .navigation
+                    .agents
+                    .iter()
+                    .find(|agent| agent.id == agent_id)
+                    .cloned()
+                    .map(|agent| AgentMenuModel {
+                        header: HeaderModel {
+                            agent,
+                            capabilities: AgentCapabilities {
+                                loadout: true,
+                                favorite: true,
+                                ..Default::default()
+                            },
+                            menu_open: false,
+                            busy: false,
+                            error: None,
+                        },
+                        x,
+                        y,
+                    });
+            }
+            ShellIntent::CloseAgentMenu => self.navigation.agent_menu = None,
             ShellIntent::ToggleAgentMenu => self.menu_open = !self.menu_open,
             ShellIntent::LauncherQuery(query) => self.navigation.launcher_query = query,
             ShellIntent::CloseLoadout => self.loadout_open = false,

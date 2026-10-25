@@ -97,21 +97,14 @@ pub(super) fn use_configuration_with_controls(
     });
     use_effect(move || {
         let selected = context.ui.read().selected_node.clone();
-        let open = state.peek().loadout;
-        if open {
-            if let Some(id) = selected {
-                context.load_agent(id, false);
-            }
+        let _ = context.user.read().user.clone();
+        let _ = revision.read().0;
+        if let Some(id) = selected {
+            context.load_agent(id, true);
         }
     });
     use_effect(move || {
         let _ = revision.read().0;
-        let selected = context.ui.peek().selected_node.clone();
-        if state.peek().loadout {
-            if let Some(id) = selected {
-                context.load_agent(id, true);
-            }
-        }
         if state.peek().settings.open {
             context.load_skills();
         }
@@ -305,6 +298,12 @@ pub(super) fn use_configuration_with_controls(
             .into_iter()
             .find(|target| target.id == id)
     });
+    let slash_skills = context.ui.read().selected_node.as_ref().and_then(|id| {
+        snapshot
+            .agents
+            .get(id)
+            .map(|draft| (id.clone(), draft.slash_skills()))
+    });
     drop(snapshot);
 
     let overlays = rsx! {
@@ -356,6 +355,7 @@ pub(super) fn use_configuration_with_controls(
         }
     };
     ConfigurationAdapter {
+        slash_skills,
         loadout,
         overlays,
         loadout_open,

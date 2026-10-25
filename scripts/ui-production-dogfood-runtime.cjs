@@ -87,7 +87,7 @@ module.exports.runConversationDogfood = async ({page,api,check,until,agent:origi
   const composer = () => page.locator('.cv-composer-text');
   const select = async agent => {
     await page.locator('.ui-shell-agent-row').filter({hasText:agent.title}).first().click();
-    await until(()=>page.locator('.ui-shell-header').innerText(),text=>text.includes(agent.title),'dogfood canonical selection');
+    await until(()=>page.locator('.cv-transcript').getAttribute('id'), id=>id===`production-history-${agent.id}`,'dogfood canonical selection');
   };
   const rows = agent => api('GET',`agents/${agent.id}/history?limit=100&order=asc`);
   const completed = async (agent,text) => {
@@ -186,7 +186,7 @@ module.exports.runConversationDogfood = async ({page,api,check,until,agent:origi
     });
     await check('D7 exhausted top boundary stays clamped with its first row visible after the control is removed',async()=>{
       await select(original);await page.reload();
-      await until(()=>page.locator('.ui-shell-header').innerText(),text=>text.includes(original.title),'boundary case has fresh conversation memory');
+      await until(()=>page.locator('.cv-transcript').getAttribute('id'), id=>id===`production-history-${original.id}`,'boundary case has fresh conversation memory');
       const loads=[];
       const record=request=>{const url=new URL(request.url());if(url.pathname===`/api/v1/agents/${agent.id}/history`)loads.push(url.search);};
       page.on('request',record);
@@ -221,7 +221,7 @@ module.exports.runConversationDogfood = async ({page,api,check,until,agent:origi
     });
     await check('D7 delayed actual older response cannot replace another selected conversation',async()=>{
       await select(agent);await page.reload();
-      await until(()=>page.locator('.ui-shell-header').innerText(),text=>text.includes(agent.title),'reload keeps canonical agent');
+      await until(()=>page.locator('.cv-transcript').getAttribute('id'), id=>id===`production-history-${agent.id}`,'reload keeps canonical agent');
       await transcript().locator('[data-entry-id]').first().waitFor();
       const hold=await holdRealResponse(page,`**/api/v1/agents/${agent.id}/history?*`,request=>new URL(request.url()).searchParams.has('before_seq'));
       try {
@@ -229,7 +229,7 @@ module.exports.runConversationDogfood = async ({page,api,check,until,agent:origi
         await until(hold.captured,Boolean,'real older response held');
         await select(original);
       } finally {await hold.release();}
-      assert((await page.locator('.ui-shell-header').innerText()).includes(original.title));
+      assert.equal(await page.locator('.cv-transcript').getAttribute('id'),`production-history-${original.id}`);
       assert(!(await transcript().innerText()).includes('dogfood page-0.'),'foreign older rows rejected');
     });
     await check('D1 D8 reading Jump overlays without shrinking full-pane history or clipping composer',async()=>{
@@ -295,7 +295,7 @@ module.exports.runConversationDogfood = async ({page,api,check,until,agent:origi
       await inline(transcript().locator(`.cv-human[data-message-id="${sent.id}"]`));
       const assistant=transcript().locator('.cv-assistant').filter({hasText:'Runtime reply retained for: UI lifecycle dogfood inline files.'});
       await inline(assistant);
-      await page.reload();await until(()=>page.locator('.ui-shell-header').innerText(),text=>text.includes(agent.title),'inline files after reload');
+      await page.reload();await until(()=>page.locator('.cv-transcript').getAttribute('id'), id=>id===`production-history-${agent.id}`,'inline files after reload');
       await inline(transcript().locator(`.cv-human[data-message-id="${sent.id}"]`));
       await inline(transcript().locator('.cv-assistant').filter({hasText:'Runtime reply retained for: UI lifecycle dogfood inline files.'}));
     });

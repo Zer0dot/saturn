@@ -63,7 +63,13 @@ pub(crate) fn ProductionRoot() -> Element {
     let mut resume_route = use_signal(|| EventHandler::new(|_: ShellIntent| {}));
     let mut reconciled_management = use_signal(|| None::<management::ManagementCommitted>);
     let mut file_navigation = use_signal(|| EventHandler::new(|_: ShellIntent| {}));
-    let chat = conversation::use_conversation(create_resolver, create_committed, file_navigation);
+    let mut slash_skills = use_signal(|| None);
+    let chat = conversation::use_conversation(
+        create_resolver,
+        create_committed,
+        file_navigation,
+        slash_skills,
+    );
     let mut nav = navigation::use_navigation(chat.needs_you.clone());
     let on_management_committed =
         EventHandler::new(move |completion: management::ManagementCommitted| {
@@ -84,6 +90,9 @@ pub(crate) fn ProductionRoot() -> Element {
         on_management_committed,
         EventHandler::new(move |intent| resume_route.peek().call(intent)),
     );
+    if *slash_skills.peek() != config.slash_skills {
+        slash_skills.set(config.slash_skills.clone());
+    }
     create_resolver.set(config.resolve_create);
     create_committed.set(config.on_create_committed);
     nav.navigation.can_manage_agents = user.read().user.is_some();
@@ -91,44 +100,56 @@ pub(crate) fn ProductionRoot() -> Element {
         header.capabilities.delete = header.capabilities.loadout;
         header.capabilities.avatar = header.capabilities.loadout;
     }
+    if let Some(menu) = nav.navigation.agent_menu.as_mut() {
+        menu.header.capabilities.delete = menu.header.capabilities.loadout;
+        menu.header.capabilities.avatar = menu.header.capabilities.loadout;
+    }
     let on_chat = chat.on_shell_intent;
     let on_nav = nav.on_shell_intent;
     let on_config = config.on_shell_intent;
     let on_management = config.on_management;
-    let dispatch = EventHandler::new(move |intent: ShellIntent| match intent {
-        ShellIntent::SelectAgent(_) => {
-            on_nav.call(intent.clone());
-            on_chat.call(intent);
+    let dispatch = EventHandler::new(move |intent: ShellIntent| {
+        if let ShellIntent::AgentAction { agent_id, .. } = &intent {
+            if preferences.peek().selected_node.as_ref() != Some(agent_id) {
+                on_chat.call(ShellIntent::SelectAgent(agent_id.clone()));
+                on_nav.call(ShellIntent::SelectAgent(agent_id.clone()));
+            }
         }
-        ShellIntent::CreateAgent => {
-            // C/+ enters optional pre-create configuration; only chat's creator
-            // later allocates an id. New chat itself remains frictionless.
-            on_chat.call(ShellIntent::NewChat);
-            on_config.call(ShellIntent::CreateAgent);
+        match intent {
+            ShellIntent::SelectAgent(_) => {
+                on_nav.call(intent.clone());
+                on_chat.call(intent);
+            }
+            ShellIntent::CreateAgent => {
+                // C/+ enters optional pre-create configuration; only chat's creator
+                // later allocates an id. New chat itself remains frictionless.
+                on_chat.call(ShellIntent::NewChat);
+                on_config.call(ShellIntent::CreateAgent);
+            }
+            ShellIntent::ManageAgents | ShellIntent::Files => on_config.call(intent),
+            ShellIntent::AgentAction {
+                agent_id,
+                action: AgentAction::Avatar,
+            } => on_management.call(management::ManagementIntent::EditAvatar(agent_id)),
+            ShellIntent::AgentAction {
+                agent_id,
+                action: AgentAction::Delete,
+            } => on_management.call(management::ManagementIntent::Terminate(vec![agent_id])),
+            ShellIntent::NewChat
+            | ShellIntent::FilesGoToMessage { .. }
+            | ShellIntent::OpenRequest { .. }
+            | ShellIntent::AgentAction {
+                action: AgentAction::Ask,
+                ..
+            } => on_chat.call(intent),
+            ShellIntent::Settings
+            | ShellIntent::CloseLoadout
+            | ShellIntent::AgentAction {
+                action: AgentAction::Loadout,
+                ..
+            } => on_config.call(intent),
+            _ => on_nav.call(intent),
         }
-        ShellIntent::ManageAgents | ShellIntent::Files => on_config.call(intent),
-        ShellIntent::AgentAction {
-            agent_id,
-            action: AgentAction::Avatar,
-        } => on_management.call(management::ManagementIntent::EditAvatar(agent_id)),
-        ShellIntent::AgentAction {
-            agent_id,
-            action: AgentAction::Delete,
-        } => on_management.call(management::ManagementIntent::Terminate(vec![agent_id])),
-        ShellIntent::NewChat
-        | ShellIntent::FilesGoToMessage { .. }
-        | ShellIntent::OpenRequest { .. }
-        | ShellIntent::AgentAction {
-            action: AgentAction::Ask,
-            ..
-        } => on_chat.call(intent),
-        ShellIntent::Settings
-        | ShellIntent::CloseLoadout
-        | ShellIntent::AgentAction {
-            action: AgentAction::Loadout,
-            ..
-        } => on_config.call(intent),
-        _ => on_nav.call(intent),
     });
     // A resumed guard action was already admitted after explicit discard. Do not
     // send it through the guard a second time or select behind the user's dialog.

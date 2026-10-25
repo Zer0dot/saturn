@@ -27,7 +27,6 @@ use crate::models::{
 };
 use actions::{Actions, UploadFiles};
 use answers::{AnswerState, Answers, AnswersProps, SecureForm};
-use asks::{AskForm, AsksProps};
 use dioxus::prelude::*;
 use flow::{Flow, Operation};
 use saturn_app_client::surfaces::conversation::*;
@@ -38,6 +37,7 @@ pub(super) fn use_conversation(
     create_resolver: Signal<Callback<CreateTarget, Option<CreateOptions>>>,
     create_committed: Signal<EventHandler<CreateCommitted>>,
     file_navigation: Signal<EventHandler<ShellIntent>>,
+    slash_skills: Signal<Option<(String, Vec<SlashCommand>)>>,
 ) -> ConversationAdapter {
     let mut flow = use_signal(Flow::default);
     let mut ui = use_context::<Signal<UiState>>();
@@ -143,8 +143,14 @@ pub(super) fn use_conversation(
             .is_some_and(|node| !node.id.starts_with("local-") && !node.is_ephemeral()) =>
         {
             ui.write().selected_node = Some(agent_id.clone());
-            asks.state.write().target = Some(agent_id);
-            asks.state.write().error = None;
+            let text = drafts.peek().chat_text(&agent_id).to_owned();
+            if ask_question(&text).is_none() {
+                drafts
+                    .write()
+                    .set_chat_text(&agent_id, format!("/ask {text}"));
+            }
+            asks.state.write().errors.remove(&agent_id);
+            focus_composer();
         }
         _ => {}
     });
@@ -154,7 +160,25 @@ pub(super) fn use_conversation(
     let mut conv_history = history.clone();
     let on_conversation = use_callback(move |intent: ConversationIntent| {
         match intent {
+            ConversationIntent::OpenAsk(callback) => {
+                if let Some(target) = ui.peek().selected_node.clone() {
+                    if asks
+                        .asked
+                        .peek()
+                        .by_target
+                        .get(&target)
+                        .is_some_and(|rows| rows.iter().any(|row| row.callback_id == callback))
+                    {
+                        asks.state.write().docked.insert(target, callback);
+                    }
+                }
+            }
             ConversationIntent::LoadOlder => conv_history.clone().older(),
+            ConversationIntent::LoadOlderAsks => {
+                if let Some(id) = ui.peek().selected_node.clone() {
+                    asks.load_older(id);
+                }
+            }
             ConversationIntent::RetryHistory => {
                 conv_history.retry += 1;
             }
@@ -190,7 +214,6 @@ pub(super) fn use_conversation(
                 conv_answers.submit(id, None);
             }
             ConversationIntent::OpenProtectedRequest(id) => {
-                asks.state.write().target = None;
                 preview.set(None);
                 conv_answers.open_secure(id);
             }
@@ -251,7 +274,14 @@ pub(super) fn use_conversation(
             {
                 drafts.write().chat_mut(&key).is_priority = priority;
             }
-            ComposerIntent::Submit => composer_actions.submit(key),
+            ComposerIntent::Submit => {
+                let source = drafts.peek().chat_text(&key).to_owned();
+                if ask_question(&source).is_some() {
+                    asks.submit(key, source);
+                } else {
+                    composer_actions.submit(key);
+                }
+            }
             ComposerIntent::CancelUploadWait => {
                 flow.write().waiting.remove(&key);
             }
@@ -357,7 +387,7 @@ pub(super) fn use_conversation(
         .get(&key)
         .copied()
         .unwrap_or_default();
-    let busy = flow.read().busy(&key);
+    let busy = flow.read().busy(&key) || flow.read().busy(&format!("ask:{key}"));
     let waiting = flow.read().waiting.contains(&key);
     let agent_working = graph.read().nodes.get(&key).is_some_and(|node| {
         matches!(
@@ -412,19 +442,31 @@ pub(super) fn use_conversation(
             .into_iter()
             .find(|question| question.callback_id == id && projection::protected(question))
     });
-    let ask_target = asks.state.read().target.clone();
+    let inline_ask = selected.as_deref().and_then(|id| asks.inline(id));
+    let ask_error = selected
+        .as_ref()
+        .and_then(|id| asks.state.read().errors.get(id).cloned());
+    let ask_available = selected.as_ref().is_some_and(|id| {
+        graph
+            .read()
+            .nodes
+            .get(id)
+            .is_some_and(|node| !node.id.starts_with("local-") && !node.is_ephemeral())
+    });
+    let commands = slash_skills
+        .read()
+        .as_ref()
+        .filter(|(id, _)| Some(id) == selected.as_ref())
+        .map(|(_, skills)| skills.clone())
+        .unwrap_or_default();
     let error = flow.read().errors.get(&key).cloned();
     let inbox_error = history.view.read().inbox_error.clone();
     let removing = !history.view.read().removing.is_empty();
-    let asks_error = asks.state.read().history_error.clone();
+    let older_asks = selected
+        .as_ref()
+        .zip(conversation.older_cursor.clone())
+        .and_then(|(id, cursor)| asks.pagination(id, cursor));
     let preview_display = preview.read().clone();
-    let ask_more = selected.as_ref().is_some_and(|id| {
-        asks.asked
-            .read()
-            .pages
-            .get(id)
-            .is_some_and(|page| page.has_more)
-    });
     let copy_feedback = clipboard.read().feedback.clone();
     let on_copy = use_callback(move |request| clipboard::copy(clipboard, request));
     let session_revision = flow.read().session.revision;
@@ -442,7 +484,7 @@ pub(super) fn use_conversation(
     ConversationAdapter {
         create: create_controls,
         files: files.content,
-        history: rsx! { Conversation { display: conversation, fill_parent: true, can_fork: !readonly, can_clear_queue: !readonly, on_intent: on_conversation, copy_feedback, on_copy } },
+        history: rsx! { Conversation { display: conversation, older_asks, fill_parent: true, can_fork: !readonly, can_clear_queue: !readonly, on_intent: on_conversation, copy_feedback, on_copy } },
         composer: rsx! {
             {files.feedback}
             {controls.feedback}
@@ -456,20 +498,17 @@ pub(super) fn use_conversation(
                 p { role: "alert", "{error}" }
                 ActionButton { label: "Refresh queue", onclick: move |_| { retry_history.retry += 1; } }
             }
-            if let Some(error) = asks_error {
-                p { role: "alert", "{error}" }
-                ActionButton { label: "Retry loading asks", onclick: move |_| asks.retry += 1 }
+            if let Some((callback, ask)) = inline_ask {
+                InlineAsk { id: callback, ask, on_intent: on_conversation, on_close: move |_| {
+                    if let Some(id) = ui.peek().selected_node.clone() { asks.state.write().docked.remove(&id); }
+                } }
             }
-            if ask_more {
-                ActionButton { label: "Load older asks", busy: asks.state.read().loading,
-                    onclick: move |_| { if let Some(id) = ui.peek().selected_node.clone() { asks.load_older(id); } } }
-            }
-            Composer { display, on_intent: on_composer, on_attachments }
+            if let Some(error) = ask_error { p { role: "alert", class: "cv-muted", "{error}" } }
+            Composer { display, commands, ask_available, on_intent: on_composer, on_attachments }
         },
         overlays: rsx! {
             {controls.overlays}
             if let Some(question) = secure { SecureForm { key: "{session_revision}-{question.callback_id}", question, answers: AnswersProps(answers) } }
-            if let Some(target) = ask_target { AskForm { key: "{session_revision}-{target}", target, asks: AsksProps(asks) } }
             if let Some(attachment) = preview_display { AttachmentPreview { id: "production-file-preview", attachment, on_close: move |_| preview.set(None) } }
         },
         phase: if selected.is_none() {

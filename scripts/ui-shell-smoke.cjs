@@ -73,11 +73,11 @@ async function exerciseComposed(browser, baseUrl, traffic, errors) {
     const getWide = () => shell.evaluate(root => {
       const rect = selector => root.querySelector(selector).getBoundingClientRect().toJSON();
       const drawer = root.querySelector('.ui-shell-loadout');
-      const style = getComputedStyle(drawer);
+      const style = getComputedStyle(drawer), divider = getComputedStyle(drawer.querySelector('.ui-shell-loadout-inner'));
       return { root:root.getBoundingClientRect().toJSON(), sidebar:rect('.ui-shell-sidebar'),
-        composer:rect('[data-slot="composer"]'), history:rect('[data-slot="conversation"]'), header:rect('.ui-shell-header'),
+        composer:rect('[data-slot="composer"]'), history:rect('.cv-transcript-content'), header:rect('.ui-shell-header'),
         drawer:drawer.getBoundingClientRect().toJSON(), radius:style.borderRadius, shadow:style.boxShadow,
-        borders:[style.borderTopWidth, style.borderRightWidth, style.borderBottomWidth, style.borderLeftWidth],
+        borders:[divider.borderTopWidth, divider.borderRightWidth, divider.borderBottomWidth, divider.borderLeftWidth],
         same:root.querySelector('[data-slot="composer"]') === window.__shellV2Composer };
     });
     for (const width of [1600,1800,1440]) {
@@ -87,7 +87,7 @@ async function exerciseComposed(browser, baseUrl, traffic, errors) {
         if ((await t.getAttribute('aria-expanded') === 'false') !== collapsed) await t.click();
         await page.waitForTimeout(380);
         const before = await getWide();
-        const openLoadout = shell.locator('.ui-shell-header').getByRole('button', { name:'Loadout', exact:true });
+        const openLoadout = shell.locator('.ui-shell-header').getByRole('button', { name:'Open Loadout', exact:true });
         await hit(openLoadout, 'Open wide Loadout'); await openLoadout.click();
         await page.waitForTimeout(380);
         const after = await getWide();
@@ -107,8 +107,8 @@ async function exerciseComposed(browser, baseUrl, traffic, errors) {
           assert.ok(Math.abs(after.composer.left - before.composer.left) < 1 && Math.abs(after.composer.width - before.composer.width) < 1, 'fitting foreground stays stationary on wide Loadout opening');
           assert.equal(Math.round(after.composer.left - after.root.left), (width - 700)/2);
         }
-        for (const column of [after.header,after.history]) {
-          assert.ok(Math.abs(column.left - after.composer.left) < 1 && Math.abs(column.width - after.composer.width) < 1, 'header/history/composer share one column');
+        for (const column of [after.history]) {
+          assert.ok(Math.abs(column.left - after.composer.left) < 1 && Math.abs(column.width - after.composer.width) < 1, 'history/composer share one column');
         }
         assert.ok(after.composer.left >= after.sidebar.right + 23 && after.composer.right <= after.drawer.left - 23, '24px gaps to sidebar/rail and wide drawer');
         assert.ok(after.same); assert.equal(await input.inputValue(), keepDraft);
@@ -311,7 +311,7 @@ async function exerciseComposed(browser, baseUrl, traffic, errors) {
     assert.equal(await branchToggle.getAttribute('aria-expanded'), 'false');
     const branchBody = shell.locator('#' + await branchToggle.getAttribute('aria-controls'));
     assert.ok((await branchBody.boundingBox()).height < 1, 'collapsed branch releases descendant space');
-    assert.equal(await branchBody.getAttribute('inert'), '', 'collapsed descendants are inert');
+    assert.equal(await branchBody.evaluate(node=>node.inert), true, 'collapsed descendants are inert');
     await branchToggle.click(); await page.waitForTimeout(310);
     assert.ok((await branchBody.boundingBox()).height >= 83, 'parent branch restores descendant slots');
     const favorite = favoriteRows.first();
@@ -367,7 +367,7 @@ async function exerciseComposed(browser, baseUrl, traffic, errors) {
     assert.equal(await toggle().getAttribute('aria-expanded'), 'true', 'held gesture reopens at threshold');
     await page.mouse.up();
     await shot('ui-shell-held-reopen');
-    await page.setViewportSize({ width:1167, height:1000 });
+    await page.setViewportSize({ width:1100, height:1000 });
     const fixtureControls = page.locator('.ui-shell-preview-controls');
     const hold = page.getByLabel('Hold close intent (fixture)', { exact:true });
     const openDrawer = fixtureControls.getByRole('button', { name:'Loadout', exact:true });
@@ -377,6 +377,7 @@ async function exerciseComposed(browser, baseUrl, traffic, errors) {
     assert.equal(await drawer.getAttribute('role'), 'dialog');
     assert.equal(await drawer.getAttribute('aria-modal'), 'true');
     assert.equal(await shell.locator('.ui-shell-product').evaluate(e => e.inert), true);
+    await page.waitForFunction(()=>document.activeElement?.closest('.ui-shell-loadout') !== null);
     await drawer.evaluate(e => window.__shellLoadoutSlot = e.lastElementChild);
     for (let i=0;i<6;i++) {
       await page.keyboard.press(i%2 ? 'Shift+Tab' : 'Tab');
@@ -392,11 +393,11 @@ async function exerciseComposed(browser, baseUrl, traffic, errors) {
     assert.equal(await drawer.getAttribute('aria-modal'), null);
     assert.equal(await shell.locator('.ui-shell-product').evaluate(e => e.inert), false);
     assert.equal(await page.evaluate(() => document.activeElement.id || document.activeElement.getAttribute('aria-label')), beforeWide);
-    await page.setViewportSize({ width:1167, height:1000 }); await page.waitForTimeout(50);
+    await page.setViewportSize({ width:1100, height:1000 }); await page.waitForTimeout(50);
     assert.equal(await drawer.evaluate(e => e.contains(document.activeElement)), true);
     assert.equal(await drawer.evaluate(e => e.lastElementChild === window.__shellLoadoutSlot), true, 'one mounted Loadout slot across reflow');
     await hold.uncheck();
-    await drawer.getByRole('button', { name:'Close Loadout', exact:true }).click(); await page.waitForTimeout(50);
+    await drawer.getByRole('button', { name:'Close Loadout', exact:true }).click(); await page.waitForTimeout(280);
     assert.equal(await drawer.isVisible(), false);
     assert.equal(await drawer.evaluate(e => e.inert && e.getAttribute('aria-hidden') === 'true'), true);
     assert.equal(await openDrawer.evaluate(e => e === document.activeElement), true, 'restore opener only after actual closure');

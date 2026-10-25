@@ -218,7 +218,7 @@ fn AgentTreeBranch(
                 }
             }
             if parent {
-                div { id: children_id, class: "ui-shell-branch-body", "data-open": open().to_string(), inert: (!open()).then_some(""),
+                div { id: children_id, class: "ui-shell-branch-body", "data-open": open().to_string(), inert: (!open()).then_some("true"),
                     div { class: "ui-shell-branch-inner",
                         div { class: "ui-shell-tree-children",
                             for child in branch.children {
@@ -248,6 +248,8 @@ fn FavoriteNavRow(
         "ui-shell-favorite-row"
     };
     let agent_id = agent.id.clone();
+    let context_id = agent.id.clone();
+    let keyboard_id = agent.id.clone();
     let label = format!(
         "{} · {}{}",
         agent.name,
@@ -255,8 +257,20 @@ fn FavoriteNavRow(
         if agent.stale { " · stale" } else { "" }
     );
     rsx! {
-        button { class, r#type: "button", "data-agent-id": agent.id.clone(), title: label.clone(), aria_label: label, aria_current: if selected { "page" } else { "false" },
+        button { class, r#type: "button", "data-agent-id": agent.id.clone(), title: label.clone(), aria_label: label, aria_haspopup: "menu", aria_current: if selected { "page" } else { "false" },
             onclick: move |_| on_intent.call(ShellIntent::SelectAgent(agent_id.clone())),
+            oncontextmenu: move |event: MouseEvent| {
+                event.prevent_default(); event.stop_propagation();
+                let point = event.client_coordinates();
+                on_intent.call(ShellIntent::OpenAgentMenu { agent_id: context_id.clone(), x: point.x, y: point.y });
+            },
+            onkeydown: move |event: KeyboardEvent| {
+                if context_key(&event.key(), event.modifiers().shift()) {
+                    event.prevent_default(); event.stop_propagation();
+                    let (x,y) = platform::active_menu_point();
+                    on_intent.call(ShellIntent::OpenAgentMenu { agent_id: keyboard_id.clone(), x, y });
+                }
+            },
             AgentAvatar { agent: agent.clone() }
             span { class: "ui-shell-label ui-shell-favorite-copy",
                 span { class: "ui-shell-favorite-line",
@@ -277,6 +291,8 @@ fn AgentNavRow(agent: AgentRow, selected: bool, on_intent: EventHandler<ShellInt
         if selected { " ui-shell-selected" } else { "" }
     );
     let agent_id = agent.id.clone();
+    let context_id = agent.id.clone();
+    let keyboard_id = agent.id.clone();
     let label = format!(
         "{} · {}{}",
         agent.name,
@@ -284,8 +300,20 @@ fn AgentNavRow(agent: AgentRow, selected: bool, on_intent: EventHandler<ShellInt
         if agent.stale { " · stale" } else { "" }
     );
     rsx! {
-        button { class, r#type: "button", "data-agent-id": agent.id.clone(), title: label.clone(), aria_label: label, aria_current: if selected { "page" } else { "false" },
+        button { class, r#type: "button", "data-agent-id": agent.id.clone(), title: label.clone(), aria_label: label, aria_haspopup: "menu", aria_current: if selected { "page" } else { "false" },
             onclick: move |_| on_intent.call(ShellIntent::SelectAgent(agent_id.clone())),
+            oncontextmenu: move |event: MouseEvent| {
+                event.prevent_default(); event.stop_propagation();
+                let point = event.client_coordinates();
+                on_intent.call(ShellIntent::OpenAgentMenu { agent_id: context_id.clone(), x: point.x, y: point.y });
+            },
+            onkeydown: move |event: KeyboardEvent| {
+                if context_key(&event.key(), event.modifiers().shift()) {
+                    event.prevent_default(); event.stop_propagation();
+                    let (x,y) = platform::active_menu_point();
+                    on_intent.call(ShellIntent::OpenAgentMenu { agent_id: keyboard_id.clone(), x, y });
+                }
+            },
             AgentAvatar { agent: agent.clone() }
             span { class: "ui-shell-label ui-shell-agent-text", strong { "{agent.name}" } span { "{agent.role}" } }
             span { class: "ui-shell-row-status ui-shell-status-{agent.status.class()}", "data-stale": agent.stale.to_string(), aria_hidden: "true" }
@@ -293,10 +321,107 @@ fn AgentNavRow(agent: AgentRow, selected: bool, on_intent: EventHandler<ShellInt
     }
 }
 
+fn context_key(key: &Key, shift: bool) -> bool {
+    *key == Key::ContextMenu || shift && *key == Key::F10
+}
+
+/// Context target is independent of the currently open conversation. Only an
+/// activated item dispatches the existing guarded target-aware root intent.
+#[component]
+pub(super) fn AgentContextMenu(
+    id: String,
+    model: AgentMenuModel,
+    on_intent: EventHandler<ShellIntent>,
+) -> Element {
+    let header = model.header;
+    let capabilities = header.capabilities;
+    let agent_id = header.agent.id.clone();
+    let conversation_id = agent_id.clone();
+    let label = format!("{} actions", header.agent.name);
+    let act = EventHandler::new(move |action| {
+        on_intent.call(ShellIntent::CloseAgentMenu);
+        on_intent.call(ShellIntent::AgentAction {
+            agent_id: agent_id.clone(),
+            action,
+        });
+    });
+    platform::use_menu_focus(id.clone());
+    let mount_id = id.clone();
+    let key_id = id.clone();
+    let mut point = use_signal(|| (model.x, model.y));
+    platform::use_menu_reflow(id.clone(), model.x, model.y, point);
+    let (x, y) = point();
+    rsx! {
+        div { class: "ui-shell-menu-dismiss", "aria-hidden": "true",
+            onpointerdown: move |_| on_intent.call(ShellIntent::CloseAgentMenu),
+            oncontextmenu: move |event| { event.prevent_default(); on_intent.call(ShellIntent::CloseAgentMenu); },
+        }
+        div { id, class: "ui-shell-agent-menu", role: "menu", aria_label: label, style: "left:{x}px;top:{y}px;",
+            onmounted: move |_| {
+                if let Some(next) = platform::place_menu(&mount_id, model.x, model.y) { point.set(next); }
+                platform::move_menu_focus(&mount_id, Key::Home);
+            },
+            onkeydown: move |event: KeyboardEvent| {
+                match event.key() {
+                    Key::ArrowDown | Key::ArrowUp | Key::Home | Key::End => {
+                        event.prevent_default(); event.stop_propagation();
+                        platform::move_menu_focus(&key_id, event.key());
+                    }
+                    Key::Escape => { event.prevent_default(); event.stop_propagation(); on_intent.call(ShellIntent::CloseAgentMenu); }
+                    Key::Tab => { on_intent.call(ShellIntent::CloseAgentMenu); }
+                    _ => {}
+                }
+            },
+            div { class: "ui-shell-menu-agent", "{header.agent.name}" }
+            MenuAction { label: "Open conversation", onclick: move |_| {
+                on_intent.call(ShellIntent::CloseAgentMenu);
+                on_intent.call(ShellIntent::SelectAgent(conversation_id.clone()));
+            } }
+            if capabilities.favorite { MenuAction { label: if header.agent.favorite { "Remove favorite" } else { "Favorite" }, disabled: header.busy, onclick: move |_| act.call(AgentAction::ToggleFavorite) } }
+            if capabilities.loadout { MenuAction { label: "Loadout", disabled: header.busy, onclick: move |_| act.call(AgentAction::Loadout) } }
+            if capabilities.ask || capabilities.duplicate || capabilities.avatar { div { class: "ui-shell-menu-separator", role: "separator" } }
+            if capabilities.ask { MenuAction { label: "Ask agent", disabled: header.busy, onclick: move |_| act.call(AgentAction::Ask) } }
+            if capabilities.stop || capabilities.retry || capabilities.delete { div { class: "ui-shell-menu-separator", role: "separator" } }
+            if capabilities.stop { MenuAction { label: "Stop", disabled: header.busy, onclick: move |_| act.call(AgentAction::Stop) } }
+            if capabilities.retry && header.agent.status == AgentStatus::Error { MenuAction { label: "Retry", disabled: header.busy, onclick: move |_| act.call(AgentAction::Retry) } }
+            if capabilities.duplicate { MenuAction { label: "Duplicate", disabled: header.busy, onclick: move |_| act.call(AgentAction::Duplicate) } }
+            if capabilities.avatar { MenuAction { label: "Edit avatar", disabled: header.busy, onclick: move |_| act.call(AgentAction::Avatar) } }
+            if capabilities.delete { MenuAction { label: "Terminate", disabled: header.busy, onclick: move |_| act.call(AgentAction::Delete) } }
+            if let Some(error) = header.error { p { class: "ui-shell-menu-error", role: "status", "{error}" } }
+        }
+    }
+}
+#[component]
+fn MenuAction(
+    label: String,
+    #[props(default)] disabled: bool,
+    onclick: EventHandler<MouseEvent>,
+) -> Element {
+    let icon = match label.as_str() {
+        "Open conversation" => "↗",
+        "Loadout" => "ⓘ",
+        "Ask agent" => "?",
+        "Favorite" => "☆",
+        "Remove favorite" => "★",
+        "Duplicate" => "⑂",
+        "Edit avatar" => "◉",
+        "Stop" => "■",
+        "Retry" => "↻",
+        "Terminate" => "×",
+        _ => "",
+    };
+    rsx! { button { class: "ui-shell-menu-action", "data-danger": (label == "Terminate" || label == "Stop").to_string(), role: "menuitem", r#type: "button", disabled, onclick,
+        span { class: "ui-shell-menu-icon", "aria-hidden": "true", "{icon}" } span { "{label}" }
+    } }
+}
+
 #[component]
 pub fn ShellHeader(
     id: String,
     model: HeaderModel,
+    #[props(default)] drawer_active: bool,
+    #[props(default)] drawer_open: bool,
+    #[props(default)] drawer_id: Option<String>,
     on_intent: EventHandler<ShellIntent>,
 ) -> Element {
     let agent_id = model.agent.id.clone();
@@ -309,30 +434,19 @@ pub fn ShellHeader(
     let capabilities = model.capabilities;
     rsx! {
         header { class: "ui-shell-header",
-            div { class: "ui-shell-header-identity",
-                AgentAvatar { agent: model.agent.clone() }
-                div { strong { "{model.agent.name}" } AgentStatusView { status: model.agent.status, stale: model.agent.stale } }
-            }
             div { class: "ui-shell-header-actions",
-                if capabilities.ask { HeaderAction { label: "Ask", disabled: model.busy, onclick: move |_| act.call(AgentAction::Ask) } }
                 if capabilities.stop { HeaderAction { label: "Stop", disabled: model.busy, onclick: move |_| act.call(AgentAction::Stop) } }
-                if capabilities.resume { HeaderAction { label: "Resume", disabled: model.busy, onclick: move |_| act.call(AgentAction::Resume) } }
                 if capabilities.retry && model.agent.status == AgentStatus::Error { HeaderAction { label: "Retry", disabled: model.busy, onclick: move |_| act.call(AgentAction::Retry) } }
-                if capabilities.loadout { HeaderAction { label: "Loadout", onclick: move |_| act.call(AgentAction::Loadout) } }
-                if capabilities.duplicate || capabilities.delete || capabilities.favorite || capabilities.avatar {
-                    button { class: "ui-shell-header-button", aria_label: "Agent actions", aria_expanded: model.menu_open.to_string(), aria_controls: format!("{id}-menu"),
-                        onclick: move |_| on_intent.call(ShellIntent::ToggleAgentMenu), "•••" }
+                if capabilities.loadout {
+                    button { id: format!("{id}-info"), class: "ui-shell-info", r#type: "button",
+                        aria_label: "Open Loadout", title: "Agent context", inert: drawer_active.then_some("true"),
+                        aria_controls: drawer_id, aria_expanded: drawer_open.to_string(),
+                        aria_hidden: drawer_active.to_string(), tabindex: if drawer_active { "-1" } else { "0" },
+                        onclick: move |_| act.call(AgentAction::Loadout), "ⓘ" }
                 }
             }
             if let Some(error) = model.error { p { class: "ui-shell-action-error", role: "status", "{error}" } }
-            if model.menu_open {
-                div { id: format!("{id}-menu"), class: "ui-shell-agent-menu", role: "group", aria_label: "Agent actions",
-                    if capabilities.favorite { HeaderAction { label: if model.agent.favorite { "Remove favorite" } else { "Favorite" }, disabled: model.busy, onclick: move |_| act.call(AgentAction::ToggleFavorite) } }
-                    if capabilities.duplicate { HeaderAction { label: "Duplicate", disabled: model.busy, onclick: move |_| act.call(AgentAction::Duplicate) } }
-                    if capabilities.avatar { HeaderAction { label:"Edit avatar", disabled:model.busy, onclick:move |_| act.call(AgentAction::Avatar) } }
-                    if capabilities.delete { HeaderAction { label: "Terminate", disabled: model.busy, onclick: move |_| act.call(AgentAction::Delete) } }
-                }
-            }
+
         }
     }
 }
@@ -348,6 +462,14 @@ fn HeaderAction(
 #[cfg(all(test, feature = "ui-gallery"))]
 mod tests {
     use super::*;
+    #[test]
+    fn only_native_context_key_or_shift_f10_opens_a_row_menu() {
+        assert!(context_key(&Key::ContextMenu, false));
+        assert!(context_key(&Key::F10, true));
+        assert!(!context_key(&Key::F10, false));
+        assert!(!context_key(&Key::Enter, true));
+    }
+
     #[test]
     fn depth_order_builds_real_branches_and_truthful_descendant_counts() {
         let model = super::super::preview::fixture_navigation(true);

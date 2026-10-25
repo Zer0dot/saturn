@@ -560,7 +560,7 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
       const rect = await palette.boundingBox(); assert.equal(Math.round(rect.width),580); assert(Math.abs(rect.y-118)<2);
       await search.press('Enter');
       await until(() => palette.count(), n=>n===0, 'launcher closed after Enter');
-      assert((await page.locator('.ui-shell-header').innerText()).includes('Launcher Beta'));
+      assert.match(await page.locator('.ui-shell-agent-row[aria-current=\"page\"]').first().innerText(),/Launcher Beta/);
     });
     await page.locator('.ui-shell-main').click({position:{x:400,y:80}});
     await page.keyboard.press('Control+e');
@@ -643,7 +643,7 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
       assert.match(await palette.getByRole('option',{selected:true}).textContent(),/Review 20/);
       assert(await palette.locator('.ui-shell-launcher-results').evaluate(node=>node.scrollTop>0));
       await search.press('Enter');await until(()=>palette.count(),n=>n===0,'long-list Enter closes');
-      assert((await page.locator('.ui-shell-header').innerText()).includes('Review 20'));
+      assert.match(await page.locator('.ui-shell-agent-row[aria-current=\"page\"]').first().innerText(),/Review 20/);
       await opener.focus();await page.keyboard.press('Control+e');await palette.waitFor();
       await search.fill('Review');await palette.getByRole('option').first().hover();await search.focus();
       await search.press('ArrowUp');await sleep(150);
@@ -656,9 +656,10 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
       await pointerChoice.hover();await sleep(50);
       assert.match(await palette.getByRole('option',{selected:true}).textContent(),/Review 12/);
       await pointerChoice.click();await until(()=>palette.count(),n=>n===0,'real pointer click closes');
-      assert((await page.locator('.ui-shell-header').innerText()).includes('Review 12'));
+      assert.match(await page.locator('.ui-shell-agent-row[aria-current=\"page\"]').first().innerText(),/Review 12/);
     });
     await require('./ui-production-dogfood-runtime.cjs').runConversationDogfood({page,api,check,until,agent,awaitProcessed,output,uploads});
+    await require('./ui-production-restoration-runtime.cjs').runRestoration({page,context,api,check,until,agent,rows,awaitProcessed,output});
     await check('C1 configuration suite completes independently', async () => {
       const configurationContext = await browser.newContext({
         storageState:await context.storageState(), viewport:{width:1440,height:1000},

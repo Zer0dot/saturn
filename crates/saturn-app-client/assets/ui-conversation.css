@@ -169,3 +169,22 @@
 .saturn-ui .ui-conversation .cv-fork-button:is(:hover,:focus-visible) { color:var(--ui-text); background:var(--ui-surface); outline:1px solid var(--ui-focus); }
 
 .saturn-ui .ui-conversation .cv-sent-attachment { display:inline-flex; vertical-align:middle; max-width:100%; }
+
+.saturn-ui .ui-shell-conversation .cv-jump { left:var(--ui-shell-transcript-inset); right:auto; width:var(--ui-shell-column); }
+.saturn-ui .ui-conversation .cv-older-asks { margin:0 0 12px; }
+
+.saturn-ui .cv-composer { position: relative; }
+.saturn-ui .cv-command-menu { position:absolute; bottom:calc(100% + 8px); left:0; right:0; z-index:12; max-height:252px; overflow:auto; overscroll-behavior:contain; padding:6px; border:1px solid var(--ui-divider); border-radius:9px; background:var(--ui-surface); box-shadow:0 12px 30px #0005; }
+.saturn-ui .cv-command { width:100%; display:flex; align-items:baseline; gap:12px; border:0; border-radius:5px; padding:9px 10px; text-align:left; background:transparent; color:inherit; }
+.saturn-ui .cv-command b { min-width:90px; font-weight:500; }
+.saturn-ui .cv-command span { color:var(--ui-muted); font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.saturn-ui .cv-command-selected,.saturn-ui .cv-command:hover { background:var(--ui-raised); }
+.saturn-ui .cv-ask-hint { margin:4px 0 0; color:var(--ui-muted); font-size:10px; }
+.saturn-ui .cv-inline-ask { margin:0 0 10px; padding:10px 12px; border:1px solid var(--ui-divider); border-left:2px solid var(--ui-accent); border-radius:8px; background:var(--ui-surface); font-size:12px; }
+.saturn-ui .cv-inline-ask-head { display:flex; justify-content:space-between; align-items:center; gap:10px; }
+.saturn-ui .cv-inline-ask-head b { font-weight:500; }
+.saturn-ui .cv-inline-ask-head button { background:transparent; border:0; color:var(--ui-muted); width:24px; height:24px; }
+.saturn-ui .cv-inline-ask-content { max-height:210px; overflow:auto; overscroll-behavior:contain; }
+.saturn-ui .cv-inline-ask .cv-ask-question,.saturn-ui .cv-inline-ask .cv-ask-answer { white-space:pre-wrap; overflow-wrap:anywhere; margin:8px 0; }
+.saturn-ui .cv-inline-ask .cv-ask-context { margin:8px 0 0; }
+.saturn-ui .ui-shell-transcript .cv-jump { left:var(--ui-shell-transcript-inset); width:var(--ui-shell-column); right:auto; }

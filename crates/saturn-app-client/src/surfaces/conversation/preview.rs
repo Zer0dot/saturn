@@ -90,6 +90,7 @@ fn ask(answer: Option<&str>) -> ActivityEvent {
         arrival_label: "Atlas asked Juniper a question".into(),
         detail: ActivityDetail::Ask(AgentAsk {
             failure: None,
+            open_id: None,
             continue_id: None,
             asker: "Atlas".into(),
             respondent: "Juniper".into(),
@@ -419,7 +420,7 @@ impl ConversationFixture {
                         else { ScrollState::Reading { unseen: 0 } };
                 }
             }
-            ConversationIntent::LoadOlder => {
+            ConversationIntent::LoadOlder | ConversationIntent::LoadOlderAsks => {
                 let id = self.id("older");
                 self.conversation.entries.insert(0, TranscriptEntry::Assistant { id, text: "An older retained message.".into(), attachments: vec![], streaming: false });
                 self.conversation.history = HistoryState::Ready { has_older: false, loading_older: false };
@@ -453,6 +454,7 @@ impl ConversationFixture {
             }
             ConversationIntent::ClearQueue => self.conversation.queue.clear(),
             ConversationIntent::ForkFrom(id) => self.output = format!("Fork intent for {id} · local fixture"),
+            ConversationIntent::OpenAsk(id) => self.output = format!("Open retained Ask {id}"),
             ConversationIntent::ContinueAsk(id) => self.output = format!("Continue intent for {id} · local fixture; no agent created"),
             ConversationIntent::DownloadAttachment(id) => self.output = format!("Download intent for {id} · local fixture; no download request"),
         }

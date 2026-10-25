@@ -14,7 +14,7 @@ async function until(read,predicate,label){const end=Date.now()+12000;do{const v
  const state=async()=>(await context.request.get(new URL('/__test/state',base).href)).json();
  const count=async(method,path)=>(await state()).requests.filter(r=>r.method===method&&r.path===path).length;
  const page=await context.newPage(),errors=[];page.on('pageerror',e=>errors.push(e.message));
- const select=async name=>{await page.locator('.ui-shell-agent-row').filter({hasText:name}).first().click();await page.locator('.ui-shell-header-identity').filter({hasText:name}).waitFor();};
+ const select=async name=>{await page.locator('.ui-shell-agent-row').filter({hasText:name}).first().click();await page.locator('.ui-shell-agent-row[aria-current="page"]').filter({hasText:name}).first().waitFor();};
  try{
   const callbacks=[{id:'test-question',asker:{kind:'agent',id:'atlas'},created_at:3,question:'Approve the test launch?',options:[],target_user_id:null,purpose:null},
    {id:'test-protected',asker:{kind:'agent',id:'atlas'},created_at:4,question:'Test protected value',options:[],target_user_id:'test-user',purpose:'mcp_credential'}];

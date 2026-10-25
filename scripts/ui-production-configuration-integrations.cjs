@@ -73,7 +73,7 @@ module.exports.runIntegrationConfiguration = async ({page, api, check, until, se
     await palette.getByRole('combobox').fill('UI fixture agent');
     await palette.getByRole('option').filter({hasText:'UI fixture agent'}).click();
     await palette.waitFor({state:'detached'});
-    await page.getByRole('button', {name:'Loadout', exact:true}).click();
+    await page.getByRole('button', {name:'Open Loadout', exact:true}).click();
     const loadout = page.locator('.ui-shell-loadout');
     await loadout.getByRole('button', {name:'Refresh Loadout', exact:true}).click();
     await loadout.getByRole('button', {name:'Remove UI HTTP fixture', exact:true}).click();

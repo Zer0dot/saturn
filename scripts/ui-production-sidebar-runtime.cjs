@@ -141,7 +141,7 @@ module.exports.runSidebarParity = async ({page,api,check,until,awaitProcessed,ou
           try{await capture('resized-sidebar');}finally{await resize.focus();await page.keyboard.press('ArrowLeft');await page.keyboard.press('ArrowLeft');}
           await collapse.click();await capture('desktop-rail');
           await page.getByRole('button',{name:'Expand sidebar',exact:true}).click();
-          await page.getByRole('button',{name:'Loadout',exact:true}).click();
+          await page.getByRole('button',{name:'Open Loadout',exact:true}).click();
           const drawer=page.locator('.ui-shell-loadout');await drawer.waitFor({state:'visible'});
           try{await capture('wide-loadout');}finally{await drawer.getByRole('button',{name:'Close Loadout',exact:true}).click();}
         }

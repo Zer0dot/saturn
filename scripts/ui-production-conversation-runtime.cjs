@@ -6,7 +6,7 @@ const {withResponse} = require('./ui-observe-response.cjs');
 module.exports.runConversationParity = async ({page, context, api, check, until, output, agent, uploads, sendAndProcess, rows, awaitProcessed}) => {
   const select = async () => {
     await page.locator('.ui-shell-agent-row').filter({hasText:agent.title}).first().click();
-    await until(() => page.locator('.ui-shell-header').innerText(), text => text.includes(agent.title), 'original conversation selected');
+    await until(() => page.locator('.cv-transcript').getAttribute('id'), id=>id===`production-history-${agent.id}`, 'original conversation selected');
   };
   await select();
   await check('Settings Files search previews, downloads and guards actual origin navigation', async () => {
@@ -20,7 +20,7 @@ module.exports.runConversationParity = async ({page, context, api, check, until,
     try{
       other=await api('POST','agents',{title:'UI Files navigation guard target'});assert(other.id);
       await page.locator(`.ui-shell-agent-row[data-agent-id="${other.id}"]`).click();
-      await until(()=>page.locator('.ui-shell-header').innerText(),text=>text.includes(other.title),'independent conversation selected before Files navigation');
+      await until(()=>page.locator('.cv-transcript').getAttribute('id'), id=>id===`production-history-${other.id}`,'independent conversation selected before Files navigation');
       assert.equal(await page.locator('.ui-shell-sidebar').getByRole('button',{name:'Files',exact:true}).count(),0);
       assert.equal(await page.locator('.ui-shell-sidebar').getByRole('button',{name:'Manage agents',exact:true}).count(),0);
       await page.getByRole('button',{name:'Open Settings',exact:true}).click();
@@ -41,14 +41,14 @@ module.exports.runConversationParity = async ({page, context, api, check, until,
       await file.getByRole('button',{name:'Go to message',exact:true}).click();
       const guard=page.locator('#production-settings-close');await guard.waitFor();
       assert.equal(page.url(),before);assert(await settings().isVisible());
-      assert((await page.locator('.ui-shell-header').innerText()).includes(other.title));
+      assert.equal(await page.locator('.cv-transcript').getAttribute('id'),`production-history-${other.id}`);
       await guard.getByRole('button',{name:'Keep editing',exact:true}).click();
       await category('Account');assert.equal(await page.locator('#production-display-name').inputValue(),'Unapplied Files navigation guard');
       await category('Files');await file.getByRole('button',{name:'Go to message',exact:true}).click();
       await guard.getByRole('button',{name:'Discard and continue',exact:true}).click();
       await settings().waitFor({state:'detached'});
       await until(()=>page.evaluate(name=>{const entry=document.activeElement?.closest('[data-entry-id]');return !!entry && [...entry.querySelectorAll('.cv-attachment img')].some(image=>image.alt===name);},uploaded.path.split('/').pop()),Boolean,'actual file origin focused after admitted Settings teardown');
-      assert((await page.locator('.ui-shell-header').innerText()).includes(agent.title));
+      assert.equal(await page.locator('.cv-transcript').getAttribute('id'),`production-history-${agent.id}`);
       assert.equal((await api('GET','me')).display_name,original.display_name);
     }finally{
       context.off('request',popup);
@@ -178,11 +178,9 @@ module.exports.runConversationParity = async ({page, context, api, check, until,
   });
   await check('read-only Ask answers are chronological and Continue creates a persistent copy without sending', async () => {
     const before = (await rows()).map(row=>row.message_id || row.seq);
-    await page.getByRole('button',{name:'Ask',exact:true}).click();
-    const ask = page.getByRole('dialog',{name:'Ask '+agent.title,exact:true});
-    await ask.getByRole('textbox',{name:'Question',exact:true}).fill('UI lifecycle snapshot question.');
+    await page.locator('#production-composer-text').fill('/ask UI lifecycle snapshot question.');
     const requested = await withResponse(page, response => response.request().method()==='POST' && new URL(response.url()).pathname===`/api/v1/agents/${agent.id}/ask`, async () => {
-      await ask.getByRole('button',{name:'Ask',exact:true}).click();
+      await page.getByRole('button',{name:'Ask',exact:true}).click();
     });
     const response = await requested; assert.equal(response.status(),202);
     const ids = await response.json(); assert(ids.fork_id && ids.callback_id);
@@ -192,7 +190,7 @@ module.exports.runConversationParity = async ({page, context, api, check, until,
     for (const nested of await block.locator('details').all()) {
       if (await nested.getAttribute('open') === null) await nested.locator(':scope > summary').click();
     }
-    const continueButton = block.getByRole('button',{name:'Continue conversation',exact:true});
+    const continueButton = block.getByRole('button',{name:'Continue in new agent',exact:true});
     await continueButton.waitFor();
     const mark = await api('GET','agents');
     await continueButton.click();
@@ -201,7 +199,7 @@ module.exports.runConversationParity = async ({page, context, api, check, until,
       await dialog.getByRole('button',{name:'Continue conversation',exact:true}).click();
     });
     const copied = await continued.json(); assert(copied.id && copied.id!==agent.id);
-    await until(() => page.locator('.ui-shell-header').innerText(), text=>text.includes(copied.title),'continued agent selected');
+    await until(() => page.locator('.cv-transcript').getAttribute('id'), id=>id===`production-history-${copied.id}`,'continued agent selected');
     const copiedRows = await api('GET',`agents/${copied.id}/history?limit=100&order=asc`);
     assert(copiedRows.some(row=>JSON.stringify(row.content).includes('UI lifecycle snapshot question.')));
     assert.equal((await api('GET',`agents/${copied.id}/inbox`)).length,0);
@@ -214,11 +212,9 @@ module.exports.runConversationParity = async ({page, context, api, check, until,
     const before = (await rows()).map(row=>row.message_id || row.seq);
     await api('POST','dispatcher/pause',{});
     try {
-      await page.getByRole('button',{name:'Ask',exact:true}).click();
-      const dialog = page.getByRole('dialog',{name:'Ask '+agent.title,exact:true});
-      await dialog.getByRole('textbox',{name:'Question',exact:true}).fill('UI lifecycle failed snapshot question.');
+      await page.locator('#production-composer-text').fill('/ask UI lifecycle failed snapshot question.');
       const requested = await withResponse(page, response => response.request().method()==='POST' && new URL(response.url()).pathname===`/api/v1/agents/${agent.id}/ask`, async () => {
-        await dialog.getByRole('button',{name:'Ask',exact:true}).click();
+        await page.getByRole('button',{name:'Ask',exact:true}).click();
       });
       const ids = await requested.json(); assert(ids.callback_id && ids.fork_id);
       await api('POST',`agents/${ids.fork_id}/stop`,{});
@@ -230,7 +226,7 @@ module.exports.runConversationParity = async ({page, context, api, check, until,
       for (const nested of await block.locator('details').all()) {
         if (await nested.getAttribute('open') === null) await nested.locator(':scope > summary').click();
       }
-      const continuation = failure.getByRole('button',{name:'Continue conversation',exact:true});
+      const continuation = failure.getByRole('button',{name:'Continue in new agent',exact:true});
       await continuation.waitFor();
       assert.match(await failure.innerText(), /Ask failed/);
       assert(!/answered/.test(await failure.innerText()),'a failure is never relabeled as an answer');

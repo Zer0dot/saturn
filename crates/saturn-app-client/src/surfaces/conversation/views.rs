@@ -11,6 +11,7 @@ fn Styles() -> Element {
 #[component]
 pub fn Conversation(
     display: ConversationDisplay,
+    #[props(default)] older_asks: Option<OlderAsksDisplay>,
     on_intent: EventHandler<ConversationIntent>,
     #[props(default)] can_fork: bool,
     #[props(default)] can_clear_queue: bool,
@@ -59,35 +60,55 @@ pub fn Conversation(
             super::scroll::OlderLoader::default(),
         ))
     });
+    let ask_loader = use_hook(|| {
+        std::rc::Rc::new(std::cell::RefCell::new(
+            super::scroll::OlderLoader::default(),
+        ))
+    });
+    let effect_asks = ask_loader.clone();
     let effect_older = older.clone();
     let effect_scroll = scroll.clone();
-    use_effect(use_reactive((&display,), move |(display,)| {
-        if !matches!(display.history, HistoryState::Ready { .. }) {
-            return;
-        }
-        let following = matches!(display.scroll, ScrollState::Following);
-        if let Some(following) = effect_scroll.apply(&display.id, following) {
-            on_intent.call(ConversationIntent::ReadingPositionChanged {
-                conversation_id: display.id.clone(),
-                following,
-            });
-        }
-        let ready = matches!(
-            display.history,
-            HistoryState::Ready {
-                has_older: true,
-                loading_older: false
+    use_effect(use_reactive(
+        (&display, &older_asks),
+        move |(display, older_asks)| {
+            if !matches!(display.history, HistoryState::Ready { .. }) {
+                return;
             }
-        );
-        if effect_older.borrow_mut().admit(
-            &display.id,
-            display.older_cursor.as_ref(),
-            ready,
-            effect_scroll.near_start(&display.id),
-        ) {
-            on_intent.call(ConversationIntent::LoadOlder);
-        }
-    }));
+            let following = matches!(display.scroll, ScrollState::Following);
+            if let Some(following) = effect_scroll.apply(&display.id, following) {
+                on_intent.call(ConversationIntent::ReadingPositionChanged {
+                    conversation_id: display.id.clone(),
+                    following,
+                });
+            }
+            let ready = matches!(
+                display.history,
+                HistoryState::Ready {
+                    has_older: true,
+                    loading_older: false
+                }
+            );
+            if effect_older.borrow_mut().admit(
+                &display.id,
+                display.older_cursor.as_ref(),
+                ready,
+                effect_scroll.near_start(&display.id),
+            ) {
+                on_intent.call(ConversationIntent::LoadOlder);
+            }
+            if let Some(page) = older_asks.as_ref() {
+                if effect_asks.borrow_mut().admit(
+                    &display.id,
+                    Some(&page.cursor),
+                    page.ready(),
+                    effect_scroll.near_start(&display.id),
+                ) {
+                    on_intent.call(ConversationIntent::LoadOlderAsks);
+                }
+            }
+        },
+    ));
+    let scroll_asks = older_asks.clone();
     let scroll_id = display.id.clone();
     let jump_id = display.id.clone();
     let following = matches!(display.scroll, ScrollState::Following);
@@ -123,6 +144,11 @@ pub fn Conversation(
                     if older.borrow_mut().admit(&scroll_id, auto_older_cursor.as_ref(), auto_older_ready, user_scroll.near_start(&scroll_id)) {
                         on_intent.call(ConversationIntent::LoadOlder);
                     }
+                    if let Some(page) = scroll_asks.as_ref() {
+                        if ask_loader.borrow_mut().admit(&scroll_id, Some(&page.cursor), page.ready(), user_scroll.near_start(&scroll_id)) {
+                            on_intent.call(ConversationIntent::LoadOlderAsks);
+                        }
+                    }
                     if let Some(at_bottom) = user_scroll.scrolled(&scroll_id) {
                         if at_bottom != following {
                             on_intent.call(ConversationIntent::ReadingPositionChanged { conversation_id: scroll_id.clone(), following: at_bottom });
@@ -143,6 +169,16 @@ pub fn Conversation(
                         }
                     },
                     _ => rsx! {},
+                }
+                if let Some(page) = older_asks.as_ref() {
+                    if page.loading {
+                        p { class: "cv-older-asks cv-muted", role: "status", "Loading older asks…" }
+                    } else if let Some(error) = page.error.as_ref() {
+                        div { class: "cv-older-asks", role: "alert",
+                            p { "{error}" }
+                            ActionButton { label: "Retry loading older asks", onclick: move |_| on_intent.call(ConversationIntent::LoadOlderAsks) }
+                        }
+                    }
                 }
                 if display.entries.is_empty() && matches!(display.history, HistoryState::Ready { .. }) {
                     p { class: "cv-empty", "Start a conversation" }
@@ -496,12 +532,26 @@ fn DraftStatus(sync: DraftSync) -> Element {
 #[component]
 pub fn Composer(
     display: ComposerDisplay,
+    #[props(default)] commands: Vec<SlashCommand>,
+    #[props(default)] ask_available: bool,
     #[props(default = "Message…".into())] placeholder: String,
     on_intent: EventHandler<ComposerIntent>,
     on_attachments: EventHandler<AttachmentSelection>,
 ) -> Element {
     let locked = display.readonly || display.phase != ComposerPhase::Ready;
-    let can_submit = display.can_submit();
+    let is_ask = ask_question(&display.text).is_some();
+    let can_submit = display.can_submit_command(ask_available);
+    let mut choice = use_signal(|| 0usize);
+    let mut dismissed = use_signal(|| None::<String>);
+    let matches = slash_matches(&display.text, &commands, ask_available);
+    let show_menu = !locked
+        && slash_query(&display.text).is_some()
+        && dismissed.read().as_ref() != Some(&display.text);
+    let selected = choice().min(matches.len().saturating_sub(1));
+    let menu_id = format!("{}-commands", display.id);
+    let options = matches.clone();
+    let menu_text = display.text.clone();
+    let active_option = (show_menu && !matches.is_empty()).then(|| format!("{menu_id}-{selected}"));
     let input_id = format!("{}-text", display.id);
     let files_id = format!("{}-files", display.id);
     let sizing = sizing::use_sizing(
@@ -524,6 +574,20 @@ pub fn Composer(
                     if !files.is_empty() { on_attachments.call(AttachmentSelection::Files { source: AttachmentSource::Drop, files }); }
                 }
             },
+            if show_menu {
+                div { id: menu_id.clone(), role: "listbox", aria_label: "Commands", class: "cv-command-menu",
+                    if matches.is_empty() { p { class: "cv-muted", "No matching commands" } }
+                    for (index, command) in matches.iter().enumerate() {
+                        button { key: "{command.name}", id: format!("{menu_id}-{index}"), r#type: "button", role: "option",
+                            class: if index == selected { "cv-command cv-command-selected" } else { "cv-command" },
+                            aria_selected: (index == selected).to_string(),
+                            onmousedown: move |event| event.prevent_default(),
+                            onclick: { let name = command.name.clone(); move |_| { choice.set(0); on_intent.call(ComposerIntent::DraftChanged(format!("/{name} "))); } },
+                            b { "/{command.name}" } span { "{command.description}" }
+                        }
+                    }
+                }
+            }
             if !display.attachments.is_empty() {
                 div { class: "cv-attachments", aria_label: "Draft attachments",
                     for attachment in &display.attachments {
@@ -544,9 +608,21 @@ pub fn Composer(
             label { class: "cv-sr-only", r#for: input_id.clone(), "Message" }
             textarea { id: input_id, class: "cv-input cv-composer-text", placeholder, rows: "1", value: display.text,
                 readonly: locked,
-                oninput: move |event| if !locked { on_intent.call(ComposerIntent::DraftChanged(event.value())); },
+                aria_controls: show_menu.then(|| menu_id.clone()), aria_expanded: show_menu.to_string(), aria_activedescendant: active_option,
+                oninput: move |event| if !locked { choice.set(0); dismissed.set(None); on_intent.call(ComposerIntent::DraftChanged(event.value())); },
                 onpaste: move |event| if !locked { on_attachments.call(AttachmentSelection::Paste(event)); },
                 onkeydown: move |event| {
+                    if show_menu && !event.is_composing() && matches!(event.key(), Key::ArrowDown | Key::ArrowUp | Key::Enter | Key::Tab | Key::Escape) {
+                        event.prevent_default(); event.stop_propagation();
+                        match event.key() {
+                            Key::Escape => dismissed.set(Some(menu_text.clone())),
+                            Key::ArrowDown if !options.is_empty() => choice.set((selected + 1) % options.len()),
+                            Key::ArrowUp if !options.is_empty() => choice.set((selected + options.len() - 1) % options.len()),
+                            Key::Enter | Key::Tab => if let Some(command) = options.get(selected) { on_intent.call(ComposerIntent::DraftChanged(format!("/{} ", command.name))); },
+                            _ => {},
+                        }
+                        return;
+                    }
                     if event.key() == Key::Escape {
                         event.prevent_default();
                         event.stop_propagation();
@@ -573,7 +649,7 @@ pub fn Composer(
                 }
                 div { class: "cv-actions",
                     label { class: "cv-priority", title: "Priority interrupts current work; turn off to queue normally",
-                        input { r#type: "checkbox", checked: display.priority, disabled: locked,
+                        input { r#type: "checkbox", checked: display.priority && !is_ask, disabled: locked || is_ask,
                             onchange: move |event| if !locked { on_intent.call(ComposerIntent::SetPriority(event.checked())); }
                         }
                         "Priority"
@@ -582,8 +658,8 @@ pub fn Composer(
                         ActionButton { label: "Cancel", onclick: move |_| on_intent.call(ComposerIntent::CancelUploadWait) }
                     } else {
                         button { r#type: "button", class: "cv-send",
-                            aria_label: if display.phase == ComposerPhase::Submitting { "Sending…" } else if display.agent_working && !display.priority { "Queue" } else { "Send" },
-                            title: if display.agent_working { "Queue" } else { "Send" },
+                            aria_label: if display.phase == ComposerPhase::Submitting { "Sending…" } else if is_ask { "Ask" } else if display.agent_working && !display.priority { "Queue" } else { "Send" },
+                            title: if is_ask { "Ask without interrupting" } else if display.agent_working { "Queue" } else { "Send" },
                             disabled: !can_submit, aria_busy: (display.phase == ComposerPhase::Submitting).to_string(),
                             onclick: move |_| on_intent.call(ComposerIntent::Submit),
                             svg { view_box: "0 0 24 24", fill: "none", "aria-hidden": "true",
@@ -591,6 +667,13 @@ pub fn Composer(
                             }
                         }
                     }
+                }
+            }
+            if is_ask {
+                p { class: "cv-ask-hint", role: "status",
+                    if !ask_available { "Select an existing agent to Ask." }
+                    else if !display.attachments.is_empty() { "Snapshot Ask does not support attachments. Remove them or keep this as a normal message." }
+                    else { "Snapshot Ask · does not interrupt or add to this agent’s context" }
                 }
             }
             if display.phase == ComposerPhase::WaitingUploads {
@@ -745,6 +828,34 @@ fn ActivityEventBody(
 }
 
 #[component]
+pub fn InlineAsk(
+    id: String,
+    ask: AgentAsk,
+    on_intent: EventHandler<ConversationIntent>,
+    on_close: EventHandler<()>,
+) -> Element {
+    let pending = ask.answer.is_none() && ask.failure.is_none();
+    rsx! {
+        Styles {}
+        section { class: "ui-conversation cv-inline-ask", aria_label: "Snapshot Ask", "data-callback-id": id,
+            div { class: "cv-inline-ask-head", b { "Ask {ask.respondent}" }
+                button { r#type: "button", aria_label: "Close Ask card", onclick: move |_| on_close.call(()), "×" }
+            }
+            div { class: "cv-inline-ask-content",
+                div { class: "cv-ask-question", "{ask.question}" }
+                if pending { p { role: "status", class: "cv-muted", "Asking…" } }
+                if let Some(answer) = ask.answer { div { class: "cv-ask-answer", "{answer}" } }
+                if let Some(error) = ask.failure { p { role: "alert", "{error}" } }
+                if let Some(callback) = ask.continue_id {
+                    ActionButton { label: "Continue in new agent", onclick: move |_| on_intent.call(ConversationIntent::ContinueAsk(callback.clone())) }
+                }
+            }
+            p { class: "cv-ask-context", "Read-only snapshot · not added to this agent’s context. Full exchange retained in history." }
+        }
+    }
+}
+
+#[component]
 fn AgentAskBody(ask: AgentAsk, on_intent: Option<EventHandler<ConversationIntent>>) -> Element {
     match ask.presentation {
         AskPresentation::ContextQuestion => rsx! {
@@ -762,6 +873,9 @@ fn AgentAskBody(ask: AgentAsk, on_intent: Option<EventHandler<ConversationIntent
                     else if let Some(answer) = &ask.answer { div { class: "cv-ask-answer", "{answer}" } }
                     else { "Waiting for a separate answer." }
                 }
+                if let (Some(callback), Some(on_intent)) = (&ask.open_id, on_intent) {
+                    ActionButton { label: "View Ask", onclick: { let callback = callback.clone(); move |_| on_intent.call(ConversationIntent::OpenAsk(callback.clone())) } }
+                }
                 if ask.delivery == AskDelivery::Snapshot {
                     div { class: "cv-ask-context", "Snapshot Ask · based on {ask.respondent}’s last completed context. This exchange wasn’t added to {ask.respondent}’s conversation context." }
                 }
@@ -778,7 +892,7 @@ fn AgentAskBody(ask: AgentAsk, on_intent: Option<EventHandler<ConversationIntent
                     div { class: "cv-ask-answer", "{ask.answer.as_deref().unwrap_or_default()}" }
                 }
                 if let (Some(callback), Some(on_intent)) = (&ask.continue_id, on_intent) {
-                    ActionButton { label:"Continue conversation", onclick: { let callback = callback.clone(); move |_| on_intent.call(ConversationIntent::ContinueAsk(callback.clone())) } }
+                    ActionButton { label:"Continue in new agent", onclick: { let callback = callback.clone(); move |_| on_intent.call(ConversationIntent::ContinueAsk(callback.clone())) } }
                 }
                 if ask.delivery == AskDelivery::Snapshot {
                     div { class: "cv-ask-context", "Snapshot Ask · this exchange wasn’t added to {ask.respondent}’s conversation context." }

@@ -10,7 +10,8 @@ use crate::models::{ConnectionState, CurrentUserState, GraphState, UiState, User
 use crate::net::api;
 use dioxus::prelude::*;
 use saturn_app_client::surfaces::shell::{
-    AgentAction, HeaderModel, NavigationModel, NeedsYouRow, ShellIntent, SidebarState,
+    AgentAction, AgentMenuModel, HeaderModel, NavigationModel, NeedsYouRow, ShellIntent,
+    SidebarState,
 };
 use saturn_app_client::ui::{ActionButton, ButtonTone, DialogFrame};
 use state::{guarded_dispatch, Action, DispatchContext, Requests, Ticket};
@@ -26,6 +27,7 @@ struct Presentation {
     query: String,
     recent: Vec<String>,
     menu_open: bool,
+    agent_menu: Option<(String, f64, f64)>,
 }
 impl Default for Presentation {
     fn default() -> Self {
@@ -38,6 +40,7 @@ impl Default for Presentation {
             query: String::new(),
             recent: Vec::new(),
             menu_open: false,
+            agent_menu: None,
         }
     }
 }
@@ -77,6 +80,7 @@ pub(super) fn use_navigation(needs_you: Vec<NeedsYouRow>) -> NavigationAdapter {
             } else if old.selection_revision != next.selection_revision {
                 let mut p = presentation.write();
                 p.menu_open = false;
+                p.agent_menu = None;
                 p.launcher_open = false;
                 p.query.clear();
                 if let Some(id) = selected.as_ref() {
@@ -248,6 +252,20 @@ pub(super) fn use_navigation(needs_you: Vec<NeedsYouRow>) -> NavigationAdapter {
                     state::record_recent(&mut p.recent, &id);
                 }
             }
+            ShellIntent::OpenAgentMenu { agent_id, x, y } => {
+                if authenticated_user(&current_user.peek()).is_some()
+                    && x.is_finite()
+                    && y.is_finite()
+                    && graph
+                        .peek()
+                        .nodes
+                        .get(&agent_id)
+                        .is_some_and(projection::visible)
+                {
+                    presentation.write().agent_menu = Some((agent_id, x, y));
+                }
+            }
+            ShellIntent::CloseAgentMenu => presentation.write().agent_menu = None,
             ShellIntent::ToggleAgentMenu => {
                 let open = presentation.peek().menu_open;
                 presentation.write().menu_open = !open;
@@ -345,10 +363,30 @@ pub(super) fn use_navigation(needs_you: Vec<NeedsYouRow>) -> NavigationAdapter {
                 .map(|(_, message)| message.clone()),
         })
     });
+    let agent_menu = p.agent_menu.as_ref().and_then(|(id, x, y)| {
+        let agent = agents.iter().find(|agent| &agent.id == id)?.clone();
+        let node = graph_snapshot.nodes.get(id)?;
+        Some(AgentMenuModel {
+            header: HeaderModel {
+                agent,
+                capabilities: projection::capabilities(node),
+                menu_open: false,
+                busy: local.pending.contains_key(id) || !connected,
+                error: local
+                    .error
+                    .as_ref()
+                    .filter(|(owner, _)| owner == id)
+                    .map(|(_, error)| error.clone()),
+            },
+            x: *x,
+            y: *y,
+        })
+    });
     let notice = local.notice.clone();
     let confirmation_value = confirmation();
     NavigationAdapter {
         navigation: NavigationModel {
+            agent_menu,
             can_manage_agents: false,
             user_name,
             agents,

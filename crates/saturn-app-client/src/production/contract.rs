@@ -30,6 +30,10 @@ pub(super) struct NavigationAdapter {
 
 /// One owner for Settings / per-agent Loadout / shared-editor draft lifecycle.
 pub(super) struct ConfigurationAdapter {
+    pub slash_skills: Option<(
+        String,
+        Vec<saturn_app_client::surfaces::conversation::SlashCommand>,
+    )>,
     pub resolve_create: Callback<CreateTarget, Option<CreateOptions>>,
     pub on_create_committed: EventHandler<CreateCommitted>,
     pub on_management: EventHandler<super::management::ManagementIntent>,

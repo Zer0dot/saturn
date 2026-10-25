@@ -414,6 +414,7 @@ fn ask_full_question_answer_and_snapshot_context_are_inspectable() {
                 arrival_label: "Atlas asked Juniper".into(),
                 detail: ActivityDetail::Ask(AgentAsk {
                     failure: None,
+                    open_id: None,
                     continue_id: None,
                     asker: "Atlas".into(),
                     respondent: "Juniper".into(),
@@ -674,6 +675,7 @@ fn ask_context_and_arrival_are_supplied_not_inferred_from_answer_presence() {
                 arrival_label: format!("Arrival {index}"),
                 detail: ActivityDetail::Ask(AgentAsk {
                     failure: None,
+                    open_id: None,
                     continue_id: None,
                     asker: "Atlas".into(),
                     respondent: "Juniper".into(),
@@ -862,6 +864,7 @@ fn failed_snapshot_ask_has_truthful_terminal_state_and_continue_action() {
                     id:"failed-event".into(), arrival_label:"Ask failed".into(),
                     detail:ActivityDetail::Ask(AgentAsk {
                     failure: None,
+                        open_id: None,
                         continue_id:Some("canonical-callback".into()), asker:"Alex".into(), respondent:"Agent".into(),
                         question:"Question".into(), answer:None, delivery:AskDelivery::Snapshot,
                         presentation:AskPresentation::SeparateFailure,
@@ -872,7 +875,7 @@ fn failed_snapshot_ask_has_truthful_terminal_state_and_continue_action() {
         }
     });
     assert!(html.contains("Ask failed"));
-    assert!(html.contains("Continue conversation"));
+    assert!(html.contains("Continue in new agent"));
     assert!(html.contains("did not complete"));
     assert!(!html.contains("Separate answer"));
     assert!(!html.contains("Waiting for a separate answer"));
@@ -1042,4 +1045,100 @@ fn attachment_substitution_preserves_markdown_structure_and_literal_contexts() {
     );
     assert!(!html.contains("href=\"javascript:") && !html.contains("<b>"));
     assert!(!html.contains("<div class=\"cv-attachment"));
+}
+
+#[test]
+fn older_asks_auto_admission_and_retry_stay_inside_message_history() {
+    fn page(error: Option<String>) -> OlderAsksDisplay {
+        OlderAsksDisplay {
+            cursor: OlderCursor {
+                session: 1,
+                revision: 2,
+                generation: 3,
+                before_seq: None,
+                offset: 50,
+            },
+            has_older: true,
+            loading: false,
+            error,
+        }
+    }
+    assert!(page(None).ready());
+    let mut failed = page(Some("Read failed".into()));
+    assert!(!failed.ready());
+    failed.error = None;
+    failed.loading = true;
+    assert!(!failed.ready());
+    failed.loading = false;
+    failed.has_older = false;
+    assert!(!failed.ready());
+    fn automatic() -> Element {
+        rsx! { Conversation { display:conversation(), older_asks:page(None), on_intent:move |_|{} } }
+    }
+    fn retry() -> Element {
+        rsx! { Conversation { display:conversation(), older_asks:page(Some("Read failed".into())), on_intent:move |_|{} } }
+    }
+    let html = render(automatic);
+    assert!(!html.contains("Load older asks"));
+    assert!(!html.contains("Retry loading older asks"));
+    let html = render(retry);
+    let history = html.find(r#"class="cv-transcript""#).unwrap();
+    let error = html.find("Read failed").unwrap();
+    let retry = html.find("Retry loading older asks").unwrap();
+    assert!(history < error && error < retry);
+}
+
+#[test]
+fn slash_choices_only_offer_available_skills_and_ask_without_consuming_arguments() {
+    let skills = vec![SlashCommand {
+        name: "notes".into(),
+        description: "Summarize notes".into(),
+    }];
+    assert_eq!(
+        slash_matches("/", &skills, true)
+            .iter()
+            .map(|item| item.name.as_str())
+            .collect::<Vec<_>>(),
+        ["ask", "notes"]
+    );
+    assert_eq!(slash_matches("/note", &skills, false), skills);
+    assert!(slash_matches("/", &[], false).is_empty());
+    assert!(slash_matches("/notes arguments", &skills, true).is_empty());
+    assert!(slash_query("normal /ask").is_none());
+    assert_eq!(ask_question(" /ask question"), Some("question"));
+    assert_eq!(ask_question("/ask\nquestion"), Some("question"));
+    assert_eq!(ask_question("/asking"), None);
+    let mut display = composer();
+    display.text = "/ask ".into();
+    assert!(!display.can_submit_command(true));
+    display.text = "/ask question".into();
+    assert!(!display.can_submit_command(false));
+    assert!(display.can_submit_command(true));
+    display.attachments.push(AttachmentDisplay {
+        id: "local".into(),
+        name: "draft.png".into(),
+        detail: "image/png".into(),
+        image_src: None,
+        state: AttachmentState::Ready,
+    });
+    assert!(!display.can_submit_command(true));
+    display.text = "normal message".into();
+    assert!(display.can_submit_command(false));
+}
+
+#[test]
+fn inline_ask_keeps_question_answer_snapshot_semantics_and_supported_new_agent_action() {
+    let html = render(|| {
+        rsx! { InlineAsk { id: "callback", ask: AgentAsk {
+            asker:"You".into(), respondent:"Atlas".into(), question:"Full question".into(), answer:Some("Full answer".into()), failure:None,
+            open_id: None,
+            continue_id:Some("callback".into()), delivery:AskDelivery::Snapshot, presentation:AskPresentation::SeparateAnswer,
+        }, on_intent: |_| {}, on_close: |_| {} } }
+    });
+    assert!(html.contains("Full question"));
+    assert!(html.contains("Full answer"));
+    assert!(html.contains("not added to this agent"));
+    assert!(html.contains("Continue in new agent"));
+    assert!(!html.contains("Continue here"));
+    assert!(html.contains("Close Ask card"));
 }

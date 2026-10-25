@@ -13,12 +13,12 @@ async function until(read,predicate,label){const end=Date.now()+12000;do{const v
  const state=async()=>(await context.request.get(new URL('/__test/state',base).href)).json();
  const mutations=async(path)=>(await state()).requests.filter(r=>r.method==='PUT'&&r.path===path);
  const page=await context.newPage(),errors=[];page.on('pageerror',e=>errors.push(e.message));
- const select=async(name)=>{await page.locator('.ui-shell-agent-row').filter({hasText:name}).first().click();await page.locator('.ui-shell-header-identity').filter({hasText:name}).waitFor();};
+ const select=async(name)=>{await page.locator('.ui-shell-agent-row').filter({hasText:name}).first().click();await page.locator('.ui-shell-agent-row[aria-current="page"]').filter({hasText:name}).first().waitFor();};
  const loadout=page.locator('.ui-shell-loadout');
  try{
   await control({reset:true});const url=new URL(base);url.searchParams.set('ui-production','1');await page.goto(url.href);
   await page.locator('[data-production-ui="opt-in"]').waitFor();await select('Atlas');
-  await page.getByRole('button',{name:'Loadout',exact:true}).click();
+  await page.getByRole('button',{name:'Open Loadout',exact:true}).click();
   const name=loadout.getByLabel('Name',{exact:true}),guidance=loadout.getByLabel('Agent instructions',{exact:true});
   await until(()=>name.inputValue(),v=>v==='Atlas','agent hydration');
   await name.fill('Atlas renamed');await guidance.fill('Only agent instructions');
@@ -35,18 +35,30 @@ async function until(read,predicate,label){const end=Date.now()+12000;do{const v
   await until(state,s=>s.agents.atlas.title==='Atlas renamed','rename canonical');
   await until(()=>loadout.getByRole('button',{name:'Apply name, model and effort',exact:true}).isEnabled(),v=>!v,'rename refetched');
   assert.deepEqual((await mutations('/agents/atlas')).at(-1).body,{title:'Atlas renamed'},'rename never clears untouched override fields');
-  await select('Juniper');await until(()=>name.inputValue(),v=>v==='Juniper','B hydrated');
-  await name.fill('Juniper draft');await select('Atlas');await until(()=>name.inputValue(),v=>v==='Atlas renamed','A canonical cache');
-  await select('Juniper');assert.equal(await name.inputValue(),'Juniper draft','per-agent staged draft retained');
+  await select('Juniper');await page.getByRole('button',{name:'Open Loadout',exact:true}).click();
+  await until(()=>name.isEditable(),Boolean,'B canonical control admitted');await until(()=>name.inputValue(),v=>v==='Juniper','B hydrated');
+  await name.fill('Juniper draft');await until(()=>loadout.getByRole('button',{name:'Apply name, model and effort',exact:true}).isEnabled(),Boolean,'B draft admitted to controller');
+  await page.locator('.ui-shell-agent-row').filter({hasText:'Atlas'}).first().click();
+  const selectionGuard=page.getByRole('dialog',{name:'Unapplied changes',exact:true});await selectionGuard.waitFor();
+  assert.equal(await page.locator('.cv-transcript').getAttribute('id'),'production-history-juniper','guard precedes selection');
+  await selectionGuard.getByRole('button',{name:'Keep editing',exact:true}).click();
+  assert.equal(await name.inputValue(),'Juniper draft','Keep preserves the admitted per-agent draft');
+  assert.equal(await page.locator('.cv-transcript').getAttribute('id'),'production-history-juniper');
   await loadout.getByRole('button',{name:'Reset agent configuration',exact:true}).click();
-  assert.equal(await name.inputValue(),'Juniper');await select('Atlas');
+  await until(()=>name.inputValue(),value=>value==='Juniper','explicit reset returns B to canonical');
+  await select('Atlas');await page.getByRole('button',{name:'Open Loadout',exact:true}).click();
+  await until(()=>name.inputValue(),v=>v==='Atlas renamed','A canonical cache');
+  await select('Juniper');await page.getByRole('button',{name:'Open Loadout',exact:true}).click();
+  await until(()=>name.inputValue(),v=>v==='Juniper','B canonical after explicit reset');
+  await select('Atlas');
 
   await page.getByRole('button',{name:'Open Settings',exact:true}).click();
   const settings=page.getByRole('dialog',{name:'Settings',exact:true});await settings.waitFor();
   await until(()=>settings.evaluate(node=>getComputedStyle(node).backgroundColor),v=>v==='rgb(17, 18, 19)','Settings foundation styles');
   const box=await settings.boundingBox();assert.ok(box.x>0 && box.y>0 && Math.abs(box.width-960)<1,'styled centered bounded Settings, not an unstyled white native dialog');
-  assert.equal(await settings.getByRole('button',{name:'Account',exact:true}).count(),0);
-  assert.equal(await settings.getByRole('button',{name:'Models',exact:true}).count(),0);
+  assert.equal(await settings.getByRole('button',{name:'Account',exact:true}).count(),1);
+  assert.equal(await settings.getByRole('button',{name:'Models & providers',exact:true}).count(),1);
+  await settings.getByRole('button',{name:'Instructions',exact:true}).click();
   const canvas=settings.getByLabel('Canvas addendum',{exact:true});await canvas.fill('Global synthetic guidance');
   await control({fail_next:[{request:'PUT /settings/system-prompt'}]});
   await settings.getByRole('button',{name:'Apply',exact:true}).click();
@@ -62,7 +74,7 @@ async function until(read,predicate,label){const end=Date.now()+12000;do{const v
   assert.equal(await canvas.inputValue(),'Global synthetic guidance');await control({delays:{}});
 
   await settings.getByRole('button',{name:'Skills',exact:true}).click();
-  assert.equal(await settings.getByText('Unattached',{exact:true}).count(),0,'unknown association is not an empty association');
+  assert.match(await settings.getByRole('button',{name:/review-brief/}).innerText(),/Unattached/,'canonical empty associations are rendered as unattached');
   await settings.getByRole('button',{name:/review-brief/}).click();
   await settings.getByRole('button',{name:'Open shared skill editor',exact:true}).click();
   const editor=page.getByRole('dialog',{name:'Edit review-brief',exact:true});await editor.waitFor();
@@ -79,7 +91,7 @@ async function until(read,predicate,label){const end=Date.now()+12000;do{const v
   assert.deepEqual((await state()).skills['review-brief'].files,[{path:'reference.md',size_bytes:14}]);
   await editor.getByRole('button',{name:'Cancel',exact:true}).click();await editor.waitFor({state:'hidden'});
   await settings.getByRole('button',{name:'Close Settings',exact:true}).click();await settings.waitFor({state:'hidden'});
-  await page.getByRole('button',{name:'Loadout',exact:true}).click();
+  await page.getByRole('button',{name:'Open Loadout',exact:true}).click();
   await loadout.getByRole('button',{name:'Add skills',exact:true}).click();
   const picker=page.getByRole('dialog',{name:'Add skills',exact:true});await picker.waitFor();
   await picker.getByRole('button',{name:'Attach review-brief',exact:true}).click();

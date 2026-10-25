@@ -107,18 +107,21 @@ impl Context {
         intent: saturn_app_client::surfaces::shell::ShellIntent,
     ) -> bool {
         use saturn_app_client::surfaces::shell::{AgentAction, ShellIntent};
-        if !matches!(
-            intent,
-            ShellIntent::NewChat
-                | ShellIntent::CreateAgent
-                | ShellIntent::SelectAgent(_)
-                | ShellIntent::FilesGoToMessage { .. }
-                | ShellIntent::OpenRequest { .. }
-                | ShellIntent::AgentAction {
-                    action: AgentAction::Ask | AgentAction::Duplicate,
-                    ..
-                }
-        ) {
+        let changes_agent = matches!(&intent, ShellIntent::AgentAction {agent_id,..} if self.selected().as_ref()!=Some(agent_id));
+        if !changes_agent
+            && !matches!(
+                intent,
+                ShellIntent::NewChat
+                    | ShellIntent::CreateAgent
+                    | ShellIntent::SelectAgent(_)
+                    | ShellIntent::FilesGoToMessage { .. }
+                    | ShellIntent::OpenRequest { .. }
+                    | ShellIntent::AgentAction {
+                        action: AgentAction::Ask | AgentAction::Duplicate,
+                        ..
+                    }
+            )
+        {
             return true;
         }
         if !self.admit_navigation(Destination::ExternalNavigation(intent)) {
@@ -353,6 +356,7 @@ impl Context {
                 .entry(id.clone())
                 .or_insert_with(|| AgentDraft::new(&node));
             draft.loading = !draft.hydrated;
+            draft.skills_ready = false;
             state.life.begin_read(Target::Agent(id.clone()))
         };
         spawn(async move {
@@ -393,34 +397,6 @@ impl Context {
                         Some("Could not load agent configuration. Retry before saving.".into());
                 }
             }
-            match skills {
-                Ok(skills) => {
-                    draft.skills = skills
-                        .into_iter()
-                        .map(|skill| AttachedItem {
-                            id: skill.name.clone(),
-                            name: skill.name,
-                            detail: format!(
-                                "{} · attached by {} · uses {} · last {}",
-                                skill.description,
-                                skill.attached_by,
-                                skill.use_count,
-                                skill
-                                    .attachment_last_used_at
-                                    .map(|v| v.to_string())
-                                    .unwrap_or_else(|| "never".into())
-                            ),
-                            kind: EditorKind::Skill,
-                            human_pinned: skill.attached_by == "user",
-                        })
-                        .collect()
-                }
-                Err(_) => {
-                    draft.notice = Some(
-                        "Could not refresh attached skills. Existing rows are retained.".into(),
-                    )
-                }
-            }
             match integrations {
                 Ok(items) => {
                     draft.integrations = items
@@ -449,6 +425,9 @@ impl Context {
                             .into(),
                     )
                 }
+            }
+            if self.ui.peek().selected_node.as_ref() == Some(&id) {
+                state.complete_skills(&ticket, skills);
             }
             state.sync_dirty();
         });
@@ -1112,6 +1091,77 @@ mod navigation_tests {
                     .settings_intent(SettingsIntent::SearchResult(category, "unsupported".into()));
                 assert_eq!(state.peek().settings.category, before);
             }
+            rsx! {}
+        }
+        VirtualDom::new(root).rebuild_in_place();
+    }
+    #[test]
+    fn context_menu_open_is_non_navigational_but_different_agent_action_retains_whole_guarded_intent(
+    ) {
+        fn root() -> Element {
+            let mut state = use_signal(|| ConfigurationState {
+                user: Some("u".into()),
+                ..Default::default()
+            });
+            state.write().settings.open = true;
+            let mut resumed = use_signal(Vec::<ShellIntent>::new);
+            let mut dirty = use_signal(|| true);
+            let context = Context {
+                state,
+                sections: use_signal(|| SectionCoordinator {
+                    readers: vec![Callback::new(move |_| {
+                        vec![SectionTarget {
+                            id: "personal".into(),
+                            dirty: *dirty.peek(),
+                            ..Default::default()
+                        }]
+                    })],
+                    guards: vec![Callback::new(move |command| {
+                        if command == SectionGuardCommand::Discard("personal".into()) {
+                            dirty.set(false);
+                            true
+                        } else {
+                            false
+                        }
+                    })],
+                }),
+                graph: use_signal(GraphState::default),
+                user: use_signal(|| CurrentUserState {
+                    user: Some(User {
+                        id: "u".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ui: use_signal(|| UiState {
+                    selected_node: Some("current".into()),
+                    ..Default::default()
+                }),
+                on_navigate: EventHandler::new(move |intent| resumed.write().push(intent)),
+            };
+            assert!(context.request_navigation(ShellIntent::OpenAgentMenu {
+                agent_id: "other".into(),
+                x: 40.,
+                y: 80.
+            }));
+            assert_eq!(context.ui.peek().selected_node.as_deref(), Some("current"));
+            assert!(state.peek().settings.open);
+            assert!(*dirty.peek());
+            assert!(state.peek().deferred.is_none());
+            let action = ShellIntent::AgentAction {
+                agent_id: "other".into(),
+                action: saturn_app_client::surfaces::shell::AgentAction::ToggleFavorite,
+            };
+            assert!(!context.request_navigation(action.clone()));
+            assert_eq!(context.ui.peek().selected_node.as_deref(), Some("current"));
+            assert!(resumed.peek().is_empty());
+            context.keep_editing();
+            assert!(*dirty.peek());
+            assert!(state.peek().deferred.is_none());
+            assert!(!context.request_navigation(action.clone()));
+            context.discard_section("personal".into());
+            assert_eq!(&*resumed.peek(), &[action]);
+            assert_eq!(context.ui.peek().selected_node.as_deref(), Some("current"));
             rsx! {}
         }
         VirtualDom::new(root).rebuild_in_place();

@@ -8,7 +8,6 @@ module.exports.runNavigationParity = async ({page, api, check, until, agent:prev
   const rows = () => api('GET',`agents/${agent.id}/history?limit=100&order=asc`);
   const composer = () => page.locator('.cv-composer-text');
   const transcript = () => page.locator('.cv-transcript');
-  const header = () => page.locator('.ui-shell-header');
   const originalDraft = await composer().inputValue();
   let startDraft = '';
   const reading = () => transcript().evaluate(element => {
@@ -19,7 +18,7 @@ module.exports.runNavigationParity = async ({page, api, check, until, agent:prev
   });
   const select = async () => {
     await page.locator('.ui-shell-agent-row').filter({hasText:agent.title}).first().click();
-    await until(() => header().innerText(), text => text.includes(agent.title), 'actual conversation selected');
+    await until(() => transcript().getAttribute('id'), id=>id===`production-history-${agent.id}`, 'actual conversation selected');
   };
   let mutationCount = 0;
   const track = request => {
@@ -48,7 +47,7 @@ module.exports.runNavigationParity = async ({page, api, check, until, agent:prev
       await until(() => composer().inputValue(), text => text === 'Unsent navigation conversation draft.', 'Forward restores agent draft');
       assert.equal(mutationCount,mark,'routing has zero creation/message POSTs');
       await page.reload();
-      await until(() => header().innerText(), text => text.includes(agent.title), 'canonical URL restores after compiled App reload');
+      await until(() => transcript().getAttribute('id'), id=>id===`production-history-${agent.id}`, 'canonical URL restores after compiled App reload');
       assert.equal(await composer().inputValue(), 'Unsent navigation conversation draft.');
     });
     await check('dirty Back Keep retry Discard Forward preserves both browser entries and drafts under rapid input', async () => {

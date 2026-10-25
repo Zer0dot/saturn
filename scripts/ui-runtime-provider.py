@@ -137,7 +137,7 @@ class Provider(BaseHTTPRequestHandler):
                                  'finish_reason': None}]}
                 self.wfile.write(('data: ' + json.dumps(frame) + '\n\n').encode())
                 self.wfile.flush()
-                if body != 'UI lifecycle sidebar fade history.':
+                if body != 'UI lifecycle sidebar fade history.' and not body.startswith('UI lifecycle restoration older Ask '):
                     time.sleep(0.15)
             self.wfile.write(('data: ' + json.dumps({'id': 'lifecycle-reply',
                 'object': 'chat.completion.chunk', 'created': 0, 'model': model,

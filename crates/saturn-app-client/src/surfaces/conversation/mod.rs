@@ -7,7 +7,7 @@ mod sizing;
 mod views;
 
 pub use model::*;
-pub use views::{ActivityView, AttachmentPreview, Composer, Conversation, RequestView};
+pub use views::{ActivityView, AttachmentPreview, Composer, Conversation, InlineAsk, RequestView};
 
 #[cfg(feature = "ui-gallery")]
 pub mod preview;
