@@ -9,3 +9,5 @@ pub use editor::{EditorState, StagedTextEditor};
 
 #[cfg(test)]
 mod tests;
+
+pub mod file_markers;

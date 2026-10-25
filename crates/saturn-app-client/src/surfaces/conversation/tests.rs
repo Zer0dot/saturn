@@ -21,6 +21,8 @@ fn message(sender: &str) -> HumanMessage {
 
 fn conversation() -> ConversationDisplay {
     ConversationDisplay {
+        older_cursor: None,
+        working: false,
         id: "history-test".into(),
         agent_name: "Atlas".into(),
         viewer_id: "viewer".into(),
@@ -930,4 +932,114 @@ fn composer_height_has_a_keyboard_handle_and_explicit_return_to_autogrow() {
     assert!(html.contains("aria-label=\"Composer height\""));
     assert!(html.contains("Arrow Up/Down"));
     assert!(html.contains(">Auto size<"));
+}
+
+#[test]
+fn working_is_a_bottom_status_before_any_token_or_tool_text() {
+    let html = render(|| {
+        let mut display = conversation();
+        display.working = true;
+        rsx! { Conversation { display, on_intent: |_| {} } }
+    });
+    assert!(html.contains("class=\"cv-working\""));
+    assert!(html.contains("Working…"));
+    assert!(html.find("cv-transcript-content").unwrap() < html.find("cv-working").unwrap());
+}
+
+#[test]
+fn fork_icon_and_text_share_the_message_action_row_even_without_copy_capability() {
+    let html = render(|| {
+        let mut display = conversation();
+        display.entries = vec![
+            TranscriptEntry::Human(message("other")),
+            TranscriptEntry::Assistant {
+                id: "reply".into(),
+                text: "Markdown **still bold**".into(),
+                streaming: false,
+                attachments: vec![],
+            },
+        ];
+        rsx! { Conversation { display, can_fork: true, on_intent: |_| {} } }
+    });
+    assert_eq!(html.matches("class=\"cv-fork-button\"").count(), 2);
+    assert_eq!(html.matches("class=\"cv-message-actions\"").count(), 2);
+    assert_eq!(html.matches("Fork From").count(), 2);
+    assert!(html.contains("<svg"));
+    assert!(
+        html.contains("<strong") && html.contains("still bold"),
+        "{html}"
+    );
+}
+
+#[test]
+fn composer_resize_handle_has_no_visible_extend_glyph_but_retains_keyboard_label() {
+    let html = render(
+        || rsx! { Composer { display: composer(), on_intent: |_| {}, on_attachments: |_| {} } },
+    );
+    assert!(html.contains("aria-label=\"Composer height\""));
+    assert!(!html.contains('⠿'));
+    assert!(html.contains("Arrow Up/Down"));
+}
+
+#[test]
+fn attachment_substitution_preserves_markdown_structure_and_literal_contexts() {
+    let html = render(|| {
+        let mut display = conversation();
+        display.entries.push(TranscriptEntry::Assistant {
+            id: "formatting".into(), streaming: false,
+            text: "`[attachment:99]`\n\n```text\n[File: photo.png (image/png)]\n```\n\n**Before [attachment:1] after**\n\n- item [File: photo.png (image/png)] end\n\n| Column |\n| --- |\n| cell [attachment:1] end |\n\n[[attachment:1]](https://example.com)\n\n[unsafe](javascript:alert(1)) <b>[attachment:1]</b>".into(),
+            attachments: vec![AttachmentDisplay { id: "file:photo.png".into(), name: "photo.png".into(), detail: "image/png".into(), state: AttachmentState::Ready, image_src: Some("/api/v1/files/photo.png".into()) }],
+        });
+        rsx! { Conversation { display, on_intent: |_| {} } }
+    });
+    assert!(html.contains("[attachment:99]</code>"), "{html}");
+    assert!(html.contains("[File: photo.png (image/png)]"));
+    let strong = html
+        .split("<strong")
+        .nth(1)
+        .unwrap()
+        .split("</strong>")
+        .next()
+        .unwrap();
+    assert!(
+        strong.contains("Before")
+            && strong.contains("cv-sent-attachment")
+            && strong.contains("after"),
+        "{html}"
+    );
+    let item = html
+        .split("<li")
+        .nth(1)
+        .unwrap()
+        .split("</li>")
+        .next()
+        .unwrap();
+    assert!(item.contains("cv-sent-attachment") && item.contains("item") && item.contains("end"));
+    let cell = html
+        .split("<td")
+        .nth(1)
+        .unwrap()
+        .split("</td>")
+        .next()
+        .unwrap();
+    assert!(cell.contains("cv-sent-attachment"));
+    let link = html
+        .split("<a ")
+        .nth(1)
+        .unwrap()
+        .split("</a>")
+        .next()
+        .unwrap();
+    assert!(
+        link.contains("https://example.com")
+            && link.contains("attachment:1")
+            && !link.contains("cv-attachment")
+    );
+    assert_eq!(
+        html.matches("cv-attachment cv-sent-attachment").count(),
+        4,
+        "no trailing duplicate: {html}"
+    );
+    assert!(!html.contains("href=\"javascript:") && !html.contains("<b>"));
+    assert!(!html.contains("<div class=\"cv-attachment"));
 }

@@ -54,6 +54,12 @@ pub fn Conversation(
         },
     ));
     let scroll = use_hook(super::scroll::ScrollController::default);
+    let older = use_hook(|| {
+        std::rc::Rc::new(std::cell::RefCell::new(
+            super::scroll::OlderLoader::default(),
+        ))
+    });
+    let effect_older = older.clone();
     let effect_scroll = scroll.clone();
     use_effect(use_reactive((&display,), move |(display,)| {
         if !matches!(display.history, HistoryState::Ready { .. }) {
@@ -62,15 +68,38 @@ pub fn Conversation(
         let following = matches!(display.scroll, ScrollState::Following);
         if let Some(following) = effect_scroll.apply(&display.id, following) {
             on_intent.call(ConversationIntent::ReadingPositionChanged {
-                conversation_id: display.id,
+                conversation_id: display.id.clone(),
                 following,
             });
+        }
+        let ready = matches!(
+            display.history,
+            HistoryState::Ready {
+                has_older: true,
+                loading_older: false
+            }
+        );
+        if effect_older.borrow_mut().admit(
+            &display.id,
+            display.older_cursor.as_ref(),
+            ready,
+            effect_scroll.near_start(&display.id),
+        ) {
+            on_intent.call(ConversationIntent::LoadOlder);
         }
     }));
     let scroll_id = display.id.clone();
     let jump_id = display.id.clone();
     let following = matches!(display.scroll, ScrollState::Following);
     let user_scroll = scroll.clone();
+    let auto_older_ready = matches!(
+        display.history,
+        HistoryState::Ready {
+            has_older: true,
+            loading_older: false
+        }
+    );
+    let auto_older_cursor = display.older_cursor.clone();
     let reading_ready = matches!(display.history, HistoryState::Ready { .. });
     let latest_assistant = display.entries.iter().rev().find_map(|entry| match entry {
         TranscriptEntry::Assistant {
@@ -87,15 +116,20 @@ pub fn Conversation(
             if display.reconnecting {
                 div { class: "cv-connection", role: "status", "Reconnecting…" }
             }
+            div { class: "cv-scrollport",
             div { class: "cv-transcript", id: display.id.clone(), tabindex: "0", aria_label: "Message history",
                 onscroll: move |_| {
                     if !reading_ready { return; }
+                    if older.borrow_mut().admit(&scroll_id, auto_older_cursor.as_ref(), auto_older_ready, user_scroll.near_start(&scroll_id)) {
+                        on_intent.call(ConversationIntent::LoadOlder);
+                    }
                     if let Some(at_bottom) = user_scroll.scrolled(&scroll_id) {
                         if at_bottom != following {
                             on_intent.call(ConversationIntent::ReadingPositionChanged { conversation_id: scroll_id.clone(), following: at_bottom });
                         }
                     }
                 },
+                div { class: "cv-transcript-content",
                 match &display.history {
                     HistoryState::Loading => rsx! { p { role: "status", class: "cv-muted", "Loading conversation…" } },
                     HistoryState::Failed(error) => rsx! {
@@ -103,7 +137,7 @@ pub fn Conversation(
                         ActionButton { label: "Try loading again", onclick: move |_| on_intent.call(ConversationIntent::RetryHistory) }
                     },
                     HistoryState::Ready { has_older: true, loading_older } => rsx! {
-                        div { class: "cv-older",
+                        div { class: "cv-older cv-history-start",
                             ActionButton { label: if *loading_older { "Loading older…" } else { "Load older messages" }, busy: *loading_older,
                                 onclick: move |_| on_intent.call(ConversationIntent::LoadOlder) }
                         }
@@ -119,14 +153,14 @@ pub fn Conversation(
                             TranscriptEntry::Human(message) => rsx! {
                                 HumanMessageView { message: message.clone(), viewer_id: display.viewer_id.clone(), mode: EditMode::RewindRerun, on_intent,
                                     copy_request: Some(MessageCopyRequest { conversation_id: display.id.clone(), message_id: message.id.clone(), text: message.text.clone() }),
-                                    copy_feedback: copy_feedback.clone(), on_copy,
+                                    copy_feedback: copy_feedback.clone(), on_copy, fork: can_fork,
                                 }
                             },
                             TranscriptEntry::Assistant { id, text, streaming, attachments } => rsx! {
                                 AssistantMessageView { text: text.clone(), agent_name: display.agent_name.clone(), streaming: *streaming, latest: latest_assistant.as_ref() == Some(id),
                                     copy_request: MessageCopyRequest { conversation_id: display.id.clone(), message_id: id.clone(), text: text.clone() },
                                     copy_feedback: copy_feedback.clone(), on_copy,
-                                    attachments: attachments.clone(), on_intent,
+                                    attachments: attachments.clone(), on_intent, fork: can_fork,
                                 }
                             },
                             TranscriptEntry::Activity(block) => rsx! { ActivityView { block: block.clone(), on_intent: Some(on_intent) } },
@@ -140,13 +174,11 @@ pub fn Conversation(
                                 } }
                             },
                         }
-                        if can_fork && matches!(entry, TranscriptEntry::Human(_) | TranscriptEntry::Assistant { streaming: false, .. }) {
-                            ActionButton { label: "Fork from here", onclick: {
-                                let id = entry.id().to_owned();
-                                move |_| on_intent.call(ConversationIntent::ForkFrom(id.clone()))
-                            } }
-                        }
                     }
+                }
+                if display.working {
+                    div { class: "cv-working", role: "status", aria_live: "polite", "Working…" }
+                }
                 }
             }
             if let ScrollState::Reading { unseen } = display.scroll {
@@ -157,6 +189,7 @@ pub fn Conversation(
                             on_intent.call(ConversationIntent::JumpLatest);
                         } }
                 }
+            }
             }
             div { class: "cv-sr-only cv-queue-status", role: "status", aria_live: "polite", aria_atomic: "true", "{queue_notice}" }
             if !display.queue.is_empty() {
@@ -207,6 +240,7 @@ fn HumanMessageView(
     #[props(default)] copy_request: Option<MessageCopyRequest>,
     #[props(default)] copy_feedback: Option<MessageCopyFeedback>,
     #[props(default)] on_copy: Option<EventHandler<MessageCopyRequest>>,
+    #[props(default)] fork: bool,
 ) -> Element {
     let editable = message.editable_by(&viewer_id);
     let mut restore_focus = use_signal(|| false);
@@ -264,10 +298,7 @@ fn HumanMessageView(
                 }
             } else {
                 div { class: "cv-human-bubble",
-                    div { class: "cv-prose cv-markdown", {render_markdown(&message.text)} }
-                    for attachment in &message.attachments {
-                        SentAttachment { attachment: attachment.clone(), on_intent }
-                    }
+                    MessageBody { text: message.text.clone(), attachments: message.attachments.clone(), on_intent }
                 }
                 if editable {
                     div { class: if mode == EditMode::Queued { "cv-queued-edit" } else { "cv-message-actions" },
@@ -293,10 +324,16 @@ fn HumanMessageView(
                             }
                         }
                     }
+                    if fork { ForkButton { id: message.id.clone(), on_intent } }
                     }
-                } else if mode == EditMode::RewindRerun && !message.text.is_empty() {
-                    if let (Some(request), Some(on_copy)) = (copy_request.clone(), on_copy) {
-                        div { class: "cv-message-actions", MessageCopyButton { request, feedback: copy_feedback, on_copy } }
+                } else if mode == EditMode::RewindRerun {
+                    div { class: "cv-message-actions",
+                        if !message.text.is_empty() {
+                            if let (Some(request), Some(on_copy)) = (copy_request.clone(), on_copy) {
+                                MessageCopyButton { request, feedback: copy_feedback, on_copy }
+                            }
+                        }
+                        if fork { ForkButton { id: message.id.clone(), on_intent } }
                     }
                 }
             }
@@ -315,21 +352,38 @@ fn AssistantMessageView(
     on_copy: Option<EventHandler<MessageCopyRequest>>,
     attachments: Vec<AttachmentDisplay>,
     on_intent: EventHandler<ConversationIntent>,
+    fork: bool,
 ) -> Element {
     rsx! {
         article { class: if latest { "cv-assistant cv-latest-assistant" } else { "cv-assistant" }, aria_label: agent_name,
-            div { class: "cv-prose cv-markdown", {render_markdown(&text)} }
-            for attachment in attachments {
-                SentAttachment { attachment, on_intent }
-            }
+            MessageBody { text: text.clone(), attachments, on_intent }
             if streaming { span { class: "cv-streaming", role: "status", "Writing…" } }
-            else if !text.is_empty() {
-                if let Some(on_copy) = on_copy {
-                    div { class: "cv-message-actions",
-                        MessageCopyButton { request: copy_request, feedback: copy_feedback, on_copy }
+            else {
+                div { class: "cv-message-actions",
+                    if !text.is_empty() {
+                        if let Some(on_copy) = on_copy {
+                            MessageCopyButton { request: copy_request.clone(), feedback: copy_feedback, on_copy }
+                        }
                     }
+                    if fork { ForkButton { id: copy_request.message_id, on_intent } }
                 }
             }
+        }
+    }
+}
+
+#[component]
+fn ForkButton(id: String, on_intent: EventHandler<ConversationIntent>) -> Element {
+    rsx! {
+        button { r#type: "button", class: "cv-fork-button", aria_label: "Fork from here", title: "Fork from here",
+            onclick: move |_| on_intent.call(ConversationIntent::ForkFrom(id.clone())),
+            svg { view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "2", stroke_linecap: "round", stroke_linejoin: "round", "aria-hidden": "true",
+                line { x1: "6", y1: "3", x2: "6", y2: "15" }
+                circle { cx: "18", cy: "6", r: "3" }
+                circle { cx: "6", cy: "18", r: "3" }
+                path { d: "M18 9a9 9 0 0 1-9 9" }
+            }
+            "Fork From"
         }
     }
 }
@@ -365,6 +419,38 @@ fn MessageCopyButton(
 }
 
 #[component]
+fn MessageBody(
+    text: String,
+    attachments: Vec<AttachmentDisplay>,
+    on_intent: EventHandler<ConversationIntent>,
+) -> Element {
+    let used = std::cell::RefCell::new(std::collections::HashSet::new());
+    let rendered = crate::ui::markdown::render_markdown_with_text(&text, &|text| {
+        let parts = super::content::parts(text, &attachments, &mut used.borrow_mut());
+        rsx! {
+            for part in parts {
+                match part {
+                    super::content::Part::Text(text) => rsx! { "{text}" },
+                    super::content::Part::File(attachment) => rsx! { SentAttachment { attachment, on_intent } },
+                }
+            }
+        }
+    });
+    let trailing = attachments
+        .into_iter()
+        .filter(|file| !used.borrow().contains(&file.id))
+        .collect::<Vec<_>>();
+    rsx! {
+        div { class: "cv-prose cv-markdown",
+            {rendered}
+            for attachment in trailing {
+                SentAttachment { attachment, on_intent }
+            }
+        }
+    }
+}
+
+#[component]
 fn SentAttachment(
     attachment: AttachmentDisplay,
     on_intent: EventHandler<ConversationIntent>,
@@ -374,7 +460,7 @@ fn SentAttachment(
     let unavailable = attachment.state == AttachmentState::Unavailable
         || failed_src().is_some_and(|src| attachment.image_src.as_ref() == Some(&src));
     rsx! {
-        div { class: "cv-attachment",
+        span { class: "cv-attachment cv-sent-attachment",
             if unavailable {
                 span { "{attachment.name}" }
                 span { class: "cv-muted", "Unavailable" }
@@ -451,7 +537,6 @@ pub fn Composer(
                 onmousedown: move |event| { event.prevent_default(); sizing.start(event.client_coordinates().y); },
                 onkeydown: move |event| if keyboard_sizing.keyboard(&event.key()) { event.prevent_default(); event.stop_propagation(); },
                 ondoubleclick: move |_| if !locked { on_intent.call(ComposerIntent::SetHeight(None)); },
-                "⠿"
             }
             if display.manual_height.is_some() {
                 button { r#type: "button", class: "cv-auto-size", disabled: locked, onclick: move |_| on_intent.call(ComposerIntent::SetHeight(None)), "Auto size" }

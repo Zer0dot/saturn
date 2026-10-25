@@ -388,6 +388,7 @@ pub(super) fn use_conversation(
         .map(|id| asks.entries(id))
         .unwrap_or_default();
     let mut conversation = history::display(&history, streaming, visible_stream(), ask_entries);
+    conversation.working = agent_working;
     if let Some(id) = &selected {
         conversation.entries.extend(answers.entries(id));
     }
@@ -486,6 +487,16 @@ fn find_attachment(history: &history::History, id: &str) -> Option<AttachmentDis
         .iter()
         .find(|file| file.filename == path)
         .map(|file| projection::uploaded_attachment(&file.filename, &file.mime_type))
+        .or_else(|| {
+            history
+                .view
+                .peek()
+                .inbox
+                .iter()
+                .flat_map(|message| &message.attachments)
+                .find(|attachment| attachment.as_str() == path)
+                .map(|path| projection::uploaded_attachment(path, ""))
+        })
 }
 fn open_file(path: &str) {
     #[cfg(target_arch = "wasm32")]

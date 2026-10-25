@@ -2,6 +2,8 @@ use dioxus::prelude::*;
 
 #[derive(Clone, PartialEq)]
 pub struct ConversationDisplay {
+    pub older_cursor: Option<OlderCursor>,
+    pub working: bool,
     pub id: String,
     pub agent_name: String,
     pub viewer_id: String,
@@ -10,6 +12,15 @@ pub struct ConversationDisplay {
     pub history: HistoryState,
     pub reconnecting: bool,
     pub scroll: ScrollState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OlderCursor {
+    pub session: u64,
+    pub revision: u64,
+    pub generation: u64,
+    pub before_seq: Option<i64>,
+    pub offset: u32,
 }
 
 #[derive(Clone, PartialEq)]

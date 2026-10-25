@@ -153,6 +153,8 @@ impl ConversationFixture {
         ];
         let mut fixture = Self {
             conversation: ConversationDisplay {
+                older_cursor: None,
+                working: false,
                 id: "conversation-fixture-history".into(),
                 agent_name: "Atlas".into(),
                 viewer_id: "viewer".into(),

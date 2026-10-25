@@ -18,13 +18,21 @@ def seed(db_path):
         db.execute('BEGIN IMMEDIATE')
         agents = {row[0] for row in db.execute('SELECT id FROM agents')}
         integrations = {row[0] for row in db.execute('SELECT id FROM integrations')}
-        expected_agents = {'ui-fixture-active', 'ui-fixture-terminated'}
+        sidebar = {'ui-sidebar-parent'} | {f'ui-sidebar-{kind}-{index}' for kind in ['child', 'root'] for index in range(18)}
+        expected_agents = {'ui-fixture-active', 'ui-fixture-terminated'} | sidebar
         expected_integrations = {f'ui-{kind}-fixture' for kind in ['http', 'mcp', 'schedule', 'watcher', 'webhook', 'orphan']}
         assert agents <= expected_agents and integrations <= expected_integrations, 'not an empty/fixture-only disposable DB'
         assert db.execute('SELECT count(*) FROM messages').fetchone()[0] == 0, 'browser/dispatcher work already started'
         now = int(time.time())
         for agent, title, status in [('ui-fixture-active', 'UI fixture agent', 'idle'), ('ui-fixture-terminated', 'UI terminated fixture agent', 'terminated')]:
             db.execute('INSERT OR IGNORE INTO agents(id,title,status,last_activity,created_at) VALUES(?,?,?,?,?)', (agent, title, status, now, now))
+        db.execute('INSERT OR IGNORE INTO agents(id,title,status,model,last_activity,created_at) VALUES(?,?,?,?,?,?)',
+                   ('ui-sidebar-parent', '00 Sidebar parent', 'idle', 'mock', now, now))
+        for index in range(18):
+            for kind, title, parent in [('child', f'Sidebar child {index:02}', 'ui-sidebar-parent'),
+                                        ('root', f'ZZ Sidebar root {index:02}', None)]:
+                db.execute('INSERT OR IGNORE INTO agents(id,title,status,model,parent_id,last_activity,created_at) VALUES(?,?,?,?,?,?,?)',
+                           (f'ui-sidebar-{kind}-{index}', title, 'idle', 'mock', parent, now, now))
         http = {'url':'http://127.0.0.1:8080/health', 'method':'GET', 'headers':{}, 'body_schema':{}, 'auth_kind':'none', 'credential_status':'n_a', 'tool_name':'ui_fixture_http', 'tool_description':'Read a harmless fixture', 'response_mode':'inline', 'max_response_bytes':2097152}
         configs = {
             'http':http,
@@ -44,7 +52,7 @@ def seed(db_path):
                 for target in targets:
                     db.execute('INSERT OR IGNORE INTO agent_integrations(id,agent_id,integration_id,created_at) VALUES(?,?,?,?)', (f'{identifier}-{target}', target, identifier, now))
         db.commit()
-    print(json.dumps({'configuration_fixture_ids':sorted(expected_integrations), 'active_agent':'ui-fixture-active', 'terminated_agent':'ui-fixture-terminated', 'all_triggers_disabled':True}))
+    print(json.dumps({'configuration_fixture_ids':sorted(expected_integrations), 'active_agent':'ui-fixture-active', 'terminated_agent':'ui-fixture-terminated', 'all_triggers_disabled':True, 'sidebar_agents':sorted(sidebar)}))
 
 
 if __name__ == '__main__':

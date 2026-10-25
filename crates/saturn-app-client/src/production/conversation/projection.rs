@@ -376,6 +376,23 @@ fn tool_events(
 }
 
 pub(super) fn uploaded_attachment(path: &str, mime: &str) -> AttachmentDisplay {
+    let mime = if mime.is_empty() {
+        match path
+            .rsplit('.')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            _ => "",
+        }
+    } else {
+        mime
+    };
     AttachmentDisplay {
         id: format!("file:{path}"),
         name: path.rsplit('/').next().unwrap_or(path).to_owned(),

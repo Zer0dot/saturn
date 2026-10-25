@@ -28,6 +28,16 @@ class ToolWireTest(unittest.TestCase):
         self.assertEqual(frames[0]['choices'][0]['delta']['tool_calls'][0]['function']['name'], 'bash')
         self.assertEqual(frames[-1]['choices'][0]['delta'], {})
 
+    def test_file_output_uses_canonical_identity_not_transport_instructions(self):
+        fallback = ("[File: image.png (image/png) at /data/uploads/image.png — native route instruction]"
+                    " middle [File: report.pdf (application/pdf) at /data/uploads/report.pdf — "
+                    "extract with `pdftotext '/data/uploads/report.pdf' -`]")
+        self.assertEqual(provider.canonical_file_markers(fallback),
+                         ['[File: image.png (image/png)]', '[File: report.pdf (application/pdf)]'])
+        self.assertEqual(provider.canonical_file_markers('[File: image.png (image/png)]'),
+                         ['[File: image.png (image/png)]'])
+        self.assertEqual(provider.canonical_file_markers('[attachment:99] [File: malformed]'), [])
+
 
 if __name__ == '__main__':
     unittest.main()

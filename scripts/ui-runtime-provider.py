@@ -9,6 +9,7 @@ import time
 
 def fixture_tool(body, messages):
     fixtures = {
+        'UI lifecycle dogfood tool-only.': ('dogfood-tool', 'bash', {'command': "sleep 1; printf 'synthetic tool-only work'"}),
         'UI lifecycle ordinary callback.': ('lifecycle-callback', 'ask_user', {
             'questions': [{'question': 'Choose a color', 'options': ['Amber', 'Blue']},
                           {'question': 'Add a note'}], 'target_user': 'UI lifecycle tester'}),
@@ -41,6 +42,11 @@ def fixture_tool(body, messages):
         return None
     return {'id': call_id, 'type': 'function',
             'function': {'name': name, 'arguments': json.dumps(arguments)}}
+
+
+def canonical_file_markers(text):
+    return [f'[File: {name} ({mime})]' for name, mime in
+            re.findall(r'\[File: ([^\]\n]+?) \(([^()\]\n]+)\)', text)]
 
 
 def tool_frames(tool, model):
@@ -83,13 +89,16 @@ class Provider(BaseHTTPRequestHandler):
             return
         tool = fixture_tool(body, messages)
         text = 'Runtime reply retained for: ' + body
-        if body == 'UI lifecycle long reading transcript.':
+        if body in ['UI lifecycle long reading transcript.', 'UI lifecycle sidebar fade history.']:
             text += '\n\n' + '\n\n'.join(
                 f'### Section-{index:02d}\n\nReading-paragraph-{index:02d}-' + 'durable-reading-' * 8
                 for index in range(40))
             text += '\n\n|Name|Value|\n|---|---|\n|Synthetic|Present|\n\n```text\nsynthetic-code-copy\n```'
         if body == 'UI lifecycle artifact markers.':
             text += '\n' + '\n'.join(re.findall(r'\[File: [^\]\n]+\]', str(latest)))
+        if body == 'UI lifecycle dogfood inline files.':
+            markers = canonical_file_markers(str(latest))
+            text += '\nBefore ' + ' middle '.join(markers) + ' after'
         model = request.get('model', 'mock')
         if not request.get('stream'):
             response = json.dumps({'id': 'lifecycle-reply', 'object': 'chat.completion',
@@ -108,6 +117,8 @@ class Provider(BaseHTTPRequestHandler):
         self.send_header('Cache-Control', 'no-cache')
         self.end_headers()
         try:
+            if body in ['UI lifecycle dogfood working delay.', 'UI lifecycle sidebar fade history.']:
+                time.sleep(2)
             if tool:
                 if body.startswith('UI lifecycle queued pair:'):
                     time.sleep(2)
@@ -126,7 +137,8 @@ class Provider(BaseHTTPRequestHandler):
                                  'finish_reason': None}]}
                 self.wfile.write(('data: ' + json.dumps(frame) + '\n\n').encode())
                 self.wfile.flush()
-                time.sleep(0.15)
+                if body != 'UI lifecycle sidebar fade history.':
+                    time.sleep(0.15)
             self.wfile.write(('data: ' + json.dumps({'id': 'lifecycle-reply',
                 'object': 'chat.completion.chunk', 'created': 0, 'model': model,
                 'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}]})

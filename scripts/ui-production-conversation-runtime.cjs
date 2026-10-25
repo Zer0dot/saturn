@@ -22,7 +22,10 @@ module.exports.runConversationParity = async ({page, context, api, check, until,
     await page.getByRole('button',{name:'Files',exact:true}).click();
     await file.getByRole('button',{name:'Go to message',exact:true}).click();
     await dialog.waitFor({state:'detached'});
-    await until(() => page.evaluate(() => document.activeElement?.closest('[data-entry-id]')?.innerText || ''), text => text.includes('[File:'), 'file origin focused');
+    await until(() => page.evaluate(name => {
+      const entry=document.activeElement?.closest('[data-entry-id]');
+      return !!entry && [...entry.querySelectorAll('.cv-attachment img')].some(image=>image.alt===name);
+    },uploaded.path.split('/').pop()),Boolean,'actual file origin focused by canonical filename');
     } finally {
       for (const id of ['production-file-preview', 'production-files']) {
         const dialog = page.locator('#' + id);

@@ -30,6 +30,7 @@ pub enum MdNode {
 
 pub enum MdInline {
     Text(String),
+    Literal(String),
     Code(String),
     Strong(Vec<MdInline>),
     Emphasis(Vec<MdInline>),
@@ -277,7 +278,7 @@ impl TreeBuilder {
         if is_break_tag(text.trim()) {
             self.push_inline(MdInline::HardBreak);
         } else {
-            self.push_inline(MdInline::Text(text));
+            self.push_inline(MdInline::Literal(text));
         }
     }
 
@@ -426,7 +427,12 @@ fn parse_markdown_cached(input: &str) -> Rc<Vec<MdNode>> {
 /// Render a markdown string as Dioxus RSX elements.
 pub fn render_markdown(input: &str) -> Element {
     let nodes = parse_markdown_cached(input);
-    render_blocks(&nodes)
+    render_blocks(&nodes, None)
+}
+
+pub fn render_markdown_with_text(input: &str, text: &dyn Fn(&str) -> Element) -> Element {
+    let nodes = parse_markdown_cached(input);
+    render_blocks(&nodes, Some(text))
 }
 
 /// Flatten markdown to plain text for chrome that can't host elements
@@ -475,7 +481,7 @@ fn push_block_plain(node: &MdNode, out: &mut String) {
 fn push_inlines_plain(inlines: &[MdInline], out: &mut String) {
     for inline in inlines {
         match inline {
-            MdInline::Text(t) => out.push_str(t),
+            MdInline::Text(t) | MdInline::Literal(t) => out.push_str(t),
             MdInline::Code(c) => out.push_str(c),
             MdInline::Strong(children)
             | MdInline::Emphasis(children)
@@ -511,19 +517,19 @@ fn is_break_tag(tag: &str) -> bool {
     matches!(squeezed.to_ascii_lowercase().as_str(), "<br>" | "<br/>")
 }
 
-fn render_blocks(nodes: &[MdNode]) -> Element {
+fn render_blocks(nodes: &[MdNode], text: Option<&dyn Fn(&str) -> Element>) -> Element {
     rsx! {
         for (i, node) in nodes.iter().enumerate() {
-            {render_block(node, i)}
+            {render_block(node, i, text)}
         }
     }
 }
 
-fn render_block(node: &MdNode, key: usize) -> Element {
+fn render_block(node: &MdNode, key: usize, text: Option<&dyn Fn(&str) -> Element>) -> Element {
     match node {
         MdNode::Paragraph(inlines) => rsx! {
             p { key: "{key}", class: "mb-2 leading-relaxed",
-                {render_inlines(inlines)}
+                {render_inlines(inlines, text)}
             }
         },
         MdNode::HtmlBlock(source) => rsx! {
@@ -540,7 +546,7 @@ fn render_block(node: &MdNode, key: usize) -> Element {
             };
             rsx! {
                 div { key: "{key}", class: "{class}",
-                    {render_inlines(inlines)}
+                    {render_inlines(inlines, text)}
                 }
             }
         }
@@ -549,7 +555,7 @@ fn render_block(node: &MdNode, key: usize) -> Element {
         },
         MdNode::BlockQuote(children) => rsx! {
             div { key: "{key}", class: "mb-2 pl-3 border-l-2 border-gray-600 text-gray-400 italic",
-                {render_blocks(children)}
+                {render_blocks(children, text)}
             }
         },
         MdNode::List(ordered, items) => {
@@ -558,7 +564,7 @@ fn render_block(node: &MdNode, key: usize) -> Element {
                     ol { key: "{key}", class: "mb-2 pl-4 list-decimal space-y-0.5",
                         for (j, item_blocks) in items.iter().enumerate() {
                             li { key: "{j}", class: "text-gray-300",
-                                {render_blocks(item_blocks)}
+                                {render_blocks(item_blocks, text)}
                             }
                         }
                     }
@@ -568,7 +574,7 @@ fn render_block(node: &MdNode, key: usize) -> Element {
                     ul { key: "{key}", class: "mb-2 pl-4 list-disc space-y-0.5",
                         for (j, item_blocks) in items.iter().enumerate() {
                             li { key: "{j}", class: "text-gray-300",
-                                {render_blocks(item_blocks)}
+                                {render_blocks(item_blocks, text)}
                             }
                         }
                     }
@@ -606,7 +612,7 @@ fn render_block(node: &MdNode, key: usize) -> Element {
                                     th {
                                         key: "{j}",
                                         class: "px-2 py-1 border border-gray-700 font-semibold text-gray-200 {align_class}",
-                                        {render_inlines(cell)}
+                                        {render_inlines(cell, text)}
                                     }
                                 }
                             }
@@ -618,7 +624,7 @@ fn render_block(node: &MdNode, key: usize) -> Element {
                                         td {
                                             key: "{ci}",
                                             class: "px-2 py-1 border border-gray-700 text-gray-300 {align_class}",
-                                            {render_inlines(cell)}
+                                            {render_inlines(cell, text)}
                                         }
                                     }
                                 }
@@ -639,17 +645,37 @@ fn alignment_class(alignment: Option<Alignment>) -> &'static str {
     }
 }
 
-fn render_inlines(inlines: &[MdInline]) -> Element {
+fn render_inlines(inlines: &[MdInline], text: Option<&dyn Fn(&str) -> Element>) -> Element {
+    if let Some(text) = text {
+        let mut rendered = Vec::new();
+        let mut index = 0;
+        while index < inlines.len() {
+            let key = index;
+            if let MdInline::Text(value) = &inlines[index] {
+                let mut joined = value.clone();
+                index += 1;
+                while let Some(MdInline::Text(value)) = inlines.get(index) {
+                    joined.push_str(value);
+                    index += 1;
+                }
+                rendered.push(rsx! { span { key: "{key}", {text(&joined)} } });
+            } else {
+                rendered.push(render_inline(&inlines[index], key, Some(text)));
+                index += 1;
+            }
+        }
+        return rsx! { for node in rendered { {node} } };
+    }
     rsx! {
         for (i, inline) in inlines.iter().enumerate() {
-            {render_inline(inline, i)}
+            {render_inline(inline, i, None)}
         }
     }
 }
 
-fn render_inline(inline: &MdInline, key: usize) -> Element {
+fn render_inline(inline: &MdInline, key: usize, text: Option<&dyn Fn(&str) -> Element>) -> Element {
     match inline {
-        MdInline::Text(t) => rsx! { span { key: "{key}", "{t}" } },
+        MdInline::Text(t) | MdInline::Literal(t) => rsx! { span { key: "{key}", "{t}" } },
         MdInline::Code(c) => rsx! {
             code { key: "{key}", class: "px-1 py-0.5 rounded bg-gray-700 text-pink-300 font-mono text-[0.85em]",
                 "{c}"
@@ -657,12 +683,12 @@ fn render_inline(inline: &MdInline, key: usize) -> Element {
         },
         MdInline::Strong(children) => rsx! {
             strong { key: "{key}", class: "font-bold text-gray-100",
-                {render_inlines(children)}
+                {render_inlines(children, text)}
             }
         },
         MdInline::Emphasis(children) => rsx! {
             em { key: "{key}", class: "italic text-gray-200",
-                {render_inlines(children)}
+                {render_inlines(children, text)}
             }
         },
         MdInline::Link(url, children) => {
@@ -670,7 +696,7 @@ fn render_inline(inline: &MdInline, key: usize) -> Element {
             // renders as inert text so no click can execute in our origin.
             if !is_safe_href(url) {
                 return rsx! {
-                    span { key: "{key}", {render_inlines(children)} }
+                    span { key: "{key}", {render_inlines(children, None)} }
                 };
             }
             let href = url.clone();
@@ -681,7 +707,7 @@ fn render_inline(inline: &MdInline, key: usize) -> Element {
                     href: "{href}",
                     target: "_blank",
                     rel: "noopener noreferrer",
-                    {render_inlines(children)}
+                    {render_inlines(children, None)}
                 }
             }
         }

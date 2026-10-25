@@ -1,10 +1,12 @@
 .saturn-ui .ui-conversation { color: var(--ui-text); min-width: 0; font: calc(13px * var(--cv-scale, 1))/1.45 var(--ui-font); }
-.saturn-ui .ui-conversation .cv-transcript { max-height: 62dvh; overflow: auto; scrollbar-width: thin; scrollbar-color: var(--ui-border) transparent; padding: 16px 0 36px; overflow-anchor: none; }
+.saturn-ui .ui-conversation .cv-transcript { max-height: 62dvh; overflow: auto; scrollbar-width: thin; scrollbar-color: var(--ui-border) transparent; padding: 16px 0 52px; overflow-anchor: none; }
 /* An embedded conversation owns its one bounded history scrollport. It must
    not combine the standalone 62dvh cap with a second parent scroll boundary. */
 .saturn-ui .ui-conversation.cv-fill-parent { position: relative; display: flex; flex-direction: column; height: 100%; min-height: 0; overflow: hidden; }
-.saturn-ui .ui-conversation.cv-fill-parent > .cv-transcript { position: relative; flex: 1 1 0; min-height: 0; max-height: none; }
-.saturn-ui .ui-conversation.cv-fill-parent > :is(.cv-connection,.cv-jump,.cv-queue-status) { flex: 0 0 auto; }
+.saturn-ui .ui-conversation .cv-scrollport { position:relative; min-height:0; }
+.saturn-ui .ui-conversation.cv-fill-parent > .cv-scrollport { flex:1 1 0; min-height:0; overflow:hidden; }
+.saturn-ui .ui-conversation.cv-fill-parent > .cv-scrollport > .cv-transcript { position:relative; height:100%; min-height:0; max-height:none; }
+.saturn-ui .ui-conversation.cv-fill-parent > :is(.cv-connection,.cv-queue-status) { flex: 0 0 auto; }
 .saturn-ui .ui-conversation.cv-fill-parent > .cv-queue { flex: 0 1 auto; min-height: 0; max-height: 45%; width: 100%; overflow-y: auto; }
 .saturn-ui .ui-conversation .cv-transcript:focus-visible, .saturn-ui .ui-conversation.cv-request:focus-visible { outline: 2px solid var(--ui-focus); outline-offset: 2px; }
 .saturn-ui .ui-conversation .cv-entry { max-width: 740px; margin: 0 auto 24px; min-width: 0; }
@@ -26,7 +28,9 @@
 .saturn-ui .ui-conversation .cv-message-actions .cv-edit-button:is(:hover,:focus-visible) { background: #292722; color: #eedbb9; outline: 1px solid #625640; outline-offset: 0; }
 .saturn-ui .ui-conversation .cv-muted { color: var(--ui-muted); font-size: 11px; }
 .saturn-ui .ui-conversation .cv-empty { text-align: center; color: var(--ui-muted); padding: 60px 16px; }
-.saturn-ui .ui-conversation .cv-older, .saturn-ui .ui-conversation .cv-jump { display: flex; justify-content: center; margin-bottom: 16px; }
+.saturn-ui .ui-conversation .cv-older { display:flex; justify-content:center; margin-bottom:16px; }
+.saturn-ui .ui-conversation .cv-jump { position:absolute; left:0; right:0; bottom:8px; display:flex; justify-content:center; pointer-events:none; }
+.saturn-ui .ui-conversation .cv-jump > button { pointer-events:auto; }
 .saturn-ui .ui-conversation .cv-connection { text-align: center; background: var(--ui-surface); padding: 8px; color: var(--ui-muted); font-size: 12px; }
 .saturn-ui .ui-conversation .cv-queue { border-top: 1px solid var(--ui-divider); max-width: 740px; margin: auto; padding: 12px 16px; }
 .saturn-ui .ui-conversation .cv-queue h2 { font-size: 11px; font-weight: 600; color: var(--ui-muted); margin: 0 0 8px; }
@@ -119,6 +123,7 @@
     .saturn-ui .ui-conversation .cv-composer-footer { margin-top: 0; grid-template-columns: 24px minmax(0,1fr) auto; }
     .saturn-ui .ui-conversation .cv-composer-footer > .cv-file-picker { grid-column: 1; }
     .saturn-ui .ui-conversation .cv-transcript { padding: 12px 4px 24px; max-height: 60dvh; }
+    .saturn-ui .ui-conversation.cv-fill-parent > .cv-scrollport > .cv-transcript { padding-inline:0; }
     .saturn-ui .ui-conversation .cv-human-bubble { max-width: 94%; }
     .saturn-ui .ui-conversation .cv-inline-edit { width: 100%; }
     .saturn-ui .ui-conversation .cv-edit-footer { flex-wrap: wrap; }
@@ -151,7 +156,16 @@
 }
 
 /* Minimal top-edge resize grip: no added layout row or send-transition height. */
-.saturn-ui .ui-conversation .cv-resize { position:absolute; top:-8px; right:12px; width:24px; height:16px; border:0; border-radius:4px; padding:0; color:var(--ui-muted); background:var(--ui-surface); cursor:ns-resize; font-size:12px; line-height:14px; touch-action:none; }
+.saturn-ui .ui-conversation .cv-resize { position:absolute; top:-6px; left:8px; right:8px; height:12px; border:0; padding:0; background:transparent; cursor:ns-resize; touch-action:none; }
 .saturn-ui .ui-conversation .cv-resize:focus-visible { outline:1px solid var(--ui-accent); }
 .saturn-ui .ui-conversation .cv-auto-size { position:absolute; top:-18px; right:44px; border:0; background:var(--ui-surface); color:var(--ui-muted); font-size:10px; border-radius:3px; }
 .saturn-ui .ui-conversation .cv-composer-text { max-height:min(360px,45dvh); }
+
+.saturn-ui .cv-transcript-content { max-width:740px; margin:0 auto; }
+.saturn-ui .ui-shell-conversation .cv-transcript-content { width:var(--ui-shell-column); max-width:none; margin-left:var(--ui-shell-transcript-inset); margin-right:0; }
+.saturn-ui .ui-conversation .cv-working { color:var(--ui-muted); font-size:11px; padding:8px 0; }
+.saturn-ui .ui-conversation .cv-fork-button { display:inline-flex; align-items:center; gap:5px; min-height:27px; border:0; border-radius:5px; padding:3px 7px; background:transparent; color:var(--ui-muted); white-space:nowrap; font:inherit; font-size:11px; }
+.saturn-ui .ui-conversation .cv-fork-button svg { width:14px; height:14px; }
+.saturn-ui .ui-conversation .cv-fork-button:is(:hover,:focus-visible) { color:var(--ui-text); background:var(--ui-surface); outline:1px solid var(--ui-focus); }
+
+.saturn-ui .ui-conversation .cv-sent-attachment { display:inline-flex; vertical-align:middle; max-width:100%; }

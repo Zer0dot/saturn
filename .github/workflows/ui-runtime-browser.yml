@@ -65,16 +65,23 @@ jobs:
       - name: Test browser fixture protocols
         run: |
           python3 scripts/test-ui-runtime-provider.py
-          node --test scripts/ui-observe-response.test.cjs scripts/ui-held-response.test.cjs scripts/ui-cleanup-agents.test.cjs
+          node --test scripts/ui-observe-response.test.cjs scripts/ui-held-response.test.cjs scripts/ui-cleanup-agents.test.cjs scripts/ui-production-dogfood-runtime.test.cjs
       - name: Build the actual open-auth production client
         working-directory: crates/saturn-app-client
         run: dx build --release --platform web --no-default-features --features web,ui-production
       - name: Export exact compiled static client for review reuse
         run: |
           python3 scripts/test-ui-runtime-site-export.py
-          python3 scripts/export-ui-runtime-site.py \
+          if ! python3 scripts/export-ui-runtime-site.py \
             --site target/dx/saturn-app-client/release/web/public \
-            --output "$RUNNER_TEMP/ui-runtime-evidence"
+            --output "$RUNNER_TEMP/ui-runtime-evidence"; then
+            git status --short --untracked-files=no
+            git diff --name-status
+            git diff --stat
+            sha256sum crates/saturn-app-client/assets/tailwind.css
+            git diff -- crates/saturn-app-client/assets/tailwind.css | head -c 12000 || true
+            exit 1
+          fi
       - name: Upload compiled client without waiting for runtime proof
         uses: actions/upload-artifact@v4
         with:

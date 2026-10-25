@@ -36,6 +36,18 @@ pub(super) struct View {
     queue_ledgers: HashMap<String, QueueLedger>,
 }
 
+impl View {
+    fn older_cursor(&self) -> Option<OlderCursor> {
+        self.epoch.map(|epoch| OlderCursor {
+            session: epoch.session,
+            revision: epoch.revision,
+            generation: self.generation,
+            before_seq: self.snapshot.before_seq(),
+            offset: self.snapshot.offset,
+        })
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct History {
     pub view: Signal<View>,
@@ -604,6 +616,8 @@ pub(super) fn display(
         .unwrap_or_default();
     if view.id != selected {
         return ConversationDisplay {
+            older_cursor: None,
+            working: false,
             id: format!("production-history-{selected}"),
             agent_name: String::new(),
             viewer_id: me.to_owned(),
@@ -715,6 +729,8 @@ pub(super) fn display(
         }
     }
     ConversationDisplay {
+        older_cursor: view.older_cursor(),
+        working: false,
         id: format!("production-history-{}", view.id),
         agent_name: name,
         viewer_id: me.to_owned(),
@@ -829,6 +845,41 @@ mod timeline_projection_tests {
             TranscriptEntry::Assistant { id, .. } => id,
             _ => "other",
         }
+    }
+    #[test]
+    fn paging_identity_is_snapshot_cursor_even_when_an_old_ask_stays_first() {
+        let asks = || {
+            super::super::asks::project_ask(
+                question(AskedQuestionStatus::Pending),
+                "Person".into(),
+                "Agent".into(),
+            )
+        };
+        let mut view = View {
+            epoch: Some(HistoryEpoch {
+                session: 1,
+                revision: 2,
+            }),
+            generation: 3,
+            ..Default::default()
+        };
+        let mut previous = None;
+        for seq in [40, 30, 20] {
+            view.snapshot.entries = vec![row(seq, seq as f64)];
+            view.snapshot.offset += 10;
+            let entries =
+                entries_with_stream(&view.snapshot.entries, asks(), "agent", "Agent", "u", None);
+            assert_eq!(entries[0].id(), "ask-cb");
+            let cursor = view.older_cursor().unwrap();
+            assert_eq!(cursor.before_seq, Some(seq));
+            assert_ne!(previous, Some(cursor.clone()));
+            previous = Some(cursor);
+        }
+        view.snapshot.entries = vec![];
+        assert!(view.older_cursor().unwrap().before_seq.is_none());
+        assert_eq!(view.older_cursor().unwrap().offset, 30);
+        view.generation += 1;
+        assert_ne!(view.older_cursor(), previous);
     }
     #[test]
     fn actual_projectors_merge_history_ask_human_and_later_snapshot_answer() {

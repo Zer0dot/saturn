@@ -44,6 +44,7 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
     }
   };
   const page = await context.newPage();
+  const saveDogfoodTrace = await require('./ui-production-dogfood-runtime.cjs').lifecycleTrace(page,output);
   page.on('pageerror', error => errors.push(error.message));
   page.on('request', request => {
     const url = new URL(request.url());
@@ -504,7 +505,10 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
       const human = sourceRows.find(row => row.role.toLowerCase() === 'user' && bodyText(row).endsWith('\n\n' + editedText));
       assert(human?.message_id, 'edited human canonical row available');
       const entry = page.locator(`.cv-entry[data-entry-id="${human.message_id}"]`);
-      await entry.getByRole('button', {name: 'Fork from here', exact: true}).click();
+      await entry.locator('.cv-human').hover();
+      const forkButton=entry.getByRole('button', {name:'Fork from here',exact:true});
+      assert(await forkButton.evaluate(node=>{const r=node.getBoundingClientRect();return document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)?.closest('button')===node;}),'revealed Fork is the real hit target');
+      await forkButton.click();
       const dialog = page.getByRole('dialog', {name: 'Fork from this message', exact: true});
       const mark = requests.length;
       const created = await withResponse(page, response => new URL(response.url()).pathname === `/api/v1/agents/${agent.id}/duplicate`,
@@ -521,6 +525,18 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
       await until(() => transcript().innerText(), text => text.includes(editedText), 'original selected again');
     });
 
+    try {
+      await require('./ui-production-sidebar-runtime.cjs').runSidebarParity({page,api,check,until,awaitProcessed,output});
+    } finally {
+      await check('isolated sidebar fixtures are terminated before later agent-cap scenarios',async()=>{
+        const ids=['ui-sidebar-parent',...Array.from({length:18},(_,index)=>'ui-sidebar-child-'+index),...Array.from({length:18},(_,index)=>'ui-sidebar-root-'+index)];
+        const result=await require('./ui-cleanup-agents.cjs').cleanupAgents({request:context.request,baseURL:base.href,ids});
+        fs.writeFileSync(path.join(output,'sidebar-cleanup.json'),JSON.stringify(result,null,2));
+        assert.deepEqual(result.failures,[],'only the 37 canonical disposable sidebar agents are cleaned');
+        assert.equal(result.receipts.length,37);
+      });
+      await page.locator(`.ui-shell-agent-row[data-agent-id="${agent.id}"]`).click();
+    }
     await require('./ui-production-conversation-runtime.cjs').runConversationParity({page, context, api, check, until, output, agent, uploads, sendAndProcess, rows, awaitProcessed});
     await check('navigation and reading real-runtime suite', () =>
       require('./ui-production-navigation-runtime.cjs').runNavigationParity({page, api, check, until, agent, awaitProcessed}));
@@ -642,6 +658,7 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
       await pointerChoice.click();await until(()=>palette.count(),n=>n===0,'real pointer click closes');
       assert((await page.locator('.ui-shell-header').innerText()).includes('Review 12'));
     });
+    await require('./ui-production-dogfood-runtime.cjs').runConversationDogfood({page,api,check,until,agent,awaitProcessed,output,uploads});
     await check('C1 configuration suite completes independently', async () => {
       const configurationContext = await browser.newContext({
         storageState:await context.storageState(), viewport:{width:1440,height:1000},
@@ -694,6 +711,7 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
     fs.writeFileSync(path.join(output, 'browser.json'), JSON.stringify({agent: agent &&
       {id: agent.id, title: agent.title}, requests, history, observed, errors, failures,
       traces, uploads, files, suiteReports, checks, visible: visible.slice(0, 12000)}, null, 2));
+    await saveDogfoodTrace();
     await context.close();
     await browser.close();
   }

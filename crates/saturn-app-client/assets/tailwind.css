@@ -1969,6 +1969,12 @@
   .\[attachment\:3\] {
     attachment: 3;
   }
+  .\[attachment\:9\] {
+    attachment: 9;
+  }
+  .\[attachment\:99\] {
+    attachment: 99;
+  }
   .\[attachment\:N\] {
     attachment: N;
   }

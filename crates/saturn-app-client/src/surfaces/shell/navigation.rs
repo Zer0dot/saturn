@@ -9,11 +9,11 @@ pub fn AgentAvatar(agent: AgentRow) -> Element {
         .avatar_src
         .filter(|src| failed_src.read().as_ref() != Some(src));
     rsx! { span { class, aria_hidden: "true",
-        if agent.status == AgentStatus::Working { AvatarOrbit { front: false } }
+        AvatarOrbit { front: false }
         if let Some(src) = source {
             img { class:"ui-shell-avatar-image", src:src.clone(), alt:"", onerror:move |_| failed_src.set(Some(src.clone())) }
         } else { span { class: "ui-shell-avatar-glyph", "{agent.initial}" } }
-        if agent.status == AgentStatus::Working { AvatarOrbit { front: true } }
+        AvatarOrbit { front: true }
     } }
 }
 /// Exact v39 two-sided orbital SVG, not a replacement diamond or a flat ellipse.
@@ -215,7 +215,7 @@ fn AgentTreeBranch(
     let children_id = format!("{prefix}-branch-{}", branch.agent.id);
     let count_label = descendant_label(branch.descendants);
     rsx! {
-        div { class: if parent { "ui-shell-tree-node ui-shell-tree-parent" } else { "ui-shell-tree-node" }, "data-scroll": (branch.agent.depth == 0 && branch.descendants > 3).to_string(),
+        div { class: if parent { "ui-shell-tree-node ui-shell-tree-parent" } else { "ui-shell-tree-node" }, "data-agent-id": branch.agent.id.clone(), "data-scroll": (branch.agent.depth == 0 && branch.descendants > 3).to_string(),
             div { class: "ui-shell-tree-line",
                 AgentNavRow { agent: branch.agent.clone(), selected: selected_id.as_ref() == Some(&branch.agent.id), on_intent }
                 if parent {
@@ -265,7 +265,7 @@ fn FavoriteNavRow(
         if agent.stale { " · stale" } else { "" }
     );
     rsx! {
-        button { class, title: label.clone(), aria_label: label, aria_current: if selected { "page" } else { "false" },
+        button { class, r#type: "button", "data-agent-id": agent.id.clone(), title: label.clone(), aria_label: label, aria_current: if selected { "page" } else { "false" },
             onclick: move |_| on_intent.call(ShellIntent::SelectAgent(agent_id.clone())),
             AgentAvatar { agent: agent.clone() }
             span { class: "ui-shell-label ui-shell-favorite-copy",
@@ -294,7 +294,7 @@ fn AgentNavRow(agent: AgentRow, selected: bool, on_intent: EventHandler<ShellInt
         if agent.stale { " · stale" } else { "" }
     );
     rsx! {
-        button { class, title: label.clone(), aria_label: label, aria_current: if selected { "page" } else { "false" },
+        button { class, r#type: "button", "data-agent-id": agent.id.clone(), title: label.clone(), aria_label: label, aria_current: if selected { "page" } else { "false" },
             onclick: move |_| on_intent.call(ShellIntent::SelectAgent(agent_id.clone())),
             AgentAvatar { agent: agent.clone() }
             span { class: "ui-shell-label ui-shell-agent-text", strong { "{agent.name}" } span { "{agent.role}" } }
@@ -370,5 +370,92 @@ mod tests {
         assert_eq!(branches[0].children[0].children[0].agent.id, "iris");
         assert_eq!(branches[1].agent.id, "forge");
         assert!(branches[1].children.is_empty());
+    }
+    fn render(root: fn() -> Element) -> String {
+        let mut dom = VirtualDom::new(root);
+        dom.rebuild_in_place();
+        dioxus_ssr::render(&dom)
+    }
+
+    #[test]
+    fn parent_selection_and_disclosure_are_distinct_native_controls() {
+        let html = render(|| {
+            let model = super::super::preview::fixture_navigation(true);
+            rsx! { AgentTreeBranch {
+                prefix: "tree", branch: branch_rows(&model.agents).remove(0),
+                selected_id: Some("atlas".into()), rail: false, on_intent: |_| {},
+            } }
+        });
+        let line = html
+            .split("ui-shell-tree-line")
+            .nth(1)
+            .unwrap()
+            .split("</div>")
+            .next()
+            .unwrap();
+        assert_eq!(line.matches("<button").count(), 2);
+        assert_eq!(line.matches("</button>").count(), 2);
+        assert!(line.contains("data-agent-id=\"atlas\""));
+        assert!(line.contains("aria-current=\"page\""));
+        assert!(line.contains("aria-expanded=\"true\""));
+        assert!(line.contains("aria-controls=\"tree-branch-atlas\""));
+        assert_eq!(line.matches("type=\"button\"").count(), 2);
+    }
+
+    #[test]
+    fn only_long_root_descendants_create_a_nested_scroll_boundary() {
+        let html = render(|| {
+            let mut model = super::super::preview::fixture_navigation(true);
+            let mut rows = vec![model.agents.remove(0)];
+            for index in 0..8 {
+                let mut child = rows[0].clone();
+                child.id = format!("child-{index}");
+                child.depth = 1;
+                rows.push(child);
+            }
+            rsx! { AgentTreeBranch {
+                prefix: "tree", branch: branch_rows(&rows).remove(0),
+                selected_id: None, rail: false, on_intent: |_| {},
+            } }
+        });
+        assert_eq!(html.matches("data-scroll=\"true\"").count(), 1);
+        assert_eq!(html.matches("data-scroll=\"false\"").count(), 8);
+        assert_eq!(html.matches("ui-shell-branch-inner").count(), 1);
+    }
+
+    #[test]
+    fn idle_and_error_states_keep_both_orbit_nodes_for_visual_exit_only() {
+        let html = render(|| {
+            let agent = super::super::preview::fixture_navigation(true)
+                .agents
+                .remove(0);
+            rsx! {
+                for status in [AgentStatus::Working, AgentStatus::Idle, AgentStatus::Reconnecting, AgentStatus::Error, AgentStatus::Paused] {
+                    div { "data-case": status.class(),
+                        AgentAvatar { agent: AgentRow { status, ..agent.clone() } }
+                        AgentStatusView { status }
+                    }
+                }
+            }
+        });
+        for status in [
+            AgentStatus::Working,
+            AgentStatus::Idle,
+            AgentStatus::Reconnecting,
+            AgentStatus::Error,
+            AgentStatus::Paused,
+        ] {
+            let marker = format!("data-case=\"{}\"", status.class());
+            let section = html
+                .split(&marker)
+                .nth(1)
+                .unwrap()
+                .split("</div>")
+                .next()
+                .unwrap();
+            assert_eq!(section.matches("viewBox=\"0 0 72 60\"").count(), 2);
+            assert!(section.contains(&format!("ui-shell-avatar-{}", status.class())));
+            assert!(section.contains(status.label()));
+        }
     }
 }

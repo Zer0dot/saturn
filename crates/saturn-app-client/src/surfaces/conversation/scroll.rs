@@ -258,3 +258,81 @@ mod tests {
         assert_eq!(memory.positions["agent-b"].top, 900);
     }
 }
+
+#[derive(Default)]
+pub(super) struct OlderLoader {
+    attempts: std::collections::HashMap<String, super::OlderCursor>,
+}
+
+impl OlderLoader {
+    pub fn admit(
+        &mut self,
+        id: &str,
+        cursor: Option<&super::OlderCursor>,
+        ready: bool,
+        near: bool,
+    ) -> bool {
+        let Some(cursor) = cursor else {
+            return false;
+        };
+        if !ready || !near || self.attempts.get(id).is_some_and(|old| old == cursor) {
+            return false;
+        }
+        self.attempts.insert(id.to_owned(), cursor.clone());
+        true
+    }
+}
+
+impl ScrollController {
+    pub fn near_start(&self, id: &str) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        return element(id).is_some_and(|element| element.scroll_top() <= 160);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = id;
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod pagination_tests {
+    use super::OlderLoader;
+    use crate::surfaces::conversation::OlderCursor;
+    fn cursor(seq: Option<i64>, offset: u32, generation: u64) -> OlderCursor {
+        OlderCursor {
+            session: 1,
+            revision: 1,
+            generation,
+            before_seq: seq,
+            offset,
+        }
+    }
+    #[test]
+    fn canonical_cursor_progresses_independently_of_an_unchanged_first_rendered_ask() {
+        let mut loader = OlderLoader::default();
+        let first = cursor(Some(40), 10, 1);
+        assert!(!loader.admit("a", Some(&first), true, false));
+        assert!(!loader.admit("a", Some(&first), false, true));
+        assert!(loader.admit("a", Some(&first), true, true));
+        assert!(!loader.admit("a", Some(&first), true, true));
+        let second = cursor(Some(30), 20, 1);
+        assert!(loader.admit("a", Some(&second), true, true));
+        assert!(!loader.admit("a", Some(&second), true, true));
+        assert!(loader.admit("a", Some(&cursor(Some(20), 30, 1)), true, true));
+        assert!(!loader.admit("a", Some(&cursor(Some(10), 40, 1)), false, true));
+        assert!(loader.admit("a", Some(&cursor(Some(30), 20, 2)), true, true));
+        assert!(!loader.admit("a", None, true, true));
+    }
+    #[test]
+    fn legacy_offset_cursor_and_new_session_are_not_rendered_entry_ids() {
+        let mut loader = OlderLoader::default();
+        assert!(loader.admit("a", Some(&cursor(None, 10, 1)), true, true));
+        assert!(loader.admit("a", Some(&cursor(None, 20, 1)), true, true));
+        let mut next = cursor(None, 20, 1);
+        next.session += 1;
+        assert!(loader.admit("a", Some(&next), true, true));
+        next.revision += 1;
+        assert!(loader.admit("a", Some(&next), true, true));
+    }
+}

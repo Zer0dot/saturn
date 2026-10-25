@@ -4,9 +4,10 @@
     --ui-shell-drawer: 0px;
     --ui-shell-motion-reduced: 0;
     --ui-shell-safe: calc(var(--ui-shell-width) + 24px);
-    --ui-shell-column: min(700px, max(0px, calc(100% - var(--ui-shell-drawer) - var(--ui-shell-safe) - 24px)));
+    --ui-shell-column: min(700px, max(0px, calc(100cqw - var(--ui-shell-drawer) - var(--ui-shell-safe) - 24px)));
     /* Prefer the viewport axis; panels constrain it only when it cannot fit. */
-    --ui-shell-left: clamp(var(--ui-shell-safe), calc((100% - var(--ui-shell-column))/2), max(var(--ui-shell-safe), calc(100% - var(--ui-shell-drawer) - 24px - var(--ui-shell-column))));
+    --ui-shell-left: clamp(var(--ui-shell-safe), calc((100cqw - var(--ui-shell-column))/2), max(var(--ui-shell-safe), calc(100cqw - var(--ui-shell-drawer) - 24px - var(--ui-shell-column))));
+    --ui-shell-transcript-inset: calc(var(--ui-shell-left) - var(--ui-shell-width));
     position: relative; isolation: isolate; container-type: size; height: 100%;
     min-height: 0; width: 100%; overflow: hidden; background: var(--ui-bg);
     transition: --ui-shell-width 340ms cubic-bezier(.2,.75,.2,1), --ui-shell-reveal 340ms cubic-bezier(.2,.75,.2,1);
@@ -91,7 +92,7 @@
    never from the bottom viewport edge. Both fractional endpoint tracks interpolate. */
 .saturn-ui .ui-shell-main { height: 100%; position: relative; container-type: size; display: grid; grid-template-rows: 92px minmax(0,1fr) minmax(0,max-content) minmax(44px,0fr); transition: grid-template-rows 650ms cubic-bezier(.2,.75,.2,1); }
 .saturn-ui .ui-shell-start .ui-shell-main { grid-template-rows: 0px minmax(0,1fr) minmax(0,max-content) minmax(24px,1fr); }
-.saturn-ui .ui-shell-header, .saturn-ui .ui-shell-conversation, .saturn-ui .ui-shell-composer, .saturn-ui .ui-shell-intro, .saturn-ui .ui-shell-start-operation { left: var(--ui-shell-left); width: var(--ui-shell-column); }
+.saturn-ui .ui-shell-header, .saturn-ui .ui-shell-composer, .saturn-ui .ui-shell-intro, .saturn-ui .ui-shell-start-operation { left: var(--ui-shell-left); width: var(--ui-shell-column); }
 .saturn-ui .ui-shell-header { position: absolute; top: 20px; height: 48px; display: flex; align-items: center; justify-content: space-between; z-index: 2; transition: opacity 280ms; }
 .saturn-ui .ui-shell-header-identity { display: flex; align-items: center; gap: 10px; white-space: nowrap; }
 .saturn-ui .ui-shell-header-identity strong { font-size: 14px; font-weight: 600; }
@@ -100,7 +101,7 @@
 .saturn-ui .ui-shell-agent-menu { position: absolute; right: 0; top: 46px; width: 180px; display: flex; flex-direction: column; border: 1px solid var(--ui-border); background: var(--ui-panel); border-radius: 8px; padding: 4px; box-shadow: var(--ui-shadow); }
 .saturn-ui .ui-shell-agent-menu button { text-align: left; }
 .saturn-ui .ui-shell-action-error { position: absolute; right: 0; top: 42px; color: var(--ui-danger); font-size: 12px; }
-.saturn-ui .ui-shell-conversation { position: relative; grid-row: 2; top: auto; bottom: auto; min-height: 0; margin-bottom: 22px; overflow: auto; transition: opacity 400ms; }
+.saturn-ui .ui-shell-conversation { position: relative; grid-row: 2; left: var(--ui-shell-width); width: calc(100% - var(--ui-shell-width) - var(--ui-shell-drawer)); top: auto; bottom: auto; min-width: 0; min-height: 0; margin-bottom: 22px; overflow: hidden; transition: opacity 400ms; }
 .saturn-ui .ui-shell-composer { position: relative; grid-row: 3; top: auto; min-height: 0; container-type: inline-size; --ui-composer-min-height: 48px; --ui-composer-radius: 8px; --ui-composer-pad-x: 14px; --ui-composer-bg: #151617; --ui-composer-border: #393631; --ui-composer-font-size: 13px; --ui-composer-input-min-height: 24px; --ui-composer-max-height: max(0px, calc(100cqh - 136px)); z-index: 1; }
 .saturn-ui .ui-shell-start .ui-shell-composer { top: auto; --ui-composer-min-height: 78px; --ui-composer-pad-x: 23px; --ui-composer-radius: 15px; --ui-composer-bg: #171817; --ui-composer-border: #35332e; --ui-composer-font-size: 15px; --ui-composer-input-min-height: 24px; --ui-composer-max-height: max(0px, calc(100cqh - 48px)); }
 .saturn-ui .ui-shell-start .ui-shell-conversation, .saturn-ui .ui-shell-start .ui-shell-header { opacity: 0; visibility: hidden; pointer-events: none; }
@@ -174,7 +175,7 @@
    column. It cannot squeeze an input to 26px or move it off the viewport. */
 .saturn-ui .ui-shell-nav-backdrop { position: absolute; inset: 0; z-index: 3; border: 0; padding: 0; background: #0004; }
 @media (max-width:899px) {
-    .saturn-ui .ui-shell { --ui-shell-safe: 82px; --ui-shell-left: max(calc((100% - 700px)/2), 82px); --ui-shell-column: min(700px, calc(100% - 106px)); }
+    .saturn-ui .ui-shell { --ui-shell-safe: 82px; --ui-shell-left: max(calc((100cqw - 700px)/2), 82px); --ui-shell-column: min(700px, calc(100cqw - 106px)); }
     .saturn-ui .ui-shell-sidebar { max-width: calc(100% - 24px); }
     .saturn-ui .ui-shell-resize { display: none; }
     .saturn-ui .ui-shell-header { height: auto; align-items: flex-start; flex-wrap: wrap; gap: 4px; }
@@ -205,7 +206,9 @@
 .saturn-ui .ui-shell-request-text > span { color: #dfab50; font-size: 10.5px; }
 .saturn-ui .ui-shell-user-avatar { width: 26px; height: 26px; flex-shrink: 0; border-radius: 6px; background: #302d28; color: #d8ccba; display: grid; place-items: center; font-size: 11px; font-weight: 650; }
 .saturn-ui .ui-shell-user { border-top: 1px solid var(--ui-divider) !important; border-radius: 0; height: 44px; flex-shrink: 0; font-size: 11px !important; color: #aaa399 !important; }
-.saturn-ui .ui-shell-exec-orbit { position: absolute; z-index: 0; left: 50%; top: 50%; width: 51px; height: 43px; overflow: visible; pointer-events: none; transform: translate(-50%,-50%); transform-origin: center; animation: ui-shell-execution-wobble 12s ease-in-out infinite; }
+.saturn-ui .ui-shell-exec-orbit { position: absolute; z-index: 0; left: 50%; top: 50%; width: 51px; height: 43px; overflow: visible; pointer-events: none; transform: translate(-50%,-50%); transform-origin: center; animation: ui-shell-execution-wobble 12s ease-in-out infinite; opacity: 0; transition: opacity 280ms ease-out; }
+.saturn-ui .ui-shell-avatar-working > .ui-shell-exec-orbit { opacity: 1; }
+.saturn-ui .ui-shell-avatar:not(.ui-shell-avatar-working) :is(.ui-shell-exec-orbit,.ui-shell-orbit-moon) { animation-play-state: paused; }
 .saturn-ui .ui-shell-orbit-front { z-index: 2; }
 .saturn-ui .ui-shell-orbit-ring { fill: none; stroke: #b9a17b; stroke-width: .72; }
 .saturn-ui .ui-shell-orbit-back .ui-shell-orbit-ring { stroke: #726754; }
@@ -223,7 +226,7 @@
 .saturn-ui .ui-shell-branch-toggle:hover { color: #b6afa5; }
 .saturn-ui .ui-shell-branch-chevron { color: #a49b8d; font-size: 13px; }
 .saturn-ui .ui-shell-tree-line { position: relative; display: flex; align-items: center; border-radius: 6px; }
-.saturn-ui .ui-shell-tree-parent > .ui-shell-tree-line > .ui-shell-agent-row { width: max-content; max-width: calc(100% - 64px*var(--ui-shell-reveal)); padding-right: 0; flex: 0 1 auto; }
+.saturn-ui .ui-shell-tree-parent > .ui-shell-tree-line > .ui-shell-agent-row { width: 0; min-width: 0; padding-right: 5px; flex: 1 1 0; }
 .saturn-ui .ui-shell-tree .ui-shell-agent-text > span { display: none; }
 .saturn-ui .ui-shell-tree-line:has(> .ui-shell-selected) { background: var(--ui-selected); }
 .saturn-ui .ui-shell-tree-line:hover { background: #1c1c1a; }
@@ -251,7 +254,7 @@
 /* Match the canonical independently scrolling root descendants and soften only
    their clipped lower boundary, never rail text/icons or the whole sidebar. */
 .saturn-ui .ui-shell-tree-node[data-scroll=true] > .ui-shell-branch-body { position: relative; }
-.saturn-ui .ui-shell-tree-node[data-scroll=true] > .ui-shell-branch-body > .ui-shell-branch-inner { max-height: clamp(105px,calc(100cqh - 455px),340px); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; }
+.saturn-ui .ui-shell-tree-node[data-scroll=true] > .ui-shell-branch-body > .ui-shell-branch-inner { max-height: clamp(105px,calc(100cqh - 455px),340px); overflow-y: auto; overscroll-behavior-y: auto; scrollbar-width: none; }
 .saturn-ui .ui-shell-tree-node[data-scroll=true] > .ui-shell-branch-body::after { content: ''; position: absolute; z-index: 2; left: 0; right: 0; bottom: 0; height: 22px; pointer-events: none; background: linear-gradient(to bottom,transparent,#111213); backdrop-filter: blur(3px); mask-image: linear-gradient(to bottom,transparent,#000); }
 .saturn-ui .ui-shell-tree-node[data-scroll=true] > .ui-shell-branch-body[data-open=false]::after { opacity: 0; }
 
