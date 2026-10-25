@@ -7,7 +7,7 @@ use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
 
 const MODEL: &str = "openai_resp::gpt-5.6";
 
-fn client_builder(endpoint: String) -> genai::ClientBuilder {
+pub(super) fn client_builder(endpoint: String) -> genai::ClientBuilder {
     Client::builder()
         .with_auth_resolver(AuthResolver::from_resolver_fn(|_| {
             Ok(Some(AuthData::from_single("fixture-key")))
@@ -164,7 +164,10 @@ async fn responses_custom_input_stays_raw_even_when_it_is_json() {
     }
 }
 
-fn executor(state: &saturn::api::AppState, client: Client) -> saturn::executor::ExecutorContext {
+pub(super) fn executor(
+    state: &saturn::api::AppState,
+    client: Client,
+) -> saturn::executor::ExecutorContext {
     let sandbox = std::sync::Arc::new(
         saturn::tools::sandbox::SandboxPolicy::from_config(&state.config.tools.sandbox).unwrap(),
     );

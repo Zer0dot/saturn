@@ -10,10 +10,7 @@ use std::collections::HashMap;
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
-use super::message_builder::{
-    build_assistant_message_full, build_assistant_message_with_tools_and_reasoning,
-    build_tool_results_message, split_binary_message,
-};
+use super::message_builder::{build_tool_results_message, split_binary_message};
 use super::utilities::{
     args_fingerprint, cap_tool_response, check_failed_call_cap, check_send_message_dup_cap,
     ensure_trailing_user, interrupted_tool_result_payload, is_refusal_stop, is_truncated_stop,
@@ -489,6 +486,7 @@ impl ExecutorContext {
                 };
 
                 // Phase B: consume chunks; per-chunk interrupt check + SSE emit.
+                let source_adapter = stream_response.model_iden.adapter_kind;
                 let mut stream = stream_response.stream;
                 let mut saw_progress = false;
                 let mut chunk_buffer = String::new();
@@ -607,7 +605,7 @@ impl ExecutorContext {
                                 &mut chunk_buffer,
                                 &mut reasoning_buffer,
                             );
-                            break 'attempt Some(end);
+                            break 'attempt Some((end, source_adapter));
                         }
                         Some(Ok(_)) => {} // other chunk kinds: no-op here
                         Some(Err(e)) => {
@@ -708,7 +706,7 @@ impl ExecutorContext {
             // Phase C: Extract final content from StreamEnd.
             final_text.clear();
 
-            let stream_end = match stream_end {
+            let (stream_end, source_adapter) = match stream_end {
                 Some(end) => end,
                 None => {
                     // Interrupt-only breaks reach here (they returned above).
@@ -735,38 +733,30 @@ impl ExecutorContext {
             }
             let stop_reason = stream_end.captured_stop_reason.clone();
 
-            let reasoning_content = stream_end.captured_reasoning_content.clone();
-            if let Some(text) = stream_end.captured_first_text() {
-                if !text.is_empty() {
-                    final_text = text.to_string();
-                    info!("[{}] {}", agent.title, final_text);
-                }
+            final_text = stream_end.captured_texts().unwrap_or_default().concat();
+            if !final_text.is_empty() {
+                info!("[{}] {}", agent.title, final_text);
             }
 
-            // Read before `captured_into_tool_calls` consumes `stream_end`.
-            let thought_signatures: Vec<String> = stream_end
-                .captured_thought_signatures()
+            let tool_calls = stream_end
+                .captured_tool_calls()
                 .unwrap_or_default()
                 .into_iter()
-                .map(String::from)
-                .collect();
-
-            let tool_calls = stream_end.captured_into_tool_calls().unwrap_or_default();
+                .cloned()
+                .collect::<Vec<_>>();
+            let assistant_msg =
+                crate::reasoning::captured_message(stream_end, dispatch_provider, source_adapter);
 
             // No tool calls = LLM is done with this message
             if tool_calls.is_empty() {
                 let finalization_guard = outcome_guard;
 
-                // Save final assistant response (text + reasoning). Must
-                // attach reasoning_content here too, or a plain
-                // ChatMessage::assistant() silently drops captured thinking.
-                if !final_text.is_empty() || reasoning_content.is_some() {
-                    // Signatures ride only with tool calls; this branch has none.
-                    let assistant_msg = build_assistant_message_with_tools_and_reasoning(
-                        &final_text,
-                        Vec::new(),
-                        reasoning_content,
-                    );
+                if assistant_msg
+                    .content
+                    .parts()
+                    .iter()
+                    .any(|part| !matches!(part, ContentPart::Text(text) if text.is_empty()))
+                {
                     self.history_append_and_emit(&agent.id, &assistant_msg, None, "self")
                         .await?;
                     // The one exit that leaves the model's own words last.
@@ -800,13 +790,6 @@ impl ExecutorContext {
                 crate::skills::scout::note_activity(&self.scout_tracker, &agent.id);
             }
 
-            // Save assistant message with tool_use blocks (include reasoning for history)
-            let assistant_msg = build_assistant_message_full(
-                &final_text,
-                tool_calls.clone(),
-                reasoning_content,
-                thought_signatures,
-            );
             self.history_append_and_emit(&agent.id, &assistant_msg, None, "self")
                 .await?;
 

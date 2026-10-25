@@ -15,32 +15,30 @@ use saturn_harness::script::Script;
 /// and nothing else makes the two pins move together.
 #[test]
 fn the_genai_pin_matches_the_runtime() {
-    let pin_in = |path: &str| -> Option<String> {
+    let pin_in = |path: &str, section: &str| -> Option<toml::Value> {
         let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
         let src = std::fs::read_to_string(&p).ok()?;
-        Some(
-            src.lines()
-                .find(|l| l.trim_start().starts_with("genai "))
-                .unwrap_or_else(|| panic!("no genai dependency in {}", p.display()))
-                .split('"')
-                .nth(1)
-                .expect("genai pin is not a quoted version")
-                .to_string(),
-        )
+        let manifest: toml::Value = toml::from_str(&src).expect("valid Cargo manifest");
+        Some(manifest[section]["genai"].clone())
     };
-    let ours = pin_in("Cargo.toml").expect("our own Cargo.toml");
-    // Absent when the crate is split out from the monorepo; there is nothing
-    // to compare against then, and failing would be noise.
-    if let Some(runtime) = pin_in("../saturn/Cargo.toml") {
+    let ours = pin_in("Cargo.toml", "dev-dependencies").expect("our own Cargo.toml");
+    // The runtime manifest is absent from the split-out harness repository.
+    if let Some(runtime) = pin_in("../saturn/Cargo.toml", "dependencies") {
         assert_eq!(
             ours, runtime,
             "harness genai pin must match the runtime's, or this file tests a client nobody ships"
         );
     }
-    // Equal requirements aren't equal builds: the roots have separate
-    // lockfiles, so a caret range could resolve two different genai versions.
+    let exact_version = ours
+        .as_str()
+        .is_some_and(|version| version.starts_with('='));
+    let exact_revision = ours.get("git").and_then(toml::Value::as_str).is_some()
+        && ours
+            .get("rev")
+            .and_then(toml::Value::as_str)
+            .is_some_and(|rev| rev.len() == 40 && rev.bytes().all(|byte| byte.is_ascii_hexdigit()));
     assert!(
-        ours.starts_with('='),
+        exact_version || exact_revision,
         "genai must be exact-pinned, got {ours:?}"
     );
 }

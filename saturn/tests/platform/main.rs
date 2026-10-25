@@ -13,6 +13,7 @@ mod mcp_supervisor;
 mod model_context_settings;
 mod model_discovery;
 mod per_agent_model;
+mod reasoning_continuity;
 mod redispatch_skip;
 mod reminder_delivery;
 mod system_prompt_notice;

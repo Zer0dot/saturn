@@ -644,22 +644,20 @@ pub(super) fn sanitize_tool_call_ids_for_provider(
     rewrites
 }
 
-/// Normalizes replayed ReasoningContent parts to the provider's contract.
-/// Moonshot requires the echo: pass-through. DeepSeek requires the field on
-/// EVERY assistant message once `tools` is present (thinking mode 400s on any
-/// bare one — e.g. a compaction summary or a turn from a former model), so
-/// bare assistant messages gain an empty part for genai to hoist — on the
-/// native adapter AND gateway routes carrying a DeepSeek-contract model
-/// (OpenRouter-style slugs). Everyone else 400s on the field in input
-/// (Cerebras): parts are stripped, and messages left empty are dropped — an
-/// empty assistant turn is rejectable.
+/// Anthropic replays proven native blocks; DeepSeek and Moonshot echo reasoning.
+/// Other adapters retain their opaque state but omit the reasoning text field.
 pub(super) fn normalize_replayed_reasoning(
     messages: Vec<ChatMessage>,
     provider: Option<crate::provider_keys::ProviderName>,
     model: &str,
 ) -> Vec<ChatMessage> {
     use crate::provider_keys::ProviderName;
-    if provider == Some(ProviderName::Moonshot) {
+    let messages: Vec<_> = messages
+        .into_iter()
+        .map(|message| crate::reasoning::prepare_replay(message, provider, model))
+        .filter(|message| !message.content.parts().is_empty())
+        .collect();
+    if provider == Some(ProviderName::Anthropic) || provider == Some(ProviderName::Moonshot) {
         return messages;
     }
     if provider == Some(ProviderName::DeepSeek)

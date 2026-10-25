@@ -19,7 +19,7 @@ hosted = []
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net", "process", "fs"] }
 
 # LLM client
-genai = "=0.7.0-rc.8"
+genai = { git = "https://github.com/Zer0dot/rust-genai.git", rev = "c508eb6400dcacf5e1f086fe1a61ae5740f4f91f" }
 
 # Database
 sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite"] }

@@ -127,12 +127,18 @@ pub(crate) fn archive_receipt(
 }
 
 pub(crate) fn compaction_source(messages: &[ChatMessage]) -> std::io::Result<String> {
+    // Opaque protocol state must never become readable archive or summary text.
     let mut source = messages.to_vec();
     for message in &mut source {
         let parts = std::mem::take(&mut message.content)
             .into_parts()
             .into_iter()
+            .filter(|part| !crate::reasoning::is_private_part(part))
             .map(|part| match part {
+                ContentPart::ToolCall(mut call) => {
+                    call.thought_signatures = None;
+                    ContentPart::ToolCall(call)
+                }
                 ContentPart::Binary(binary) => ContentPart::Text(format!(
                     "[Media body omitted from text archive: {} ({})]",
                     binary.name.as_deref().unwrap_or("unnamed"),
@@ -273,6 +279,10 @@ pub(crate) fn bound_messages(
     let original = messages.clone();
     match bound_request(messages, &[], input_budget, archive) {
         Ok(()) => return Ok(false),
+        Err(error) if original.iter().any(crate::reasoning::has_private_state) => {
+            *messages = original;
+            return Err(error);
+        }
         Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {}
         Err(error) => return Err(error),
     }
@@ -335,6 +345,10 @@ pub(crate) fn bound_request(
             .iter_mut()
             .filter(|message| message.role != genai::chat::ChatRole::System)
         {
+            // Protocol-signed blocks must remain byte-exact, or fail the request bound.
+            if crate::reasoning::has_private_state(message) {
+                continue;
+            }
             let mut parts = std::mem::take(&mut message.content).into_parts();
             for part in &mut parts {
                 match part {
@@ -352,13 +366,6 @@ pub(crate) fn bound_request(
                         let bounded = bound_text(&original, part_budget, archive)?;
                         if bounded != original {
                             call.fn_arguments = serde_json::json!({"bounded_arguments": bounded});
-                        }
-                    }
-                    ContentPart::Custom(custom) => {
-                        let original = custom.data.to_string();
-                        let bounded = bound_text(&original, part_budget, archive)?;
-                        if bounded != original {
-                            custom.data = serde_json::json!({"bounded_content": bounded});
                         }
                     }
                     _ => {}
@@ -380,8 +387,12 @@ pub(crate) fn recover_request(
     input_budget: usize,
     archive: Archive<'_>,
 ) -> std::io::Result<()> {
-    if check_request(messages, tools, input_budget).is_ok() {
-        return Ok(());
+    match check_request(messages, tools, input_budget) {
+        Ok(()) => return Ok(()),
+        Err(error) if messages.iter().any(crate::reasoning::has_private_state) => {
+            return Err(error)
+        }
+        Err(_) => {}
     }
     // Media bodies keep their existing provider/authorization path. Only
     // textual history becomes a bounded historical record, never live calls.
@@ -470,6 +481,100 @@ mod tests {
             .unwrap()
             .map(|file| std::fs::read(file.unwrap().path()).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn byte_bound_never_rewrites_opaque_thinking() {
+        let block = ContentPart::from_custom(
+            serde_json::json!({"type":"redacted_thinking", "data":"opaque ".repeat(300_000)}),
+            None,
+        );
+        let mut messages = vec![ChatMessage::assistant(
+            genai::chat::MessageContent::from_parts(vec![block]),
+        )];
+        let original = serde_json::to_value(&messages).unwrap();
+        assert!(bound_request(&mut messages, &[], 1024, None).is_err());
+        assert_eq!(serde_json::to_value(&messages).unwrap(), original);
+    }
+
+    #[test]
+    fn signed_reasoning_is_not_archived_or_rewritten_at_the_part_limit() {
+        let mut messages = vec![ChatMessage::assistant(
+            genai::chat::MessageContent::from_parts(vec![
+                ContentPart::ThoughtSignature("signature".into()),
+                ContentPart::ReasoningContent("thinking ".repeat(20_000)),
+            ]),
+        )];
+        let original = serde_json::to_value(&messages).unwrap();
+        bound_request(&mut messages, &[], 1024, None).unwrap();
+        assert_eq!(serde_json::to_value(&messages).unwrap(), original);
+    }
+
+    #[test]
+    fn aggregate_projection_and_recovery_fail_closed_for_signed_continuations() {
+        let archive = tempfile::tempdir().unwrap();
+        let mut messages = vec![
+            ChatMessage::system("policy"),
+            ChatMessage::assistant(MessageContent::from_parts(vec![
+                ContentPart::ThoughtSignature("signature-sentinel".into()),
+                ContentPart::ReasoningContent("public thinking ".repeat(100_000)),
+                ContentPart::from_custom(
+                    serde_json::json!({"type":"redacted_thinking", "data":"opaque-sentinel"}),
+                    None,
+                ),
+            ])),
+            ChatMessage::user("latest"),
+        ];
+        let original = serde_json::to_value(&messages).unwrap();
+        assert!(bound_messages(
+            &mut messages,
+            1024,
+            Some(Archive::Workspace(archive.path()))
+        )
+        .is_err());
+        assert_eq!(serde_json::to_value(&messages).unwrap(), original);
+        assert!(
+            recover_request(&mut messages, &[], 1024, Archive::Workspace(archive.path())).is_err()
+        );
+        assert_eq!(serde_json::to_value(&messages).unwrap(), original);
+        assert!(archived_files(archive.path()).is_empty());
+    }
+
+    #[test]
+    fn compaction_text_source_omits_opaque_parts_and_tool_mirrors() {
+        let messages = vec![ChatMessage::assistant(MessageContent::from_parts(vec![
+            ContentPart::Text("visible answer".into()),
+            ContentPart::ReasoningContent("visible reasoning".into()),
+            ContentPart::ThoughtSignature("signature-sentinel".into()),
+            ContentPart::from_custom(
+                serde_json::json!({"type":"redacted_thinking", "data":"redacted-sentinel"}),
+                None,
+            ),
+            ContentPart::from_custom(
+                serde_json::json!({"type":"saturn_reasoning_provenance", "protocol":"marker-sentinel"}),
+                None,
+            ),
+            ContentPart::ToolCall(ToolCall {
+                call_id: "call".into(),
+                fn_name: "lookup".into(),
+                fn_arguments: serde_json::json!({}),
+                thought_signatures: Some(vec!["mirror-sentinel".into()]),
+            }),
+        ]))];
+        let original = serde_json::to_value(&messages).unwrap();
+        let source = compaction_source(&messages).unwrap();
+        for hidden in [
+            "signature-sentinel",
+            "redacted-sentinel",
+            "marker-sentinel",
+            "mirror-sentinel",
+        ] {
+            assert!(!source.contains(hidden));
+        }
+        assert!(source.contains("visible answer"));
+        assert!(source.contains("visible reasoning"));
+        assert!(source.contains("lookup"));
+        assert_eq!(serde_json::to_value(&messages).unwrap(), original);
     }
 
     #[test]

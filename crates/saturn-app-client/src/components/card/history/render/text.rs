@@ -518,6 +518,17 @@ fn render_array_item(item: &Value, role: &str, _index: usize, message_seq: Optio
     }
 }
 
+fn is_opaque_protocol_part(item: &Value) -> bool {
+    item.get("ThoughtSignature").is_some()
+        || matches!(
+            item.get("Custom")
+                .and_then(|custom| custom.get("data"))
+                .and_then(|data| data.get("type"))
+                .and_then(Value::as_str),
+            Some("redacted_thinking" | "saturn_reasoning_provenance")
+        )
+}
+
 /// Object-part dispatch: text / tool call / tool response / JSON fallback.
 /// `in_array` adds per-item margin and skips `ReasoningContent` — reasoning
 /// is shown by the "Thinking" disclosure; rendering here would dump raw JSON.
@@ -527,7 +538,7 @@ fn render_object_part(
     in_array: bool,
     message_seq: Option<i64>,
 ) -> Element {
-    if in_array && item.get("ReasoningContent").is_some() {
+    if is_opaque_protocol_part(item) || (in_array && item.get("ReasoningContent").is_some()) {
         return rsx! {};
     }
     if let Some(text) = get_text(item) {
@@ -671,5 +682,52 @@ mod tool_result_error_tests {
         );
         assert_eq!(tool_result_error_message(&resp(r#"{"error":""}"#)), None);
         assert_eq!(tool_result_error_message(&resp(r#"{"error":"   "}"#)), None);
+    }
+}
+
+#[cfg(test)]
+mod opaque_history_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[component]
+    fn Fixture(content: Value) -> Element {
+        render_content(&content, "Assistant", None)
+    }
+
+    fn render(content: Value) -> String {
+        let mut dom = VirtualDom::new_with_props(Fixture, FixtureProps { content });
+        dom.rebuild_in_place();
+        dioxus_ssr::render(&dom)
+    }
+
+    #[test]
+    fn opaque_protocol_state_is_hidden_in_single_and_multipart_history() {
+        let parts = [
+            json!({"ThoughtSignature":"signature-sentinel"}),
+            json!({"Custom":{"data":{"type":"redacted_thinking","data":"redacted-sentinel"}}}),
+            json!({"Custom":{"data":{"type":"saturn_reasoning_provenance","protocol":"provenance-sentinel"}}}),
+        ];
+        for part in parts {
+            for content in [part.clone(), json!([{"Text":"visible answer"},part])] {
+                let html = render(content);
+                for hidden in [
+                    "signature-sentinel",
+                    "redacted-sentinel",
+                    "provenance-sentinel",
+                ] {
+                    assert!(!html.contains(hidden), "{html}");
+                }
+            }
+        }
+        let html = render(json!([
+            {"Text":"visible answer"},
+            {"Custom":{"data":{"type":"unrelated","data":"custom-visible"}}},
+        ]));
+        assert!(html.contains("visible answer"), "{html}");
+        assert!(html.contains("custom-visible"), "{html}");
+        assert!(
+            render(json!({"ReasoningContent":"visible reasoning"})).contains("visible reasoning")
+        );
     }
 }

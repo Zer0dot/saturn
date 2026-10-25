@@ -79,16 +79,14 @@ fn message_to_text(msg: &ChatMessage) -> String {
                 let name = binary.name.as_deref().unwrap_or("unnamed");
                 Some(format!("[File: {} ({})]", name, binary.content_type))
             }
-            ContentPart::Custom(custom) => Some(custom.data.to_string()),
             _ => None,
         })
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-/// Weight of a message's thought-signature blobs. Kept out of
-/// `message_to_text`, which also renders the summarizer prompt.
-fn signature_tokens(msg: &ChatMessage) -> usize {
+/// Opaque protocol state counts toward context but never enters summary text.
+fn opaque_tokens(msg: &ChatMessage) -> usize {
     use genai::chat::ContentPart;
 
     msg.content
@@ -96,6 +94,7 @@ fn signature_tokens(msg: &ChatMessage) -> usize {
         .iter()
         .filter_map(|part| match part {
             ContentPart::ThoughtSignature(sig) => Some(count_tokens(sig)),
+            ContentPart::Custom(custom) => Some(count_tokens(&custom.data.to_string())),
             _ => None,
         })
         .sum()
@@ -105,7 +104,7 @@ fn signature_tokens(msg: &ChatMessage) -> usize {
 pub fn count_history_tokens(messages: &[ChatMessage]) -> usize {
     messages
         .iter()
-        .map(|m| count_tokens(&message_to_text(m)) + signature_tokens(m))
+        .map(|m| count_tokens(&message_to_text(m)) + opaque_tokens(m))
         .sum()
 }
 
@@ -775,6 +774,19 @@ mod tests {
             ContentPart::Text("calling a tool".to_string()),
             ContentPart::ThoughtSignature(sig.to_string()),
         ]))
+    }
+
+    #[test]
+    fn redacted_protocol_state_counts_but_never_reaches_summary_text() {
+        let message = ChatMessage::assistant(MessageContent::from_parts(vec![
+            ContentPart::Text("answer".into()),
+            ContentPart::from_custom(
+                serde_json::json!({"type":"redacted_thinking", "data":"opaque-sentinel ".repeat(200)}),
+                None,
+            ),
+        ]));
+        assert_eq!(message_to_text(&message), "answer");
+        assert!(count_history_tokens(&[message]) > count_tokens("answer") + 100);
     }
 
     #[test]
