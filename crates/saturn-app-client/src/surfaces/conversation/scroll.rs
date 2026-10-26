@@ -2,6 +2,8 @@
 pub(super) struct ScrollController {
     #[cfg(target_arch = "wasm32")]
     memory: std::rc::Rc<std::cell::RefCell<ScrollMemory>>,
+    #[cfg(target_arch = "wasm32")]
+    watch: std::rc::Rc<std::cell::RefCell<Option<GeometryWatch>>>,
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -10,6 +12,8 @@ struct Position {
     top: i32,
     following: bool,
     anchor: Option<Anchor>,
+    #[cfg(target_arch = "wasm32")]
+    geometry: (i32, i32, i32),
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -38,6 +42,12 @@ impl ScrollMemory {
         } else {
             controlled
         }
+    }
+
+    fn resize_mode(&self, id: &str, fallback: bool) -> bool {
+        self.positions
+            .get(id)
+            .map_or(fallback, |position| position.following)
     }
 
     fn remember(&mut self, id: &str, position: Position) {
@@ -71,29 +81,7 @@ impl ScrollController {
     pub fn apply(&self, id: &str, following: bool) -> Option<bool> {
         #[cfg(target_arch = "wasm32")]
         {
-            let element = element(id)?;
-            let mut memory = self.memory.borrow_mut();
-            let switched = memory.current.as_deref() != Some(id);
-            let restored_mode = memory.mode(id, following);
-            let previous = memory.positions.get(id);
-            let anchor_top = previous
-                .and_then(|position| position.anchor.as_ref())
-                .and_then(|anchor| entry_offset(&element, &anchor.entry_id));
-            let target = target_top(
-                previous,
-                restored_mode,
-                maximum(&element),
-                if switched && previous.is_none() {
-                    0
-                } else {
-                    element.scroll_top()
-                },
-                anchor_top,
-            );
-            memory.expected_top = Some(target);
-            element.set_scroll_top(target);
-            memory.remember(id, measure(&element, restored_mode));
-            (restored_mode != following).then_some(restored_mode)
+            apply(&self.memory, id, following)
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -102,10 +90,35 @@ impl ScrollController {
         }
     }
 
+    pub fn observe(&self, id: &str, following: bool) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mut watch = self.watch.borrow_mut();
+            if let Some(current) = watch.as_ref().filter(|watch| watch.id == id) {
+                current.fallback.set(following);
+                return;
+            }
+            *watch = GeometryWatch::new(id, &self.memory, following);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = (id, following);
+    }
+
     pub fn scrolled(&self, id: &str) -> Option<bool> {
         #[cfg(target_arch = "wasm32")]
         {
             let element = element(id)?;
+            let changed = self
+                .memory
+                .borrow()
+                .positions
+                .get(id)
+                .is_some_and(|position| position.geometry != geometry(&element));
+            if changed {
+                let following = self.memory.borrow().resize_mode(id, true);
+                apply(&self.memory, id, following);
+                return None;
+            }
             let mut memory = self.memory.borrow_mut();
             if memory
                 .expected_top
@@ -136,6 +149,93 @@ impl ScrollController {
         }
         #[cfg(not(target_arch = "wasm32"))]
         let _ = id;
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn apply(memory: &std::cell::RefCell<ScrollMemory>, id: &str, following: bool) -> Option<bool> {
+    let element = element(id)?;
+    let mut memory = memory.borrow_mut();
+    let switched = memory.current.as_deref() != Some(id);
+    let restored_mode = memory.mode(id, following);
+    let previous = memory.positions.get(id);
+    let anchor_top = previous
+        .and_then(|position| position.anchor.as_ref())
+        .and_then(|anchor| entry_offset(&element, &anchor.entry_id));
+    let target = target_top(
+        previous,
+        restored_mode,
+        maximum(&element),
+        if switched && previous.is_none() {
+            0
+        } else {
+            element.scroll_top()
+        },
+        anchor_top,
+    );
+    memory.expected_top = Some(target);
+    element.set_scroll_top(target);
+    memory.remember(id, measure(&element, restored_mode));
+    (restored_mode != following).then_some(restored_mode)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn geometry(element: &web_sys::HtmlElement) -> (i32, i32, i32) {
+    (
+        element.client_width(),
+        element.client_height(),
+        element.scroll_height(),
+    )
+}
+
+#[cfg(target_arch = "wasm32")]
+struct GeometryWatch {
+    id: String,
+    fallback: std::rc::Rc<std::cell::Cell<bool>>,
+    observer: web_sys::ResizeObserver,
+    _callback: wasm_bindgen::closure::Closure<dyn FnMut(js_sys::Array, web_sys::ResizeObserver)>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl GeometryWatch {
+    fn new(
+        id: &str,
+        memory: &std::rc::Rc<std::cell::RefCell<ScrollMemory>>,
+        following: bool,
+    ) -> Option<Self> {
+        use wasm_bindgen::JsCast;
+        let port = element(id)?;
+        let weak = std::rc::Rc::downgrade(memory);
+        let identity = id.to_owned();
+        let fallback = std::rc::Rc::new(std::cell::Cell::new(following));
+        let fallback_mode = fallback.clone();
+        let callback = wasm_bindgen::closure::Closure::wrap(Box::new(
+            move |_: js_sys::Array, _: web_sys::ResizeObserver| {
+                if let Some(memory) = weak.upgrade() {
+                    let following = memory.borrow().resize_mode(&identity, fallback_mode.get());
+                    apply(&memory, &identity, following);
+                }
+            },
+        )
+            as Box<dyn FnMut(js_sys::Array, web_sys::ResizeObserver)>);
+        let observer = web_sys::ResizeObserver::new(callback.as_ref().unchecked_ref()).ok()?;
+        observer.observe(&port);
+        if let Ok(Some(content)) = port.query_selector(".cv-transcript-content") {
+            observer.observe(&content);
+        }
+        Some(Self {
+            id: id.into(),
+            fallback,
+            observer,
+            _callback: callback,
+        })
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for GeometryWatch {
+    fn drop(&mut self) {
+        self.observer.disconnect();
     }
 }
 
@@ -193,6 +293,7 @@ fn measure(element: &web_sys::HtmlElement, following: bool) -> Position {
         top: element.scroll_top(),
         following,
         anchor,
+        geometry: geometry(element),
     }
 }
 
@@ -223,6 +324,23 @@ mod tests {
             target_top(Some(&position), false, 1400, 240, Some(-12.0)),
             240
         );
+    }
+
+    #[test]
+    fn resize_preserves_reader_intent_even_if_layout_clamps_scroll_to_bottom() {
+        let mut memory = ScrollMemory::default();
+        memory.remember("a", reading());
+        assert!(memory.mode("a", true));
+        assert!(!memory.resize_mode("a", true));
+        assert_eq!(
+            target_top(memory.positions.get("a"), false, 1200, 240, Some(88.0)),
+            340
+        );
+        assert_eq!(
+            target_top(memory.positions.get("a"), false, 1200, 340, Some(-12.0)),
+            340
+        );
+        assert!(memory.resize_mode("unvisited", true));
     }
 
     #[test]

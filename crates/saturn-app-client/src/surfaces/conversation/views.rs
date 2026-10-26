@@ -75,6 +75,7 @@ pub fn Conversation(
                 return;
             }
             let following = matches!(display.scroll, ScrollState::Following);
+            effect_scroll.observe(&display.id, following);
             if let Some(following) = effect_scroll.apply(&display.id, following) {
                 on_intent.call(ConversationIntent::ReadingPositionChanged {
                     conversation_id: display.id.clone(),

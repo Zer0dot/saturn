@@ -81,6 +81,11 @@ def tool_frames(tool, model):
            'delta': {}, 'finish_reason': 'tool_calls'}]}
 
 
+def scroll_handoff_paragraphs():
+    return [f'Scroll-reading-{index:02d}. ' + 'Durable response context with stable wrapping. ' * 8
+            for index in range(70)]
+
+
 class Provider(BaseHTTPRequestHandler):
     def log_message(self, *_args):
         pass
@@ -116,6 +121,8 @@ class Provider(BaseHTTPRequestHandler):
                 f'### Section-{index:02d}\n\nReading-paragraph-{index:02d}-' + 'durable-reading-' * 8
                 for index in range(40))
             text += '\n\n|Name|Value|\n|---|---|\n|Synthetic|Present|\n\n```text\nsynthetic-code-copy\n```'
+        if body == 'UI lifecycle scroll handoff.':
+            text += '\n\n' + '\n\n'.join(scroll_handoff_paragraphs())
         if body == 'UI lifecycle artifact markers.':
             text += '\n' + '\n'.join(re.findall(r'\[File: [^\]\n]+\]', str(latest)))
         if body == 'UI lifecycle dogfood inline files.':
@@ -154,15 +161,20 @@ class Provider(BaseHTTPRequestHandler):
             # Leave time to inspect real queued messages while dispatch is paused.
             if body.startswith('UI lifecycle queued pair:'):
                 time.sleep(3)
-            for piece in text.split(' '):
+            pieces = (text.split('\n\n') if body == 'UI lifecycle scroll handoff.' else text.split(' '))
+            for piece in pieces:
                 frame = {'id': 'lifecycle-reply', 'object': 'chat.completion.chunk',
                     'created': 0, 'model': model,
-                    'choices': [{'index': 0, 'delta': {'content': piece + ' '},
+                    'choices': [{'index': 0, 'delta': {'content': piece + ('\n\n' if body == 'UI lifecycle scroll handoff.' else ' ')},
                                  'finish_reason': None}]}
                 self.wfile.write(('data: ' + json.dumps(frame) + '\n\n').encode())
                 self.wfile.flush()
-                if body != 'UI lifecycle sidebar fade history.' and not body.startswith('UI lifecycle restoration older Ask '):
+                if body == 'UI lifecycle scroll handoff.':
+                    time.sleep(0.04)
+                elif body != 'UI lifecycle sidebar fade history.' and not body.startswith('UI lifecycle restoration older Ask '):
                     time.sleep(0.15)
+            if body == 'UI lifecycle scroll handoff.':
+                time.sleep(3)
             self.wfile.write(('data: ' + json.dumps({'id': 'lifecycle-reply',
                 'object': 'chat.completion.chunk', 'created': 0, 'model': model,
                 'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}]})

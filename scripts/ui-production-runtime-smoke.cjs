@@ -661,6 +661,7 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
     });
     await require('./ui-production-dogfood-runtime.cjs').runConversationDogfood({page,api,check,until,agent,awaitProcessed,output,uploads});
     await require('./ui-production-restoration-runtime.cjs').runRestoration({page,context,api,check,until,agent,rows,awaitProcessed,output});
+    await require('./ui-production-scroll-loadout-runtime.cjs').runScrollLoadout({page,context,api,check,until,output,awaitProcessed});
     await require('./ui-production-selection-focus-runtime.cjs').runSelectionFocus({page,api,check,until,agent,output});
     await require('./ui-production-message-dates-runtime.cjs').runMessageDates({page,context,api,check,until,agent,output,awaitProcessed});
     await require('./ui-production-ask-navigation-runtime.cjs').runAskNavigation({page,api,check,until,agent,output,awaitProcessed});

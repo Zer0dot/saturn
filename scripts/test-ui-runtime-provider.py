@@ -10,6 +10,14 @@ spec.loader.exec_module(provider)
 
 
 class ToolWireTest(unittest.TestCase):
+    def test_scroll_handoff_reply_has_seventy_stable_reading_anchors(self):
+        paragraphs = provider.scroll_handoff_paragraphs()
+        self.assertEqual(len(paragraphs), 70)
+        self.assertTrue(all(value.startswith(f'Scroll-reading-{index:02d}. ')
+                            for index, value in enumerate(paragraphs)))
+        self.assertTrue(all(len(value) > 300 for value in paragraphs))
+        self.assertIsNone(provider.fixture_tool('UI lifecycle scroll handoff.', []))
+
     def test_each_call_is_in_its_own_delta_for_the_openai_stream_consumer(self):
         calls = provider.fixture_tool('UI lifecycle queued pair:target-id.', [])
         frames = list(provider.tool_frames(calls, 'mock'))

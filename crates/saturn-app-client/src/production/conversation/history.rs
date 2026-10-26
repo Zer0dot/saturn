@@ -638,13 +638,22 @@ pub(super) fn display(
         .map(|node| node.title.clone())
         .unwrap_or_default();
     let stream_snapshot = streaming.read();
-    let mut entries = entries_with_stream(
+    let replacement = visible_stream.as_ref().and_then(|_| {
+        let sequence = history
+            .stream
+            .read()
+            .assistant_sequence
+            .get(&view.id)
+            .copied()?;
+        history.handoff.peek().replacement_for(&view.id, sequence)
+    });
+    let mut entries = entries_with_stream_replacement(
         &view.snapshot.entries,
         asks,
         &view.id,
         &name,
         me,
-        visible_stream.as_deref(),
+        (visible_stream.as_deref(), replacement),
     );
     if let Some(reasoning) = stream_snapshot
         .reasoning
@@ -773,14 +782,28 @@ pub(super) fn display(
     }
 }
 
+#[cfg(test)]
 fn entries_with_stream(
     rows: &[crate::models::HistoryEntry],
-    mut asks: Vec<Timed<TranscriptEntry>>,
+    asks: Vec<Timed<TranscriptEntry>>,
     agent: &str,
     name: &str,
     me: &str,
     stream: Option<&str>,
 ) -> Vec<TranscriptEntry> {
+    entries_with_stream_replacement(rows, asks, agent, name, me, (stream, None))
+}
+
+fn entries_with_stream_replacement(
+    rows: &[crate::models::HistoryEntry],
+    mut asks: Vec<Timed<TranscriptEntry>>,
+    agent: &str,
+    name: &str,
+    me: &str,
+    preview: (Option<&str>, Option<i64>),
+) -> Vec<TranscriptEntry> {
+    let (stream, replacement) = preview;
+    let stream = stream.filter(|text| !text.is_empty());
     // A block may collect details from ONE canonical row, never multiple rows
     // across an intervening Ask/answer that has not yet been merged.
     let names = super::projection::tool_names(rows);
@@ -795,6 +818,12 @@ fn entries_with_stream(
                 &names,
             )
             .into_iter()
+            .filter(|entry| {
+                !(stream.is_some()
+                    && replacement.is_some()
+                    && row.seq == replacement
+                    && matches!(entry, TranscriptEntry::Assistant { .. }))
+            })
             .map(|entry| Timed::seconds(row.created_at, entry))
         })
         .collect();
@@ -862,6 +891,61 @@ mod timeline_projection_tests {
             _ => "other",
         }
     }
+    #[test]
+    fn canonical_append_never_duplicates_its_live_preview_or_removes_old_assistants() {
+        let assistant = |seq| HistoryEntry {
+            role: "assistant".into(),
+            content: serde_json::json!("identical response"),
+            ..row(seq, seq as f64)
+        };
+        let rows = [assistant(1), row(2, 2.0), assistant(3)];
+        let live = entries_with_stream_replacement(
+            &rows,
+            vec![],
+            "agent",
+            "Agent",
+            "u",
+            (Some("identical response"), Some(3)),
+        );
+        assert_eq!(
+            live.iter().map(id).collect::<Vec<_>>(),
+            ["history-1", "history-2", "agent-stream"]
+        );
+        let settled =
+            entries_with_stream_replacement(&rows, vec![], "agent", "Agent", "u", (None, Some(3)));
+        assert_eq!(
+            settled.iter().map(id).collect::<Vec<_>>(),
+            ["history-1", "history-2", "history-3"]
+        );
+        assert_eq!(rows.len(), 3);
+        let empty = entries_with_stream_replacement(
+            &rows,
+            vec![],
+            "agent",
+            "Agent",
+            "u",
+            (Some(""), Some(3)),
+        );
+        assert_eq!(empty.len(), settled.len());
+        let legacy = HistoryEntry {
+            seq: None,
+            ..assistant(1)
+        };
+        let live = entries_with_stream_replacement(
+            &[legacy],
+            vec![],
+            "agent",
+            "Agent",
+            "u",
+            (Some("preview"), None),
+        );
+        assert_eq!(
+            live.len(),
+            2,
+            "unknown sequence cannot hide an older canonical row"
+        );
+    }
+
     #[test]
     fn paging_identity_is_snapshot_cursor_even_when_an_old_ask_stays_first() {
         let asks = || {

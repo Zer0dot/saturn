@@ -1,7 +1,7 @@
 //! Existing user keymap, routed to opt-in controllers, not legacy canvas state.
 use crate::models::{Action, KeyBinding, Keymap};
 use dioxus::prelude::*;
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", test))]
 use saturn_app_client::surfaces::shell::AgentAction;
 use saturn_app_client::surfaces::shell::ShellIntent;
 use std::{cell::RefCell, rc::Rc};
@@ -39,11 +39,8 @@ impl Routes {
             Action::ToggleAgentLauncher => self.navigation.call(ShellIntent::ToggleLauncher),
             Action::CreateAgent => self.chat.call(ShellIntent::CreateAgent),
             Action::ToggleAgentPanel => {
-                if let Some(id) = &self.selected {
-                    self.configuration.call(ShellIntent::AgentAction {
-                        agent_id: id.clone(),
-                        action: AgentAction::Loadout,
-                    });
+                if let Some(intent) = loadout_toggle(self.selected.as_deref(), self.loadout_open) {
+                    self.configuration.call(intent);
                 }
             }
             Action::EscapeOrSettings => self.escape(),
@@ -177,5 +174,37 @@ impl Drop for Listener {
             self.callback.as_ref().unchecked_ref(),
             true,
         );
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn loadout_toggle(selected: Option<&str>, open: bool) -> Option<ShellIntent> {
+    if open {
+        Some(ShellIntent::CloseLoadout)
+    } else {
+        selected.map(|agent_id| ShellIntent::AgentAction {
+            agent_id: agent_id.into(),
+            action: AgentAction::Loadout,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn panel_shortcut_closes_open_drawer_and_only_opens_a_selected_agent() {
+        assert!(matches!(
+            loadout_toggle(Some("agent"), true),
+            Some(ShellIntent::CloseLoadout)
+        ));
+        assert!(matches!(
+            loadout_toggle(None, true),
+            Some(ShellIntent::CloseLoadout)
+        ));
+        assert!(
+            matches!(loadout_toggle(Some("agent"), false), Some(ShellIntent::AgentAction { agent_id, action: AgentAction::Loadout }) if agent_id == "agent")
+        );
+        assert!(loadout_toggle(None, false).is_none());
     }
 }

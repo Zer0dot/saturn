@@ -13,6 +13,12 @@ impl Handoff {
         (self.key.as_ref().is_some_and(|key| key.agent == agent) && !self.text.is_empty())
             .then_some(self.text.as_str())
     }
+    pub fn replacement_for(&self, agent: &str, sequence: i64) -> Option<i64> {
+        self.key
+            .as_ref()
+            .filter(|key| key.agent == agent && sequence > self.baseline)
+            .map(|_| sequence)
+    }
     pub fn observe(
         &mut self,
         key: Option<ReadIdentity>,
@@ -108,6 +114,20 @@ mod tests {
         assert!(state.observe(key(1), None, 0, true).is_none());
         state.observe(key(1), None, 1, true);
         assert_eq!(state.text_for("a"), None);
+    }
+    #[test]
+    fn new_canonical_append_replaces_preview_without_hiding_old_history() {
+        let mut state = Handoff::default();
+        state.observe(key(1), Some("live reply"), 12, true);
+        assert_eq!(state.replacement_for("a", 12), None);
+        assert_eq!(state.replacement_for("other", 14), None);
+        assert_eq!(state.replacement_for("a", 14), Some(14));
+        state.observe(key(1), None, 14, true);
+        assert_eq!(state.replacement_for("a", 14), Some(14));
+        state.observe(key(1), Some("next turn"), 14, true);
+        assert_eq!(state.replacement_for("a", 14), None);
+        state.observe(key(2), Some("new selection"), 20, true);
+        assert_eq!(state.replacement_for("a", 20), None);
     }
     #[test]
     fn stale_timers_and_old_selection_cannot_affect_new_generation() {
