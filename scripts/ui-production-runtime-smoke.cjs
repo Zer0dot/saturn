@@ -527,6 +527,7 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
 
     try {
       await require('./ui-production-sidebar-runtime.cjs').runSidebarParity({page,api,check,until,awaitProcessed,output});
+      await require('./ui-production-sidebar-appearance-runtime.cjs').runSidebarAppearance({page,api,check,until,awaitProcessed,output});
     } finally {
       await check('isolated sidebar fixtures are terminated before later agent-cap scenarios',async()=>{
         const ids=['ui-sidebar-parent',...Array.from({length:18},(_,index)=>'ui-sidebar-child-'+index),...Array.from({length:18},(_,index)=>'ui-sidebar-root-'+index)];
@@ -660,6 +661,17 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
     });
     await require('./ui-production-dogfood-runtime.cjs').runConversationDogfood({page,api,check,until,agent,awaitProcessed,output,uploads});
     await require('./ui-production-restoration-runtime.cjs').runRestoration({page,context,api,check,until,agent,rows,awaitProcessed,output});
+    await require('./ui-production-selection-focus-runtime.cjs').runSelectionFocus({page,api,check,until,agent,output});
+    await require('./ui-production-message-dates-runtime.cjs').runMessageDates({page,context,api,check,until,agent,output,awaitProcessed});
+    await require('./ui-production-ask-navigation-runtime.cjs').runAskNavigation({page,api,check,until,agent,output,awaitProcessed});
+    await require('./ui-production-composer-placeholder-runtime.cjs').runComposerPlaceholder({page,context,check,until,output});
+    const spacing=require('./ui-production-composer-spacing-runtime.cjs');
+    await spacing.runComposerSpacing({page,api,check,until,agent,output,awaitProcessed});
+    await require('./ui-production-narrow-chat-runtime.cjs').runNarrowChatLayout({page,api,check,until,agent,output,awaitProcessed});
+    await require('./ui-production-question-shortcut-runtime.cjs').runQuestionShortcut({page,api,check,until,agent,output,awaitProcessed});
+    const queuedLayout=[];
+    await require('./ui-production-own-queue-runtime.cjs').runOwnQueue({page,context,api,check,until,agent,output,awaitProcessed,
+      assertLayout:async label=>{await spacing.assertComposerSpacing(page,label,queuedLayout);fs.writeFileSync(path.join(output,'composer-spacing-queue.json'),JSON.stringify(queuedLayout,null,2));}});
     await check('C1 configuration suite completes independently', async () => {
       const configurationContext = await browser.newContext({
         storageState:await context.storageState(), viewport:{width:1440,height:1000},

@@ -2,9 +2,11 @@
 mod drawer;
 mod launcher;
 mod model;
+mod names;
 mod navigation;
 mod platform;
 mod scene;
+mod scroll_edges;
 
 pub use model::*;
 pub use navigation::{AgentAvatar, AgentStatusView, ShellHeader, ShellNavigation};
@@ -69,24 +71,13 @@ pub fn ShellFrame(
     }));
     let narrow = platform::use_narrow();
     let compact = platform::use_compact();
-    // This is transient presentation only. Never overwrite the controlled desktop
-    // width/collapse preference merely because the viewport crossed a breakpoint.
-    let mut compact_open = use_signal(|| false);
-    use_effect(use_reactive!(|compact| {
-        if !compact {
-            compact_open.set(false);
-        }
-    }));
-    let sidebar = sidebar.presented(compact, compact_open());
     let on_intent = EventHandler::new(move |intent: ShellIntent| {
-        if compact {
-            if intent == ShellIntent::ToggleSidebar {
-                compact_open.set(!compact_open());
-                return;
-            }
-            if intent.closes_compact_navigation() {
-                compact_open.set(false);
-            }
+        if compact && !sidebar.collapsed && intent.closes_compact_navigation() {
+            on_intent.call(ShellIntent::SidebarChanged(SidebarState {
+                collapsed: true,
+                dragging: false,
+                ..sidebar
+            }));
         }
         on_intent.call(intent);
     });

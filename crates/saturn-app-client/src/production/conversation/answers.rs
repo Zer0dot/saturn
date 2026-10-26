@@ -2,7 +2,7 @@
 use std::collections::HashMap;
 
 use dioxus::prelude::*;
-use saturn_app_client::surfaces::conversation::TranscriptEntry;
+use saturn_app_client::surfaces::conversation::{answer_shortcut, TranscriptEntry};
 use saturn_app_client::ui::{ActionButton, DialogFrame};
 
 use super::{actions::Actions, projection};
@@ -249,6 +249,12 @@ pub(super) fn SecureForm(question: PendingQuestion, answers: AnswersProps) -> El
     let can_submit = !submitting && values.read().iter().all(|value| !value.trim().is_empty());
     let mut close = owner;
     let submit = owner;
+    let on_submit = EventHandler::new(move |_| {
+        if can_submit && submit.submit(id.clone(), Some(values.peek().clone())) {
+            let length = values.peek().len();
+            values.set(vec![String::new(); length]);
+        }
+    });
     rsx! {
         DialogFrame { id: "production-protected-request", title: "Protected credential request",
             on_close: move |_| { close.state.write().secure = None; },
@@ -257,17 +263,18 @@ pub(super) fn SecureForm(question: PendingQuestion, answers: AnswersProps) -> El
                 label { r#for: format!("secure-value-{index}"), "{prompt}" }
                 input { id: format!("secure-value-{index}"), r#type: "password", autocomplete: "off", disabled: submitting,
                     value: values.read()[index].clone(),
+                    onkeydown: move |event: KeyboardEvent| {
+                        if event.key() == Key::Enter && answer_shortcut(event.modifiers().ctrl(), event.modifiers().shift() || event.modifiers().alt() || event.modifiers().meta(), event.is_auto_repeating(), event.is_composing()) {
+                            event.prevent_default(); event.stop_propagation();
+                            on_submit.call(());
+                        }
+                    },
                     oninput: move |event| { values.write()[index] = event.value(); }
                 }
             }
             if let Some(error) = error { p { role: "alert", "{error}" } }
             ActionButton { label: "Submit securely", disabled: !can_submit, busy: submitting,
-                onclick: move |_| {
-                    if submit.submit(id.clone(), Some(values.peek().clone())) {
-                        let length = values.peek().len();
-                        values.set(vec![String::new(); length]);
-                    }
-                }
+                onclick: move |_| on_submit.call(())
             }
         }
     }

@@ -21,6 +21,51 @@ class ToolWireTest(unittest.TestCase):
         self.assertEqual(frames[-1]['choices'][0]['finish_reason'], 'tool_calls')
         self.assertIsNone(provider.fixture_tool('UI lifecycle queued pair:target-id.', [{'tool_calls':calls}]))
 
+    def test_long_sidebar_request_uses_the_real_human_question_tool_once(self):
+        call = provider.fixture_tool('UI lifecycle sidebar request details.', [])
+        self.assertEqual(call['function']['name'], 'ask_user')
+        import json
+        questions = json.loads(call['function']['arguments'])['questions']
+        self.assertGreater(len(questions[0]['question']), 64)
+        self.assertEqual(len(questions), 1)
+        self.assertNotIn('options', questions[0])
+        self.assertIsNone(provider.fixture_tool('UI lifecycle sidebar request details.', [{'tool_calls': [call]}]))
+
+    def test_shortcut_questions_keep_distinct_callbacks_and_one_call_per_delta(self):
+        import json
+        calls = provider.fixture_tool('UI lifecycle shortcut questions.', [])
+        self.assertEqual([call['id'] for call in calls], ['shortcut-first', 'shortcut-second'])
+        arguments = [json.loads(call['function']['arguments']) for call in calls]
+        self.assertTrue(all(call['function']['name'] == 'ask_user' for call in calls))
+        self.assertTrue(all(value['target_user'] == 'UI lifecycle tester' for value in arguments))
+        self.assertEqual(arguments[0]['questions'], [
+            {'question': 'Shortcut color', 'options': ['Amber', 'Blue']},
+            {'question': 'Shortcut note'}])
+        self.assertEqual(arguments[1]['questions'], [{'question': 'Other shortcut answer'}])
+        frames = list(provider.tool_frames(calls, 'mock'))
+        self.assertEqual([len(frame['choices'][0]['delta']['tool_calls']) for frame in frames[:-1]], [1, 1])
+        self.assertIsNone(provider.fixture_tool('UI lifecycle shortcut questions.', [{'tool_calls': calls}]))
+
+    def test_shortcut_credential_fixture_has_an_independent_protected_identity(self):
+        import json
+        call = provider.fixture_tool('UI lifecycle shortcut protected.', [])
+        self.assertEqual(call['id'], 'shortcut-protected')
+        self.assertEqual(call['function']['name'], 'create_http_integration')
+        args = json.loads(call['function']['arguments'])
+        self.assertEqual(args['name'], 'Synthetic UI shortcut credential fixture')
+        self.assertEqual(args['tool_name'], 'synthetic_ui_shortcut_fixture')
+        self.assertEqual(args['auth_kind'], 'bearer')
+        self.assertIsNone(provider.fixture_tool('UI lifecycle shortcut protected.', [{'tool_calls': [call]}]))
+
+    def test_sidebar_fork_proof_uses_the_actual_ask_agent_tool_once(self):
+        import json
+        call = provider.fixture_tool('UI lifecycle sidebar ask target.', [])
+        self.assertEqual(call['function']['name'], 'ask_agent')
+        args = json.loads(call['function']['arguments'])
+        self.assertEqual(args['target_agent'], 'UI sidebar Ask fork target')
+        self.assertEqual(args['question'], 'UI lifecycle sidebar ask waiting.')
+        self.assertIsNone(provider.fixture_tool('UI lifecycle sidebar ask target.', [{'tool_calls': [call]}]))
+
     def test_single_tool_has_the_same_terminal_wire_shape(self):
         call = provider.fixture_tool('UI lifecycle tool inspection.', [])
         frames = list(provider.tool_frames(call, 'mock'))

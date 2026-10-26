@@ -17,6 +17,23 @@ pub(super) fn bounded(height: f64, viewport: f64) -> f64 {
     }
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Debug, PartialEq)]
+enum Height {
+    Css,
+    Content,
+    Manual(f64),
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn height(empty: bool, manual: Option<f64>) -> Height {
+    match manual {
+        Some(height) => Height::Manual(height),
+        None if empty => Height::Css,
+        None => Height::Content,
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Sizing {
     #[cfg(target_arch = "wasm32")]
@@ -41,6 +58,7 @@ pub(super) fn use_sizing(
         memory.owner = owner.clone();
         memory.input = input;
         memory.manual = manual;
+        memory.empty = text.is_empty();
         memory.locked = locked;
         memory.on_intent = Some(on_intent);
     }
@@ -104,11 +122,17 @@ impl Sizing {
                 return;
             };
             let style = element.style();
-            let height = if let Some(manual) = memory.manual {
-                manual
-            } else {
-                let _ = style.set_property("height", "auto");
-                f64::from(element.scroll_height())
+            let height = match height(memory.empty, memory.manual) {
+                Height::Css => {
+                    // Empty inputs follow loaded responsive CSS, not early font metrics.
+                    let _ = style.remove_property("height");
+                    return;
+                }
+                Height::Manual(height) => height,
+                Height::Content => {
+                    let _ = style.set_property("height", "auto");
+                    f64::from(element.scroll_height())
+                }
             };
             let _ = style.set_property("height", &format!("{}px", bounded(height, viewport())));
         }
@@ -121,6 +145,7 @@ struct Memory {
     input: String,
     owner: String,
     manual: Option<f64>,
+    empty: bool,
     locked: bool,
     drag: Option<(f64, f64)>,
     on_intent: Option<EventHandler<super::ComposerIntent>>,
@@ -212,6 +237,14 @@ impl Drop for Listeners {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn empty_auto_inputs_rely_on_css_while_typed_and_manual_inputs_keep_their_pipeline() {
+        assert_eq!(height(true, None), Height::Css);
+        assert_eq!(height(false, None), Height::Content);
+        assert_eq!(height(true, Some(144.0)), Height::Manual(144.0));
+        assert_eq!(height(false, Some(144.0)), Height::Manual(144.0));
+    }
+
     #[test]
     fn content_and_manual_heights_share_finite_responsive_bounds() {
         assert_eq!(bounded(1000.0, 900.0), 360.0);

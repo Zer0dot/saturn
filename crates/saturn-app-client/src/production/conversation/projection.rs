@@ -530,3 +530,50 @@ mod tests {
         assert_ne!(first, stable_id(&row));
     }
 }
+
+/// Default/missing legacy timestamps and values outside the browser Date range are unknown.
+pub(super) fn valid_recorded_timestamp(value: f64) -> bool {
+    value.is_finite() && value > 0.0 && value <= 8_640_000_000_000.0
+}
+
+pub(super) fn recorded_dates(
+    entries: &[HistoryEntry],
+) -> std::collections::HashMap<String, RecordedMessageDate> {
+    entries
+        .iter()
+        .filter_map(|entry| {
+            if !valid_recorded_timestamp(entry.created_at) {
+                return None;
+            }
+            recorded_date(entry.created_at).map(|date| (stable_id(entry), date))
+        })
+        .collect()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn recorded_date(timestamp: f64) -> Option<RecordedMessageDate> {
+    let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(timestamp * 1000.0));
+    date.get_time().is_finite().then(|| RecordedMessageDate {
+        label: crate::helpers::format::format_local_datetime(timestamp),
+        datetime: date.to_iso_string().into(),
+    })
+}
+
+// The product formatter uses the browser's timezone; native source/SSR checks
+// supply explicit fixture metadata instead of inventing a server-side timezone.
+#[cfg(not(target_arch = "wasm32"))]
+fn recorded_date(_timestamp: f64) -> Option<RecordedMessageDate> {
+    None
+}
+
+#[cfg(test)]
+mod recorded_date_tests {
+    use super::valid_recorded_timestamp;
+    #[test]
+    fn missing_or_invalid_dates_are_not_fabricated() {
+        for timestamp in [0.0, -1.0, f64::NAN, f64::INFINITY, 8_640_000_000_001.0] {
+            assert!(!valid_recorded_timestamp(timestamp));
+        }
+        assert!(valid_recorded_timestamp(1_795_000_123.25));
+    }
+}

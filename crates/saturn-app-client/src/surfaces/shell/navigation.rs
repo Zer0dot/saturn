@@ -89,7 +89,7 @@ pub fn ShellNavigation(
                     span { "Saturn" }
                 }
             }
-            div { class: "ui-shell-sidebar-scroll",
+            scroll_edges::ScrollBoundary { id: format!("{id}-scroll"), class: "ui-shell-sidebar-scroll-frame", viewport_class: "ui-shell-sidebar-scroll",
                 button { class: "ui-shell-nav-row ui-shell-new", title: "New chat", aria_label: "New chat",
                     onclick: move |_| on_intent.call(ShellIntent::NewChat),
                     span { class: "ui-shell-nav-icon", aria_hidden: "true", "+" }
@@ -118,8 +118,8 @@ pub fn ShellNavigation(
                                 onclick: { let agent_id = request.agent_id.clone(); let request_id = request.oldest_request_id.clone(); move |_| on_intent.call(ShellIntent::OpenRequest { agent_id: agent_id.clone(), request_id: request_id.clone() }) },
                                 span { class: "ui-shell-avatar", aria_hidden: "true", span { class: "ui-shell-avatar-glyph", "{request.agent_name.chars().next().unwrap_or('?')}" } }
                                 span { class: "ui-shell-label ui-shell-request-text",
-                                    strong { "{request.agent_name}" }
-                                    span { "{request.safe_preview}" }
+                                    names::AgentName { id: format!("{id}-request-name-{}", request.agent_id), name: request.agent_name.clone() }
+                                    names::AgentName { id: format!("{id}-request-detail-{}", request.agent_id), name: request.safe_preview.clone(), detail: true }
                                 }
                                 span { class: "ui-shell-count", "{request.pending_requests}" }
                             }
@@ -137,9 +137,9 @@ pub fn ShellNavigation(
                             span { "Favorites" }
                             span { class: "ui-shell-favorites-count", "{favorite_count}" }
                         }
-                        div { id: favorites_id, class: "ui-shell-favorites-list", hidden: !navigation.favorites_open,
+                        scroll_edges::ScrollBoundary { id: favorites_id.clone(), class: "ui-shell-favorites-scroll-frame", viewport_class: "ui-shell-favorites-list", hidden: !navigation.favorites_open,
                             for agent in navigation.agents.iter().filter(|agent| agent.favorite) {
-                                FavoriteNavRow { key: "fav-{agent.id}", agent: agent.clone(), selected: navigation.selected_agent.as_ref() == Some(&agent.id), on_intent }
+                                FavoriteNavRow { key: "fav-{agent.id}", prefix: id.clone(), agent: agent.clone(), selected: navigation.selected_agent.as_ref() == Some(&agent.id), on_intent }
                             }
                         }
                     }
@@ -207,7 +207,7 @@ fn AgentTreeBranch(
     rsx! {
         div { class: if parent { "ui-shell-tree-node ui-shell-tree-parent" } else { "ui-shell-tree-node" }, "data-agent-id": branch.agent.id.clone(), "data-scroll": (branch.agent.depth == 0 && branch.descendants > 3).to_string(),
             div { class: "ui-shell-tree-line",
-                AgentNavRow { agent: branch.agent.clone(), selected: selected_id.as_ref() == Some(&branch.agent.id), on_intent }
+                AgentNavRow { prefix: prefix.clone(), agent: branch.agent.clone(), selected: selected_id.as_ref() == Some(&branch.agent.id), on_intent }
                 if parent {
                     button { class: "ui-shell-branch-toggle ui-shell-label", r#type: "button",
                         aria_label: format!("{} descendants · {count_label}", branch.agent.name),
@@ -218,14 +218,12 @@ fn AgentTreeBranch(
                 }
             }
             if parent {
-                div { id: children_id, class: "ui-shell-branch-body", "data-open": open().to_string(), inert: (!open()).then_some("true"),
-                    div { class: "ui-shell-branch-inner",
+                scroll_edges::ScrollBoundary { id: children_id.clone(), class: "ui-shell-branch-body", viewport_class: "ui-shell-branch-inner", open: open(),
                         div { class: "ui-shell-tree-children",
                             for child in branch.children {
                                 AgentTreeBranch { key: "{child.agent.id}", prefix: prefix.clone(), branch: child, selected_id: selected_id.clone(), rail, on_intent }
                             }
                         }
-                    }
                 }
             }
         }
@@ -238,6 +236,7 @@ fn descendant_label(count: usize) -> String {
 
 #[component]
 fn FavoriteNavRow(
+    prefix: String,
     agent: AgentRow,
     selected: bool,
     on_intent: EventHandler<ShellIntent>,
@@ -274,17 +273,22 @@ fn FavoriteNavRow(
             AgentAvatar { agent: agent.clone() }
             span { class: "ui-shell-label ui-shell-favorite-copy",
                 span { class: "ui-shell-favorite-line",
-                    strong { "{agent.name}" }
+                    names::AgentName { id: format!("{prefix}-favorite-name-{}", agent.id), name: agent.name.clone() }
                     span { class: "ui-shell-favorite-star", aria_hidden: "true", "★" }
                 }
-                span { class: "ui-shell-favorite-role", "{agent.role}" }
+                names::AgentName { id: format!("{prefix}-favorite-role-{}", agent.id), name: agent.role.clone(), detail: true, class: "ui-shell-favorite-role" }
             }
         }
     }
 }
 
 #[component]
-fn AgentNavRow(agent: AgentRow, selected: bool, on_intent: EventHandler<ShellIntent>) -> Element {
+fn AgentNavRow(
+    prefix: String,
+    agent: AgentRow,
+    selected: bool,
+    on_intent: EventHandler<ShellIntent>,
+) -> Element {
     let depth = agent.depth.min(2);
     let class = format!(
         "ui-shell-agent-row ui-shell-depth-{depth}{}",
@@ -315,7 +319,7 @@ fn AgentNavRow(agent: AgentRow, selected: bool, on_intent: EventHandler<ShellInt
                 }
             },
             AgentAvatar { agent: agent.clone() }
-            span { class: "ui-shell-label ui-shell-agent-text", strong { "{agent.name}" } span { "{agent.role}" } }
+            span { class: "ui-shell-label ui-shell-agent-text", names::AgentName { id: format!("{prefix}-tree-name-{}", agent.id), name: agent.name.clone() } names::AgentName { id: format!("{prefix}-tree-role-{}", agent.id), name: agent.role.clone(), detail: true } }
             span { class: "ui-shell-row-status ui-shell-status-{agent.status.class()}", "data-stale": agent.stale.to_string(), aria_hidden: "true" }
         }
     }
@@ -434,6 +438,17 @@ pub fn ShellHeader(
     let capabilities = model.capabilities;
     rsx! {
         header { class: "ui-shell-header",
+            div { class: "ui-shell-header-avatar", role: "group", aria_label: format!("{} avatar", model.agent.name), title: model.agent.name.clone(),
+                AgentAvatar { agent: model.agent.clone() }
+                if capabilities.avatar {
+                    button { class: "ui-shell-header-avatar-edit", r#type: "button", aria_label: "Edit avatar", title: "Edit avatar", disabled: model.busy,
+                        onclick: move |_| act.call(AgentAction::Avatar),
+                        svg { view_box: "0 0 24 24", fill: "none", "aria-hidden": "true",
+                            path { d: "M15 5l4 4M4 20l4-1L20 7a2.8 2.8 0 0 0-4-4L4 15l-1 5Z", stroke: "currentColor", stroke_width: "1.6", stroke_linecap: "round", stroke_linejoin: "round" }
+                        }
+                    }
+                }
+            }
             div { class: "ui-shell-header-actions",
                 if capabilities.stop { HeaderAction { label: "Stop", disabled: model.busy, onclick: move |_| act.call(AgentAction::Stop) } }
                 if capabilities.retry && model.agent.status == AgentStatus::Error { HeaderAction { label: "Retry", disabled: model.busy, onclick: move |_| act.call(AgentAction::Retry) } }
@@ -569,5 +584,22 @@ mod tests {
             assert!(section.contains(&format!("ui-shell-avatar-{}", status.class())));
             assert!(section.contains(status.label()));
         }
+    }
+    #[test]
+    fn uploaded_photo_keeps_status_orbits_and_full_accessible_row_name() {
+        let html = render(|| {
+            let mut model = super::super::preview::fixture_navigation(true);
+            let mut agent = model.agents.remove(0);
+            agent.name = "Ship agent spawn time statistics and preserve the complete title".into();
+            agent.avatar_src = Some("/api/v1/files/photo.png".into());
+            rsx! { AgentNavRow { prefix: "test", agent, selected: true, on_intent: |_| {} } }
+        });
+        assert!(html.contains("aria-label=\"Ship agent spawn time statistics and preserve the complete title · Working\""));
+        assert!(html.contains("src=\"/api/v1/files/photo.png\""));
+        assert!(html.contains("alt=\"\""));
+        assert!(html.contains("ui-shell-avatar-working"));
+        assert_eq!(html.matches("viewBox=\"0 0 72 60\"").count(), 2);
+        assert!(html.contains("ui-shell-agent-name-copy"));
+        assert!(!html.contains("ui-shell-avatar-glyph"));
     }
 }

@@ -238,6 +238,8 @@ module.exports.runConversationDogfood = async ({page,api,check,until,agent:origi
       const viewport=page.viewportSize();
       for(const size of [viewport,{width:390,height:844}]){
         await page.setViewportSize(size);
+        if(await page.getByRole('button',{name:'Close navigation',exact:true}).count())await page.getByRole('button',{name:'Collapse sidebar',exact:true}).click();
+        await until(()=>page.locator('.ui-shell-main').evaluate(node=>node.inert),value=>!value,'keyboard Jump pose explicitly closes the remembered navigation overlay');
         await layoutPair('viewport '+size.width);
       }
       await page.setViewportSize(viewport);

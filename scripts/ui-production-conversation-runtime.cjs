@@ -241,7 +241,7 @@ module.exports.runConversationParity = async ({page, context, api, check, until,
       assert.equal((await api('GET',`callbacks/${ids.callback_id}`)).status,'failed','failure record remains failed');
     } finally { await api('POST','dispatcher/resume',{}); await select(); }
   });
-  await check('single queued agent and callback Delete uses canonical ID, cancel and failure retry without clearing siblings', async () => {
+  await check('foreign agent queues stay out of personal presentation while exact-ID inbox deletion preserves callback lifecycle', async () => {
     await select();
     const marker = `UI lifecycle queued pair:${agent.id}.`;
     const sender = await api('POST','agents',{title:'Queue sender proof'});
@@ -257,35 +257,30 @@ module.exports.runConversationParity = async ({page, context, api, check, until,
       fs.writeFileSync(path.join(output,'queue-tool-proof.json'),JSON.stringify({sender:sender.id,history:await api('GET',`agents/${sender.id}/history?limit=40&order=asc`),queued:[standard,callback]},null,2));
       const survivor = await api('POST',`agents/${agent.id}/inbox`,{payload:'UI lifecycle per-item survivor.'});
       const item = id => page.locator(`.cv-queue-item[data-queue-id="${id}"]`);
-      await item(standard.id).getByRole('button',{name:'Delete',exact:true}).click();
-      let confirm = page.getByRole('dialog',{name:'Delete queued message',exact:true});
+      await item(survivor.id).getByRole('button',{name:'Remove',exact:true}).waitFor();
+      assert.equal(await item(standard.id).count(),0);
+      assert.equal(await item(callback.id).count(),0);
+      const beforeCancel=(await api('GET',`agents/${agent.id}/inbox`)).map(row=>row.id).sort();
+      await page.locator('.cv-queue').getByRole('button',{name:'Clear all',exact:true}).click();
+      const confirm=page.getByRole('dialog',{name:'Clear queued messages',exact:true});
+      assert.match(await confirm.innerText(),/including messages from agents and other people/);
       await confirm.getByRole('button',{name:'Cancel',exact:true}).click();
-      assert((await api('GET',`agents/${agent.id}/inbox`)).some(row=>row.id===standard.id),'Cancel leaves exact row');
-      await item(standard.id).getByRole('button',{name:'Delete',exact:true}).click();
-      const removed = await withResponse(page, response=>response.request().method()==='DELETE' && new URL(response.url()).pathname===`/api/v1/agents/${agent.id}/inbox/${standard.id}`, async () => {
-        await confirm.getByRole('button',{name:'Delete message',exact:true}).click();
-      });
-      assert(removed.ok());
-      await item(standard.id).waitFor({state:'detached'});
+      assert.deepEqual((await api('GET',`agents/${agent.id}/inbox`)).map(row=>row.id).sort(),beforeCancel);
+      await api('DELETE',`agents/${agent.id}/inbox/${standard.id}`);
+      assert(!(await api('GET',`agents/${agent.id}/inbox`)).some(row=>row.id===standard.id));
       const url = `**/api/v1/agents/${agent.id}/inbox/${callback.id}`;
       await page.route(url,route=>route.abort('failed'));
       try {
-        await item(callback.id).getByRole('button',{name:'Delete',exact:true}).click();
-        await confirm.waitFor();
-        assert.match(await confirm.innerText(),/callback will fail.*asker will be notified/is);
-        await confirm.getByRole('button',{name:'Delete message',exact:true}).click();
-        await page.getByRole('alert').filter({hasText:'Could not remove queued message'}).waitFor();
-        assert.equal((await api('GET',`callbacks/${callback.callback_id}`)).status,'pending','failed transport has no cascade');
+        const failure=await page.evaluate(async endpoint=>{
+          try { await fetch(endpoint,{method:'DELETE'});return false; } catch { return true; }
+        },`/api/v1/agents/${agent.id}/inbox/${callback.id}`);
+        assert(failure,'failed browser transport sends no deletion');
+        assert.equal((await api('GET',`callbacks/${callback.callback_id}`)).status,'pending');
       } finally { await page.unroute(url); }
-      await item(callback.id).getByRole('button',{name:'Delete',exact:true}).click();
-      const deleted = await withResponse(page, response=>response.request().method()==='DELETE' && new URL(response.url()).pathname===`/api/v1/agents/${agent.id}/inbox/${callback.id}`, async () => {
-        await confirm.getByRole('button',{name:'Delete message',exact:true}).click();
-      });
-      assert(deleted.ok());
-      await item(callback.id).waitFor({state:'detached'});
+      await api('DELETE',`agents/${agent.id}/inbox/${callback.id}`);
       assert.equal((await api('GET',`callbacks/${callback.callback_id}`)).status,'failed');
       const remaining = await api('GET',`agents/${agent.id}/inbox`);
-      assert(remaining.some(row=>row.id===survivor.id),'single Delete retains independent sibling');
+      assert(remaining.some(row=>row.id===survivor.id),'single API Delete retains independent sibling');
       assert((await api('GET',`agents/${sender.id}/inbox`)).some(row=>row.callback_id===callback.callback_id && row.msg_type==='callback_failed'),'real cascade notifies the actual asker');
     } catch (error) {
       const state = {sender:await api('GET',`agents/${sender.id}`),
@@ -301,7 +296,7 @@ module.exports.runConversationParity = async ({page, context, api, check, until,
     }
   });
 
-  await check('two human accounts retain personal Remove versus explicit management Delete with exact-ID sibling isolation', async () => {
+  await check('other human queues remain canonical but hidden while personal Remove isolates equal-text IDs', async () => {
     await select();
     const other = await context.browser().newContext();
     const endpoint = path => new URL('/api/v1/'+path,page.url()).href;
@@ -319,22 +314,12 @@ module.exports.runConversationParity = async ({page, context, api, check, until,
       assert.equal(external.sender.id,second.id);
       const item = id => page.locator(`.cv-queue-item[data-queue-id="${id}"]`);
       await item(own.id).getByRole('button',{name:'Remove',exact:true}).waitFor();
-      const foreign = item(external.id);
-      await foreign.getByRole('button',{name:'Delete',exact:true}).waitFor();
-      assert.equal(await foreign.getByRole('button',{name:'Remove',exact:true}).count(),0);
-      assert.equal(await foreign.getByRole('button',{name:'Edit',exact:true}).count(),0);
-      await foreign.getByRole('button',{name:'Delete',exact:true}).click();
-      const confirm = page.getByRole('dialog',{name:'Delete queued message',exact:true});
-      assert.match(await confirm.innerText(),/another person/i);
-      await confirm.getByRole('button',{name:'Cancel',exact:true}).click();
+      assert.equal(await item(external.id).count(),0,'another human is not in the personal queue');
       assert((await api('GET',`agents/${agent.id}/inbox`)).some(row=>row.id===external.id));
-      await foreign.getByRole('button',{name:'Delete',exact:true}).click();
-      const removed = await withResponse(page, response=>response.request().method()==='DELETE' && new URL(response.url()).pathname===`/api/v1/agents/${agent.id}/inbox/${external.id}`, async () => {
-        await confirm.getByRole('button',{name:'Delete message',exact:true}).click();
-      });
-      assert(removed.ok()); await foreign.waitFor({state:'detached'});
+      await api('DELETE',`agents/${agent.id}/inbox/${external.id}`);
+      assert(!(await api('GET',`agents/${agent.id}/inbox`)).some(row=>row.id===external.id));
       const after = await api('GET',`agents/${agent.id}/inbox`);
-      assert(after.some(row=>row.id===own.id && row.payload===text),'canonical own sibling survives identical-payload foreign Delete');
+      assert(after.some(row=>row.id===own.id && row.payload===text),'canonical own sibling survives identical-payload foreign API Delete');
       await item(own.id).getByRole('button',{name:'Remove',exact:true}).click();
       await item(own.id).waitFor({state:'detached'});
     } finally { await other.close(); await api('POST','dispatcher/resume',{}); }

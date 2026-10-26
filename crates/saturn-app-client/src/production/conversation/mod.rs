@@ -13,6 +13,7 @@ mod history;
 mod projection;
 mod queue;
 mod reconciliation;
+mod selection_focus;
 mod timeline;
 mod typing;
 // Shared pure marker resolver; neither caller mounts the other's controller.
@@ -92,6 +93,7 @@ pub(super) fn use_conversation(
         pending: pending_questions,
         actions,
     };
+    let request_composer_focus = selection_focus::use_selection_focus(actions);
     let mut asks = asks::use_asks(actions);
     let history = history::use_history(actions);
     let visible_stream = typing::use_typing(history.clone(), streaming);
@@ -504,7 +506,7 @@ pub(super) fn use_conversation(
                 } }
             }
             if let Some(error) = ask_error { p { role: "alert", class: "cv-muted", "{error}" } }
-            Composer { display, commands, ask_available, on_intent: on_composer, on_attachments }
+            Composer { display, commands, ask_available, placeholder: if selected.is_none() { "What will you build next?" } else { "Message…" }, on_intent: on_composer, on_attachments }
         },
         overlays: rsx! {
             {controls.overlays}
@@ -525,6 +527,7 @@ pub(super) fn use_conversation(
         },
         needs_you,
         on_shell_intent,
+        request_composer_focus,
     }
 }
 

@@ -40,18 +40,6 @@ impl SidebarState {
             self.expanded_width.clamp(260., 480.)
         }
     }
-    /// Keep the desktop preference intact while a compact rail/overlay is shown.
-    pub fn presented(self, compact: bool, overlay_open: bool) -> Self {
-        if compact {
-            Self {
-                collapsed: !overlay_open,
-                dragging: false,
-                ..self
-            }
-        } else {
-            self
-        }
-    }
     pub fn dragged(self, client_x: f64) -> Self {
         Self {
             expanded_width: if client_x < 208. {
@@ -391,10 +379,15 @@ mod tests {
             collapsed: false,
             dragging: true,
         };
-        assert_eq!(desktop.presented(true, false).width(), 58.);
-        assert_eq!(desktop.presented(true, true).width(), 480.);
-        assert_eq!(desktop.presented(false, false), desktop);
-        assert_eq!(desktop.presented(false, true), desktop);
+        assert_eq!(desktop.width(), 480.);
+        assert_eq!(
+            SidebarState {
+                collapsed: true,
+                ..desktop
+            }
+            .width(),
+            58.
+        );
         assert!(ShellIntent::SelectAgent("atlas".into()).closes_compact_navigation());
         assert!(ShellIntent::NewChat.closes_compact_navigation());
         assert!(!ShellIntent::ToggleSidebar.closes_compact_navigation());

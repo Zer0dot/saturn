@@ -17,6 +17,7 @@ pub(super) struct ConversationAdapter {
     pub operation: StartOperation,
     pub needs_you: Vec<NeedsYouRow>,
     pub on_shell_intent: EventHandler<ShellIntent>,
+    pub request_composer_focus: EventHandler<String>,
 }
 
 /// Graph projection plus presentation-local state. No callback submission store.

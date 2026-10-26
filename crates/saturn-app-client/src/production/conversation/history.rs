@@ -622,6 +622,7 @@ pub(super) fn display(
             agent_name: String::new(),
             viewer_id: me.to_owned(),
             entries: vec![],
+            recorded_dates: Default::default(),
             queue: vec![],
             history: HistoryState::Loading,
             reconnecting: !history.stream.read().connected,
@@ -675,6 +676,10 @@ pub(super) fn display(
         .iter()
         .filter_map(|row| row.message_id.as_deref())
         .collect();
+    let queue_session_current = view
+        .session
+        .as_ref()
+        .is_some_and(|session| history.actions.session_current(session));
     let mut queue = Vec::new();
     for message in &view.inbox {
         use super::reconciliation::{placement, Placement};
@@ -718,6 +723,16 @@ pub(super) fn display(
             can_edit: false,
         };
         if place == Placement::Queue {
+            if !super::queue::visible_to(
+                message
+                    .sender
+                    .as_ref()
+                    .map(|sender| (sender.kind.as_str(), sender.id.as_deref())),
+                user.user.as_ref().map(|user| user.id.as_str()),
+                queue_session_current,
+            ) {
+                continue;
+            }
             queue.push(QueuedMessage {
                 can_delete: !own && deletable(message) && !view.removing.contains(&message.id),
                 message: human,
@@ -735,6 +750,7 @@ pub(super) fn display(
         agent_name: name,
         viewer_id: me.to_owned(),
         entries,
+        recorded_dates: super::projection::recorded_dates(&view.snapshot.entries),
         queue,
         history: if let Some(error) = &view.error {
             HistoryState::Failed(error.clone())

@@ -32,7 +32,10 @@ struct Presentation {
 impl Default for Presentation {
     fn default() -> Self {
         Self {
-            sidebar: SidebarState::default(),
+            sidebar: SidebarState {
+                collapsed: read_sidebar_collapsed(),
+                ..SidebarState::default()
+            },
             needs_open: true,
             favorites_open: true,
             agents_open: true,
@@ -211,8 +214,12 @@ pub(super) fn use_navigation(needs_you: Vec<NeedsYouRow>) -> NavigationAdapter {
                 let mut p = presentation.write();
                 p.sidebar.collapsed = !p.sidebar.collapsed;
                 p.sidebar.dragging = false;
+                store_sidebar_collapsed(p.sidebar.collapsed);
             }
             ShellIntent::SidebarChanged(sidebar) => {
+                if presentation.peek().sidebar.collapsed != sidebar.collapsed {
+                    store_sidebar_collapsed(sidebar.collapsed);
+                }
                 presentation.write().sidebar = SidebarState {
                     expanded_width: if sidebar.expanded_width.is_finite() {
                         sidebar.expanded_width.clamp(260., 480.)
@@ -468,5 +475,66 @@ async fn perform(ticket: &Ticket) -> Result<String, String> {
             .await
             .map(|_| "Agent duplicated. The new agent appears through live updates.".into())
             .map_err(|e| api::duplicate_error_message(&e)),
+    }
+}
+
+fn sidebar_collapsed(value: Option<&str>, compact: bool) -> bool {
+    match value {
+        Some("true") => true,
+        Some("false") => false,
+        _ => compact,
+    }
+}
+
+fn read_sidebar_collapsed() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    let value = web_sys::window()
+        .and_then(|window| window.local_storage().ok().flatten())
+        .and_then(|storage| {
+            storage
+                .get_item("saturn_ui_sidebar_collapsed")
+                .ok()
+                .flatten()
+        });
+    #[cfg(not(target_arch = "wasm32"))]
+    let value = None::<String>;
+    #[cfg(target_arch = "wasm32")]
+    let compact = web_sys::window()
+        .and_then(|window| window.inner_width().ok())
+        .and_then(|width| width.as_f64())
+        .is_some_and(|width| width < 900.);
+    #[cfg(not(target_arch = "wasm32"))]
+    let compact = false;
+    sidebar_collapsed(value.as_deref(), compact)
+}
+
+fn store_sidebar_collapsed(collapsed: bool) {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(storage) =
+        web_sys::window().and_then(|window| window.local_storage().ok().flatten())
+    {
+        let _ = storage.set_item(
+            "saturn_ui_sidebar_collapsed",
+            if collapsed { "true" } else { "false" },
+        );
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = collapsed;
+}
+
+#[cfg(test)]
+mod presentation_tests {
+    use super::*;
+
+    #[test]
+    fn one_saved_preference_controls_both_viewports_without_changing_the_fallback() {
+        for compact in [false, true] {
+            assert!(sidebar_collapsed(Some("true"), compact));
+            assert!(!sidebar_collapsed(Some("false"), compact));
+            for value in [None, Some(""), Some("TRUE"), Some("1"), Some("null")] {
+                assert_eq!(sidebar_collapsed(value, compact), compact);
+            }
+        }
+        assert!(!Presentation::default().sidebar.collapsed);
     }
 }

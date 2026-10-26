@@ -3,7 +3,7 @@ use dioxus::prelude::*;
 use saturn_app_client::surfaces::shell::ShellIntent;
 
 /// Rejected browser pops compensate without rewriting the popped history entry.
-pub(in crate::production) fn use_routes(request: Callback<ShellIntent, bool>) {
+pub(in crate::production) fn use_routes(request: Callback<(ShellIntent, bool), bool>) {
     let ui = use_context::<Signal<crate::models::UiState>>();
     let graph = use_context::<Signal<crate::models::GraphState>>();
     let user = use_context::<Signal<crate::models::CurrentUserState>>();
@@ -25,7 +25,7 @@ pub(in crate::production) fn use_routes(request: Callback<ShellIntent, bool>) {
                             node.status != crate::models::AgentStatus::Terminated
                         }),
                     };
-                    let admitted = exists && request.call(target.route.clone().intent());
+                    let admitted = exists && request.call((target.route.clone().intent(), true));
                     browser.entries.borrow_mut().decide(target, admitted)
                 } else {
                     change
@@ -71,7 +71,7 @@ pub(in crate::production) fn use_routes(request: Callback<ShellIntent, bool>) {
             }
             initial.borrow_mut().take();
             projected.set(true);
-            if !request.call(route.intent()) {
+            if !request.call((route.intent(), false)) {
                 browser.project(selected.as_deref(), true);
             }
             return;

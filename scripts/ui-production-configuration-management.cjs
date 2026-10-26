@@ -2,9 +2,10 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const {holdRealResponse} = require('./ui-held-response.cjs');
 const {cleanupAgents} = require('./ui-cleanup-agents.cjs');
-const {withResponse, withResponses} = require('./ui-observe-response.cjs');
+const {withResponse, withResponses, withEvent} = require('./ui-observe-response.cjs');
 module.exports.runManagementConfiguration = async ({page, api, check, until, settings, open, category, close, output}) => {
   const precreate = () => page.locator('#production-precreate-dialog');
   const management = () => settings().locator('#settings-agent-management');
@@ -102,15 +103,31 @@ module.exports.runManagementConfiguration = async ({page, api, check, until, set
       }finally{page.off('request',track);}
     });
     await check('avatar saves cropped and original uploads, removes fields, and fences a held old modal',async()=>{
-      assert(created[1], 'successful second pre-create fixture required for avatar proof');await manage();const id=created[1];
+      assert(created[1], 'successful second pre-create fixture required for avatar proof');const id=created[1];
+      if(await settings().count()){await close();await settings().waitFor({state:'detached'});}
+      const headerEdit=()=>page.locator('.ui-shell-header-avatar-edit');
+      await page.locator(`.ui-shell-agent-row[data-agent-id="${id}"]`).first().click();
+      await until(()=>page.locator('.cv-transcript').getAttribute('id'),value=>value===`production-history-${id}`,'chat avatar target selected');
       let completed=false;
       try {
       const avatar=()=>page.locator(`#avatar-editor-${id}`);
       const image=Buffer.from(await page.evaluate(()=>{const canvas=document.createElement('canvas');canvas.width=64;canvas.height=64;const context=canvas.getContext('2d');context.fillStyle='#345abc';context.fillRect(0,0,64,64);return canvas.toDataURL('image/png').split(',')[1];}),'base64');
-      const pick=async()=>{await page.locator(`#avatar-file-${id}`).setInputFiles({name:'avatar.png',mimeType:'image/png',buffer:image});await until(()=>avatar().getByRole('button',{name:'SAVE',exact:true}).isEnabled(),Boolean,'crop image decoded');};
-      await row(id).getByRole('button',{name:'Edit avatar',exact:true}).click();await avatar().waitFor();await pick();
+      const pick=async()=>{const chooser=await withEvent(page,'filechooser',()=>true,()=>avatar().getByRole('button',{name:'UPLOAD IMAGE',exact:true}).click());await chooser.setFiles({name:'avatar.png',mimeType:'image/png',buffer:image});await until(()=>avatar().getByRole('button',{name:'SAVE',exact:true}).isEnabled(),Boolean,'crop image decoded');};
+      await page.mouse.move(500,500);await headerEdit().focus();
+      await until(()=>headerEdit().evaluate(node=>getComputedStyle(node).opacity),value=>Number(value)===1,'keyboard exposes the chat avatar pencil');
+      await headerEdit().press('Enter');await avatar().waitFor();
+      await avatar().getByRole('button',{name:'CANCEL',exact:true}).click();await avatar().waitFor({state:'detached'});
+      await page.locator('.cv-composer-text').focus();await page.mouse.move(500,500);
+      await until(()=>headerEdit().evaluate(node=>getComputedStyle(node).opacity),value=>Number(value)===0,'pencil rests hidden without hover or focus');
+      await page.locator('.ui-shell-header-avatar').hover();
+      await until(()=>headerEdit().evaluate(node=>getComputedStyle(node).opacity),value=>Number(value)===1,'hover reveals the pencil');
+      const pencil=await headerEdit().evaluate(button=>{const r=button.getBoundingClientRect(),avatar=button.parentElement.getBoundingClientRect(),hit=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);return{width:r.width,height:r.height,top:r.top,left:r.left,avatarTop:avatar.top,avatarLeft:avatar.left,hittable:button.contains(hit),label:button.getAttribute('aria-label')};});
+      assert(pencil.width>=24&&pencil.height>=24);assert(pencil.left<pencil.avatarLeft&&pencil.top<pencil.avatarTop);assert.equal(pencil.hittable,true);assert.equal(pencil.label,'Edit avatar');
+      await page.screenshot({path:path.join(output,'avatar-chat-pencil.png')});
+      await headerEdit().click();await avatar().waitFor();await pick();
+      const zoom=avatar().locator('input[type=range]');await zoom.focus();await zoom.press('ArrowRight');await zoom.press('ArrowRight');
       const hit=await avatarHit(avatar());
-      const receipt={hit};const record=async()=>fs.writeFile(path.join(output,'avatar-modal-hit.json'),JSON.stringify(receipt,null,2));await record();
+      const receipt={hit,pencil,keyboardOpened:true};const record=async()=>fs.writeFile(path.join(output,'avatar-modal-hit.json'),JSON.stringify(receipt,null,2));await record();
       await page.screenshot({path:path.join(output,'avatar-modal-open.png')});
       assert.equal(hit.dialog,`avatar-modal-${id}`);assert.equal(hit.modal,true);assert.equal(hit.hittable,true,JSON.stringify(hit));
       let uploads=0,puts=0;
@@ -119,11 +136,41 @@ module.exports.runManagementConfiguration = async ({page, api, check, until, set
       try{
         const saved=await withResponse(page,response=>response.request().method()==='PUT' && new URL(response.url()).pathname===`/api/v1/agents/${id}`,
           ()=>avatar().getByRole('button',{name:'SAVE',exact:true}).click());assert(saved.ok());await avatar().waitFor({state:'detached'});
-        await until(()=>row(id).getByRole('button',{name:'Edit avatar',exact:true}).evaluate(button=>button===document.activeElement),Boolean,'avatar returns focus to management opener');
+        await until(()=>headerEdit().evaluate(button=>button===document.activeElement),Boolean,'avatar returns focus to its chat pencil opener');
         assert.equal(uploads,2);assert.equal(puts,1);const canonical=await api('GET',`agents/${id}`);assert(canonical.avatar_path);assert(canonical.avatar_source_path);assert(canonical.avatar_transform);
-        receipt.saved={uploads,puts,focusReturned:true,avatar_path:canonical.avatar_path,avatar_source_path:canonical.avatar_source_path};await record();
-        await row(id).getByRole('button',{name:'Edit avatar',exact:true}).click();await avatar().waitFor();await avatar().getByRole('button',{name:'REMOVE',exact:true}).click();await avatar().waitFor({state:'detached'});
-        assert.equal(uploads,2);assert.equal((await api('GET',`agents/${id}`)).avatar_path,null);
+        assert(canonical.avatar_transform.zoom>1,'keyboard zoom is persisted with the crop');
+        receipt.saved={uploads,puts,focusReturned:true,avatar_path:canonical.avatar_path,avatar_source_path:canonical.avatar_source_path,avatar_transform:canonical.avatar_transform};await record();
+        await page.reload();await page.locator('[data-production-ui="opt-in"]').waitFor();
+        const sidebarRow=()=>page.locator(`.ui-shell-agent-row[data-agent-id="${id}"]`).first();
+        await sidebarRow().scrollIntoViewIfNeeded();
+        const imageState=await until(()=>sidebarRow().evaluate(button=>{const image=button.querySelector('.ui-shell-avatar-image');return image&&{src:image.src,loaded:image.complete&&image.naturalWidth>0,width:image.naturalWidth,height:image.naturalHeight};}),value=>value?.loaded,'persisted cropped image decodes after a real browser reload');
+        assert.equal(imageState.width,512);assert.equal(imageState.height,512);
+        const reloaded=await api('GET',`agents/${id}`);
+        for(const field of ['avatar_path','avatar_source_path','avatar_transform'])assert.deepEqual(reloaded[field],canonical[field]);
+        const imageGet=await page.request.get(imageState.src);assert(imageGet.ok());
+        const imageBytes=await imageGet.body();assert.equal(imageBytes.subarray(0,8).toString('hex'),'89504e470d0a1a0a');
+        receipt.reloaded={...imageState,status:imageGet.status(),bytes:imageBytes.length,sha256:crypto.createHash('sha256').update(imageBytes).digest('hex')};await record();
+        await page.screenshot({path:path.join(output,'avatar-persisted-reloaded.png')});
+        const touch=await page.context().browser().newContext({storageState:await page.context().storageState(),viewport:{width:390,height:844},hasTouch:true,isMobile:true});
+        try{
+          const mobile=await touch.newPage();await mobile.goto(page.url());await mobile.locator('[data-production-ui="opt-in"]').waitFor();
+          await mobile.locator(`.ui-shell-agent-row[data-agent-id="${id}"]`).first().click();
+          const edit=mobile.locator('.ui-shell-header-avatar-edit');await until(()=>edit.evaluate(node=>getComputedStyle(node).opacity),value=>Number(value)===1,'touch exposes the pencil without hover');
+          await edit.tap();await mobile.locator(`#avatar-editor-${id}`).waitFor();
+          await mobile.locator(`#avatar-editor-${id}`).getByRole('button',{name:'CANCEL',exact:true}).tap();await mobile.locator(`#avatar-editor-${id}`).waitFor({state:'detached'});
+          receipt.touch={opened:true,withoutHover:true};await record();await mobile.screenshot({path:path.join(output,'avatar-chat-pencil-touch.png')});
+        }finally{await touch.close();}
+        await sidebarRow().click();await headerEdit().focus();await headerEdit().click();await avatar().waitFor();
+        await avatar().getByRole('button',{name:'REMOVE',exact:true}).click();await avatar().waitFor({state:'detached'});
+        assert.equal(uploads,2);const removed=await api('GET',`agents/${id}`);
+        for(const field of ['avatar_path','avatar_source_path','avatar_transform'])assert.equal(removed[field],null);
+        await page.reload();await page.locator('[data-production-ui="opt-in"]').waitFor();
+        await until(()=>sidebarRow().locator('.ui-shell-avatar-glyph').count(),count=>count===1,'removed photo remains absent after browser reload');
+        assert.equal(await sidebarRow().locator('.ui-shell-avatar-image').count(),0);
+        const removedReloaded=await api('GET',`agents/${id}`);for(const field of ['avatar_path','avatar_source_path','avatar_transform'])assert.equal(removedReloaded[field],null);
+        receipt.removed={uploads,puts,allFieldsNull:true,reloadedGlyph:true};await record();
+        await page.screenshot({path:path.join(output,'avatar-removed-reloaded.png')});
+        await manage();
         await row(id).getByRole('button',{name:'Edit avatar',exact:true}).click();await avatar().waitFor();await pick();
         const delayed=await holdRealResponse(page,'**/api/v1/files',request=>request.method()==='POST');
         try{

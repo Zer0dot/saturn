@@ -108,7 +108,8 @@ pub(crate) fn ProductionRoot() -> Element {
     let on_nav = nav.on_shell_intent;
     let on_config = config.on_shell_intent;
     let on_management = config.on_management;
-    let dispatch = EventHandler::new(move |intent: ShellIntent| {
+    let request_composer_focus = chat.request_composer_focus;
+    let dispatch = EventHandler::new(move |(intent, user_selection): (ShellIntent, bool)| {
         if let ShellIntent::AgentAction { agent_id, .. } = &intent {
             if preferences.peek().selected_node.as_ref() != Some(agent_id) {
                 on_chat.call(ShellIntent::SelectAgent(agent_id.clone()));
@@ -116,9 +117,12 @@ pub(crate) fn ProductionRoot() -> Element {
             }
         }
         match intent {
-            ShellIntent::SelectAgent(_) => {
-                on_nav.call(intent.clone());
-                on_chat.call(intent);
+            ShellIntent::SelectAgent(id) => {
+                on_nav.call(ShellIntent::SelectAgent(id.clone()));
+                on_chat.call(ShellIntent::SelectAgent(id.clone()));
+                if user_selection {
+                    request_composer_focus.call(id);
+                }
             }
             ShellIntent::CreateAgent => {
                 // C/+ enters optional pre-create configuration; only chat's creator
@@ -153,22 +157,26 @@ pub(crate) fn ProductionRoot() -> Element {
     });
     // A resumed guard action was already admitted after explicit discard. Do not
     // send it through the guard a second time or select behind the user's dialog.
-    resume_route.set(dispatch);
+    resume_route.set(EventHandler::new(move |intent| {
+        dispatch.call((intent, true))
+    }));
     let request_navigation = config.request_navigation;
     let route = EventHandler::new(move |intent: ShellIntent| {
         if request_navigation.call(intent.clone()) {
-            dispatch.call(intent);
+            dispatch.call((intent, true));
         }
     });
     file_navigation.set(route);
-    navigation::routes::use_routes(Callback::new(move |intent: ShellIntent| {
-        if request_navigation.call(intent.clone()) {
-            dispatch.call(intent);
-            true
-        } else {
-            false
-        }
-    }));
+    navigation::routes::use_routes(Callback::new(
+        move |(intent, user_selection): (ShellIntent, bool)| {
+            if request_navigation.call(intent.clone()) {
+                dispatch.call((intent, user_selection));
+                true
+            } else {
+                false
+            }
+        },
+    ));
     use_effect(move || {
         let current_user = user.read().user.as_ref().map(|user| user.id.clone());
         let selected = preferences.read().selected_node.clone();

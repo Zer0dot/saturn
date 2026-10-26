@@ -9,18 +9,39 @@ import time
 
 def fixture_tool(body, messages):
     fixtures = {
+        'UI lifecycle sidebar ask target.': ('sidebar-ask-target', 'ask_agent', {
+            'target_agent': 'UI sidebar Ask fork target',
+            'question': 'UI lifecycle sidebar ask waiting.', 'expected_wait_secs': 30}),
         'UI lifecycle dogfood tool-only.': ('dogfood-tool', 'bash', {'command': "sleep 1; printf 'synthetic tool-only work'"}),
+        'UI lifecycle sidebar request details.': ('sidebar-request-details', 'ask_user', {
+            'questions': [{'question': 'A deliberately long human request preview that must fade beside its request count'}], 'target_user': 'UI lifecycle tester'}),
         'UI lifecycle ordinary callback.': ('lifecycle-callback', 'ask_user', {
             'questions': [{'question': 'Choose a color', 'options': ['Amber', 'Blue']},
                           {'question': 'Add a note'}], 'target_user': 'UI lifecycle tester'}),
         'UI lifecycle tool inspection.': ('lifecycle-inspection', 'bash', {
             'command': "printf 'ordinary synthetic tool stdout\\napi_key=synthetic-hidden-value\\n'; printf 'synthetic tool warning\\n' >&2; exit 3"}),
+        'UI lifecycle shortcut protected.': ('shortcut-protected', 'create_http_integration', {
+            'name': 'Synthetic UI shortcut credential fixture', 'url': 'https://example.com/',
+            'method': 'GET', 'body_schema': {}, 'auth_kind': 'bearer',
+            'tool_name': 'synthetic_ui_shortcut_fixture',
+            'tool_description': 'Disposable shortcut definition only; never called.'}),
         'UI lifecycle protected callback.': ('lifecycle-protected', 'create_http_integration', {
             'name': 'Synthetic UI credential fixture', 'url': 'https://example.com/',
             'method': 'GET', 'body_schema': {}, 'auth_kind': 'bearer',
             'tool_name': 'synthetic_ui_credential_fixture',
             'tool_description': 'Disposable definition only; never called.'}),
     }
+    if body == 'UI lifecycle shortcut questions.':
+        if any(call.get('id', '').startswith('shortcut-') for message in messages
+               for call in message.get('tool_calls', [])):
+            return None
+        return [{'id': call_id, 'type': 'function', 'function': {'name': 'ask_user',
+                 'arguments': json.dumps({'questions': questions,
+                                          'target_user': 'UI lifecycle tester'})}}
+                for call_id, questions in [
+                    ('shortcut-first', [{'question': 'Shortcut color', 'options': ['Amber', 'Blue']},
+                                        {'question': 'Shortcut note'}]),
+                    ('shortcut-second', [{'question': 'Other shortcut answer'}])]]
     match = re.fullmatch(r'UI lifecycle queued pair:([a-zA-Z0-9_-]+)\.', body)
     if match:
         if any(call.get('id', '').startswith('lifecycle-queue-') for message in messages
@@ -83,7 +104,8 @@ class Provider(BaseHTTPRequestHandler):
         if not body:
             prior = json.dumps(messages)
             body = next((marker for marker in ['UI lifecycle ordinary callback.',
-                        'UI lifecycle protected callback.'] if marker in prior), '')
+                        'UI lifecycle protected callback.', 'UI lifecycle sidebar request details.',
+                        'UI lifecycle shortcut questions.', 'UI lifecycle shortcut protected.'] if marker in prior), '')
         if not body:
             self.send_error(400, 'Only synthetic lifecycle messages are accepted')
             return
@@ -99,6 +121,8 @@ class Provider(BaseHTTPRequestHandler):
         if body == 'UI lifecycle dogfood inline files.':
             markers = canonical_file_markers(str(latest))
             text += '\nBefore ' + ' middle '.join(markers) + ' after'
+        if body == 'UI lifecycle sidebar ask waiting.':
+            time.sleep(8)  # Only the scripted model is held; the actual fork is observable.
         model = request.get('model', 'mock')
         if not request.get('stream'):
             response = json.dumps({'id': 'lifecycle-reply', 'object': 'chat.completion',

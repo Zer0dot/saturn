@@ -8,10 +8,18 @@ pub struct ConversationDisplay {
     pub agent_name: String,
     pub viewer_id: String,
     pub entries: Vec<TranscriptEntry>,
+    pub recorded_dates: std::collections::HashMap<String, RecordedMessageDate>,
     pub queue: Vec<QueuedMessage>,
     pub history: HistoryState,
     pub reconnecting: bool,
     pub scroll: ScrollState,
+}
+
+/// Canonical persisted history metadata; never inferred from optimistic or stream rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordedMessageDate {
+    pub label: String,
+    pub datetime: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -358,6 +366,19 @@ pub enum RequestContent {
     },
 }
 
+impl HumanRequest {
+    pub fn can_submit(&self) -> bool {
+        self.eligible
+            && matches!(self.state, RequestState::Pending | RequestState::Failed(_))
+            && matches!(&self.content, RequestContent::Questions(questions)
+                if !questions.is_empty() && questions.iter().all(|question| !question.draft.trim().is_empty()))
+    }
+}
+
+pub fn answer_shortcut(control: bool, modified: bool, repeat: bool, composing: bool) -> bool {
+    control && !modified && !repeat && !composing
+}
+
 #[derive(Clone, PartialEq)]
 pub struct QuestionDisplay {
     pub prompt: String,
@@ -464,4 +485,68 @@ pub fn activity_summary(events: &[ActivityEvent]) -> (String, usize) {
         characters = next;
     }
     (visible.join(", "), events.len() - visible.len())
+}
+
+#[cfg(test)]
+mod answer_shortcut_tests {
+    use super::*;
+
+    #[test]
+    fn shortcut_requires_an_unrepeated_uncomposed_control_enter() {
+        assert!(answer_shortcut(true, false, false, false));
+        for (control, modified, repeat, composing) in [
+            (false, false, false, false),
+            (true, true, false, false),
+            (true, false, true, false),
+            (true, false, false, true),
+        ] {
+            assert!(!answer_shortcut(control, modified, repeat, composing));
+        }
+    }
+
+    #[test]
+    fn submit_requires_every_answer_and_current_eligible_pending_form() {
+        let mut request = HumanRequest {
+            id: "callback-a".into(),
+            agent_name: "Agent".into(),
+            eligible: true,
+            state: RequestState::Pending,
+            content: RequestContent::Questions(vec![
+                QuestionDisplay {
+                    prompt: "First".into(),
+                    options: vec![],
+                    draft: "Answer".into(),
+                },
+                QuestionDisplay {
+                    prompt: "Second".into(),
+                    options: vec![],
+                    draft: " ".into(),
+                },
+            ]),
+        };
+        assert!(!request.can_submit());
+        if let RequestContent::Questions(questions) = &mut request.content {
+            questions[1].draft = "Second answer".into();
+        }
+        assert!(request.can_submit());
+        request.state = RequestState::Failed("Retry".into());
+        assert!(request.can_submit());
+        request.eligible = false;
+        assert!(!request.can_submit());
+        request.eligible = true;
+        request.state = RequestState::Submitting;
+        assert!(!request.can_submit());
+        request.state = RequestState::Resolved {
+            answered_by: "Other".into(),
+            answers: vec![],
+        };
+        assert!(!request.can_submit());
+        request.state = RequestState::Pending;
+        request.content = RequestContent::Protected {
+            label: "Protected".into(),
+        };
+        assert!(!request.can_submit());
+        request.content = RequestContent::Questions(vec![]);
+        assert!(!request.can_submit());
+    }
 }

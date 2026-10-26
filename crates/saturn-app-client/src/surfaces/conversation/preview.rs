@@ -160,6 +160,7 @@ impl ConversationFixture {
                 agent_name: "Atlas".into(),
                 viewer_id: "viewer".into(),
                 entries,
+                recorded_dates: Default::default(),
                 queue: vec![
                     QueuedMessage {
                         can_delete: false,

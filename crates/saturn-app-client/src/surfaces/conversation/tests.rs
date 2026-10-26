@@ -27,6 +27,7 @@ fn conversation() -> ConversationDisplay {
         agent_name: "Atlas".into(),
         viewer_id: "viewer".into(),
         entries: vec![],
+        recorded_dates: Default::default(),
         queue: vec![],
         history: HistoryState::Ready {
             has_older: false,
@@ -1141,4 +1142,59 @@ fn inline_ask_keeps_question_answer_snapshot_semantics_and_supported_new_agent_a
     assert!(html.contains("Continue in new agent"));
     assert!(!html.contains("Continue here"));
     assert!(html.contains("Close Ask card"));
+}
+
+#[test]
+fn canonical_dates_share_message_actions_without_inventing_unknown_or_stream_dates() {
+    fn display() -> ConversationDisplay {
+        let mut display = conversation();
+        display.entries = vec![
+            TranscriptEntry::Human(message("viewer")),
+            TranscriptEntry::Assistant {
+                id: "saved".into(),
+                text: "Saved reply".into(),
+                attachments: vec![],
+                streaming: false,
+            },
+            TranscriptEntry::Assistant {
+                id: "unknown".into(),
+                text: "Old wire".into(),
+                attachments: vec![],
+                streaming: false,
+            },
+            TranscriptEntry::Assistant {
+                id: "stream".into(),
+                text: "Partial".into(),
+                attachments: vec![],
+                streaming: true,
+            },
+        ];
+        for id in ["human-1", "saved", "stream"] {
+            display.recorded_dates.insert(
+                id.into(),
+                RecordedMessageDate {
+                    label: "Sun, Oct 25, 11:48 PM".into(),
+                    datetime: "2026-10-25T23:48:00.000Z".into(),
+                },
+            );
+        }
+        display
+    }
+    let html = render(
+        || rsx! { Conversation { display: display(), on_intent: |_| {}, on_copy: |_| {}, can_fork: true } },
+    );
+    assert_eq!(html.matches("class=\"cv-message-date\"").count(), 2);
+    assert_eq!(
+        html.matches("datetime=\"2026-10-25T23:48:00.000Z\"")
+            .count(),
+        2
+    );
+    assert_eq!(
+        html.matches("title=\"2026-10-25T23:48:00.000Z\"").count(),
+        2
+    );
+    assert_eq!(html.matches("Sun, Oct 25, 11:48 PM").count(), 2);
+    for fragment in html.split("class=\"cv-message-date\"").skip(1) {
+        assert!(fragment.contains("Fork from here"));
+    }
 }

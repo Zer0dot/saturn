@@ -96,6 +96,36 @@ fn restored_header_has_info_and_only_supported_stop_or_error_retry() {
 }
 
 #[test]
+fn chat_avatar_keeps_its_identity_and_capability_gated_edit_button() {
+    fn header_cases() -> Element {
+        rsx! {
+            for (id, avatar, busy) in [("ready-avatar", true, false), ("busy-avatar", true, true), ("readonly-avatar", false, false)] {
+                ShellHeader { id,
+                    model: HeaderModel { agent: agent(), capabilities: AgentCapabilities { avatar, ..Default::default() }, menu_open: false, busy, error: None },
+                    on_intent: |_| {},
+                }
+            }
+        }
+    }
+    let html = render(header_cases);
+    let headers: Vec<_> = html.split("</header>").take(3).collect();
+    assert_eq!(headers.len(), 3);
+    for header in &headers {
+        assert!(header.contains("ui-shell-header-avatar"));
+        assert!(header.contains("role=\"group\""));
+        assert!(header.contains("title=\""));
+        assert!(!header.contains("Agent actions"));
+    }
+    for header in &headers[..2] {
+        assert_eq!(header.matches("aria-label=\"Edit avatar\"").count(), 1);
+        assert!(header.contains("ui-shell-header-avatar-edit"));
+    }
+    assert!(!headers[0].contains("disabled"));
+    assert!(headers[1].contains("disabled"));
+    assert!(!headers[2].contains("aria-label=\"Edit avatar\""));
+}
+
+#[test]
 fn inactive_info_is_not_inert_and_is_in_the_tab_order() {
     let html = render(|| {
         rsx! { ShellHeader {
@@ -179,8 +209,22 @@ fn sidebar_starts_at_280_without_changing_compact_or_resize_limits() {
     assert_eq!(sidebar.expanded_width, 280.);
     assert_eq!(sidebar.width(), 280.);
     assert!(!sidebar.collapsed);
-    assert_eq!(sidebar.presented(true, false).width(), 58.);
-    assert_eq!(sidebar.presented(true, true).width(), 280.);
+    assert_eq!(
+        SidebarState {
+            collapsed: true,
+            ..sidebar
+        }
+        .width(),
+        58.
+    );
+    assert_eq!(
+        SidebarState {
+            collapsed: false,
+            ..sidebar
+        }
+        .width(),
+        280.
+    );
     assert_eq!(sidebar.dragged(208.).width(), 260.);
     assert_eq!(sidebar.dragged(600.).width(), 480.);
 }
@@ -290,8 +334,10 @@ fn favorites_follow_needs_with_plain_count_and_separate_shortcut_content() {
             .count(),
         2
     );
-    assert!(shortcuts.contains("class=\"ui-shell-favorite-role\">Research</span>"));
-    assert!(shortcuts.contains("class=\"ui-shell-favorite-role\">Builder</span>"));
+    assert_eq!(shortcuts.matches("ui-shell-favorite-role").count(), 2);
+    for role in ["Research", "Builder"] {
+        assert!(shortcuts.contains(&format!("class=\"ui-shell-agent-name-copy\">{role}</span>")));
+    }
     assert!(!shortcuts.contains("ui-shell-agent-text"));
     assert!(!shortcuts.contains("ui-shell-depth-"));
     assert!(html.contains("Atlas descendants · 2 agents"));

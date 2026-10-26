@@ -190,6 +190,7 @@ pub fn Conversation(
                                 HumanMessageView { message: message.clone(), viewer_id: display.viewer_id.clone(), mode: EditMode::RewindRerun, on_intent,
                                     copy_request: Some(MessageCopyRequest { conversation_id: display.id.clone(), message_id: message.id.clone(), text: message.text.clone() }),
                                     copy_feedback: copy_feedback.clone(), on_copy, fork: can_fork,
+                                    recorded_date: display.recorded_dates.get(entry.id()).cloned(),
                                 }
                             },
                             TranscriptEntry::Assistant { id, text, streaming, attachments } => rsx! {
@@ -197,6 +198,7 @@ pub fn Conversation(
                                     copy_request: MessageCopyRequest { conversation_id: display.id.clone(), message_id: id.clone(), text: text.clone() },
                                     copy_feedback: copy_feedback.clone(), on_copy,
                                     attachments: attachments.clone(), on_intent, fork: can_fork,
+                                    recorded_date: display.recorded_dates.get(entry.id()).cloned(),
                                 }
                             },
                             TranscriptEntry::Activity(block) => rsx! { ActivityView { block: block.clone(), on_intent: Some(on_intent) } },
@@ -277,6 +279,7 @@ fn HumanMessageView(
     #[props(default)] copy_feedback: Option<MessageCopyFeedback>,
     #[props(default)] on_copy: Option<EventHandler<MessageCopyRequest>>,
     #[props(default)] fork: bool,
+    #[props(default)] recorded_date: Option<RecordedMessageDate>,
 ) -> Element {
     let editable = message.editable_by(&viewer_id);
     let mut restore_focus = use_signal(|| false);
@@ -338,6 +341,9 @@ fn HumanMessageView(
                 }
                 if editable {
                     div { class: if mode == EditMode::Queued { "cv-queued-edit" } else { "cv-message-actions" },
+                    if mode == EditMode::RewindRerun {
+                        MessageDate { date: recorded_date.clone() }
+                    }
                     if mode == EditMode::RewindRerun && !message.text.is_empty() {
                         if let (Some(request), Some(on_copy)) = (copy_request.clone(), on_copy) {
                             MessageCopyButton { request, feedback: copy_feedback.clone(), on_copy }
@@ -364,6 +370,7 @@ fn HumanMessageView(
                     }
                 } else if mode == EditMode::RewindRerun {
                     div { class: "cv-message-actions",
+                        MessageDate { date: recorded_date.clone() }
                         if !message.text.is_empty() {
                             if let (Some(request), Some(on_copy)) = (copy_request.clone(), on_copy) {
                                 MessageCopyButton { request, feedback: copy_feedback, on_copy }
@@ -389,6 +396,7 @@ fn AssistantMessageView(
     attachments: Vec<AttachmentDisplay>,
     on_intent: EventHandler<ConversationIntent>,
     fork: bool,
+    #[props(default)] recorded_date: Option<RecordedMessageDate>,
 ) -> Element {
     rsx! {
         article { class: if latest { "cv-assistant cv-latest-assistant" } else { "cv-assistant" }, aria_label: agent_name,
@@ -396,6 +404,7 @@ fn AssistantMessageView(
             if streaming { span { class: "cv-streaming", role: "status", "Writing…" } }
             else {
                 div { class: "cv-message-actions",
+                    MessageDate { date: recorded_date }
                     if !text.is_empty() {
                         if let Some(on_copy) = on_copy {
                             MessageCopyButton { request: copy_request.clone(), feedback: copy_feedback, on_copy }
@@ -403,6 +412,17 @@ fn AssistantMessageView(
                     }
                     if fork { ForkButton { id: copy_request.message_id, on_intent } }
                 }
+            }
+        }
+    }
+}
+
+#[component]
+fn MessageDate(date: Option<RecordedMessageDate>) -> Element {
+    rsx! {
+        if let Some(date) = date {
+            time { class: "cv-message-date", datetime: date.datetime.clone(), title: date.datetime,
+                "{date.label}"
             }
         }
     }
@@ -552,6 +572,7 @@ pub fn Composer(
     let options = matches.clone();
     let menu_text = display.text.clone();
     let active_option = (show_menu && !matches.is_empty()).then(|| format!("{menu_id}-{selected}"));
+    let focus_owner = display.height_owner.clone();
     let input_id = format!("{}-text", display.id);
     let files_id = format!("{}-files", display.id);
     let sizing = sizing::use_sizing(
@@ -607,6 +628,7 @@ pub fn Composer(
             }
             label { class: "cv-sr-only", r#for: input_id.clone(), "Message" }
             textarea { id: input_id, class: "cv-input cv-composer-text", placeholder, rows: "1", value: display.text,
+                "data-composer-owner": focus_owner,
                 readonly: locked,
                 aria_controls: show_menu.then(|| menu_id.clone()), aria_expanded: show_menu.to_string(), aria_activedescendant: active_option,
                 oninput: move |event| if !locked { choice.set(0); dismissed.set(None); on_intent.call(ComposerIntent::DraftChanged(event.value())); },
@@ -916,6 +938,7 @@ pub fn RequestView(request: HumanRequest, on_intent: EventHandler<ConversationIn
             RequestState::Submitting | RequestState::Resolved { .. }
         );
     let answered = matches!(request.state, RequestState::Resolved { .. });
+    let can_submit = request.can_submit();
     rsx! {
         Styles {}
         section { class: "ui-conversation cv-request", id: request.id.clone(), tabindex: "-1", aria_label: format!("Request from {}", request.agent_name),
@@ -950,6 +973,15 @@ pub fn RequestView(request: HumanRequest, on_intent: EventHandler<ConversationIn
                                 }
                                 label { class: "cv-sr-only", r#for: format!("{id}-answer-{index}"), "Answer: {question.prompt}" }
                                 textarea { id: format!("{id}-answer-{index}"), class: "cv-input cv-answer-input", placeholder: "Your answer…", value: question.draft.clone(),
+                                    onkeydown: {
+                                        let id = id.clone();
+                                        move |event: KeyboardEvent| {
+                                            if event.key() == Key::Enter && answer_shortcut(event.modifiers().ctrl(), event.modifiers().shift() || event.modifiers().alt() || event.modifiers().meta(), event.is_auto_repeating(), event.is_composing()) {
+                                                event.prevent_default(); event.stop_propagation();
+                                                if can_submit { on_intent.call(ConversationIntent::SubmitAnswer(id.clone())); }
+                                            }
+                                        }
+                                    },
                                     oninput: {
                                         let id = id.clone();
                                         move |event| on_intent.call(ConversationIntent::AnswerDraft { request_id: id.clone(), question: index, text: event.value() })
@@ -961,7 +993,7 @@ pub fn RequestView(request: HumanRequest, on_intent: EventHandler<ConversationIn
                     if !answered {
                         div { class: "cv-actions",
                             ActionButton { label: "Submit answer", tone: ButtonTone::Primary,
-                                disabled: blocked || questions.iter().any(|question| question.draft.trim().is_empty()),
+                                disabled: !can_submit,
                                 busy: request.state == RequestState::Submitting,
                                 onclick: move |_| on_intent.call(ConversationIntent::SubmitAnswer(id.clone())) }
                         }

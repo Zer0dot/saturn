@@ -153,6 +153,8 @@ module.exports.runNavigationParity = async ({page, api, check, until, agent:prev
         await until(height,value=>value>250,'manual height exceeds the upcoming narrow maximum');
         await page.emulateMedia({reducedMotion:'reduce'});
         await page.setViewportSize({width:390,height:480});
+        if(await page.getByRole('button',{name:'Close navigation',exact:true}).count())await page.getByRole('button',{name:'Collapse sidebar',exact:true}).click();
+        await until(()=>page.locator('.ui-shell-main').evaluate(node=>node.inert),value=>!value,'main composer is interactive after explicitly closing the remembered compact overlay');
         await until(height,value=>value<=216 && value>=34,'manual height clamps to narrow viewport');
         assert(await composer().evaluate(element=>element.getBoundingClientRect().right<=innerWidth));
         await page.getByRole('button',{name:'Auto size',exact:true}).click();

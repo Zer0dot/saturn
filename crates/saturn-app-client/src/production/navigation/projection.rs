@@ -4,7 +4,7 @@ use saturn_app_client::surfaces::shell::{AgentCapabilities, AgentRow, AgentStatu
 use std::collections::{HashMap, HashSet};
 
 pub fn visible(node: &AgentNode) -> bool {
-    node.status != RuntimeStatus::Terminated
+    node.status != RuntimeStatus::Terminated && node.ephemeral_parent_id.is_none()
 }
 pub fn persistent(node: &AgentNode) -> bool {
     visible(node) && !node.id.starts_with("local-") && node.ephemeral_parent_id.is_none()
@@ -227,15 +227,43 @@ mod tests {
         assert_eq!(capabilities(&n), AgentCapabilities::default());
     }
     #[test]
-    fn ephemeral_is_nested_under_actual_fork_target() {
-        let mut g = GraphState::default();
-        g.nodes.insert("p".into(), node("p", "P", None));
-        let mut n = node("e", "E", Some("not-target"));
-        n.ephemeral_parent_id = Some("p".into());
-        g.nodes.insert("e".into(), n);
-        let r = rows(&g, &HashSet::new(), true);
-        assert_eq!(r[0].id, "p");
-        assert_eq!(r[1].id, "e");
-        assert_eq!(r[1].depth, 1);
+    fn answer_only_forks_are_not_navigation_agents_and_graph_records_remain() {
+        let mut graph = GraphState::default();
+        graph
+            .nodes
+            .insert("p".into(), node("p", "Ask ordinary agent", None));
+        graph
+            .nodes
+            .insert("child".into(), node("child", "Persistent child", Some("p")));
+        let mut fork = node("fork", "Same ordinary title", Some("other"));
+        fork.ephemeral_parent_id = Some("p".into());
+        graph.nodes.insert("fork".into(), fork);
+        let favorites = HashSet::from(["p".into(), "fork".into()]);
+        for state in [
+            RuntimeStatus::Idle,
+            RuntimeStatus::Executing,
+            RuntimeStatus::Errored,
+            RuntimeStatus::Terminated,
+        ] {
+            graph.nodes.get_mut("fork").unwrap().status = state;
+            let projected = rows(&graph, &favorites, true);
+            assert_eq!(
+                projected
+                    .iter()
+                    .map(|row| row.id.as_str())
+                    .collect::<Vec<_>>(),
+                ["p", "child"]
+            );
+            assert!(projected[0].favorite);
+            assert_eq!(projected[1].depth, 1);
+            assert!(graph.nodes.contains_key("fork"));
+        }
+        graph.nodes.get_mut("p").unwrap().title = "Same ordinary title".into();
+        assert_eq!(
+            rows(&graph, &favorites, true).len(),
+            2,
+            "titles never determine fork identity"
+        );
+        assert!(!capabilities(&graph.nodes["fork"]).favorite);
     }
 }
