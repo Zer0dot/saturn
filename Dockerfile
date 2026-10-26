@@ -74,15 +74,6 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry \
     cargo build --release -p saturn-app-server ${SATURN_CARGO_FLAGS} \
     && cp target/release/saturn-app-server /usr/local/bin/saturn-app-server
 
-# Edge binaries built separately: the tenant stage must not depend on the
-# edge crate (kept out of the public/OSS image surface).
-RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry \
-    --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git \
-    --mount=type=cache,target=/build/visualizer/target,id=viz-target \
-    cargo build --release -p saturn-app-edge \
-    && cp target/release/saturn-app-edge /usr/local/bin/saturn-app-edge \
-    && cp target/release/provision       /usr/local/bin/provision
-
 # --- Visualizer WASM bundle ---
 # Shares the viz-target cache with the cargo build above so dx warm-loads.
 # Because target/ is a cache mount, dx's web/public output accumulates hashed
@@ -97,6 +88,15 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry \
     && dx build --release --platform web ${DX_FLAGS} \
     && mkdir -p /app/static/web \
     && cp -R /build/visualizer/target/dx/saturn-app-client/release/web/public /app/static/web/
+
+FROM builder AS edge-builder
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry \
+    --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git \
+    --mount=type=cache,target=/build/visualizer/target,id=viz-target \
+    cargo build --release -p saturn-app-edge \
+    && cp target/release/saturn-app-edge /usr/local/bin/saturn-app-edge \
+    && cp target/release/provision       /usr/local/bin/provision
 
 # -----------------------------------------------------------------------------
 # Stage 2: tenant — Ubuntu 24.04 runtime, edge-free (the public ghcr image).
@@ -225,5 +225,5 @@ ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 # -----------------------------------------------------------------------------
 FROM tenant AS edge
 
-COPY --from=builder /usr/local/bin/saturn-app-edge /usr/local/bin/saturn-app-edge
-COPY --from=builder /usr/local/bin/provision       /usr/local/bin/provision
+COPY --from=edge-builder /usr/local/bin/saturn-app-edge /usr/local/bin/saturn-app-edge
+COPY --from=edge-builder /usr/local/bin/provision       /usr/local/bin/provision

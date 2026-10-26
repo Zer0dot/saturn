@@ -31,6 +31,10 @@ jobs:
         with:
           components: rustfmt, clippy
           targets: wasm32-unknown-unknown
+      - name: Test image-stage and workflow concurrency contracts
+        run: |
+          python3 .github/scripts/ci-image-contract-test.py
+          python3 .github/scripts/ci-workflow-concurrency-test.py
       - name: Test exact-head candidate publication prerequisite
         run: python3 .github/scripts/candidate-source-gate.py --self-test
       - name: Install pinned Caddy for effective proxy boundary regression

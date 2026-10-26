@@ -347,9 +347,6 @@ mod tests {
                 text(history.last().unwrap())
             );
             assert!(working.tool_tokens < 1_000);
-            eprintln!("percent={percent} raw={} projected={} summarized={} retained={tail_tokens} tools={} boundary={}",
-                count_history_tokens(&history), working.projected_tokens, count_history_tokens(&working.summary),
-                working.tool_tokens, working.boundary_tokens);
         }
     }
 
