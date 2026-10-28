@@ -673,6 +673,8 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
     const queuedLayout=[];
     await require('./ui-production-own-queue-runtime.cjs').runOwnQueue({page,context,api,check,until,agent,output,awaitProcessed,
       assertLayout:async label=>{await spacing.assertComposerSpacing(page,label,queuedLayout);fs.writeFileSync(path.join(output,'composer-spacing-queue.json'),JSON.stringify(queuedLayout,null,2));}});
+    await require('./ui-production-daily-shell-runtime.cjs').runDailyShell({page,context,api,check,until,agent,output,awaitProcessed});
+    await require('./ui-production-daily-conversation-runtime.cjs').runDailyConversation({page,context,api,check,until,agent,output,awaitProcessed});
     await check('C1 configuration suite completes independently', async () => {
       const configurationContext = await browser.newContext({
         storageState:await context.storageState(), viewport:{width:1440,height:1000},

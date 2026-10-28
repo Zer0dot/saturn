@@ -55,6 +55,7 @@ fn composer() -> ComposerDisplay {
 
 fn event(label: &str) -> ActivityEvent {
     ActivityEvent {
+        tool_call_id: None,
         id: label.into(),
         arrival_label: label.into(),
         detail: ActivityDetail::System {
@@ -411,6 +412,7 @@ fn ask_full_question_answer_and_snapshot_context_are_inspectable() {
         let block = ActivityBlock {
             id: "activity".into(),
             events: vec![ActivityEvent {
+                tool_call_id: None,
                 id: "ask".into(),
                 arrival_label: "Atlas asked Juniper".into(),
                 detail: ActivityDetail::Ask(AgentAsk {
@@ -672,6 +674,7 @@ fn ask_context_and_arrival_are_supplied_not_inferred_from_answer_presence() {
             .into_iter()
             .enumerate()
             .map(|(index, presentation)| ActivityEvent {
+                tool_call_id: None,
                 id: format!("ask-{index}"),
                 arrival_label: format!("Arrival {index}"),
                 detail: ActivityDetail::Ask(AgentAsk {
@@ -738,6 +741,7 @@ fn singleton_activity_has_one_direct_disclosure_and_group_keeps_each_event() {
             id: "events".into(),
             events: (0..count)
                 .map(|index| ActivityEvent {
+                    tool_call_id: None,
                     id: format!("event-{index}"),
                     arrival_label: format!("Arrival {index}"),
                     detail: ActivityDetail::System {
@@ -766,6 +770,7 @@ fn singleton_promotion_retains_open_event_without_cross_block_leaks() {
             id: id.into(),
             events: (0..count)
                 .map(|index| ActivityEvent {
+                    tool_call_id: None,
                     id: format!("{id}-{index}"),
                     arrival_label: "Arrival".into(),
                     detail: ActivityDetail::System {
@@ -862,6 +867,7 @@ fn failed_snapshot_ask_has_truthful_terminal_state_and_continue_action() {
         rsx! {
             ActivityView {
                 block: ActivityBlock { id:"failed-ask".into(), events:vec![ActivityEvent {
+                tool_call_id: None,
                     id:"failed-event".into(), arrival_label:"Ask failed".into(),
                     detail:ActivityDetail::Ask(AgentAsk {
                     failure: None,
@@ -947,6 +953,8 @@ fn working_is_a_bottom_status_before_any_token_or_tool_text() {
     });
     assert!(html.contains("class=\"cv-working\""));
     assert!(html.contains("Working…"));
+    assert!(html.contains("class=\"cv-working-planet\" aria-hidden=\"true\""));
+    assert_eq!(html.matches("class=\"cv-working-orbit\"").count(), 1);
     assert!(html.find("cv-transcript-content").unwrap() < html.find("cv-working").unwrap());
 }
 
@@ -1197,4 +1205,11 @@ fn canonical_dates_share_message_actions_without_inventing_unknown_or_stream_dat
     for fragment in html.split("class=\"cv-message-date\"").skip(1) {
         assert!(fragment.contains("Fork from here"));
     }
+}
+
+#[test]
+fn idle_conversation_has_no_working_motion_or_status() {
+    let html = render(|| rsx! { Conversation { display: conversation(), on_intent: |_| {} } });
+    assert!(!html.contains("cv-working"));
+    assert!(!html.contains("Working…"));
 }

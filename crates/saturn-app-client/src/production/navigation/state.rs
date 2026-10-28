@@ -28,6 +28,11 @@ pub enum Action {
     Retry,
     Duplicate,
 }
+impl Action {
+    pub fn requires_confirmation(self) -> bool {
+        self == Self::Stop
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ticket {
     pub serial: u64,
@@ -134,6 +139,13 @@ pub(super) fn record_recent(recent: &mut Vec<String>, id: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn retry_does_not_require_stop_consent() {
+        assert!(super::Action::Stop.requires_confirmation());
+        assert!(!super::Action::Retry.requires_confirmation());
+        assert!(!super::Action::Duplicate.requires_confirmation());
+    }
+
     use super::*;
     fn active() -> Requests {
         let mut r = Requests::default();

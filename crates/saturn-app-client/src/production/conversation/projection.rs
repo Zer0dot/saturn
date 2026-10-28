@@ -215,6 +215,7 @@ pub(super) fn history_entries_named(
                 activity(
                     &mut output,
                     ActivityEvent {
+                        tool_call_id: None,
                         id: format!("{id}-reasoning"),
                         arrival_label: "Thinking".into(),
                         detail: ActivityDetail::System {
@@ -243,6 +244,7 @@ pub(super) fn history_entries_named(
                 activity(
                     &mut output,
                     ActivityEvent {
+                        tool_call_id: None,
                         id,
                         arrival_label: "Runtime update".into(),
                         detail: ActivityDetail::System {
@@ -285,6 +287,7 @@ pub(super) fn history_entries_named(
             activity(
                 &mut output,
                 ActivityEvent {
+                    tool_call_id: None,
                     id,
                     arrival_label: "Agent message".into(),
                     detail: ActivityDetail::System {
@@ -363,6 +366,11 @@ fn tool_events(
         activity(
             output,
             ActivityEvent {
+                tool_call_id: value
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned),
                 id,
                 arrival_label: format!("{status} {name}"),
                 detail: ActivityDetail::Tool {

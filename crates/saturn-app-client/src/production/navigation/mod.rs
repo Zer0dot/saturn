@@ -1,6 +1,7 @@
 //! Production graph/header/navigation adapter. Existing App contexts and transport only.
 #[cfg(any(target_arch = "wasm32", test))]
 mod browser_history;
+mod favorites;
 mod projection;
 pub(super) mod routes;
 mod state;
@@ -76,7 +77,7 @@ pub(super) fn use_navigation(needs_you: Vec<NeedsYouRow>) -> NavigationAdapter {
         let selected = ui.read().selected_node.clone();
         let old = requests.peek().clone();
         let mut next = old.clone();
-        next.observe(user.as_deref(), selected.as_deref());
+        favorites::observe(&mut next, user.as_deref(), selected.as_deref());
         if old != next {
             if old.session != next.session {
                 presentation.set(Presentation::default());
@@ -98,9 +99,7 @@ pub(super) fn use_navigation(needs_you: Vec<NeedsYouRow>) -> NavigationAdapter {
     let execute = EventHandler::new(move |confirm: Confirmation| {
         let user = authenticated_user(&current_user.peek());
         let selected = ui.peek().selected_node.clone();
-        requests
-            .write()
-            .observe(user.as_deref(), selected.as_deref());
+        favorites::observe(&mut requests.write(), user.as_deref(), selected.as_deref());
         // A dialog action belongs to the exact session and selection that opened it.
         if user.as_deref() != Some(confirm.user_id.as_str())
             || selected.as_deref() != Some(confirm.agent_id.as_str())
@@ -280,9 +279,7 @@ pub(super) fn use_navigation(needs_you: Vec<NeedsYouRow>) -> NavigationAdapter {
             ShellIntent::AgentAction { agent_id, action } => {
                 let user = authenticated_user(&current_user.peek());
                 let selected = ui.peek().selected_node.clone();
-                requests
-                    .write()
-                    .observe(user.as_deref(), selected.as_deref());
+                favorites::observe(&mut requests.write(), user.as_deref(), selected.as_deref());
                 if selected.as_deref() != Some(agent_id.as_str()) {
                     return;
                 }
@@ -300,6 +297,7 @@ pub(super) fn use_navigation(needs_you: Vec<NeedsYouRow>) -> NavigationAdapter {
                     if !local.favorites.remove(&agent_id) {
                         local.favorites.insert(agent_id);
                     }
+                    favorites::store(&user_id, &local.favorites);
                     presentation.write().menu_open = false;
                     return;
                 }
@@ -321,7 +319,7 @@ pub(super) fn use_navigation(needs_you: Vec<NeedsYouRow>) -> NavigationAdapter {
                     action,
                     selection_revision: requests.peek().selection_revision,
                 };
-                if action == Action::Duplicate {
+                if !action.requires_confirmation() {
                     execute.call(confirm);
                 } else {
                     confirmation.set(Some(confirm));

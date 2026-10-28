@@ -132,7 +132,7 @@ pub fn ShellFrame(
             "data-drawer-dragging": drawer_pointer().is_some().to_string(),
             "data-phase": phase.class(),
             onkeydown: move |event: KeyboardEvent| {
-                if platform::native_dialog_active() { return; }
+                if event.is_composing() || event.is_auto_repeating() || platform::native_dialog_active() { return; }
                 if loadout_open && narrow && event.key() == Key::Tab && platform::wrap_drawer_focus(&focus_id, event.modifiers().shift()) {
                     event.prevent_default(); event.stop_propagation(); return;
                 }

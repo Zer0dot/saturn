@@ -49,7 +49,7 @@
 .saturn-ui .ui-shell-favorites-disclosure { flex: 0 0 9px; text-align: center; font-size: 12px; }
 .saturn-ui .ui-shell-favorites-count { margin-left: auto; font: inherit; color: inherit; background: transparent; padding: 0; }
 .saturn-ui .ui-shell-rail .ui-shell-favorites-heading { visibility: hidden; }
-.saturn-ui .ui-shell-favorites-list { max-height: 96px; overflow-y: auto; overflow-x: hidden; scrollbar-width: thin; scrollbar-color: #403c35 transparent; }
+.saturn-ui .ui-shell-favorites-list { max-height: min(40cqh,260px); overflow-y: auto; overflow-x: hidden; scrollbar-width: thin; scrollbar-color: #403c35 transparent; }
 .saturn-ui .ui-shell-favorite-row { display: flex; align-items: center; gap: 9px; height: 46px; width: 100%; padding: 0 5px; border-radius: 6px; text-align: left; overflow: hidden; }
 .saturn-ui .ui-shell-favorite-copy { display: flex; flex: 1; flex-direction: column; min-width: 0; line-height: 1.45; }
 .saturn-ui .ui-shell-favorite-line { display: flex; align-items: center; gap: 6px; }
@@ -189,7 +189,8 @@
 .saturn-ui .ui-shell-launcher-result { width: 100%; height: 47px; display: flex; align-items: center; gap: 12px; padding: 0 12px; border: 0; border-radius: 6px; background: transparent; color: #dfd8cd; text-align: left; }
 .saturn-ui .ui-shell-launcher-result:hover,.saturn-ui .ui-shell-launcher-result.selected { background: #302a20 !important; }
 .saturn-ui .ui-shell-launcher-result.selected { box-shadow: inset 2px 0 #d6a14e; }
-.saturn-ui .ui-shell-launcher-avatar { width: 29px; height: 29px; flex: none; display: grid; place-items: center; border-radius: 6px; background: #36312a; color: #d9b47d; font-size: 11px; font-weight: 650; }
+.saturn-ui .ui-shell-launcher-avatar { width: 29px; height: 29px; flex: none; display: grid; place-items: center; }
+.saturn-ui .ui-shell-launcher-avatar .ui-shell-avatar { width: 29px; height: 29px; flex-basis: 29px; }
 .saturn-ui .ui-shell-launcher-name { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
 .saturn-ui .ui-shell-launcher-id { color: #8b847a; font: 11px var(--ui-mono); white-space: nowrap; }
 .saturn-ui .ui-shell-launcher-result.selected .ui-shell-launcher-name { color: #f3dbb8; }

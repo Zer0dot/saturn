@@ -10,6 +10,101 @@ spec.loader.exec_module(provider)
 
 
 class ToolWireTest(unittest.TestCase):
+    def test_daily_single_and_grouped_tools_keep_call_identity_and_stream_fidelity(self):
+        import json
+        for marker, expected in [('UI lifecycle daily single tool.', 1), ('UI lifecycle daily grouped tools.', 2)]:
+            calls = provider.fixture_tool(marker, [])
+            self.assertEqual(len(calls), expected)
+            frames = list(provider.tool_frames(calls, 'mock'))
+            self.assertEqual([len(frame['choices'][0]['delta']['tool_calls']) for frame in frames[:-1]], [1] * expected)
+            self.assertEqual([frame['choices'][0]['delta']['tool_calls'][0]['index'] for frame in frames[:-1]], list(range(expected)))
+            self.assertIsNone(provider.fixture_tool(marker, [{'tool_calls': calls}]))
+            self.assertTrue(all('sleep ' in json.loads(call['function']['arguments'])['command'] for call in calls))
+            if expected == 2:
+                # A nonzero shell exit is still a ToolResult::Success; timeout exercises
+                # the canonical ToolResult::Error path in tools/bash.rs.
+                failed = json.loads(calls[1]['function']['arguments'])
+                self.assertEqual(failed['timeout_ms'], 4000)
+                self.assertTrue(failed['command'].startswith('sleep 5;'))
+
+    def test_daily_retry_rejects_only_first_synthetic_attempt_per_distinct_marker(self):
+        attempts = {}
+        self.assertFalse(provider.daily_retry_rejected('ordinary input', attempts))
+        self.assertEqual(attempts, {})
+        for body in ['UI lifecycle daily retry:first.', 'UI lifecycle daily retry:other.']:
+            self.assertTrue(provider.daily_retry_rejected(body, attempts))
+            self.assertFalse(provider.daily_retry_rejected(body, attempts))
+            self.assertFalse(provider.daily_retry_rejected(body, attempts))
+
+    def test_retry_continuation_recovers_only_a_prior_user_synthetic_marker(self):
+        import copy
+        import json
+        fixture = json.loads(Path(__file__).with_name('fixtures').joinpath(
+            'ui-runtime-daily-retry.json').read_text())
+        messages = fixture['messages']
+        marker = messages[0]['content'].splitlines()[-1]
+        self.assertEqual(provider.daily_retry_continuation_body(messages), marker)
+        source = Path(__file__).parents[1].joinpath('saturn/src/executor/utilities.rs').read_text()
+        self.assertIn(messages[-1]['content'], source.split('fn ensure_trailing_user', 1)[1])
+        for role in ['assistant', 'system']:
+            altered = copy.deepcopy(messages)
+            altered[0]['role'] = role
+            self.assertEqual(provider.daily_retry_continuation_body(altered), '')
+        for content in ['ordinary new task', messages[-1]['content'] + ' extra']:
+            altered = copy.deepcopy(messages)
+            altered[-1]['content'] = content
+            self.assertEqual(provider.daily_retry_continuation_body(altered), '')
+        self.assertEqual(provider.daily_retry_continuation_body([
+            messages[0], {'role': 'user', 'content': 'ordinary new task'}, *messages[1:]]), '')
+        self.assertEqual(provider.daily_retry_continuation_body([messages[-1]]), '')
+
+    def test_captured_retry_protocol_first_rejects_then_recovers_over_actual_provider_http(self):
+        import copy
+        import http.client
+        import json
+        import threading
+        fixture = json.loads(Path(__file__).with_name('fixtures').joinpath(
+            'ui-runtime-daily-retry.json').read_text())
+        server = provider.ThreadingHTTPServer(('127.0.0.1', 0), provider.Provider)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            for text_parts in [False, True]:
+                with provider.DAILY_RETRY_LOCK:
+                    provider.DAILY_RETRY_ATTEMPTS.clear()
+                messages = copy.deepcopy(fixture['messages'])
+                marker = messages[0]['content'].splitlines()[-1]
+                if text_parts:
+                    for message in messages:
+                        message['content'] = [{'type': 'text', 'text': message['content']}]
+                def request(rows):
+                    connection = http.client.HTTPConnection(*server.server_address, timeout=5)
+                    try:
+                        connection.request('POST', '/v1/chat/completions', json.dumps({
+                            'model': 'mock', 'stream': True, 'messages': rows}),
+                            {'Content-Type': 'application/json'})
+                        response = connection.getresponse()
+                        return response.status, response.read().decode()
+                    finally:
+                        connection.close()
+                status, body = request(messages[:1])
+                self.assertEqual(status, 400)
+                self.assertIn('Synthetic daily-driver retry rejection', body)
+                status, body = request(messages)
+                self.assertEqual(status, 200)
+                self.assertTrue(body.rstrip().endswith('data: [DONE]'))
+                deltas = [json.loads(line.removeprefix('data: ')) for line in body.splitlines()
+                          if line.startswith('data: ') and line != 'data: [DONE]']
+                reply = ''.join(frame['choices'][0]['delta'].get('content', '') for frame in deltas)
+                self.assertIn(marker, reply)
+                self.assertEqual(provider.DAILY_RETRY_ATTEMPTS, {marker: 2})
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+            with provider.DAILY_RETRY_LOCK:
+                provider.DAILY_RETRY_ATTEMPTS.clear()
+
     def test_scroll_handoff_reply_has_seventy_stable_reading_anchors(self):
         paragraphs = provider.scroll_handoff_paragraphs()
         self.assertEqual(len(paragraphs), 70)

@@ -86,6 +86,7 @@ fn human(id: &str, text: &str) -> HumanMessage {
 
 fn ask(answer: Option<&str>) -> ActivityEvent {
     ActivityEvent {
+        tool_call_id: None,
         id: "ask-1".into(),
         arrival_label: "Atlas asked Juniper a question".into(),
         detail: ActivityDetail::Ask(AgentAsk {
@@ -142,13 +143,14 @@ impl ConversationFixture {
         let entries = vec![
             TranscriptEntry::Human(human("message-1", "Compare the two layouts and give me a recommendation.")),
             TranscriptEntry::Activity(ActivityBlock { id: "activity-1".into(), events: vec![
-                ActivityEvent { id: "tool-1".into(), arrival_label: "Read layout notes".into(), detail: ActivityDetail::Tool { name: "read_file".into(), status: "Complete".into(), detail: "Two layout fixtures inspected.".into() } },
+                ActivityEvent { tool_call_id: None, id: "tool-1".into(), arrival_label: "Read layout notes".into(), detail: ActivityDetail::Tool { name: "read_file".into(), status: "Complete".into(), detail: "Two layout fixtures inspected.".into() } },
                 ask(None),
-                ActivityEvent { id: "system-1".into(), arrival_label: "Instructions updated".into(), detail: ActivityDetail::System { origin: "Configuration".into(), detail: "Canvas instructions were applied.".into() } },
-                ActivityEvent { id: "scout-1".into(), arrival_label: "Attached accessibility review".into(), detail: ActivityDetail::System { origin: "Skill Scout".into(), detail: "Attached accessibility review.".into() } },
+                ActivityEvent { tool_call_id: None, id: "system-1".into(), arrival_label: "Instructions updated".into(), detail: ActivityDetail::System { origin: "Configuration".into(), detail: "Canvas instructions were applied.".into() } },
+                ActivityEvent { tool_call_id: None, id: "scout-1".into(), arrival_label: "Attached accessibility review".into(), detail: ActivityDetail::System { origin: "Skill Scout".into(), detail: "Attached accessibility review.".into() } },
             ] }),
             TranscriptEntry::Assistant { id: "assistant-1".into(), text: "The compact layout is a better starting point. It keeps the conversation in focus while leaving room for the controls you use most.\n\nI’ll check the narrow-window behavior before the handoff.".into(), attachments: vec![], streaming: false },
             TranscriptEntry::Activity(ActivityBlock { id: "activity-2".into(), events: vec![ActivityEvent {
+                tool_call_id: None,
                 id: "answer-1".into(), arrival_label: "Juniper answered Atlas".into(), detail: ask(Some("Run the keyboard path, narrow viewport, reduced-motion check and long-content cases.")).detail,
             }] }),
         ];
@@ -569,12 +571,14 @@ impl ConversationFixture {
         let id = self.id("event");
         let mut event = if answer {
             ActivityEvent {
+                tool_call_id: None,
                 id,
                 arrival_label: "Juniper answered Atlas".into(),
                 detail: ask(Some("All four checks passed in the fixture.")).detail,
             }
         } else {
             ActivityEvent {
+                tool_call_id: None,
                 id,
                 arrival_label: "Compacted context".into(),
                 detail: ActivityDetail::System {
@@ -713,6 +717,25 @@ pub fn ConversationPreview() -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gallery_activity_display_ids_do_not_invent_canonical_tool_calls() {
+        let fixture = ConversationFixture::new("Working");
+        let events: Vec<_> = fixture
+            .conversation
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                TranscriptEntry::Activity(block) => Some(block.events.iter()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        for display_id in ["tool-1", "system-1", "scout-1", "answer-1"] {
+            let event = events.iter().find(|event| event.id == display_id).unwrap();
+            assert_eq!(event.tool_call_id, None);
+        }
+    }
 
     #[test]
     fn opening_and_cancelling_edit_preserves_history_and_unrelated_queue() {

@@ -1,5 +1,5 @@
 //! Canonical Ctrl+E palette. Search selects; only Enter/click navigates.
-use super::{AgentRow, NavigationModel, ShellIntent};
+use super::{AgentAvatar, AgentRow, NavigationModel, ShellIntent};
 use dioxus::prelude::*;
 
 fn results(model: &NavigationModel) -> Vec<(AgentRow, bool)> {
@@ -154,7 +154,7 @@ pub(super) fn AgentLauncher(
                                 }
                             },
                             onclick: { let agent_id=agent.id.clone(); move |_| on_intent.call(ShellIntent::SelectAgent(agent_id.clone())) },
-                            span { class: "ui-shell-launcher-avatar", aria_hidden: "true", "{agent.name.chars().take(1).collect::<String>().to_uppercase()}" }
+                            span { class: "ui-shell-launcher-avatar", aria_hidden: "true", AgentAvatar { agent: agent.clone() } }
                             span { class: "ui-shell-launcher-name", Highlight { name: agent.name.clone(), query: query.clone() } }
                             span { class: "ui-shell-launcher-id", title: agent.id.clone(), Highlight { name: short_id(&agent.id), query: query.clone() } }
                             span { class: "ui-shell-launcher-enter", aria_hidden: "true", "↵" }
@@ -243,6 +243,28 @@ mod tests {
         model.launcher_query = "no matches".into();
         assert!(results(&model).is_empty());
     }
+    #[test]
+    fn launcher_reuses_each_canonical_photo_or_fallback_without_changing_identity() {
+        fn fixture() -> Element {
+            let mut photo = agent("photo-id", "Same name");
+            photo.avatar_src = Some("/api/v1/files/photo.png".into());
+            let mut fallback = agent("fallback-id", "Same name");
+            fallback.initial = "Z".into();
+            rsx! { AgentLauncher { id: "icons", navigation: NavigationModel {
+                agents: vec![photo, fallback], ..Default::default()
+            }, on_intent: |_| {} } }
+        }
+        let mut dom = VirtualDom::new(fixture);
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        assert!(html.contains("id=\"icons-result-photo-id\""));
+        assert!(html.contains("id=\"icons-result-fallback-id\""));
+        assert_eq!(html.matches("class=\"ui-shell-avatar-image\"").count(), 1);
+        assert!(html.contains("src=\"/api/v1/files/photo.png\""));
+        assert!(html.contains("class=\"ui-shell-avatar-glyph\">Z</span>"));
+        assert_eq!(html.matches("role=\"option\"").count(), 2);
+    }
+
     #[test]
     fn arrows_wrap_and_empty_search_never_selects_an_absent_row() {
         assert_eq!(step(0, 3, true), 2);

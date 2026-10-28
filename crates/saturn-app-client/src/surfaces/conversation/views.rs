@@ -216,7 +216,12 @@ pub fn Conversation(
                     }
                 }
                 if display.working {
-                    div { class: "cv-working", role: "status", aria_live: "polite", "Working…" }
+                    div { class: "cv-working", role: "status", aria_live: "polite",
+                        span { class: "cv-working-planet", aria_hidden: "true",
+                            span { class: "cv-working-orbit" }
+                        }
+                        span { class: "cv-working-label", "Working…" }
+                    }
                 }
                 }
             }
@@ -304,7 +309,7 @@ fn HumanMessageView(
                             onkeydown: {
                                 let id = id.clone();
                                 let saving = edit.state == EditState::Saving;
-                                move |event| if event.key() == Key::Escape && !saving {
+                                move |event| if event.key() == Key::Escape && !saving && !event.is_composing() {
                                     event.prevent_default();
                                     event.stop_propagation();
                                     on_intent.call(ConversationIntent::CancelEdit(id.clone()));
@@ -646,7 +651,7 @@ pub fn Composer(
                         }
                         return;
                     }
-                    if event.key() == Key::Escape {
+                    if event.key() == Key::Escape && !event.is_composing() {
                         event.prevent_default();
                         event.stop_propagation();
                         on_intent.call(ComposerIntent::Dismiss);

@@ -663,6 +663,7 @@ pub(super) fn display(
         let item = TranscriptEntry::Activity(ActivityBlock {
             id: format!("stream-reasoning-{}", view.id),
             events: vec![ActivityEvent {
+                tool_call_id: None,
                 id: format!("stream-reasoning-{}", view.id),
                 arrival_label: "Thinking".into(),
                 detail: ActivityDetail::System {
@@ -843,13 +844,44 @@ fn entries_with_stream_replacement(
     entries
 }
 
+fn complete_tool(events: &mut Vec<ActivityEvent>, event: ActivityEvent) {
+    if let (
+        Some(call_id),
+        ActivityDetail::Tool {
+            name,
+            status,
+            detail,
+        },
+    ) = (&event.tool_call_id, &event.detail)
+    {
+        if status != "Called" {
+            if let Some(pending) = events.iter_mut().rev().find(|pending| {
+                pending.tool_call_id.as_ref() == Some(call_id)
+                    && matches!(&pending.detail, ActivityDetail::Tool { status, .. } if status == "Called")
+            }) {
+                if let ActivityDetail::Tool { detail: arguments, .. } = &pending.detail {
+                    pending.detail = ActivityDetail::Tool {
+                        name: name.clone(), status: status.clone(),
+                        detail: format!("Arguments\n{arguments}\n\nResult\n{detail}"),
+                    };
+                    pending.arrival_label = event.arrival_label;
+                    return;
+                }
+            }
+        }
+    }
+    events.push(event);
+}
+
 fn coalesce_activities(entries: Vec<TranscriptEntry>) -> Vec<TranscriptEntry> {
     let mut grouped = Vec::new();
     for entry in entries {
         match (grouped.last_mut(), entry) {
             (Some(TranscriptEntry::Activity(first)), TranscriptEntry::Activity(mut next)) => {
                 // Never replace first.id or re-key/reorder its retained events.
-                first.events.append(&mut next.events);
+                for event in next.events.drain(..) {
+                    complete_tool(&mut first.events, event);
+                }
             }
             (_, entry) => grouped.push(entry),
         }
@@ -1057,6 +1089,97 @@ mod timeline_projection_tests {
         };
         block
     }
+    fn identified_tool(seq: i64, call_id: &str, completed: bool, failed: bool) -> HistoryEntry {
+        let mut row = tool(seq, seq as f64, completed);
+        row.content = if completed {
+            serde_json::json!([{"ToolResponse": {"call_id": call_id, "content": if failed {"{\"error\":\"test failure\"}"} else {"test output"}}}])
+        } else {
+            serde_json::json!([{"ToolCall": {"call_id": call_id, "fn_name": "read_file", "fn_arguments": {"path":"test.rs"}}}])
+        };
+        row
+    }
+
+    #[test]
+    fn identified_tool_completion_updates_the_same_line_and_retains_both_details() {
+        let call = identified_tool(1, "call-a", false, false);
+        let pending = entries_with_stream(
+            std::slice::from_ref(&call),
+            vec![],
+            "agent",
+            "Agent",
+            "u",
+            None,
+        );
+        let done = entries_with_stream(
+            &[call, identified_tool(2, "call-a", true, false)],
+            vec![],
+            "agent",
+            "Agent",
+            "u",
+            None,
+        );
+        let before = activity(&pending[0]);
+        let after = activity(&done[0]);
+        assert_eq!(before.id, after.id);
+        assert_eq!(after.events.len(), 1);
+        assert_eq!(before.events[0].id, after.events[0].id);
+        assert_eq!(
+            activity_summary(&after.events),
+            ("Completed read_file".into(), 0)
+        );
+        let ActivityDetail::Tool { status, detail, .. } = &after.events[0].detail else {
+            panic!("tool")
+        };
+        assert_eq!(status, "Completed");
+        assert!(detail.contains("test.rs") && detail.contains("test output"));
+    }
+
+    #[test]
+    fn grouped_tool_results_update_their_own_pending_lines_out_of_order() {
+        let rows = [
+            identified_tool(1, "a", false, false),
+            identified_tool(2, "b", false, false),
+            identified_tool(3, "b", true, true),
+            identified_tool(4, "a", true, false),
+        ];
+        let projected = entries_with_stream(&rows, vec![], "agent", "Agent", "u", None);
+        let block = activity(&projected[0]);
+        assert_eq!(
+            block
+                .events
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>(),
+            ["history-1-tool-0", "history-2-tool-0"]
+        );
+        assert_eq!(
+            block
+                .events
+                .iter()
+                .map(|e| e.arrival_label.as_str())
+                .collect::<Vec<_>>(),
+            ["Completed read_file", "Failed read_file"]
+        );
+    }
+
+    #[test]
+    fn unpaired_and_reused_call_ids_never_replace_a_completed_invocation() {
+        let rows = [
+            identified_tool(1, "a", false, false),
+            identified_tool(2, "other", true, false),
+            identified_tool(3, "a", true, false),
+            identified_tool(4, "a", false, false),
+            identified_tool(5, "a", true, false),
+        ];
+        let projected = entries_with_stream(&rows, vec![], "agent", "Agent", "u", None);
+        let events = &activity(&projected[0]).events;
+        assert_eq!(events.len(), 3);
+        assert_eq!(
+            events.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            ["history-1-tool-0", "history-2-tool-0", "history-4-tool-0"]
+        );
+    }
+
     #[test]
     fn adjacent_tool_call_and_response_share_one_two_event_disclosure() {
         let entries = entries_with_stream(

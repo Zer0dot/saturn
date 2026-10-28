@@ -300,8 +300,8 @@ pub struct ActivityBlock {
 
 #[derive(Clone, PartialEq)]
 pub struct ActivityEvent {
+    pub tool_call_id: Option<String>,
     pub id: String,
-    /// Fixed on first arrival; status changes belong in the disclosure body.
     pub arrival_label: String,
     pub detail: ActivityDetail,
 }

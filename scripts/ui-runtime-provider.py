@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import re
 import time
+import threading
 
 
 def fixture_tool(body, messages):
@@ -31,6 +32,16 @@ def fixture_tool(body, messages):
             'tool_name': 'synthetic_ui_credential_fixture',
             'tool_description': 'Disposable definition only; never called.'}),
     }
+    if body in ['UI lifecycle daily single tool.', 'UI lifecycle daily grouped tools.']:
+        if any(call.get('id', '').startswith('daily-tool-') for message in messages
+               for call in message.get('tool_calls', [])):
+            return None
+        calls = [{'id': 'daily-tool-success', 'type': 'function', 'function': {
+            'name': 'bash', 'arguments': json.dumps({'command': "sleep 3; printf 'daily synthetic success'"})}}]
+        if body == 'UI lifecycle daily grouped tools.':
+            calls.append({'id': 'daily-tool-failure', 'type': 'function', 'function': {
+                'name': 'bash', 'arguments': json.dumps({'command': "sleep 5; printf 'daily synthetic failure'", 'timeout_ms': 4000})}})
+        return calls
     if body == 'UI lifecycle shortcut questions.':
         if any(call.get('id', '').startswith('shortcut-') for message in messages
                for call in message.get('tool_calls', [])):
@@ -86,6 +97,36 @@ def scroll_handoff_paragraphs():
             for index in range(70)]
 
 
+def daily_retry_continuation_body(messages):
+    # executor/utilities.rs::ensure_trailing_user appends this request-only
+    # user turn after the persisted System provider-error row. Do not mistake
+    # that canonical continuation for a new, non-synthetic user task.
+    continuation = '[The previous turn ended without a reply. Continue where you left off, or wrap up.]'
+    if not messages or messages[-1].get('role') != 'user':
+        return ''
+    users = [message.get('content', '') for message in messages
+             if message.get('role') == 'user']
+    def text(content):
+        if isinstance(content, list):
+            return '\n'.join(part.get('text', '') for part in content
+                             if isinstance(part, dict) and part.get('type') == 'text')
+        return content if isinstance(content, str) else ''
+    if len(users) < 2 or text(users[-1]) != continuation:
+        return ''
+    return next((line.strip() for line in text(users[-2]).splitlines()
+                 if re.fullmatch(r'UI lifecycle daily retry:[a-zA-Z0-9_-]+\.', line.strip())), '')
+
+
+def daily_retry_rejected(body, attempts):
+    if not re.fullmatch(r'UI lifecycle daily retry:[a-zA-Z0-9_-]+\.', body):
+        return False
+    attempts[body] = attempts.get(body, 0) + 1
+    return attempts[body] == 1
+
+
+DAILY_RETRY_ATTEMPTS = {}
+DAILY_RETRY_LOCK = threading.Lock()
+
 class Provider(BaseHTTPRequestHandler):
     def log_message(self, *_args):
         pass
@@ -107,12 +148,19 @@ class Provider(BaseHTTPRequestHandler):
         body = next((line.strip() for line in str(latest).splitlines()
                      if line.startswith('UI lifecycle ')), '')
         if not body:
+            body = daily_retry_continuation_body(messages)
+        if not body:
             prior = json.dumps(messages)
             body = next((marker for marker in ['UI lifecycle ordinary callback.',
                         'UI lifecycle protected callback.', 'UI lifecycle sidebar request details.',
                         'UI lifecycle shortcut questions.', 'UI lifecycle shortcut protected.'] if marker in prior), '')
         if not body:
             self.send_error(400, 'Only synthetic lifecycle messages are accepted')
+            return
+        with DAILY_RETRY_LOCK:
+            reject = daily_retry_rejected(body, DAILY_RETRY_ATTEMPTS)
+        if reject:
+            self.send_error(400, 'Synthetic daily-driver retry rejection')
             return
         tool = fixture_tool(body, messages)
         text = 'Runtime reply retained for: ' + body
@@ -123,6 +171,11 @@ class Provider(BaseHTTPRequestHandler):
             text += '\n\n|Name|Value|\n|---|---|\n|Synthetic|Present|\n\n```text\nsynthetic-code-copy\n```'
         if body == 'UI lifecycle scroll handoff.':
             text += '\n\n' + '\n\n'.join(scroll_handoff_paragraphs())
+        if body == 'UI lifecycle daily working.':
+            text += '\n\nSaturn keeps each agent focused on the work that matters, with **clear results** and `inline_code`.'
+            text += '\n\n```rust\nfn main() {\n    println!("Ready for the next task");\n}\n```'
+            text += '\n\n| Activity | State |\n| --- | --- |\n| Inspect source | Complete |\n| Run regression suite | Pending |'
+
         if body == 'UI lifecycle artifact markers.':
             text += '\n' + '\n'.join(re.findall(r'\[File: [^\]\n]+\]', str(latest)))
         if body == 'UI lifecycle dogfood inline files.':
@@ -148,8 +201,8 @@ class Provider(BaseHTTPRequestHandler):
         self.send_header('Cache-Control', 'no-cache')
         self.end_headers()
         try:
-            if body in ['UI lifecycle dogfood working delay.', 'UI lifecycle sidebar fade history.']:
-                time.sleep(2)
+            if body in ['UI lifecycle dogfood working delay.', 'UI lifecycle sidebar fade history.', 'UI lifecycle daily working.']:
+                time.sleep(6 if body == 'UI lifecycle daily working.' else 2)
             if tool:
                 if body.startswith('UI lifecycle queued pair:'):
                     time.sleep(2)

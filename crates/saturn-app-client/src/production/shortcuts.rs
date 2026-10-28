@@ -21,14 +21,16 @@ pub(super) struct Routes {
 
 impl Routes {
     fn escape(&self) {
-        if self.menu_open {
-            self.navigation.call(ShellIntent::ToggleAgentMenu);
-        } else if self.launcher_open {
-            self.navigation.call(ShellIntent::ToggleLauncher);
-        } else if self.loadout_open {
-            self.configuration.call(ShellIntent::CloseLoadout);
-        } else {
-            self.configuration.call(ShellIntent::Settings);
+        let intent = escape_intent(
+            self.menu_open,
+            self.launcher_open,
+            self.loadout_open,
+            self.selected.is_some(),
+        );
+        match intent {
+            ShellIntent::NewChat => self.chat.call(intent),
+            ShellIntent::Settings | ShellIntent::CloseLoadout => self.configuration.call(intent),
+            _ => self.navigation.call(intent),
         }
     }
 
@@ -68,11 +70,7 @@ pub(super) fn use_shortcuts(routes: Routes) -> EventHandler<()> {
                 let Ok(key) = event.dyn_into::<web_sys::KeyboardEvent>() else {
                     return;
                 };
-                if key.default_prevented()
-                    || key.repeat()
-                    || key.is_composing()
-                    || editable_or_dialog()
-                {
+                if key.default_prevented() || key.repeat() || key.is_composing() {
                     return;
                 }
                 let binding = KeyBinding::new(
@@ -82,12 +80,19 @@ pub(super) fn use_shortcuts(routes: Routes) -> EventHandler<()> {
                     key.alt_key(),
                 );
                 let action = keymap.peek().lookup(&binding);
-                // Native Escape must first reach Shell's compact/menu/drawer
-                // cascade. Only an unhandled Escape invokes the callback below.
-                if key.key() == "Escape" {
+                if !allows_shortcut(action, focus_target()) {
                     return;
                 }
                 let snapshot = listener_routes.borrow().clone();
+                // Focused descendants use Shell's overlay cascade first.
+                if key.key() == "Escape" {
+                    if action == Some(Action::EscapeOrSettings) && !shell_has_focus() {
+                        snapshot.escape();
+                        key.prevent_default();
+                        key.stop_propagation();
+                    }
+                    return;
+                }
                 let handled = if let Some(action) = action {
                     snapshot.dispatch(action)
                 } else if binding == KeyBinding::new("g", false, false, false) {
@@ -121,10 +126,51 @@ pub(super) fn use_shortcuts(routes: Routes) -> EventHandler<()> {
     })
 }
 
+fn escape_intent(menu: bool, launcher: bool, loadout: bool, selected: bool) -> ShellIntent {
+    if menu {
+        ShellIntent::ToggleAgentMenu
+    } else if launcher {
+        ShellIntent::ToggleLauncher
+    } else if loadout {
+        ShellIntent::CloseLoadout
+    } else if selected {
+        ShellIntent::NewChat
+    } else {
+        ShellIntent::Settings
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Clone, Copy)]
+enum FocusTarget {
+    Page,
+    Composer,
+    Editable,
+    Dialog,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn allows_shortcut(action: Option<Action>, target: FocusTarget) -> bool {
+    match target {
+        FocusTarget::Page => true,
+        FocusTarget::Composer => action == Some(Action::ToggleAgentLauncher),
+        FocusTarget::Editable | FocusTarget::Dialog => false,
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
-fn editable_or_dialog() -> bool {
+fn shell_has_focus() -> bool {
+    web_sys::window()
+        .and_then(|window| window.document())
+        .and_then(|document| document.active_element())
+        .and_then(|element| element.closest(".ui-shell").ok().flatten())
+        .is_some()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn focus_target() -> FocusTarget {
     let Some(document) = web_sys::window().and_then(|window| window.document()) else {
-        return true;
+        return FocusTarget::Dialog;
     };
     if document
         .query_selector("dialog[open]")
@@ -132,15 +178,28 @@ fn editable_or_dialog() -> bool {
         .flatten()
         .is_some()
     {
-        return true;
+        return FocusTarget::Dialog;
     }
-    document.active_element().is_some_and(|element| {
-        element
-            .closest("input, textarea, select, [contenteditable]:not([contenteditable='false'])")
-            .ok()
-            .flatten()
-            .is_some()
-    })
+    let Some(element) = document.active_element() else {
+        return FocusTarget::Page;
+    };
+    if element
+        .closest(".cv-composer-text")
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        FocusTarget::Composer
+    } else if element
+        .closest("input, textarea, select, [contenteditable]:not([contenteditable='false'])")
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        FocusTarget::Editable
+    } else {
+        FocusTarget::Page
+    }
 }
 
 /// Unlike the app-lifetime legacy helper, keep the Closure so logout/unmount
@@ -192,6 +251,52 @@ fn loadout_toggle(selected: Option<&str>, open: bool) -> Option<ShellIntent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn launcher_is_available_in_composer_without_enabling_letter_shortcuts_or_dialogs() {
+        assert!(allows_shortcut(
+            Some(Action::ToggleAgentLauncher),
+            FocusTarget::Composer
+        ));
+        for action in [
+            None,
+            Some(Action::CreateAgent),
+            Some(Action::EscapeOrSettings),
+        ] {
+            assert!(!allows_shortcut(action, FocusTarget::Composer));
+        }
+        for target in [FocusTarget::Editable, FocusTarget::Dialog] {
+            assert!(!allows_shortcut(Some(Action::ToggleAgentLauncher), target));
+        }
+        assert!(allows_shortcut(
+            Some(Action::ToggleAgentLauncher),
+            FocusTarget::Page
+        ));
+    }
+
+    #[test]
+    fn escape_dismisses_overlays_before_returning_to_new_chat() {
+        assert!(matches!(
+            escape_intent(true, true, true, true),
+            ShellIntent::ToggleAgentMenu
+        ));
+        assert!(matches!(
+            escape_intent(false, true, true, true),
+            ShellIntent::ToggleLauncher
+        ));
+        assert!(matches!(
+            escape_intent(false, false, true, true),
+            ShellIntent::CloseLoadout
+        ));
+        assert!(matches!(
+            escape_intent(false, false, false, true),
+            ShellIntent::NewChat
+        ));
+        assert!(matches!(
+            escape_intent(false, false, false, false),
+            ShellIntent::Settings
+        ));
+    }
+
     #[test]
     fn panel_shortcut_closes_open_drawer_and_only_opens_a_selected_agent() {
         assert!(matches!(

@@ -309,6 +309,7 @@ fn ask_event(id: String, arrival_label: String, detail: ActivityDetail) -> Trans
     TranscriptEntry::Activity(ActivityBlock {
         id: id.clone(),
         events: vec![ActivityEvent {
+            tool_call_id: None,
             id,
             arrival_label,
             detail,

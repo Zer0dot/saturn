@@ -1,0 +1,24 @@
+{
+  "source_head": "4bd385d10c6a2453b734c019edbc4f03c2d990f2",
+  "run_id": 40623116848,
+  "artifact_id": 12788812350,
+  "history_seqs": [
+    466,
+    467
+  ],
+  "continuation_source": "saturn/src/executor/utilities.rs::ensure_trailing_user",
+  "messages": [
+    {
+      "role": "user",
+      "content": "[2026-10-28 03:08:44]\nFrom: UI lifecycle tester (human user)\nType: Standard\n*** PRIORITY MESSAGE ***\n\nUI lifecycle daily retry:8615f87c-ce9c-4cb7-ae16-71ce83d07bb7."
+    },
+    {
+      "role": "system",
+      "content": "[Provider error: Web stream error for model 'openai::mock (adapter: OpenAI)'.\nCause: HTTP error.\nStatus: 400 Bad Request Bad Request\nBody: <!DOCTYPE HTML>\n<html lang=\"en\">\n    <head>\n        <meta charset=\"utf-8\">\n        <title>Error response</title>\n    </head>\n    <body>\n        <h1>Error response</h1>\n        <p>Error code: 400</p>\n        <p>Message: Synthetic daily-driver retry rejection.</p>\n        <p>Error code explanation: 400 - Bad request syntax or unsupported method.</p>\n    </body>\n</html>\n. The turn could not be completed.]"
+    },
+    {
+      "role": "user",
+      "content": "[The previous turn ended without a reply. Continue where you left off, or wrap up.]"
+    }
+  ]
+}
