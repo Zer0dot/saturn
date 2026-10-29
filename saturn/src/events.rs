@@ -572,24 +572,13 @@ fn stamp_history_entry(
     from_label: &str,
     row: &crate::db::AppendedHistoryRow,
 ) -> Option<serde_json::Value> {
-    let obj = match entry.as_object_mut() {
-        Some(obj) => obj,
-        None => {
-            tracing::warn!(
-                "history entry serialized to a non-object; skipping agent.history_updated emit"
-            );
-            return None;
-        }
-    };
-    obj.insert("created_at".to_string(), serde_json::json!(row.created_at));
-    obj.insert("seq".to_string(), serde_json::json!(row.seq));
-    obj.insert("from".to_string(), serde_json::json!(from_label));
-    if let Some(kind) = &row.msg_type {
-        obj.insert("msg_type".into(), serde_json::json!(kind));
+    if !entry.is_object() {
+        tracing::warn!(
+            "history entry serialized to a non-object; skipping agent.history_updated emit"
+        );
+        return None;
     }
-    if let Some(id) = &row.message_id {
-        obj.insert("message_id".to_string(), serde_json::json!(id));
-    }
+    crate::history_projection::stamp(&mut entry, Some(from_label), row);
     Some(entry)
 }
 
@@ -689,6 +678,8 @@ mod tests {
             created_at: 1_700_000_123,
             message_id: None,
             msg_type: None,
+            origin: crate::history_projection::HistoryOrigin::Runtime,
+            task_labels: Default::default(),
         };
         let entry = history_entry_json(&msg, "system", &row).expect("object entry stamps");
         assert_eq!(entry.get("seq"), Some(&json!(42)));
@@ -712,6 +703,8 @@ mod tests {
             created_at: 1_700_000_000,
             message_id: None,
             msg_type: None,
+            origin: crate::history_projection::HistoryOrigin::Runtime,
+            task_labels: Default::default(),
         };
         assert!(stamp_history_entry(serde_json::Value::Null, "system", &row).is_none());
         assert!(stamp_history_entry(json!("scalar"), "system", &row).is_none());

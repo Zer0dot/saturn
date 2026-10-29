@@ -105,7 +105,13 @@ jobs:
           workspaces: saturn
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+      - run: |
+          set -euo pipefail
+          cap='conversation_activity::cap_counts_one_hundred_rounds_not_parallel_calls_and_is_never_agent_speech'
+          cargo test -- --skip "$cap"
+          cargo test --test platform "$cap" -- --exact | tee "$RUNNER_TEMP/runtime-cap-default.log"
+          grep -Fxq "test $cap ... ok" "$RUNNER_TEMP/runtime-cap-default.log"
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in ' "$RUNNER_TEMP/runtime-cap-default.log"
         id: runtime_default_tests
       - name: Prepare the disposable Linux isolation prerequisite
         id: isolation_prerequisite
@@ -143,7 +149,13 @@ jobs:
       - run: cargo clippy --all-targets --no-default-features -- -D warnings
         id: runtime_open_clippy
         if: ${{ !cancelled() && (success() || failure()) && steps.runtime_default_tests.outcome == 'success' }}
-      - run: cargo test --no-default-features
+      - run: |
+          set -euo pipefail
+          cap='conversation_activity::cap_counts_one_hundred_rounds_not_parallel_calls_and_is_never_agent_speech'
+          cargo test --no-default-features -- --skip "$cap"
+          cargo test --no-default-features --test platform "$cap" -- --exact | tee "$RUNNER_TEMP/runtime-cap-no-default.log"
+          grep -Fxq "test $cap ... ok" "$RUNNER_TEMP/runtime-cap-no-default.log"
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in ' "$RUNNER_TEMP/runtime-cap-no-default.log"
         if: ${{ !cancelled() && (success() || failure()) && steps.runtime_default_tests.outcome == 'success' && steps.runtime_open_clippy.outcome == 'success' }}
       - name: Prove open-auth protected ingress against the real worker network
         if: ${{ !cancelled() && (success() || failure()) && steps.runtime_default_tests.outcome == 'success' && steps.runtime_open_clippy.outcome == 'success' && steps.isolation_prerequisite.outcome == 'success' }}

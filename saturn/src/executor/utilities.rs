@@ -582,9 +582,36 @@ impl ExecutorContext {
         message_id: Option<&str>,
         from_label: &str,
     ) -> Result<(), sqlx::Error> {
-        let row =
-            db::append_history_message(&self.pool, agent_id, message, message_id, Some(from_label))
-                .await?;
+        self.history_append_activity(
+            agent_id,
+            message,
+            message_id,
+            from_label,
+            None,
+            &HashMap::new(),
+        )
+        .await
+    }
+
+    pub(super) async fn history_append_activity(
+        &self,
+        agent_id: &str,
+        message: &ChatMessage,
+        message_id: Option<&str>,
+        from_label: &str,
+        origin: Option<crate::history_projection::HistoryOrigin>,
+        labels: &HashMap<String, String>,
+    ) -> Result<(), sqlx::Error> {
+        let row = db::append_history_activity(
+            &self.pool,
+            agent_id,
+            message,
+            message_id,
+            Some(from_label),
+            origin,
+            labels,
+        )
+        .await?;
         emit_history_entry(&self.events, agent_id, message, from_label, &row);
         Ok(())
     }

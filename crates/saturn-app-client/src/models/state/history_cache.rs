@@ -231,6 +231,7 @@ mod tests {
 
     fn row(seq: i64) -> HistoryEntry {
         HistoryEntry {
+            origin: None,
             msg_type: None,
             message_id: None,
             role: "assistant".into(),
@@ -345,5 +346,28 @@ mod tests {
         );
         assert!(cache.get("empty", 3).unwrap().all_loaded);
         assert!(cache.weight() <= MAX_WEIGHT);
+    }
+}
+
+#[cfg(test)]
+mod origin_retention_tests {
+    use super::*;
+    #[test]
+    fn rest_cache_and_live_merge_keep_provenance_without_changing_identity() {
+        let row: HistoryEntry = serde_json::from_value(serde_json::json!({"role":"User", "from":"system", "origin":"schedule", "content":"scheduled body", "seq":10, "message_id":"m", "created_at":1.0})).unwrap();
+        let mut snapshot = HistorySnapshot {
+            entries: vec![row.clone()],
+            all_loaded: true,
+            offset: 1,
+        };
+        assert!(snapshot.merge_live(vec![row.clone()]).is_empty());
+        let mut cache = HistoryCache::default();
+        cache.admit("a", &snapshot, 0);
+        let restored = cache.get("a", 0).unwrap();
+        assert_eq!(restored.entries, vec![row]);
+        assert_eq!(
+            restored.entries[0].origin,
+            Some(crate::models::HistoryOrigin::Schedule)
+        );
     }
 }

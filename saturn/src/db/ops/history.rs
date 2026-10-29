@@ -5,7 +5,9 @@ use tracing::warn;
 use super::agents::get_agent_fork_bounds;
 use super::{new_id, now};
 
+use crate::history_projection::HistoryOrigin;
 use genai::chat::ChatMessage;
+use std::collections::HashMap;
 
 /// Identity of a freshly inserted history row: `seq` is the SQLite rowid (authoritative per-agent insertion order exposed to clients), `created_at` the persisted timestamp. SSE emits use these, not re-stamped values, so the event matches a later REST fetch of the same row.
 #[derive(Debug, Clone)]
@@ -14,6 +16,8 @@ pub struct AppendedHistoryRow {
     pub created_at: i64,
     pub message_id: Option<String>,
     pub msg_type: Option<String>,
+    pub origin: HistoryOrigin,
+    pub task_labels: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +28,7 @@ struct HistoryRevisionRow {
     message_id: Option<String>,
     from_label: Option<String>,
     created_at: i64,
+    origin: Option<String>,
 }
 
 /// Exact database state underlying a compaction input.
@@ -98,14 +103,53 @@ pub async fn append_history_message(
     message_id: Option<&str>,
     from_label: Option<&str>,
 ) -> Result<AppendedHistoryRow, sqlx::Error> {
+    append_history_activity(
+        pool,
+        agent_id,
+        message,
+        message_id,
+        from_label,
+        None,
+        &HashMap::new(),
+    )
+    .await
+}
+
+pub async fn append_history_activity(
+    pool: &SqlitePool,
+    agent_id: &str,
+    message: &ChatMessage,
+    message_id: Option<&str>,
+    from_label: Option<&str>,
+    origin: Option<HistoryOrigin>,
+    task_labels: &HashMap<String, String>,
+) -> Result<AppendedHistoryRow, sqlx::Error> {
     let id = new_id();
     let ts = now();
-    let json = serde_json::to_string(message)
+    let mut value = serde_json::to_value(message)
         .map_err(|e| sqlx::Error::Protocol(format!("ChatMessage serialization failed: {}", e)))?;
-
+    crate::tools::task_metadata::project(&mut value, task_labels);
+    let json = value.to_string();
+    let source = match message_id {
+        Some(id) => {
+            sqlx::query_as::<_, (String, String, String)>(
+                "SELECT sender_kind, payload, msg_type FROM messages WHERE id = ?",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await?
+        }
+        None => None,
+    };
+    let origin = origin.unwrap_or_else(|| {
+        source
+            .as_ref()
+            .map(|(sender, payload, _)| HistoryOrigin::delivered(sender, payload))
+            .unwrap_or_else(|| HistoryOrigin::from_label(from_label))
+    });
     let result = sqlx::query(
-        "INSERT INTO agent_history (id, agent_id, message_json, message_id, from_label, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO agent_history (id, agent_id, message_json, message_id, from_label, created_at, origin)
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(agent_id)
@@ -113,23 +157,16 @@ pub async fn append_history_message(
     .bind(message_id)
     .bind(from_label)
     .bind(ts)
+    .bind(origin.as_str())
     .execute(pool)
     .await?;
-
-    let msg_type = match message_id {
-        Some(id) => {
-            sqlx::query_scalar::<_, String>("SELECT msg_type FROM messages WHERE id = ?")
-                .bind(id)
-                .fetch_optional(pool)
-                .await?
-        }
-        None => None,
-    };
     Ok(AppendedHistoryRow {
         seq: result.last_insert_rowid(),
         created_at: ts,
         message_id: message_id.map(str::to_owned),
-        msg_type,
+        msg_type: source.map(|(_, _, kind)| kind),
+        origin,
+        task_labels: task_labels.clone(),
     })
 }
 
@@ -267,31 +304,55 @@ async fn load_history_snapshot_on(
 
     let mut parent_rows = Vec::new();
     if let (Some(parent), Some(bound)) = (parent_id.as_deref(), snapshot_seq) {
-        parent_rows =
-            sqlx::query_as::<_, (i64, String, String, Option<String>, Option<String>, i64)>(
-                "SELECT rowid, id, message_json, message_id, from_label, created_at
+        parent_rows = sqlx::query_as::<
+            _,
+            (
+                i64,
+                String,
+                String,
+                Option<String>,
+                Option<String>,
+                i64,
+                Option<String>,
+            ),
+        >(
+            "SELECT rowid, id, message_json, message_id, from_label, created_at, origin
              FROM agent_history WHERE agent_id = ? AND rowid <= ? ORDER BY rowid ASC",
-            )
-            .bind(parent)
-            .bind(bound)
-            .fetch_all(&mut *conn)
-            .await?
-            .into_iter()
-            .map(
-                |(seq, id, message_json, message_id, from_label, created_at)| HistoryRevisionRow {
+        )
+        .bind(parent)
+        .bind(bound)
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .map(
+            |(seq, id, message_json, message_id, from_label, created_at, origin)| {
+                HistoryRevisionRow {
                     seq,
                     id,
                     message_json,
                     message_id,
                     from_label,
                     created_at,
-                },
-            )
-            .collect();
+                    origin,
+                }
+            },
+        )
+        .collect();
     }
 
-    let own_rows = sqlx::query_as::<_, (i64, String, String, Option<String>, Option<String>, i64)>(
-        "SELECT rowid, id, message_json, message_id, from_label, created_at
+    let own_rows = sqlx::query_as::<
+        _,
+        (
+            i64,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            i64,
+            Option<String>,
+        ),
+    >(
+        "SELECT rowid, id, message_json, message_id, from_label, created_at, origin
          FROM agent_history WHERE agent_id = ? ORDER BY rowid ASC",
     )
     .bind(agent_id)
@@ -299,13 +360,14 @@ async fn load_history_snapshot_on(
     .await?
     .into_iter()
     .map(
-        |(seq, id, message_json, message_id, from_label, created_at)| HistoryRevisionRow {
+        |(seq, id, message_json, message_id, from_label, created_at, origin)| HistoryRevisionRow {
             seq,
             id,
             message_json,
             message_id,
             from_label,
             created_at,
+            origin,
         },
     )
     .collect::<Vec<_>>();
@@ -442,7 +504,7 @@ pub async fn get_history_entries_before(
         ""
     };
     let query = format!(
-        "SELECT h.message_json, h.created_at, h.from_label, h.seq, h.message_id, m.msg_type
+        "SELECT h.message_json, h.created_at, h.from_label, h.seq, h.message_id, m.msg_type, h.origin
          FROM agent_history h LEFT JOIN messages m ON m.id = h.message_id
          WHERE h.agent_id = ?{bound} ORDER BY h.seq {direction} LIMIT ? OFFSET ?"
     );
@@ -453,6 +515,7 @@ pub async fn get_history_entries_before(
             i64,
             Option<String>,
             i64,
+            Option<String>,
             Option<String>,
             Option<String>,
         ),
@@ -466,26 +529,27 @@ pub async fn get_history_entries_before(
     Ok(rows
         .into_iter()
         .filter_map(
-            |(json, created_at, from_label, rowid, message_id, msg_type)| {
+            |(json, created_at, from_label, rowid, message_id, msg_type, origin)| {
                 let mut val: serde_json::Value = serde_json::from_str(&json)
                 .map_err(|e| {
                     warn!(agent_id = %agent_id, error = %e, "Corrupted history entry, skipping");
                     e
                 })
                 .ok()?;
-                if let Some(obj) = val.as_object_mut() {
-                    obj.insert("created_at".to_string(), serde_json::json!(created_at));
-                    obj.insert("seq".to_string(), serde_json::json!(rowid));
-                    if let Some(kind) = msg_type {
-                        obj.insert("msg_type".into(), serde_json::json!(kind));
-                    }
-                    if let Some(id) = message_id {
-                        obj.insert("message_id".to_string(), serde_json::json!(id));
-                    }
-                    if let Some(from) = from_label {
-                        obj.insert("from".to_string(), serde_json::json!(from));
-                    }
-                }
+                let row = AppendedHistoryRow {
+                    seq: rowid,
+                    created_at,
+                    origin: HistoryOrigin::persisted(
+                        origin.as_deref(),
+                        from_label.as_deref(),
+                        message_id.as_deref(),
+                        &val,
+                    ),
+                    message_id,
+                    msg_type,
+                    task_labels: crate::tools::task_metadata::preserved_labels(&val),
+                };
+                crate::history_projection::stamp(&mut val, from_label.as_deref(), &row);
                 Some(val)
             },
         )
@@ -693,8 +757,8 @@ pub async fn replace_history_with_summary(
         .await?;
 
     let result = sqlx::query(
-        "INSERT INTO agent_history (id, agent_id, message_json, message_id, from_label, created_at)
-         VALUES (?, ?, ?, NULL, 'system', ?)",
+        "INSERT INTO agent_history (id, agent_id, message_json, message_id, from_label, created_at, origin)
+         VALUES (?, ?, ?, NULL, 'system', ?, 'compaction')",
     )
     .bind(&id)
     .bind(agent_id)
@@ -745,22 +809,29 @@ pub async fn replace_history_prefix_with_summary(
 
     let mut tx = pool.begin().await?;
 
-    let tail_rows: Vec<(i64, String, String, Option<String>, Option<String>, i64)> =
-        sqlx::query_as(
-            "SELECT rowid, id, message_json, message_id, from_label, created_at
+    let tail_rows: Vec<(
+        i64,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        i64,
+        Option<String>,
+    )> = sqlx::query_as(
+        "SELECT rowid, id, message_json, message_id, from_label, created_at, origin
          FROM agent_history
          WHERE agent_id = ? AND rowid >= ?
          ORDER BY rowid ASC",
-        )
-        .bind(agent_id)
-        .bind(tail_start_rowid)
-        .fetch_all(&mut *tx)
-        .await?;
+    )
+    .bind(agent_id)
+    .bind(tail_start_rowid)
+    .fetch_all(&mut *tx)
+    .await?;
 
     // Summary inserted first, so rowid order (what the public history endpoint sorts by) already reads summary-then-tail. Still pin its `created_at` before the earliest tail row so timestamp-based views stay coherent; fall back to now() only when the tail is empty.
     let summary_ts = tail_rows
         .iter()
-        .map(|(_, _, _, _, _, ts)| *ts)
+        .map(|(_, _, _, _, _, ts, _)| *ts)
         .min()
         .map(|earliest| earliest.saturating_sub(1))
         .unwrap_or_else(now);
@@ -771,8 +842,8 @@ pub async fn replace_history_prefix_with_summary(
         .await?;
 
     let result = sqlx::query(
-        "INSERT INTO agent_history (id, agent_id, message_json, message_id, from_label, created_at)
-         VALUES (?, ?, ?, NULL, 'system', ?)",
+        "INSERT INTO agent_history (id, agent_id, message_json, message_id, from_label, created_at, origin)
+         VALUES (?, ?, ?, NULL, 'system', ?, 'compaction')",
     )
     .bind(&summary_id)
     .bind(agent_id)
@@ -783,10 +854,10 @@ pub async fn replace_history_prefix_with_summary(
     let summary_rowid = result.last_insert_rowid();
 
     let mut rowid_map: Vec<(i64, i64)> = Vec::with_capacity(tail_rows.len());
-    for (old_rowid, id, json, message_id, from_label, created_at) in tail_rows {
+    for (old_rowid, id, json, message_id, from_label, created_at, origin) in tail_rows {
         let result = sqlx::query(
-            "INSERT INTO agent_history (id, agent_id, message_json, message_id, from_label, created_at)
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO agent_history (id, agent_id, message_json, message_id, from_label, created_at, origin)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(agent_id)
@@ -794,6 +865,7 @@ pub async fn replace_history_prefix_with_summary(
         .bind(&message_id)
         .bind(&from_label)
         .bind(created_at)
+        .bind(&origin)
         .execute(&mut *tx)
         .await?;
         rowid_map.push((old_rowid, result.last_insert_rowid()));
@@ -891,8 +963,15 @@ async fn commit_history_compaction_inner(
                 );
             }
             for (row, message) in tail_rows.iter_mut().zip(projected) {
-                row.message_json = serde_json::to_string(message)
+                let original: serde_json::Value = serde_json::from_str(&row.message_json)
                     .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
+                let mut projected = serde_json::to_value(message)
+                    .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
+                crate::tools::task_metadata::project(
+                    &mut projected,
+                    &crate::tools::task_metadata::preserved_labels(&original),
+                );
+                row.message_json = projected.to_string();
             }
         }
         tail_rows.extend(appended_rows);
@@ -909,8 +988,8 @@ async fn commit_history_compaction_inner(
             .await?;
         let inserted = sqlx::query(
             "INSERT INTO agent_history
-             (id, agent_id, message_json, message_id, from_label, created_at)
-             VALUES (?, ?, ?, NULL, 'system', ?)",
+             (id, agent_id, message_json, message_id, from_label, created_at, origin)
+             VALUES (?, ?, ?, NULL, 'system', ?, 'compaction')",
         )
         .bind(&summary_id)
         .bind(&revision.agent_id)
@@ -924,8 +1003,8 @@ async fn commit_history_compaction_inner(
         for row in tail_rows {
             let inserted = sqlx::query(
                 "INSERT INTO agent_history
-                 (id, agent_id, message_json, message_id, from_label, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?)",
+                 (id, agent_id, message_json, message_id, from_label, created_at, origin)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(&row.id)
             .bind(&revision.agent_id)
@@ -933,6 +1012,7 @@ async fn commit_history_compaction_inner(
             .bind(&row.message_id)
             .bind(&row.from_label)
             .bind(row.created_at)
+            .bind(&row.origin)
             .execute(&mut *conn)
             .await?;
             seq_map.push((row.seq, inserted.last_insert_rowid()));

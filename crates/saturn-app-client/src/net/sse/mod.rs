@@ -11,7 +11,7 @@ use crate::net::api::BASE_URL;
 static AGENT_CONFIGURATION_REVISIONS: GlobalSignal<HashMap<String, u64>> =
     Signal::global(HashMap::new);
 
-#[cfg(feature = "ui-production")]
+#[cfg_attr(not(feature = "ui-production"), allow(dead_code))]
 pub(crate) fn agent_configuration_revision(id: &str) -> u64 {
     AGENT_CONFIGURATION_REVISIONS
         .read()

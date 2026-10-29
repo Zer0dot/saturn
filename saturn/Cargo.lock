@@ -2757,6 +2757,7 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "unicode-segmentation",
  "url",
  "uuid",
  "wiremock",

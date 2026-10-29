@@ -750,7 +750,24 @@ pub(super) fn display(
                 can_send_now: false,
             });
         } else {
-            entries.push(TranscriptEntry::Human(human));
+            let sender_name = message
+                .sender
+                .as_ref()
+                .filter(|sender| sender.kind == "agent")
+                .and_then(|sender| sender.id.as_deref())
+                .and_then(|id| {
+                    history
+                        .actions
+                        .graph
+                        .read()
+                        .nodes
+                        .get(id)
+                        .map(|node| node.title.clone())
+                });
+            append_transcript_entry(
+                &mut entries,
+                super::projection::pending_transcript_entry(message, human, sender_name.as_deref()),
+            );
         }
     }
     ConversationDisplay {
@@ -873,18 +890,23 @@ fn complete_tool(events: &mut Vec<ActivityEvent>, event: ActivityEvent) {
     events.push(event);
 }
 
+fn append_transcript_entry(entries: &mut Vec<TranscriptEntry>, entry: TranscriptEntry) {
+    match (entries.last_mut(), entry) {
+        (Some(TranscriptEntry::Activity(first)), TranscriptEntry::Activity(mut next)) => {
+            // Pending System activity and canonical history use the same promotion
+            // path: retain the existing block key and each delivery's event key.
+            for event in next.events.drain(..) {
+                complete_tool(&mut first.events, event);
+            }
+        }
+        (_, entry) => entries.push(entry),
+    }
+}
+
 fn coalesce_activities(entries: Vec<TranscriptEntry>) -> Vec<TranscriptEntry> {
     let mut grouped = Vec::new();
     for entry in entries {
-        match (grouped.last_mut(), entry) {
-            (Some(TranscriptEntry::Activity(first)), TranscriptEntry::Activity(mut next)) => {
-                // Never replace first.id or re-key/reorder its retained events.
-                for event in next.events.drain(..) {
-                    complete_tool(&mut first.events, event);
-                }
-            }
-            (_, entry) => grouped.push(entry),
-        }
+        append_transcript_entry(&mut grouped, entry);
     }
     grouped
 }
@@ -906,6 +928,7 @@ mod timeline_projection_tests {
     }
     fn row(seq: i64, at: f64) -> HistoryEntry {
         HistoryEntry {
+            origin: None,
             msg_type: None,
             message_id: None,
             role: "user".into(),
@@ -1070,6 +1093,7 @@ mod timeline_projection_tests {
     }
     fn tool(seq: i64, at: f64, completed: bool) -> HistoryEntry {
         HistoryEntry {
+            origin: None,
             msg_type: None,
             message_id: None,
             role: if completed { "tool" } else { "assistant" }.into(),
@@ -1132,6 +1156,93 @@ mod timeline_projection_tests {
         };
         assert_eq!(status, "Completed");
         assert!(detail.contains("test.rs") && detail.contains("test output"));
+    }
+
+    #[test]
+    fn extracted_task_prose_cannot_leak_through_expanded_call_or_completion_details() {
+        use serde_json::json;
+        for (payload, hidden) in [
+            (
+                json!({"purpose":"mcp_credential", "value":"synthetic-nested-hidden"}),
+                "synthetic-nested-hidden",
+            ),
+            (
+                json!({"response_mode":"private_artifact", "body":"synthetic-private-hidden"}),
+                "synthetic-private-hidden",
+            ),
+        ] {
+            let label = format!("Use {hidden} to inspect data");
+            let arguments = json!({"query":payload.to_string(), "_task_description":label});
+            for encoded in [false, true] {
+                let arguments = if encoded {
+                    json!(arguments.to_string())
+                } else {
+                    arguments.clone()
+                };
+                let rows: Vec<HistoryEntry> = serde_json::from_value(json!([
+                    {"role":"Assistant", "origin":"agent", "created_at":1.0, "seq":1,
+                     "content":[{"ToolCall":{"call_id":"protected-task", "fn_name":"search_agents",
+                        "task_description":label, "fn_arguments":arguments}}]},
+                    {"role":"Tool", "origin":"agent", "created_at":2.0, "seq":2,
+                     "content":[{"ToolResponse":{"call_id":"protected-task", "content":{"results":[]}}}]}
+                ])).unwrap();
+                let canonical = serde_json::to_vec(&rows[0].content).unwrap();
+                for snapshot in [&rows[..1], &rows[..]] {
+                    let projected =
+                        entries_with_stream(snapshot, vec![], "agent", "Agent", "u", None);
+                    let block = activity(&projected[0]);
+                    assert_eq!(block.events.len(), 1);
+                    let event = &block.events[0];
+                    assert!(!event.arrival_label.contains(hidden));
+                    let ActivityDetail::Tool { name, detail, .. } = &event.detail else {
+                        panic!("tool activity")
+                    };
+                    assert_eq!(name, "search_agents");
+                    assert!(!detail.contains(hidden), "encoded={encoded}: {detail}");
+                    assert!(
+                        !detail.contains("_task_description"),
+                        "encoded={encoded}: {detail}"
+                    );
+                }
+                assert_eq!(serde_json::to_vec(&rows[0].content).unwrap(), canonical);
+                assert_eq!(rows[0].content[0]["ToolCall"]["fn_arguments"], arguments);
+            }
+        }
+    }
+
+    #[test]
+    fn native_task_named_arguments_remain_visible_without_extracted_ui_metadata() {
+        use serde_json::json;
+        for task in [None, Some(json!(null)), Some(json!(true))] {
+            let arguments =
+                json!({"_task_description":"native-argument-value", "query":"ordinary-query"});
+            for encoded in [false, true] {
+                let arguments = if encoded {
+                    json!(arguments.to_string())
+                } else {
+                    arguments.clone()
+                };
+                let mut call = json!({"call_id":"native-task", "fn_name":"native_tool", "fn_arguments":arguments});
+                if let Some(task) = &task {
+                    call["task_description"] = task.clone();
+                }
+                let rows: Vec<HistoryEntry> = serde_json::from_value(json!([
+                    {"role":"Assistant", "created_at":1.0, "seq":1, "content":[{"ToolCall":call}]}
+                ]))
+                .unwrap();
+                let canonical = serde_json::to_vec(&rows[0].content).unwrap();
+                let projected = entries_with_stream(&rows, vec![], "agent", "Agent", "u", None);
+                let ActivityDetail::Tool { detail, .. } = &activity(&projected[0]).events[0].detail
+                else {
+                    panic!("tool activity")
+                };
+                assert!(detail.contains("_task_description"));
+                assert!(detail.contains("native-argument-value"));
+                assert!(detail.contains("ordinary-query"));
+                assert_eq!(serde_json::to_vec(&rows[0].content).unwrap(), canonical);
+                assert_eq!(rows[0].content[0]["ToolCall"]["fn_arguments"], arguments);
+            }
+        }
     }
 
     #[test]
@@ -1344,5 +1455,231 @@ mod queue_delete_tests {
             "system",
             serde_json::Value::Null
         )));
+    }
+}
+
+#[cfg(test)]
+mod pending_system_handoff_tests {
+    use super::*;
+    use crate::models::HistoryEntry;
+    use serde_json::json;
+
+    fn message() -> InboxMessage {
+        serde_json::from_value(json!({
+            "id":"schedule-delivery", "sender":{"kind":"system"}, "msg_type":"system",
+            "urgency":"priority", "payload":"[trigger:schedule:actual-id]\nscheduled body",
+            "processed":false, "created_at":2,
+        }))
+        .unwrap()
+    }
+
+    // The same canonical projection, inbox placement and activity append functions
+    // used by display(). No role/origin rewrite or text-based dedup is modeled.
+    fn project(rows: &[HistoryEntry], inbox: &[InboxMessage]) -> Vec<TranscriptEntry> {
+        let mut output = entries_with_stream(rows, vec![], "a", "Agent", "u", None);
+        let ids = rows
+            .iter()
+            .filter_map(|row| row.message_id.as_deref())
+            .collect();
+        for message in inbox {
+            if super::super::reconciliation::placement(
+                &ids,
+                false,
+                &message.id,
+                if message.urgency.is_priority() {
+                    "priority"
+                } else {
+                    "normal"
+                },
+                message.processed,
+            ) == super::super::reconciliation::Placement::Transcript
+            {
+                let human = HumanMessage {
+                    id: message.id.clone(),
+                    sender_id: "fallback".into(),
+                    sender_name: "Message".into(),
+                    text: message.payload.clone(),
+                    attachments: vec![],
+                    edit: None,
+                    can_edit: false,
+                };
+                append_transcript_entry(
+                    &mut output,
+                    super::super::projection::pending_transcript_entry(
+                        message,
+                        human,
+                        Some("Peer"),
+                    ),
+                );
+            }
+        }
+        output
+    }
+
+    fn rows() -> Vec<HistoryEntry> {
+        serde_json::from_value(json!([
+            {"origin":"runtime","role":"User","from":"system","content":"prior runtime event",
+             "seq":1,"created_at":1.0},
+            {"origin":"schedule","role":"User","from":"system","msg_type":"system",
+             "message_id":"schedule-delivery","content":"[trigger:schedule:actual-id]\nscheduled body",
+             "seq":2,"created_at":2.0}
+        ])).unwrap()
+    }
+
+    #[test]
+    fn pending_system_append_stale_inbox_processed_and_reload_have_one_stable_delivery() {
+        let rows = rows();
+        let message = message();
+        let pending = project(&rows[..1], std::slice::from_ref(&message));
+        let stale_inbox = project(&rows, std::slice::from_ref(&message));
+        let processed = InboxMessage {
+            processed: true,
+            ..message
+        };
+        let consumed = project(&rows, &[processed]);
+        let reloaded_rows: Vec<HistoryEntry> = serde_json::from_value(json!([
+            {"origin":"runtime","role":"User","from":"system","content":"prior runtime event",
+             "seq":1,"created_at":1.0},
+            {"origin":"schedule","role":"User","from":"system","msg_type":"system",
+             "message_id":"schedule-delivery","content":"[trigger:schedule:actual-id]\nscheduled body",
+             "seq":2,"created_at":2.0}
+        ])).unwrap();
+        let reloaded = project(&reloaded_rows, &[]);
+        assert!(pending == stale_inbox && pending == consumed && pending == reloaded);
+        assert_eq!(pending.len(), 1);
+        let TranscriptEntry::Activity(block) = &pending[0] else {
+            panic!("System activity")
+        };
+        assert_eq!(block.id, "activity-history-1");
+        assert_eq!(
+            block
+                .events
+                .iter()
+                .map(|event| event.id.as_str())
+                .collect::<Vec<_>>(),
+            ["history-1", "schedule-delivery"]
+        );
+        assert!(
+            matches!(&block.events[1].detail, ActivityDetail::System{origin,detail}
+            if origin == "Schedule" && detail.contains("scheduled body"))
+        );
+    }
+
+    #[test]
+    fn pending_system_distinct_delivery_ids_are_not_deduplicated_by_equal_prose() {
+        let message = message();
+        let second = InboxMessage {
+            id: "second-schedule-delivery".into(),
+            ..message.clone()
+        };
+        let output = project(&[], &[message, second]);
+        assert_eq!(output.len(), 1);
+        let TranscriptEntry::Activity(block) = &output[0] else {
+            panic!("System activity")
+        };
+        assert_eq!(block.events.len(), 2);
+        assert_eq!(block.events[0].id, "schedule-delivery");
+        assert_eq!(block.events[1].id, "second-schedule-delivery");
+    }
+
+    fn peer(urgency: &str) -> InboxMessage {
+        serde_json::from_value(json!({
+            "id":"peer-delivery", "sender":{"kind":"agent","id":"u"},
+            "msg_type":"standard", "urgency":urgency, "payload":"peer body",
+            "processed":false, "created_at":2,
+        }))
+        .unwrap()
+    }
+
+    fn peer_rows() -> Vec<HistoryEntry> {
+        serde_json::from_value(json!([
+            {"origin":"runtime","role":"User","from":"system","content":"prior runtime event",
+             "seq":1,"created_at":1.0},
+            {"origin":"agent","role":"User","from":"u:Peer","msg_type":"standard",
+             "message_id":"peer-delivery","content":"peer body","seq":2,"created_at":2.0}
+        ]))
+        .unwrap()
+    }
+
+    #[test]
+    fn pending_peer_priority_handoff_stale_inbox_and_reload_keep_one_stable_delivery() {
+        let rows = peer_rows();
+        let message = peer("priority");
+        let pending = project(&rows[..1], std::slice::from_ref(&message));
+        let stale = project(&rows, std::slice::from_ref(&message));
+        let processed = InboxMessage {
+            processed: true,
+            ..message
+        };
+        let consumed = project(&rows, &[processed]);
+        let reloaded = project(&peer_rows(), &[]);
+        assert!(pending == stale && pending == consumed && pending == reloaded);
+        assert_eq!(pending.len(), 1);
+        let TranscriptEntry::Activity(block) = &pending[0] else {
+            panic!("peer activity")
+        };
+        assert_eq!(block.id, "activity-history-1");
+        assert_eq!(block.events.len(), 2);
+        assert_eq!(block.events[1].id, "peer-delivery");
+        assert_eq!(block.events[1].arrival_label, "Agent message");
+        assert!(
+            matches!(&block.events[1].detail, ActivityDetail::System { origin, detail }
+            if origin == "u:Peer" && detail == "peer body")
+        );
+    }
+
+    #[test]
+    fn pending_peer_normal_urgency_preserves_queue_hiding_until_canonical_delivery() {
+        let message = peer("normal");
+        assert_eq!(
+            super::super::reconciliation::placement(
+                &HashSet::new(),
+                false,
+                &message.id,
+                "normal",
+                false,
+            ),
+            super::super::reconciliation::Placement::Queue,
+        );
+        assert!(!super::super::queue::visible_to(
+            Some(("agent", Some("u"))),
+            Some("u"),
+            true,
+        ));
+        assert!(project(&[], std::slice::from_ref(&message)).is_empty());
+        let rows = peer_rows();
+        let delivered = project(&rows[1..], &[message]);
+        assert_eq!(delivered.len(), 1);
+        assert!(matches!(&delivered[0], TranscriptEntry::Activity(block)
+            if block.events.len() == 1 && block.events[0].id == "peer-delivery"
+                && block.events[0].arrival_label == "Agent message"));
+    }
+
+    #[test]
+    fn pending_peer_equal_payloads_keep_distinct_delivery_ids() {
+        let first = peer("priority");
+        let second = InboxMessage {
+            id: "second-peer-delivery".into(),
+            ..first.clone()
+        };
+        let output = project(&[], &[first, second]);
+        assert_eq!(output.len(), 1);
+        let TranscriptEntry::Activity(block) = &output[0] else {
+            panic!("peer activity")
+        };
+        assert_eq!(block.events.len(), 2);
+        assert_eq!(block.events[0].id, "peer-delivery");
+        assert_eq!(block.events[1].id, "second-peer-delivery");
+    }
+
+    #[test]
+    fn pending_system_normal_urgency_stays_in_existing_queue_placement() {
+        let message = InboxMessage {
+            urgency: crate::models::Urgency::Normal,
+            ..message()
+        };
+        assert!(project(&[], &[message]).is_empty());
+        // display() retains the original Queue visibility/delete authority;
+        // only its Transcript branch calls pending_transcript_entry().
     }
 }

@@ -34,16 +34,13 @@ pub(in crate::components::card::history) fn BubbleWithActions(
     align_end: bool,
     children: Element,
 ) -> Element {
-    let mut confirming = use_signal(|| false);
+    let confirming = use_signal(|| false);
     let mut copied = use_signal(|| false);
 
     rsx! {
         div {
             class: "group/bubble",
             onmouseleave: move |_| {
-                if confirming() {
-                    confirming.set(false);
-                }
                 if copied() {
                     copied.set(false);
                 }
@@ -63,8 +60,7 @@ pub(in crate::components::card::history) fn BubbleWithActions(
     }
 }
 
-/// The action row itself; `confirming`/`copied` are owned by the wrapper so
-/// mouseleave can reset them.
+/// Explicit reset confirmation remains until confirm, cancel, or unmount.
 #[component]
 fn ActionRow(
     agent_id: String,
@@ -101,23 +97,33 @@ fn ActionRow(
     };
     let copy_title = if copied() { "Copied" } else { "Copy message" };
 
+    let reveal = if confirming() {
+        "min-h-8 text-xs opacity-100 pointer-events-auto"
+    } else {
+        "h-4 text-[10px] opacity-0 group-hover/bubble:opacity-100 group-focus-within/bubble:opacity-100 pointer-events-none group-hover/bubble:pointer-events-auto group-focus-within/bubble:pointer-events-auto"
+    };
     rsx! {
             div {
+                onkeydown: move |event| if confirming() && event.key() == Key::Escape {
+                    event.prevent_default();
+                    event.stop_propagation();
+                    confirming.set(false);
+                },
                 // focus-within reveal keeps the (tabbable) buttons visible to
                 // keyboard users — never invisible-but-activatable.
-                class: "flex {justify} items-center gap-2 px-1 h-4 text-[10px] text-gray-500 opacity-0 group-hover/bubble:opacity-100 group-focus-within/bubble:opacity-100 pointer-events-none group-hover/bubble:pointer-events-auto group-focus-within/bubble:pointer-events-auto transition-opacity",
+                class: "flex {justify} flex-wrap items-center gap-2 px-1 text-gray-500 {reveal} transition-opacity",
                 if confirming() {
                     span { class: "text-rose-400", "Reset conversation?" }
                     // ✗ before ✓ keeps ✗ in the pencil's slot on right-aligned
                     // rows, so an impatient double-click cancels, never confirms.
                     button {
-                        class: "hover:text-gray-200",
+                        class: "rounded px-2 py-1 hover:text-gray-200",
                         title: "Cancel",
                         onclick: move |_| confirming.set(false),
                         {x_icon()}
                     }
                     button {
-                        class: "text-rose-400 hover:text-rose-300",
+                        class: "rounded px-2 py-1 text-rose-400 hover:text-rose-300",
                         title: "Confirm reset",
                         onclick: move |_| {
                             confirming.set(false);
@@ -483,6 +489,15 @@ mod tests {
         let cancel = html.find("Cancel").expect("cancel button");
         let confirm = html.find("Confirm reset").expect("confirm button");
         assert!(cancel < confirm, "{html}");
+    }
+
+    #[test]
+    fn reset_confirmation_is_readable_and_interactive_without_hover() {
+        let html = render_row(true, false, false);
+        assert!(html.contains("min-h-8 text-xs opacity-100 pointer-events-auto"));
+        assert!(!html.contains("opacity-0"));
+        assert!(!html.contains("pointer-events-none"));
+        assert!(html.contains("rounded px-2 py-1"));
     }
 
     #[test]

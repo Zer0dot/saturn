@@ -808,6 +808,24 @@ mod tests {
 }
 
 #[cfg(test)]
+mod history_origin_wire_tests {
+    use super::*;
+    #[test]
+    fn history_sse_retains_canonical_origin_and_identity() {
+        let event: SseEvent = serde_json::from_value(serde_json::json!({"type":"agent_history_updated", "agent_id":"a", "entry":{"role":"Assistant", "from":"system", "origin":"tool_round_limit", "content":"100 rounds reached", "seq":42, "created_at":1.0}})).unwrap();
+        let SseEvent::AgentHistoryUpdated { agent_id, entry } = event else {
+            panic!("history update")
+        };
+        assert_eq!(agent_id, "a");
+        assert_eq!(entry.seq, Some(42));
+        assert_eq!(
+            entry.origin,
+            Some(crate::models::HistoryOrigin::ToolRoundLimit)
+        );
+    }
+}
+
+#[cfg(test)]
 mod skill_mutation_wire_tests {
     use super::*;
     #[test]

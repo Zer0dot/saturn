@@ -1,6 +1,7 @@
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const path=require('node:path');
+const crypto=require('node:crypto');
 const {withResponse}=require('./ui-observe-response.cjs');
 const {holdRealResponse}=require('./ui-held-response.cjs');
 
@@ -46,7 +47,45 @@ async function runRestoration({page,context,api,check,until,agent,rows,awaitProc
       const card=page.locator(`.cv-inline-ask[data-callback-id="${ids.callback_id}"]`);await card.waitFor();
       assert.equal(await card.locator('.cv-ask-question').textContent(),question);
       const canonical=await until(()=>api('GET',`callbacks/${ids.callback_id}`),callback=>callback.status==='fulfilled','actual snapshot completes');
-      await until(()=>card.locator('.cv-ask-answer').textContent(),text=>text===canonical.response_payload,'full canonical answer in docked card');
+      const comparison={callback_id:ids.callback_id,expected_owner:agent.id,
+        card_scope:`.cv-inline-ask[data-callback-id="${ids.callback_id}"] .cv-ask-answer`,
+        observed_card_identity:'UNAVAILABLE: no additional attribute read',
+        observed_selected_owner:'UNAVAILABLE: no additional owner read',
+        last_card:{state:'NOT_READ'}};
+      const retain=(key,value,present=true,readError,readFailed=false)=>{
+        try {
+          const type=value===null?'null':Array.isArray(value)?'array':typeof value;
+          const snapshot={at:Date.now(),present,type};
+          if(readFailed){snapshot.state='READ_FAILED';snapshot.error_name=typeof readError?.name==='string'?readError.name.slice(0,80):'UNAVAILABLE';}
+          else if(!present)snapshot.state='MISSING';
+          else if(value===undefined)snapshot.state='UNDEFINED';
+          else {
+            snapshot.state=value===null?'NULL':typeof value!=='string'?'NONSTRING':value===''?'EMPTY':'STRING';
+            snapshot.string_length=typeof value==='string'?value.length:null;
+            snapshot.string_bytes=typeof value==='string'?Buffer.byteLength(value,'utf8'):null;
+            const encoded=JSON.stringify(value);
+            snapshot.escaped_value=encoded.slice(0,2048);
+            snapshot.encoded_length=encoded.length;
+            snapshot.truncated=encoded.length>2048;
+            snapshot.sha256=crypto.createHash('sha256').update(encoded,'utf8').digest('hex');
+            snapshot.hash_encoding='JSON.stringify(raw typed value), UTF-8';
+          }
+          comparison[key]=snapshot;
+          trace.inlineAnswerComparison=comparison;
+        } catch {
+          try {comparison[key]={at:Date.now(),present,type:typeof value,state:'DIAGNOSTIC_SERIALIZATION_FAILED'};trace.inlineAnswerComparison=comparison;} catch {}
+        }
+      };
+      retain('canonical',canonical.response_payload,Object.hasOwn(canonical,'response_payload'));
+      retain('canonical_callback_id',canonical.id,Object.hasOwn(canonical,'id'));
+      comparison.canonical_status=canonical.status;
+      await until(async()=>{
+        try {
+          const text=await card.locator('.cv-ask-answer').textContent();
+          retain('last_card',text);
+          return text;
+        } catch(error){retain('last_card',undefined,false,error,true);throw error;}
+      },text=>text===canonical.response_payload,'full canonical answer in docked card');
       assert.equal(await input.inputValue(),'');
       assert(!trace.requests.slice(mark).some(request=>request.method==='POST'&&/\/(priority|inbox)$/.test(request.path)),'Ask never falls through to ordinary send');
       assert.deepEqual((await rows()).map(row=>row.message_id||row.seq),before,'snapshot leaves target context unchanged');

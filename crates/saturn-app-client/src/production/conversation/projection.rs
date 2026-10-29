@@ -4,7 +4,7 @@ use saturn_app_client::surfaces::shell::NeedsYouRow;
 use serde_json::Value;
 
 use crate::helpers::files::{parse_file_refs, upload_url};
-use crate::models::{HistoryEntry, PendingQuestion};
+use crate::models::{HistoryEntry, HistoryOrigin, PendingQuestion};
 
 pub(super) fn protected(question: &PendingQuestion) -> bool {
     question
@@ -140,6 +140,9 @@ pub(super) fn own_sender(from: Option<&str>, me: Option<&str>) -> bool {
 
 pub(super) fn can_edit(entry: &HistoryEntry, me: &str) -> bool {
     entry.role.eq_ignore_ascii_case("user")
+        && entry
+            .origin
+            .is_none_or(|origin| origin == HistoryOrigin::User)
         && entry.message_id.is_some()
         && entry.msg_type == Some(crate::models::HistorySourceType::Standard)
         && entry
@@ -160,11 +163,97 @@ pub(super) fn stable_id(entry: &HistoryEntry) -> String {
     entry.role.hash(&mut hasher);
     entry.created_at.to_bits().hash(&mut hasher);
     entry.from.hash(&mut hasher);
+    entry.origin.hash(&mut hasher);
     entry.content.to_string().hash(&mut hasher);
     format!("legacy-{:x}", hasher.finish())
 }
 
-pub(super) fn tool_names(entries: &[HistoryEntry]) -> std::collections::HashMap<String, String> {
+/// Authenticated sender namespaces, not roles or prose, identify pending authors.
+pub(super) fn pending_transcript_entry(
+    message: &crate::models::InboxMessage,
+    fallback: HumanMessage,
+    agent_name: Option<&str>,
+) -> TranscriptEntry {
+    if let Some(sender) = message
+        .sender
+        .as_ref()
+        .filter(|sender| sender.kind == "agent")
+    {
+        let label = match sender.id.as_deref().filter(|id| !id.is_empty()) {
+            Some(id) => match agent_name.filter(|name| !name.is_empty()) {
+                Some(name) => format!("{id}:{name}"),
+                None => id.to_owned(),
+            },
+            None => "Agent".into(),
+        };
+        return TranscriptEntry::Activity(ActivityBlock {
+            id: format!("activity-{}", message.id),
+            events: vec![agent_event(&message.id, &label, &message.payload)],
+        });
+    }
+    if message
+        .sender
+        .as_ref()
+        .is_none_or(|sender| sender.kind != "system")
+    {
+        return TranscriptEntry::Human(fallback);
+    }
+    // Match the real runtime's HistoryOrigin::delivered classification. Prefixes
+    // are inspected only after the authenticated System namespace is established.
+    let origin = if message.payload.starts_with("[trigger:schedule:") {
+        HistoryOrigin::Schedule
+    } else if message.payload.starts_with("[trigger:watcher:") {
+        HistoryOrigin::Watcher
+    } else if message.payload.starts_with("[trigger:webhook:") {
+        HistoryOrigin::Webhook
+    } else {
+        HistoryOrigin::Runtime
+    };
+    system_activity(&message.id, origin, &message.payload)
+}
+
+fn system_activity(id: &str, origin: HistoryOrigin, body: &str) -> TranscriptEntry {
+    let label = origin.activity_label().unwrap_or("Runtime update");
+    TranscriptEntry::Activity(ActivityBlock {
+        // Same block/event keys as persisted projection, including on reload.
+        id: format!("activity-{id}"),
+        events: vec![system_event(id, label, body)],
+    })
+}
+
+fn system_event(id: &str, label: &str, body: &str) -> ActivityEvent {
+    ActivityEvent {
+        id: id.to_owned(),
+        tool_call_id: None,
+        arrival_label: label.into(),
+        detail: ActivityDetail::System {
+            origin: label.into(),
+            detail: body.into(),
+        },
+    }
+}
+
+fn agent_event(id: &str, sender: &str, body: &str) -> ActivityEvent {
+    ActivityEvent {
+        tool_call_id: None,
+        id: id.to_owned(),
+        arrival_label: "Agent message".into(),
+        detail: ActivityDetail::System {
+            origin: sender.to_owned(),
+            detail: body.to_owned(),
+        },
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct ToolIdentity {
+    name: String,
+    task_description: Option<String>,
+}
+
+pub(super) fn tool_names(
+    entries: &[HistoryEntry],
+) -> std::collections::HashMap<String, ToolIdentity> {
     entries
         .iter()
         .flat_map(|entry| entry.content.as_array().into_iter().flatten())
@@ -172,7 +261,13 @@ pub(super) fn tool_names(entries: &[HistoryEntry]) -> std::collections::HashMap<
         .filter_map(|call| {
             Some((
                 call.get("call_id")?.as_str()?.to_owned(),
-                call.get("fn_name")?.as_str()?.to_owned(),
+                ToolIdentity {
+                    name: call.get("fn_name")?.as_str()?.to_owned(),
+                    task_description: super::detail::task_description(
+                        call.get("task_description").unwrap_or(&Value::Null),
+                        call.get("fn_arguments").unwrap_or(&Value::Null),
+                    ),
+                },
             ))
         })
         .collect()
@@ -193,7 +288,7 @@ pub(super) fn history_entries_named(
     agent: &str,
     name: &str,
     me: &str,
-    names: &std::collections::HashMap<String, String>,
+    names: &std::collections::HashMap<String, ToolIdentity>,
 ) -> Vec<TranscriptEntry> {
     let mut output = Vec::new();
     for entry in entries {
@@ -201,7 +296,56 @@ pub(super) fn history_entries_named(
         let body = text(&entry.content);
         let role = entry.role.to_ascii_lowercase();
         let from = entry.from.as_deref();
-        if role == "assistant" || from == Some("self:delivered") {
+        // Provenance wins over the provider-facing role (e.g. the cap notice
+        // is Assistant for protocol continuity, but never agent-authored).
+        let runtime_label = match entry.origin {
+            Some(origin) => origin.activity_label(),
+            None => (from == Some("system") || role == "system").then_some("Runtime update"),
+        };
+        let human_origin = match entry.origin {
+            Some(HistoryOrigin::User) => true,
+            None => {
+                role == "user"
+                    && from.is_some_and(|from| from == "user" || from.starts_with("user:"))
+            }
+            _ => false,
+        };
+        if let Some(label) = runtime_label {
+            let detail = if entry.origin == Some(HistoryOrigin::Compaction) {
+                "Earlier context was compacted. The internal summary is not shown.".to_owned()
+            } else {
+                body
+            };
+            if !detail.is_empty() {
+                activity(&mut output, system_event(&id, label, &detail));
+            }
+        } else if human_origin {
+            let own = own_sender(from, Some(me));
+            let sender = if own {
+                "You".to_owned()
+            } else {
+                from.and_then(|from| from.strip_prefix("user:"))
+                    .and_then(|rest| rest.rsplit_once(':'))
+                    .map(|(_, name)| name.to_owned())
+                    .unwrap_or_else(|| "Person".into())
+            };
+            output.push(TranscriptEntry::Human(HumanMessage {
+                id,
+                sender_id: if own {
+                    me.to_owned()
+                } else {
+                    from.unwrap_or("unknown").to_owned()
+                },
+                sender_name: sender,
+                text: body,
+                attachments: parse_file_refs(entry, agent)
+                    .iter()
+                    .map(|file| uploaded_attachment(&file.filename, &file.mime_type))
+                    .collect(),
+                edit: None,
+                can_edit: can_edit(entry, me),
+            }));
+        } else if role == "assistant" || from == Some("self:delivered") {
             let reasoning = entry
                 .content
                 .as_array()
@@ -239,63 +383,9 @@ pub(super) fn history_entries_named(
             tool_events(&mut output, &entry.content, &id, names);
         } else if role == "tool" {
             tool_events(&mut output, &entry.content, &id, names);
-        } else if role == "system" || from == Some("system") {
-            if !body.is_empty() {
-                activity(
-                    &mut output,
-                    ActivityEvent {
-                        tool_call_id: None,
-                        id,
-                        arrival_label: "Runtime update".into(),
-                        detail: ActivityDetail::System {
-                            origin: "Runtime".into(),
-                            detail: body,
-                        },
-                    },
-                );
-            }
-        } else if role == "user"
-            && from.is_none_or(|from| from == "user" || from.starts_with("user:"))
-        {
-            let own = own_sender(from, Some(me));
-            let sender = if own {
-                "You".to_owned()
-            } else {
-                from.and_then(|from| from.strip_prefix("user:"))
-                    .and_then(|rest| rest.rsplit_once(':'))
-                    .map(|(_, name)| name.to_owned())
-                    .unwrap_or_else(|| "Person".into())
-            };
-            output.push(TranscriptEntry::Human(HumanMessage {
-                id,
-                sender_id: if own {
-                    me.to_owned()
-                } else {
-                    from.unwrap_or("unknown").to_owned()
-                },
-                sender_name: sender,
-                text: body,
-                attachments: parse_file_refs(entry, agent)
-                    .iter()
-                    .map(|file| uploaded_attachment(&file.filename, &file.mime_type))
-                    .collect(),
-                edit: None,
-                can_edit: can_edit(entry, me),
-            }));
         } else if !body.is_empty() {
             let sender = from.unwrap_or("Agent");
-            activity(
-                &mut output,
-                ActivityEvent {
-                    tool_call_id: None,
-                    id,
-                    arrival_label: "Agent message".into(),
-                    detail: ActivityDetail::System {
-                        origin: sender.to_owned(),
-                        detail: body,
-                    },
-                },
-            );
+            activity(&mut output, agent_event(&id, sender, &body));
         }
     }
     let _ = name;
@@ -317,7 +407,7 @@ fn tool_events(
     output: &mut Vec<TranscriptEntry>,
     content: &Value,
     row: &str,
-    names: &std::collections::HashMap<String, String>,
+    names: &std::collections::HashMap<String, ToolIdentity>,
 ) {
     let parts: Vec<&Value> = content
         .as_array()
@@ -359,9 +449,34 @@ fn tool_events(
                 value
                     .get("call_id")
                     .and_then(Value::as_str)
-                    .and_then(|id| names.get(id).map(String::as_str))
+                    .and_then(|id| names.get(id).map(|identity| identity.name.as_str()))
             })
             .unwrap_or("Tool");
+        let task = if status == "Called" {
+            super::detail::task_description(
+                value.get("task_description").unwrap_or(&Value::Null),
+                payload,
+            )
+        } else {
+            value
+                .get("call_id")
+                .and_then(Value::as_str)
+                .and_then(|id| names.get(id))
+                .and_then(|identity| identity.task_description.clone())
+        };
+        // Extracted UI prose must not reappear unsanitized among the tool inputs.
+        let display_arguments = (status == "Called"
+            && value.get("task_description").is_some_and(Value::is_string))
+        .then(|| {
+            let mut arguments = payload
+                .as_str()
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                .unwrap_or_else(|| payload.clone());
+            if let Some(arguments) = arguments.as_object_mut() {
+                arguments.remove("_task_description");
+            }
+            arguments
+        });
         let id = format!("{row}-tool-{index}");
         activity(
             output,
@@ -372,11 +487,11 @@ fn tool_events(
                     .filter(|id| !id.is_empty())
                     .map(str::to_owned),
                 id,
-                arrival_label: format!("{status} {name}"),
+                arrival_label: task.unwrap_or_else(|| format!("{status} {name}")),
                 detail: ActivityDetail::Tool {
                     name: name.to_owned(),
                     status: status.to_owned(),
-                    detail: super::detail::display(payload),
+                    detail: super::detail::display(display_arguments.as_ref().unwrap_or(payload)),
                 },
             },
         );
@@ -482,6 +597,7 @@ mod tests {
     #[test]
     fn known_secrets_never_enter_visible_projection() {
         let row = HistoryEntry {
+            origin: None,
             msg_type: None,
             message_id: None,
             role: "Assistant".into(),
@@ -525,6 +641,7 @@ mod tests {
     #[test]
     fn same_second_rows_have_distinct_sequence_keys() {
         let mut row = HistoryEntry {
+            origin: None,
             msg_type: None,
             message_id: None,
             role: "Assistant".into(),
@@ -583,5 +700,403 @@ mod recorded_date_tests {
             assert!(!valid_recorded_timestamp(timestamp));
         }
         assert!(valid_recorded_timestamp(1_795_000_123.25));
+    }
+}
+
+#[cfg(test)]
+mod provenance_and_task_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn row(origin: Option<&str>, role: &str, from: Option<&str>, body: &str) -> HistoryEntry {
+        serde_json::from_value(json!({"origin":origin,"role":role,"from":from,"content":body,"seq":1,"created_at":1.0})).unwrap()
+    }
+
+    #[test]
+    fn runtime_origin_precedes_assistant_role_while_real_agent_summary_remains_separate() {
+        let rows = vec![
+            row(
+                Some("tool_round_limit"),
+                "Assistant",
+                Some("system"),
+                "100 rounds reached",
+            ),
+            row(
+                Some("agent"),
+                "Assistant",
+                Some("self"),
+                "Actual model summary",
+            ),
+        ];
+        let entries = history_entries(&rows, "a", "Agent", "u");
+        assert!(
+            matches!(&entries[0], TranscriptEntry::Activity(block) if matches!(&block.events[0].detail, ActivityDetail::System{origin,detail} if origin=="Tool round limit" && detail=="100 rounds reached"))
+        );
+        assert!(
+            matches!(&entries[1], TranscriptEntry::Assistant{text,..} if text=="Actual model summary")
+        );
+        assert!(matches!(
+            &history_entries(
+                &[row(
+                    None,
+                    "Assistant",
+                    Some("system"),
+                    "legacy runtime notice"
+                )],
+                "a",
+                "Agent",
+                "u"
+            )[0],
+            TranscriptEntry::Activity(_)
+        ));
+    }
+
+    #[test]
+    fn explicit_human_and_agent_origins_do_not_reenter_legacy_system_fallback() {
+        let human = history_entries(
+            &[row(
+                Some("user"),
+                "Assistant",
+                Some("system"),
+                "Genuine human text",
+            )],
+            "a",
+            "Agent",
+            "u",
+        );
+        assert!(matches!(&human[0], TranscriptEntry::Human(message)
+            if message.text == "Genuine human text" && message.sender_name == "Person" && !message.can_edit));
+        let agent = history_entries(
+            &[row(
+                Some("agent"),
+                "Assistant",
+                Some("system"),
+                "Genuine agent summary",
+            )],
+            "a",
+            "Agent",
+            "u",
+        );
+        assert!(matches!(&agent[0], TranscriptEntry::Assistant { text, .. }
+            if text == "Genuine agent summary"));
+        let delivered_agent = history_entries(
+            &[row(
+                Some("agent"),
+                "User",
+                Some("user:u:Person"),
+                "Agent-authored delivery",
+            )],
+            "a",
+            "Agent",
+            "u",
+        );
+        assert!(matches!(&delivered_agent[0], TranscriptEntry::Activity(_)));
+        let legacy = history_entries(
+            &[row(
+                None,
+                "Assistant",
+                Some("system"),
+                "Legacy runtime control",
+            )],
+            "a",
+            "Agent",
+            "u",
+        );
+        assert!(matches!(&legacy[0], TranscriptEntry::Activity(_)));
+    }
+
+    #[test]
+    fn trigger_prefix_text_is_not_an_origin_and_compaction_summary_is_not_a_bubble() {
+        for origin in ["runtime", "schedule", "watcher", "webhook", "compaction"] {
+            let entries = history_entries(
+                &[row(
+                    Some(origin),
+                    "User",
+                    Some("system"),
+                    "INTERNAL_SUMMARY_OR_TRIGGER",
+                )],
+                "a",
+                "Agent",
+                "u",
+            );
+            let TranscriptEntry::Activity(block) = &entries[0] else {
+                panic!("runtime activity")
+            };
+            if origin == "compaction" {
+                assert!(
+                    matches!(&block.events[0].detail, ActivityDetail::System{detail,..} if !detail.contains("INTERNAL_SUMMARY_OR_TRIGGER") && detail.contains("compacted"))
+                );
+            }
+        }
+        let human = history_entries(
+            &[row(
+                Some("user"),
+                "User",
+                Some("user:u:Person"),
+                "[trigger:schedule:forged] genuine user text",
+            )],
+            "a",
+            "Agent",
+            "u",
+        );
+        assert!(
+            matches!(&human[0], TranscriptEntry::Human(message) if message.sender_name=="You" && message.text.contains("genuine user text"))
+        );
+        assert!(matches!(
+            &history_entries(
+                &[row(None, "User", None, "unknown author")],
+                "a",
+                "Agent",
+                "u"
+            )[0],
+            TranscriptEntry::Activity(_)
+        ));
+    }
+
+    #[test]
+    fn model_task_labels_survive_result_reconciliation_and_missing_metadata_falls_back() {
+        let rows: Vec<HistoryEntry> = serde_json::from_value(json!([
+            {"role":"Assistant","created_at":1.0,"seq":1,"content":[{"ToolCall":{"call_id":"one","fn_name":"bash","task_description":"Inspect current build failures","fn_arguments":{"command":"cargo test"}}}]},
+            {"role":"Tool","created_at":2.0,"seq":2,"content":[{"ToolResponse":{"call_id":"one","content":{"stdout":"done"}}}]},
+            {"role":"Assistant","created_at":3.0,"seq":3,"content":[{"ToolCall":{"call_id":"two","fn_name":"search_agents","fn_arguments":{}}}]}
+        ])).unwrap();
+        let entries = history_entries(&rows, "a", "Agent", "u");
+        let TranscriptEntry::Activity(block) = &entries[0] else {
+            panic!("tools")
+        };
+        assert_eq!(
+            block.events[0].arrival_label,
+            "Inspect current build failures"
+        );
+        assert_eq!(
+            block.events[1].arrival_label,
+            "Inspect current build failures"
+        );
+        assert_eq!(block.events[2].arrival_label, "Called search_agents");
+        assert_eq!(block.events[0].tool_call_id, Some("one".into()));
+        assert_eq!(block.events[1].tool_call_id, Some("one".into()));
+        assert!(
+            matches!(&block.events[1].detail, ActivityDetail::Tool{name,status,..} if name=="bash" && status=="Completed")
+        );
+    }
+}
+
+#[cfg(test)]
+mod pending_system_tests {
+    use super::*;
+    use crate::models::{InboxMessage, MessageType};
+    use serde_json::json;
+
+    fn pending(sender: Option<&str>, payload: &str) -> InboxMessage {
+        serde_json::from_value(json!({
+            "id":"delivery", "sender":sender.map(|kind| json!({"kind":kind,"id":"u"})),
+            "msg_type":"system", "urgency":"priority", "payload":payload,
+            "processed":false, "created_at":1,
+        }))
+        .unwrap()
+    }
+
+    fn fallback(message: &InboxMessage) -> HumanMessage {
+        HumanMessage {
+            id: message.id.clone(),
+            sender_id: "u".into(),
+            sender_name: "You".into(),
+            text: message.payload.clone(),
+            attachments: vec![],
+            edit: None,
+            can_edit: false,
+        }
+    }
+
+    #[test]
+    fn pending_system_kind_not_message_type_priority_or_prefix_selects_activity() {
+        let payload = "[trigger:schedule:real-id]\nscheduled body";
+        for kind in [Some("system"), Some("user"), Some("agent"), None] {
+            for msg_type in [MessageType::System, MessageType::Standard] {
+                let mut message = pending(kind, payload);
+                message.msg_type = msg_type;
+                let output = pending_transcript_entry(&message, fallback(&message), None);
+                if kind == Some("system") {
+                    assert!(matches!(output, TranscriptEntry::Activity(_)));
+                } else if kind == Some("agent") {
+                    assert!(matches!(output, TranscriptEntry::Activity(block)
+                        if block.events[0].arrival_label == "Agent message"));
+                } else {
+                    assert!(matches!(output, TranscriptEntry::Human(row)
+                        if row.text == payload && row.id == "delivery" && !row.can_edit));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pending_system_and_persisted_origin_share_exact_event_and_block_identity() {
+        for (payload, origin, label) in [
+            ("[trigger:schedule:id]\nbody", "schedule", "Schedule"),
+            ("[trigger:watcher:id]\nbody", "watcher", "Watcher"),
+            ("[trigger:webhook:id]\nbody", "webhook", "Webhook"),
+            ("Runtime body", "runtime", "Runtime update"),
+        ] {
+            let message = pending(Some("system"), payload);
+            let before = pending_transcript_entry(&message, fallback(&message), None);
+            let row: HistoryEntry = serde_json::from_value(json!({
+                "message_id":message.id,"origin":origin,"role":"User","from":"system",
+                "msg_type":"system","seq":1,"created_at":1.0,
+                "content":format!("[date]\nFrom: SYSTEM\nType: system\n\n{payload}")
+            }))
+            .unwrap();
+            let after = history_entries(&[row], "a", "Agent", "u");
+            assert_eq!(after.len(), 1);
+            assert!(
+                before == after[0],
+                "pending and persisted System activity differ"
+            );
+            let TranscriptEntry::Activity(block) = before else {
+                panic!("System activity")
+            };
+            assert_eq!(block.id, "activity-delivery");
+            assert_eq!(block.events.len(), 1);
+            assert_eq!(block.events[0].id, "delivery");
+            assert!(
+                matches!(&block.events[0].detail, ActivityDetail::System{origin,detail}
+                if origin == label && detail == payload)
+            );
+        }
+    }
+
+    #[test]
+    fn pending_system_fix_preserves_genuine_human_and_self_authored_reply_controls() {
+        let payload = "[trigger:schedule:spoof]\nordinary human text";
+        let message = pending(Some("user"), payload);
+        assert!(
+            matches!(pending_transcript_entry(&message, fallback(&message), None),
+            TranscriptEntry::Human(row) if row.text == payload && !row.can_edit)
+        );
+        let rows: Vec<HistoryEntry> = serde_json::from_value(json!([
+            {"message_id":"human","origin":"user","role":"User","from":"user:u:Person",
+             "msg_type":"standard","content":payload,"seq":1,"created_at":1.0},
+            {"origin":"agent","role":"Assistant","from":"self","content":"Actual self reply",
+             "seq":2,"created_at":2.0}
+        ]))
+        .unwrap();
+        let output = history_entries(&rows, "a", "Agent", "u");
+        assert_eq!(output.len(), 2);
+        assert!(matches!(&output[0], TranscriptEntry::Human(row)
+            if row.text == payload && row.can_edit));
+        assert!(matches!(&output[1], TranscriptEntry::Assistant{text,..}
+            if text == "Actual self reply"));
+    }
+}
+
+#[cfg(test)]
+mod pending_peer_tests {
+    use super::*;
+    use crate::models::{InboxMessage, MessageType, Urgency};
+    use serde_json::json;
+
+    fn message() -> InboxMessage {
+        serde_json::from_value(json!({
+            "id":"peer-delivery", "sender":{"kind":"agent","id":"u"},
+            "from_agent":"unrelated-id", "msg_type":"standard", "urgency":"priority",
+            "payload":"[trigger:schedule:spoof]\npeer body", "processed":false,"created_at":1,
+        }))
+        .unwrap()
+    }
+
+    fn project(message: &InboxMessage, name: Option<&str>) -> TranscriptEntry {
+        pending_transcript_entry(
+            message,
+            HumanMessage {
+                id: message.id.clone(),
+                sender_id: "u".into(),
+                sender_name: "You".into(),
+                text: message.payload.clone(),
+                attachments: vec![],
+                edit: None,
+                can_edit: false,
+            },
+            name,
+        )
+    }
+
+    #[test]
+    fn pending_peer_namespace_and_authenticated_id_override_prose_type_and_priority() {
+        for urgency in [Urgency::Normal, Urgency::Priority] {
+            for msg_type in [MessageType::Standard, MessageType::System] {
+                let message = InboxMessage {
+                    urgency,
+                    msg_type,
+                    ..message()
+                };
+                let TranscriptEntry::Activity(block) = project(&message, Some("Peer")) else {
+                    panic!("peer activity")
+                };
+                assert_eq!(block.id, "activity-peer-delivery");
+                assert_eq!(block.events.len(), 1);
+                assert_eq!(block.events[0].id, "peer-delivery");
+                assert_eq!(block.events[0].arrival_label, "Agent message");
+                assert!(
+                    matches!(&block.events[0].detail, ActivityDetail::System { origin, detail }
+                    if origin == "u:Peer" && detail == &message.payload)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pending_peer_missing_identity_is_generic_and_other_namespaces_cannot_spoof_it() {
+        let mut message = message();
+        for id in [Some("u"), Some(""), None] {
+            message.sender.as_mut().unwrap().id = id.map(str::to_owned);
+            for name in [Some("Peer"), Some(""), None] {
+                let TranscriptEntry::Activity(block) = project(&message, name) else {
+                    panic!("peer activity")
+                };
+                let expected = match (id, name) {
+                    (Some("u"), Some("Peer")) => "u:Peer",
+                    (Some("u"), _) => "u",
+                    _ => "Agent",
+                };
+                assert!(
+                    matches!(&block.events[0].detail, ActivityDetail::System { origin, .. }
+                    if origin == expected)
+                );
+            }
+        }
+        for kind in [Some("user"), Some("future"), None] {
+            message.sender = kind.map(|kind| crate::models::InboxMessageSender {
+                kind: kind.into(),
+                id: Some("u".into()),
+            });
+            assert!(
+                matches!(project(&message, Some("Peer")), TranscriptEntry::Human(row)
+                if row.id == "peer-delivery" && row.text == message.payload && !row.can_edit)
+            );
+        }
+    }
+
+    #[test]
+    fn pending_peer_matches_persisted_user_role_without_reclassifying_human_or_self_reply() {
+        let message = message();
+        let rows: Vec<HistoryEntry> = serde_json::from_value(json!([
+            {"origin":"agent","role":"User","from":"u:Peer","msg_type":"standard",
+             "message_id":"peer-delivery","seq":1,"created_at":1.0,
+             "content":format!("[date]\nFrom: Peer (agent:u)\nType: Standard\n\n{}", message.payload)},
+            {"origin":"user","role":"User","from":"user:u:Person","msg_type":"standard",
+             "message_id":"human","seq":2,"created_at":2.0,"content":message.payload},
+            {"origin":"agent","role":"Assistant","from":"self","seq":3,"created_at":3.0,
+             "content":"Actual self reply"},
+            {"origin":"agent","role":"User","from":"self:delivered","seq":4,"created_at":4.0,
+             "content":"Delivered self reply"}
+        ])).unwrap();
+        let output = history_entries(&rows, "recipient", "Recipient", "u");
+        assert_eq!(rows[0].role, "User");
+        assert!(project(&message, Some("Peer")) == output[0]);
+        assert!(matches!(&output[1], TranscriptEntry::Human(row)
+            if row.id == "human" && row.sender_name == "You" && row.can_edit));
+        assert!(matches!(&output[2], TranscriptEntry::Assistant { text, .. }
+            if text == "Actual self reply"));
+        assert!(matches!(&output[3], TranscriptEntry::Assistant { text, .. }
+            if text == "Delivered self reply"));
     }
 }

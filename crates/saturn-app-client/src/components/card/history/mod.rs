@@ -1025,6 +1025,7 @@ mod reconcile_match_tests {
 
     fn user_entry(body_with_envelope: &str) -> HistoryEntry {
         HistoryEntry {
+            origin: None,
             msg_type: None,
             message_id: None,
             role: "user".to_string(),
@@ -1037,6 +1038,7 @@ mod reconcile_match_tests {
 
     fn user_entry_seq(body: &str, seq: i64) -> HistoryEntry {
         HistoryEntry {
+            origin: None,
             msg_type: None,
             seq: Some(seq),
             ..user_entry(body)
@@ -1056,17 +1058,20 @@ mod reconcile_match_tests {
         let batch = vec![
             user_entry("[t]\nFrom: Alice (human user)\nType: Standard\n\nmine"),
             HistoryEntry {
+                origin: None,
                 msg_type: None,
                 from: Some("user:u2:Bob".to_string()),
                 ..user_entry("[t]\nFrom: Bob (human user)\nType: Standard\n\ntheirs")
             },
             HistoryEntry {
+                origin: None,
                 msg_type: None,
                 from: Some("user".to_string()),
                 ..user_entry("[t]\nFrom: ? (human user)\nType: Standard\n\nlegacy")
             },
             // Prefix-colliding id (u1 vs u12) must not match.
             HistoryEntry {
+                origin: None,
                 msg_type: None,
                 from: Some("user:u12:Eve".to_string()),
                 ..user_entry("[t]\nFrom: Eve (human user)\nType: Standard\n\ncollide")
@@ -1087,6 +1092,7 @@ mod reconcile_match_tests {
         let mut sends = PendingSendsState::default();
         sends.push("a".into(), "my pending".into(), true, false);
         let fresh = vec![HistoryEntry {
+            origin: None,
             msg_type: None,
             from: Some("user:u2:Bob".to_string()),
             ..user_entry("[t]\nFrom: Bob (human user)\nType: Standard\n\nsomething else")
@@ -1125,6 +1131,7 @@ mod reconcile_match_tests {
                 "[t]\nFrom: Alice (human user)\nType: Standard\n*** PRIORITY MESSAGE ***\n\ndelivered second",
             ),
             HistoryEntry {
+                origin: None,
                 msg_type: None,
                 from: Some("self".to_string()),
                 ..user_entry("not a user row")
@@ -1229,17 +1236,20 @@ mod reconcile_match_tests {
         // None-seq drained duplicates (older runtimes) have no identity to
         // dedup on: both stay fresh; a non-equal REST row stays stale.
         let batch = vec![HistoryEntry {
+            origin: None,
             msg_type: None,
             seq: None,
             ..user_entry("old")
         }];
         let pending = vec![
             HistoryEntry {
+                origin: None,
                 msg_type: None,
                 seq: None,
                 ..user_entry("new")
             },
             HistoryEntry {
+                origin: None,
                 msg_type: None,
                 seq: None,
                 ..user_entry("new")
@@ -1256,6 +1266,7 @@ mod reconcile_match_tests {
         // must yield one fresh text — one row consumed by equality per drained
         // copy, so identical bubbles can't be double-consumed.
         let row = HistoryEntry {
+            origin: None,
             msg_type: None,
             seq: None,
             ..user_entry("hello")
@@ -1264,6 +1275,7 @@ mod reconcile_match_tests {
             row.clone(),
             row.clone(),
             HistoryEntry {
+                origin: None,
                 msg_type: None,
                 seq: None,
                 ..user_entry("old")
@@ -1328,6 +1340,7 @@ mod reconcile_match_tests {
         // Attachment-only rows have no text part; they must still count as a
         // fresh row so their bubble releases instead of ghosting.
         let entry = HistoryEntry {
+            origin: None,
             msg_type: None,
             message_id: None,
             role: "user".to_string(),

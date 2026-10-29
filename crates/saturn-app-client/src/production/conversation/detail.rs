@@ -60,17 +60,21 @@ fn scrub_text(text: &str) -> String {
     let value = BEARER.replace_all(&value, "${1} [REDACTED]");
     URL_AUTH.replace_all(&value, "${1}[REDACTED]@").into_owned()
 }
-fn scrub(value: &Value, depth: usize, private_body: bool) -> Value {
+// Share credential/private-payload detection with the bounded detail traversal.
+fn scrub(value: &Value, depth: usize, private_body: bool, withheld: &mut bool) -> Value {
     if depth > 12 {
+        *withheld = true;
         return Value::String("[Nested detail omitted]".into());
     }
     if protected(value) {
+        *withheld = true;
         return Value::String("Protected credential request payload withheld.".into());
     }
     match value {
         Value::Object(map) => {
             let private_body = private_body
                 || map.get("response_mode").and_then(Value::as_str) == Some("private_artifact");
+            *withheld |= private_body;
             let mut safe = Map::new();
             for (key, value) in map.iter().take(100) {
                 let body = matches!(
@@ -80,35 +84,44 @@ fn scrub(value: &Value, depth: usize, private_body: bool) -> Value {
                 safe.insert(
                     key.clone(),
                     if sensitive(key) {
+                        *withheld = true;
                         Value::String(REDACTED.into())
                     } else if private_body && body {
+                        *withheld = true;
                         Value::String("[Private response body withheld]".into())
                     } else {
-                        scrub(value, depth + 1, private_body)
+                        scrub(value, depth + 1, private_body, withheld)
                     },
                 );
             }
             if map.len() > 100 {
+                *withheld = true;
                 safe.insert("…".into(), Value::String("More fields omitted".into()));
             }
             Value::Object(safe)
         }
-        Value::Array(values) => Value::Array(
-            values
-                .iter()
-                .take(100)
-                .map(|value| scrub(value, depth + 1, private_body))
-                .collect(),
-        ),
+        Value::Array(values) => {
+            *withheld |= values.len() > 100;
+            Value::Array(
+                values
+                    .iter()
+                    .take(100)
+                    .map(|value| scrub(value, depth + 1, private_body, withheld))
+                    .collect(),
+            )
+        }
         Value::String(text) => {
             if text.len() <= 256 * 1024 {
                 if let Ok(value) = serde_json::from_str::<Value>(text) {
                     if value.is_object() || value.is_array() {
-                        return scrub(&value, depth + 1, private_body);
+                        return scrub(&value, depth + 1, private_body, withheld);
                     }
                 }
             }
-            Value::String(bounded(&scrub_text(text)))
+            let safe = scrub_text(text);
+            // Fall back for redacted or uninspected detail.
+            *withheld |= text.len() > 256 * 1024 || safe != *text || safe.chars().count() > LIMIT;
+            Value::String(bounded(&safe))
         }
         value => value.clone(),
     }
@@ -129,12 +142,33 @@ pub(super) fn display(value: &Value) -> String {
     if protected(value) {
         return "Protected credential request payload withheld.".into();
     }
-    let value = scrub(value, 0, false);
+    let mut withheld = false;
+    let value = scrub(value, 0, false, &mut withheld);
     let text = match value {
         Value::String(text) => text,
         value => serde_json::to_string_pretty(&value).unwrap_or_default(),
     };
     bounded(&text)
+}
+
+/// Apply the same detail protections before task prose enters a compact label.
+/// Protected/private calls deliberately retain the generic tool-name fallback.
+pub(super) fn task_description(value: &Value, payload: &Value) -> Option<String> {
+    use unicode_segmentation::UnicodeSegmentation;
+    let parsed = payload
+        .as_str()
+        .and_then(|text| serde_json::from_str::<Value>(text).ok());
+    let payload = parsed.as_ref().unwrap_or(payload);
+    let text = value.as_str()?;
+    let mut withheld = false;
+    let _ = scrub(payload, 0, false, &mut withheld);
+    if withheld {
+        return None;
+    }
+    let safe = scrub_text(text);
+    let line = safe.split_whitespace().collect::<Vec<_>>().join(" ");
+    let bounded: String = line.graphemes(true).take(64).collect();
+    (!bounded.is_empty()).then_some(bounded)
 }
 
 pub(super) fn failed(value: &Value) -> bool {
@@ -230,5 +264,100 @@ mod tests {
         let text = display(&json!({"stdout":"界".repeat(100_000)}));
         assert!(text.len() < LIMIT * 4);
         assert!(text.contains("omitted"));
+    }
+}
+
+#[cfg(test)]
+mod task_tests {
+    use super::*;
+    use serde_json::json;
+    use unicode_segmentation::UnicodeSegmentation;
+
+    #[test]
+    fn task_labels_normalize_whitespace_and_bound_complete_graphemes() {
+        assert_eq!(
+            task_description(
+                &json!("  Inspect\n\t current   build failures "),
+                &json!({})
+            )
+            .as_deref(),
+            Some("Inspect current build failures")
+        );
+        let label = task_description(&json!("👩‍💻".repeat(70)), &json!({})).unwrap();
+        assert_eq!(label.graphemes(true).count(), 64);
+        assert_eq!(label, "👩‍💻".repeat(64));
+        for value in [json!(null), json!(3), json!(" \n\t")] {
+            assert!(task_description(&value, &json!({})).is_none());
+        }
+    }
+
+    #[test]
+    fn nested_encoded_credentials_and_private_artifacts_use_the_detail_policy() {
+        let hidden = "synthetic-hidden";
+        for protected in [
+            json!({"purpose":"mcp_credential", "value":hidden}),
+            json!({"response_mode":"private_artifact", "body":hidden}),
+            json!({"response_mode":"private_artifact", "receipt":{"stdout":hidden}}),
+            json!({"api_key":hidden}),
+        ] {
+            for payload in [
+                json!({"nested":protected.to_string()}),
+                json!([{"nested":protected.to_string()}]),
+                json!({"outer":json!({"inner":protected.to_string()}).to_string()}),
+            ] {
+                assert!(!display(&payload).contains(hidden), "{payload}");
+                assert!(
+                    task_description(&json!("Use synthetic-hidden to inspect data"), &payload)
+                        .is_none(),
+                    "{payload}"
+                );
+            }
+        }
+        assert_eq!(
+            task_description(
+                &json!("Inspect ordinary encoded settings"),
+                &json!({"nested":"{\"enabled\":true}"})
+            )
+            .as_deref(),
+            Some("Inspect ordinary encoded settings")
+        );
+    }
+
+    #[test]
+    fn task_labels_fall_back_when_detail_inspection_reaches_a_bound() {
+        let mut deep = json!({"purpose":"mcp_credential", "value":"synthetic-hidden"});
+        for _ in 0..14 {
+            deep = json!({"nested":deep.to_string()});
+        }
+        let wide = Value::Array(vec![json!({"ok":true}); 101]);
+        let oversized = Value::String(" ".repeat(256 * 1024 + 1));
+        for payload in [deep, wide, oversized] {
+            assert!(
+                task_description(&json!("Use synthetic-hidden to inspect data"), &payload)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn compact_prose_never_bypasses_detail_protections() {
+        let label = task_description(
+            &json!("Check sk-synthetictoken and password=synthetic-value"),
+            &json!({}),
+        )
+        .unwrap();
+        assert!(!label.contains("synthetictoken"));
+        assert!(!label.contains("synthetic-value"));
+        for payload in [
+            json!({"purpose":"http_credential"}),
+            json!({"response_mode":"private_artifact"}),
+            json!({"nested":{"api_key":"synthetic-hidden"}}),
+            json!("{\"password\":\"synthetic-hidden\"}"),
+        ] {
+            assert!(
+                task_description(&json!("Use synthetic-hidden to inspect data"), &payload)
+                    .is_none()
+            );
+        }
     }
 }

@@ -8,7 +8,97 @@ import time
 import threading
 
 
+UUID_PATTERN = r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
+NEXT16_PENDING_SCHEDULE_TARGET = re.compile(
+    rf'UI lifecycle next16 pending schedule target:({UUID_PATTERN})\.')
+NEXT16_PEER = re.compile(
+    rf'UI lifecycle next16 peer (normal|priority) (target|delivered):({UUID_PATTERN})\.')
+
+
+NEXT16_SLOW = 'UI lifecycle next16 priorityslow.'
+NEXT16_FOLLOWUP = 'UI lifecycle next16 priorityfollowup.'
+
+
+def next16_priority_handoff_body(latest):
+    """Only the real adjacent Human slow/priority envelopes may change marker selection."""
+    stamp = r'\[(?:[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}|unknown time)\]\n'
+    first = (stamp + r'From: (?P<sender>[^\n]+ \(human user\))\nType: Standard\n'
+             + r'(?:\*\*\* PRIORITY MESSAGE \*\*\*\n)?\n' + re.escape(NEXT16_SLOW))
+    second = (stamp + r'From: (?P=sender)\nType: Standard\n'
+              + r'\*\*\* PRIORITY MESSAGE \*\*\*\n\n' + re.escape(NEXT16_FOLLOWUP))
+    return NEXT16_FOLLOWUP if re.fullmatch(first + r'\s+' + second + r'\s*', latest) else None
+
+
 def fixture_tool(body, messages):
+    pending_schedule = NEXT16_PENDING_SCHEDULE_TARGET.fullmatch(body)
+    if pending_schedule:
+        if any(call.get('id') == 'next16-pending-schedule' for message in messages
+               for call in message.get('tool_calls', [])):
+            return None
+        return {'id': 'next16-pending-schedule', 'type': 'function', 'function': {
+            'name': 'create_schedule', 'arguments': json.dumps({
+                'name': 'Synthetic next16 pending schedule',
+                'target_agent_id': pending_schedule.group(1), 'fire_at': int(time.time()) + 5,
+                'ephemeral': False, 'message': 'UI lifecycle next16 pending schedule delivered.'})}}
+    peer = NEXT16_PEER.fullmatch(body)
+    if peer and peer.group(2) == 'target':
+        mode, _, target = peer.groups()
+        call_id = f'next16-peer-{mode}-{target}'
+        if any(call.get('id') == call_id for message in messages
+               for call in message.get('tool_calls', [])):
+            return None
+        return {'id': call_id, 'type': 'function', 'function': {
+            'name': 'send_message', 'arguments': json.dumps({
+                'to_agent': target, 'payload': f'UI lifecycle next16 peer {mode} delivered:{target}.',
+                'priority': mode == 'priority'})}}
+    if body == 'UI lifecycle next16 cap100.':
+        previous = [int(match.group(1)) for message in messages
+                    if message.get('role') == 'assistant'
+                    for call in message.get('tool_calls', [])
+                    if (match := re.fullmatch(r'next16-cap-([0-9]+)-[01]', call.get('id', '')))]
+        round_number = max(previous, default=0) + 1
+        return [{'id': f'next16-cap-{round_number}-{index}', 'type': 'function', 'function': {
+            'name': 'search_agents', 'arguments': json.dumps({
+                'query': 'synthetic-next16-cap', '_task_description': 'Inspect active agents'})}}
+                for index in range(2)]
+    if body == 'UI lifecycle next16 trigger.':
+        if any(call.get('id') == 'next16-schedule' for message in messages
+               for call in message.get('tool_calls', [])):
+            return None
+        return {'id': 'next16-schedule', 'type': 'function', 'function': {
+            'name': 'create_schedule', 'arguments': json.dumps({
+                'name': 'Synthetic next16 one-shot', 'fire_at': int(time.time()) + 2,
+                'message': 'UI lifecycle next16 trigger.', 'ephemeral': False})}}
+    if body.startswith('UI lifecycle next16 labels'):
+        if any(call.get('id', '').startswith('next16-label-') for message in messages
+               for call in message.get('tool_calls', [])):
+            return None
+        descriptions = {
+            'UI lifecycle next16 labels.': ['Inspect configuration', 'Inspect ' + 'synthetic fixture details ' * 12, 'Check active agents', None, None],
+            'UI lifecycle next16 labels simple.': ['Inspect synthetic files'],
+            'UI lifecycle next16 labels missing.': [None],
+            'UI lifecycle next16 labels long.': ['Inspect ' + 'synthetic file details ' * 30],
+            'UI lifecycle next16 labels grouped.': ['Inspect configuration', 'Read active agents', 'Check fixture paths', None],
+            'UI lifecycle next16 labels sensitive.': ['Inspect api_key=synthetic-next16-hidden-value authorization=Bearer-secret'],
+            'UI lifecycle next16 labels nested.': ['Use synthetic-nested-hidden to inspect data'],
+            'UI lifecycle next16 labels nested-private.': ['Use synthetic-private-hidden to inspect data'],
+        }
+        if body not in descriptions:
+            return None
+        queries = {
+            'UI lifecycle next16 labels nested.': {
+                'purpose': 'mcp_credential', 'value': 'synthetic-nested-hidden'},
+            'UI lifecycle next16 labels nested-private.': {
+                'response_mode': 'private_artifact', 'body': 'synthetic-private-hidden'},
+        }
+        calls = []
+        for index, description in enumerate(descriptions[body]):
+            arguments = {'query': json.dumps(queries[body]) if body in queries else 'synthetic-next16-labels'}
+            if description is not None:
+                arguments['_task_description'] = description
+            calls.append({'id': f'next16-label-{index}', 'type': 'function', 'function': {
+                'name': 'search_agents', 'arguments': json.dumps(arguments)}})
+        return calls
     fixtures = {
         'UI lifecycle sidebar ask target.': ('sidebar-ask-target', 'ask_agent', {
             'target_agent': 'UI sidebar Ask fork target',
@@ -97,6 +187,32 @@ def scroll_handoff_paragraphs():
             for index in range(70)]
 
 
+NEXT16_CAP_NOTICE = 'Tool call limit reached (100 rounds). Stopping tool use. Summarize your progress so far.'
+
+
+def next16_cap_continuation_body(messages):
+    def text(message):
+        content = message.get('content', '')
+        if isinstance(content, list):
+            return '\n'.join(part.get('text', '') for part in content
+                             if isinstance(part, dict) and part.get('type') == 'text')
+        return content if isinstance(content, str) else ''
+    if len(messages) < 2 or messages[-1].get('role') != 'user':
+        return ''
+    prior = messages[:-1]
+    if text(messages[-1]) != NEXT16_CAP_NOTICE:
+        continuation = '[The previous turn ended without a reply. Continue where you left off, or wrap up.]'
+        explicit = 'UI lifecycle next16 cap summary.' in text(messages[-1]).splitlines()
+        if ((text(messages[-1]) != continuation and not explicit)
+                or prior[-1].get('role') != 'assistant' or text(prior[-1]) != NEXT16_CAP_NOTICE):
+            return ''
+        prior = prior[:-1]
+    marker = 'UI lifecycle next16 cap100.'
+    return 'UI lifecycle next16 cap summary.' if any(
+        message.get('role') == 'user' and marker in text(message).splitlines()
+        for message in prior) else ''
+
+
 def daily_retry_continuation_body(messages):
     # executor/utilities.rs::ensure_trailing_user appends this request-only
     # user turn after the persisted System provider-error row. Do not mistake
@@ -133,18 +249,57 @@ def management_marker(body):
 
 def management_retry_continuation_body(messages):
     def text(content):
-        if isinstance(content, list):
-            return '\n'.join(part.get('text', '') for part in content
-                             if isinstance(part, dict) and part.get('type') == 'text')
-        return content if isinstance(content, str) else ''
+        if isinstance(content, str):
+            return content
+        if (isinstance(content, list) and content
+                and all(isinstance(part, dict) and set(part) == {'type', 'text'}
+                        and part['type'] == 'text' and isinstance(part['text'], str)
+                        for part in content)):
+            return '\n'.join(part['text'] for part in content)
+        return None
+    if not messages:
+        return ''
+    context = messages[1:] if messages[0].get('role') == 'system' else messages
+    if not context:
+        return ''
     continuation = '[The previous turn ended without a reply. Continue where you left off, or wrap up.]'
-    if len(messages) < 2 or messages[-1].get('role') != 'user' or text(messages[-1].get('content')) != continuation:
+    stamp = r'\[(?:[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}|unknown time)\]\n'
+    failure = r'(?:UI lifecycle )?next16 management failed:[a-zA-Z0-9_-]+\.'
+    human = (stamp + r'From: UI lifecycle tester \(human user\)\nType: Standard\n'
+             + r'(?:\*\*\* PRIORITY MESSAGE \*\*\*\n)?\n')
+    error_html = BaseHTTPRequestHandler.error_message_format % {
+        'code': 401, 'message': 'Synthetic next16 management fatal error',
+        'explain': BaseHTTPRequestHandler.responses[401][1]}
+    fatal = ("[Provider error: Web stream error for model 'openai::mock (adapter: OpenAI)'.\n"
+             'Cause: HTTP error.\nStatus: 401 Unauthorized Unauthorized\nBody: '
+             + error_html + '. The turn could not be completed.]')
+    first = text(context[0].get('content')) or ''
+    candidate = (re.match(r'(?:' + human + r')?(?:UI lifecycle )?next16 management failed:', first)
+                 or (len(context) > 1 and text(context[1].get('content')) == fatal))
+    if not candidate:
         return ''
-    users = [text(message.get('content')) for message in messages if message.get('role') == 'user']
-    if len(users) < 2:
-        return ''
-    return next((line.strip() for line in users[-2].splitlines()
-                 if re.fullmatch(r'(?:UI lifecycle )?next16 management failed:[a-zA-Z0-9_-]+\.', line.strip())), '')
+    last = text(context[-1].get('content'))
+    if last != continuation:
+        return None if last is None or last.startswith('[The previous turn ended') else ''
+    if (any(text(message.get('content')) is None for message in messages)
+            or any(key in message for message in messages
+                   for key in ('tool_calls', 'tool_call_id', 'function_call'))):
+        return None
+    roles = [message.get('role') for message in context]
+    if roles == ['user', 'system', 'user']:
+        match = re.fullmatch(r'(?:' + human + r')?(' + failure + ')', first)
+        return match.group(1) if match else None
+    if roles != ['user', 'system', 'user', 'assistant', 'user']:
+        return None
+    match = re.fullmatch(human + '(' + failure + ')', first)
+    delivery = 'UI lifecycle next16 pending schedule delivered.'
+    native = (stamp + r'From: SYSTEM\nType: System\n\*\*\* PRIORITY MESSAGE \*\*\*\n\n'
+              + rf'\[trigger:schedule:{UUID_PATTERN}\]\n' + re.escape(delivery))
+    if (not match or text(context[1].get('content')) != fatal
+            or not re.fullmatch(native, text(context[2].get('content')))
+            or text(context[3].get('content')) != 'Runtime reply retained for: ' + delivery + ' '):
+        return None
+    return match.group(1)
 
 
 def management_retry_rejected(body, attempts):
@@ -174,6 +329,12 @@ class Provider(BaseHTTPRequestHandler):
     def log_message(self, *_args):
         pass
 
+    def record_priority_admission(self, body, request):
+        if (body in (NEXT16_SLOW, NEXT16_FOLLOWUP) or 'UI lifecycle next16 reset seed 2.' in json.dumps(request)) and getattr(self.server, 'request_log', None):
+            with DAILY_RETRY_LOCK:
+                with open(self.server.request_log, 'a', encoding='utf-8') as log:
+                    log.write(json.dumps({'phase': 'accepted', 'marker': body, 'request': request}) + '\n')
+
     def do_POST(self):
         if self.path != '/v1/chat/completions':
             self.send_error(404)
@@ -184,16 +345,33 @@ class Provider(BaseHTTPRequestHandler):
             return
         request = json.loads(self.rfile.read(length))
         messages = request.get('messages', [])
+        management_continuation = management_retry_continuation_body(messages)
+        if management_continuation is None:
+            self.send_error(400, 'Only synthetic lifecycle messages are accepted')
+            return
+        compaction = any(m.get('role') == 'system' and
+                         'You are a context compaction system.' in str(m.get('content', ''))
+                         for m in messages)
         latest = next((m.get('content', '') for m in reversed(messages)
                        if m.get('role') == 'user'), '')
         if isinstance(latest, list):
             latest = '\n'.join(p.get('text', '') for p in latest if isinstance(p, dict))
+        cap_continuation = next16_cap_continuation_body(messages)
+        tail = messages[-1].get('content', '') if messages else ''
+        if isinstance(tail, list):
+            tail = '\n'.join(part.get('text', '') for part in tail if isinstance(part, dict))
+        invalid_cap_request = (isinstance(tail, str)
+                               and 'UI lifecycle next16 cap summary.' in tail.splitlines()
+                               and not cap_continuation)
         body = next((line.strip() for line in str(latest).splitlines()
                      if line.startswith(('UI lifecycle ', 'next16 management '))), '')
+        body = next16_priority_handoff_body(str(latest)) or body
+        if not body:
+            body = cap_continuation
         if not body:
             body = daily_retry_continuation_body(messages)
         if not body:
-            body = management_retry_continuation_body(messages)
+            body = management_continuation
         if not body:
             prior = json.dumps(messages)
             body = next((marker for marker in ['UI lifecycle ordinary callback.',
@@ -204,7 +382,14 @@ class Provider(BaseHTTPRequestHandler):
                             and 'UI314-REWRITTEN-BODY.' in str(message.get('content', ''))
                             for message in messages):
             body = 'UI lifecycle next16 rewritten skill.'
-        if not body:
+        if compaction:
+            body = 'UI lifecycle next16 compaction summary.'
+        invalid_pending_schedule = (body.startswith('UI lifecycle next16 pending schedule')
+                                    and body != 'UI lifecycle next16 pending schedule delivered.'
+                                    and not NEXT16_PENDING_SCHEDULE_TARGET.fullmatch(body))
+        invalid_peer = body.startswith('UI lifecycle next16 peer') and not NEXT16_PEER.fullmatch(body)
+        if (not body or invalid_cap_request or invalid_pending_schedule or invalid_peer
+                or (body == 'UI lifecycle next16 cap summary.' and not cap_continuation)):
             self.send_error(400, 'Only synthetic lifecycle messages are accepted')
             return
         if getattr(self.server, 'request_log', None):
@@ -230,6 +415,17 @@ class Provider(BaseHTTPRequestHandler):
         text = 'Runtime reply retained for: ' + body
         if management_marker(body).startswith('next16 management failed:'):
             text = 'next16 management recovered'
+        if body == 'UI lifecycle next16 cap summary.':
+            text = 'Completed 100 tool rounds and 200 agent inspections. No tool work remains.'
+        if compaction:
+            text = 'Compaction summary fixture.'
+        elif body in ['UI lifecycle next16 compact.', 'UI lifecycle next16 compaction.']:
+            text += '\n\n' + ('Synthetic retained conversation context. ' * 400)
+
+        link = re.fullmatch(r'UI lifecycle next16 link ([0-9a-fA-F-]{36})\.', body)
+        if link:
+            text = f'Target link: [Open target](#saturn/chat/{link.group(1)})'
+
         if body in ['UI lifecycle long reading transcript.', 'UI lifecycle sidebar fade history.']:
             text += '\n\n' + '\n\n'.join(
                 f'### Section-{index:02d}\n\nReading-paragraph-{index:02d}-' + 'durable-reading-' * 8
@@ -237,6 +433,12 @@ class Provider(BaseHTTPRequestHandler):
             text += '\n\n|Name|Value|\n|---|---|\n|Synthetic|Present|\n\n```text\nsynthetic-code-copy\n```'
         if body == 'UI lifecycle scroll handoff.':
             text += '\n\n' + '\n\n'.join(scroll_handoff_paragraphs())
+        scroll = re.fullmatch(r'UI lifecycle next16 scroll ([0-9]{1,2})\.', body)
+        if scroll:
+            text += '\n\n' + '\n\n'.join(
+                f'Next16 scroll {scroll.group(1)} paragraph {index:02d}. '
+                + f'Synthetic reading anchor {scroll.group(1)}:{index:02d}. ' * 10
+                for index in range(12))
         if body == 'UI lifecycle daily working.':
             text += '\n\nSaturn keeps each agent focused on the work that matters, with **clear results** and `inline_code`.'
             text += '\n\n```rust\nfn main() {\n    println!("Ready for the next task");\n}\n```'
@@ -262,13 +464,17 @@ class Provider(BaseHTTPRequestHandler):
             self.send_header('Content-Type', 'application/json')
             self.send_header('Content-Length', str(len(response)))
             self.end_headers()
+            self.record_priority_admission(body, request)
             self.wfile.write(response)
             return
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
         self.send_header('Cache-Control', 'no-cache')
         self.end_headers()
+        self.record_priority_admission(body, request)
         try:
+            if body == 'UI lifecycle next16 priorityslow.':
+                time.sleep(8)
             if body in ['UI lifecycle dogfood working delay.', 'UI lifecycle sidebar fade history.', 'UI lifecycle daily working.']:
                 time.sleep(6 if body == 'UI lifecycle daily working.' else 2)
             if tool:
@@ -292,7 +498,7 @@ class Provider(BaseHTTPRequestHandler):
                 self.wfile.flush()
                 if body == 'UI lifecycle scroll handoff.':
                     time.sleep(0.04)
-                elif body != 'UI lifecycle sidebar fade history.' and not body.startswith('UI lifecycle restoration older Ask '):
+                elif (not body.startswith('UI lifecycle next16 ') or body == 'UI lifecycle next16 priorityfollowup.') and body != 'UI lifecycle sidebar fade history.' and not body.startswith('UI lifecycle restoration older Ask '):
                     time.sleep(0.15)
             if body == 'UI lifecycle scroll handoff.':
                 time.sleep(3)

@@ -375,6 +375,7 @@ mod message_scoped_file_url_tests {
 
     fn history_entry(seq: Option<i64>) -> HistoryEntry {
         HistoryEntry {
+            origin: None,
             msg_type: None,
             message_id: None,
             role: "user".to_string(),

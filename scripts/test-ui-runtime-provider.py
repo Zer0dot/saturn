@@ -10,6 +10,616 @@ spec.loader.exec_module(provider)
 
 
 class ToolWireTest(unittest.TestCase):
+    def test_priority_handoff_only_recognizes_exact_adjacent_owned_human_envelopes(self):
+        header = '[2026-01-01 01:02:03]\nFrom: UI fixture (human user)\nType: Standard\n'
+        slow = header + '\n' + provider.NEXT16_SLOW
+        followup = header + '*** PRIORITY MESSAGE ***\n\n' + provider.NEXT16_FOLLOWUP
+        captured = slow + '\n' + followup
+        self.assertEqual(provider.next16_priority_handoff_body(captured), provider.NEXT16_FOLLOWUP)
+        self.assertEqual(provider.next16_priority_handoff_body(captured + '\n'), provider.NEXT16_FOLLOWUP)
+        for value in [slow, followup, followup + '\n' + slow,
+                      captured + '\nUI lifecycle unrelated.', slow + '\nextra\n' + followup,
+                      captured.replace('From: UI fixture (human user)', 'From: OTHER (human user)', 1),
+                      captured.replace('*** PRIORITY MESSAGE ***\n', ''),
+                      captured.replace(provider.NEXT16_SLOW, 'UI lifecycle next16 labels simple.'),
+                      captured.replace('(human user)', '(agent:synthetic)')]:
+            self.assertIsNone(provider.next16_priority_handoff_body(value), value)
+
+    def test_captured_priority_wire_uses_real_handler_with_injected_transport_and_clock(self):
+        import io
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        header = '[2026-01-01 01:02:03]\nFrom: UI fixture (human user)\nType: Standard\n'
+        slow = header + '\n' + provider.NEXT16_SLOW
+        followup = header + '*** PRIORITY MESSAGE ***\n\n' + provider.NEXT16_FOLLOWUP
+        for content, expected in [(slow, provider.NEXT16_SLOW), (followup, provider.NEXT16_FOLLOWUP),
+                                  (header + '\nUI lifecycle next16 reset seed 2.', 'UI lifecycle next16 reset seed 2.'),
+                                  (slow + '\n' + followup, provider.NEXT16_FOLLOWUP),
+                                  ([{'type': 'text', 'text': slow}, {'type': 'text', 'text': followup}], provider.NEXT16_FOLLOWUP),
+                                  (followup + '\n' + slow, provider.NEXT16_FOLLOWUP),
+                                  (header + '\nUI lifecycle next16 labels simple.', 'Inspect synthetic files')]:
+            request = json.dumps({'model': 'mock', 'stream': False,
+                                  'messages': [{'role': 'user', 'content': content}]}).encode()
+            handler = provider.Provider.__new__(provider.Provider)
+            handler.path = '/v1/chat/completions'
+            handler.headers = {'Content-Length': str(len(request))}
+            handler.rfile, handler.wfile = io.BytesIO(request), io.BytesIO()
+            handler.server = SimpleNamespace(request_log=None)
+            statuses = []
+            handler.send_response = statuses.append
+            handler.send_header = lambda *args: None
+            handler.end_headers = lambda: None
+            handler.send_error = lambda status, message: self.fail(str((status, message)))
+            with patch.object(provider.time, 'sleep', side_effect=AssertionError('no real delay')):
+                handler.do_POST()
+            self.assertEqual(statuses, [200])
+            message = json.loads(handler.wfile.getvalue())['choices'][0]['message']
+            if 'tool_calls' in message:
+                self.assertEqual(json.loads(message['tool_calls'][0]['function']['arguments'])['_task_description'], expected)
+            else:
+                self.assertEqual(message['content'], 'Runtime reply retained for: ' + expected)
+
+    def test_admission_receipts_are_written_only_for_scoped_handoff_inputs_after_headers(self):
+        import io
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        saved = io.StringIO()
+        class Disk:
+            def __enter__(self):
+                return saved
+            def __exit__(self, *args):
+                return False
+        handler = provider.Provider.__new__(provider.Provider)
+        handler.server = SimpleNamespace(request_log='/synthetic/log')
+        with patch('builtins.open', return_value=Disk()) as opened:
+            handler.record_priority_admission('UI lifecycle unrelated.', {'messages': []})
+            self.assertFalse(opened.called)
+            request = {'messages': [{'role': 'user', 'content': provider.NEXT16_SLOW}]}
+            handler.record_priority_admission(provider.NEXT16_SLOW, request)
+            opened.assert_called_once_with('/synthetic/log', 'a', encoding='utf-8')
+        self.assertEqual(json.loads(saved.getvalue()), {'phase': 'accepted', 'marker': provider.NEXT16_SLOW, 'request': request})
+
+    def test_next16_cap_issues_two_fresh_calls_per_round_without_enforcing_the_cap(self):
+        import json
+        messages = []
+        for round_number in range(1, 102):
+            calls = provider.fixture_tool('UI lifecycle next16 cap100.', messages)
+            self.assertEqual([call['id'] for call in calls],
+                             [f'next16-cap-{round_number}-{index}' for index in range(2)])
+            frames = list(provider.tool_frames(calls, 'mock'))
+            self.assertEqual([len(frame['choices'][0]['delta']['tool_calls'])
+                              for frame in frames[:-1]], [1, 1])
+            self.assertEqual([frame['choices'][0]['delta']['tool_calls'][0]['index']
+                              for frame in frames[:-1]], [0, 1])
+            for call in calls:
+                self.assertEqual(call['function']['name'], 'search_agents')
+                self.assertEqual(json.loads(call['function']['arguments'])['_task_description'],
+                                 'Inspect active agents')
+            messages.append({'role': 'assistant', 'tool_calls': calls})
+            messages.extend({'role': 'tool', 'tool_call_id': call['id'], 'content': '[]'}
+                            for call in calls)
+        self.assertEqual(len([message for message in messages if message['role'] == 'assistant']), 101)
+        self.assertEqual(sum(message['role'] == 'tool' for message in messages), 202)
+        tail = messages[-3:]
+        self.assertEqual(provider.fixture_tool('UI lifecycle next16 cap100.', tail)[0]['id'],
+                         'next16-cap-102-0')
+
+    def test_next16_cap_continuation_requires_canonical_notice_and_prior_user_fixture(self):
+        import copy
+        marker = {'role': 'user', 'content': 'UI lifecycle next16 cap100.'}
+        notice = {'role': 'user', 'content': provider.NEXT16_CAP_NOTICE}
+        self.assertEqual(provider.next16_cap_continuation_body([marker, notice]),
+                         'UI lifecycle next16 cap summary.')
+        continuation = {'role': 'user', 'content':
+                        '[The previous turn ended without a reply. Continue where you left off, or wrap up.]'}
+        history = [marker, {**notice, 'role': 'assistant'}, continuation]
+        self.assertEqual(provider.next16_cap_continuation_body(history),
+                         'UI lifecycle next16 cap summary.')
+        explicit = {'role': 'user', 'content': 'From: UI fixture user\n\nUI lifecycle next16 cap summary.'}
+        self.assertEqual(provider.next16_cap_continuation_body(history[:-1] + [explicit]),
+                         'UI lifecycle next16 cap summary.')
+        multipart = copy.deepcopy(history)
+        multipart[0]['content'] = [{'type': 'text', 'text': marker['content']}]
+        multipart[-2]['content'] = [{'type': 'text', 'text': notice['content']}]
+        self.assertEqual(provider.next16_cap_continuation_body(multipart),
+                         'UI lifecycle next16 cap summary.')
+        for messages in [[notice], [{**marker, 'role': 'assistant'}, notice],
+                         [{**marker, 'content': 'ordinary task'}, notice],
+                         [marker, {**notice, 'content': notice['content'].replace('100', '99')}],
+                         [marker, {**notice, 'content': notice['content'] + ' extra'}],
+                         [marker, {**notice, 'role': 'assistant'}],
+                         [marker, {**notice, 'role': 'system'}, continuation],
+                         [explicit], [marker, explicit], [{**notice, 'role': 'assistant'}, explicit],
+                         [marker, notice, explicit],
+                         [marker, {**notice, 'role': 'assistant', 'content': notice['content'].replace('100', '99')}, explicit],
+                         [{**marker, 'role': 'assistant'}, {**notice, 'role': 'assistant'}, explicit],
+                         [marker, {**notice, 'role': 'assistant'}, {**explicit, 'role': 'assistant'}],
+                         [marker, {**notice, 'role': 'assistant'},
+                          {**continuation, 'content': 'ordinary new task'}]]:
+            self.assertEqual(provider.next16_cap_continuation_body(messages), '')
+
+    def test_next16_cap_http_continuation_is_separate_plain_model_text(self):
+        from http.client import HTTPConnection
+        from http.server import ThreadingHTTPServer
+        import json
+        import threading
+        server = ThreadingHTTPServer(('127.0.0.1', 0), provider.Provider)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            def request(messages, stream=False):
+                connection = HTTPConnection('127.0.0.1', server.server_port, timeout=3)
+                try:
+                    connection.request('POST', '/v1/chat/completions', json.dumps({
+                        'model': 'mock', 'stream': stream, 'messages': messages}),
+                        {'Content-Type': 'application/json'})
+                    response = connection.getresponse()
+                    return response.status, response.read().decode()
+                finally:
+                    connection.close()
+            marker = {'role': 'user', 'content': 'UI lifecycle next16 cap100.'}
+            status, reply = request([marker])
+            self.assertEqual(status, 200)
+            tool_reply = json.loads(reply)['choices'][0]
+            self.assertEqual(tool_reply['finish_reason'], 'tool_calls')
+            self.assertEqual(len(tool_reply['message']['tool_calls']), 2)
+            history = [marker]
+            for _ in range(100):
+                calls = provider.fixture_tool(marker['content'], history)
+                history.append({'role': 'assistant', 'tool_calls': calls})
+                history.extend({'role': 'tool', 'tool_call_id': call['id'], 'content': '[]'}
+                               for call in calls)
+            notice = {'role': 'user', 'content': provider.NEXT16_CAP_NOTICE}
+            status, reply = request(history + [notice], stream=True)
+            self.assertEqual(status, 200)
+            frames = [json.loads(line.removeprefix('data: ')) for line in reply.splitlines()
+                      if line.startswith('data: ') and line != 'data: [DONE]']
+            self.assertTrue(reply.rstrip().endswith('data: [DONE]'))
+            self.assertTrue(all('tool_calls' not in frame['choices'][0]['delta'] for frame in frames))
+            text = ''.join(frame['choices'][0]['delta'].get('content', '') for frame in frames)
+            self.assertEqual(text.strip(), 'Completed 100 tool rounds and 200 agent inspections. No tool work remains.')
+            self.assertNotIn('Tool call limit reached', text)
+            self.assertEqual(frames[-1]['choices'][0]['finish_reason'], 'stop')
+            explicit_marker = 'UI lifecycle next16 summary after cap.'
+            explicit = {'role': 'user', 'content': 'From: UI fixture user\n\n' + explicit_marker}
+            status, reply = request(history + [{**notice, 'role': 'assistant'}, explicit])
+            self.assertEqual(status, 200)
+            answer = json.loads(reply)['choices'][0]
+            self.assertEqual(answer['finish_reason'], 'stop')
+            self.assertEqual(answer['message']['role'], 'assistant')
+            self.assertNotIn('tool_calls', answer['message'])
+            self.assertEqual(answer['message']['content'], 'Runtime reply retained for: ' + explicit_marker)
+            self.assertNotIn('Tool call limit reached', answer['message']['content'])
+            canonical_explicit = {**explicit, 'content': 'From: UI fixture user\n\nUI lifecycle next16 cap summary.'}
+            status, reply = request(history + [{**notice, 'role': 'assistant'}, canonical_explicit])
+            self.assertEqual(status, 200)
+            summary = json.loads(reply)['choices'][0]
+            self.assertEqual(summary['finish_reason'], 'stop')
+            self.assertEqual(summary['message']['role'], 'assistant')
+            self.assertNotIn('tool_calls', summary['message'])
+            self.assertEqual(summary['message']['content'], text.strip())
+            self.assertNotIn('Tool call limit reached', summary['message']['content'])
+            for messages in [[notice], [{**marker, 'role': 'assistant'}, notice],
+                             [marker, {**notice, 'content': notice['content'] + ' extra'}],
+                             [marker, canonical_explicit], [{**notice, 'role': 'assistant'}, canonical_explicit],
+                             [marker, notice, canonical_explicit],
+                             [marker, {**notice, 'role': 'assistant', 'content': notice['content'].replace('100', '99')}, canonical_explicit],
+                             [{**marker, 'role': 'assistant'}, {**notice, 'role': 'assistant'}, canonical_explicit],
+                             [marker, {**notice, 'role': 'assistant'}, {**canonical_explicit, 'role': 'assistant'}],
+                             [{'role': 'user', 'content': 'UI lifecycle next16 cap summary.'}]]:
+                with self.subTest(messages=messages):
+                    self.assertEqual(request(messages)[0], 400)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_next16_scroll_http_replies_have_distinct_long_reading_paragraphs(self):
+        from http.client import HTTPConnection
+        from http.server import ThreadingHTTPServer
+        import json
+        import threading
+        server = ThreadingHTTPServer(('127.0.0.1', 0), provider.Provider)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            replies = []
+            for index in range(2):
+                marker = f'UI lifecycle next16 scroll {index}.'
+                connection = HTTPConnection('127.0.0.1', server.server_port, timeout=3)
+                try:
+                    connection.request('POST', '/v1/chat/completions', json.dumps({
+                        'model': 'mock', 'messages': [{'role': 'user', 'content': marker}]}),
+                        {'Content-Type': 'application/json'})
+                    response = connection.getresponse()
+                    self.assertEqual(response.status, 200)
+                    message = json.loads(response.read())['choices'][0]['message']
+                finally:
+                    connection.close()
+                self.assertNotIn('tool_calls', message)
+                self.assertTrue(message['content'].startswith('Runtime reply retained for: ' + marker))
+                paragraphs = message['content'].split('\n\n')[1:]
+                self.assertEqual(len(paragraphs), 12)
+                self.assertEqual(len(set(paragraphs)), 12)
+                self.assertTrue(all(len(paragraph) > 300 for paragraph in paragraphs))
+                self.assertTrue(all(paragraph.startswith(f'Next16 scroll {index} paragraph {number:02d}.')
+                                    for number, paragraph in enumerate(paragraphs)))
+                replies.append(message['content'])
+            self.assertNotEqual(*replies)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_next16_description_cases_keep_native_tool_argument_and_call_identity(self):
+        import json
+        cases = [('simple', 1), ('grouped', 4), ('long', 1), ('missing', 1), ('sensitive', 1)]
+        for case, count in cases:
+            marker = f'UI lifecycle next16 labels {case}.'
+            calls = provider.fixture_tool(marker, [])
+            self.assertEqual(len(calls), count)
+            frames = list(provider.tool_frames(calls, 'mock'))
+            wire = [frame['choices'][0]['delta']['tool_calls'][0] for frame in frames[:-1]]
+            self.assertEqual([call['id'] for call in wire], [call['id'] for call in calls])
+            self.assertTrue(all(json.loads(call['function']['arguments'])['query'] == 'synthetic-next16-labels' for call in calls))
+            self.assertIsNone(provider.fixture_tool(marker, [{'tool_calls': calls}]))
+            if case == 'missing':
+                self.assertNotIn('_task_description', json.loads(calls[0]['function']['arguments']))
+            if case == 'long':
+                self.assertGreater(len(json.loads(calls[0]['function']['arguments'])['_task_description']), 64)
+
+    def test_next16_nested_protection_is_in_native_args_not_truncated_task_prose(self):
+        from http.client import HTTPConnection
+        from http.server import ThreadingHTTPServer
+        import json
+        import threading
+        server = ThreadingHTTPServer(('127.0.0.1', 0), provider.Provider)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            for case, secret, payload in [
+                ('nested', 'synthetic-nested-hidden',
+                 {'purpose': 'mcp_credential', 'value': 'synthetic-nested-hidden'}),
+                ('nested-private', 'synthetic-private-hidden',
+                 {'response_mode': 'private_artifact', 'body': 'synthetic-private-hidden'}),
+            ]:
+                marker = f'UI lifecycle next16 labels {case}.'
+                calls = provider.fixture_tool(marker, [])
+                self.assertEqual(len(calls), 1)
+                call = calls[0]
+                self.assertTrue(call['id'].startswith('next16-label-'))
+                self.assertEqual(call['function']['name'], 'search_agents')
+                arguments = json.loads(call['function']['arguments'])
+                self.assertEqual(set(arguments), {'query', '_task_description'})
+                self.assertIsInstance(arguments['query'], str)
+                self.assertEqual(json.loads(arguments['query']), payload)
+                self.assertEqual(arguments['_task_description'], f'Use {secret} to inspect data')
+                self.assertLessEqual(len(arguments['_task_description']), 64)
+                self.assertIsNone(provider.fixture_tool(marker, [{'role': 'assistant', 'tool_calls': calls}]))
+                connection = HTTPConnection('127.0.0.1', server.server_port, timeout=3)
+                try:
+                    connection.request('POST', '/v1/chat/completions', json.dumps({
+                        'model': 'mock', 'messages': [
+                            {'role': 'user', 'content': marker},
+                            {'role': 'assistant', 'tool_calls': calls},
+                            {'role': 'tool', 'tool_call_id': call['id'], 'content': '[]'}]}),
+                        {'Content-Type': 'application/json'})
+                    response = connection.getresponse()
+                    self.assertEqual(response.status, 200)
+                    reply = json.loads(response.read())['choices'][0]['message']
+                finally:
+                    connection.close()
+                self.assertNotIn('tool_calls', reply)
+                self.assertNotIn(secret, reply['content'])
+                self.assertIn(marker, reply['content'])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_next16_pending_schedule_http_targets_once_and_delivers_without_recursion(self):
+        from http.client import HTTPConnection
+        from http.server import ThreadingHTTPServer
+        import json
+        import threading
+        import time
+        server = ThreadingHTTPServer(('127.0.0.1', 0), provider.Provider)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            def request(messages):
+                connection = HTTPConnection(*server.server_address, timeout=3)
+                try:
+                    connection.request('POST', '/v1/chat/completions', json.dumps({
+                        'model': 'mock', 'stream': True, 'messages': messages}),
+                        {'Content-Type': 'application/json'})
+                    response = connection.getresponse()
+                    return response.status, response.read().decode()
+                finally:
+                    connection.close()
+            def frames(reply):
+                self.assertTrue(reply.rstrip().endswith('data: [DONE]'))
+                return [json.loads(line.removeprefix('data: '))['choices'][0]
+                        for line in reply.splitlines()
+                        if line.startswith('data: ') and line != 'data: [DONE]']
+            target = 'a936f503-367f-4625-a4aa-a167d3a20ec4'
+            marker = f'UI lifecycle next16 pending schedule target:{target}.'
+            delivery = 'UI lifecycle next16 pending schedule delivered.'
+            user = {'role': 'user', 'content': 'From: UI fixture user\n\n' + marker}
+            before = int(time.time())
+            status, reply = request([user])
+            after = int(time.time())
+            self.assertEqual(status, 200)
+            chunks = frames(reply)
+            self.assertEqual(chunks[-1]['finish_reason'], 'tool_calls')
+            calls = [call for chunk in chunks for call in chunk['delta'].get('tool_calls', [])]
+            self.assertEqual(len(calls), 1)
+            call = {key: value for key, value in calls[0].items() if key != 'index'}
+            self.assertEqual(call['id'], 'next16-pending-schedule')
+            self.assertEqual(call['function']['name'], 'create_schedule')
+            args = json.loads(call['function']['arguments'])
+            self.assertEqual(args['target_agent_id'], target)
+            self.assertIs(args['ephemeral'], False)
+            self.assertEqual(args['message'], delivery)
+            self.assertGreaterEqual(args['fire_at'], before + 5)
+            self.assertLessEqual(args['fire_at'], after + 5)
+            history = [user, {'role': 'assistant', 'tool_calls': [call]},
+                       {'role': 'tool', 'tool_call_id': call['id'], 'content': '{"ok":true}'}]
+            prefix = '[trigger:schedule:9a2aec64-3cbb-465e-b0e0-cab644de6451]\n'
+            envelopes = [
+                '[2026-10-28 19:11:00]\nFrom: SYSTEM\nType: System\n*** PRIORITY MESSAGE ***\n\n',
+                '[2026-10-28 19:11:00]\nFrom: UI lifecycle tester (human user)\nType: Standard\n\n',
+            ]
+            native, human = [{'role': 'user', 'content': envelope + prefix + delivery}
+                             for envelope in envelopes]
+            plain_cases = [(history, marker), ([{'role': 'user', 'content': delivery}], delivery)]
+            for message in [native, human]:
+                plain_cases.append(([message], delivery))
+                plain_cases.append(([{**message, 'content': [{'type': 'text', 'text': message['content']}]}], delivery))
+            plain_cases.append(([native, {'role': 'assistant', 'content':
+                                         'Runtime reply retained for: ' + delivery}, human], delivery))
+            for messages, expected in plain_cases:
+                with self.subTest(expected=expected):
+                    status, reply = request(messages)
+                    self.assertEqual(status, 200)
+                    chunks = frames(reply)
+                    self.assertEqual(chunks[-1]['finish_reason'], 'stop')
+                    self.assertTrue(all('tool_calls' not in chunk['delta'] for chunk in chunks))
+                    text = ''.join(chunk['delta'].get('content', '') for chunk in chunks)
+                    self.assertEqual(text.strip(), 'Runtime reply retained for: ' + expected)
+            from copy import deepcopy
+            continuation = '[The previous turn ended without a reply. Continue where you left off, or wrap up.]'
+            for structured in [False, True]:
+                failure = f'UI lifecycle next16 management failed:pending-native-{structured}.'
+                failed = {'role': 'user', 'content':
+                          '[2026-10-29 11:25:28]\nFrom: UI lifecycle tester (human user)\n'
+                          'Type: Standard\n*** PRIORITY MESSAGE ***\n\n' + failure}
+                system = {'role': 'system', 'content': 'Disposable lifecycle system prompt.'}
+                with provider.DAILY_RETRY_LOCK:
+                    provider.MANAGEMENT_RETRY_ATTEMPTS.pop(provider.management_marker(failure), None)
+                status, error_html = request([system, failed])
+                self.assertEqual(status, 401)
+                fatal = {'role': 'system', 'content':
+                         "[Provider error: Web stream error for model 'openai::mock (adapter: OpenAI)'.\n"
+                         'Cause: HTTP error.\nStatus: 401 Unauthorized Unauthorized\nBody: '
+                         + error_html + '. The turn could not be completed.]'}
+                trigger_id = ('18b8fb24-35a6-4a85-b08e-66c801f202a6' if structured
+                              else '9a2aec64-3cbb-465e-b0e0-cab644de6451')
+                current_native = {**native, 'content': native['content'].replace(
+                    '9a2aec64-3cbb-465e-b0e0-cab644de6451', trigger_id)}
+                delivered_history = [system, failed, fatal, current_native]
+                status, reply = request(delivered_history)
+                self.assertEqual(status, 200)
+                chunks = frames(reply)
+                self.assertEqual(chunks[-1]['finish_reason'], 'stop')
+                self.assertTrue(all('tool_calls' not in chunk['delta'] for chunk in chunks))
+                completed = ''.join(chunk['delta'].get('content', '') for chunk in chunks)
+                self.assertEqual(completed, 'Runtime reply retained for: ' + delivery + ' ')
+                recovery = delivered_history + [{'role': 'assistant', 'content': completed},
+                                                 {'role': 'user', 'content': continuation}]
+                if structured:
+                    recovery = [{**message, 'content': [{'type': 'text', 'text': message['content']}]}
+                                for message in recovery]
+                status, reply = request(recovery)
+                self.assertEqual(status, 200)
+                chunks = frames(reply)
+                self.assertEqual(chunks[-1]['finish_reason'], 'stop')
+                self.assertTrue(all('tool_calls' not in chunk['delta'] for chunk in chunks))
+                self.assertEqual(''.join(chunk['delta'].get('content', '') for chunk in chunks),
+                                 'next16 management recovered ')
+                with provider.DAILY_RETRY_LOCK:
+                    provider.MANAGEMENT_RETRY_ATTEMPTS.pop(provider.management_marker(failure), None)
+                mutations = []
+                def changed(index, **fields):
+                    messages = deepcopy(delivered_history + [
+                        {'role': 'assistant', 'content': completed},
+                        {'role': 'user', 'content': continuation}])
+                    messages[index].update(fields)
+                    mutations.append(messages)
+                for content in [failed['content'].replace(failure, 'ordinary unknown task'),
+                                failed['content'].replace(failure, failure[:-1]),
+                                failed['content'] + '\n' + failure,
+                                failed['content'].replace('(human user)', '(agent:' + target + ')'),
+                                failed['content'].replace('Type: Standard', 'Type: System')]:
+                    changed(1, content=content)
+                for content in [current_native['content'].replace('From: SYSTEM', 'From: Other (human user)'),
+                                current_native['content'].replace('From: SYSTEM', 'From: Other (agent:' + target + ')'),
+                                current_native['content'].replace('Type: System', 'Type: Standard'),
+                                current_native['content'].replace('*** PRIORITY MESSAGE ***\n', ''),
+                                current_native['content'].replace('[trigger:schedule:', '[trigger:unknown:'),
+                                current_native['content'].replace(trigger_id, ''),
+                                current_native['content'].replace('schedule:', 'schedule:invalid-'),
+                                current_native['content'] + '\n' + prefix + delivery,
+                                current_native['content'].replace(delivery, 'ordinary unknown task'),
+                                current_native['content'].replace(delivery, 'UI lifecycle ordinary callback.')]:
+                    changed(3, content=content)
+                for content in [completed.rstrip(), completed + ' ', 'wrong completed reply', None,
+                                {'text': completed}, [], [{'type': 'text', 'text': 17}],
+                                [{'type': 'text', 'text': completed}, {'type': 'image_url', 'image_url': {}}]]:
+                    changed(4, content=content)
+                for content in [continuation + ' ', continuation.replace('wrap up.', 'do other work.'),
+                                'ordinary unknown task', [{'type': 'text', 'text': 17}],
+                                [{'type': 'text', 'text': continuation}, {'type': 'unknown'}]]:
+                    changed(5, content=content)
+                for index in [1, 2, 3]:
+                    changed(index, content=[{'type': 'text', 'text':
+                            delivered_history[index]['content']}, {'type': 'unknown'}])
+                    changed(index, content=[{'type': 'text'}])
+                for index, roles in [(1, ['assistant', 'system']), (2, ['user', 'tool']),
+                                     (3, ['assistant', 'system', 'tool']),
+                                     (4, ['user', 'system', 'tool', 'developer']),
+                                     (5, ['assistant', 'system', 'tool'])]:
+                    for role in roles:
+                        changed(index, role=role)
+                changed(2, content='unrelated system message')
+                changed(4, tool_calls=[call])
+                changed(4, tool_calls=[])
+                changed(4, function_call=call['function'])
+                for index in [1, 2, 3, 4]:
+                    messages = deepcopy(delivered_history + [
+                        {'role': 'assistant', 'content': completed},
+                        {'role': 'user', 'content': continuation}])
+                    del messages[index]
+                    mutations.append(messages)
+                for extra in [{'role': 'user', 'content': 'unrelated user message'},
+                              {'role': 'tool', 'tool_call_id': call['id'], 'content': '{"ok":true}'},
+                              current_native]:
+                    messages = deepcopy(delivered_history + [
+                        {'role': 'assistant', 'content': completed}, extra,
+                        {'role': 'user', 'content': continuation}])
+                    mutations.append(messages)
+                messages = deepcopy(delivered_history + [
+                    {'role': 'assistant', 'content': completed},
+                    {'role': 'user', 'content': continuation}])
+                messages[3], messages[4] = messages[4], messages[3]
+                mutations.append(messages)
+                for messages in mutations:
+                    if structured:
+                        messages = [{**message, 'content': [{'type': 'text', 'text': message['content']}]}
+                                    if isinstance(message.get('content'), str) else message
+                                    for message in messages]
+                    with self.subTest(structured=structured, mutation=messages[1:]):
+                        self.assertEqual(request(messages)[0], 400)
+            for malformed in [marker[:-1], marker + ' extra', marker.replace('target:', 'target: '),
+                              marker.replace(target, 'a936f503-367f-4625-a4aa-a167d3a20ecg'),
+                              marker.replace(target, target.replace('-', '')),
+                              marker.replace(target, 'a936f503--67f-4625-a4aa-a167d3a20ec4'),
+                              marker.replace(target, ''),
+                              'UI lifecycle next16 pending schedule unknown.',
+                              'UI lifecycle next16 pending schedule delivered. extra',
+                              'ordinary unknown task']:
+                for content in [malformed] + [envelope + prefix + malformed for envelope in envelopes]:
+                    with self.subTest(content=content):
+                        self.assertEqual(request([{'role': 'user', 'content': content}])[0], 400)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+            with provider.DAILY_RETRY_LOCK:
+                for structured in [False, True]:
+                    provider.MANAGEMENT_RETRY_ATTEMPTS.pop(
+                        f'next16 management failed:pending-native-{structured}.', None)
+
+    def test_next16_peer_http_sends_normal_and_priority_once_with_native_envelopes(self):
+        from http.client import HTTPConnection
+        from http.server import ThreadingHTTPServer
+        import json
+        import threading
+        server = ThreadingHTTPServer(('127.0.0.1', 0), provider.Provider)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            def request(messages):
+                connection = HTTPConnection(*server.server_address, timeout=3)
+                try:
+                    connection.request('POST', '/v1/chat/completions', json.dumps({
+                        'model': 'mock', 'messages': messages}), {'Content-Type': 'application/json'})
+                    response = connection.getresponse()
+                    data = response.read().decode()
+                    return response.status, json.loads(data)['choices'][0] if response.status == 200 else None
+                finally:
+                    connection.close()
+            target = 'a936f503-367f-4625-a4aa-a167d3a20ec4'
+            sender = '09b19644-965d-4893-82bb-2a8147b30659'
+            human = '[2026-10-28 19:11:00]\nFrom: UI lifecycle tester (human user)\nType: Standard\n\n'
+            system = '[2026-10-28 19:11:00]\nFrom: SYSTEM\nType: System\n*** PRIORITY MESSAGE ***\n\n'
+            peer = f'[2026-10-28 19:11:00]\nFrom: UI peer A (agent:{sender})\nType: Standard\n'
+            history = []
+            ids = []
+            for mode, priority in [('normal', False), ('priority', True)]:
+                marker = f'UI lifecycle next16 peer {mode} target:{target}.'
+                delivered = f'UI lifecycle next16 peer {mode} delivered:{target}.'
+                user = {'role': 'user', 'content': human + marker}
+                history.append(user)
+                status, choice = request(history)
+                self.assertEqual(status, 200)
+                self.assertEqual(choice['finish_reason'], 'tool_calls')
+                calls = choice['message']['tool_calls']
+                self.assertEqual(len(calls), 1)
+                call = calls[0]
+                self.assertEqual(call['id'], f'next16-peer-{mode}-{target}')
+                self.assertEqual(call['function']['name'], 'send_message')
+                arguments = json.loads(call['function']['arguments'])
+                self.assertEqual(arguments, {'to_agent': target, 'payload': delivered, 'priority': priority})
+                self.assertIs(arguments['priority'], priority)
+                ids.append(call['id'])
+                history.extend([{'role': 'assistant', 'tool_calls': calls},
+                                {'role': 'tool', 'tool_call_id': call['id'], 'content': '{"ok":true}'}])
+                status, reply = request(history)
+                self.assertEqual(status, 200)
+                self.assertEqual(reply['finish_reason'], 'stop')
+                self.assertNotIn('tool_calls', reply['message'])
+                self.assertEqual(reply['message']['content'], 'Runtime reply retained for: ' + marker)
+                history.append(reply['message'])
+                peer_envelope = peer + ('*** PRIORITY MESSAGE ***\n' if priority else '') + '\n'
+                for envelope in [peer_envelope, human, system]:
+                    for content in [envelope + delivered, [{'type': 'text', 'text': envelope + delivered}]]:
+                        with self.subTest(mode=mode, content=content):
+                            status, reply = request([{'role': 'user', 'content': content}])
+                            self.assertEqual(status, 200)
+                            self.assertEqual(reply['finish_reason'], 'stop')
+                            self.assertNotIn('tool_calls', reply['message'])
+                            self.assertEqual(reply['message']['content'], 'Runtime reply retained for: ' + delivered)
+            self.assertEqual(len(set(ids)), 2)
+            marker = f'UI lifecycle next16 peer normal target:{target}.'
+            for malformed in [marker[:-1], marker + ' extra', marker.replace('normal', 'urgent'),
+                              marker.replace('normal', 'NORMAL'), marker.replace('target:', 'target: '),
+                              marker.replace('target:', 'unknown:'), marker.replace(target, ''),
+                              marker.replace(target, target.replace('-', '')),
+                              marker.replace(target, 'a936f503-367f-4625-a4aa-a167d3a20ecg'),
+                              'UI lifecycle next16 peer unknown.',
+                              'UI lifecycle next16 peer normal delivered:not-a-uuid.']:
+                for envelope in ['', human, system, peer + '\n']:
+                    with self.subTest(malformed=malformed, envelope=envelope):
+                        self.assertEqual(request([{'role': 'user', 'content': envelope + malformed}])[0], 400)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_next16_trigger_uses_real_one_shot_schedule_and_does_not_recreate_it(self):
+        import json
+        import time
+        before = int(time.time())
+        call = provider.fixture_tool('UI lifecycle next16 trigger.', [])
+        self.assertEqual(call['function']['name'], 'create_schedule')
+        args = json.loads(call['function']['arguments'])
+        self.assertFalse(args['ephemeral'])
+        self.assertEqual(args['message'], 'UI lifecycle next16 trigger.')
+        self.assertGreaterEqual(args['fire_at'], before + 2)
+        self.assertIsNone(provider.fixture_tool(args['message'], [{'tool_calls': [call]}]))
+
+    def test_next16_group_alias_has_five_calls_three_described_and_two_bare(self):
+        import json
+        calls = provider.fixture_tool('UI lifecycle next16 labels.', [])
+        self.assertEqual(len(calls), 5)
+        args = [json.loads(call['function']['arguments']) for call in calls]
+        self.assertEqual(sum('_task_description' in arg for arg in args), 3)
+        self.assertNotIn('_task_description', args[3])
+        self.assertGreater(len(args[1]['_task_description']), 200)
+
     def test_management_recovery_counters_are_isolated_per_explicit_case(self):
         attempts = {}
         for name in ['first', 'second']:

@@ -335,12 +335,14 @@ Clients should treat `reason` as a hint for UI copy, not a closed set; future re
     "content": "...",
     "created_at": 1708700000,
     "seq": 42,
+    "origin": "user",
     "from": "system | self | user:<user_id>:<display_name> | <agent_id>:<title>"
   }
 }
 ```
 
-`entry` is a serialized ChatMessage plus `created_at`, `seq`, and `from`; its timestamp and sequence
+`entry` is a serialized ChatMessage plus `created_at`, `seq`, `from`, and `origin`
+([activity metadata](models.md#conversation-activity)); its timestamp and sequence
 match the persisted row returned by `GET /agents/{id}/history`. Monotonic per-agent `seq` is the
 authoritative order/dedup key: it is sparse and never reused across compaction or backup/restore.
 `from` is `user:<id>:<name>`, `system`, `self`, or

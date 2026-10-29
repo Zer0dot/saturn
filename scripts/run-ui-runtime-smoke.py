@@ -4,6 +4,8 @@ import argparse
 import hashlib
 import json
 import os
+import re
+import ast
 from pathlib import Path
 import secrets
 import shutil
@@ -15,6 +17,100 @@ import uuid
 IMAGE = 'ghcr.io/zer0dot/saturn-tenant@sha256:7b20bf9834384bcf025636ca372ddd907cc84c4fe709d711852f0c60743a430f'
 SOURCE = '74f686316d5fb07a53bb4c71bc6f6bfbf3c29a1d'
 ROOT = Path(__file__).resolve().parents[1]
+
+
+class Progress:
+    def __init__(self, output, clock=time.monotonic, write=None):
+        self.output, self.clock = output, clock
+        self.write = write or (lambda path, value: path.write_text(json.dumps(value, indent=2) + '\n'))
+        self.origin = clock()
+        self.events = []
+        self.active = []
+        self.starts = {}
+
+    def mark(self, phase, state, **counts):
+        elapsed = self.clock() - self.origin
+        if state == 'start':
+            self.active.append(phase)
+            self.starts[phase] = elapsed
+        else:
+            if phase in self.active:
+                self.active.remove(phase)
+            if phase in self.starts:
+                counts.setdefault('duration_seconds', elapsed - self.starts.pop(phase))
+        self.events.append({'phase': phase, 'state': state, 'elapsed_seconds': elapsed, **counts})
+        self.write(self.output / 'launcher-progress.json', {
+            'clock': 'time.monotonic relative to launcher Progress construction; not Node clock',
+            'active_phase': self.active[-1] if self.active else None, 'active': self.active[:], 'elapsed_seconds': elapsed, 'events': self.events})
+
+
+def required_check_names(root, read=None):
+    """Source-only diagnostic inventory; reject any unresolved check expression."""
+    read = read or (lambda path: path.read_text())
+    pending, seen, names = [root / 'scripts/ui-production-runtime-smoke.cjs'], set(), []
+    literal = r"'(?:[^'\\]|\\.)*'"
+    while pending:
+        path = pending.pop()
+        if path in seen:
+            continue
+        seen.add(path)
+        source = read(path)
+        for dep in re.findall(r"require\('([^']+\.cjs)'\)", source):
+            if dep.startswith('.'):
+                pending.append((path.parent / dep).resolve())
+        for match in re.finditer(r"(?<![.\w])(?:check|runCase)\(\s*(" + literal + r")\s*,", source):
+            names.append(ast.literal_eval(match.group(1)))
+        expressions = re.findall(r"(?<![.\w])(?:check|runCase)\(([^\n]*?),\s*async", source)
+        for expression in expressions:
+            expression = expression.strip()
+            if re.fullmatch(literal, expression) or expression == 'label':
+                continue
+            suffix = re.fullmatch(r"suite \+ (" + literal + ')', expression)
+            grouped = re.fullmatch(r"(" + literal + r")\+\(grouped\?(" + literal + r"):(" + literal + r")\)\+(" + literal + ')', expression)
+            if suffix:
+                choices = re.findall(r"\[('(?:[^'\\]|\\.)*'), require\(", source)
+                assert choices, 'finite suite choices are required'
+                names.extend(ast.literal_eval(choice) + ast.literal_eval(suffix[1]) for choice in choices)
+            elif grouped:
+                assert re.search(r"for\(const\[grouped,marker\]of \[\[false,'[^']+'\],\[true,'[^']+'\]\]\)", source), 'finite grouped choices are required'
+                names.extend(ast.literal_eval(grouped[1]) + ast.literal_eval(grouped[index]) + ast.literal_eval(grouped[4])
+                             for index in (3, 2))
+            else:
+                raise AssertionError('unresolved required check expression: ' + expression)
+    assert len(names) == len(set(names)), 'duplicate required check names'
+    return sorted(names)
+
+
+def run_browser(command, *, root, env, output, progress, run=subprocess.run, read=None, required=()):
+    read = read or (lambda path: json.loads(path.read_text()) if path.is_file() else None)
+    progress.mark('browser', 'start', deadline_seconds=1200)
+    started = progress.clock()
+    try:
+        result = run(command, cwd=root, env=env, timeout=1200)
+        progress.mark('browser', 'end', duration_seconds=progress.clock() - started, returncode=result.returncode)
+        return result.returncode
+    except BaseException as error:
+        # Preserve partial observed results; absent registry names are never synthesized as checks.
+        diagnostic_errors = []
+        def partial(name):
+            try:
+                return read(output / name)
+            except Exception as issue:
+                diagnostic_errors.append(type(issue).__name__)
+                return None
+        node = partial('browser-progress.json')
+        results = partial('check-results.json')
+        observed = {row['name'] for row in (results or {}).get('checks', [])}
+        progress.write(output / 'browser-abort.json', {
+            'reason': type(error).__name__, 'deadline_seconds': 1200,
+            'duration_seconds': progress.clock() - started,
+            'node_progress': node, 'partial_checks': [
+                {'name': row['name'], 'passed': row['passed']} for row in (results or {}).get('checks', [])],
+            'diagnostic_errors': diagnostic_errors,
+            'not_executed': sorted(set(required) - observed),
+            'required_count': len(required), 'missing_outcome': 'NOT EXECUTED', 'complete': False})
+        progress.mark('browser', 'abort', duration_seconds=progress.clock() - started)
+        raise
 
 
 def docker(*args):
@@ -34,6 +130,10 @@ def main():
     assert (site / 'index.html').is_file(), 'compiled client required'
     assert shutil.disk_usage(ROOT).free >= 8 * 1024**3, 'disposable runner needs 8 GiB free'
     output.mkdir(parents=True, exist_ok=True)
+    progress = Progress(output)
+    progress.mark('setup', 'start')
+    required = required_check_names(ROOT)
+    progress.write(output / 'required-check-names.json', required)
     head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
     token = secrets.token_hex(32)
     container = 'saturn-ui-regression-' + uuid.uuid4().hex[:12]
@@ -132,19 +232,28 @@ def main():
                           'UI_RUNTIME_OPERATOR_TOKEN': token,
                           'UI_RUNTIME_PROVIDER_REQUEST_LOG': provider_request_log,
                           'UI_RUNTIME_PROVIDER_CONTAINER': container})
-        result = subprocess.run(['node', str(ROOT / 'scripts/ui-production-runtime-smoke.cjs')],
-                                cwd=ROOT, env=child_env, timeout=1200).returncode
+        progress.mark('setup', 'end')
+        result = run_browser(['node', str(ROOT / 'scripts/ui-production-runtime-smoke.cjs')],
+                             root=ROOT, env=child_env, output=output, progress=progress, required=required)
     finally:
+        progress.mark('cleanup', 'start')
         # Only accepted synthetic fixture requests are logged; never point this runner at private state.
+        progress.mark('cleanup-provider-receipt', 'start')
         captured = subprocess.run(['docker','exec',container,'cat',provider_request_log], text=True, capture_output=True)
         if captured.returncode == 0:
             (output / 'provider-requests.jsonl').write_text(captured.stdout)
+        progress.mark('cleanup-provider-receipt', 'end')
+        progress.mark('cleanup-runtime-log', 'start')
         logs = subprocess.run(['docker', 'logs', container], text=True, capture_output=True)
         text = (logs.stdout + logs.stderr)[-50000:]
         for secret in secrets_to_redact:
             text = text.replace(secret, '[synthetic credential redacted]')
         (output / 'runtime.log').write_text(text)
-        subprocess.run(['docker', 'rm', '-fv', container], capture_output=True)
+        progress.mark('cleanup-runtime-log', 'end')
+        progress.mark('cleanup-container', 'start')
+        removed = subprocess.run(['docker', 'rm', '-fv', container], capture_output=True)
+        progress.mark('cleanup-container', 'end', returncode=removed.returncode)
+        progress.mark('cleanup', 'end')
     if result:
         raise SystemExit(result)
     print('PASS managed production runtime + compiled App lifecycle')

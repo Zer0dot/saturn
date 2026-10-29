@@ -264,6 +264,7 @@ mod lost_fresh_tests {
 
     fn row(from: &str, content: &str, seq: i64) -> HistoryEntry {
         HistoryEntry {
+            origin: None,
             msg_type: None,
             message_id: None,
             role: "user".to_string(),
@@ -325,6 +326,7 @@ mod merge_history_tests {
 
     fn entry(seq: Option<i64>, content: &str, ts: f64) -> HistoryEntry {
         HistoryEntry {
+            origin: None,
             msg_type: None,
             message_id: None,
             role: "user".to_string(),
@@ -468,6 +470,7 @@ mod history_cache_stream_tests {
 
     fn row(seq: i64) -> HistoryEntry {
         HistoryEntry {
+            origin: None,
             msg_type: None,
             message_id: None,
             role: "assistant".into(),
@@ -570,6 +573,7 @@ mod page_admission_race_tests {
 
     fn row(seq: i64) -> HistoryEntry {
         HistoryEntry {
+            origin: None,
             msg_type: None,
             message_id: None,
             role: "Assistant".into(),

@@ -14,6 +14,7 @@ pub mod executor;
 pub mod fork_guidance;
 pub mod github_app;
 pub mod github_reconcile;
+pub mod history_projection;
 pub mod interrupt;
 pub mod lifecycle;
 pub mod mcp;

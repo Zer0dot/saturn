@@ -5,10 +5,25 @@ const path = require('node:path');
 const {execFileSync} = require('node:child_process');
 const {chromium} = require('playwright-core');
 const {withResponse} = require('./ui-observe-response.cjs');
+function createProgress({now = () => Number(process.hrtime.bigint()) / 1e6, write}) {
+  const origin = now(), events = [], active = [];
+  const mark = (phase, state) => {
+    const elapsedMs = now() - origin;
+    if (state === 'start') active.push(phase);
+    else { const at = active.lastIndexOf(phase); if (at >= 0) active.splice(at, 1); }
+    events.push({phase, state, elapsedMs});
+    write({clock: 'process.hrtime relative to Node progress construction; not launcher clock',
+      elapsedMs, remainingProgressWindowMs: Math.max(0, 1200000 - elapsedMs),
+      active: active.slice(), events: events.slice()});
+  };
+  return {mark};
+}
 const base = new URL(process.env.UI_RUNTIME_URL);
 assert.equal(base.hostname, '127.0.0.1', 'disposable loopback gateway only');
 const output = path.resolve(process.env.UI_RUNTIME_EVIDENCE);
 fs.mkdirSync(output, {recursive: true});
+const progress = createProgress({write: value => fs.writeFileSync(path.join(output, 'browser-progress.json'), JSON.stringify(value, null, 2))});
+progress.mark('browser-setup', 'start');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function until(read, predicate, label, timeout = 15000) {
   const end = Date.now() + timeout;
@@ -35,11 +50,13 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
     return response.status() === 204 ? null : response.json();
   };
   const check = async (name, action) => {
+    progress.mark(name, 'start');
     try { await action(); checks.push({name, passed:true}); console.log('PASS ' + name); }
     catch (error) {
       failures.push({name, error: error.message}); checks.push({name, passed:false, error:error.message});
       console.error('FAIL ' + name + ': ' + error.message);
     } finally {
+      progress.mark(name, 'end');
       // Preserve completed case evidence even if an unrelated async harness error aborts Node.
       fs.writeFileSync(path.join(output,'check-results.json'), JSON.stringify({checks,failures},null,2));
     }
@@ -184,6 +201,7 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
     agent = await created.json();
     assert(agent.id, 'actual create response supplies agent identity');
     await until(rows, value => value.some(row => bodyText(row).includes(reply(first))), 'first reply persisted');
+    progress.mark('browser-setup', 'end');
     await check('one create and one composer', async () => {
       assert.equal(requests.filter(r => r.path === '/api/v1/agents').length, 1);
       assert.equal(await input.count(), 1);
@@ -664,6 +682,7 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
     await require('./ui-production-restoration-runtime.cjs').runRestoration({page,context,api,check,until,agent,rows,awaitProcessed,output});
     await require('./ui-production-scroll-loadout-runtime.cjs').runScrollLoadout({page,context,api,check,until,output,awaitProcessed});
     await require('./ui-production-selection-focus-runtime.cjs').runSelectionFocus({page,api,check,until,agent,output});
+    await require('./ui-production-next16-conversation-runtime.cjs').runNext16Conversation({page,context,api,check,until,agent,output,awaitProcessed,phase:progress.mark});
     const management = require('./ui-production-next16-management-runtime.cjs');
     const skillFixture = {name:'ui-next16-generated'};
     const originalSkill = await api('GET', `skills/${skillFixture.name}`);
@@ -765,15 +784,23 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
   } catch (error) {
     failures.push({name: 'runtime/browser setup or lifecycle', error: error.stack});
   } finally {
+    progress.mark('browser-final-cleanup', 'start');
     const observed = await page.evaluate(() => window.lifecycle).catch(() => null);
     const visible = await page.locator('body').innerText().catch(() => 'Page unavailable');
     await page.screenshot({path: path.join(output, 'final-browser.png')}).catch(() => {});
     fs.writeFileSync(path.join(output, 'browser.json'), JSON.stringify({agent: agent &&
       {id: agent.id, title: agent.title}, requests, history, observed, errors, failures,
       traces, uploads, files, suiteReports, checks, visible: visible.slice(0, 12000)}, null, 2));
+    progress.mark('final-dogfood-trace', 'start');
     await saveDogfoodTrace();
+    progress.mark('final-dogfood-trace', 'end');
+    progress.mark('final-context-close', 'start');
     await context.close();
+    progress.mark('final-context-close', 'end');
+    progress.mark('final-browser-close', 'start');
     await browser.close();
+    progress.mark('final-browser-close', 'end');
+    progress.mark('browser-final-cleanup', 'end');
   }
   assert.deepEqual(failures, [], 'actual runtime lifecycle regressions');
   console.log('PASS actual runtime chat lifecycle');

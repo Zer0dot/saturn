@@ -52,6 +52,7 @@ mod send_message;
 mod skill_body;
 mod spawn_agent;
 pub mod ssrf_guard;
+pub(crate) mod task_metadata;
 mod uninstall_common_integration;
 pub mod update_http_integration;
 pub mod update_schedule;

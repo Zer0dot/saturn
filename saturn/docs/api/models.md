@@ -574,3 +574,10 @@ Messages dequeue by urgency (`priority` first), then class rank, then `created_a
 
 Urgency always bypasses workstream filtering: an urgent ask precedes an urgent standard message,
 then all normal-urgency messages.
+
+## Conversation activity
+
+- History `origin`: `user`, `agent`, `runtime`, `schedule`, `watcher`, `webhook`, `compaction`, `tool_round_limit`, or `unknown`; independent of provider role. REST and SSE agree.
+- Compaction summaries remain model context, not visible conversation prose. Legacy origins use trusted labels; only unlinked system rows with canonical summary markers classify as compaction.
+- Tool schemas may accept optional `_task_description`; history adds normalized, 64-grapheme `ToolCall.task_description`. Apply existing sensitive-content display protections.
+- Native arguments stay unchanged; dispatch strips only Saturn-injected metadata. Existing same-name schema properties remain native, without a Saturn label.

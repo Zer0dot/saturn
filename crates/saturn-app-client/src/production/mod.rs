@@ -167,16 +167,33 @@ pub(crate) fn ProductionRoot() -> Element {
         }
     });
     file_navigation.set(route);
-    navigation::routes::use_routes(Callback::new(
-        move |(intent, user_selection): (ShellIntent, bool)| {
-            if request_navigation.call(intent.clone()) {
-                dispatch.call((intent, user_selection));
-                true
-            } else {
-                false
-            }
-        },
-    ));
+    let request = use_callback(move |(intent, user_selection): (ShellIntent, bool)| {
+        if request_navigation.call(intent.clone()) {
+            dispatch.call((intent, user_selection));
+            true
+        } else {
+            false
+        }
+    });
+    navigation::routes::use_routes(request);
+    let available = use_callback(move |id: String| {
+        user.read().user.is_some()
+            && graph
+                .read()
+                .nodes
+                .get(&id)
+                .is_some_and(|node| node.status != crate::models::AgentStatus::Terminated)
+    });
+    let navigate = use_callback(move |id: String| {
+        if !available.call(id.clone()) {
+            return false;
+        }
+        request.call((ShellIntent::SelectAgent(id), true))
+    });
+    use_context_provider(|| saturn_app_client::ui::markdown::AgentChatLinks {
+        available,
+        navigate,
+    });
     use_effect(move || {
         let current_user = user.read().user.as_ref().map(|user| user.id.clone());
         let selected = preferences.read().selected_node.clone();

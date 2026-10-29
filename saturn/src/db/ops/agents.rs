@@ -456,17 +456,18 @@ pub async fn materialize_persistent_fork(
 
     // (1) Source rows up to the snapshot, trimmed of any trailing non-self
     // dangling prompt (same rule as the fork's read path).
-    let mut rows: Vec<(String, Option<String>, Option<String>, i64)> = Vec::new();
+    let mut rows: Vec<(String, Option<String>, Option<String>, i64, Option<String>)> = Vec::new();
     if let (Some(src), Some(snap)) = (source_id, fork.ephemeral_history_snapshot_rowid) {
-        let mut parent_rows: Vec<(String, Option<String>, Option<String>, i64)> = sqlx::query_as(
-            "SELECT message_json, message_id, from_label, created_at FROM agent_history
+        let mut parent_rows: Vec<(String, Option<String>, Option<String>, i64, Option<String>)> =
+            sqlx::query_as(
+                "SELECT message_json, message_id, from_label, created_at, origin FROM agent_history
              WHERE agent_id = ? AND rowid <= ? ORDER BY rowid ASC",
-        )
-        .bind(src)
-        .bind(snap)
-        .fetch_all(&mut *tx)
-        .await?;
-        while let Some((_, _, label, _)) = parent_rows.last() {
+            )
+            .bind(src)
+            .bind(snap)
+            .fetch_all(&mut *tx)
+            .await?;
+        while let Some((_, _, label, _, _)) = parent_rows.last() {
             match label.as_deref() {
                 Some("self") | Some("system") => break,
                 _ => {
@@ -480,20 +481,21 @@ pub async fn materialize_persistent_fork(
     // (2) The fork's own rows, minus its "you will terminate" notice — the one
     // row promotion falsifies. Other `system` rows stay: a mid-turn compaction
     // collapses the whole turn into one system summary row.
-    let own_rows: Vec<(String, Option<String>, Option<String>, i64)> = sqlx::query_as(
-        "SELECT message_json, message_id, from_label, created_at FROM agent_history
+    let own_rows: Vec<(String, Option<String>, Option<String>, i64, Option<String>)> =
+        sqlx::query_as(
+            "SELECT message_json, message_id, from_label, created_at, origin FROM agent_history
          WHERE agent_id = ? ORDER BY rowid ASC",
-    )
-    .bind(&fork.id)
-    .fetch_all(&mut *tx)
-    .await?;
+        )
+        .bind(&fork.id)
+        .fetch_all(&mut *tx)
+        .await?;
     rows.extend(
         own_rows
             .into_iter()
-            .filter(|(json, _, _, _)| !is_fork_notice(json))
-            .map(|(json, message_id, from_label, created_at)| {
+            .filter(|(json, _, _, _, _)| !is_fork_notice(json))
+            .map(|(json, message_id, from_label, created_at, origin)| {
                 let json = strip_one_turn_sentence(&json).unwrap_or(json);
-                (json, message_id, from_label, created_at)
+                (json, message_id, from_label, created_at, origin)
             }),
     );
 
@@ -509,12 +511,18 @@ pub async fn materialize_persistent_fork(
     let notice_json = serde_json::to_string(&notice).map_err(|e| {
         sqlx::Error::Protocol(format!("continuation notice serialization failed: {e}"))
     })?;
-    rows.push((notice_json, None, Some("system".to_string()), ts));
+    rows.push((
+        notice_json,
+        None,
+        Some("system".to_string()),
+        ts,
+        Some("runtime".to_string()),
+    ));
 
-    for (json, message_id, from_label, created_at) in rows {
+    for (json, message_id, from_label, created_at, origin) in rows {
         sqlx::query(
-            "INSERT INTO agent_history (id, agent_id, message_json, message_id, from_label, created_at)
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO agent_history (id, agent_id, message_json, message_id, from_label, created_at, origin)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(new_id())
         .bind(&new_agent_id)
@@ -522,6 +530,7 @@ pub async fn materialize_persistent_fork(
         .bind(&message_id)
         .bind(&from_label)
         .bind(created_at)
+        .bind(origin)
         .execute(&mut *tx)
         .await?;
     }
@@ -607,18 +616,19 @@ pub async fn duplicate_persistent_agent(
     .execute(&mut *tx)
     .await?;
 
-    let mut rows: Vec<(String, Option<String>, Option<String>, i64)> = sqlx::query_as(
-        "SELECT message_json, message_id, from_label, created_at FROM agent_history
+    let mut rows: Vec<(String, Option<String>, Option<String>, i64, Option<String>)> =
+        sqlx::query_as(
+            "SELECT message_json, message_id, from_label, created_at, origin FROM agent_history
          WHERE agent_id = ? AND (? IS NULL OR rowid <= ?) ORDER BY rowid ASC",
-    )
-    .bind(&source.id)
-    .bind(up_to_seq)
-    .bind(up_to_seq)
-    .fetch_all(&mut *tx)
-    .await?;
+        )
+        .bind(&source.id)
+        .bind(up_to_seq)
+        .bind(up_to_seq)
+        .fetch_all(&mut *tx)
+        .await?;
     // Same rule as the fork read path: a trailing non-self prompt belongs to
     // an in-flight message the copy never receives.
-    while let Some((_, _, label, _)) = rows.last() {
+    while let Some((_, _, label, _, _)) = rows.last() {
         match label.as_deref() {
             Some("self") | Some("system") => break,
             _ => {
@@ -636,15 +646,18 @@ pub async fn duplicate_persistent_agent(
         sqlx::Error::Protocol(format!("duplicate notice serialization failed: {e}"))
     })?;
 
-    for (json, message_id, from_label, created_at) in rows.into_iter().chain(std::iter::once((
-        notice_json,
-        None,
-        Some("system".to_string()),
-        ts,
-    ))) {
+    for (json, message_id, from_label, created_at, origin) in
+        rows.into_iter().chain(std::iter::once((
+            notice_json,
+            None,
+            Some("system".to_string()),
+            ts,
+            Some("runtime".to_string()),
+        )))
+    {
         sqlx::query(
-            "INSERT INTO agent_history (id, agent_id, message_json, message_id, from_label, created_at)
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO agent_history (id, agent_id, message_json, message_id, from_label, created_at, origin)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(new_id())
         .bind(&new_agent_id)
@@ -652,6 +665,7 @@ pub async fn duplicate_persistent_agent(
         .bind(&message_id)
         .bind(&from_label)
         .bind(created_at)
+        .bind(origin)
         .execute(&mut *tx)
         .await?;
     }

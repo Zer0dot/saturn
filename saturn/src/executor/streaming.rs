@@ -56,6 +56,7 @@ impl ExecutorContext {
         Vec<genai::chat::Tool>,
         Vec<Integration>,
         std::collections::HashMap<String, (String, String)>,
+        std::collections::HashSet<String>,
     ) {
         let mut tools_def = tools::get_tool_definitions();
         // Dedup tool names across injection paths (colliding names cause a
@@ -123,7 +124,13 @@ impl ExecutorContext {
                 tool.strict.get_or_insert(false);
             }
         }
-        (tools_def, injected_integrations, mcp_namespace_map)
+        let task_metadata_tools = tools::task_metadata::decorate(&mut tools_def);
+        (
+            tools_def,
+            injected_integrations,
+            mcp_namespace_map,
+            task_metadata_tools,
+        )
     }
 
     /// History + SSE side effects for an interrupt caught outside the
@@ -194,8 +201,12 @@ impl ExecutorContext {
         // Resolved at turn start, refreshed mid-turn after any
         // `INTEGRATION_MUTATING_TOOLS` call so newly-attached integrations
         // become callable in the SAME turn.
-        let (mut tools_def, mut injected_integrations, mut mcp_namespace_map) =
-            self.build_tool_artifacts(agent).await;
+        let (
+            mut tools_def,
+            mut injected_integrations,
+            mut mcp_namespace_map,
+            mut task_metadata_tools,
+        ) = self.build_tool_artifacts(agent).await;
         // Token cost of tool defs sent every call; cached (defs mutate only
         // on integration-mutating tools) to avoid re-tokenizing ~25 schemas/round.
         context::ingress::check_request_bytes(&[], &tools_def, self.input_budget())?;
@@ -237,8 +248,15 @@ impl ExecutorContext {
                     max_tool_rounds
                 );
                 let assistant_msg = ChatMessage::assistant(&limit_msg);
-                self.history_append_and_emit(&agent.id, &assistant_msg, None, "self")
-                    .await?;
+                self.history_append_activity(
+                    &agent.id,
+                    &assistant_msg,
+                    None,
+                    "system",
+                    Some(crate::history_projection::HistoryOrigin::ToolRoundLimit),
+                    &HashMap::new(),
+                )
+                .await?;
                 break;
             }
 
@@ -790,8 +808,16 @@ impl ExecutorContext {
                 crate::skills::scout::note_activity(&self.scout_tracker, &agent.id);
             }
 
-            self.history_append_and_emit(&agent.id, &assistant_msg, None, "self")
-                .await?;
+            let task_labels = tools::task_metadata::labels(&tool_calls, &task_metadata_tools);
+            self.history_append_activity(
+                &agent.id,
+                &assistant_msg,
+                None,
+                "self",
+                None,
+                &task_labels,
+            )
+            .await?;
 
             // Execute each tool and collect responses
             let tool_ctx = ToolContext {
@@ -853,17 +879,21 @@ impl ExecutorContext {
                     break;
                 }
 
+                let dispatch_args = tools::task_metadata::arguments(
+                    &call.fn_arguments,
+                    task_metadata_tools.contains(&call.fn_name),
+                );
                 debug!(
                     "Tool: {} args: {}",
                     call.fn_name,
-                    redact_tool_args(&call.fn_arguments)
+                    redact_tool_args(&dispatch_args)
                 );
 
-                let call_fp = args_fingerprint(&call.fn_name, &call.fn_arguments);
+                let call_fp = args_fingerprint(&call.fn_name, &dispatch_args);
                 let result = if let Some(err) = check_send_message_dup_cap(
                     &mut send_message_dup_counter,
                     &call.fn_name,
-                    &call.fn_arguments,
+                    &dispatch_args,
                     send_message_dup_cap,
                 ) {
                     ToolResult::Error(err)
@@ -880,7 +910,7 @@ impl ExecutorContext {
                     // state the interrupted result won't undo — accepted.
                     tokio::select! {
                         biased;
-                        r = tools::execute_tool(&tool_ctx, &call.fn_name, &call.fn_arguments) => r,
+                        r = tools::execute_tool(&tool_ctx, &call.fn_name, &dispatch_args) => r,
                         _ = interrupt_rx.changed() => {
                             let cause = (*interrupt_rx.borrow())
                                 .expect("interrupt::signal must always send Some(cause)");
@@ -1027,7 +1057,9 @@ impl ExecutorContext {
                 .iter()
                 .any(|c| INTEGRATION_MUTATING_TOOLS.contains(&c.fn_name.as_str()));
             if any_mutated {
-                let (new_tools_def, new_injected, new_map) = self.build_tool_artifacts(agent).await;
+                let (new_tools_def, new_injected, new_map, new_metadata_tools) =
+                    self.build_tool_artifacts(agent).await;
+                task_metadata_tools = new_metadata_tools;
                 context::ingress::check_request_bytes(&[], &new_tools_def, self.input_budget())?;
                 tools_def = new_tools_def;
                 injected_integrations = new_injected;

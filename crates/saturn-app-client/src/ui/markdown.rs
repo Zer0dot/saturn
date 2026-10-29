@@ -8,6 +8,24 @@ use std::rc::Rc;
 use dioxus::prelude::*;
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
+/// Production supplies the existing authenticated navigation path, not a new router.
+#[derive(Clone, Copy)]
+pub struct AgentChatLinks {
+    pub available: Callback<String, bool>,
+    pub navigate: Callback<String, bool>,
+}
+
+/// Same bounded identifier grammar as the existing conversation hash route.
+pub fn agent_chat_target(href: &str) -> Option<&str> {
+    let id = href.strip_prefix("#saturn/chat/")?;
+    (!id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|ch| ch.is_ascii_alphanumeric() || b"-_".contains(&ch)))
+    .then_some(id)
+}
+
 mod code_block;
 use code_block::CodeBlock;
 
@@ -699,6 +717,30 @@ fn render_inline(inline: &MdInline, key: usize, text: Option<&dyn Fn(&str) -> El
                     span { key: "{key}", {render_inlines(children, None)} }
                 };
             }
+            // Internal conversation links stay in this tab and enter the normal
+            // guarded SelectAgent path. Invalid/inaccessible IDs are inert text.
+            if url.starts_with("#saturn/chat/") {
+                let context = try_consume_context::<AgentChatLinks>();
+                let target = agent_chat_target(url).map(str::to_owned);
+                let Some((links, target)) = context
+                    .zip(target)
+                    .filter(|(links, target)| links.available.call(target.clone()))
+                else {
+                    return rsx! { span { key: "{key}", {render_inlines(children, None)} } };
+                };
+                return rsx! {
+                    a {
+                        key: "{key}",
+                        class: "text-blue-400 hover:text-blue-300 underline",
+                        href: "{url}",
+                        onclick: move |event| {
+                            event.prevent_default();
+                            links.navigate.call(target.clone());
+                        },
+                        {render_inlines(children, None)}
+                    }
+                };
+            }
             let href = url.clone();
             rsx! {
                 a {
@@ -1038,4 +1080,62 @@ mod parse_cache_tests {
 /// Escaped detail and its matching clipboard value.
 pub fn render_detail(label: String, text: String) -> Element {
     rsx! { CodeBlock { lang: Some(label), code: text } }
+}
+
+#[cfg(test)]
+mod agent_chat_tests {
+    use super::agent_chat_target;
+
+    #[test]
+    fn internal_links_accept_only_existing_route_identifier_grammar() {
+        for id in ["a", "agent-name_2", "8615f87c-ce09-4810-a819-84ab9fb0e4a1"] {
+            assert_eq!(agent_chat_target(&format!("#saturn/chat/{id}")), Some(id));
+        }
+        for href in [
+            "#saturn/chat/",
+            "#saturn/chat/a/b",
+            "#saturn/chat/a?x=1",
+            "#saturn/chat/a#x",
+            "#saturn/chat/%2f",
+            "#saturn/chat/a b",
+            "#saturn/chat/α",
+            "https://other/#saturn/chat/a",
+            "javascript:alert(1)",
+        ] {
+            assert_eq!(agent_chat_target(href), None, "{href}");
+        }
+        assert!(agent_chat_target(&format!("#saturn/chat/{}", "a".repeat(129))).is_none());
+    }
+}
+
+#[cfg(test)]
+mod agent_chat_render_tests {
+    use super::*;
+
+    fn linked() -> Element {
+        let available = use_callback(|id: String| id == "agent-1");
+        let navigate = use_callback(|_: String| true);
+        use_context_provider(|| AgentChatLinks {
+            available,
+            navigate,
+        });
+        render_markdown("[Reviewer](#saturn/chat/agent-1) [Missing](#saturn/chat/not-visible) [Bad](#saturn/chat/a/b) [Docs](https://example.com)")
+    }
+
+    #[test]
+    fn internal_links_use_guarded_same_tab_navigation_and_unavailable_targets_are_inert() {
+        let mut dom = VirtualDom::new(linked);
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        assert!(html.contains("href=\"#saturn/chat/agent-1\""), "{html}");
+        assert!(
+            !html.contains("href=\"#saturn/chat/not-visible\""),
+            "{html}"
+        );
+        assert!(!html.contains("href=\"#saturn/chat/a/b\""), "{html}");
+        assert!(html.contains("Missing") && html.contains("Bad"), "{html}");
+        // Only the ordinary external link gets a new-tab target.
+        assert_eq!(html.matches("target=\"_blank\"").count(), 1, "{html}");
+        assert!(html.contains("href=\"https://example.com\""), "{html}");
+    }
 }

@@ -4,6 +4,7 @@ mod common;
 mod compaction_options;
 mod compaction_tail;
 mod context_ingress;
+mod conversation_activity;
 mod dispatcher_cap;
 mod dispatcher_pause;
 mod genai_error_catch;

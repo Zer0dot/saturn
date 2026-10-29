@@ -108,8 +108,41 @@ pub enum HistorySourceType {
     Other,
 }
 
+/// Canonical persisted provenance; protocol role does not imply authorship.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryOrigin {
+    User,
+    Agent,
+    Runtime,
+    Schedule,
+    Watcher,
+    Webhook,
+    Compaction,
+    ToolRoundLimit,
+    #[serde(other)]
+    Unknown,
+}
+
+impl HistoryOrigin {
+    #[cfg_attr(not(feature = "ui-production"), allow(dead_code))]
+    pub fn activity_label(self) -> Option<&'static str> {
+        match self {
+            Self::User | Self::Agent => None,
+            Self::Runtime | Self::Unknown => Some("Runtime update"),
+            Self::Schedule => Some("Schedule"),
+            Self::Watcher => Some("Watcher"),
+            Self::Webhook => Some("Webhook"),
+            Self::Compaction => Some("Context compacted"),
+            Self::ToolRoundLimit => Some("Tool round limit"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct HistoryEntry {
+    #[serde(default)]
+    pub origin: Option<HistoryOrigin>,
     /// Optional canonical source type; unknown/missing cannot authorize generic Edit.
     #[serde(default)]
     pub msg_type: Option<HistorySourceType>,
@@ -125,4 +158,28 @@ pub struct HistoryEntry {
     /// "user", "system", or an agent UUID; optional on older Saturn versions.
     #[serde(default)]
     pub from: Option<String>,
+}
+
+#[cfg(test)]
+mod history_origin_tests {
+    use super::*;
+
+    #[test]
+    fn canonical_origin_is_optional_unknown_safe_and_independent_of_role() {
+        for (origin, expected) in [
+            ("tool_round_limit", Some(HistoryOrigin::ToolRoundLimit)),
+            ("compaction", Some(HistoryOrigin::Compaction)),
+            ("watcher", Some(HistoryOrigin::Watcher)),
+            ("user", Some(HistoryOrigin::User)),
+            ("future_runtime", Some(HistoryOrigin::Unknown)),
+        ] {
+            let row: HistoryEntry = serde_json::from_value(serde_json::json!({"role":"Assistant","content":"notice","created_at":1.0,"origin":origin})).unwrap();
+            assert_eq!(row.origin, expected);
+        }
+        let row: HistoryEntry = serde_json::from_value(
+            serde_json::json!({"role":"Assistant","content":"legacy","created_at":1.0}),
+        )
+        .unwrap();
+        assert_eq!(row.origin, None);
+    }
 }
