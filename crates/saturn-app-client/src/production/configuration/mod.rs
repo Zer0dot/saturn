@@ -24,7 +24,8 @@ use saturn_app_client::ui::{ActionButton, ButtonTone, DialogFrame};
 use super::contract::{ConfigurationAdapter, CreateControls};
 use super::management::{self, contract::ManagementCommitted};
 use crate::models::{
-    CurrentUserState, GraphState, ModelsState, SkillLoadoutRevision, TierModelsState, UiState,
+    CurrentUserState, GraphState, IntegrationsState, ModelsState, SkillLoadoutRevision,
+    TierModelsState, UiState,
 };
 use data::{ConfigurationState, Destination};
 use draft::SavePart;
@@ -65,6 +66,7 @@ pub(super) fn use_configuration_with_controls(
     let models = use_context::<Signal<ModelsState>>();
     let tiers = use_context::<Signal<TierModelsState>>();
     let revision = use_context::<Signal<SkillLoadoutRevision>>();
+    let integrations = use_context::<Signal<IntegrationsState>>();
     let reduced_motion = motion::use_reduced_motion();
 
     use_effect(move || {
@@ -98,7 +100,6 @@ pub(super) fn use_configuration_with_controls(
     use_effect(move || {
         let selected = context.ui.read().selected_node.clone();
         let _ = context.user.read().user.clone();
-        let _ = revision.read().0;
         if let Some(id) = selected {
             context.load_agent(id, true);
         }
@@ -108,6 +109,65 @@ pub(super) fn use_configuration_with_controls(
         if state.peek().settings.open {
             context.load_skills();
         }
+    });
+
+    // A peer's successful PUT invalidates configuration, even if its title did
+    // not change. Do not admit a read during a local write/in-flight hydration:
+    // observing that settlement replays the latest revision instead of losing it.
+    let mut configuration_seen =
+        use_signal(std::collections::HashMap::<(String, String), (u64, u64, u32)>::new);
+    use_effect(move || {
+        let selected = context.ui.read().selected_node.clone();
+        let current = state.read();
+        let Some((id, user)) = selected.zip(current.user.clone()) else {
+            return;
+        };
+        let remote_revision = (
+            crate::net::sse::agent_configuration_revision(&id),
+            integrations
+                .read()
+                .invalidations
+                .get(&id)
+                .copied()
+                .unwrap_or_default(),
+            revision.read().0,
+        );
+        let key = (user, id.clone());
+        // The composer also consumes this cache while Loadout is closed.
+        if !lifecycle::needs_agent_refresh(
+            remote_revision,
+            configuration_seen.peek().get(&key),
+            current.life.busy(&Target::Agent(id.clone())),
+            current.agents.get(&id).is_some_and(|draft| draft.loading),
+        ) {
+            return;
+        }
+        drop(current);
+        configuration_seen.write().insert(key, remote_revision);
+        context.load_agent(id, true);
+    });
+    let mut skill_editor_seen = use_signal(std::collections::HashMap::<(String, String), u32>::new);
+    use_effect(move || {
+        let remote_revision = revision.read().0;
+        let current = state.read();
+        let Some((user, editor)) = current.user.as_ref().zip(current.editor.as_ref()) else {
+            return;
+        };
+        let key = (user.clone(), editor.request.item_id.clone());
+        if remote_revision == 0
+            || editor.request.kind != saturn_app_client::surfaces::EditorKind::Skill
+            || editor.loading
+            || current
+                .life
+                .busy(&Target::Skill(editor.request.item_id.clone()))
+            || skill_editor_seen.peek().get(&key) == Some(&remote_revision)
+        {
+            return;
+        }
+        let request = editor.request.clone();
+        drop(current);
+        skill_editor_seen.write().insert(key, remote_revision);
+        context.refresh_skill_editor(request);
     });
 
     let section_input = sections::SectionsInput {
@@ -246,11 +306,20 @@ pub(super) fn use_configuration_with_controls(
                 }
             }
         });
+        let name_can_apply = !busy
+            && !inactive
+            && draft.state != saturn_app_client::ui::EditorState::Conflict
+            && draft
+                .values
+                .patch(&draft.baseline, draft.hydrated, SavePart::Name)
+                .is_some();
+        let name_id = id.clone();
         let reset_id = id.clone();
         let save_id = id.clone();
         let refresh_id = id.clone();
         rsx! {
-            LoadoutView { model, show_heading: false, on_intent: on_loadout,
+            LoadoutView { model, show_heading: false, on_intent: on_loadout, name_can_apply,
+                on_apply_name: EventHandler::new(move |_| { if context.in_session(session) { context.save_agent(name_id.clone(), SavePart::Name); } }),
                 capabilities: LoadoutCapabilities {
                     role: false, fallback: false, keep_workspace: false,
                     integration_attach: true, integration_remove: true, integration_edit: true,
@@ -263,7 +332,7 @@ pub(super) fn use_configuration_with_controls(
                 ActionButton { label: "Reset agent configuration", disabled: reset_disabled,
                     onclick: move |_| { if context.in_session(session) { context.reset_agent(reset_id.clone()); } } }
                 ActionButton { label: "Apply name, model and effort", disabled: apply_disabled, busy,
-                    onclick: move |_| { if context.in_session(session) { context.save_agent(save_id.clone(), false); } } }
+                    onclick: move |_| { if context.in_session(session) { context.save_agent(save_id.clone(), SavePart::Configuration); } } }
             }
             if !draft.hydrated && !draft.loading {
                 ActionButton { label: "Retry Loadout", onclick: {

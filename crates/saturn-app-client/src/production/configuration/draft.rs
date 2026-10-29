@@ -15,6 +15,7 @@ pub struct AgentValues {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SavePart {
+    Name,
     Configuration,
     Instructions,
 }
@@ -78,24 +79,24 @@ impl AgentValues {
             return None;
         }
         let config = part == SavePart::Configuration;
-        let changed = if config {
-            if self.name.trim().is_empty() {
-                return None;
-            }
-            self.name != baseline.name
-                || self.model != baseline.model
-                || self.effort != baseline.effort
-                || self.scout_model != baseline.scout_model
-                || self.scout_effort != baseline.scout_effort
-        } else {
-            self.instructions != baseline.instructions
-        };
+        let name = matches!(part, SavePart::Name | SavePart::Configuration);
+        let instructions = part == SavePart::Instructions;
+        if name && self.name.trim().is_empty() {
+            return None;
+        }
+        let changed = name && self.name != baseline.name
+            || instructions && self.instructions != baseline.instructions
+            || config
+                && (self.model != baseline.model
+                    || self.effort != baseline.effort
+                    || self.scout_model != baseline.scout_model
+                    || self.scout_effort != baseline.scout_effort);
         if !changed {
             return None;
         }
         Some(AgentPatch {
-            name: (config && self.name != baseline.name).then(|| self.name.clone()),
-            instructions: (!config && self.instructions != baseline.instructions)
+            name: (name && self.name != baseline.name).then(|| self.name.clone()),
+            instructions: (instructions && self.instructions != baseline.instructions)
                 .then(|| self.instructions.clone()),
             model: changed_override(config, &baseline.model, &self.model),
             effort: changed_override(config, &baseline.effort, &self.effort),
@@ -104,8 +105,31 @@ impl AgentValues {
         })
     }
 
+    /// Refresh a peer's canonical configuration without replacing a local draft.
+    /// Returns whether changed canonical data conflicts with that retained draft.
+    pub fn observe_remote(&mut self, baseline: &mut Self, canonical: Self) -> bool {
+        if self == baseline {
+            *baseline = canonical.clone();
+            *self = canonical;
+            false
+        } else if *baseline != canonical {
+            *baseline = canonical;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn pending_conflict(&self, old: &Self, canonical: &Self, committed: SavePart) -> bool {
+        [SavePart::Configuration, SavePart::Instructions]
+            .into_iter()
+            .filter(|part| *part != committed)
+            .filter_map(|part| self.patch(old, true, part))
+            .any(|patch| patch.conflicts(old, canonical))
+    }
+
     pub fn reconcile(&mut self, old: &Self, canonical: &Self, part: SavePart) {
-        if part == SavePart::Configuration || self.name == old.name {
+        if matches!(part, SavePart::Name | SavePart::Configuration) || self.name == old.name {
             self.name = canonical.name.clone();
         }
         if part == SavePart::Instructions || self.instructions == old.instructions {
@@ -139,6 +163,104 @@ mod tests {
             scout_effort: None,
         }
     }
+    #[test]
+    fn remote_clean_refreshes_but_dirty_content_is_retained_with_conflict() {
+        let mut baseline = saved();
+        let mut draft = baseline.clone();
+        let remote = AgentValues {
+            name: "Peer title".into(),
+            instructions: "Peer prompt".into(),
+            ..baseline.clone()
+        };
+        assert!(!draft.observe_remote(&mut baseline, remote.clone()));
+        assert_eq!(draft, remote);
+        draft.instructions = "My unsaved prompt".into();
+        let held = draft.clone();
+        assert!(!draft.observe_remote(&mut baseline, remote.clone()));
+        let newer = AgentValues {
+            model: Some("peer-model".into()),
+            ..remote
+        };
+        assert!(draft.observe_remote(&mut baseline, newer.clone()));
+        assert_eq!(draft, held);
+        assert_eq!(baseline, newer);
+    }
+
+    #[test]
+    fn sparse_save_cannot_silently_rebase_another_draft_over_a_peer_edit() {
+        let baseline = saved();
+        let draft = AgentValues {
+            name: "My name".into(),
+            instructions: "My prompt".into(),
+            ..baseline.clone()
+        };
+        let canonical = AgentValues {
+            name: draft.name.clone(),
+            instructions: "Peer prompt".into(),
+            ..baseline.clone()
+        };
+        assert!(draft.pending_conflict(&baseline, &canonical, SavePart::Name));
+        let own_only = AgentValues {
+            name: draft.name.clone(),
+            ..baseline.clone()
+        };
+        assert!(!draft.pending_conflict(&baseline, &own_only, SavePart::Name));
+        assert!(!draft.pending_conflict(&baseline, &canonical, SavePart::Instructions));
+    }
+
+    #[test]
+    fn name_commit_does_not_apply_other_local_configuration_or_prompt_drafts() {
+        let baseline = saved();
+        let mut draft = AgentValues {
+            name: "Renamed".into(),
+            instructions: "Uncommitted instructions".into(),
+            model: Some("new-model".into()),
+            effort: Some("high".into()),
+            scout_model: Some("scout-model".into()),
+            scout_effort: Some("low".into()),
+        };
+        let patch = draft.patch(&baseline, true, SavePart::Name).unwrap();
+        assert_eq!(patch.name.as_deref(), Some("Renamed"));
+        assert_eq!(patch.instructions, None);
+        for value in [
+            &patch.model,
+            &patch.effort,
+            &patch.scout_model,
+            &patch.scout_effort,
+        ] {
+            assert_eq!(value, &Override::Omit);
+        }
+        let canonical = AgentValues {
+            name: "Renamed".into(),
+            ..baseline.clone()
+        };
+        draft.reconcile(&baseline, &canonical, SavePart::Name);
+        assert_eq!(draft.name, canonical.name);
+        assert_eq!(draft.instructions, "Uncommitted instructions");
+        assert_eq!(draft.model.as_deref(), Some("new-model"));
+        assert_eq!(draft.effort.as_deref(), Some("high"));
+        assert_eq!(draft.scout_model.as_deref(), Some("scout-model"));
+        assert_eq!(draft.scout_effort.as_deref(), Some("low"));
+        assert!(draft.patch(&canonical, true, SavePart::Name).is_none());
+        assert!(draft
+            .patch(&canonical, true, SavePart::Configuration)
+            .is_some());
+        assert!(draft
+            .patch(&canonical, true, SavePart::Instructions)
+            .is_some());
+    }
+
+    #[test]
+    fn name_commit_requires_hydration_a_nonblank_changed_name() {
+        let baseline = saved();
+        assert!(baseline.patch(&baseline, true, SavePart::Name).is_none());
+        let mut draft = baseline.clone();
+        draft.name = "Renamed".into();
+        assert!(draft.patch(&baseline, false, SavePart::Name).is_none());
+        draft.name = "  ".into();
+        assert!(draft.patch(&baseline, true, SavePart::Name).is_none());
+    }
+
     #[test]
     fn extended_agent_and_scout_efforts_survive_sparse_save_and_canonical_reload() {
         assert!(REASONING_EFFORTS.contains(&"xhigh"));

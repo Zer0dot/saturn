@@ -1167,3 +1167,98 @@ async fn skill_read_metadata_preserves_actual_provenance_usage_and_terminated_as
         "failed association reads must not claim empty membership"
     );
 }
+
+#[tokio::test]
+async fn human_rewrites_scout_skill_and_subsequent_invocation_uses_saved_body() {
+    let tmp = TempDir::new().unwrap();
+    let mut config = config_with_skills_dir(tmp.path());
+    config.workspace.enabled = false;
+    let (app, pool) = test_app_with_config(config).await;
+    let cookie = make_test_cookie(&app, "operator").await.unwrap();
+    let host = crate::common::create_test_agent(&pool, "Host", None).await;
+    let foreign = crate::common::create_test_agent(&pool, "Other writer", None).await;
+    let scout = db::create_ephemeral_agent(
+        &pool, "Scout", None, None, None, None, None, None, &host.id, None,
+    )
+    .await
+    .unwrap();
+    db::mark_skill_scout(&pool, &scout.id).await.unwrap();
+    let fm = skills::models::Frontmatter {
+        name: Some("scout-guidance".into()),
+        description: Some("Generated guidance".into()),
+        ..Default::default()
+    };
+    let sidecar = skills::models::SaturnSidecar {
+        created_by_agent_id: Some(scout.id.clone()),
+        created_at: 1,
+        updated_at: 1,
+    };
+    skills::storage::write_skill(
+        tmp.path(),
+        "scout-guidance",
+        &fm,
+        "Original Scout procedure",
+        &sidecar,
+        false,
+    )
+    .unwrap();
+    let row =
+        skills::index::skill_row_from_parts("scout-guidance", &fm, &sidecar, "scout-guidance", 1);
+    db::upsert_skill(&pool, &row).await.unwrap();
+    assert!(!skills::ownership::can_edit(&pool, &row, &foreign.id)
+        .await
+        .unwrap());
+
+    let revised = "# Replacement procedure\nUse the revised instructions for $subject.\n";
+    let update = serde_json::json!({"description":"Human rewritten guidance", "body":revised});
+    let response = app
+        .clone()
+        .oneshot(crate::common::json_req(
+            Method::PUT,
+            "/api/v1/skills/scout-guidance",
+            &cookie,
+            &update,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = app
+        .clone()
+        .oneshot(crate::common::get_req(
+            "/api/v1/skills/scout-guidance",
+            &cookie,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let saved = body_json(response).await;
+    assert_eq!(saved["body"], revised);
+    assert_eq!(saved["description"], "Human rewritten guidance");
+    let attributed = db::get_skill(&pool, "scout-guidance")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        attributed.created_by_agent_id.as_deref(),
+        Some(scout.id.as_str())
+    );
+    assert!(
+        !skills::ownership::can_edit(&pool, &attributed, &foreign.id)
+            .await
+            .unwrap()
+    );
+
+    let response = app.oneshot(crate::common::json_req(
+        Method::POST, &format!("/api/v1/agents/{}/use_skill", host.id), &cookie,
+        &serde_json::json!({"name":"scout-guidance", "mode":"isolated", "inputs":{"subject":"synthetic task"}}),
+    )).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let execution = body_json(response).await;
+    let fork_id = execution["fork_id"].as_str().unwrap();
+    let entries = db::get_history_entries(&pool, fork_id, 100, 0, db::HistoryOrder::Asc)
+        .await
+        .unwrap();
+    let seeded = serde_json::to_string(&entries).unwrap();
+    assert!(seeded.contains("Use the revised instructions for synthetic task."));
+    assert!(!seeded.contains("Original Scout procedure"));
+}

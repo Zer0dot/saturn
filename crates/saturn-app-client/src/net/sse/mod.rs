@@ -1,4 +1,4 @@
-use std::rc::Rc;
+use std::{collections::HashMap, rc::Rc};
 
 use dioxus::prelude::*;
 use wasm_bindgen::prelude::*;
@@ -6,6 +6,19 @@ use wasm_bindgen::JsCast;
 
 use crate::models::*;
 use crate::net::api::BASE_URL;
+
+// Same-title prompt updates must invalidate a clean, open Loadout too.
+static AGENT_CONFIGURATION_REVISIONS: GlobalSignal<HashMap<String, u64>> =
+    Signal::global(HashMap::new);
+
+#[cfg(feature = "ui-production")]
+pub(crate) fn agent_configuration_revision(id: &str) -> u64 {
+    AGENT_CONFIGURATION_REVISIONS
+        .read()
+        .get(id)
+        .copied()
+        .unwrap_or_default()
+}
 
 mod agent_lifecycle;
 mod callbacks;
@@ -102,6 +115,7 @@ const EVENT_NAMES: &[&str] = &[
     "user.callback_fulfilled",
     "user.callback_failed",
     "agent.status_changed",
+    "agent.updated",
     "agent.errored",
     "agent.provider_error",
     "agent.history_updated",
@@ -127,6 +141,7 @@ const EVENT_NAMES: &[&str] = &[
     "github.auth_mode_changed",
     "integration.created",
     "integration.updated",
+    "integration.detached",
     "integration.deleted",
     "integration.test_failed",
     "trigger.fired",
@@ -142,6 +157,9 @@ const EVENT_NAMES: &[&str] = &[
     "host_grant.granted",
     "host_grant.revoked",
     "web_search.updated",
+    "skill.created",
+    "skill.updated",
+    "skill.deleted",
     "skill.attached",
     "skill.detached",
 ];
@@ -369,6 +387,7 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
         SseEvent::AgentHistoryUpdated { agent_id, entry } => {
             handle_history_updated(ctx, agent_id, entry)
         }
+        SseEvent::AgentUpdated { id, title } => handle_agent_updated(ctx, id, title),
         SseEvent::AgentStatusChanged { id, status } => handle_status_changed(ctx, id, status),
         SseEvent::AgentErrored { id, error_message } => {
             handle_agent_errored(ctx, id, error_message)
@@ -530,6 +549,9 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
         SseEvent::IntegrationUpdated { id, agent_id, .. } => {
             handle_integration_updated(ctx, id, agent_id)
         }
+        SseEvent::IntegrationDetached { id, agent_id } => {
+            handle_integration_detached(ctx, id, agent_id)
+        }
         SseEvent::IntegrationDeleted { id, agent_id, .. } => {
             handle_integration_deleted(ctx, id, agent_id)
         }
@@ -558,7 +580,11 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
         }
         SseEvent::ModelContextUpdated { .. } => handle_model_context_updated(ctx),
         SseEvent::WebSearchUpdated { .. } => handle_web_search_updated(ctx),
-        SseEvent::SkillAttached { .. } | SseEvent::SkillDetached { .. } => bump_skill_loadout(ctx),
+        SseEvent::SkillCreated { .. }
+        | SseEvent::SkillUpdated { .. }
+        | SseEvent::SkillDeleted { .. }
+        | SseEvent::SkillAttached { .. }
+        | SseEvent::SkillDetached { .. } => bump_skill_loadout(ctx),
     }
 }
 /// Loadouts live behind a `use_resource` in the LOADOUT tab; bumping the
@@ -623,6 +649,32 @@ fn update_timestamp(conn: &mut Signal<ConnectionState>) {
 #[cfg(test)]
 mod tests {
     use super::EVENT_NAMES;
+
+    #[test]
+    fn committed_configuration_and_all_skill_mutations_are_subscribed() {
+        for name in [
+            "agent.updated",
+            "skill.created",
+            "skill.updated",
+            "skill.deleted",
+            "skill.attached",
+            "skill.detached",
+        ] {
+            assert!(EVENT_NAMES.contains(&name), "{name} is not subscribed");
+        }
+    }
+
+    #[test]
+    fn every_integration_membership_event_is_subscribed() {
+        for name in [
+            "integration.created",
+            "integration.updated",
+            "integration.detached",
+            "integration.deleted",
+        ] {
+            assert!(EVENT_NAMES.contains(&name), "{name} is not subscribed");
+        }
+    }
 
     #[test]
     fn every_compaction_event_is_subscribed() {

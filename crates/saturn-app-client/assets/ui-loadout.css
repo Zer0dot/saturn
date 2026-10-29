@@ -61,3 +61,7 @@
 }
 
 .saturn-ui .loadout-panel.loadout-embedded { height: auto; overflow: visible; padding: 0; scrollbar-gutter: auto; }
+
+.saturn-ui .loadout-name-field { display: flex; align-items: center; gap: 8px; }
+.saturn-ui .loadout-name-field > .loadout-field { flex: 1; min-width: 0; }
+.saturn-ui .loadout-name-field > .ui-button { flex: none; align-self: flex-end; margin-bottom: 14px; }

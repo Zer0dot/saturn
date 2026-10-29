@@ -10,6 +10,7 @@ pub(super) fn TextField(
     #[props(default)] multiline: bool,
     #[props(default = "text".into())] input_type: String,
     on_input: EventHandler<String>,
+    #[props(default)] on_confirm: Option<EventHandler<()>>,
 ) -> Element {
     rsx! {
         div { class: "loadout-field",
@@ -23,6 +24,15 @@ pub(super) fn TextField(
                 input {
                     id: id.clone(), class: "loadout-input", r#type: input_type, value, disabled,
                     oninput: move |e| on_input.call(e.value()),
+                    onkeydown: move |event: KeyboardEvent| {
+                        if !disabled && confirm_key(&event.key(), event.is_composing(), event.is_auto_repeating()) {
+                            if let Some(confirm) = on_confirm {
+                                event.prevent_default();
+                                event.stop_propagation();
+                                confirm.call(());
+                            }
+                        }
+                    },
                 }
             }
         }
@@ -60,4 +70,22 @@ pub(super) fn choices(values: &[(&str, &str)]) -> Vec<Choice> {
             label: (*label).into(),
         })
         .collect()
+}
+
+fn confirm_key(key: &Key, composing: bool, repeating: bool) -> bool {
+    *key == Key::Enter && !composing && !repeating
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn intentional_enter_ignores_composition_repeats_and_other_keys() {
+        assert!(confirm_key(&Key::Enter, false, false));
+        assert!(!confirm_key(&Key::Enter, true, false));
+        assert!(!confirm_key(&Key::Enter, false, true));
+        assert!(!confirm_key(&Key::Escape, false, false));
+        assert!(!confirm_key(&Key::Character("a".into()), false, false));
+    }
 }

@@ -20,6 +20,21 @@ pub(super) fn handle_integration_updated(ctx: SseSignals, id: String, agent_id: 
     s.invalidate_agent(&agent_id);
 }
 
+pub(super) fn handle_integration_detached(ctx: SseSignals, id: String, agent_id: String) {
+    let SseSignals {
+        mut integrations, ..
+    } = ctx;
+    apply_integration_detached(&mut integrations.write(), &id, &agent_id);
+}
+
+fn apply_integration_detached(state: &mut IntegrationsState, id: &str, agent_id: &str) {
+    if let Some(list) = state.summaries.get_mut(agent_id) {
+        list.retain(|summary| summary.id != id);
+    }
+    // Detachment changes one membership, not the shared definition.
+    state.invalidate_agent(agent_id);
+}
+
 pub(super) fn handle_integration_deleted(ctx: SseSignals, id: String, agent_id: String) {
     let SseSignals {
         mut integrations, ..
@@ -251,6 +266,82 @@ pub(super) fn handle_models_updated(ctx: SseSignals) {
         }
     });
     refetch_model_context(model_context);
+}
+
+#[cfg(test)]
+mod integration_detached_tests {
+    use super::*;
+
+    fn summary(id: &str) -> IntegrationSummary {
+        IntegrationSummary {
+            id: id.to_string(),
+            agent_id: "creator".to_string(),
+            kind: IntegrationKind::Webhook,
+            name: id.to_string(),
+            scope: IntegrationScope::Shared,
+            created_by: None,
+            created_by_agent: Some("creator".to_string()),
+            created_at: 0,
+            status: "ready".to_string(),
+        }
+    }
+
+    #[test]
+    fn detach_only_removes_the_target_membership_and_invalidates_that_agent() {
+        let mut state = IntegrationsState::default();
+        state.put_summaries(
+            "target".to_string(),
+            vec![summary("shared"), summary("keep")],
+        );
+        state.put_summaries("other".to_string(), vec![summary("shared")]);
+        state.put_detail(Integration {
+            id: "shared".to_string(),
+            agent_id: "creator".to_string(),
+            kind: IntegrationKind::Webhook,
+            name: "shared".to_string(),
+            scope: IntegrationScope::Shared,
+            created_by: None,
+            created_by_agent: Some("creator".to_string()),
+            created_at: 0,
+            config: IntegrationConfig::Webhook(WebhookConfig {
+                context_prefix: None,
+                url: "https://example.invalid/webhook".to_string(),
+                last_received_at: None,
+            }),
+            next_fire_at: None,
+            last_fire_at: None,
+        });
+        state.invalidations.insert("target".to_string(), 4);
+        state.invalidations.insert("other".to_string(), 9);
+        let before = state.clone();
+
+        apply_integration_detached(&mut state, "shared", "target");
+
+        assert_eq!(state.summaries["target"], vec![summary("keep")]);
+        assert_eq!(state.summaries["other"], before.summaries["other"]);
+        assert_eq!(
+            state.details, before.details,
+            "shared definition is retained"
+        );
+        let mut expected_invalidations = before.invalidations;
+        expected_invalidations.insert("target".to_string(), 5);
+        assert_eq!(state.invalidations, expected_invalidations);
+    }
+
+    #[test]
+    fn detach_before_a_summary_load_still_invalidates_without_seeding_a_cache() {
+        let mut state = IntegrationsState::default();
+        state.put_summaries("other".to_string(), vec![summary("shared")]);
+        let before = state.clone();
+
+        apply_integration_detached(&mut state, "shared", "not-loaded");
+        apply_integration_detached(&mut state, "shared", "not-loaded");
+
+        assert_eq!(state.summaries, before.summaries);
+        assert_eq!(state.details, before.details);
+        assert_eq!(state.invalidations.len(), 1);
+        assert_eq!(state.invalidations["not-loaded"], 2);
+    }
 }
 
 #[cfg(test)]

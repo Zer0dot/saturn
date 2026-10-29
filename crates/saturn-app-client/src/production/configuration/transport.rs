@@ -381,13 +381,10 @@ impl Context {
             match config {
                 Ok(response) => {
                     let values = AgentValues::from_response(node.title, response);
-                    if draft.dirty() && draft.baseline != values {
+                    if draft.values.observe_remote(&mut draft.baseline, values) {
                         draft.notice = Some("Agent configuration changed elsewhere. Draft kept; reset before applying.".into());
                         draft.state = EditorState::Conflict;
-                        draft.baseline = values;
                     } else if !draft.dirty() {
-                        draft.baseline = values.clone();
-                        draft.values = values;
                         draft.state = EditorState::Ready;
                     }
                     draft.hydrated = true;
@@ -660,7 +657,7 @@ impl Context {
             return;
         }
         match intent {
-            LoadoutIntent::ApplyInstructions => self.save_agent(id, true),
+            LoadoutIntent::ApplyInstructions => self.save_agent(id, SavePart::Instructions),
             LoadoutIntent::ResetInstructions => {
                 let mut state = self.state.write();
                 if let Some(draft) = state.agents.get_mut(&id) {
@@ -743,7 +740,7 @@ impl Context {
         }
     }
 
-    pub fn save_agent(mut self, id: String, instructions_only: bool) {
+    pub fn save_agent(mut self, id: String, part: SavePart) {
         if !self.session_ready() {
             return;
         }
@@ -756,11 +753,6 @@ impl Context {
         {
             return;
         }
-        let part = if instructions_only {
-            SavePart::Instructions
-        } else {
-            SavePart::Configuration
-        };
         let (baseline, patch, ticket) = {
             let mut state = self.state.write();
             let Some(draft) = state.agents.get(&id) else {
@@ -860,10 +852,15 @@ impl Context {
                 match result {
                     Ok(response) => {
                         let fresh = AgentValues::from_response(baseline.name.clone(), response);
+                        let conflict = draft.values.pending_conflict(&baseline, &fresh, part);
                         draft.values.reconcile(&baseline, &fresh, part);
                         draft.baseline = fresh.clone();
-                        draft.state = EditorState::Saved;
-                        draft.notice = None;
+                        draft.state = if conflict {
+                            EditorState::Conflict
+                        } else {
+                            EditorState::Saved
+                        };
+                        draft.notice = conflict.then(|| "Other configuration changed elsewhere. Unapplied draft kept; reset before applying.".into());
                         if let Some(node) = self.graph.write().nodes.get_mut(&id) {
                             node.title = fresh.name;
                             node.prompt_addendum = Some(fresh.instructions);

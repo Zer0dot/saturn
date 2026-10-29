@@ -38,6 +38,7 @@ def main():
     token = secrets.token_hex(32)
     container = 'saturn-ui-regression-' + uuid.uuid4().hex[:12]
     result = 1
+    provider_request_log = '/tmp/ui-runtime-provider-requests.jsonl'
     secrets_to_redact = [token]
     try:
         docker('pull', IMAGE)
@@ -93,7 +94,9 @@ def main():
             identity['review_static_artifact'] = receipt
         (output / 'identity.json').write_text(json.dumps(identity, indent=2) + '\n')
         docker('start', container)
-        docker('exec', '-d', container, '/usr/bin/python3', '/app/ui-runtime-provider.py', '--port', '18765')
+        docker('exec', container, 'touch', provider_request_log)
+        docker('exec', '-d', container, '/usr/bin/python3', '/app/ui-runtime-provider.py',
+               '--port', '18765', '--request-log', provider_request_log)
         bindings = json.loads(docker('inspect', '--format', '{{json .NetworkSettings.Ports}}', container))
         port = bindings['8080/tcp'][0]['HostPort']
         url = 'http://127.0.0.1:' + port
@@ -122,14 +125,20 @@ def main():
         # Health implies migrations completed; seed only the fresh managed disposable DB.
         docker('cp', ROOT / 'scripts/seed-ui-configuration-fixtures.py', container + ':/app/ui-configuration-fixtures.py')
         fixture_receipt = docker('exec', container, '/usr/bin/python3', '/app/ui-configuration-fixtures.py',
-                                 '--disposable-ui-fixture', '/data/state/saturn.db')
+                                 '--disposable-ui-fixture', '--skills-root', '/data/skills', '/data/state/saturn.db')
         (output / 'configuration-seed.json').write_text(fixture_receipt + '\n')
         child_env = os.environ.copy()
         child_env.update({'UI_RUNTIME_URL': url, 'UI_RUNTIME_EVIDENCE': str(output),
-                          'UI_RUNTIME_OPERATOR_TOKEN': token})
+                          'UI_RUNTIME_OPERATOR_TOKEN': token,
+                          'UI_RUNTIME_PROVIDER_REQUEST_LOG': provider_request_log,
+                          'UI_RUNTIME_PROVIDER_CONTAINER': container})
         result = subprocess.run(['node', str(ROOT / 'scripts/ui-production-runtime-smoke.cjs')],
                                 cwd=ROOT, env=child_env, timeout=1200).returncode
     finally:
+        # Only accepted synthetic fixture requests are logged; never point this runner at private state.
+        captured = subprocess.run(['docker','exec',container,'cat',provider_request_log], text=True, capture_output=True)
+        if captured.returncode == 0:
+            (output / 'provider-requests.jsonl').write_text(captured.stdout)
         logs = subprocess.run(['docker', 'logs', container], text=True, capture_output=True)
         text = (logs.stdout + logs.stderr)[-50000:]
         for secret in secrets_to_redact:

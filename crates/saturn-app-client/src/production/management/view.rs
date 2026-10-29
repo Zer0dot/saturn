@@ -1,6 +1,7 @@
 use super::*;
 use crate::models::AgentStatus;
-use saturn_app_client::ui::{ActionButton, ButtonTone, DialogFrame};
+use saturn_app_client::surfaces::shell::DelayedConfirmButton;
+use saturn_app_client::ui::ActionButton;
 
 #[component]
 pub(super) fn ManagementBody(mut controller: Controller) -> Element {
@@ -68,6 +69,11 @@ pub(super) fn ManagementBody(mut controller: Controller) -> Element {
         });
         rows
     };
+    let confirmation_scope = state
+        .session
+        .as_ref()
+        .map(|s| format!("{}:{}", s.user_id, s.epoch))
+        .unwrap_or_default();
     let selected = state.selected.clone();
     let loading = state.loading;
     let error = state.error.clone();
@@ -87,10 +93,11 @@ pub(super) fn ManagementBody(mut controller: Controller) -> Element {
                 p {class:"ui-secondary","Selection is local. Each bulk request runs independently and reports partial failures. Restoring never recovers old workspace files."}
                 div {class:"ui-actions",
                     ActionButton {label:"Refresh agents",disabled:pending || loading,onclick:move |_|controller.load()}
-                    ActionButton {label:"Stop all agents",disabled:pending,onclick:move |_|controller.request(ManagementIntent::StopAll)}
-                    ActionButton {label:"Clear all pending inboxes",disabled:pending,tone:ButtonTone::Danger,onclick:move |_|controller.request(ManagementIntent::ClearPending)}
-                    ActionButton {label:"Terminate selected",disabled:pending || selected_live.is_empty(),tone:ButtonTone::Danger,onclick:move |_|controller.request(ManagementIntent::Terminate(selected_live.clone()))}
-                    ActionButton {label:"Restore selected",disabled:pending || selected_dead.is_empty(),onclick:move |_|controller.request(ManagementIntent::Restore(selected_dead.clone()))}
+                    ActionButton {label:"Retry failed agents",disabled:pending || !controller.graph.read().nodes.values().any(|node|controller.capable(Action::RetryFailed,&node.id)),onclick:move |_|controller.request_confirmed(ManagementIntent::RetryFailed)}
+                    DelayedConfirmButton {identity:format!("{confirmation_scope}:stop-all"),label:"Stop all agents",disabled:pending,on_confirm:move |_|controller.request_confirmed(ManagementIntent::StopAll),description:"Stop current work and fail outbound callbacks. Queued inboxes remain."}
+                    DelayedConfirmButton {identity:format!("{confirmation_scope}:clear-pending"),label:"Clear all pending inboxes",disabled:pending,on_confirm:move |_|controller.request_confirmed(ManagementIntent::ClearPending),description:"Drain pending messages and fail related callbacks; history is retained."}
+                    DelayedConfirmButton {identity:format!("{confirmation_scope}:terminate:{selected_live:?}"),label:"Terminate selected",disabled:pending || selected_live.is_empty(),on_confirm:move |_|controller.request_confirmed(ManagementIntent::Terminate(selected_live.clone())),description:"Stop work, drain callbacks and remove workspaces. History is retained."}
+                    DelayedConfirmButton {identity:format!("{confirmation_scope}:restore:{selected_dead:?}"),label:"Restore selected",disabled:pending || selected_dead.is_empty(),on_confirm:move |_|controller.request_confirmed(ManagementIntent::Restore(selected_dead.clone())),description:"Restore retained identities and history with empty workspaces."}
                 }
                 if loading {p {role:"status","Loading terminated agents…"}}
                 if let Some(error)=error {p {class:"ui-error",role:"alert","{error}"}}
@@ -107,50 +114,46 @@ pub(super) fn ManagementBody(mut controller: Controller) -> Element {
                             }
                             span {class:"ui-secondary",if terminated {"Terminated"}else{"Live"}}
                             if terminated {
-                                ActionButton {label:"Restore",disabled:pending,onclick:{let id=id.clone();move |_|controller.request(ManagementIntent::Restore(vec![id.clone()]))}}
+                                DelayedConfirmButton {identity:format!("{confirmation_scope}:restore:{id}"),label:"Restore",disabled:pending,on_confirm:{let id=id.clone();move |_|controller.request_confirmed(ManagementIntent::Restore(vec![id.clone()]))},description:"Restore history with an empty workspace."}
                             }else{
                                 ActionButton {label:"Edit avatar",disabled:pending,onclick:{let id=id.clone();move |_|controller.request(ManagementIntent::EditAvatar(id.clone()))}}
-                                ActionButton {label:"Terminate",disabled:pending,tone:ButtonTone::Danger,onclick:{let id=id.clone();move |_|controller.request(ManagementIntent::Terminate(vec![id.clone()]))}}
+                                DelayedConfirmButton {identity:format!("{confirmation_scope}:terminate:{id}"),label:"Terminate",disabled:pending,on_confirm:{let id=id.clone();move |_|controller.request_confirmed(ManagementIntent::Terminate(vec![id.clone()]))},description:"Stop work, drain callbacks and remove workspace. History is retained."}
                             }
                         }
                     }
                 }
+                ManagementDialogs { controller, embedded: true }
             }
     }
 }
 
 #[component]
-pub(super) fn ManagementDialogs(mut controller: Controller) -> Element {
+pub(super) fn ManagementDialogs(
+    mut controller: Controller,
+    #[props(default)] embedded: bool,
+) -> Element {
+    if !embedded
+        && controller.input.read().active
+            == Some(saturn_app_client::surfaces::settings::Category::Agents)
+    {
+        return rsx! {};
+    }
     let state = controller.state.read();
     let pending = state.pending.is_some() || state.avatar_pending;
-    let confirmation = state.confirmation.clone();
     let results = state.results.clone();
     drop(state);
     rsx! {
-        if let Some(plan)=confirmation {
-            DialogFrame {id:"production-management-confirm",title:match plan.action{Action::Terminate=>"Terminate agents?",Action::Restore=>"Restore agents?",Action::StopAll=>"Stop all agents?",Action::ClearPending=>"Clear all pending inboxes?"},class:"loadout-dialog",on_close:move |_|controller.state.write().confirmation=None,
-                p {match plan.action {
-                    Action::Terminate=>"Termination stops work, drains queued inbox/callbacks and removes the agent workspace. History is retained; later restore starts with an empty workspace.",
-                    Action::Restore=>"Restore persistent agents with their retained history and an EMPTY workspace. Name collisions and the live-agent cap can prevent individual restores.",
-                    Action::StopAll=>"Stop every live agent's current turn and fail its pending outbound callbacks. Agents and their queued inboxes remain; dispatcher is not paused.",
-                    Action::ClearPending=>"Drain all pending inbox messages and fail related callbacks. This is not history deletion and does not pause the dispatcher.",
-                }}
-                if !plan.targets.is_empty(){p {"Targets: {plan.targets.join(\", \")}"}}
-                div {class:"ui-actions",
-                    ActionButton {label:"Cancel",onclick:move |_|controller.state.write().confirmation=None}
-                    ActionButton {label:"Confirm operation",tone:ButtonTone::Danger,onclick:move |_|controller.execute()}
-                }
-            }
-        }
         if !results.is_empty() {
-            DialogFrame {id:"production-management-results",title:"Management results",class:"loadout-dialog",on_close:move |_|{if controller.state.peek().pending.is_none(){controller.state.write().results.clear();}},
+            // Non-modal feedback: no acknowledgement/result dialog follows a
+            // successful operation, and partial failures remain inspectable.
+            aside {class:"production-management-feedback", "data-inline": embedded.to_string(),aria_label:"Agent management status",
                 if pending {p {role:"status","Operation in progress…"}}
                 div {class:"production-management-results",role:"status",
                     for (id,result) in results {
                         match result {Ok(message)=>rsx!{p {"{id}: {message}"}},Err(error)=>rsx!{p {class:"ui-error",role:"alert","{id}: {error}"}}}
                     }
                 }
-                ActionButton {label:"Close results",disabled:pending,onclick:move |_|controller.state.write().results.clear()}
+                ActionButton {label:"Dismiss management status",disabled:pending,onclick:move |_|controller.state.write().results.clear()}
             }
         }
     }

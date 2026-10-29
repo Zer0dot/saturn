@@ -69,6 +69,7 @@ jobs:
       - name: Test browser fixture protocols
         run: |
           python3 scripts/test-ui-runtime-provider.py
+          python3 scripts/test-ui-configuration-fixtures.py
           node --test scripts/ui-observe-response.test.cjs scripts/ui-held-response.test.cjs scripts/ui-cleanup-agents.test.cjs scripts/ui-production-dogfood-runtime.test.cjs
       - name: Build the actual open-auth production client
         working-directory: crates/saturn-app-client
@@ -98,7 +99,26 @@ jobs:
           retention-days: 7
       - name: Build the exact-head open-auth runtime
         working-directory: saturn
-        run: cargo build --bin saturn --no-default-features
+        run: |
+          cargo build --bin saturn --no-default-features
+          mkdir -p "$RUNNER_TEMP/ui-runtime-evidence"
+          python3 - <<'PY'
+          import hashlib, json, os, subprocess
+          from pathlib import Path
+          with Path('target/debug/saturn').open('rb') as binary:
+              digest = hashlib.file_digest(binary, 'sha256').hexdigest()
+          receipt = {
+              'source_head': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
+              'runtime_binary_sha256': digest,
+              'run_id': os.environ['GITHUB_RUN_ID'],
+              'run_attempt': os.environ['GITHUB_RUN_ATTEMPT'],
+              'build_command': 'cargo build --bin saturn --no-default-features',
+              'rustc_version_verbose': subprocess.check_output(['rustc', '--version', '--verbose'], text=True).strip(),
+              'cargo_version': subprocess.check_output(['cargo', '--version'], text=True).strip(),
+              'working_directory': 'saturn',
+          }
+          Path(os.environ['RUNNER_TEMP'], 'ui-runtime-evidence', 'runtime-build-receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
+          PY
       - name: Prepare disposable isolation prerequisites
         run: |
           sudo modprobe tun

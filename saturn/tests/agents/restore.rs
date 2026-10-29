@@ -2,8 +2,7 @@
 //!
 //! Restore flips `terminated` → `idle`, keeps id + history, re-admits to the
 //! dispatcher. Ephemeral forks are never revivable, non-terminated agents can't
-//! restore, and a name now held by a live agent blocks the flip (active-title
-//! unique index).
+//! restore, and a name now held by a live agent receives a free numbered suffix.
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
@@ -181,25 +180,129 @@ async fn restore_rejects_ephemeral_fork() {
 }
 
 #[tokio::test]
-async fn restore_rejects_name_collision_with_live_agent() {
+async fn restore_renames_collision_without_mixing_replacement_history() {
     let (app, pool, cookie) = crate::common::test_app_authed().await;
-    let dead = crate::common::create_test_agent(&pool, "dupe", None).await;
-    db::force_terminate_agent(&pool, &dead.id).await.unwrap();
-    crate::common::create_test_agent(&pool, "dupe", None).await;
+    let dead = crate::common::create_test_agent(&pool, "bob", None).await;
+    db::append_history_message(
+        &pool,
+        &dead.id,
+        &ChatMessage::user("old history"),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let response = app
+        .clone()
+        .oneshot(crate::common::req(
+            Method::POST,
+            &format!("/api/v1/agents/{}/terminate", dead.id),
+            &cookie,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = app
+        .clone()
+        .oneshot(crate::common::json_req(
+            Method::POST,
+            "/api/v1/agents",
+            &cookie,
+            &serde_json::json!({"title":"bob"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let replacement = crate::common::body_json(response).await;
+    let replacement_id = replacement["id"].as_str().unwrap();
+    assert_ne!(replacement_id, dead.id);
+    db::append_history_message(
+        &pool,
+        replacement_id,
+        &ChatMessage::user("new history"),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
 
-    let resp = app
+    let response = app
         .clone()
         .oneshot(restore_req(&dead.id, &cookie))
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::CONFLICT);
-    let body: serde_json::Value =
-        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(body["code"], "name_collision");
+    assert_eq!(response.status(), StatusCode::OK);
+    let restored = db::get_agent(&pool, &dead.id).await.unwrap().unwrap();
+    assert_eq!(restored.title, "bob (1)");
+    assert_eq!(restored.status, AgentStatus::Idle);
+    assert_eq!(
+        db::get_agent(&pool, replacement_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .title,
+        "bob"
+    );
+    let old = db::get_history_entries(&pool, &dead.id, 100, 0, HistoryOrder::Asc)
+        .await
+        .unwrap();
+    let new = db::get_history_entries(&pool, replacement_id, 100, 0, HistoryOrder::Asc)
+        .await
+        .unwrap();
+    assert_eq!(old.len(), 1);
+    assert_eq!(new.len(), 1);
+    assert!(serde_json::to_string(&old).unwrap().contains("old history"));
+    assert!(!serde_json::to_string(&old).unwrap().contains("new history"));
+    assert!(serde_json::to_string(&new).unwrap().contains("new history"));
+    assert!(!serde_json::to_string(&new).unwrap().contains("old history"));
+}
 
-    // The dead agent is left terminated — a failed restore must not flip it.
-    let row = db::get_agent(&pool, &dead.id).await.unwrap().unwrap();
-    assert_eq!(row.status, AgentStatus::Terminated);
+#[tokio::test]
+async fn restore_skips_occupied_numbered_suffix_and_emits_committed_title() {
+    let (app, pool, events) = crate::common::test_app_with_events().await;
+    let cookie = crate::common::make_test_cookie(&app, "operator")
+        .await
+        .unwrap();
+    let dead = crate::common::create_test_agent(&pool, "bob", None).await;
+    db::force_terminate_agent(&pool, &dead.id).await.unwrap();
+    let replacement = crate::common::create_test_agent(&pool, "Bob", None).await;
+    let suffix = crate::common::create_test_agent(&pool, "BOB (1)", None).await;
+    let mut receiver = events.subscribe();
+    let response = app
+        .clone()
+        .oneshot(restore_req(&dead.id, &cookie))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        db::get_agent(&pool, &dead.id).await.unwrap().unwrap().title,
+        "bob (2)"
+    );
+    assert_eq!(
+        db::get_agent(&pool, &replacement.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .title,
+        "Bob"
+    );
+    assert_eq!(
+        db::get_agent(&pool, &suffix.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .title,
+        "BOB (1)"
+    );
+    let mut restored = false;
+    while let Ok(event) = receiver.try_recv() {
+        if let SystemEvent::AgentRestored { id, title, .. } = event {
+            assert_eq!(id, dead.id);
+            assert_eq!(title, "bob (2)");
+            restored = true;
+        }
+    }
+    assert!(restored);
 }
 
 #[tokio::test]

@@ -492,6 +492,23 @@ pub(super) fn handle_agent_terminated(ctx: SseSignals, id: String, reason: Optio
         .retain(|_, ask| ask.asker_id != id && ask.target_id != id);
 }
 
+/// Apply committed metadata, then invalidate the authenticated configuration read.
+pub(super) fn handle_agent_updated(ctx: SseSignals, id: String, title: String) {
+    let mut graph = ctx.graph;
+    {
+        let mut current = graph.write();
+        let Some(node) = current.nodes.get_mut(&id) else {
+            return;
+        };
+        node.title = title;
+    }
+    let current = graph.peek();
+    let mut revisions = super::AGENT_CONFIGURATION_REVISIONS.write();
+    revisions.retain(|id, _| current.nodes.contains_key(id));
+    let revision = revisions.entry(id).or_default();
+    *revision = revision.wrapping_add(1);
+}
+
 pub(super) fn handle_status_changed(ctx: SseSignals, id: String, status: String) {
     let SseSignals {
         mut graph,

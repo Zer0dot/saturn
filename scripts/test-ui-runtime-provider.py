@@ -10,6 +10,87 @@ spec.loader.exec_module(provider)
 
 
 class ToolWireTest(unittest.TestCase):
+    def test_management_recovery_counters_are_isolated_per_explicit_case(self):
+        attempts = {}
+        for name in ['first', 'second']:
+            marker = f'next16 management failed:{name}.'
+            self.assertTrue(provider.management_retry_rejected(marker, attempts))
+        for name in ['first', 'second']:
+            marker = f'next16 management failed:{name}.'
+            self.assertFalse(provider.management_retry_rejected(marker, attempts))
+            messages = [{'role':'user', 'content':marker}, {'role':'system','content':'fatal'},
+                        {'role':'user','content':'[The previous turn ended without a reply. Continue where you left off, or wrap up.]'}]
+            self.assertEqual(provider.management_retry_continuation_body(messages), marker)
+        for _ in range(2):
+            self.assertTrue(provider.management_retry_rejected('next16 management failed', attempts))
+        self.assertFalse(provider.management_retry_rejected('next16 management healthy', attempts))
+
+    def test_management_browser_marker_aliases_recover_without_changing_counters(self):
+        attempts = {}
+        for marker in ['UI lifecycle next16 management failed:alias.',
+                       'UI lifecycle next16 management failed:another.']:
+            self.assertTrue(provider.management_retry_rejected(marker, attempts))
+            self.assertFalse(provider.management_retry_rejected(marker, attempts))
+            messages = [{'role':'user', 'content':marker}, {'role':'system','content':'fatal'},
+                        {'role':'user','content':'[The previous turn ended without a reply. Continue where you left off, or wrap up.]'}]
+            self.assertEqual(provider.management_retry_continuation_body(messages), marker)
+        self.assertTrue(provider.management_retry_rejected('UI lifecycle next16 management failed.', attempts))
+        self.assertEqual(provider.management_marker('UI lifecycle next16 management running.'), 'next16 management running')
+        self.assertTrue(provider.management_reconnect_rejected('UI lifecycle next16 management reconnecting.', attempts))
+        self.assertFalse(provider.management_reconnect_rejected('UI lifecycle next16 management reconnecting.', attempts))
+
+    def test_management_fatal_and_recovery_reach_provider_wire_and_request_receipt(self):
+        import http.client
+        import json
+        import tempfile
+        import threading
+        server = provider.ThreadingHTTPServer(('127.0.0.1', 0), provider.Provider)
+        with tempfile.TemporaryDirectory() as directory:
+            server.request_log = str(Path(directory) / 'synthetic-requests.jsonl')
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with provider.DAILY_RETRY_LOCK:
+                    provider.MANAGEMENT_RETRY_ATTEMPTS.clear()
+                def request(marker, system='UI314-REWRITTEN-BODY'):
+                    connection = http.client.HTTPConnection(*server.server_address, timeout=5)
+                    try:
+                        connection.request('POST', '/v1/chat/completions', json.dumps({'model':'mock', 'stream':False,
+                            'messages':[{'role':'system','content':system}, {'role':'user','content':marker}]}), {'Content-Type':'application/json'})
+                        response = connection.getresponse()
+                        return response.status, response.read().decode()
+                    finally:
+                        connection.close()
+                for marker in ['next16 management failed:first.', 'next16 management failed:second.']:
+                    self.assertEqual(request(marker)[0], 401)
+                    status, body = request(marker)
+                    self.assertEqual(status, 200)
+                    self.assertIn('next16 management recovered', body)
+                self.assertEqual(request('next16 management healthy')[0], 200)
+                self.assertEqual(request('UI lifecycle next16 management failed:browser.')[0], 401)
+                self.assertEqual(request('UI lifecycle next16 management failed:browser.')[0], 200)
+                self.assertEqual(request('UI lifecycle next16 management reconnecting.')[0], 503)
+                from unittest.mock import patch
+                with patch.object(provider.time, 'sleep') as delay:
+                    self.assertEqual(request('UI lifecycle next16 management reconnecting.')[0], 200)
+                    self.assertEqual(request('UI lifecycle next16 management running.')[0], 200)
+                    self.assertEqual([call.args for call in delay.call_args_list], [(25,), (25,)])
+                seed = ('[SKILL EXECUTION: ui-next16-generated]\n--- PROCEDURE ---\n'
+                        'UI314-REWRITTEN-BODY. Human rewrite of the full skill body.\nSecond line survives.')
+                self.assertEqual(request('Execute the skill now.', system=seed)[0], 200)
+                self.assertEqual(request('Ordinary non-fixture request.')[0], 400)
+                rows = [json.loads(line) for line in Path(server.request_log).read_text().splitlines()]
+                self.assertEqual(len(rows), 11)
+                self.assertTrue(all(row['request']['messages'][0]['content'] == 'UI314-REWRITTEN-BODY' for row in rows[:-1]))
+                self.assertEqual(rows[-1]['marker'], 'UI lifecycle next16 rewritten skill.')
+                self.assertEqual(rows[-1]['request']['messages'][0]['content'], seed)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
+                with provider.DAILY_RETRY_LOCK:
+                    provider.MANAGEMENT_RETRY_ATTEMPTS.clear()
+
     def test_daily_single_and_grouped_tools_keep_call_identity_and_stream_fidelity(self):
         import json
         for marker, expected in [('UI lifecycle daily single tool.', 1), ('UI lifecycle daily grouped tools.', 2)]:

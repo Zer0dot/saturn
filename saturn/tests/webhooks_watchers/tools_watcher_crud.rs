@@ -319,7 +319,7 @@ async fn create_watcher_handle_callback_response_appends_credential_ref() {
     // `watcher:<id>:<env_var>` and append to credential_refs.
     let pool = crate::common::test_pool().await;
     let alice = crate::common::create_test_agent(&pool, "alice", None).await;
-    let user = saturn::db::create_user(&pool, "alice").await.unwrap();
+    let user = saturn::db::create_user(&pool, "alice-user").await.unwrap();
     let watcher_id = seed_watcher(&pool, &alice.id, &alice, "tg", "echo $TG_TOKEN", 0).await;
 
     let cred_key = crate::common::test_credential_key();

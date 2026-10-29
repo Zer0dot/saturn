@@ -74,7 +74,7 @@ pub fn validate_agent_title(title: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// True iff an active non-fork agent already holds this exact title. The
+/// True iff an active non-fork agent already holds this title (ASCII case-insensitive). The
 /// single source for the agent-title uniqueness invariant (partial unique
 /// index is the race-safe backstop); callers layer their own error messages.
 pub(super) async fn active_agent_title_taken(
@@ -83,7 +83,7 @@ pub(super) async fn active_agent_title_taken(
 ) -> Result<bool, sqlx::Error> {
     let existing: Option<(String,)> = sqlx::query_as(
         "SELECT id FROM agents
-         WHERE title = ? AND status != 'terminated' AND ephemeral_parent_id IS NULL
+         WHERE title = ? COLLATE NOCASE AND status != 'terminated' AND ephemeral_parent_id IS NULL
          LIMIT 1",
     )
     .bind(name)
@@ -96,15 +96,30 @@ pub(super) async fn active_agent_title_taken(
 /// users), giving a descriptive error before the SQL constraint fires. Not
 /// itself race-safe — the DB's unique index/constraint is the backstop.
 pub async fn check_agent_name_available(pool: &SqlitePool, name: &str) -> Result<(), String> {
+    check_agent_name_available_except(pool, name, None).await
+}
+
+pub async fn check_agent_name_available_except(
+    pool: &SqlitePool,
+    name: &str,
+    exclude_id: Option<&str>,
+) -> Result<(), String> {
     // Reserve `system` (case-insensitive): the sentinel system user owns
     // BYOK credentials; an agent shadowing it would confuse senders.
     if name.eq_ignore_ascii_case(SYSTEM_USER_ID) {
         return Err("'system' is a reserved name".to_string());
     }
     // Active non-fork agent collision.
-    let agent_exists = active_agent_title_taken(pool, name)
-        .await
-        .map_err(|e| format!("db error checking agent-name availability: {}", e))?;
+    let agent_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM agents WHERE title = ? COLLATE NOCASE
+         AND status != 'terminated' AND ephemeral_parent_id IS NULL AND (? IS NULL OR id != ?))",
+    )
+    .bind(name)
+    .bind(exclude_id)
+    .bind(exclude_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| format!("db error checking agent-name availability: {}", e))?;
     if agent_exists {
         return Err(format!(
             "an active agent named '{}' already exists; pick a different name",
@@ -113,7 +128,7 @@ pub async fn check_agent_name_available(pool: &SqlitePool, name: &str) -> Result
     }
     // User collision (cross-namespace).
     let user_exists: Option<(String,)> =
-        sqlx::query_as("SELECT id FROM users WHERE display_name = ? LIMIT 1")
+        sqlx::query_as("SELECT id FROM users WHERE display_name = ? COLLATE NOCASE LIMIT 1")
             .bind(name)
             .fetch_optional(pool)
             .await
@@ -138,11 +153,36 @@ pub async fn is_agent_name_available(pool: &SqlitePool, name: &str) -> Result<bo
         return Ok(false);
     }
     let user_exists: Option<(String,)> =
-        sqlx::query_as("SELECT id FROM users WHERE display_name = ? LIMIT 1")
+        sqlx::query_as("SELECT id FROM users WHERE display_name = ? COLLATE NOCASE LIMIT 1")
             .bind(name)
             .fetch_optional(pool)
             .await?;
     Ok(user_exists.is_none())
+}
+
+pub(super) async fn agent_name_available_on(
+    connection: &mut sqlx::SqliteConnection,
+    name: &str,
+    exclude_id: Option<&str>,
+) -> Result<bool, sqlx::Error> {
+    if name.eq_ignore_ascii_case(SYSTEM_USER_ID) {
+        return Ok(false);
+    }
+    sqlx::query_scalar(
+        "SELECT NOT EXISTS(SELECT 1 FROM agents WHERE title = ? COLLATE NOCASE
+         AND status != 'terminated' AND ephemeral_parent_id IS NULL AND (? IS NULL OR id != ?))
+         AND NOT EXISTS(SELECT 1 FROM users WHERE display_name = ? COLLATE NOCASE)",
+    )
+    .bind(name)
+    .bind(exclude_id)
+    .bind(exclude_id)
+    .bind(name)
+    .fetch_one(connection)
+    .await
+}
+
+fn name_collision() -> sqlx::Error {
+    super::users::name_collision("agents.title")
 }
 
 pub async fn create_agent(
@@ -156,6 +196,10 @@ pub async fn create_agent(
     reasoning_effort: Option<&str>,
     auto_terminate_after_callback: bool,
 ) -> Result<Agent, sqlx::Error> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    if !agent_name_available_on(&mut tx, title, None).await? {
+        return Err(name_collision());
+    }
     let id = new_id();
     let ts = now();
 
@@ -174,9 +218,10 @@ pub async fn create_agent(
     .bind(reasoning_effort)
     .bind(ts)
     .bind(auto_terminate_after_callback as i64)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
 
+    tx.commit().await?;
     Ok(Agent {
         id,
         title: title.to_string(),
@@ -379,7 +424,10 @@ pub async fn materialize_persistent_fork(
     };
     let cfg = source.as_ref().unwrap_or(fork);
 
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    if !agent_name_available_on(&mut tx, new_title, None).await? {
+        return Err(name_collision());
+    }
 
     // parent_id = the source agent (lineage), NOT the dead fork.
     sqlx::query(
@@ -523,7 +571,10 @@ pub async fn duplicate_persistent_agent(
     let new_agent_id = new_id();
     let ts = now();
 
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    if !agent_name_available_on(&mut tx, new_title, None).await? {
+        return Err(name_collision());
+    }
 
     // parent_id = the source (lineage). Config binds from the caller's fetched
     // struct — the row written, the 201 body, and the SSE payload must agree
@@ -808,17 +859,40 @@ pub async fn force_terminate_agent(pool: &SqlitePool, id: &str) -> Result<bool, 
 /// Revive a terminated agent: `terminated` → `idle`, clear stale error, bump
 /// `last_activity`, and clear the idle timeout (`idle_timeout_secs = 0`) so a
 /// manual restore sticks — an agent the user resurrected is never auto-reaped
-/// again. Idempotent (false if not terminated). Caller pre-checks shape + name.
+/// again. Collisions receive a free numbered title without changing identity.
 pub async fn restore_agent(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Error> {
-    let result = sqlx::query(
-        "UPDATE agents SET status = 'idle', error_message = NULL, last_activity = ?,
-             idle_timeout_secs = 0
-         WHERE id = ? AND status = 'terminated'",
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let original: Option<String> = sqlx::query_scalar(
+        "SELECT title FROM agents WHERE id = ? AND status = 'terminated' AND ephemeral_parent_id IS NULL",
     )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(original) = original else {
+        return Ok(false);
+    };
+    let mut title = original.clone();
+    let mut suffix = 0u64;
+    while !agent_name_available_on(&mut tx, &title, Some(id)).await? {
+        suffix += 1;
+        let ending = format!(" ({suffix})");
+        let budget = MAX_AGENT_TITLE_LEN.saturating_sub(ending.len());
+        let mut end = original.len().min(budget);
+        while !original.is_char_boundary(end) {
+            end -= 1;
+        }
+        title = format!("{}{}", original[..end].trim_end(), ending);
+    }
+    let result = sqlx::query(
+        "UPDATE agents SET title = ?, status = 'idle', error_message = NULL, last_activity = ?,
+             idle_timeout_secs = 0 WHERE id = ? AND status = 'terminated'",
+    )
+    .bind(title)
     .bind(now())
     .bind(id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(result.rows_affected() > 0)
 }
 
@@ -1166,6 +1240,15 @@ pub async fn update_agent(
         return get_agent(pool, id).await;
     }
 
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    if let Some(title) = fields.title.as_deref() {
+        let persistent: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM agents WHERE id = ? AND status != 'terminated' AND ephemeral_parent_id IS NULL)",
+        ).bind(id).fetch_one(&mut *tx).await?;
+        if persistent && !agent_name_available_on(&mut tx, title, Some(id)).await? {
+            return Err(name_collision());
+        }
+    }
     let sql = format!("UPDATE agents SET {} WHERE id = ?", sets.join(", "));
     let mut query = sqlx::query(&sql);
     if let Some(t) = &fields.title {
@@ -1208,7 +1291,8 @@ pub async fn update_agent(
     }
     query = query.bind(id);
 
-    let result = query.execute(pool).await?;
+    let result = query.execute(&mut *tx).await?;
+    tx.commit().await?;
     if result.rows_affected() == 0 {
         return Ok(None);
     }

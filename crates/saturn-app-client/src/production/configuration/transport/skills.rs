@@ -58,6 +58,15 @@ impl Context {
                     )
                 }
             }
+            let selected = inventory
+                .selected
+                .clone()
+                .filter(|name| inventory.items.iter().any(|item| &item.id == name));
+            inventory.selected = selected.clone();
+            drop(state);
+            if let Some(name) = selected {
+                self.load_skill_detail(name);
+            }
         });
     }
 
@@ -316,6 +325,73 @@ impl Context {
                     );
                 }
             }
+        });
+    }
+
+    pub(in crate::production::configuration) fn refresh_skill_editor(
+        mut self,
+        request: EditorRequest,
+    ) {
+        if !self.session_ready() {
+            return;
+        }
+        let target = Target::Skill(request.item_id.clone());
+        let ticket = {
+            let mut state = self.state.write();
+            if state.life.busy(&target)
+                || state
+                    .editor
+                    .as_ref()
+                    .is_none_or(|editor| editor.request != request || editor.loading)
+            {
+                return;
+            }
+            state.life.begin_read(target)
+        };
+        spawn(async move {
+            if !self.valid(&ticket, false) {
+                return;
+            }
+            let result = api::fetch_skill(&request.item_id).await;
+            let files = if let Ok(skill) = &result {
+                read_support_files(&request.item_id, &skill.files).await
+            } else {
+                Vec::new()
+            };
+            if !self.valid(&ticket, false) {
+                return;
+            }
+            let mut state = self.state.write();
+            let Some(editor) = state
+                .editor
+                .as_mut()
+                .filter(|editor| editor.request == request)
+            else {
+                return;
+            };
+            match result {
+                Ok(skill) => {
+                    let fresh = EditorDraft::Skill(SkillDraft {
+                        body: skill.body,
+                        files,
+                    });
+                    if editor.dirty() && editor.baseline != fresh {
+                        editor.baseline = fresh;
+                        editor.state = EditorState::Conflict;
+                    } else if !editor.dirty() {
+                        editor.baseline = fresh.clone();
+                        editor.draft = fresh;
+                        editor.state = EditorState::Ready;
+                    }
+                }
+                Err(_) => {
+                    editor.state = EditorState::Failed(
+                        "Could not refresh changed skill. Draft kept; close and reopen to retry."
+                            .into(),
+                    )
+                }
+            }
+            state.sync_dirty();
         });
     }
 

@@ -214,3 +214,328 @@ async fn get_agent_by_title_skips_terminated() {
         "terminated agents must NOT be discoverable by title"
     );
 }
+
+#[tokio::test]
+async fn display_name_collisions_ignore_ascii_case_but_preserve_spelling_and_ids() {
+    let pool = crate::common::test_pool().await;
+    let agent = crate::common::create_test_agent(&pool, "Alice", None).await;
+    assert!(db::check_agent_name_available(&pool, "alice")
+        .await
+        .is_err());
+    assert!(!db::is_agent_name_available(&pool, "ALICE").await.unwrap());
+    assert!(db::check_user_name_available(&pool, "alice").await.is_err());
+    assert_eq!(
+        db::get_agent(&pool, &agent.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .title,
+        "Alice"
+    );
+    let user = db::create_or_get_user_by_name(&pool, "Sally")
+        .await
+        .unwrap();
+    assert!(db::check_agent_name_available(&pool, "sally")
+        .await
+        .is_err());
+    assert_eq!(
+        db::get_user(&pool, &user.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .display_name,
+        "Sally"
+    );
+    assert!(db::get_agent(&pool, "alice").await.unwrap().is_none());
+    assert!(db::get_user(&pool, "sally").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn case_only_agent_rename_keeps_original_identity_and_targeting() {
+    use axum::http::{Method, StatusCode};
+    use tower::ServiceExt;
+    let (app, pool, cookie) = crate::common::test_app_authed().await;
+    let agent = crate::common::create_test_agent(&pool, "Alice", None).await;
+    let response = app
+        .clone()
+        .oneshot(crate::common::json_req(
+            Method::PUT,
+            &format!("/api/v1/agents/{}", agent.id),
+            &cookie,
+            &serde_json::json!({"title":"alice"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let fresh = crate::common::body_json(response).await;
+    assert_eq!(fresh["id"], agent.id);
+    assert_eq!(fresh["title"], "alice");
+    let response = app
+        .oneshot(crate::common::get_req("/api/v1/agents/Alice", &cookie))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert!(
+        db::get_agent_by_title(&pool, "Alice")
+            .await
+            .unwrap()
+            .is_none(),
+        "no new case-folded routing fallback"
+    );
+}
+
+#[tokio::test]
+async fn case_distinct_existing_agent_ids_are_not_merged() {
+    let pool = crate::common::test_pool().await;
+    let first = crate::common::create_test_agent(&pool, "Alice", None).await;
+    // Simulate identities created before case-insensitive comparison was added.
+    sqlx::query("INSERT INTO agents (id,title,status,last_activity,created_at) VALUES ('legacy-alice','alice','idle',1,1)")
+        .execute(&pool).await.unwrap();
+    assert_eq!(
+        db::get_agent(&pool, &first.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .title,
+        "Alice"
+    );
+    assert_eq!(
+        db::get_agent(&pool, "legacy-alice")
+            .await
+            .unwrap()
+            .unwrap()
+            .title,
+        "alice"
+    );
+    assert_eq!(
+        db::get_agent_by_title(&pool, "Alice")
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        first.id
+    );
+    assert_eq!(
+        db::get_agent_by_title(&pool, "alice")
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        "legacy-alice"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_case_variant_creations_admit_only_one_new_identity() {
+    let pool = crate::common::test_pool().await;
+    let (first, second) = tokio::join!(
+        db::create_agent(&pool, "Alice", None, None, None, None, None, None, false),
+        db::create_agent(&pool, "alice", None, None, None, None, None, None, false),
+    );
+    assert_ne!(first.is_ok(), second.is_ok());
+    assert_eq!(db::list_agents(&pool, None, false).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn committed_configuration_invalidates_both_subscribers_with_metadata_only() {
+    use axum::http::{Method, StatusCode};
+    use saturn::events::SystemEvent;
+    use tower::ServiceExt;
+    let (app, pool, events) = crate::common::test_app_with_events().await;
+    let cookie = crate::common::make_test_cookie(&app, "operator")
+        .await
+        .unwrap();
+    let agent = crate::common::create_test_agent(&pool, "Before", None).await;
+    let mut first = events.subscribe();
+    let mut second = events.subscribe();
+    for payload in [
+        serde_json::json!({"title":"After"}),
+        serde_json::json!({"system_prompt":"private prompt", "role":"reviewer", "reasoning_effort":"high", "skill_scout_model":"cheap", "skill_scout_reasoning_effort":"low", "idle_timeout_secs":99}),
+        serde_json::json!({"reasoning_effort":null, "skill_scout_model":null, "skill_scout_reasoning_effort":null}),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(crate::common::json_req(
+                Method::PUT,
+                &format!("/api/v1/agents/{}", agent.id),
+                &cookie,
+                &payload,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let committed = crate::common::body_json(response).await;
+        for receiver in [&mut first, &mut second] {
+            let event = loop {
+                let event = receiver.try_recv().expect("committed config event");
+                if matches!(event, SystemEvent::AgentUpdated { .. }) {
+                    break event;
+                }
+            };
+            assert_eq!(event.event_name(), "agent.updated");
+            assert_eq!(
+                serde_json::to_value(event).unwrap(),
+                serde_json::json!({"type":"agent_updated", "id":agent.id, "title":"After"})
+            );
+        }
+        let response = app
+            .clone()
+            .oneshot(crate::common::get_req(
+                &format!("/api/v1/agents/{}", agent.id),
+                &cookie,
+            ))
+            .await
+            .unwrap();
+        let refreshed = crate::common::body_json(response).await;
+        assert_eq!(refreshed, committed);
+    }
+    while first.try_recv().is_ok() {}
+    let response = app
+        .oneshot(crate::common::json_req(
+            Method::PUT,
+            &format!("/api/v1/agents/{}", agent.id),
+            &cookie,
+            &serde_json::json!({"title":"Uncommitted", "reasoning_effort":"not-an-effort"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(first.try_recv().is_err());
+    assert_eq!(
+        db::get_agent(&pool, &agent.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .title,
+        "After"
+    );
+}
+
+#[tokio::test]
+async fn user_name_guards_ignore_case_without_changing_principal_lookup() {
+    let pool = crate::common::test_pool().await;
+    let first = db::create_user(&pool, "Alice").await.unwrap();
+    assert!(db::create_user(&pool, "alice").await.is_err());
+    assert!(db::create_or_get_user_by_name(&pool, "alice")
+        .await
+        .is_err());
+    assert!(db::create_user_with_id(&pool, "new-id", "ALICE")
+        .await
+        .is_err());
+    assert!(db::get_user_by_name(&pool, "alice")
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        db::get_user_by_name(&pool, "Alice")
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        first.id
+    );
+    assert!(db::set_user_display_name(&pool, &first.id, "alice")
+        .await
+        .unwrap());
+    assert_eq!(
+        db::get_user(&pool, &first.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .display_name,
+        "alice"
+    );
+    // Legacy case-distinct accounts remain separate and exact-addressable.
+    sqlx::query("INSERT INTO users (id,display_name,created_at) VALUES ('legacy-user','Alice',1)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        db::get_user_by_name(&pool, "Alice")
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        "legacy-user"
+    );
+    assert_eq!(
+        db::get_user_by_name(&pool, "alice")
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        first.id
+    );
+    assert_eq!(
+        db::create_user_with_id(&pool, &first.id, "ignored name")
+            .await
+            .unwrap()
+            .id,
+        first.id
+    );
+}
+
+#[tokio::test]
+async fn case_variant_user_conflicts_are_http_409_without_identity_aliasing() {
+    use axum::http::{Method, StatusCode};
+    use tower::ServiceExt;
+    let (app, pool) = crate::common::test_app().await;
+    let alice_cookie = crate::common::make_test_cookie(&app, "Alice")
+        .await
+        .unwrap();
+    let other_cookie = crate::common::make_test_cookie(&app, "Other")
+        .await
+        .unwrap();
+    let alice_id = db::get_user_by_name(&pool, "Alice")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let response = app
+        .clone()
+        .oneshot(crate::common::json_req(
+            Method::PUT,
+            "/api/v1/me/display-name",
+            &other_cookie,
+            &serde_json::json!({"display_name":"alice"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let response = app
+        .clone()
+        .oneshot(crate::common::json_req(
+            Method::POST,
+            "/api/v1/login",
+            "",
+            &serde_json::json!({"display_name":"alice", "existing":true}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(db::get_user_by_name(&pool, "alice")
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        db::get_user_by_name(&pool, "Alice")
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        alice_id
+    );
+    let response = app
+        .oneshot(crate::common::json_req(
+            Method::PUT,
+            "/api/v1/me/display-name",
+            &alice_cookie,
+            &serde_json::json!({"display_name":"alice"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let user = crate::common::body_json(response).await;
+    assert_eq!(user["id"], alice_id);
+    assert_eq!(user["display_name"], "alice");
+}

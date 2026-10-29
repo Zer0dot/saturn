@@ -101,7 +101,7 @@ async fn uninstall_teardown_reaps_shared_credential() {
     // Telegram shape: watcher + http share one credential. Tearing down both
     // (what uninstall does) must reap the shared credential — no orphan.
     let pool = test_pool().await;
-    let user = db::create_or_get_user_by_name(&pool, "alice")
+    let user = db::create_or_get_user_by_name(&pool, "alice-user")
         .await
         .unwrap();
     let agent = create_test_agent(&pool, "alice", None).await;
@@ -141,7 +141,7 @@ async fn uninstall_teardown_keeps_credential_referenced_elsewhere() {
     // A third integration still references the credential → teardown of the
     // pair must NOT delete it.
     let pool = test_pool().await;
-    let user = db::create_or_get_user_by_name(&pool, "alice")
+    let user = db::create_or_get_user_by_name(&pool, "alice-user")
         .await
         .unwrap();
     let agent = create_test_agent(&pool, "alice", None).await;

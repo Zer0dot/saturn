@@ -9,8 +9,7 @@ const {withResponse, withResponses, withEvent} = require('./ui-observe-response.
 module.exports.runManagementConfiguration = async ({page, api, check, until, settings, open, category, close, output}) => {
   const precreate = () => page.locator('#production-precreate-dialog');
   const management = () => settings().locator('#settings-agent-management');
-  const confirm = () => page.locator('#production-management-confirm');
-  const results = () => page.locator('#production-management-results');
+  const results = () => page.locator('.production-management-feedback');
   const created = [];
   const avatarHit = async (avatar, buttonName='SAVE') => avatar.getByRole('button',{name:buttonName,exact:true}).evaluate(button=>{
     const rect=button.getBoundingClientRect();
@@ -27,10 +26,63 @@ module.exports.runManagementConfiguration = async ({page, api, check, until, set
     await precreate().waitFor({state:'visible'});
   };
   const row = id => management().locator(`[data-management-agent="${id}"]`);
-  const closeResults = async () => { await results().getByRole('button',{name:'Close results',exact:true}).click(); await results().waitFor({state:'detached'}); };
+  const closeResults = async () => {
+    const dismiss=results().getByRole('button',{name:'Dismiss management status',exact:true});
+    await until(()=>dismiss.isEnabled(),Boolean,'management settled');
+    await dismiss.click();await results().waitFor({state:'detached'});
+  };
   const manage = async () => {
     await open(); await category('Manage agents');
     await management().waitFor({state:'visible'});
+  };
+  const confirmAction = async (label, paths, {cancelFirst=false, held=false}={}) => {
+    const button=management().locator('button.ui-inline-confirm').filter({hasText:label});
+    assert.equal(await button.count(),1,`one inline ${label} control`);
+    const writes=[];
+    const track=request=>{
+      const url=new URL(request.url());
+      if(request.method()==='POST' && url.pathname.startsWith('/api/v1/agents/'))writes.push(url.pathname);
+    };
+    page.on('request',track);
+    try {
+      const arm=async()=>{
+        await button.scrollIntoViewIfNeeded();
+        const box=await button.boundingBox();assert(box,'inline control has a box');
+        const point={x:box.x+box.width/2,y:box.y+box.height/2};
+        assert(await button.evaluate((node,point)=>node.contains(document.elementFromPoint(point.x,point.y)),point),'inline control receives the pointer');
+        const started=Date.now();await page.mouse.click(point.x,point.y);
+        await until(()=>button.getAttribute('data-confirm-armed'),value=>value==='true','first activation arms inline');
+        assert.equal(await button.getAttribute('data-confirm-ready'),'false');
+        assert.equal(await button.getAttribute('aria-label'),'Confirm');
+        assert.equal(await button.getAttribute('aria-disabled'),'true');
+        assert.deepEqual(writes,[],'first activation sends no mutation');
+        await page.mouse.click(point.x,point.y);
+        assert.deepEqual(writes,[],'rapid second activation sends no mutation');
+        return {box,point,started};
+      };
+      if(cancelFirst){
+        await arm();await button.press('Escape');
+        await until(()=>button.getAttribute('data-confirm-armed'),value=>value==='false','Escape cancels inline confirmation');
+        assert.deepEqual(writes,[],'cancel sends no mutation');
+      }
+      const {box,point,started}=await arm();
+      await until(()=>button.getAttribute('data-confirm-ready'),value=>value==='true','inline confirmation waits for its 1000 ms gate');
+      assert(Date.now()-started>=1000,'confirmation cannot become ready before 1000 ms');
+      assert.deepEqual(writes,[],'elapsed time alone sends no mutation');
+      const armedBox=await button.boundingBox();assert(armedBox);
+      for(const key of ['x','y','width','height'])assert(Math.abs(armedBox[key]-box[key])<=2,`inline ${key} is unchanged`);
+      assert(await button.evaluate((node,point)=>node.contains(document.elementFromPoint(point.x,point.y)),point),'same pointer still hits the same action');
+      let responses=[];
+      if(held){
+        await page.mouse.click(point.x,point.y);
+        await until(()=>writes.length,count=>count===paths.length,'held operation dispatched once');
+      }else{
+        responses=await withResponses(page,paths.map(path=>response=>response.request().method()==='POST' && new URL(response.url()).pathname===path),()=>page.mouse.click(point.x,point.y));
+        for(const response of responses)assert(response.ok(),'confirmed management response succeeded');
+      }
+      assert.deepEqual([...writes].sort(),[...paths].sort(),'only the exact confirmed mutations were sent once');
+      return responses;
+    }finally{page.off('request',track);}
   };
   try {
     await check('pre-create optional overrides use sole creator and explicit Create sends no message',async()=>{
@@ -199,8 +251,7 @@ module.exports.runManagementConfiguration = async ({page, api, check, until, set
       await manage();const id=created[1];assert(id);await row(id).getByRole('checkbox').check();
       const delayed=await holdRealResponse(page,'**/api/v1/agents/stop-all',request=>request.method()==='POST');
       try{
-        await management().getByRole('button',{name:'Stop all agents',exact:true}).click();
-        await confirm().getByRole('button',{name:'Confirm operation',exact:true}).click();
+        await confirmAction('Stop all agents',['/api/v1/agents/stop-all'],{held:true});
         await until(delayed.captured,Boolean,'real management response held');
         await category('Files');
         await close();const guard=page.locator('#production-settings-close');await guard.waitFor();
@@ -210,7 +261,6 @@ module.exports.runManagementConfiguration = async ({page, api, check, until, set
         await category('Manage agents');assert(await row(id).getByRole('checkbox').isChecked());
         assert(await management().getByRole('button',{name:'Terminate selected',exact:true}).isDisabled());
         await delayed.release();
-        await until(()=>results().getByRole('button',{name:'Close results',exact:true}).isEnabled(),Boolean,'management settled');
         await closeResults();
         assert(await settings().isVisible());assert(await row(id).getByRole('checkbox').isChecked());
         await row(id).getByRole('checkbox').uncheck();
@@ -219,33 +269,50 @@ module.exports.runManagementConfiguration = async ({page, api, check, until, set
     });
     await check('bulk termination reports each target and restores use retained history with empty-workspace semantics',async()=>{
       await manage();
-      for(const id of created)await row(id).getByRole('checkbox').check();
-      await management().getByRole('button',{name:'Terminate selected',exact:true}).click();
-      await confirm().waitFor();assert((await confirm().innerText()).includes('workspace'));
-      await confirm().getByRole('button',{name:'Confirm operation',exact:true}).click();
-      await until(()=>Promise.all(created.map(id=>api('GET',`agents/${id}`))),rows=>rows.every(row=>row.status==='terminated'),'real bulk termination');
-      await results().getByRole('button',{name:'Close results',exact:true}).waitFor({state:'visible'});await closeResults();
+      const originals=[...created];
+      const historyRows=async id=>api('GET',`agents/${id}/history?limit=100&order=asc`);
+      const histories=await Promise.all(originals.map(historyRows));
+      assert(histories.some(rows=>rows.length>0),'the first-send fixture has retained history');
+      for(const id of originals)await row(id).getByRole('checkbox').check();
+      assert((await management().getByRole('button',{name:'Terminate selected',exact:true}).getAttribute('title')).includes('workspace'));
+      await confirmAction('Terminate selected',originals.map(id=>`/api/v1/agents/${id}/terminate`));
+      await until(()=>Promise.all(originals.map(id=>api('GET',`agents/${id}`))),rows=>rows.every(row=>row.status==='terminated'),'real bulk termination');
+      await until(()=>results().innerText(),text=>originals.every(id=>text.includes(`${id}: Terminated; history retained, workspace removed`)),'each terminated target reports its workspace outcome');
+      for(let i=0;i<originals.length;i++)assert.deepEqual(await historyRows(originals[i]),histories[i],'termination retains canonical history');
+      await closeResults();
       await management().getByRole('button',{name:'Refresh agents',exact:true}).click();
-      for(const id of created)await until(()=>row(id).innerText(),text=>text.includes('Terminated'),'terminated management row');
+      for(const id of originals)await until(()=>row(id).innerText(),text=>text.includes('Terminated'),'terminated management row');
       const collision=await api('POST','agents',{title:'UI configured agent'});created.push(collision.id);
-      for(const id of created.slice(0,2))await row(id).getByRole('checkbox').check();
-      await management().getByRole('button',{name:'Restore selected',exact:true}).click();
-      await confirm().getByRole('button',{name:'Confirm operation',exact:true}).click();
-      await until(()=>results().innerText(),text=>text.includes('live agent now has that name') && text.includes('Restored with an empty workspace'),'per-target partial restore result');
-      assert.equal((await api('GET',`agents/${created[0]}`)).status,'terminated');assert.equal((await api('GET',`agents/${created[1]}`)).status,'idle');
+      const replacementHistory=await historyRows(collision.id);
+      const revived=originals.slice(0,2);
+      for(const id of revived)await row(id).getByRole('checkbox').check();
+      await confirmAction('Restore selected',revived.map(id=>`/api/v1/agents/${id}/restore`));
+      await until(()=>results().innerText(),text=>revived.every(id=>text.includes(`${id}: Restored with an empty workspace`)),'each restored identity reports an empty workspace');
+      const restored=await Promise.all(revived.map(id=>api('GET',`agents/${id}`)));
+      assert(restored.every(agent=>agent.status==='idle'),'both retained identities restore despite the reused title');
+      assert.equal(restored[0].title,'UI configured agent (1)');
+      assert.equal(new Set([...restored.map(agent=>agent.title),collision.title]).size,3,'restored and replacement names stay distinct');
+      for(let i=0;i<revived.length;i++)assert.deepEqual(await historyRows(revived[i]),histories[i],'restoration preserves each identity history');
+      const replacement=await api('GET',`agents/${collision.id}`);
+      assert.equal(replacement.id,collision.id);assert.equal(replacement.title,collision.title);assert.equal(replacement.status,'idle');
+      assert.deepEqual(await historyRows(collision.id),replacementHistory,'replacement history stays separate and unchanged');
       await closeResults();
       await close();await settings().waitFor({state:'detached'});
     });
     await check('Stop-all and Clear-pending require explicit confirmation and show actual counters',async()=>{
       await manage();
       for(const label of ['Stop all agents','Clear all pending inboxes']){
-        await settings().getByRole('button',{name:label,exact:true}).click();
-        await confirm().getByRole('button',{name:'Cancel',exact:true}).click();
-        await settings().getByRole('button',{name:label,exact:true}).click();
         const endpoint=label==='Stop all agents'?'stop-all':'clear-all';
-        const response=await withResponse(page,response=>new URL(response.url()).pathname===`/api/v1/agents/${endpoint}`,
-          ()=>confirm().getByRole('button',{name:'Confirm operation',exact:true}).click());assert(response.ok());
-        await results().waitFor();await until(()=>results().getByRole('button',{name:'Close results',exact:true}).isEnabled(),Boolean,'operation settled');await closeResults();
+        const [response]=await confirmAction(label,[`/api/v1/agents/${endpoint}`],{cancelFirst:true});
+        const counters=await response.json();
+        const expected=endpoint==='stop-all'
+          ? `Stopped ${counters.stopped} agents; ${counters.obligations_failed_total} pending callbacks failed`
+          : `Cleared ${counters.messages_deleted_total} queued messages from ${counters.agents_cleared} agents; ${counters.outbound_callbacks_failed} outbound, ${counters.awaiting_user_callbacks_failed} user and ${counters.inbound_callbacks_failed} inbound callbacks failed; ${counters.auto_terminated_forks} forks auto-terminated`;
+        for(const value of Object.values(counters).filter(value=>typeof value==='number'))assert(Number.isInteger(value)&&value>=0);
+        assert(!expected.includes('undefined'),'all displayed counters come from the actual response');
+        await until(()=>results().innerText(),text=>text.includes(expected),'inline feedback renders the actual response counters');
+        assert.equal(await page.locator('dialog.production-management-feedback').count(),0,'management feedback is non-modal');
+        await closeResults();
       }
     });
   } finally {

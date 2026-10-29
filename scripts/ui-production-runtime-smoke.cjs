@@ -2,6 +2,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const {execFileSync} = require('node:child_process');
 const {chromium} = require('playwright-core');
 const {withResponse} = require('./ui-observe-response.cjs');
 const base = new URL(process.env.UI_RUNTIME_URL);
@@ -663,6 +664,49 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
     await require('./ui-production-restoration-runtime.cjs').runRestoration({page,context,api,check,until,agent,rows,awaitProcessed,output});
     await require('./ui-production-scroll-loadout-runtime.cjs').runScrollLoadout({page,context,api,check,until,output,awaitProcessed});
     await require('./ui-production-selection-focus-runtime.cjs').runSelectionFocus({page,api,check,until,agent,output});
+    const management = require('./ui-production-next16-management-runtime.cjs');
+    const skillFixture = {name:'ui-next16-generated'};
+    const originalSkill = await api('GET', `skills/${skillFixture.name}`);
+    const originalManagementRoute = page.url();
+    const providerRequestLog = process.env.UI_RUNTIME_PROVIDER_REQUEST_LOG;
+    const providerContainer = process.env.UI_RUNTIME_PROVIDER_CONTAINER;
+    if (providerContainer) assert.match(providerContainer, /^saturn-ui-regression-[a-f0-9]{12}$/,
+      'only the disposable runner container may supply synthetic request receipts');
+    const providerRequests = providerRequestLog ? () => providerContainer
+      ? execFileSync('docker', ['exec',providerContainer,'cat',providerRequestLog],
+        {encoding:'utf8',maxBuffer:64*1024*1024})
+      : fs.readFileSync(providerRequestLog,'utf8') : undefined;
+    let managementResult;
+    try {
+      managementResult = await management.runNext16Management({page,context,api,check,until,agent,output,awaitProcessed,
+        skillFixture,providerRequests});
+    } catch (error) {
+      managementResult = {created:Array.isArray(error?.created) ? error.created : []};
+      throw error;
+    } finally {
+      await check('next16 management restores owned fixtures and the host route', async () => {
+        const cleanupErrors = [];
+        const attempt = async (label, action) => {
+          try { await action(); } catch (error) { cleanupErrors.push(`${label}: ${error.message}`); }
+        };
+        const created = managementResult?.created || [];
+        await attempt('owned agent cleanup', () => management.cleanupNext16Management({page,context},created));
+        for (const id of created) await attempt(`terminated ${id}`, async () => {
+          assert.equal((await api('GET',`agents/${id}`)).status,'terminated');
+        });
+        await attempt('restore namespaced skill body', async () => {
+          await api('PUT',`skills/${skillFixture.name}`,{body:originalSkill.body});
+          const restored = await api('GET',`skills/${skillFixture.name}`);
+          assert.equal(restored.body,originalSkill.body);
+          assert.equal(restored.created_by_agent_id,originalSkill.created_by_agent_id);
+        });
+        await attempt('restore host route', async () => {
+          await page.goto(originalManagementRoute);
+          await page.locator('[data-production-ui="opt-in"]').waitFor();
+        });
+        assert.deepEqual(cleanupErrors,[],'next16 management cleanup must not silently leak state');
+      });
+    }
     await require('./ui-production-message-dates-runtime.cjs').runMessageDates({page,context,api,check,until,agent,output,awaitProcessed});
     await require('./ui-production-ask-navigation-runtime.cjs').runAskNavigation({page,api,check,until,agent,output,awaitProcessed});
     await require('./ui-production-composer-placeholder-runtime.cjs').runComposerPlaceholder({page,context,check,until,output});

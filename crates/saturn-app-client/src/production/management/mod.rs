@@ -5,9 +5,10 @@ mod mutate;
 mod tests;
 mod view;
 
+#[cfg(not(test))]
+use crate::net::api;
 use crate::{
     models::{AvatarModalState, GraphState, UiState},
-    net::api,
     production::configuration::sections::{
         SectionGuardCommand, SectionSession, SectionTarget, SectionsInput,
     },
@@ -15,11 +16,14 @@ use crate::{
 pub(super) use contract::{ManagementCommitted, ManagementIntent};
 use dioxus::prelude::*;
 use std::collections::BTreeSet;
+#[cfg(test)]
+use tests::request_api as api;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
     Terminate,
     Restore,
+    RetryFailed,
     StopAll,
     ClearPending,
 }
@@ -45,6 +49,7 @@ struct State {
 }
 #[derive(Clone, Copy, PartialEq)]
 struct Controller {
+    owner: ScopeId,
     input: Signal<SectionsInput>,
     state: Signal<State>,
     graph: Signal<GraphState>,
@@ -55,6 +60,13 @@ struct Controller {
     avatar_owner: Signal<std::rc::Rc<std::cell::RefCell<Option<crate::models::AvatarWriteGuard>>>>,
 }
 impl Controller {
+    fn spawn_owned(self, task: impl std::future::Future<Output = ()> + 'static) {
+        // Category bodies unmount while the management session remains live.
+        dioxus::dioxus_core::Runtime::current().in_scope(self.owner, || {
+            spawn(task);
+        });
+    }
+
     fn live(self, expected: &SectionSession) -> bool {
         self.state
             .try_peek()
@@ -90,7 +102,7 @@ impl Controller {
             state.loading = true;
             state.generation
         };
-        spawn(async move {
+        self.spawn_owned(async move {
             if !self.live(&session) {
                 return;
             }
@@ -140,6 +152,19 @@ impl Controller {
                 let (action, mut targets) = match other {
                     ManagementIntent::Terminate(ids) => (Action::Terminate, ids),
                     ManagementIntent::Restore(ids) => (Action::Restore, ids),
+                    ManagementIntent::RetryFailed => (
+                        Action::RetryFailed,
+                        self.graph
+                            .peek()
+                            .nodes
+                            .values()
+                            .filter(|node| {
+                                !node.is_ephemeral()
+                                    && node.status == crate::models::AgentStatus::Errored
+                            })
+                            .map(|node| node.id.clone())
+                            .collect(),
+                    ),
                     ManagementIntent::StopAll => (Action::StopAll, vec![]),
                     ManagementIntent::ClearPending => (Action::ClearPending, vec![]),
                     _ => return,
@@ -147,7 +172,11 @@ impl Controller {
                 targets.sort();
                 targets.dedup();
                 targets.retain(|id| self.capable(action, id));
-                if matches!(action, Action::Terminate | Action::Restore) && targets.is_empty() {
+                if matches!(
+                    action,
+                    Action::Terminate | Action::Restore | Action::RetryFailed
+                ) && targets.is_empty()
+                {
                     return;
                 }
                 self.state.write().confirmation = Some(Plan {
@@ -156,6 +185,18 @@ impl Controller {
                     selected: self.ui.peek().selected_node.clone(),
                 });
             }
+        }
+    }
+    // Every destructive UI entry point confirms on its original button. Retry
+    // remains a direct action. Keep preparation separate for admission tests.
+    fn request_confirmed(self, intent: ManagementIntent) {
+        let operation = !matches!(
+            intent,
+            ManagementIntent::Open | ManagementIntent::EditAvatar(_)
+        );
+        self.request(intent);
+        if operation {
+            self.execute();
         }
     }
     fn capable(self, action: Action, id: &str) -> bool {
@@ -168,6 +209,9 @@ impl Controller {
                 .nodes
                 .get(id)
                 .is_some_and(|node| node.status != crate::models::AgentStatus::Terminated),
+            Action::RetryFailed => graph.nodes.get(id).is_some_and(|node| {
+                node.status == crate::models::AgentStatus::Errored && !node.is_ephemeral()
+            }),
             Action::Restore => {
                 graph.nodes.get(id).is_none_or(|node| {
                     node.status == crate::models::AgentStatus::Terminated && !node.is_ephemeral()
@@ -219,6 +263,7 @@ pub(super) fn use_management(
     });
     let avatar_owner = use_signal(|| avatar_owner);
     let controller = Controller {
+        owner: dioxus::dioxus_core::current_scope_id(),
         input: active,
         state,
         graph: use_context::<Signal<GraphState>>(),
@@ -264,7 +309,7 @@ pub(super) fn use_management(
             controller.request(ManagementIntent::Open);
         }
     }));
-    let on_intent = EventHandler::new(move |intent| controller.request(intent));
+    let on_intent = EventHandler::new(move |intent| controller.request_confirmed(intent));
     let targets = vec![operation_target(&state.read())];
     let read_targets = Callback::new(move |_| vec![operation_target(&state.peek())]);
     let on_guard = Callback::new(move |command| {

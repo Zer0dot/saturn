@@ -2,9 +2,19 @@ const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const path=require('node:path');
 
+function readingTarget(entries,max) {
+  assert(Number.isFinite(max)&&max>100,'transcript has an interior reading range');
+  assert(entries.length>0&&entries.every(entry=>entry.id&&Number.isFinite(entry.top)),
+    'canonical reading entries have identities and finite positions');
+  assert.equal(new Set(entries.map(entry=>entry.id)).size,entries.length,'canonical reading entries are distinct');
+  const interior=entries.filter(entry=>entry.top>0&&entry.top<=max-100);
+  assert(interior.length>0,'canonical history has a non-bottom reading anchor');
+  return interior[Math.floor(interior.length/2)];
+}
+
 async function runScrollLoadout({page,context,api,check,until,output,awaitProcessed}) {
   assert.equal(new URL(page.url()).hostname,'127.0.0.1');
-  const receipt={kind:'isolated real runtime/dispatcher/REST/SSE/history; scripted model only',poses:[],errors:[]};
+  const receipt={kind:'isolated real runtime/dispatcher/REST/SSE/history; scripted model only',poses:[],reads:[],errors:[]};
   const isolated=await context.browser().newContext({storageState:await context.storageState(),viewport:{width:1174,height:900}});
   await isolated.addInitScript(()=>{
     const settings=JSON.parse(localStorage.getItem('saturn_settings_ui')||'{}');
@@ -23,7 +33,23 @@ async function runScrollLoadout({page,context,api,check,until,output,awaitProces
   const take=async label=>{const state=await snapshot();receipt.poses.push({label,...state});return state;};
   const same=(before,after)=>{assert.equal(after.anchor,before.anchor,'same canonical reading message');if(before.anchor===undefined){assert.equal(after.top,before.top);return;}assert(Math.abs(after.offset-before.offset)<=2,`reading offset ${before.offset} → ${after.offset}`);};
   const read=async()=>{
-    await port().evaluate((node,id)=>{const anchor=id&&node.querySelector(`[data-entry-id="${id}"]`);node.scrollTop=anchor?node.scrollTop+anchor.getBoundingClientRect().top-node.getBoundingClientRect().top+30:(node.scrollHeight-node.clientHeight)*.4;node.dispatchEvent(new Event('scroll'));},seeds[4]?.id);
+    await view.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+    const ids=seeds.map(row=>row.id);
+    const layout=await port().evaluate((node,ids)=>{
+      const boundary=node.getBoundingClientRect().top;
+      return{max:node.scrollHeight-node.clientHeight,width:node.clientWidth,height:node.clientHeight,
+        entries:[...node.querySelectorAll('[data-entry-id]')].filter(entry=>ids.includes(entry.dataset.entryId))
+          .map(entry=>({id:entry.dataset.entryId,top:node.scrollTop+entry.getBoundingClientRect().top-boundary+30}))};
+    },ids);
+    assert.equal(layout.entries.length,ids.length,'every canonical seed is rendered exactly once');
+    assert.deepEqual(new Set(layout.entries.map(entry=>entry.id)),new Set(ids),'canonical rendered identities match all ten seeds');
+    const target=readingTarget(layout.entries,layout.max);
+    const attempt={layout,target,before:await snapshot()};receipt.reads.push(attempt);
+    await port().evaluate((node,top)=>{node.scrollTop=top;node.dispatchEvent(new Event('scroll'));},target.top);
+    await view.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+    attempt.after=await snapshot();
+    assert(attempt.after.max-attempt.after.top>=100,'reading intent stays away from the bottom');
+    assert(Math.abs(attempt.after.top-target.top)<=2,'canonical interior reading target is not clamped or restored');
     await view.locator('.cv-jump button').waitFor();await view.waitForTimeout(80);
     return snapshot();
   };
@@ -64,7 +90,10 @@ async function runScrollLoadout({page,context,api,check,until,output,awaitProces
       try{for(let index=0;index<10;index++)seeds.push(await api('POST',`agents/${target.id}/inbox`,{payload:`UI lifecycle scroll seed ${index}.\n\n`+'Canonical reading context wraps across widths. '.repeat(30)}));}
       finally{await api('POST','dispatcher/resume');}
       for(const sent of seeds)await awaitProcessed(sent.id);
-      await until(()=>port().locator(`[data-entry-id="${seeds[9].id}"]`).count(),count=>count===1,'distinct canonical history messages rendered');
+      const seeded=()=>port().locator('[data-entry-id]').evaluateAll((nodes,ids)=>
+        nodes.map(node=>node.dataset.entryId).filter(id=>ids.includes(id)),seeds.map(row=>row.id));
+      await until(seeded,ids=>ids.length===seeds.length&&new Set(ids).size===seeds.length,
+        'all ten distinct canonical history messages rendered');
       receipt.seeds=seeds.map(row=>row.id);
       for(const width of [1440,1174,900,700]){
         await view.setViewportSize({width,height:900});await loadout(false);
@@ -88,7 +117,11 @@ async function runScrollLoadout({page,context,api,check,until,output,awaitProces
       assert.equal(await input.inputValue(),'Unsent scroll draftm');
     });
     await check('following bottom survives streamed completion and Loadout reflow without browser errors',async()=>{
-      await view.locator('.cv-jump button').click();
+      const jump=view.locator('.cv-jump button');
+      if(await jump.count())await jump.click();
+      await until(()=>snapshot(),state=>state.max-state.top<=2,'independent following precondition');
+      assert.equal(await jump.count(),0,'following has no Jump control');
+      await take('follow-start');
       const sent=await api('POST',`agents/${target.id}/priority`,{payload:'UI lifecycle scroll handoff.'});
       await port().locator('[data-entry-id$="-stream"]').waitFor();
       await until(()=>snapshot(),state=>state.max-state.top<=2,'new stream follows bottom');
@@ -110,3 +143,20 @@ async function runScrollLoadout({page,context,api,check,until,output,awaitProces
   }
 }
 module.exports={runScrollLoadout};
+
+if(require.main===module) {
+  // Order captured from the real c178 provider inbox; geometry below is a leaf fixture.
+  const order=[0,1,9,8,6,2,5,3,7,4];
+  const entries=order.map((id,index)=>({id:String(id),top:1030+index*360}));
+  const max=1000+10*360+70+52-900;
+  assert(entries.find(entry=>entry.id==='4').top>max,'POST-index target can clamp under the captured canonical order');
+  assert.deepEqual(readingTarget(entries,max),{id:'6',top:2470});
+  assert.deepEqual(readingTarget(entries.map(entry=>({...entry,id:'opaque-'+entry.id})),max),{id:'opaque-6',top:2470});
+  assert.deepEqual(readingTarget([{id:'interior',top:200},{id:'bottom',top:1000}],1000),{id:'interior',top:200});
+  assert.throws(()=>readingTarget([],1000),/identities/);
+  assert.throws(()=>readingTarget([{id:'bottom',top:1000}],1000),/non-bottom/);
+  assert.throws(()=>readingTarget([{id:'same',top:100},{id:'same',top:200}],1000),/distinct/);
+  assert.throws(()=>readingTarget([{id:'invalid',top:NaN}],1000),/finite/);
+  assert.throws(()=>readingTarget([{id:'short',top:20}],50),/range/);
+  console.log('PASS 9 canonical reading-target regressions');
+}

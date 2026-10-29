@@ -124,6 +124,49 @@ def daily_retry_rejected(body, attempts):
     return attempts[body] == 1
 
 
+def management_marker(body):
+    marker = body.removeprefix('UI lifecycle ')
+    if marker.startswith('next16 management ') and ':' not in marker:
+        return marker.removesuffix('.')
+    return marker
+
+
+def management_retry_continuation_body(messages):
+    def text(content):
+        if isinstance(content, list):
+            return '\n'.join(part.get('text', '') for part in content
+                             if isinstance(part, dict) and part.get('type') == 'text')
+        return content if isinstance(content, str) else ''
+    continuation = '[The previous turn ended without a reply. Continue where you left off, or wrap up.]'
+    if len(messages) < 2 or messages[-1].get('role') != 'user' or text(messages[-1].get('content')) != continuation:
+        return ''
+    users = [text(message.get('content')) for message in messages if message.get('role') == 'user']
+    if len(users) < 2:
+        return ''
+    return next((line.strip() for line in users[-2].splitlines()
+                 if re.fullmatch(r'(?:UI lifecycle )?next16 management failed:[a-zA-Z0-9_-]+\.', line.strip())), '')
+
+
+def management_retry_rejected(body, attempts):
+    body = management_marker(body)
+    if body == 'next16 management failed':
+        return True
+    if not re.fullmatch(r'next16 management failed:[a-zA-Z0-9_-]+\.', body):
+        return False
+    attempts[body] = attempts.get(body, 0) + 1
+    return attempts[body] == 1
+
+
+def management_reconnect_rejected(body, attempts):
+    body = management_marker(body)
+    if body != 'next16 management reconnecting':
+        return False
+    attempts[body] = attempts.get(body, 0) + 1
+    return attempts[body] == 1
+
+
+MANAGEMENT_RETRY_ATTEMPTS = {}
+
 DAILY_RETRY_ATTEMPTS = {}
 DAILY_RETRY_LOCK = threading.Lock()
 
@@ -146,16 +189,37 @@ class Provider(BaseHTTPRequestHandler):
         if isinstance(latest, list):
             latest = '\n'.join(p.get('text', '') for p in latest if isinstance(p, dict))
         body = next((line.strip() for line in str(latest).splitlines()
-                     if line.startswith('UI lifecycle ')), '')
+                     if line.startswith(('UI lifecycle ', 'next16 management '))), '')
         if not body:
             body = daily_retry_continuation_body(messages)
+        if not body:
+            body = management_retry_continuation_body(messages)
         if not body:
             prior = json.dumps(messages)
             body = next((marker for marker in ['UI lifecycle ordinary callback.',
                         'UI lifecycle protected callback.', 'UI lifecycle sidebar request details.',
                         'UI lifecycle shortcut questions.', 'UI lifecycle shortcut protected.'] if marker in prior), '')
+        if not body and any(message.get('role') == 'system'
+                            and '[SKILL EXECUTION: ui-next16-generated]' in str(message.get('content', ''))
+                            and 'UI314-REWRITTEN-BODY.' in str(message.get('content', ''))
+                            for message in messages):
+            body = 'UI lifecycle next16 rewritten skill.'
         if not body:
             self.send_error(400, 'Only synthetic lifecycle messages are accepted')
+            return
+        if getattr(self.server, 'request_log', None):
+            with DAILY_RETRY_LOCK:
+                with open(self.server.request_log, 'a', encoding='utf-8') as log:
+                    log.write(json.dumps({'marker': body, 'request': request}) + '\n')
+        with DAILY_RETRY_LOCK:
+            management_reject = management_retry_rejected(body, MANAGEMENT_RETRY_ATTEMPTS)
+        if management_reject:
+            self.send_error(401, 'Synthetic next16 management fatal error')
+            return
+        with DAILY_RETRY_LOCK:
+            reconnect_reject = management_reconnect_rejected(body, MANAGEMENT_RETRY_ATTEMPTS)
+        if reconnect_reject:
+            self.send_error(503, 'Synthetic next16 management reconnecting')
             return
         with DAILY_RETRY_LOCK:
             reject = daily_retry_rejected(body, DAILY_RETRY_ATTEMPTS)
@@ -164,6 +228,8 @@ class Provider(BaseHTTPRequestHandler):
             return
         tool = fixture_tool(body, messages)
         text = 'Runtime reply retained for: ' + body
+        if management_marker(body).startswith('next16 management failed:'):
+            text = 'next16 management recovered'
         if body in ['UI lifecycle long reading transcript.', 'UI lifecycle sidebar fade history.']:
             text += '\n\n' + '\n\n'.join(
                 f'### Section-{index:02d}\n\nReading-paragraph-{index:02d}-' + 'durable-reading-' * 8
@@ -181,6 +247,8 @@ class Provider(BaseHTTPRequestHandler):
         if body == 'UI lifecycle dogfood inline files.':
             markers = canonical_file_markers(str(latest))
             text += '\nBefore ' + ' middle '.join(markers) + ' after'
+        if management_marker(body) in ['next16 management running', 'next16 management reconnecting']:
+            time.sleep(25)
         if body == 'UI lifecycle sidebar ask waiting.':
             time.sleep(8)  # Only the scripted model is held; the actual fork is observable.
         model = request.get('model', 'mock')
@@ -240,8 +308,11 @@ class Provider(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--port', required=True, type=int)
+    parser.add_argument('--request-log', help='Optional synthetic-provider request JSONL, for disposable local runtime proof')
     args = parser.parse_args()
-    ThreadingHTTPServer(('127.0.0.1', args.port), Provider).serve_forever()
+    server = ThreadingHTTPServer(('127.0.0.1', args.port), Provider)
+    server.request_log = args.request_log
+    server.serve_forever()
 
 
 if __name__ == '__main__':

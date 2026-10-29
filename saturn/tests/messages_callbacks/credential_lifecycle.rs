@@ -103,7 +103,7 @@ async fn seed_mcp(pool: &sqlx::SqlitePool, creator_agent_id: &str, title: &str) 
 #[tokio::test]
 async fn reap_deletes_watcher_owned_credential_when_unreferenced() {
     let pool = test_pool().await;
-    let user = db::create_or_get_user_by_name(&pool, "alice")
+    let user = db::create_or_get_user_by_name(&pool, "alice-user")
         .await
         .unwrap();
     let agent = create_test_agent(&pool, "alice", None).await;
@@ -137,7 +137,7 @@ async fn reap_deletes_watcher_owned_credential_when_unreferenced() {
 async fn reap_keeps_credential_still_referenced_by_http_companion() {
     // Watcher delete must not drop a credential still used by its http companion.
     let pool = test_pool().await;
-    let user = db::create_or_get_user_by_name(&pool, "alice")
+    let user = db::create_or_get_user_by_name(&pool, "alice-user")
         .await
         .unwrap();
     let agent = create_test_agent(&pool, "alice", None).await;
@@ -175,7 +175,7 @@ async fn reap_keeps_credential_still_referenced_by_http_companion() {
 async fn reap_keeps_mcp_credential_reused_by_watcher() {
     // A watcher reusing an MCP credential must not delete it — MCP still owns it.
     let pool = test_pool().await;
-    let user = db::create_or_get_user_by_name(&pool, "alice")
+    let user = db::create_or_get_user_by_name(&pool, "alice-user")
         .await
         .unwrap();
     let agent = create_test_agent(&pool, "alice", None).await;
@@ -212,7 +212,7 @@ async fn reap_keeps_mcp_credential_reused_by_watcher() {
 #[tokio::test]
 async fn credential_is_referenced_counts_watcher_refs_by_id_and_name() {
     let pool = test_pool().await;
-    let user = db::create_or_get_user_by_name(&pool, "alice")
+    let user = db::create_or_get_user_by_name(&pool, "alice-user")
         .await
         .unwrap();
     let agent = create_test_agent(&pool, "alice", None).await;
@@ -342,7 +342,7 @@ async fn seed_http_bare(
 #[tokio::test]
 async fn resolve_reuse_from_http_fk_source() {
     let pool = test_pool().await;
-    let user = db::create_or_get_user_by_name(&pool, "alice")
+    let user = db::create_or_get_user_by_name(&pool, "alice-user")
         .await
         .unwrap();
     let agent = create_test_agent(&pool, "alice", None).await;
@@ -367,7 +367,7 @@ async fn resolve_reuse_from_http_fk_source() {
 #[tokio::test]
 async fn resolve_reuse_from_http_lookup_name_source() {
     let pool = test_pool().await;
-    let user = db::create_or_get_user_by_name(&pool, "alice")
+    let user = db::create_or_get_user_by_name(&pool, "alice-user")
         .await
         .unwrap();
     let agent = create_test_agent(&pool, "alice", None).await;
@@ -390,7 +390,7 @@ async fn resolve_reuse_from_http_lookup_name_source() {
 #[tokio::test]
 async fn resolve_reuse_from_watcher_source_by_env_var() {
     let pool = test_pool().await;
-    let user = db::create_or_get_user_by_name(&pool, "alice")
+    let user = db::create_or_get_user_by_name(&pool, "alice-user")
         .await
         .unwrap();
     let agent = create_test_agent(&pool, "alice", None).await;
@@ -422,7 +422,7 @@ async fn resolve_reuse_from_watcher_source_by_env_var() {
 #[tokio::test]
 async fn resolve_reuse_from_mcp_source() {
     let pool = test_pool().await;
-    let user = db::create_or_get_user_by_name(&pool, "alice")
+    let user = db::create_or_get_user_by_name(&pool, "alice-user")
         .await
         .unwrap();
     let agent = create_test_agent(&pool, "alice", None).await;
@@ -457,7 +457,7 @@ async fn resolve_reuse_rejects_http_without_credential() {
 async fn migration_004_backfill_links_fk_from_lookup_name_skipping_system() {
     // migration 004 no-ops on empty DB; seed rows with lookup_name set, FK null.
     let pool = test_pool().await;
-    let user = db::create_or_get_user_by_name(&pool, "alice")
+    let user = db::create_or_get_user_by_name(&pool, "alice-user")
         .await
         .unwrap();
     let agent = create_test_agent(&pool, "alice", None).await;

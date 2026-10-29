@@ -94,7 +94,7 @@ async fn discovery_filters_terminated_but_keeps_all_live_statuses() {
             live.insert(agent.id);
         }
     }
-    db::create_ephemeral_agent(
+    let fork = db::create_ephemeral_agent(
         &pool,
         "visible fork",
         Some("reviewer"),
@@ -109,6 +109,32 @@ async fn discovery_filters_terminated_but_keeps_all_live_statuses() {
     .await
     .unwrap();
 
+    assert!(db::transition_agent_status(
+        &pool,
+        &fork.id,
+        AgentStatus::Idle,
+        AgentStatus::Executing
+    )
+    .await
+    .unwrap());
+    let terminated_fork = db::create_ephemeral_agent(
+        &pool,
+        "visible terminated fork",
+        Some("reviewer"),
+        None,
+        None,
+        None,
+        None,
+        None,
+        &caller.id,
+        None,
+    )
+    .await
+    .unwrap();
+    db::force_terminate_agent(&pool, &terminated_fork.id)
+        .await
+        .unwrap();
+
     for args in [
         json!({"query": "visible"}),
         json!({"role": "reviewer"}),
@@ -118,6 +144,18 @@ async fn discovery_filters_terminated_but_keeps_all_live_statuses() {
     }
     live.insert(other.id);
     assert_eq!(ids(&search(&pool, &caller.id, &json!({})).await), live);
+    assert_eq!(
+        db::get_agent(&pool, &fork.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentStatus::Executing
+    );
+    assert!(db::get_agent(&pool, &terminated_fork.id)
+        .await
+        .unwrap()
+        .is_some());
 }
 
 #[tokio::test]

@@ -16,6 +16,7 @@ mod github_reconcile;
 mod inbox_clear;
 mod list_pending_callbacks;
 mod models_discovery;
+mod name_admission;
 #[cfg(not(feature = "hosted"))]
 mod open_auth;
 

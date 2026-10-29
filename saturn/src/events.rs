@@ -27,6 +27,10 @@ pub enum SystemEvent {
         /// along so clients need no `/graph` round-trip (mirrors AgentRestored).
         avatar_path: Option<String>,
     },
+    AgentUpdated {
+        id: String,
+        title: String,
+    },
     AgentTerminated {
         id: String,
         reason: String,
@@ -463,6 +467,7 @@ impl SystemEvent {
     pub fn event_name(&self) -> &'static str {
         match self {
             Self::AgentSpawned { .. } => "agent.spawned",
+            Self::AgentUpdated { .. } => "agent.updated",
             Self::AgentTerminated { .. } => "agent.terminated",
             Self::AgentRestored { .. } => "agent.restored",
             Self::AgentStatusChanged { .. } => "agent.status_changed",

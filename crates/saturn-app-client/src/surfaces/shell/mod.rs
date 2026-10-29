@@ -1,4 +1,6 @@
 //! Controlled application frame, navigation and new-chat transition wrappers.
+mod confirmation;
+mod confirmation_state;
 mod drawer;
 mod launcher;
 mod model;
@@ -8,6 +10,7 @@ mod platform;
 mod scene;
 mod scroll_edges;
 
+pub use confirmation::DelayedConfirmButton;
 pub use model::*;
 pub use navigation::{AgentAvatar, AgentStatusView, ShellHeader, ShellNavigation};
 pub use scene::{StartQuote, StartScene};

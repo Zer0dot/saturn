@@ -1,5 +1,291 @@
 use super::*;
 use crate::models::{AgentNode, AgentStatus};
+use dioxus::dioxus_core::NoOpMutations;
+use std::{
+    cell::{Cell, RefCell},
+    future::Future,
+    pin::Pin,
+    rc::Rc,
+    task::{Context, Poll, Waker},
+};
+
+// Only HTTP I/O is replaced: the tests execute the real Controller, admission
+// checks, task ownership and completion code inside a real Dioxus VirtualDom.
+pub(super) mod request_api {
+    pub use crate::net::api::{
+        clear_all, restore_agent, restore_error_message, retry_agent, stop_all, TerminatedAgent,
+    };
+
+    pub async fn terminate_agent(id: &str) -> Result<(), String> {
+        let request = super::held();
+        request.calls.borrow_mut().push(id.to_string());
+        super::HeldResponse(request).await;
+        Ok(())
+    }
+
+    pub async fn fetch_terminated_agents() -> Result<Vec<TerminatedAgent>, String> {
+        let request = super::held();
+        if request.hold_reads.get() {
+            request.calls.borrow_mut().push("terminated-read".into());
+            super::HeldResponse(request).await;
+        }
+        Ok(vec![TerminatedAgent {
+            id: "restorable".into(),
+            title: "Restorable".into(),
+            role: None,
+            ephemeral_parent_id: None,
+        }])
+    }
+}
+
+#[derive(Default)]
+struct HeldRequest {
+    released: Cell<bool>,
+    polled: Cell<bool>,
+    dropped: Cell<bool>,
+    hold_reads: Cell<bool>,
+    calls: RefCell<Vec<String>>,
+    waker: RefCell<Option<Waker>>,
+}
+struct HeldResponse(Rc<HeldRequest>);
+impl Future for HeldResponse {
+    type Output = ();
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        self.0.polled.set(true);
+        if self.0.released.get() {
+            Poll::Ready(())
+        } else {
+            *self.0.waker.borrow_mut() = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+}
+impl Drop for HeldResponse {
+    fn drop(&mut self) {
+        self.0.dropped.set(true);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LifetimeHost {
+    controller: Controller,
+    show_body: Signal<bool>,
+    commits: Signal<Vec<ManagementCommitted>>,
+}
+thread_local! {
+    static HELD: RefCell<Rc<HeldRequest>> = RefCell::new(Rc::new(HeldRequest::default()));
+    static HOST: Cell<Option<LifetimeHost>> = const { Cell::new(None) };
+    static START: Cell<Option<EventHandler<()>>> = const { Cell::new(None) };
+    static SHOW_OWNER: Cell<Option<Signal<bool>>> = const { Cell::new(None) };
+}
+fn held() -> Rc<HeldRequest> {
+    HELD.with(|request| request.borrow().clone())
+}
+fn lifetime_host() -> LifetimeHost {
+    HOST.with(Cell::get).unwrap()
+}
+fn lifetime_root() -> Element {
+    let show_owner = use_signal(|| true);
+    SHOW_OWNER.with(|show| show.set(Some(show_owner)));
+    rsx! { if *show_owner.read() { LifetimeOwner {} } }
+}
+#[component]
+fn LifetimeOwner() -> Element {
+    let session = SectionSession {
+        user_id: "human".into(),
+        epoch: 3,
+    };
+    let input = use_signal({
+        let session = session.clone();
+        move || SectionsInput {
+            session: Some(session),
+            active: None,
+            is_current: Callback::new(|_| true),
+        }
+    });
+    let state = use_signal(move || State {
+        session: Some(session),
+        selected: ["a".into(), "b".into()].into_iter().collect(),
+        ..Default::default()
+    });
+    let graph = use_signal(|| {
+        let mut graph = GraphState::default();
+        graph.nodes.insert(
+            "a".into(),
+            AgentNode::new("a".into(), "Agent A".into(), None, None, None),
+        );
+        graph
+    });
+    let ui = use_signal(|| UiState {
+        selected_node: Some("b".into()),
+        ..Default::default()
+    });
+    let mounted = crate::helpers::hooks::use_mounted();
+    let mut commits = use_signal(Vec::new);
+    let controller = Controller {
+        owner: dioxus::dioxus_core::current_scope_id(),
+        input,
+        state,
+        graph,
+        ui,
+        avatar: use_signal(AvatarModalState::default),
+        on_committed: EventHandler::new(move |event| commits.write().push(event)),
+        mounted: use_signal(|| mounted),
+        avatar_owner: use_signal(|| Rc::new(RefCell::new(None))),
+    };
+    let show_body = use_signal(|| true);
+    HOST.with(|host| {
+        host.set(Some(LifetimeHost {
+            controller,
+            show_body,
+            commits,
+        }))
+    });
+    rsx! { if *show_body.read() { LifetimeBody { controller } } }
+}
+#[component]
+fn LifetimeBody(controller: Controller) -> Element {
+    // As in ManagementBody, the callback originates in the category child.
+    let start = EventHandler::new(move |_| {
+        controller.request_confirmed(if held().hold_reads.get() {
+            ManagementIntent::Open
+        } else {
+            ManagementIntent::Terminate(vec!["a".into()])
+        })
+    });
+    START.with(|action| action.set(Some(start)));
+    rsx! { div {} }
+}
+fn start_held_operation(hold_reads: bool) -> VirtualDom {
+    let request = Rc::new(HeldRequest::default());
+    request.hold_reads.set(hold_reads);
+    HELD.with(|held| *held.borrow_mut() = request);
+    let mut dom = VirtualDom::new(lifetime_root);
+    dom.rebuild_in_place();
+    let action = START.with(Cell::get).unwrap();
+    dom.in_runtime(|| action.call(()));
+    dom.render_immediate(&mut NoOpMutations);
+    assert!(
+        held().polled.get(),
+        "the actual request future must reach its hold"
+    );
+    assert!(!held().dropped.get());
+    dom.in_runtime(|| lifetime_host().show_body.set(false));
+    dom.render_immediate(&mut NoOpMutations);
+    dom
+}
+fn release_response(dom: &mut VirtualDom) {
+    let request = held();
+    request.released.set(true);
+    if let Some(waker) = request.waker.borrow_mut().take() {
+        waker.wake();
+    }
+    dom.render_immediate(&mut NoOpMutations);
+}
+
+#[test]
+fn held_mutation_survives_category_unmount_and_finishes_without_changing_live_selection() {
+    let mut dom = start_held_operation(false);
+    let host = lifetime_host();
+    assert!(
+        !held().dropped.get(),
+        "Files must not cancel the parent's operation"
+    );
+    assert!(host.controller.state.peek().pending.is_some());
+    release_response(&mut dom);
+    let state = host.controller.state.peek();
+    assert!(state.pending.is_none());
+    assert_eq!(state.results.len(), 1);
+    assert_eq!(state.results[0].0, "a");
+    assert!(state.results[0].1.is_ok());
+    assert_eq!(
+        state
+            .selected
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        vec!["b"]
+    );
+    assert_eq!(
+        host.controller.ui.peek().selected_node.as_deref(),
+        Some("b")
+    );
+    assert_eq!(
+        host.controller.graph.peek().nodes["a"].status,
+        AgentStatus::Idle
+    );
+    assert_eq!(&*held().calls.borrow(), &["a"]);
+    assert_eq!(host.commits.peek().len(), 1);
+    assert_eq!(
+        host.commits.peek()[0].selected_at_request.as_deref(),
+        Some("b")
+    );
+    assert_eq!(host.commits.peek()[0].affected_ids, vec!["a"]);
+}
+
+#[test]
+fn held_read_survives_category_unmount_and_clears_loading() {
+    let mut dom = start_held_operation(true);
+    assert!(
+        !held().dropped.get(),
+        "Files must not cancel the parent's read"
+    );
+    assert!(lifetime_host().controller.state.peek().loading);
+    release_response(&mut dom);
+    let controller = lifetime_host().controller;
+    assert!(!controller.state.peek().loading);
+    assert_eq!(controller.state.peek().terminated[0].id, "restorable");
+    assert_eq!(&*held().calls.borrow(), &["terminated-read"]);
+}
+
+#[test]
+fn stale_operation_ticket_cannot_complete_the_newer_operation() {
+    let mut dom = start_held_operation(false);
+    let mut controller = lifetime_host().controller;
+    let newer_ticket = controller.state.peek().pending.unwrap() + 1;
+    dom.in_runtime(|| controller.state.write().pending = Some(newer_ticket));
+    release_response(&mut dom);
+    assert_eq!(controller.state.peek().pending, Some(newer_ticket));
+    assert!(controller.state.peek().results.is_empty());
+    assert!(controller.state.peek().selected.contains("a"));
+    assert!(lifetime_host().commits.peek().is_empty());
+}
+
+#[test]
+fn replaced_user_or_session_cannot_complete_an_old_operation() {
+    for replacement in [
+        SectionSession {
+            user_id: "other-human".into(),
+            epoch: 3,
+        },
+        SectionSession {
+            user_id: "human".into(),
+            epoch: 4,
+        },
+    ] {
+        let mut dom = start_held_operation(false);
+        let mut controller = lifetime_host().controller;
+        dom.in_runtime(|| controller.input.write().session = Some(replacement));
+        release_response(&mut dom);
+        assert!(controller.state.peek().pending.is_some());
+        assert!(controller.state.peek().results.is_empty());
+        assert!(controller.state.peek().selected.contains("a"));
+        assert!(lifetime_host().commits.peek().is_empty());
+    }
+}
+
+#[test]
+fn dropping_the_configuration_owner_still_cancels_a_held_operation() {
+    let mut dom = start_held_operation(false);
+    let request = held();
+    assert!(!request.dropped.get());
+    dom.in_runtime(|| SHOW_OWNER.with(|show| show.get().unwrap().set(false)));
+    dom.render_immediate(&mut NoOpMutations);
+    assert!(
+        request.dropped.get(),
+        "work is not moved to root or spawn_forever"
+    );
+}
 
 #[test]
 fn live_capabilities_and_operation_identity_are_rechecked_without_mutating_graph_or_selection() {
@@ -30,6 +316,7 @@ fn live_capabilities_and_operation_identity_are_rechecked_without_mutating_graph
         graph.write().nodes.insert("a".into(), node.clone());
         let mounted = crate::helpers::hooks::use_mounted();
         let mut controller = Controller {
+            owner: dioxus::dioxus_core::current_scope_id(),
             input,
             state,
             graph,
@@ -92,6 +379,35 @@ fn live_capabilities_and_operation_identity_are_rechecked_without_mutating_graph
             .unwrap()
             .ephemeral_parent_id = Some("parent".into());
         assert!(!controller.capable(Action::Restore, "a"));
+        controller.state.write().pending = None;
+        controller.state.write().confirmation = None;
+        let mut failed = AgentNode::new("failed".into(), "Failed".into(), None, None, None);
+        failed.status = AgentStatus::Errored;
+        graph
+            .write()
+            .nodes
+            .insert(failed.id.clone(), failed.clone());
+        let mut ephemeral = failed.clone();
+        ephemeral.id = "fork".into();
+        ephemeral.ephemeral_parent_id = Some("failed".into());
+        graph.write().nodes.insert(ephemeral.id.clone(), ephemeral);
+        let mut local = failed.clone();
+        local.id = "local-pending".into();
+        graph.write().nodes.insert(local.id.clone(), local);
+        controller.request(ManagementIntent::RetryFailed);
+        assert_eq!(
+            controller
+                .state
+                .peek()
+                .confirmation
+                .as_ref()
+                .unwrap()
+                .targets,
+            vec!["failed"]
+        );
+        graph.write().nodes.get_mut("failed").unwrap().status = AgentStatus::Executing;
+        assert!(!controller.capable(Action::RetryFailed, "failed"));
+        assert_eq!(ui.peek().selected_node.as_deref(), Some("b"));
         controller.state.write().session = None;
         assert!(!controller.current(&session, 10));
         assert_eq!(ui.peek().selected_node.as_deref(), Some("b"));

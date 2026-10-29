@@ -361,7 +361,7 @@ fn integration_events_for_http_carry_kind_http() {
 #[tokio::test]
 async fn delete_default_does_not_touch_credential_when_flag_false() {
     let pool = crate::common::test_pool().await;
-    let user = db::create_or_get_user_by_name(&pool, "alice")
+    let user = db::create_or_get_user_by_name(&pool, "alice-user")
         .await
         .unwrap();
     let alice = crate::common::create_test_agent(&pool, "alice", None).await;
@@ -391,7 +391,7 @@ async fn delete_default_does_not_touch_credential_when_flag_false() {
 #[tokio::test]
 async fn delete_with_flag_removes_orphan_credential() {
     let pool = crate::common::test_pool().await;
-    let user = db::create_or_get_user_by_name(&pool, "alice")
+    let user = db::create_or_get_user_by_name(&pool, "alice-user")
         .await
         .unwrap();
     let alice = crate::common::create_test_agent(&pool, "alice", None).await;
@@ -420,7 +420,7 @@ async fn delete_with_flag_removes_orphan_credential() {
 #[tokio::test]
 async fn delete_with_flag_keeps_credential_referenced_by_fk() {
     let pool = crate::common::test_pool().await;
-    let user = db::create_or_get_user_by_name(&pool, "alice")
+    let user = db::create_or_get_user_by_name(&pool, "alice-user")
         .await
         .unwrap();
     let alice = crate::common::create_test_agent(&pool, "alice", None).await;
@@ -467,7 +467,7 @@ async fn delete_with_flag_keeps_credential_referenced_by_lookup_name() {
     // Catalog β shape: A holds the FK, B has credential_lookup_name = cred.name.
     // Delete A; B still resolves the credential by name, so it must remain.
     let pool = crate::common::test_pool().await;
-    let user = db::create_or_get_user_by_name(&pool, "alice")
+    let user = db::create_or_get_user_by_name(&pool, "alice-user")
         .await
         .unwrap();
     let alice = crate::common::create_test_agent(&pool, "alice", None).await;
@@ -527,7 +527,7 @@ async fn delete_with_flag_no_credential_id_is_noop() {
 #[tokio::test]
 async fn credential_is_referenced_covers_fk_and_name_lookup_branches() {
     let pool = crate::common::test_pool().await;
-    let user = db::create_or_get_user_by_name(&pool, "alice")
+    let user = db::create_or_get_user_by_name(&pool, "alice-user")
         .await
         .unwrap();
     let alice = crate::common::create_test_agent(&pool, "alice", None).await;
@@ -602,7 +602,7 @@ async fn http_exec_resolves_fk_id_over_lookup_name() {
     // FK points to a real credential; lookup_name points to a nonexistent one.
     // id-first resolution must use the FK, never reach the name-resolution error.
     let pool = crate::common::test_pool().await;
-    let user = db::create_or_get_user_by_name(&pool, "alice")
+    let user = db::create_or_get_user_by_name(&pool, "alice-user")
         .await
         .unwrap();
     let alice = crate::common::create_test_agent(&pool, "alice", None).await;

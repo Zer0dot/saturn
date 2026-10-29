@@ -243,7 +243,7 @@ async fn seed_watcher_with_mcp_ref(
 async fn seed_if_credentials_ready_seeds_when_credential_exists() {
     let pool = crate::common::test_pool().await;
     let alice = crate::common::create_test_agent(&pool, "alice", None).await;
-    let user = db::create_user(&pool, "alice").await.unwrap();
+    let user = db::create_user(&pool, "alice-user").await.unwrap();
     // Stash the credential the watcher's ref points at.
     let cred_key = crate::common::test_credential_key();
     let blob = saturn::credentials::encrypt(&cred_key, "fake-token");
@@ -293,7 +293,7 @@ async fn seed_if_credentials_ready_skips_when_credential_missing() {
 async fn seed_if_credentials_ready_idempotent_when_already_seeded() {
     let pool = crate::common::test_pool().await;
     let alice = crate::common::create_test_agent(&pool, "alice", None).await;
-    let user = db::create_user(&pool, "alice").await.unwrap();
+    let user = db::create_user(&pool, "alice-user").await.unwrap();
     let cred_key = crate::common::test_credential_key();
     let blob = saturn::credentials::encrypt(&cred_key, "x");
     db::create_credential(&pool, &user.id, "mcp:m:T", blob)

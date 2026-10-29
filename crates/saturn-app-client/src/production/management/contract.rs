@@ -6,6 +6,7 @@ pub(in crate::production) enum ManagementIntent {
     Terminate(Vec<String>),
     Restore(Vec<String>),
     EditAvatar(String),
+    RetryFailed,
     StopAll,
     ClearPending,
 }

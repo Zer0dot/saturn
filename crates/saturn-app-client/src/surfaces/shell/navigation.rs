@@ -390,7 +390,11 @@ pub(super) fn AgentContextMenu(
             if capabilities.retry && header.agent.status == AgentStatus::Error { MenuAction { label: "Retry", disabled: header.busy, onclick: move |_| act.call(AgentAction::Retry) } }
             if capabilities.duplicate { MenuAction { label: "Duplicate", disabled: header.busy, onclick: move |_| act.call(AgentAction::Duplicate) } }
             if capabilities.avatar { MenuAction { label: "Edit avatar", disabled: header.busy, onclick: move |_| act.call(AgentAction::Avatar) } }
-            if capabilities.delete { MenuAction { label: "Terminate", disabled: header.busy, onclick: move |_| act.call(AgentAction::Delete) } }
+            if capabilities.delete {
+                super::DelayedConfirmButton { identity: format!("terminate:{}", header.agent.id), label: "Terminate", menu: true, disabled: header.busy,
+                    description: "Stop work, clear queued callbacks and remove the workspace. History is retained.",
+                    on_confirm: move |_| act.call(AgentAction::Delete) }
+            }
             if let Some(error) = header.error { p { class: "ui-shell-menu-error", role: "status", "{error}" } }
         }
     }

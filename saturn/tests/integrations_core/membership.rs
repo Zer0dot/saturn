@@ -419,3 +419,64 @@ async fn unresolved_credential_reference_withholds_freeform_detail_and_old_diagn
     assert_eq!(detail["content_withheld"], true);
     assert!(!detail.to_string().contains("SENTINEL"));
 }
+
+#[tokio::test]
+async fn attach_publishes_one_committed_membership_invalidation_without_secrets() {
+    use saturn::events::{IntegrationActor, SystemEvent};
+    let (app, pool, events) = crate::common::test_app_with_events().await;
+    let cookie = make_test_cookie(&app, "operator").await.unwrap();
+    let owner = create_test_agent(&pool, "Owner", None).await;
+    let target = create_test_agent(&pool, "Target", None).await;
+    let integration = seed(
+        &pool,
+        "http",
+        &owner.id,
+        "Shared HTTP",
+        json!({
+            "tool_name":"test_membership", "headers":{"X-Secret":"DO_NOT_BROADCAST"},
+        }),
+    )
+    .await;
+    let mut first = events.subscribe();
+    let mut second = events.subscribe();
+    let endpoint = format!(
+        "/api/v1/agents/{}/integrations/{}/attach",
+        target.id, integration.id
+    );
+    let response = app
+        .clone()
+        .oneshot(req(Method::POST, &endpoint, &cookie))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let user = db::get_user_by_name(&pool, "operator")
+        .await
+        .unwrap()
+        .unwrap();
+    for receiver in [&mut first, &mut second] {
+        let event = receiver.try_recv().expect("membership invalidation");
+        assert_eq!(event.event_name(), "integration.updated");
+        assert!(
+            matches!(&event, SystemEvent::IntegrationUpdated { by:IntegrationActor::User(id), .. } if id == &user.id)
+        );
+        let payload = serde_json::to_value(event).unwrap();
+        assert_eq!(payload["agent_id"], target.id);
+        assert_eq!(payload["id"], integration.id);
+        assert_eq!(payload["fields_changed"], json!(["attachments"]));
+        assert!(!payload.to_string().contains("DO_NOT_BROADCAST"));
+    }
+    assert_eq!(
+        db::get_integrations_for_agent(&pool, &target.id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let response = app
+        .oneshot(req(Method::POST, &endpoint, &cookie))
+        .await
+        .unwrap();
+    assert_eq!(body_json(response).await["status"], "already_connected");
+    assert!(first.try_recv().is_err());
+    assert!(second.try_recv().is_err());
+}

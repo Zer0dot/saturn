@@ -6,7 +6,10 @@
 //! - **schedule**/**webhook**: no namespace — just joins the trigger's fanout list.
 
 use super::{ToolContext, ToolResult};
-use crate::db;
+use crate::{
+    db,
+    events::{self, IntegrationActor, SystemEvent},
+};
 use genai::chat::Tool;
 use serde_json::{json, Value};
 
@@ -36,7 +39,14 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         return ToolResult::Error("Missing 'integration_id'".into());
     };
 
-    attach(ctx.pool, ctx.agent_id, integration_id).await
+    attach(
+        ctx.pool,
+        ctx.agent_id,
+        integration_id,
+        ctx.events,
+        IntegrationActor::Agent(ctx.agent_id.to_owned()),
+    )
+    .await
 }
 
 /// Existing four-kind attachment semantics shared by the agent tool and human REST.
@@ -45,6 +55,8 @@ pub(crate) async fn attach(
     pool: &sqlx::SqlitePool,
     agent_id: &str,
     integration_id: &str,
+    events: &tokio::sync::broadcast::Sender<SystemEvent>,
+    by: IntegrationActor,
 ) -> ToolResult {
     let integration = match db::get_integration(pool, integration_id).await {
         Ok(Some(i)) => i,
@@ -197,5 +209,54 @@ pub(crate) async fn attach(
         return ToolResult::Error(format!("Failed to attach: {}", e));
     }
 
+    events::emit(
+        events,
+        SystemEvent::IntegrationUpdated {
+            id: integration.id,
+            agent_id: agent_id.to_owned(),
+            kind: integration.kind,
+            fields_changed: vec!["attachments".into()],
+            by,
+        },
+    );
     ToolResult::Success(success_payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn agent_membership_event_is_emitted_only_for_a_new_attachment() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        db::run_migrations(&pool).await.unwrap();
+        let agent = db::create_agent(&pool, "Target", None, None, None, None, None, None, false)
+            .await
+            .unwrap();
+        let integration = db::create_integration(
+            &pool, "webhook", "webhook", "Inbox", "{}", true, "shared", "agent", &agent.id,
+        )
+        .await
+        .unwrap();
+        let (events, mut receiver) = tokio::sync::broadcast::channel(8);
+        let by = IntegrationActor::Agent(agent.id.clone());
+        assert!(matches!(
+            attach(&pool, &agent.id, &integration.id, &events, by.clone()).await,
+            ToolResult::Success(_)
+        ));
+        let event = receiver.try_recv().unwrap();
+        assert!(
+            matches!(event, SystemEvent::IntegrationUpdated { id, agent_id, kind, fields_changed, by: IntegrationActor::Agent(actor) }
+            if id == integration.id && agent_id == agent.id && kind == "webhook" && fields_changed == ["attachments"] && actor == agent.id)
+        );
+        assert!(matches!(
+            attach(&pool, &agent.id, &integration.id, &events, by).await,
+            ToolResult::Success(_)
+        ));
+        assert!(receiver.try_recv().is_err());
+    }
 }

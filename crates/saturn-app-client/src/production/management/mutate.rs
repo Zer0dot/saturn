@@ -27,13 +27,13 @@ impl Controller {
             state.error = None;
             ticket
         };
-        spawn(async move {
+        self.spawn_owned(async move {
             if !self.current(&session, ticket) {
                 return;
             }
             let mut affected = Vec::new();
             match plan.action {
-                Action::Terminate | Action::Restore => {
+                Action::Terminate | Action::Restore | Action::RetryFailed => {
                     for id in &plan.targets {
                         if !self.current(&session, ticket) {
                             return;
@@ -47,19 +47,25 @@ impl Controller {
                         }
                         let response = if plan.action == Action::Terminate {
                             api::terminate_agent(id).await
-                        } else {
+                        } else if plan.action == Action::Restore {
                             api::restore_agent(id).await
+                        } else {
+                            api::retry_agent(id).await
                         };
                         if !self.current(&session, ticket) {
                             return;
                         }
                         let response = match response {
                             Ok(()) => {
-                                affected.push(id.clone());
+                                if plan.action != Action::RetryFailed {
+                                    affected.push(id.clone());
+                                }
                                 Ok(if plan.action == Action::Terminate {
                                     "Terminated; history retained, workspace removed".into()
-                                } else {
+                                } else if plan.action == Action::Restore {
                                     "Restored with an empty workspace".into()
+                                } else {
+                                    "Retry requested".into()
                                 })
                             }
                             Err(error)
@@ -77,8 +83,10 @@ impl Controller {
                             }
                             Err(error) => Err(if plan.action == Action::Restore {
                                 api::restore_error_message(&error)
-                            } else {
+                            } else if plan.action == Action::Terminate {
                                 format!("Terminate failed: {error}")
+                            } else {
+                                format!("Retry failed: {error}")
                             }),
                         };
                         self.state.write().results.push((id.clone(), response));

@@ -110,7 +110,7 @@ pub(super) async fn create_agent_handler(
     .await
     {
         Ok(a) => a,
-        Err(e) => return db_error(e),
+        Err(e) => return super::validate::mutation_error(e),
     };
 
     // Create + chown the agent workspace dir so bash.user can write without sudo.
@@ -180,7 +180,9 @@ pub(super) async fn update_agent_handler(
         if let Err(msg) = db::validate_agent_title(new_title) {
             return error_response(StatusCode::BAD_REQUEST, "invalid_title", &msg);
         }
-        if let Err(msg) = db::check_agent_name_available(&state.pool, new_title).await {
+        if let Err(msg) =
+            db::check_agent_name_available_except(&state.pool, new_title, Some(&id)).await
+        {
             return error_response(StatusCode::CONFLICT, "name_collision", &msg);
         }
     }
@@ -257,6 +259,26 @@ pub(super) async fn update_agent_handler(
 
     match update_result {
         Ok(Some(mut updated)) => {
+            if updated.title != agent.title
+                || updated.role != agent.role
+                || updated.system_prompt != agent.system_prompt
+                || updated.model != agent.model
+                || updated.reasoning_effort != agent.reasoning_effort
+                || updated.skill_scout_model != agent.skill_scout_model
+                || updated.skill_scout_reasoning_effort != agent.skill_scout_reasoning_effort
+                || updated.idle_timeout_secs != agent.idle_timeout_secs
+                || updated.avatar_path != agent.avatar_path
+                || updated.avatar_source_path != agent.avatar_source_path
+                || updated.avatar_transform != agent.avatar_transform
+            {
+                events::emit(
+                    &state.events,
+                    SystemEvent::AgentUpdated {
+                        id: updated.id.clone(),
+                        title: updated.title.clone(),
+                    },
+                );
+            }
             if model_changing
                 && updated.status == AgentStatus::Errored
                 && updated.ephemeral_parent_id.is_none()
@@ -324,7 +346,7 @@ pub(super) async fn update_agent_handler(
             Json(updated).into_response()
         }
         Ok(None) => error_response(StatusCode::NOT_FOUND, "not_found", "Agent not found"),
-        Err(e) => db_error(e),
+        Err(e) => super::validate::mutation_error(e),
     }
 }
 
@@ -654,11 +676,6 @@ pub(super) async fn restore_agent_handler(
         );
     }
 
-    // Check name first for a clean 409 (unique index would reject the flip anyway).
-    if let Err(msg) = db::check_agent_name_available(&state.pool, &agent.title).await {
-        return error_response(StatusCode::CONFLICT, "name_collision", &msg);
-    }
-
     // Restore counts against the persistent-agent cap like a fresh spawn.
     if state.config.limits.enabled {
         match db::check_persistent_agent_cap(&state.pool, state.config.limits.max_persistent_agents)
@@ -715,6 +732,12 @@ pub(super) async fn restore_agent_handler(
         }
         Err(e) => return db_error(e),
     }
+
+    let agent = match db::get_agent(&state.pool, &id).await {
+        Ok(Some(agent)) => agent,
+        Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found", "Agent not found"),
+        Err(error) => return db_error(error),
+    };
 
     // Workspace was removed on termination; recreate empty for file tools.
     if state.config.workspace.enabled {
@@ -868,7 +891,7 @@ pub(super) async fn continue_conversation_handler(
 
     let agent = match db::materialize_persistent_fork(&state.pool, &fork, &title).await {
         Ok(a) => a,
-        Err(e) => return db_error(e),
+        Err(e) => return super::validate::mutation_error(e),
     };
 
     // Fresh empty workspace: inherited history may reference files it lacks.
@@ -986,7 +1009,7 @@ pub(super) async fn duplicate_agent_handler(
     let agent =
         match db::duplicate_persistent_agent(&state.pool, &source, &title, body.up_to_seq).await {
             Ok(a) => a,
-            Err(e) => return db_error(e),
+            Err(e) => return super::validate::mutation_error(e),
         };
 
     // Fresh empty workspace: copied history may reference files it lacks.

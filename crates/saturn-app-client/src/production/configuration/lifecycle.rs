@@ -162,9 +162,42 @@ pub fn changed_override<T: PartialEq + Clone>(
     }
 }
 
+pub fn needs_agent_refresh(
+    revision: (u64, u64, u32),
+    seen: Option<&(u64, u64, u32)>,
+    busy: bool,
+    loading: bool,
+) -> bool {
+    revision != (0, 0, 0) && seen != Some(&revision) && !busy && !loading
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_agent_refreshes_for_skill_integration_and_configuration_changes() {
+        for revision in [(0, 0, 1), (0, 1, 0), (1, 0, 0)] {
+            assert!(needs_agent_refresh(revision, None, false, false));
+            assert!(!needs_agent_refresh(
+                revision,
+                Some(&revision),
+                false,
+                false
+            ));
+        }
+        assert!(!needs_agent_refresh((0, 0, 0), None, false, false));
+    }
+
+    #[test]
+    fn deferred_refresh_replays_after_write_and_initial_read_settle() {
+        let previous = (0, 0, 1);
+        let latest = (0, 0, 3);
+        assert!(!needs_agent_refresh(latest, Some(&previous), true, false));
+        assert!(!needs_agent_refresh(latest, Some(&previous), false, true));
+        assert!(needs_agent_refresh(latest, Some(&previous), false, false));
+    }
+
     fn agent(id: &str) -> Target {
         Target::Agent(id.into())
     }

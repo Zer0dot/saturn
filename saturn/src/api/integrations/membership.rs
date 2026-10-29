@@ -17,7 +17,7 @@ use serde_json::json;
 pub(super) async fn attach(
     State(state): State<AppState>,
     Path((agent_id, int_id)): Path<(String, String)>,
-    CurrentUser(_): CurrentUser,
+    CurrentUser(user): CurrentUser,
 ) -> Response {
     if let Err(response) = live_target(&state, &agent_id).await {
         return response;
@@ -37,7 +37,15 @@ pub(super) async fn attach(
             "Private-artifact integrations can only attach to their bound owner",
         );
     }
-    match tools::attach_integration::attach(&state.pool, &agent_id, &int_id).await {
+    match tools::attach_integration::attach(
+        &state.pool,
+        &agent_id,
+        &int_id,
+        &state.events,
+        IntegrationActor::User(user.id),
+    )
+    .await
+    {
         ToolResult::Success(value) => Json(value).into_response(),
         ToolResult::Error(message) => {
             error_response(StatusCode::BAD_REQUEST, "cannot_attach", &message)

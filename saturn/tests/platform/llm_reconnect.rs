@@ -979,7 +979,7 @@ async fn model_put_linearizes_before_recovered_old_attempt_finalization() {
         );
     }
     let (app, state) = crate::common::test_app_with_config_and_state(config).await;
-    let cookie = crate::common::make_test_cookie(&app, "finalization-racer")
+    let cookie = crate::common::make_test_cookie(&app, "finalization-racer-user")
         .await
         .unwrap();
     let agent = db::create_agent(
@@ -1198,7 +1198,7 @@ async fn accepted_model_put_supersedes_recovered_old_fatal_response() {
         );
     }
     let (app, state) = crate::common::test_app_with_config_and_state(config).await;
-    let cookie = crate::common::make_test_cookie(&app, "fatal-racer")
+    let cookie = crate::common::make_test_cookie(&app, "fatal-racer-user")
         .await
         .unwrap();
     let agent = db::create_agent(
@@ -1353,7 +1353,7 @@ async fn terminal_stop_beats_model_put_and_old_fatal_boundary() {
         );
     }
     let (app, state) = crate::common::test_app_with_config_and_state(config).await;
-    let cookie = crate::common::make_test_cookie(&app, "terminal-racer")
+    let cookie = crate::common::make_test_cookie(&app, "terminal-racer-user")
         .await
         .unwrap();
     let agent = db::create_agent(

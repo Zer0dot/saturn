@@ -128,7 +128,7 @@ async fn login(
             }
             match db::create_or_get_user_by_name(&state.pool, trimmed).await {
                 Ok(u) => u,
-                Err(e) => return db_error(e),
+                Err(e) => return super::login_name_error(e),
             }
         }
     };

@@ -26,3 +26,16 @@ pub(super) fn invalid_reasoning_effort_error(field: &str) -> Response {
         &format!("`{field}` must be one of: off, low, medium, high, xhigh, max."),
     )
 }
+
+pub(super) fn mutation_error(error: sqlx::Error) -> Response {
+    if error.as_database_error().is_some_and(|error| {
+        error.is_unique_violation() && error.message().contains("agents.title")
+    }) {
+        return error_response(
+            StatusCode::CONFLICT,
+            "name_collision",
+            "The agent name is already in use",
+        );
+    }
+    super::super::db_error(error)
+}

@@ -30,6 +30,21 @@ pub use open::{authed_routes, public_routes, require_auth, session_user, OPEN_CO
 
 const MAX_DISPLAY_NAME_LEN: usize = 64;
 
+fn login_name_error(error: sqlx::Error) -> Response {
+    match error {
+        sqlx::Error::Database(ref cause)
+            if cause.is_unique_violation() && cause.message().contains("users.display_name") =>
+        {
+            error_response(
+                StatusCode::CONFLICT,
+                "name_collision",
+                "this display_name is no longer available",
+            )
+        }
+        other => db_error(other),
+    }
+}
+
 /// Validates an IANA timezone string (empty = None); normalized or error.
 pub(crate) fn parse_iana_timezone(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
@@ -125,7 +140,9 @@ async fn set_my_display_name(
         Err(resp) => return resp,
     };
     // Cross-namespace agent-vs-user check (same guard as POST /login).
-    if let Err(msg) = db::check_user_name_available(&state.pool, trimmed).await {
+    if let Err(msg) =
+        db::check_user_name_available_except(&state.pool, trimmed, Some(&user.id)).await
+    {
         return error_response(StatusCode::CONFLICT, "name_collision", &msg);
     }
     // Cheap pre-check; the UPDATE below catches the same collision under a

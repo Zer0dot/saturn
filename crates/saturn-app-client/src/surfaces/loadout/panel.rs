@@ -8,6 +8,8 @@ use dioxus::prelude::*;
 pub fn LoadoutView(
     model: LoadoutModel,
     on_intent: EventHandler<LoadoutIntent>,
+    #[props(default)] on_apply_name: Option<EventHandler<()>>,
+    #[props(default)] name_can_apply: bool,
     #[props(default = true)] show_heading: bool,
     #[props(default)] capabilities: LoadoutCapabilities,
 ) -> Element {
@@ -26,8 +28,15 @@ pub fn LoadoutView(
                 p { role: "status", "Loading Loadout…" }
             } else {
                 section { class: "loadout-section", aria_label: "Agent configuration",
-                    TextField { id: format!("{prefix}-name"), label: "Name", value: model.name, disabled: blocked,
-                        on_input: move |v| on_intent.call(LoadoutIntent::Name(v)), }
+                    div { class: "loadout-name-field",
+                        TextField { id: format!("{prefix}-name"), label: "Name", value: model.name, disabled: blocked,
+                            on_input: move |v| on_intent.call(LoadoutIntent::Name(v)),
+                            on_confirm: on_apply_name.filter(|_| name_can_apply && !blocked), }
+                        if let Some(apply) = on_apply_name {
+                            ActionButton { label: "Save name", disabled: blocked || !name_can_apply,
+                                onclick: move |_| apply.call(()), }
+                        }
+                    }
                     if capabilities.role { TextField { id: format!("{prefix}-role"), label: "Discovery role", value: model.role, disabled: blocked,
                         on_input: move |v| on_intent.call(LoadoutIntent::Role(v)), } }
                 }

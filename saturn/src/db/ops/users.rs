@@ -14,8 +14,56 @@ fn row_to_user(r: UserRow) -> User {
     }
 }
 
+async fn name_available_on(
+    connection: &mut sqlx::SqliteConnection,
+    name: &str,
+    exclude_id: Option<&str>,
+) -> Result<bool, sqlx::Error> {
+    if name.eq_ignore_ascii_case(SYSTEM_USER_ID) {
+        return Ok(false);
+    }
+    sqlx::query_scalar(
+        "SELECT NOT EXISTS(SELECT 1 FROM users WHERE display_name = ? COLLATE NOCASE AND (? IS NULL OR id != ?))
+         AND NOT EXISTS(SELECT 1 FROM agents WHERE title = ? COLLATE NOCASE AND status != 'terminated' AND ephemeral_parent_id IS NULL)",
+    ).bind(name).bind(exclude_id).bind(exclude_id).bind(name)
+    .fetch_one(connection).await
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("UNIQUE constraint failed: {0}")]
+struct NameCollision(&'static str);
+
+impl sqlx::error::DatabaseError for NameCollision {
+    fn message(&self) -> &str {
+        self.0
+    }
+    fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+        None
+    }
+    fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+        self
+    }
+    fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+        self
+    }
+    fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+        self
+    }
+    fn kind(&self) -> sqlx::error::ErrorKind {
+        sqlx::error::ErrorKind::UniqueViolation
+    }
+}
+
+pub(super) fn name_collision(column: &'static str) -> sqlx::Error {
+    sqlx::Error::Database(Box::new(NameCollision(column)))
+}
+
 /// Create a user; errors if the display name already exists.
 pub async fn create_user(pool: &SqlitePool, display_name: &str) -> Result<User, sqlx::Error> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    if !name_available_on(&mut tx, display_name, None).await? {
+        return Err(name_collision("users.display_name"));
+    }
     let id = new_id();
     let ts = now();
 
@@ -23,9 +71,10 @@ pub async fn create_user(pool: &SqlitePool, display_name: &str) -> Result<User, 
         .bind(&id)
         .bind(display_name)
         .bind(ts)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
 
+    tx.commit().await?;
     Ok(User {
         id,
         display_name: display_name.to_string(),
@@ -96,31 +145,34 @@ pub async fn create_user_with_id(
     if id.eq_ignore_ascii_case(SYSTEM_USER_ID) {
         return Err(CreateUserWithIdError::SentinelId);
     }
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let existing =
+        sqlx::query_as::<_, UserRow>(&format!("SELECT {USER_COLUMNS} FROM users WHERE id = ?"))
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if let Some(row) = existing {
+        return Ok(row_to_user(row));
+    }
+    if !name_available_on(&mut tx, display_name, None).await? {
+        return Err(CreateUserWithIdError::DisplayNameTaken(
+            display_name.to_owned(),
+        ));
+    }
     let ts = now();
-    match sqlx::query("INSERT INTO users (id, display_name, created_at) VALUES (?, ?, ?)")
+    sqlx::query("INSERT INTO users (id, display_name, created_at) VALUES (?, ?, ?)")
         .bind(id)
         .bind(display_name)
         .bind(ts)
-        .execute(pool)
-        .await
-    {
-        Ok(_) => Ok(User {
-            id: id.to_string(),
-            display_name: display_name.to_string(),
-            timezone: None,
-            created_at: ts,
-        }),
-        Err(sqlx::Error::Database(e)) if e.message().contains("users.id") => {
-            // Concurrent insert won the race for this id. Return their row.
-            get_user(pool, id)
-                .await?
-                .ok_or_else(|| CreateUserWithIdError::Db(sqlx::Error::RowNotFound))
-        }
-        Err(sqlx::Error::Database(e)) if e.message().contains("users.display_name") => Err(
-            CreateUserWithIdError::DisplayNameTaken(display_name.to_string()),
-        ),
-        Err(e) => Err(CreateUserWithIdError::Db(e)),
-    }
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(User {
+        id: id.to_string(),
+        display_name: display_name.to_string(),
+        timezone: None,
+        created_at: ts,
+    })
 }
 
 /// Updates display_name (true if a row changed); UNIQUE violations surface
@@ -130,34 +182,52 @@ pub async fn set_user_display_name(
     user_id: &str,
     display_name: &str,
 ) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    if !name_available_on(&mut tx, display_name, Some(user_id)).await? {
+        return Err(name_collision("users.display_name"));
+    }
     let result = sqlx::query("UPDATE users SET display_name = ? WHERE id = ?")
         .bind(display_name)
         .bind(user_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(result.rows_affected() > 0)
 }
 
-/// Get-or-create by display name; INSERT-then-SELECT avoids TOCTOU races on
-/// concurrent first logins.
+/// Exact principal lookup and serialized admission of a previously unused name.
 pub async fn create_or_get_user_by_name(
     pool: &SqlitePool,
     display_name: &str,
 ) -> Result<User, sqlx::Error> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let existing = sqlx::query_as::<_, UserRow>(&format!(
+        "SELECT {USER_COLUMNS} FROM users WHERE display_name = ?"
+    ))
+    .bind(display_name)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(row) = existing {
+        return Ok(row_to_user(row));
+    }
+    if !name_available_on(&mut tx, display_name, None).await? {
+        return Err(name_collision("users.display_name"));
+    }
     let id = new_id();
     let ts = now();
-    sqlx::query(
-        "INSERT INTO users (id, display_name, created_at) VALUES (?, ?, ?) \
-         ON CONFLICT(display_name) DO NOTHING",
-    )
-    .bind(&id)
-    .bind(display_name)
-    .bind(ts)
-    .execute(pool)
-    .await?;
-    get_user_by_name(pool, display_name)
-        .await?
-        .ok_or(sqlx::Error::RowNotFound)
+    sqlx::query("INSERT INTO users (id, display_name, created_at) VALUES (?, ?, ?)")
+        .bind(&id)
+        .bind(display_name)
+        .bind(ts)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(User {
+        id,
+        display_name: display_name.to_string(),
+        timezone: None,
+        created_at: ts,
+    })
 }
 
 pub async fn list_users(pool: &SqlitePool) -> Result<Vec<User>, sqlx::Error> {
@@ -185,12 +255,26 @@ pub async fn set_user_timezone(
     Ok(result.rows_affected() > 0)
 }
 
-/// Rejects a display name colliding with an active non-fork agent title
-/// (user dups already caught by UNIQUE).
+/// Rejects case-insensitive collisions with user or active persistent-agent names.
 pub async fn check_user_name_available(pool: &SqlitePool, name: &str) -> Result<(), String> {
+    check_user_name_available_except(pool, name, None).await
+}
+
+pub async fn check_user_name_available_except(
+    pool: &SqlitePool,
+    name: &str,
+    exclude_id: Option<&str>,
+) -> Result<(), String> {
     // Reserve `system` (case-insensitive) — the sentinel must not be shadowable.
     if name.eq_ignore_ascii_case(SYSTEM_USER_ID) {
         return Err("'system' is a reserved name".to_string());
+    }
+    let user_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE display_name = ? COLLATE NOCASE AND (? IS NULL OR id != ?))",
+    ).bind(name).bind(exclude_id).bind(exclude_id).fetch_one(pool).await
+        .map_err(|error| format!("db error checking user-name collision: {error}"))?;
+    if user_exists {
+        return Err(format!("a user named '{name}' already exists"));
     }
     let agent_exists = super::agents::active_agent_title_taken(pool, name)
         .await

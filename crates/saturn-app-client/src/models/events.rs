@@ -150,6 +150,10 @@ pub enum SseEvent {
         entry: HistoryEntry,
     },
 
+    /// Metadata-only invalidation; full configuration uses its authenticated API.
+    #[serde(rename = "agent_updated")]
+    AgentUpdated { id: String, title: String },
+
     #[serde(rename = "agent_status_changed")]
     AgentStatusChanged { id: String, status: String },
 
@@ -314,6 +318,9 @@ pub enum SseEvent {
     #[serde(rename = "integration_updated")]
     IntegrationUpdated { id: String, agent_id: String },
 
+    #[serde(rename = "integration_detached")]
+    IntegrationDetached { id: String, agent_id: String },
+
     #[serde(rename = "integration_deleted")]
     IntegrationDeleted { id: String, agent_id: String },
 
@@ -409,6 +416,24 @@ pub enum SseEvent {
 
     /// A skill entered/left an agent's loadout (prompt-visibility set);
     /// refetch `GET /agents/{id}/skills`. `attached_by`: scout|self|user.
+    /// Skill-body mutations are metadata-only invalidations, including
+    /// operator/REST changes where there is no originating agent.
+    #[serde(rename = "skill_created")]
+    SkillCreated {
+        agent_id: Option<String>,
+        skill_name: String,
+    },
+    #[serde(rename = "skill_updated")]
+    SkillUpdated {
+        agent_id: Option<String>,
+        skill_name: String,
+    },
+    #[serde(rename = "skill_deleted")]
+    SkillDeleted {
+        agent_id: Option<String>,
+        skill_name: String,
+    },
+
     #[serde(rename = "skill_attached")]
     SkillAttached {
         #[serde(default)]
@@ -531,6 +556,34 @@ mod tests {
         let event = serde_json::from_str::<SseEvent>(r#"{"type":"codex_auth_invalidated"}"#)
             .expect("the backend event must reach the mounted client");
         assert!(matches!(event, SseEvent::CodexAuthInvalidated {}));
+    }
+
+    #[test]
+    fn integration_detached_deserializes_server_membership_event() {
+        for actor in ["user", "agent"] {
+            let event = serde_json::from_value::<SseEvent>(serde_json::json!({
+                "type": "integration_detached",
+                "id": "shared-integration",
+                "agent_id": "detaching-agent",
+                "kind": "http",
+                "by": {"kind": actor, "id": "initiator"}
+            }))
+            .expect("the server detach event must reach the membership handler");
+            match event {
+                SseEvent::IntegrationDetached { id, agent_id } => {
+                    assert_eq!(id, "shared-integration");
+                    assert_eq!(agent_id, "detaching-agent");
+                }
+                other => panic!("wrong variant: {other:?}"),
+            }
+        }
+        for missing in ["id", "agent_id"] {
+            let mut event = serde_json::json!({
+                "type": "integration_detached", "id": "shared", "agent_id": "target"
+            });
+            event.as_object_mut().unwrap().remove(missing);
+            assert!(serde_json::from_value::<SseEvent>(event).is_err());
+        }
     }
 
     #[test]
@@ -737,6 +790,52 @@ mod tests {
                 assert_eq!(set_by_user_id, "u3");
             }
             other => panic!("wrong variant: {other:?}"),
+        }
+    }
+    #[test]
+    fn agent_updated_is_metadata_only_and_matches_runtime_wire() {
+        let event: SseEvent =
+            serde_json::from_str(r#"{"type":"agent_updated","id":"a1","title":"Committed name"}"#)
+                .unwrap();
+        assert!(matches!(&event, SseEvent::AgentUpdated { id, title }
+            if id == "a1" && title == "Committed name"));
+        // Same-title prompt edits still produce an invalidation event. The
+        // DTO deliberately has no prompt/configuration fields to copy to drafts.
+        assert!(
+            serde_json::from_str::<SseEvent>(r#"{"type":"agent_updated","id":"a1"}"#,).is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod skill_mutation_wire_tests {
+    use super::*;
+    #[test]
+    fn skill_body_invalidations_admit_operator_and_agent_origins_without_content() {
+        for kind in ["skill_created", "skill_updated", "skill_deleted"] {
+            for origin in [None, Some("agent-1")] {
+                let event: SseEvent = serde_json::from_value(
+                    serde_json::json!({"type":kind,"agent_id":origin,"skill_name":"review-build"}),
+                )
+                .unwrap();
+                let (agent_id, skill_name) = match event {
+                    SseEvent::SkillCreated {
+                        agent_id,
+                        skill_name,
+                    }
+                    | SseEvent::SkillUpdated {
+                        agent_id,
+                        skill_name,
+                    }
+                    | SseEvent::SkillDeleted {
+                        agent_id,
+                        skill_name,
+                    } => (agent_id, skill_name),
+                    _ => panic!("skill metadata mutation"),
+                };
+                assert_eq!(agent_id.as_deref(), origin);
+                assert_eq!(skill_name, "review-build");
+            }
         }
     }
 }
