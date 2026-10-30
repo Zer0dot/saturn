@@ -545,9 +545,41 @@ module.exports.runNext16Conversation = async ({page, context, api, check: report
       assert.equal(tall.jump, false, 'further growth still does not raise Jump to latest');
       assert(tall.scrollHeight - tall.scrollTop - tall.clientHeight < 8, 'still following after growth');
       await shot('394-following-growth');
-      await composer().fill('reading position preserved');
-      await page.locator('.cv-transcript').evaluate(node => { node.scrollTop = Math.round(node.scrollHeight * 0.45); });
-      await until(metrics, value => value.jump, 'scrolling away raises Jump to latest', 5000);
+      const jumpSamples = [];
+      let jumpStage = 'composer-shrink', jumpObserved = 0, jumpDropped = 0, jumpRetentionFailed = false;
+      const observedMetrics = async () => {
+        const value = await metrics();
+        try {
+          jumpObserved++;
+          if (jumpSamples.length === 128) { jumpSamples.shift(); jumpDropped++; }
+          jumpSamples.push(value);
+        } catch { jumpRetentionFailed = true; }
+        return value;
+      };
+      try {
+        await composer().fill('reading position preserved');
+        jumpStage = 'programmatic-scroll';
+        await page.locator('.cv-transcript').evaluate(node => { node.scrollTop = Math.round(node.scrollHeight * 0.45); });
+        jumpStage = 'original-jump-poll';
+        await until(observedMetrics, value => value.jump, 'scrolling away raises Jump to latest', 5000);
+      } catch (error) {
+        await captureFailure(async scope => {
+          scope.publish(() => record('394-failure-geometry', {
+            subjectId: subject.id, stage: jumpStage,
+            beforeShrink: {single, oneLine, twoLines, tall},
+            poll: {source: 'ORIGINAL-METRICS-POLL', limit: 128, observed: jumpObserved,
+              dropped: jumpDropped, retentionFailed: jumpRetentionFailed, samples: jumpSamples},
+            identitiesAtGeometryRead: 'NOT_SAMPLED',
+          }));
+          const hydration = await scope.probe(() => hydrationSnapshot(page).catch(() => null));
+          scope.publish(() => record('394-failure-identities', {
+            samplePhase: 'POST-FAILURE', subjectId: subject.id,
+            state: hydration ? 'READ' : 'READ_FAILED',
+            route: hydration?.route, owner: hydration?.owner, transcript: hydration?.transcript,
+          }));
+        });
+        throw error;
+      }
       const reading = await metrics();
       const readingAnchor = await anchor();
       assert(readingAnchor, 'a fully visible paragraph exists at the reading position');
@@ -703,6 +735,8 @@ module.exports.runNext16Conversation = async ({page, context, api, check: report
         try { await run(); } catch (error) { cleanupErrors.push(`${name}: ${error.message}`); }
       };
       let failure = null;
+      let heldMessageId = null;
+      let canonicalMessage = null;
       try {
         cdp = await page.context().newCDPSession(page);
         await cdp.send('Network.enable');
@@ -758,6 +792,7 @@ module.exports.runNext16Conversation = async ({page, context, api, check: report
       const held = await until(heldResult, value => value !== null,
         'scheduled fire held for the halted agent with no canonical row', 90000);
       const heldMessage = held.message;
+      heldMessageId = heldMessage.id;
       // REST serialises Message.processed as a JSON boolean (db/models.rs, api/messages.rs),
       // so an integer comparison would be a false red.
       assert(heldMessage.processed === false, 'held schedule is still unprocessed in the inbox (processed === false)');
@@ -832,6 +867,7 @@ module.exports.runNext16Conversation = async ({page, context, api, check: report
       const rows = await until(() => history(subject.id),
         list => list.some(row => row.message_id === heldMessage.id), 'canonical row for the held schedule', 120000);
       const delivered = rows.find(row => row.message_id === heldMessage.id);
+      canonicalMessage = {messageId: delivered.message_id, seq: delivered.seq, origin: delivered.origin, from: delivered.from};
       assert.equal(delivered.origin, 'schedule', 'runtime classifies the delivered trigger as schedule origin');
       assert.equal(String(delivered.from), 'system', 'delivered trigger keeps its system sender');
       assert.equal(rows.filter(row => row.message_id === heldMessage.id).length, 1,
@@ -844,10 +880,12 @@ module.exports.runNext16Conversation = async ({page, context, api, check: report
         String(event.data.msg_type) === 'system' &&
         String(event.data.urgency).toLowerCase() === 'priority' &&
         String(event.data.payload || '').startsWith('[trigger:schedule:'));
-      const handoffAt = stream.findIndex(event => event.name === 'agent.history_updated' && event.data &&
-        event.data.entry && event.data.entry.message_id === heldMessage.id);
       assert(enqueueAt >= 0, 'the System/Priority enqueue was observed on the live stream');
-      assert(handoffAt >= 0, 'the canonical history handoff was observed on the live stream');
+      // REST persistence precedes emission; observe this exact row on the live transport
+      // instead of treating the REST response as a CDP delivery barrier.
+      const handoffAt = await until(() => stream.findIndex(event =>
+        event.name === 'agent.history_updated' && event.data?.entry?.message_id === heldMessage.id),
+      index => index >= 0, `live canonical history handoff for schedule ${heldMessage.id}`, 15000);
       assert(enqueueAt < handoffAt, 'the message was pending before its canonical row existed');
       assert.equal(await page.locator(`.cv-transcript .cv-human[data-message-id="${heldMessage.id}"]`).count(), 0,
         'delivered schedule never becomes a human bubble');
@@ -898,6 +936,17 @@ module.exports.runNext16Conversation = async ({page, context, api, check: report
         'a genuine self reply follows the spoofed human message');
       } catch (error) {
         failure = error;
+        await captureFailure(async scope => {
+          scope.publish(() => record('397-pending-failure', {
+            error: error.message.slice(0, 2048), agentId: subject.id, messageId: heldMessageId,
+            canonical: canonicalMessage,
+            stream: stream.filter(event => event.data?.id === heldMessageId ||
+              event.data?.entry?.message_id === heldMessageId || event.data?.agent_id === subject.id)
+              .slice(-80).map(({name, at, data}) => ({name, at, id: data?.id,
+                agentId: data?.agent_id, messageId: data?.entry?.message_id, seq: data?.entry?.seq,
+                urgency: data?.urgency, msgType: data?.msg_type})),
+          }));
+        });
       }
       // Teardown is part of the case: detach the collector and retire both agents even
       // when an assertion failed above, and surface teardown errors instead of hiding
@@ -1016,12 +1065,12 @@ ${message}` : message);
         // agent, so every hidden/pending assertion first proves we are on the halted
         // recipient and that a positive row of its own is actually mounted.
         const assertRecipientMounted = async (phase) => {
+          await waitOwnedHuman({page, until, id: recipient.id, messageId: haltedHuman.row.message_id,
+            capture: data => record(`peer-${mode}-hydration`, data)});
           assert.equal(currentId(), recipient.id, `page is showing the halted recipient ${phase}`);
           const owner = await composer().getAttribute('data-composer-owner');
           assert(owner && owner.endsWith(':' + recipient.id),
             `composer is patched for the halted recipient ${phase}: ${owner}`);
-          await waitOwnedHuman({page, until, id: recipient.id, messageId: haltedHuman.row.message_id,
-            capture: data => record(`peer-${mode}-hydration`, data)});
         };
         const assertHidden = async (phase) => {
           await assertRecipientMounted(phase);
@@ -1450,6 +1499,31 @@ ${message}` : message);
       };
       const frameStream = matchStream(transitions);
       const mutationStream = matchStream(mutationTransitions);
+      let diagnosticFailure = null;
+      try {
+        const bounded = (values, limit = 200) => ({total: values.length, truncated: values.length > limit,
+          sha256: require('node:crypto').createHash('sha256').update(JSON.stringify(values)).digest('hex'),
+          values: values.slice(-limit)});
+        const boundary = {
+          agentId: subject.id, slowMessageId: slow.row.message_id, followupMessageId: followup.row.message_id,
+          coherenceMs: COHERENCE_MS,
+          captured: {frameCount: captured.frames.length, eventCount: captured.events.length,
+            events: bounded(captured.events.filter(event => event.id === subject.id || event.agent_id === subject.id)
+              .map(({at, type, id, agent_id, status}) => ({at, type, id, agent_id, status})))},
+          status: bounded(status), frames: bounded(frames, 1600), mutations: bounded(mutations, 1600),
+          lifecycleFlips: bounded(lifecycleFlips), transitions: bounded(transitions),
+          mutationTransitions: bounded(mutationTransitions),
+          frameStream: {matches: bounded(frameStream.matches), unmatched: bounded(frameStream.unmatched)},
+          mutationStream: {matches: bounded(mutationStream.matches), unmatched: bounded(mutationStream.unmatched)},
+        };
+        if (Buffer.byteLength(JSON.stringify(boundary, null, 2), 'utf8') > 512 * 1024) {
+          throw new Error('LIFECYCLE_DIAGNOSTIC_OVERSIZE');
+        }
+        record('395-boundary', boundary);
+      } catch (error) {
+        diagnosticFailure = new Error('HARNESS_DIAGNOSTIC_WRITE_FAILED: lifecycle boundary', {cause: error});
+        try { process.stderr.write('HARNESS_DIAGNOSTIC_WRITE_FAILED: lifecycle boundary\n'); } catch {}
+      }
       assert.equal(frameStream.unmatched.length, 0,
         `every visible Working change pairs with a same-polarity lifecycle flip within ${COHERENCE_MS} ms (` +
         `unmatched: ${JSON.stringify(frameStream.unmatched)})`);
@@ -1468,6 +1542,7 @@ ${message}` : message);
         `mutation flips no more often than the lifecycle (${mutationTransitions.length} vs ${lifecycleFlips.length})`);
       assert((await history(subject.id)).some(row => roleOf(row) === 'assistant' && textOf(row).includes(REPLY(MARKER.followup))),
         'follow-up reply is canonical history');
+      if (diagnosticFailure) throw diagnosticFailure;
       record('395-status', {status, frames: transitions, mutations: mutationTransitions,
         lifecycleFlips: lifecycleFlips.length, coherenceMs: COHERENCE_MS,
         lifecycleFlips: lifecycleFlips.length,

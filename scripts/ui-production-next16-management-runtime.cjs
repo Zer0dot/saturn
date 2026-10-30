@@ -6,8 +6,9 @@
 //   #410 local intentional name/prompt saves, Enter near Confirm, multiline body,
 //        existing #389 dirty guard (blocked close/switch, Keep editing, explicit
 //        Discard and continue) -- no page.goto/reload draft-retention claim.
-//   #396 same-place delayed confirm: inert for the first 1000 ms, ready + label
-//        fade after, one action, no confirm/results dialog, Escape cancels.
+//   #396/#426 same-place confirmation: one label fade on arming, stable through
+//        the 1000 ms admission gate, one action, Escape/blur cancel, reduced motion.
+//   #425 termination uses shared auto-dismiss toasts, including overlapping notices.
 //   #409 two open windows on one runtime: committed configuration sync (name,
 //        prompt, model, effort, skill membership/edits, integration membership),
 //        local draft preserved and not propagated, reload consistency.
@@ -393,6 +394,54 @@ async function runNext16Management(input = {}) {
     assert(probe.inside, `${label} receives the pointer at its centre, saw ${probe.hit}`);
   }
 
+  async function startConfirmTrace(button) {
+    await button.evaluate(node => {
+      const trace = {samples: [], clickedAtMs: null, armedAtMs: null, readyAtMs: null, stopped: false};
+      const started = performance.now();
+      node.__confirmTrace = trace;
+      node.addEventListener('click', () => { trace.clickedAtMs = performance.now() - started; },
+        {once: true, capture: true});
+      const sample = () => {
+        const atMs = performance.now() - started;
+        const armed = node.getAttribute('data-confirm-armed') === 'true';
+        const ready = node.getAttribute('data-confirm-ready') === 'true';
+        if (armed && trace.armedAtMs === null) trace.armedAtMs = atMs;
+        if (ready && trace.readyAtMs === null) trace.readyAtMs = atMs;
+        const label = node.querySelector('.ui-inline-confirm-label');
+        const original = label.children[0];
+        const confirm = label.children[1];
+        const rect = node.getBoundingClientRect();
+        trace.samples.push({atMs, armed, ready,
+          wrapperOpacity: Number(getComputedStyle(label).opacity),
+          originalOpacity: Number(getComputedStyle(original).opacity),
+          confirmOpacity: Number(getComputedStyle(confirm).opacity),
+          transitionDuration: getComputedStyle(confirm).transitionDuration,
+          rect: {x: rect.x, y: rect.y, width: rect.width, height: rect.height}});
+      };
+      const observer = new MutationObserver(() => {
+        const atMs = performance.now() - started;
+        if (node.getAttribute('data-confirm-armed') === 'true' && trace.armedAtMs === null) trace.armedAtMs = atMs;
+        if (node.getAttribute('data-confirm-ready') === 'true' && trace.readyAtMs === null) trace.readyAtMs = atMs;
+      });
+      observer.observe(node, {attributes: true, attributeFilter: ['data-confirm-armed', 'data-confirm-ready']});
+      sample();
+      function frame() {
+        if (!trace.stopped && node.isConnected && performance.now() - started < 1800) {
+          sample();
+          requestAnimationFrame(frame);
+        } else observer.disconnect();
+      }
+      requestAnimationFrame(frame);
+    });
+  }
+  async function readConfirmTrace(button, stop = false) {
+    return button.evaluate((node, stop) => {
+      const trace = node.__confirmTrace;
+      if (stop) trace.stopped = true;
+      return trace;
+    }, stop);
+  }
+
   // ---- fixtures ----------------------------------------------------------
   async function newAgent(title) {
     const body = await api('POST', 'agents', {title});
@@ -572,7 +621,7 @@ async function runNext16Management(input = {}) {
     });
 
     // ---------------------------------------------------------------- #396
-    await runCase('management #396 confirm is inert for 1000 ms, then ready with a real label fade and one action', async () => {
+    await runCase('management #396/#426 confirm fades once and stays visible through the 1000 ms safety gate', async () => {
       const id = await newAgent('UI396 delayed confirm');
       const cancel = await newAgent('UI396 escape cancel');
       await openManagement();
@@ -581,6 +630,8 @@ async function runNext16Management(input = {}) {
       assert.equal(await row.getByRole('button', {name: 'Terminate', exact: true}).count(), 1,
         'existing row action is the in-place Terminate control');
       const recorder = recordRequests();
+      const reducedMotion = await page.evaluate(() => matchMedia('(prefers-reduced-motion: reduce)').matches);
+      await page.emulateMedia({reducedMotion: 'no-preference'});
       try {
         // A raw mouse click performs no scroll-into-view, so bring the row into the
         // viewport first and prove the pointer actually lands on this row's control.
@@ -598,37 +649,45 @@ async function runNext16Management(input = {}) {
         assert.equal(hitRow, id,
           `pointer position hits this row's inline confirm control, hit ${JSON.stringify(hitRow)}`);
         const terminatePosts = () => writesMatching(recorder, new RegExp(`/agents/${id}/(terminate|delete)$`));
-        const wrapperOpacity = () => row.locator('.ui-inline-confirm-label').evaluate(node =>
-          Number(getComputedStyle(node).opacity));
-
+        await startConfirmTrace(button);
         const t0 = Date.now();
         await page.mouse.click(cx, cy);
-        await until(() => row.locator('button.ui-inline-confirm').first().getAttribute('data-confirm-armed'),
-          value => value === 'true', 'first activation arms in place');
-        assert.equal(terminatePosts().length, 0, 'arming click must not act');
+        await page.mouse.click(cx, cy);
+        assert(Date.now() - t0 < CONFIRM_ARM_MS, 'rapid second pointer activation landed inside the gate');
+        await until(() => button.getAttribute('data-confirm-armed'), value => value === 'true',
+          'first activation arms in place');
+        assert.equal(terminatePosts().length, 0, 'first and rapid second activation must not act');
         assert.equal(await button.getAttribute('data-confirm-ready'), 'false', 'not ready immediately');
         assert.equal(await button.getAttribute('aria-label'), 'Confirm', 'same control now offers Confirm');
-        // ui-shell.css gives the wrapper `transition: opacity .16s`, so the armed
-        // state fades it out asynchronously; asserting immediately races the
-        // transition. Wait for the settled value inside the same 1000 ms gate.
-        await until(() => wrapperOpacity(), value => value < 0.1,
-          'Confirm label wrapper fades out while waiting');
-        await shot('396-armed-waiting');
-
-        while (Date.now() - t0 < 700) await sleep(40);
-        assert.equal(await button.getAttribute('data-confirm-ready'), 'false', 'still not ready at ~700 ms');
-        assert(await wrapperOpacity() < 0.1, 'label still hidden at ~700 ms');
-        await page.mouse.click(cx, cy);
-        assert(Date.now() - t0 < CONFIRM_ARM_MS, `early click landed before the gate (${Date.now() - t0} ms)`);
-        assert.equal(terminatePosts().length, 0, 'inert early pointer activation must not act');
-        await shot('396-early-click-inert');
-
-        await until(() => button.getAttribute('data-confirm-ready'), value => value === 'true', 'confirm becomes ready');
-        const elapsed = Date.now() - t0;
-        assert(confirmArmedAt(elapsed), `ready only after the 1000 ms gate, saw ${elapsed} ms`);
-        assert(elapsed >= CONFIRM_READY_FLOOR_MS, `ready at ${elapsed} ms is inside the gate`);
-        await until(() => wrapperOpacity(), value => value >= 0.9,
-          'Confirm label wrapper faded in after the gate (data-confirm-ready CSS transition)');
+        await sleep(350);
+        assert.equal(await button.getAttribute('data-confirm-ready'), 'false', 'fade does not admit an early action');
+        await until(() => readConfirmTrace(button), trace => trace.readyAtMs !== null
+          && trace.samples.at(-1).atMs - trace.readyAtMs >= 180, 'frames before and after availability');
+        const trace = await readConfirmTrace(button, true);
+        fs.writeFileSync(path.join(outputDir, 'next16-management-426-confirm-frames.json'), JSON.stringify(trace, null, 2));
+        assert(trace.readyAtMs - trace.clickedAtMs >= CONFIRM_READY_FLOOR_MS,
+          `admission follows the 1000 ms delay: ${JSON.stringify(trace)}`);
+        const armed = trace.samples.filter(frame => frame.armed);
+        assert(armed.length >= 10, 'record actual animation frames, not only a final still');
+        assert(armed.some(frame => frame.confirmOpacity > 0.05 && frame.confirmOpacity < 0.95),
+          'the Confirm glyph has an observed intermediate fade frame');
+        assert(armed.some(frame => !frame.ready && frame.confirmOpacity >= 0.95),
+          'Confirm finishes fading before it becomes available');
+        assert(armed.some(frame => frame.ready), 'capture availability as well as the waiting state');
+        for (let i = 0; i < armed.length; i += 1) {
+          const frame = armed[i];
+          assert(frame.wrapperOpacity >= 0.95, 'the label wrapper never blanks');
+          if (i) assert(frame.confirmOpacity + 0.03 >= armed[i - 1].confirmOpacity,
+            `Confirm never vanishes and reappears: ${JSON.stringify(armed.slice(Math.max(0, i - 1), i + 1))}`);
+          if (frame.atMs - trace.armedAtMs >= 350) {
+            assert(frame.confirmOpacity >= 0.95, 'Confirm stays visible across availability');
+            assert(frame.originalOpacity <= 0.05, 'the original label stays faded out');
+          }
+          for (const key of ['x', 'y', 'width', 'height']) {
+            assert(Math.abs(frame.rect[key] - box[key]) <= 2, `no animated ${key} shift`);
+          }
+        }
+        observations.push({issue: 426, motion: 'no-preference', trace});
         const after = await button.boundingBox();
         for (const key of ['x', 'y', 'width', 'height']) {
           assert(Math.abs(after[key] - box[key]) <= 2,
@@ -647,20 +706,44 @@ async function runNext16Management(input = {}) {
         assert.equal(await page.locator('#production-management-results').count(), 0, 'no results dialog after acting');
         await shot('396-confirmed-once');
 
-        // Escape cancels a different armed control without acting.
+        await page.emulateMedia({reducedMotion: 'reduce'});
         await openCategory(page, 'Manage agents');
         const cancelRow = page.locator(`#settings-agent-management [data-management-agent="${cancel}"]`);
-        const cancelBox = await cancelRow.locator('button.ui-inline-confirm').first().boundingBox();
+        const cancelControl = cancelRow.locator('button.ui-inline-confirm').first();
+        await cancelControl.scrollIntoViewIfNeeded();
+        const cancelBox = await cancelControl.boundingBox();
+        assert(cancelBox, 'cancel control is visible');
+        await startConfirmTrace(cancelControl);
         await page.mouse.click(cancelBox.x + cancelBox.width / 2, cancelBox.y + cancelBox.height / 2);
-        await until(() => cancelRow.locator('button.ui-inline-confirm').first().getAttribute('data-confirm-armed'),
-          value => value === 'true', 'second control armed');
-        await cancelRow.locator('button.ui-inline-confirm').first().focus();
+        await until(() => cancelControl.getAttribute('data-confirm-armed'), value => value === 'true',
+          'reduced-motion control arms');
+        await sleep(250);
+        const reduced = await readConfirmTrace(cancelControl, true);
+        fs.writeFileSync(path.join(outputDir, 'next16-management-426-reduced-frames.json'), JSON.stringify(reduced, null, 2));
+        const reducedFrames = reduced.samples.filter(frame => frame.armed);
+        assert(reducedFrames.length >= 2, 'capture reduced-motion frames');
+        for (const frame of reducedFrames) {
+          assert.equal(frame.transitionDuration, '0s', 'reduced motion removes the label transition');
+          assert(frame.wrapperOpacity >= 0.95 && frame.confirmOpacity >= 0.95,
+            'Confirm is visible throughout the reduced-motion waiting state');
+        }
+        assert.equal(await cancelControl.getAttribute('data-confirm-ready'), 'false',
+          'reduced motion does not shorten admission');
+        observations.push({issue: 426, motion: 'reduce', trace: reduced});
+        await cancelControl.focus();
         await pressKey('Escape');
-        await until(() => cancelRow.locator('button.ui-inline-confirm').first().getAttribute('data-confirm-armed'),
-          value => value === 'false', 'Escape cancels arming');
+        await until(() => cancelControl.getAttribute('data-confirm-armed'), value => value === 'false',
+          'Escape cancels arming');
+        await sleep(CONFIRM_ARM_MS + 100);
+        assert.equal(await cancelControl.getAttribute('data-confirm-ready'), 'false', 'cancelled timer cannot make ready');
         assert.equal(writesMatching(recorder, new RegExp(`/agents/${cancel}/(terminate|delete)$`)).length, 0,
           'cancelled arming performs no action');
         await shot('396-escape-cancelled');
+        await cancelControl.click();
+        await until(() => cancelControl.getAttribute('data-confirm-armed'), value => value === 'true', 're-arm before blur');
+        await page.getByRole('button', {name: 'Refresh agents', exact: true}).focus();
+        await until(() => cancelControl.getAttribute('data-confirm-armed'), value => value === 'false', 'blur cancels arming');
+        await page.emulateMedia({reducedMotion: 'no-preference'});
 
         // Keyboard-only path: focused Enter arms, wait for ready, Enter acts once.
         const keyboardAgent = await newAgent('UI396 keyboard confirm');
@@ -679,10 +762,168 @@ async function runNext16Management(input = {}) {
         await until(() => writesMatching(recorder, new RegExp(`/agents/${keyboardAgent}/(terminate|delete)$`)),
           list => list.length === 1, 'keyboard Enter performs exactly one action');
         await shot('396-keyboard-confirm');
-      } finally { recorder.stop(); }
+      } finally {
+        recorder.stop();
+        await page.emulateMedia({reducedMotion: reducedMotion ? 'reduce' : 'no-preference'});
+      }
       await terminate(id);
       await terminate(cancel);
       if (await settingsDialog(page).count()) await closeSettings(page).catch(() => {});
+    });
+
+    await runCase('management #425 termination notices auto-dismiss independently with the shared toast policy', async () => {
+      const first = await newAgent('UI425 first notice');
+      const second = await newAgent('UI425 second notice');
+      const manual = await newAgent('UI425 manual dismiss');
+      const failed = await newAgent('UI425 failed termination');
+      const viewport = page.viewportSize();
+      const reduced = await page.evaluate(() => matchMedia('(prefers-reduced-motion: reduce)').matches);
+      const evidence = {times: {}, probes: []};
+      const save = () => fs.writeFileSync(path.join(outputDir, 'next16-management-425-host-and-deadlines.json'), JSON.stringify(evidence, null, 2));
+      const terminateInUi = async id => {
+        const control = page.locator(`#settings-agent-management [data-management-agent="${id}"] button.ui-inline-confirm`).first();
+        assert.equal(await control.getAttribute('aria-label'), 'Terminate', 'live row offers termination');
+        await control.click();
+        await until(() => control.getAttribute('data-confirm-ready'), value => value === 'true', 'termination confirmation ready');
+        await control.click();
+      };
+      const notice = id => page.getByText(`${id}: Terminated; history retained, workspace removed`, {exact: true});
+      // Text ranges expose every rendered line, including a wrapped UUID. A centre-only
+      // locator check would miss the native-modal occlusion that originally passed #425.
+      const frontmost = async (message, label, dialogId) => {
+        await message.waitFor({state: 'visible', timeout: 4000});
+        await until(() => message.evaluate(node => node.closest('dialog')?.id || null),
+          id => id === dialogId, `${label}: the active host receives the notice`, 4000);
+        const probe = await message.evaluate(node => {
+          const toast = node.closest('[data-toast-id]');
+          const range = document.createRange();
+          range.selectNodeContents(node);
+          const rect = box => ({x: box.x, y: box.y, width: box.width, height: box.height});
+          const text = [...range.getClientRects()].filter(box => box.width > 0 && box.height > 0).map(box => {
+            const inset = Math.min(1, box.width / 4, box.height / 4);
+            const points = [[box.x + inset, box.y + inset], [box.right - inset, box.y + inset],
+              [box.x + inset, box.bottom - inset], [box.right - inset, box.bottom - inset],
+              [box.x + box.width / 2, box.y + box.height / 2]];
+            return {...rect(box), hits: points.map(([x, y]) => {
+              const hit = document.elementFromPoint(x, y);
+              return {x, y, inside: !!hit && node.contains(hit), hit: hit && `${hit.tagName}.${hit.className}`};
+            })};
+          });
+          return {at: Date.now(), id: toast.dataset.toastId, message: node.textContent,
+            host: toast.closest('[data-toast-host]').dataset.toastHost,
+            dialogId: toast.closest('dialog')?.id || null,
+            viewport: {width: innerWidth, height: innerHeight}, rect: rect(toast.getBoundingClientRect()), text,
+            visibleCopies: document.querySelectorAll(`[data-toast-id="${toast.dataset.toastId}"]`).length};
+        });
+        evidence.probes.push({label, ...probe});
+        save();
+        assert.equal(probe.dialogId, dialogId, `${label}: toast belongs to the frontmost modal, or body`);
+        assert.equal(probe.visibleCopies, 1, `${label}: only one visible item owns this toast ID`);
+        const contained = box => box.x >= 0 && box.y >= 0
+          && box.x + box.width <= probe.viewport.width + 1 && box.y + box.height <= probe.viewport.height + 1;
+        assert(contained(probe.rect), `${label}: whole notice is viewport-contained: ${JSON.stringify(probe)}`);
+        assert(probe.text.length > 0 && probe.text.every(box => contained(box) && box.hits.every(hit => hit.inside)),
+          `${label}: every message line is readable and hit-unobscured: ${JSON.stringify(probe)}`);
+        await assertUnobstructed(message.locator('..').getByRole('button', {name: '×', exact: true}), `${label}: dismiss`);
+        return probe.id;
+      };
+      const lifetime = (start, end, label) => {
+        const elapsed = end - start;
+        assert(elapsed >= 4500 && elapsed <= 6500,
+          `${label}: shared 5000+300 deadline was neither premature nor restarted (${elapsed}ms)`);
+      };
+      const pattern = `**/api/v1/agents/${failed}/terminate`;
+      const handler = route => route.fulfill({status: 500, contentType: 'application/json',
+        body: JSON.stringify({error: 'injected_termination_failure'})});
+      let failure;
+      try {
+        await page.emulateMedia({reducedMotion: 'no-preference'});
+        await openManagement();
+        await terminateInUi(first);
+        await notice(first).waitFor({state: 'visible'});
+        evidence.times.firstVisible = Date.now();
+        const firstId = await frontmost(notice(first), 'success in Settings', 'settings-lane-dialog');
+        assert.equal(await managementStatus(page).count(), 0, 'completed termination leaves no status overlay');
+
+        await openCategory(page, 'Skills');
+        await settingsDialog(page).locator('button.settings-inventory-item').filter({hasText: skillFixture.name}).first().click();
+        await settingsDialog(page).getByRole('button', {name: 'Open shared skill editor', exact: true}).click();
+        const nested = page.locator('#production-shared-editor-dialog');
+        await nested.waitFor({state: 'visible'});
+        assert.equal(await frontmost(notice(first), 'success in nested editor', 'production-shared-editor-dialog'), firstId);
+        await shot('425-nested-host');
+        await nested.getByRole('button', {name: /^Close /}).first().click();
+        await nested.waitFor({state: 'detached'});
+        assert.equal(await frontmost(notice(first), 'nested closes to Settings', 'settings-lane-dialog'), firstId);
+        await settingsDialog(page).getByRole('button', {name: 'All items', exact: true}).click({timeout: 4000});
+        const seedCard = settingsDialog(page).locator('button.settings-inventory-item').filter({hasText: skillFixture.name});
+        await seedCard.first().waitFor({state: 'visible', timeout: 4000});
+        assert.equal(await seedCard.count(), 1, 'nested host proof restores the seeded skill inventory before leaving Settings');
+        await closeSettings();
+        assert.equal(await frontmost(notice(first), 'Settings closes to body', null), firstId);
+        await openManagement();
+        assert.equal(await frontmost(notice(first), 'body returns to new Settings host', 'settings-lane-dialog'), firstId);
+        await terminateInUi(second);
+        await notice(second).waitFor({state: 'visible'});
+        evidence.times.secondVisible = Date.now();
+        await frontmost(notice(first), 'older overlapping success', 'settings-lane-dialog');
+        await frontmost(notice(second), 'newer overlapping success', 'settings-lane-dialog');
+        await shot('425-overlapping-notices');
+        await notice(first).waitFor({state: 'detached', timeout: 7500});
+        evidence.times.firstRemoved = Date.now();
+        save();
+        lifetime(evidence.times.firstVisible, evidence.times.firstRemoved, 'notice moved across hosts');
+        await frontmost(notice(second), 'older expired, newer remains', 'settings-lane-dialog');
+        await shot('425-older-expired-newer-retained');
+        await notice(second).waitFor({state: 'detached', timeout: 7500});
+        evidence.times.secondRemoved = Date.now();
+        save();
+        lifetime(evidence.times.secondVisible, evidence.times.secondRemoved, 'newer notice');
+
+        await page.setViewportSize({width: 320, height: 740});
+        await page.emulateMedia({reducedMotion: 'reduce'});
+        await terminateInUi(manual);
+        await notice(manual).waitFor({state: 'visible'});
+        evidence.times.manualVisible = Date.now();
+        const manualId = await frontmost(notice(manual), 'narrow reduced-motion success', 'settings-lane-dialog');
+        await page.route(pattern, handler);
+        await terminateInUi(failed);
+        const errorNotice = page.getByText(new RegExp(`^${failed}: Terminate failed:.*injected_termination_failure`));
+        await errorNotice.waitFor({state: 'visible'});
+        evidence.times.errorVisible = Date.now();
+        const errorId = await frontmost(errorNotice, 'narrow reduced-motion error', 'settings-lane-dialog');
+        assert.notEqual(manualId, errorId, 'success and error have distinct shared notice IDs');
+        await frontmost(notice(manual), 'older success remains beside error', 'settings-lane-dialog');
+        assert.equal(await managementStatus(page).count(), 0, 'failed completion leaves no permanent result');
+        await shot('425-narrow-success-and-error');
+        await notice(manual).locator('..').getByRole('button', {name: '×', exact: true}).click({timeout: 4000});
+        await notice(manual).waitFor({state: 'detached', timeout: 2000});
+        evidence.times.manualRemoved = Date.now();
+        save();
+        assert(evidence.times.manualRemoved - evidence.times.manualVisible < 4500,
+          'a real, non-forced × click dismissed its own notice before automatic expiry');
+        assert(await settingsDialog(page).isVisible(), 'toast pointer events never close Settings as an outside click');
+        assert.equal(await frontmost(errorNotice, 'manual success dismissal leaves newer error', 'settings-lane-dialog'), errorId);
+        await shot('425-real-dismiss-settings-remains');
+        await errorNotice.waitFor({state: 'detached', timeout: 7500});
+        evidence.times.errorRemoved = Date.now();
+        save();
+        lifetime(evidence.times.errorVisible, evidence.times.errorRemoved, 'injected error notice');
+        assert.notEqual(await agentStatus(failed), 'terminated', 'synthetic 500 never terminates the fixture');
+        assert.equal(await managementStatus(page).count(), 0, 'no permanent status remains after expiry');
+        observations.push({issue: 425, ...evidence});
+        await shot('425-auto-dismissed');
+      } catch (error) { failure = error; throw error; }
+      finally {
+        const problems = [];
+        await page.unroute(pattern, handler).catch(error => problems.push(error.message));
+        if (viewport) await page.setViewportSize(viewport).catch(error => problems.push(error.message));
+        await page.emulateMedia({reducedMotion: reduced ? 'reduce' : 'no-preference'}).catch(error => problems.push(error.message));
+        if (problems.length) {
+          if (failure) failure.restoreProblems = problems;
+          else throw new Error(`425 fixture restore: ${problems.join('; ')}`);
+        }
+      }
     });
 
     // ---------------------------------------------------------------- #407

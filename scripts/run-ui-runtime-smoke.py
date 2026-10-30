@@ -17,6 +17,8 @@ import uuid
 IMAGE = 'ghcr.io/zer0dot/saturn-tenant@sha256:7b20bf9834384bcf025636ca372ddd907cc84c4fe709d711852f0c60743a430f'
 SOURCE = '74f686316d5fb07a53bb4c71bc6f6bfbf3c29a1d'
 ROOT = Path(__file__).resolve().parents[1]
+# Aggregate browser cap only; individual check deadlines remain unchanged.
+BROWSER_TIMEOUT_SECONDS = 1500
 
 
 class Progress:
@@ -83,10 +85,10 @@ def required_check_names(root, read=None):
 
 def run_browser(command, *, root, env, output, progress, run=subprocess.run, read=None, required=()):
     read = read or (lambda path: json.loads(path.read_text()) if path.is_file() else None)
-    progress.mark('browser', 'start', deadline_seconds=1200)
+    progress.mark('browser', 'start', deadline_seconds=BROWSER_TIMEOUT_SECONDS)
     started = progress.clock()
     try:
-        result = run(command, cwd=root, env=env, timeout=1200)
+        result = run(command, cwd=root, env=env, timeout=BROWSER_TIMEOUT_SECONDS)
         progress.mark('browser', 'end', duration_seconds=progress.clock() - started, returncode=result.returncode)
         return result.returncode
     except BaseException as error:
@@ -102,7 +104,7 @@ def run_browser(command, *, root, env, output, progress, run=subprocess.run, rea
         results = partial('check-results.json')
         observed = {row['name'] for row in (results or {}).get('checks', [])}
         progress.write(output / 'browser-abort.json', {
-            'reason': type(error).__name__, 'deadline_seconds': 1200,
+            'reason': type(error).__name__, 'deadline_seconds': BROWSER_TIMEOUT_SECONDS,
             'duration_seconds': progress.clock() - started,
             'node_progress': node, 'partial_checks': [
                 {'name': row['name'], 'passed': row['passed']} for row in (results or {}).get('checks', [])],

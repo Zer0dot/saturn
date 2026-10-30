@@ -599,6 +599,8 @@ pub struct Toast {
 pub struct ToastState {
     pub toasts: Vec<Toast>,
     next_id: u64,
+    exiting: HashSet<u64>,
+    dialog_hosts: Vec<String>,
 }
 
 impl ToastState {
@@ -614,6 +616,101 @@ impl ToastState {
 
     pub fn remove(&mut self, id: u64) {
         self.toasts.retain(|t| t.id != id);
+        self.exiting.remove(&id);
+    }
+
+    pub fn begin_exit(&mut self, id: u64) -> bool {
+        self.toasts.iter().any(|toast| toast.id == id) && self.exiting.insert(id)
+    }
+
+    pub fn is_exiting(&self, id: u64) -> bool {
+        self.exiting.contains(&id)
+    }
+
+    pub fn open_dialog_host(&mut self, token: String) {
+        if !self.dialog_hosts.contains(&token) {
+            self.dialog_hosts.push(token);
+        }
+    }
+
+    pub fn close_dialog_host(&mut self, token: &str) {
+        self.dialog_hosts.retain(|host| host != token);
+    }
+
+    pub fn active_dialog_host(&self) -> Option<&str> {
+        self.dialog_hosts.last().map(String::as_str)
+    }
+}
+
+#[cfg(test)]
+mod toast_state_tests {
+    use super::*;
+
+    #[test]
+    fn dialog_hosts_keep_mount_order_and_remove_only_their_own_token() {
+        let mut state = ToastState::default();
+        state.open_dialog_host("settings".into());
+        state.open_dialog_host("nested".into());
+        state.open_dialog_host("settings".into());
+        assert_eq!(state.active_dialog_host(), Some("nested"));
+        state.close_dialog_host("stale");
+        assert_eq!(state.active_dialog_host(), Some("nested"));
+        state.close_dialog_host("settings");
+        assert_eq!(state.active_dialog_host(), Some("nested"));
+        state.close_dialog_host("nested");
+        assert_eq!(state.active_dialog_host(), None);
+    }
+
+    #[test]
+    fn closing_the_top_host_falls_back_without_changing_notice_identity_or_age() {
+        let mut state = ToastState::default();
+        state.toasts.push(Toast {
+            id: 1,
+            kind: ToastKind::Success,
+            message: "retained".into(),
+            created_at: 123.0,
+        });
+        let original = state.toasts.clone();
+        state.open_dialog_host("settings".into());
+        state.open_dialog_host("nested".into());
+        state.close_dialog_host("nested");
+        assert_eq!(state.active_dialog_host(), Some("settings"));
+        state.close_dialog_host("settings");
+        assert_eq!(state.active_dialog_host(), None);
+        assert_eq!(state.toasts, original);
+    }
+
+    #[test]
+    fn exiting_and_removal_are_per_notice_and_survive_host_transfers() {
+        let mut state = ToastState::default();
+        for id in [1, 2] {
+            state.toasts.push(Toast {
+                id,
+                kind: ToastKind::Info,
+                message: id.to_string(),
+                created_at: id as f64,
+            });
+        }
+        assert!(state.begin_exit(1));
+        assert!(!state.begin_exit(1));
+        assert!(!state.is_exiting(2));
+        state.open_dialog_host("settings".into());
+        state.close_dialog_host("settings");
+        assert!(state.is_exiting(1));
+        state.remove(1);
+        assert_eq!(
+            state
+                .toasts
+                .iter()
+                .map(|toast| toast.id)
+                .collect::<Vec<_>>(),
+            [2]
+        );
+        assert!(!state.is_exiting(1));
+        assert!(
+            !state.begin_exit(1),
+            "an expired callback cannot resurrect a removed notice"
+        );
     }
 }
 

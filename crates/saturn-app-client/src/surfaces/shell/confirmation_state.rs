@@ -85,6 +85,38 @@ mod tests {
         assert!(!c.ready("user2:a"));
     }
     #[test]
+    fn becoming_available_keeps_the_same_armed_identity_until_a_distinct_activation() {
+        let mut c = Confirmation::default();
+        assert_eq!(c.activate("terminate:a", false), Activation::Arm(1));
+        assert!(c.armed("terminate:a"));
+        assert!(!c.ready("terminate:a"));
+        assert_eq!(c.activate("terminate:a", false), Activation::Ignore);
+        c.elapsed("terminate:a", 1);
+        assert!(
+            c.armed("terminate:a"),
+            "availability must not restart the label state"
+        );
+        assert!(c.ready("terminate:a"));
+        assert_eq!(c.activate("terminate:a", false), Activation::Confirm);
+        assert!(!c.armed("terminate:a"));
+    }
+    #[test]
+    fn cancelled_or_changed_identity_rejects_every_old_timer() {
+        let mut c = Confirmation::default();
+        c.activate("terminate:a", false);
+        c.cancel();
+        c.elapsed("terminate:a", 1);
+        assert!(!c.armed("terminate:a"));
+        assert!(!c.ready("terminate:a"));
+        assert_eq!(c.activate("terminate:b", false), Activation::Arm(2));
+        c.elapsed("terminate:a", 1);
+        c.elapsed("terminate:b", 1);
+        assert!(c.armed("terminate:b"));
+        assert!(!c.ready("terminate:b"));
+        c.elapsed("terminate:b", 2);
+        assert!(c.ready("terminate:b"));
+    }
+    #[test]
     fn lost_capability_never_confirms() {
         let mut c = Confirmation::default();
         c.activate("a", false);

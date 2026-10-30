@@ -121,12 +121,30 @@ impl Controller {
             if !self.current(&session, ticket) {
                 return;
             }
-            {
+            let results = {
                 let mut state = self.state.write();
                 state.pending = None;
                 for id in &affected {
                     state.selected.remove(id);
                 }
+                if plan.action == Action::Terminate {
+                    std::mem::take(&mut state.results)
+                } else {
+                    Vec::new()
+                }
+            };
+            if !results.is_empty() {
+                let kind = if results.iter().any(|(_, result)| result.is_err()) {
+                    crate::models::ToastKind::Error
+                } else {
+                    crate::models::ToastKind::Success
+                };
+                let message = results
+                    .into_iter()
+                    .map(|(id, result)| format!("{id}: {}", result.unwrap_or_else(|error| error)))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.on_notice.call((kind, message));
             }
             if !affected.is_empty() && self.live(&session) {
                 self.on_committed.call(ManagementCommitted {

@@ -1,4 +1,61 @@
 use dioxus::prelude::*;
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+/// Optional app bridge; the UI library does not own notification models or deadlines.
+#[derive(Clone, Copy)]
+pub struct DialogNotificationHost {
+    pub opened: Callback<String>,
+    pub closed: Callback<String>,
+    pub viewport: Callback<String, Element>,
+}
+
+fn host_token() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    format!("dialog-host-{}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+struct DialogCloseListener {
+    #[cfg(target_arch = "wasm32")]
+    element: web_sys::HtmlDialogElement,
+    #[cfg(target_arch = "wasm32")]
+    callback: wasm_bindgen::closure::Closure<dyn FnMut()>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for DialogCloseListener {
+    fn drop(&mut self) {
+        use wasm_bindgen::JsCast;
+        let _ = self
+            .element
+            .remove_event_listener_with_callback("close", self.callback.as_ref().unchecked_ref());
+    }
+}
+
+fn listen_close(id: &str, close: impl FnMut() + 'static) -> Option<DialogCloseListener> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsCast;
+        let element = web_sys::window()?
+            .document()?
+            .get_element_by_id(id)?
+            .dyn_into::<web_sys::HtmlDialogElement>()
+            .ok()?;
+        let callback = wasm_bindgen::closure::Closure::wrap(Box::new(close) as Box<dyn FnMut()>);
+        element
+            .add_event_listener_with_callback("close", callback.as_ref().unchecked_ref())
+            .ok()?;
+        Some(DialogCloseListener { element, callback })
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (id, close);
+        None
+    }
+}
 
 #[derive(Clone, Default)]
 struct DialogFocus {
@@ -60,20 +117,21 @@ fn outside_dialog(id: &str, x: f64, y: f64) -> bool {
     false
 }
 
-fn show_modal(id: &str) {
+fn show_modal(id: &str) -> bool {
     #[cfg(target_arch = "wasm32")]
     {
         use wasm_bindgen::JsCast;
-        if let Some(dialog) = web_sys::window()
+        web_sys::window()
             .and_then(|window| window.document())
             .and_then(|document| document.get_element_by_id(id))
             .and_then(|element| element.dyn_into::<web_sys::HtmlDialogElement>().ok())
-        {
-            let _ = dialog.show_modal();
-        }
+            .is_some_and(|dialog| dialog.show_modal().is_ok())
     }
     #[cfg(not(target_arch = "wasm32"))]
-    let _ = id;
+    {
+        let _ = id;
+        false
+    }
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -135,7 +193,26 @@ fn wrap_focus(id: &str, backwards: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::wrap_target;
+    use super::*;
+
+    #[test]
+    fn ssr_optional_bridge_does_not_register_or_close_an_unopened_native_dialog() {
+        fn root() -> Element {
+            let opened = use_callback(|_: String| panic!("SSR cannot open a native dialog"));
+            let closed = use_callback(|_: String| panic!("an unregistered host cannot be closed"));
+            let viewport = use_callback(|_: String| rsx! {});
+            use_context_provider(|| DialogNotificationHost {
+                opened,
+                closed,
+                viewport,
+            });
+            rsx! { DialogFrame { id: "optional", title: "Optional bridge", on_close: |_| {}, "Content" } }
+        }
+        let mut dom = VirtualDom::new(root);
+        dom.rebuild_in_place();
+        assert!(dioxus_ssr::render(&dom).contains("Content"));
+        drop(dom);
+    }
 
     #[test]
     fn tab_wraps_only_at_the_edges_or_without_a_current_control() {
@@ -158,8 +235,24 @@ pub fn DialogFrame(
     children: Element,
 ) -> Element {
     let focus = use_hook(DialogFocus::capture);
+    let notifications = use_hook(try_consume_context::<DialogNotificationHost>);
+    let token = use_hook(host_token);
+    let registered = use_hook(|| Rc::new(Cell::new(false)));
+    let listener = use_hook(|| Rc::new(RefCell::new(None::<DialogCloseListener>)));
+    let drop_listener = listener.clone();
     let drop_id = id.clone();
-    use_drop(move || focus.restore(&drop_id));
+    let drop_token = token.clone();
+    let drop_registered = registered.clone();
+    use_drop(move || {
+        drop_listener.borrow_mut().take();
+        if drop_registered.replace(false) {
+            if let Some(host) = notifications {
+                host.closed.call(drop_token);
+            }
+        }
+        focus.restore(&drop_id);
+    });
+    let mount_token = token.clone();
     let title_id = format!("{id}-title");
     let mount_id = id.clone();
     let keyboard_id = id.clone();
@@ -172,7 +265,19 @@ pub fn DialogFrame(
             id,
             class: "saturn-ui ui-dialog {class}",
             aria_labelledby: title_id.clone(),
-            onmounted: move |_| show_modal(&mount_id),
+            onmounted: move |_| {
+                if !registered.get() && show_modal(&mount_id) {
+                    registered.set(true);
+                    let close_registered = registered.clone();
+                    let close_token = mount_token.clone();
+                    *listener.borrow_mut() = listen_close(&mount_id, move || {
+                        if close_registered.replace(false) {
+                            if let Some(host) = notifications { host.closed.call(close_token.clone()); }
+                        }
+                    });
+                    if let Some(host) = notifications { host.opened.call(mount_token.clone()); }
+                }
+            },
             onpointerdown: move |event| {
                 use dioxus::html::input_data::MouseButton;
                 let point = event.client_coordinates();
@@ -210,6 +315,7 @@ pub fn DialogFrame(
                 }
             }
             {children}
+            {notifications.map(|host| host.viewport.call(token.clone())).unwrap_or_else(|| rsx! {})}
         }
     }
 }

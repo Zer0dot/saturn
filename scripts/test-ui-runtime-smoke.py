@@ -28,30 +28,37 @@ class LauncherProgressTest(unittest.TestCase):
         code = launcher.run_browser(['node', 'actual-driver'], root='/repo', env={'SYNTHETIC': '1'},
                                     output=Path('/synthetic'), progress=progress, run=run)
         self.assertEqual(code, 3)
-        self.assertEqual(calls, [(['node', 'actual-driver'], {'cwd': '/repo', 'env': {'SYNTHETIC': '1'}, 'timeout': 1200})])
+        self.assertEqual(calls, [(['node', 'actual-driver'], {'cwd': '/repo', 'env': {'SYNTHETIC': '1'}, 'timeout': 1500})])
         receipt = saved['launcher-progress.json']
         self.assertIsNone(receipt['active_phase'])
         self.assertEqual([row['state'] for row in receipt['events']], ['start', 'end'])
+        self.assertEqual(receipt['events'][0]['deadline_seconds'], 1500)
         self.assertGreater(receipt['events'][-1]['duration_seconds'], 0)
         self.assertEqual(receipt['events'][-1]['returncode'], 3)
 
     def test_actual_timeout_preserves_partial_three_state_names_without_padding_or_payload(self):
         saved, progress = self.harness()
-        timeout = subprocess.TimeoutExpired(['node'], 1200)
+        timeout = subprocess.TimeoutExpired(['node'], 1500)
         def run(*args, **kwargs):
+            self.assertEqual(kwargs['timeout'], 1500)
             raise timeout
         def read(path):
-            return ({'active': ['case-b']} if path.name == 'browser-progress.json' else {
-                'checks': [{'name': 'case-a', 'passed': False, 'error': 'withheld-private-body'}]})
+            return ({'active': ['case-not-run']} if path.name == 'browser-progress.json' else {
+                'checks': [{'name': 'case-pass', 'passed': True},
+                           {'name': 'case-fail', 'passed': False, 'error': 'withheld-private-body'}]})
         with self.assertRaises(subprocess.TimeoutExpired) as caught:
             launcher.run_browser(['node'], root='/repo', env={}, output=Path('/synthetic'),
-                                 progress=progress, run=run, read=read, required=['case-a', 'case-b'])
+                                 progress=progress, run=run, read=read,
+                                 required=['case-pass', 'case-fail', 'case-not-run'])
         self.assertIs(caught.exception, timeout)
         abort = saved['browser-abort.json']
-        self.assertEqual(abort['not_executed'], ['case-b'])
-        self.assertEqual(abort['partial_checks'], [{'name': 'case-a', 'passed': False}])
-        self.assertEqual(abort['node_progress']['active'], ['case-b'])
-        self.assertEqual(abort['deadline_seconds'], 1200)
+        self.assertEqual(abort['not_executed'], ['case-not-run'])
+        self.assertEqual(abort['partial_checks'], [{'name': 'case-pass', 'passed': True},
+                                                  {'name': 'case-fail', 'passed': False}])
+        self.assertEqual(abort['node_progress']['active'], ['case-not-run'])
+        self.assertEqual(abort['deadline_seconds'], 1500)
+        self.assertEqual(abort['required_count'], 3)
+        self.assertEqual(abort['missing_outcome'], 'NOT EXECUTED')
         self.assertFalse(abort['complete'])
         self.assertNotIn('withheld-private-body', str(saved))
 

@@ -56,6 +56,7 @@ struct Controller {
     ui: Signal<UiState>,
     avatar: Signal<AvatarModalState>,
     on_committed: EventHandler<ManagementCommitted>,
+    on_notice: EventHandler<(crate::models::ToastKind, String)>,
     mounted: Signal<crate::helpers::hooks::Mounted>,
     avatar_owner: Signal<std::rc::Rc<std::cell::RefCell<Option<crate::models::AvatarWriteGuard>>>>,
 }
@@ -262,6 +263,8 @@ pub(super) fn use_management(
         }
     });
     let avatar_owner = use_signal(|| avatar_owner);
+    let mut toasts = use_context::<Signal<crate::models::ToastState>>();
+    let on_notice = use_callback(move |(kind, message)| toasts.write().push(kind, message));
     let controller = Controller {
         owner: dioxus::dioxus_core::current_scope_id(),
         input: active,
@@ -270,6 +273,7 @@ pub(super) fn use_management(
         ui: use_context::<Signal<UiState>>(),
         avatar,
         on_committed,
+        on_notice,
         mounted,
         avatar_owner,
     };

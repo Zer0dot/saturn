@@ -1,5 +1,5 @@
 use super::*;
-use crate::models::{AgentNode, AgentStatus};
+use crate::models::{AgentNode, AgentStatus, ToastKind};
 use dioxus::dioxus_core::NoOpMutations;
 use std::{
     cell::{Cell, RefCell},
@@ -19,8 +19,9 @@ pub(super) mod request_api {
     pub async fn terminate_agent(id: &str) -> Result<(), String> {
         let request = super::held();
         request.calls.borrow_mut().push(id.to_string());
-        super::HeldResponse(request).await;
-        Ok(())
+        super::HeldResponse(request.clone()).await;
+        let failure = request.failure.borrow().clone();
+        failure.map_or(Ok(()), Err)
     }
 
     pub async fn fetch_terminated_agents() -> Result<Vec<TerminatedAgent>, String> {
@@ -44,6 +45,7 @@ struct HeldRequest {
     polled: Cell<bool>,
     dropped: Cell<bool>,
     hold_reads: Cell<bool>,
+    failure: RefCell<Option<String>>,
     calls: RefCell<Vec<String>>,
     waker: RefCell<Option<Waker>>,
 }
@@ -71,6 +73,7 @@ struct LifetimeHost {
     controller: Controller,
     show_body: Signal<bool>,
     commits: Signal<Vec<ManagementCommitted>>,
+    notices: Signal<Vec<(ToastKind, String)>>,
 }
 thread_local! {
     static HELD: RefCell<Rc<HeldRequest>> = RefCell::new(Rc::new(HeldRequest::default()));
@@ -122,6 +125,7 @@ fn LifetimeOwner() -> Element {
     });
     let mounted = crate::helpers::hooks::use_mounted();
     let mut commits = use_signal(Vec::new);
+    let mut notices = use_signal(Vec::new);
     let controller = Controller {
         owner: dioxus::dioxus_core::current_scope_id(),
         input,
@@ -130,6 +134,7 @@ fn LifetimeOwner() -> Element {
         ui,
         avatar: use_signal(AvatarModalState::default),
         on_committed: EventHandler::new(move |event| commits.write().push(event)),
+        on_notice: use_callback(move |notice| notices.write().push(notice)),
         mounted: use_signal(|| mounted),
         avatar_owner: use_signal(|| Rc::new(RefCell::new(None))),
     };
@@ -139,6 +144,7 @@ fn LifetimeOwner() -> Element {
             controller,
             show_body,
             commits,
+            notices,
         }))
     });
     rsx! { if *show_body.read() { LifetimeBody { controller } } }
@@ -195,9 +201,17 @@ fn held_mutation_survives_category_unmount_and_finishes_without_changing_live_se
     release_response(&mut dom);
     let state = host.controller.state.peek();
     assert!(state.pending.is_none());
-    assert_eq!(state.results.len(), 1);
-    assert_eq!(state.results[0].0, "a");
-    assert!(state.results[0].1.is_ok());
+    assert!(
+        state.results.is_empty(),
+        "completed termination leaves no permanent status"
+    );
+    assert_eq!(
+        &*host.notices.peek(),
+        &[(
+            ToastKind::Success,
+            "a: Terminated; history retained, workspace removed".into()
+        )]
+    );
     assert_eq!(
         state
             .selected
@@ -221,6 +235,48 @@ fn held_mutation_survives_category_unmount_and_finishes_without_changing_live_se
         Some("b")
     );
     assert_eq!(host.commits.peek()[0].affected_ids, vec!["a"]);
+}
+
+#[test]
+fn failed_termination_is_an_error_notice_not_a_permanent_management_result() {
+    let mut dom = start_held_operation(false);
+    *held().failure.borrow_mut() = Some("unavailable".into());
+    release_response(&mut dom);
+    let host = lifetime_host();
+    assert!(host.controller.state.peek().pending.is_none());
+    assert!(host.controller.state.peek().results.is_empty());
+    assert!(host.commits.peek().is_empty());
+    assert_eq!(
+        &*host.notices.peek(),
+        &[(ToastKind::Error, "a: Terminate failed: unavailable".into())]
+    );
+}
+
+#[test]
+fn repeated_termination_emits_distinct_notices_without_replacing_the_previous_one() {
+    let mut dom = start_held_operation(false);
+    release_response(&mut dom);
+    let mut host = lifetime_host();
+    let first = host.notices.peek()[0].clone();
+    dom.in_runtime(|| {
+        host.controller.graph.write().nodes.insert(
+            "b".into(),
+            AgentNode::new("b".into(), "Agent B".into(), None, None, None),
+        );
+        host.controller
+            .request_confirmed(ManagementIntent::Terminate(vec!["b".into()]));
+    });
+    dom.render_immediate(&mut NoOpMutations);
+    assert_eq!(&*held().calls.borrow(), &["a", "b"]);
+    assert!(host.controller.state.peek().pending.is_none());
+    assert!(host.controller.state.peek().results.is_empty());
+    assert_eq!(host.notices.peek().len(), 2);
+    assert_eq!(host.notices.peek()[0], first);
+    assert_eq!(host.notices.peek()[1].0, ToastKind::Success);
+    assert_eq!(
+        host.notices.peek()[1].1,
+        "b: Terminated; history retained, workspace removed"
+    );
 }
 
 #[test]
@@ -249,6 +305,7 @@ fn stale_operation_ticket_cannot_complete_the_newer_operation() {
     assert!(controller.state.peek().results.is_empty());
     assert!(controller.state.peek().selected.contains("a"));
     assert!(lifetime_host().commits.peek().is_empty());
+    assert!(lifetime_host().notices.peek().is_empty());
 }
 
 #[test]
@@ -271,6 +328,7 @@ fn replaced_user_or_session_cannot_complete_an_old_operation() {
         assert!(controller.state.peek().results.is_empty());
         assert!(controller.state.peek().selected.contains("a"));
         assert!(lifetime_host().commits.peek().is_empty());
+        assert!(lifetime_host().notices.peek().is_empty());
     }
 }
 
@@ -323,6 +381,7 @@ fn live_capabilities_and_operation_identity_are_rechecked_without_mutating_graph
             ui,
             avatar: use_signal(AvatarModalState::default),
             on_committed: EventHandler::new(|_| {}),
+            on_notice: use_callback(|_| {}),
             mounted: use_signal(|| mounted),
             avatar_owner: use_signal(|| std::rc::Rc::new(std::cell::RefCell::new(None))),
         };

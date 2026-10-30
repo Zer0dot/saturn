@@ -541,7 +541,11 @@ test('actual root progress helper records nested active checks and monotonic cle
   progress.mark('parent', 'end'); progress.mark('cleanup', 'start');
   assert.deepEqual(Array.from(writes.at(-1).active), ['cleanup']);
   assert(writes.every((row, index) => index === 0 || row.elapsedMs > writes[index - 1].elapsedMs));
-  assert(writes.at(-1).remainingProgressWindowMs < 1200000);
+  assert(writes.every(row => row.remainingProgressWindowMs === 1500000 - row.elapsedMs));
+  assert(writes.every((row, index) => index === 0 || row.remainingProgressWindowMs < writes[index - 1].remainingProgressWindowMs));
+  tick = 1500011;
+  progress.mark('cleanup', 'end');
+  assert.equal(writes.at(-1).remainingProgressWindowMs, 0, 'remaining outer window clamps at zero');
   assert.equal(writes.some(row => 'passed' in row), false, 'timing is never a synthetic PASS');
 });
 

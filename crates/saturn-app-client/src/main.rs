@@ -22,7 +22,7 @@ use components::files_panel::FilesPanel;
 use components::lightbox::Lightbox;
 use components::login_screen::LoginScreen;
 use components::overlays::OverlayLayer;
-use components::shell::{DevPanel, Toasts, Toolbar};
+use components::shell::{use_dialog_notification_host, DevPanel, Toasts, Toolbar};
 use components::sim_loop::SimLoop;
 use models::{
     resolve_agent_panel_toggle, resolve_create_agent, resolve_escape, AgentPanelToggle,
@@ -103,6 +103,7 @@ fn App() -> Element {
     let mut github_auth = use_context_provider(|| Signal::new(GithubAuthState::default()));
     let mut github_pat = use_context_provider(|| Signal::new(GithubPatState::default()));
     let mut toasts = use_context_provider(|| Signal::new(ToastState::default()));
+    use_dialog_notification_host();
     let lightbox = use_context_provider(|| Signal::new(LightboxState::default()));
     let _avatar_modal = use_context_provider(|| Signal::new(AvatarModalState::default()));
     let integrations = use_context_provider(|| Signal::new(IntegrationsState::default()));

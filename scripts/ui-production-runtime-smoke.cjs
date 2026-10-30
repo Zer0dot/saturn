@@ -13,7 +13,7 @@ function createProgress({now = () => Number(process.hrtime.bigint()) / 1e6, writ
     else { const at = active.lastIndexOf(phase); if (at >= 0) active.splice(at, 1); }
     events.push({phase, state, elapsedMs});
     write({clock: 'process.hrtime relative to Node progress construction; not launcher clock',
-      elapsedMs, remainingProgressWindowMs: Math.max(0, 1200000 - elapsedMs),
+      elapsedMs, remainingProgressWindowMs: Math.max(0, 1500000 - elapsedMs),
       active: active.slice(), events: events.slice()});
   };
   return {mark};
