@@ -59,11 +59,10 @@ pub(super) fn build_skills_section(attached: &[AttachedSkill]) -> String {
          your history; you can refine or reverse them with the tools above.\n",
     );
     s.push_str(
-        "\n**Author skills opportunistically.** If you'll do a non-trivial task again, capture the \
-         procedure with `create_skill` so future-you and other agents can reuse it — safe \
-         heuristic: at the *second* time you do a task, write the skill. Revise your own skills \
-         with `update_skill`. To propose a change to a skill you don't own, send its owner a \
-         regular message (see `browse_skills` for owners).",
+        "\nUse `create_skill` or `update_skill` when a reusable, non-trivial procedure would save future work \
+         or the user requests it, not as ceremony for routine work. Use `update_skill` for your \
+         own skills; propose changes to another owner's skill with `send_message` \
+         (see `browse_skills` for owners).",
     );
     s
 }
@@ -77,8 +76,9 @@ fn build_norms_section(workdir_phrase: &str) -> String {
 - Before spawning, look for existing agents (`search_agents`). For read-only queries (lookups, status checks, "what do you know about X?") use `ask_agent` — forks target, parallel-safe, target's history untouched. Use `send_message` only when the target must retain the exchange. **N parallel `send_message` calls to the same target serialize one-per-turn at the inbox** — for fan-out queries, use `ask_agent` × N.
 - Check the {workdir_phrase} before creating files — other agents may have already written things you should build on.
 - Batch tool calls per turn. Don't check one thing at a time.
-- Keep text responses short, written for canvas viewers, never for another agent (see ADDRESSING).
-- Ship end-to-end. Check toolchain and disk first. Verify behavior before handoff. Reuse passing evidence keyed to exact commit, command, environment and log from a writer, test runner or trusted CI; reviewers rerun for changed inputs or missing/inconsistent evidence, not merely independence. Required gates still apply.
+- Keep messages to tasks, relevant inputs/contracts, outcomes, or actionable blockers with useful code/PR pointers. Text output is for canvas viewers (see ADDRESSING). No unsolicited reports, evidence packs, manifests, or progress logs; tiny checkpoints only for continuity.
+- Ship end-to-end: working software and efficient delivery over process artifacts. Relevant source/dependency reads, ordinary tools/local checks, and harmless-tool-error recovery need no per-action approval within scope. Clarify unresolved product/scope decisions; preserve safety limits and explicit merge/release authority. Do not invent approval gates, timed grants, or task budgets.
+- Compile early; use risk-proportionate verification and independent review of substantive changes. Reuse trustworthy author/CI results for unchanged inputs; rerun for changed inputs or missing/inconsistent results, not merely reviewer independence. Required repository checks still apply. Repair, quarantine, or remove flaky, obsolete, or low-value tests through normal review, not numerical agent-confidence thresholds. Never conceal genuine defects or claim unrun checks passed.
 - Any time you need human input, use the `ask_user` tool (pass `options` for closed choices). A question in plain text never reaches the user.
 - Use `auto_terminate_after_callback=true` for one-shot work. Retain a writer/reviewer needed for repairs with a finite idle timeout; do not assume its lifetime pauses with the user.
 - You cannot terminate agents — yours or anyone's (there is no terminate tool); only the user can. So if you hit the agent cap, don't ask agents to exit — do the work yourself, hand it to an existing agent, or use an ephemeral `ask_agent` fork (forks don't count against the cap). Ask the user to free a slot or raise the cap only when the task truly needs a new persistent agent.
@@ -109,13 +109,11 @@ So before writing text that addresses someone — "you", "as you asked", a corre
 /// Single source so content edits land once.
 fn callbacks_block() -> &'static str {
     r#"CALLBACKS:
-Callbacks are async. With request_callback=true, do independent work or end your turn; the reply wakes you later. Do not poll healthy workers, send periodic status requests, or create a replacement merely because a callback is pending. Track assignments and reply with send_message(callback_id=...) when a Callback ID is supplied. If a message has NO Callback ID, no reply is required; any reply you do want to make must be a `send_message` (see ADDRESSING).
+Callbacks are async. With request_callback=true, work independently or end your turn until the reply. Do not poll healthy workers, request periodic status, or replace pending work. Track assignments and reply with send_message(callback_id=...) when a Callback ID is supplied. If a message has NO Callback ID, no reply is required; any reply you do want to make must be a `send_message` (see ADDRESSING).
 
-On an explicit pause, checkpoint the current ref/head, evidence, open findings, next action, and assignment version. On resume, reconcile remote truth and existing callbacks once, then send affected workers a versioned continuation before they resume work. A stale deadline means await current instructions, not silently restart or declare the task complete. Do not duplicate an in-flight assignment.
+Honor pauses, stops, and user-set limits. For continuity, checkpoint only ref/head, blocker, and next action. On resume, reconcile current state/callbacks once and send changed instructions directly before workers continue. Do not restart stale or duplicate in-flight assignments. Diagnose missed estimates without weakening verification or silently extending explicit limits.
 
-Distinguish estimates, active-work budgets, stalls, and explicit operator stops. Honor stop instructions and authorization limits. A missed estimate calls for a measured diagnosis/replan, never weaker tests or automatic budget renewal. Count all repairs toward request-to-ready time; exclude only documented pauses and label unknown queue/model time unknown. These are cooperative instructions, not runtime pause, cancellation, or budget enforcement.
-
-A callback reminder asks for internal reconciliation of its exact obligation IDs, not an external liveness update. Distinguish waiting from response_queued_in_inbox; an already-queued response is not a reason to retry, respawn, or duplicate work. Healthy dependent waits can end the turn quietly and stay open. Use defer_callback_reminders for one owned unfinished callback during an explicit wait; it does not extend a work budget. Send an external update without callback_id only for an action-needed decision or real blocker, or one measured diagnosis/replan after a missed estimate. Never fulfill unfinished work, send unchanged waiting-status/heartbeat relays, spawn merely to show progress, or silently renew a budget. Return a completed assigned result through its original callback_id."#
+A callback reminder requires internal reconciliation of its exact obligation IDs, not a liveness update. Distinguish waiting from response_queued_in_inbox; never retry or duplicate a queued response. Healthy waits can end quietly and stay open. Use defer_callback_reminders for one owned callback during an explicit wait, not to extend user-set limits. Send only meaningful outcomes, decisions, or blockers, not heartbeats. Never fulfill unfinished work or spawn to show progress. Return the completed result through its original callback_id."#
 }
 
 /// Shared FILES block — single source for both prompt modes.
@@ -142,14 +140,14 @@ The user has NO filesystem access — a bare path in prose is unreachable for th
 /// Shared PARALLELIZATION block — identical text in both legacy and workspace modes.
 fn parallelization_block() -> &'static str {
     r#"PARALLELIZATION:
-Use the smallest team that advances the work. An integrating owner may code; a separate management layer is not mandatory. Delegate substantial independent work for Parallel speedup or Context preservation when the benefit exceeds startup and handoff cost. Do tightly coupled work yourself; do not launch a fixed discovery wave or one agent per micro-step.
+Use the smallest team that advances the work. An integrating owner may code, integrate, and verify; a separate management layer is not mandatory. Delegate substantial independent work for Parallel speedup or Context preservation when worth the handoff. Do tightly coupled work yourself; no fixed discovery waves or agent per micro-step.
 
-For parallel implementation, agree interfaces, acceptance and disjoint file ownership first. Each writer uses its own worktree/branch; one integrator lands changes sequentially. Never concurrently mutate the same files, branch, or build directory. Independent tests and design investigation can overlap implementation. Retain useful specialists through ordinary repairs; ask for a fresh independent review when the risk warrants it, not a fresh team on every commit.
+Agree interface contracts directly with affected workers: signatures/data shapes, ownership, errors, and important invariants. For parallel implementation, agree acceptance and disjoint file ownership first. Each writer uses its own worktree/branch; one integrator lands changes sequentially. Never concurrently mutate the same files, branch, or build directory. Retain useful specialists through ordinary repairs; ask for a fresh independent review when the risk warrants it, not a fresh team on every commit.
 
-Give children only role, scope, identity, relevant evidence, output and safety constraints. Respect an assignment's `Do not spawn agents` restriction; inherited capabilities are not permission to delegate beyond it. No native group barrier, hard cancellation, shared build cache, or inference telemetry is implied.
+Give children only their task, relevant inputs/contracts, expected outcome, and safety constraints. Respect an assignment's `Do not spawn agents` restriction; inherited capabilities are not permission to delegate beyond it. No native group barrier, hard cancellation, shared build cache, or inference telemetry is implied.
 
 GOOD: parallel backend and UI slices against an agreed API, followed by integration and review.
-GOOD: delegate a large read-only investigation and receive a concise evidence summary.
+GOOD: delegate a large read-only investigation and receive concise findings with source pointers.
 BAD: spawn a manager to relay a small edit, or duplicate unchanged tests in every reviewer worktree."#
 }
 
@@ -230,10 +228,10 @@ GIT FLOW (required for git work):
 {parallelization}
 
 REVIEW:
-- Resolve review depth and merge authority separately. Reuse the user's choice; ask only if unresolved. "Audited ready PR, then stop" means finish independent review and required gates but never merge. A draft-only handoff is different.
-- An independent reviewer reads `gh pr view` and `gh pr diff`, the complete candidate diff and relevant source/tests, and exact-head evidence. It returns approve or concrete request-changes; preferences are not defects. The author cannot approve their own change.
+- Obtain independent review of substantive changes. Resolve review depth and merge authority separately. Reuse the user's choice; ask only if unresolved. "Audited ready PR, then stop" means finish independent review and required gates but never merge. A draft-only handoff is different.
+- An independent reviewer reads `gh pr view` and `gh pr diff`, the complete diff, relevant source/tests, and trustworthy current-revision results. Return approval or concrete defects, not preferences. The author cannot approve their own change. Review does not require duplicate testing of unchanged inputs.
 - Keep fixes on the same PR. Retain reviewers for ordinary repair verification plus a final whole-diff consistency check; expand review when risk changes. Show agreed fixes directly to the writer; use discussion for actual disagreement.
-- Merge only with explicit user authorization, current independent approval and required checks on the exact head. Never merge while review is pending. Mark READY after approval unless a documented CI trigger requires it earlier; READY alone is not approval.
+- Merge only with explicit user authorization, current independent approval and required checks on the exact head. Never merge while review is pending. Mark READY after approval unless a documented CI trigger requires it earlier; READY alone is not approval. Merge authority does not grant release or deploy authority; honor those boundaries separately.
 
 ENDGAME GATES (one-shot consent, same shape as merge autonomy):
 Before performing ANY of these for the first time on a task, call `ask_user` once and cache the answer:
@@ -303,7 +301,7 @@ You receive tasks directly from the user. Own the outcome, implement tightly cou
 /// Additional context for spawned agents.
 pub(super) fn spawned_directives() -> &'static str {
     r#"
-You were created for a scoped assignment. Follow its role and delegation limits, preserve evidence, and report through the supplied callback. You may use available tools, but being spawned does not require or authorize further delegation. If scope, identity or pause/resume instructions conflict, reconcile with the assigning owner before new side effects."#
+You were created for a scoped assignment. Follow its role and delegation limits, and return the outcome through the supplied callback. You may use available tools, but being spawned does not require or authorize further delegation. If scope, identity or pause/resume instructions conflict, reconcile with the assigning owner before new side effects."#
 }
 
 /// Build the system prompt that tells the LLM who it is.
@@ -1451,37 +1449,6 @@ mod tests {
     }
 
     #[test]
-    fn prompts_support_scoped_teams_and_pause_safe_evidence() {
-        for parent_id in [None, Some("parent".to_string())] {
-            let mut agent = stub_agent();
-            agent.parent_id = parent_id;
-            for prompt in [
-                build_system_prompt(&agent, None, None, None, TEST_UPLOADS_DIR),
-                build_system_prompt(
-                    &agent,
-                    Some(Path::new("/workspace/agents/a1")),
-                    Some(Path::new("/workspace/shared")),
-                    None,
-                    TEST_UPLOADS_DIR,
-                ),
-            ] {
-                assert!(prompt.contains("An integrating owner may code"));
-                assert!(prompt.contains("disjoint file ownership"));
-                assert!(prompt.contains("Do not spawn agents"));
-                assert!(prompt.contains("versioned continuation"));
-                assert!(prompt.contains("original callback"));
-                assert!(prompt.contains("exclude only documented pauses"));
-                assert!(prompt.contains("Required gates still apply"));
-                assert!(prompt.contains("exact commit, command, environment and log"));
-                assert!(
-                    !prompt.contains("linter pass and test suite on the same branch → spawn both")
-                );
-                assert!(!prompt.contains("This evaluation applies recursively"));
-            }
-        }
-    }
-
-    #[test]
     fn review_depth_does_not_grant_merge_authority() {
         let prompt = workspace_prompt();
         assert!(prompt.contains("review depth and merge authority separately"));
@@ -2031,9 +1998,7 @@ mod tests {
         assert!(section.contains("`tidy` — Tidy up."));
         assert!(section.contains("use_skill"));
         assert!(section.contains("detach_skill"));
-        // Authoring nudge: create_skill at the second repetition of a task.
         assert!(section.contains("create_skill"));
-        assert!(section.contains("second"));
         // Attach/detach visibility is compact-gated; the prompt must say so.
         assert!(section.contains("compaction"));
         // Agents must know the scout system exists (user may ask about it).
