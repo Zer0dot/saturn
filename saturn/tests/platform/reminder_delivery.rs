@@ -28,31 +28,30 @@ async fn reminder_fixture() -> (db::SqlitePool, db::Agent, String, db::Message) 
 
 #[tokio::test]
 async fn unclaimed_reminder_cannot_leak_to_provider_or_history() {
-    let (pool, agent, callback, _) = reminder_fixture().await;
-    let server = wiremock::MockServer::start().await;
-    let ctx = super::redispatch_skip::executor_for(
-        pool.clone(),
-        format!("{}/", server.uri()),
-        "ollama::llama3.2",
-    );
-    let (_tx, rx) = tokio::sync::watch::channel(None);
-    assert!(matches!(
-        ctx.execute(agent.clone(), rx).await,
-        Err(saturn::executor::ExecutorError::NoMessage)
-    ));
-    assert!(server.received_requests().await.unwrap().is_empty());
-    assert!(db::get_history_messages(&pool, &agent.id)
-        .await
-        .unwrap()
-        .is_empty());
-    assert_eq!(
-        db::get_callback(&pool, &callback)
+    for model in ["ollama::llama3.2", "openai::gpt-4o"] {
+        let (pool, agent, callback, _) = reminder_fixture().await;
+        let server = wiremock::MockServer::start().await;
+        let ctx =
+            super::redispatch_skip::executor_for(pool.clone(), format!("{}/", server.uri()), model);
+        let (_tx, rx) = tokio::sync::watch::channel(None);
+        assert!(matches!(
+            ctx.execute(agent.clone(), rx).await,
+            Err(saturn::executor::ExecutorError::NoMessage)
+        ));
+        assert!(server.received_requests().await.unwrap().is_empty());
+        assert!(db::get_history_messages(&pool, &agent.id)
             .await
             .unwrap()
-            .unwrap()
-            .status,
-        db::CallbackStatus::Pending
-    );
+            .is_empty());
+        assert_eq!(
+            db::get_callback(&pool, &callback)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            db::CallbackStatus::Pending
+        );
+    }
 }
 
 #[tokio::test]

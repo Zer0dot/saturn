@@ -34,7 +34,10 @@ pub fn halt_message_for_error(err: &crate::executor::ExecutorError) -> Option<St
     match err {
         crate::executor::ExecutorError::Ingress(error)
         | crate::executor::ExecutorError::Compaction(crate::context::CompactionError::Ingress(error)) => Some(format!("Context ingress: {error}. Resolve the reported context or artifact-storage problem, then retry; the queued message and history are retained.")),
-        crate::executor::ExecutorError::Llm(llm_err) => Some(llm_err.to_string()),
+        crate::executor::ExecutorError::Llm(llm_err) => Some(crate::executor::llm_retry::error_detail(llm_err)),
+        crate::executor::ExecutorError::Database(_) => Some(
+            "Turn storage operation failed. Safe reads exhausted automatic retries or a write outcome is uncertain; inspect storage before retrying. Unfinished queued messages are retained.".to_string()
+        ),
         crate::executor::ExecutorError::MissingProviderKey { adapter } => Some(format!(
             "no provider key set for '{}' — visit /settings/provider-keys",
             adapter
@@ -154,7 +157,9 @@ pub async fn halt_agent_on_llm_error(
 
 fn terminal_notice_detail(err: &crate::executor::ExecutorError) -> Option<String> {
     match err {
-        crate::executor::ExecutorError::Llm(err) => Some(err.to_string()),
+        crate::executor::ExecutorError::Llm(err) => {
+            Some(crate::executor::llm_retry::error_detail(err))
+        }
         crate::executor::ExecutorError::StreamTruncated { .. } => {
             Some("stream ended without a completion event".to_string())
         }

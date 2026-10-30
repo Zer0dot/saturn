@@ -447,8 +447,8 @@ pub fn ShellHeader(
                 if capabilities.avatar {
                     button { class: "ui-shell-header-avatar-edit", r#type: "button", aria_label: "Edit avatar", title: "Edit avatar", disabled: model.busy,
                         onclick: move |_| act.call(AgentAction::Avatar),
-                        svg { view_box: "0 0 24 24", fill: "none", "aria-hidden": "true",
-                            path { d: "M15 5l4 4M4 20l4-1L20 7a2.8 2.8 0 0 0-4-4L4 15l-1 5Z", stroke: "currentColor", stroke_width: "1.6", stroke_linecap: "round", stroke_linejoin: "round" }
+                        svg { view_box: "0 0 24 24", fill: "currentColor", "aria-hidden": "true",
+                            path { d: "M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25ZM20.71 7.04a1 1 0 0 0 0-1.42l-2.34-2.34a1 1 0 0 0-1.42 0l-1.83 1.83 3.75 3.75 1.84-1.82Z" }
                         }
                     }
                 }

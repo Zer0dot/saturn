@@ -119,6 +119,8 @@ fn chat_avatar_keeps_its_identity_and_capability_gated_edit_button() {
     for header in &headers[..2] {
         assert_eq!(header.matches("aria-label=\"Edit avatar\"").count(), 1);
         assert!(header.contains("ui-shell-header-avatar-edit"));
+        assert!(header.contains("fill=\"currentColor\""));
+        assert_eq!(header.matches("<button").count(), 1);
     }
     assert!(!headers[0].contains("disabled"));
     assert!(headers[1].contains("disabled"));

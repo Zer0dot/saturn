@@ -197,6 +197,7 @@ impl ExecutorContext {
         interrupt_rx: &mut watch::Receiver<Option<crate::interrupt::InterruptCause>>,
         github: Option<&GithubAuth>,
         standing: &super::prompt::StandingInstructions,
+        retry: &mut super::llm_retry::RetryState,
     ) -> Result<TurnEnd, ExecutorError> {
         // Resolved at turn start, refreshed mid-turn after any
         // `INTEGRATION_MUTATING_TOOLS` call so newly-attached integrations
@@ -315,7 +316,7 @@ impl ExecutorContext {
                         "Mid-turn compaction guard tripped; compacting in-line"
                     );
                     match self
-                        .compact_with_reconciliation(&agent.id, prompt_tokens, Some(interrupt_rx))
+                        .compact_with_retry(&agent.id, prompt_tokens, Some(interrupt_rx), retry)
                         .await
                     {
                         Ok((compacted, preserved_appends)) => {
@@ -346,11 +347,7 @@ impl ExecutorContext {
                             continue;
                             // Fall through to the LLM call with the new history.
                         }
-                        Err(
-                            context::CompactionError::SummaryInputTooLarge { .. }
-                            | context::CompactionError::NoSummary
-                            | context::CompactionError::Truncated { .. },
-                        ) => {
+                        Err(context::CompactionError::SummaryInputTooLarge { .. }) => {
                             // Reduction failed to yield usable bounded context.
                             // Reload authoritative history and project only the
                             // model request; never call
@@ -359,7 +356,9 @@ impl ExecutorContext {
                                 self.emit_interrupt_notice(&agent.id, cause).await?;
                                 return Ok(TurnEnd::Interrupted(cause));
                             }
-                            let fresh = self.reload_bounded_history(&agent.id).await?;
+                            let fresh = self
+                                .reload_bounded_history(&agent.id, retry, interrupt_rx)
+                                .await?;
                             messages.truncate(1);
                             messages.extend(fresh);
                             standing.install(
@@ -449,12 +448,6 @@ impl ExecutorContext {
             tool_round += 1;
             let options = self.chat_options(TURN_MAX_OUTPUT_TOKENS);
 
-            // Reconnect-retry state, per tool round: connect-phase transport
-            // failures retry unbounded; server-class and billed (post-content)
-            // transport failures spend bounded budgets. genai streams connect
-            // lazily, so a dead network can surface as the FIRST stream item
-            // error — phases A and B share one retry path.
-            let mut retry = super::llm_retry::RetryState::default();
             let mut interrupted: Option<InterruptCause> = None;
 
             let stream_end = 'attempt: loop {
@@ -488,7 +481,7 @@ impl ExecutorContext {
                             &agent.id,
                             e,
                             false,
-                            &mut retry,
+                            retry,
                             interrupt_rx,
                         )
                         .await?
@@ -623,6 +616,26 @@ impl ExecutorContext {
                                 &mut chunk_buffer,
                                 &mut reasoning_buffer,
                             );
+                            if is_refusal_stop(end.captured_stop_reason.as_ref()) {
+                                match super::llm_retry::failure_backoff(
+                                    &self.pool,
+                                    &self.events,
+                                    &agent.id,
+                                    ExecutorError::Refusal {
+                                        model: self.model.to_string(),
+                                    },
+                                    retry,
+                                    interrupt_rx,
+                                )
+                                .await?
+                                {
+                                    None => continue 'attempt,
+                                    Some(cause) => {
+                                        self.emit_interrupt_notice(&agent.id, cause).await?;
+                                        return Ok(TurnEnd::Interrupted(cause));
+                                    }
+                                }
+                            }
                             break 'attempt Some((end, source_adapter));
                         }
                         Some(Ok(_)) => {} // other chunk kinds: no-op here
@@ -641,7 +654,7 @@ impl ExecutorContext {
                                 &agent.id,
                                 e,
                                 saw_progress,
-                                &mut retry,
+                                retry,
                                 interrupt_rx,
                             )
                             .await?
@@ -664,47 +677,19 @@ impl ExecutorContext {
                                 &mut chunk_buffer,
                                 &mut reasoning_buffer,
                             );
-                            retry.server_attempts += 1;
-                            let detail = "stream ended without a completion event";
-                            if retry.server_attempts > super::llm_retry::MAX_SERVER_ATTEMPTS {
-                                let cause_opt = super::llm_retry::latched_interrupt(interrupt_rx);
-                                if let Some(cause) = cause_opt {
-                                    self.emit_interrupt_notice(&agent.id, cause).await?;
-                                    return Ok(TurnEnd::Interrupted(cause));
-                                }
-                                warn!(
-                                    agent_id = %agent.id,
-                                    "Stream ended without End event; retry budget spent"
-                                );
-                                return Err(ExecutorError::StreamTruncated {
-                                    attempts: retry.server_attempts,
-                                });
-                            }
-                            // Notice once per reconnecting episode; repeats
-                            // would spam a duplicate row + toast per retry.
-                            if !retry.entered_reconnecting {
-                                super::llm_retry::note_api_error(
-                                    &self.pool,
-                                    &self.events,
-                                    &agent.id,
-                                    detail,
-                                    true,
-                                )
-                                .await;
-                                super::llm_retry::enter_reconnecting(
-                                    &self.pool,
-                                    &self.events,
-                                    &agent.id,
-                                )
-                                .await;
-                                retry.entered_reconnecting = true;
-                            }
-                            warn!(
-                                agent_id = %agent.id,
-                                attempt = retry.attempt,
-                                "Stream ended without End event; retrying after backoff"
-                            );
-                            match super::llm_retry::backoff_wait(&mut retry, interrupt_rx).await {
+                            let error = ExecutorError::StreamTruncated {
+                                attempts: retry.attempt + 1,
+                            };
+                            match super::llm_retry::failure_backoff(
+                                &self.pool,
+                                &self.events,
+                                &agent.id,
+                                error,
+                                retry,
+                                interrupt_rx,
+                            )
+                            .await?
+                            {
                                 None => continue 'attempt,
                                 Some(cause) => {
                                     info!(agent_id = %agent.id, tool_round, cause = ?cause, "Interrupted during LLM reconnect backoff");
@@ -1132,76 +1117,6 @@ mod tests {
                 "exec_chat_stream result must be matched for retry, not propagated: {line}"
             );
         }
-    }
-
-    /// Source-grep pin: retry state is round-scoped. Hoisting it above the
-    /// round loop would let server/billed-transport budgets accumulate
-    /// across tool rounds and exhaust mid-turn.
-    #[test]
-    fn retry_state_resets_each_tool_round() {
-        let src = code_src();
-        let round_start = src
-            .find("tool_round += 1")
-            .expect("round loop increment must exist");
-        let decl = src
-            .find("llm_retry::RetryState::default()")
-            .expect("RetryState::default() must exist");
-        assert!(
-            decl > round_start,
-            "RetryState must be declared inside the round loop (after tool_round += 1)"
-        );
-        assert_eq!(
-            src.matches("llm_retry::RetryState::default()").count(),
-            1,
-            "exactly one round-scoped RetryState declaration expected"
-        );
-    }
-
-    /// Source-grep pin: a clean FIN without an End event (no-End `None`)
-    /// retries via `backoff_wait` with server-budget bookkeeping instead of
-    /// silently ending the turn on first occurrence.
-    #[test]
-    fn stream_eof_without_end_retries() {
-        let src = code_src();
-        assert_eq!(
-            src.matches("llm_retry::backoff_wait(").count(),
-            1,
-            "the no-End arm must be the one backoff_wait call site"
-        );
-        assert!(
-            src.contains("retry.server_attempts += 1"),
-            "the no-End arm must spend the server retry budget"
-        );
-        // Past budget the turn must HALT — a `break` here ends the turn as
-        // successful, silently consuming the message.
-        assert!(
-            src.contains("ExecutorError::StreamTruncated"),
-            "no-End budget exhaustion must halt the turn, not end it"
-        );
-    }
-
-    /// Source-grep pin: the no-End arm's retrying notice sits inside the
-    /// `entered_reconnecting` gate — one notice per episode, not per retry.
-    #[test]
-    fn stream_eof_notice_collapses_per_episode() {
-        let src = code_src();
-        let arm = src
-            .find("stream ended without a completion event")
-            .expect("no-End arm must exist");
-        let gate = src[arm..]
-            .find("if !retry.entered_reconnecting")
-            .map(|i| &src[arm + i..])
-            .expect("episode gate must exist in the no-End arm");
-        let notice = gate
-            .find("llm_retry::note_api_error(")
-            .expect("gated retrying notice must exist");
-        let enter = gate
-            .find("llm_retry::enter_reconnecting(")
-            .expect("enter_reconnecting must exist");
-        assert!(
-            notice < enter,
-            "the retrying notice must sit inside the episode gate"
-        );
     }
 
     /// Source-grep pin: the partial-output accumulators are attempt-scoped.

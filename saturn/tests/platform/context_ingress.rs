@@ -1595,7 +1595,7 @@ async fn many_small_history_parts_recover_before_tokenization_or_aggregate_rejec
 }
 
 #[tokio::test]
-async fn unusable_summary_recovers_fresh_context_and_answers_before_acknowledging() {
+async fn unusable_summaries_preserve_work_until_a_later_successful_attempt() {
     for truncated in [false, true] {
         let (directory, server, provider, mut context, agent) = fixture().await;
         context.context_config.max_tokens = 100_000;
@@ -1630,6 +1630,61 @@ async fn unusable_summary_recovers_fresh_context_and_answers_before_acknowledgin
             "CURRENT_WORK_REQUIRES_REAL_ANSWER",
         )
         .await;
+        let (_sender, receiver) = tokio::sync::watch::channel(None);
+        let error = context.execute(agent.clone(), receiver).await.unwrap_err();
+        assert!(
+            match truncated {
+                true => matches!(
+                    error,
+                    saturn::executor::ExecutorError::Compaction(
+                        saturn::context::CompactionError::Truncated { .. }
+                    )
+                ),
+                false => matches!(
+                    error,
+                    saturn::executor::ExecutorError::Compaction(
+                        saturn::context::CompactionError::NoSummary
+                    )
+                ),
+            },
+            "{error:?}"
+        );
+        let failed_requests = bodies(&server).await;
+        assert_eq!(
+            failed_requests.len(),
+            4,
+            "one initial attempt plus three retries"
+        );
+        for request in &failed_requests {
+            assert_ne!(
+                serde_json::from_str::<Value>(request).unwrap()["stream"],
+                true
+            );
+            assert_eq!(
+                request, &failed_requests[0],
+                "retry must preserve the summary request"
+            );
+        }
+        assert!(
+            !db::get_message(&context.pool, &queued.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .processed
+        );
+        let failed_history = history_rows(&context.pool, &agent.id).await;
+        assert!(
+            failed_history.starts_with(&before),
+            "exhaustion must preserve authoritative history"
+        );
+        assert!(!failed_history
+            .iter()
+            .any(|row| row.contains("Acknowledged.")));
+        // A later explicit execution gets a fresh budget only after the
+        // operator/provider has repaired the cause; no unasked normal fallback.
+        *provider.1.lock().unwrap() =
+            Some("Summary retained. CURRENT_WORK_REQUIRES_REAL_ANSWER.".into());
+        *provider.2.lock().unwrap() = None;
         execute(&context, &agent).await;
         let requests = bodies(&server).await;
         let parsed = requests
@@ -1655,8 +1710,8 @@ async fn unusable_summary_recovers_fresh_context_and_answers_before_acknowledgin
         );
         let after = history_rows(&context.pool, &agent.id).await;
         assert!(
-            after.starts_with(&before),
-            "failed summaries must not mutate or truncate authoritative history"
+            after.iter().any(|row| row.contains("COMPACTED HISTORY")),
+            "only the later successful summary may replace source rows"
         );
         assert!(
             after.iter().any(|row| row.contains("Acknowledged.")),
@@ -1798,28 +1853,28 @@ async fn compaction_noncapacity_failures_never_trigger_destructive_retry_or_ack(
             after_failure.starts_with(&before),
             "{failure}: failed compaction may not delete or rewrite any original source row"
         );
-        assert!(
-            after_failure[before.len()..]
-                .iter()
-                .all(|row| row.contains("unfinished provider-error work")),
-            "only the real queued user delivery may be appended before an in-turn error"
-        );
+        let notices = &after_failure[before.len()..];
+        assert_eq!(notices.len(), usize::from(failure != "database_commit"));
+        for row in notices {
+            let notice: ChatMessage = serde_json::from_str(row).unwrap();
+            assert_eq!(notice.role, genai::chat::ChatRole::System);
+            assert!(notice
+                .content
+                .first_text()
+                .unwrap()
+                .contains("Provider error:"));
+            assert!(notice.content.first_text().unwrap().contains("Retrying"));
+        }
         let requests = bodies(&server).await;
-        let request_shapes = requests
-            .iter()
-            .map(|body| {
-                let body: Value = serde_json::from_str(body).unwrap();
-                (body["model"].clone(), body["stream"].clone())
-            })
-            .collect::<Vec<_>>();
-        eprintln!("noncapacity failure={failure} provider_request_shapes={request_shapes:?}");
-        // The existing pre-turn policy tries a transient database failure
-        // once more in-turn after reloading; provider auth/refusal is terminal
-        // immediately. Neither may spin, force a normal call or ACK work.
+        // Safe provider calls get exactly three extra attempts. An uncertain
+        // commit gets no whole-compaction replay and no normal-turn fallback.
         assert_eq!(
             requests.len(),
-            if failure == "database_commit" { 2 } else { 1 }
+            if failure == "database_commit" { 1 } else { 4 }
         );
+        if failure != "database_commit" {
+            assert!(requests.iter().all(|body| body == &requests[0]));
+        }
         assert!(requests
             .iter()
             .all(|body| serde_json::from_str::<Value>(body).unwrap()["stream"] != true));

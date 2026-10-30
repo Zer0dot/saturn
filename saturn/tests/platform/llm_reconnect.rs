@@ -7,8 +7,7 @@ use futures::StreamExt;
 use saturn::db::{self, AgentStatus};
 use saturn::events::SystemEvent;
 use saturn::executor::llm_retry::{
-    classify_llm_error, enter_reconnecting, exit_reconnecting, llm_failure_backoff, LlmRetryClass,
-    RetryState, MAX_BILLED_TRANSPORT_ATTEMPTS, MAX_SERVER_ATTEMPTS,
+    enter_reconnecting, exit_reconnecting, llm_failure_backoff, RetryState, MAX_AUTOMATIC_RETRIES,
 };
 use saturn::executor::ExecutorError;
 use saturn::interrupt::InterruptCause;
@@ -86,50 +85,6 @@ fn http_response(status_line: &str, body: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-#[tokio::test]
-async fn connect_refused_classifies_transport() {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    let client = client_for(format!("http://127.0.0.1:{port}/"));
-    let err = first_stream_error(&client).await;
-    assert_eq!(
-        classify_llm_error(&err),
-        LlmRetryClass::Transport,
-        "connect refused must classify Transport, got: {err}"
-    );
-}
-
-#[tokio::test]
-async fn http_429_and_529_classify_server() {
-    for status_line in ["429 Too Many Requests", "529 Overloaded"] {
-        let url = spawn_one_shot_server(http_response(
-            status_line,
-            r#"{"error":{"type":"overloaded_error"}}"#,
-        ));
-        let err = first_stream_error(&client_for(url)).await;
-        assert_eq!(
-            classify_llm_error(&err),
-            LlmRetryClass::Server,
-            "{status_line} must classify Server, got: {err}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn http_400_classifies_fatal() {
-    let url = spawn_one_shot_server(http_response(
-        "400 Bad Request",
-        r#"{"error":{"type":"invalid_request_error"}}"#,
-    ));
-    let err = first_stream_error(&client_for(url)).await;
-    assert_eq!(
-        classify_llm_error(&err),
-        LlmRetryClass::Fatal,
-        "400 must classify Fatal, got: {err}"
-    );
-}
-
 /// Content-length larger than what's sent, then close: the reqwest body
 /// error is the reported "error decoding payload" failure mode.
 async fn mid_body_cut_error() -> genai::Error {
@@ -138,16 +93,6 @@ async fn mid_body_cut_error() -> genai::Error {
         .to_vec();
     let url = spawn_one_shot_server(response);
     first_stream_error(&client_for(url)).await
-}
-
-#[tokio::test]
-async fn connection_cut_mid_body_classifies_transport() {
-    let err = mid_body_cut_error().await;
-    assert_eq!(
-        classify_llm_error(&err),
-        LlmRetryClass::Transport,
-        "mid-body cut must classify Transport, got: {err}"
-    );
 }
 
 fn overloaded_stream_error() -> genai::Error {
@@ -209,22 +154,15 @@ async fn transport_failure_enters_reconnecting_and_retries() {
 }
 
 #[tokio::test]
-async fn transport_retries_are_unbounded_past_server_budget() {
+async fn connect_failures_stop_after_three_retries() {
     let pool = crate::common::test_pool().await;
     let agent = crate::common::create_test_agent(&pool, "worker", None).await;
-    set_executing(&pool, &agent.id).await;
-
     let (tx, _rx) = broadcast::channel::<SystemEvent>(64);
     let (_itx, mut irx) = watch::channel::<Option<InterruptCause>>(None);
     let mut state = RetryState {
-        // Way past both budgets: a connect-phase failure (provably nothing
-        // billed) must retry regardless. attempt 0 keeps the delay under 1s.
-        server_attempts: MAX_SERVER_ATTEMPTS + 10,
-        billed_transport_attempts: MAX_BILLED_TRANSPORT_ATTEMPTS + 10,
-        attempt: 0,
-        entered_reconnecting: true,
+        attempt: MAX_AUTOMATIC_RETRIES,
+        ..Default::default()
     };
-
     let out = llm_failure_backoff(
         &pool,
         &tx,
@@ -234,12 +172,8 @@ async fn transport_retries_are_unbounded_past_server_budget() {
         &mut state,
         &mut irx,
     )
-    .await
-    .unwrap();
-    assert!(
-        out.is_none(),
-        "transport class must retry regardless of budget"
-    );
+    .await;
+    assert!(matches!(out, Err(ExecutorError::Llm(_))));
 }
 
 #[tokio::test]
@@ -253,7 +187,7 @@ async fn billed_transport_failures_are_bounded() {
     let (tx, _rx) = broadcast::channel::<SystemEvent>(64);
     let (_itx, mut irx) = watch::channel::<Option<InterruptCause>>(None);
     let mut state = RetryState {
-        billed_transport_attempts: MAX_BILLED_TRANSPORT_ATTEMPTS,
+        attempt: MAX_AUTOMATIC_RETRIES,
         ..Default::default()
     };
 
@@ -284,7 +218,7 @@ async fn post_connect_transport_is_billed_even_without_progress() {
     let (tx, _rx) = broadcast::channel::<SystemEvent>(64);
     let (_itx, mut irx) = watch::channel::<Option<InterruptCause>>(None);
     let mut state = RetryState {
-        billed_transport_attempts: MAX_BILLED_TRANSPORT_ATTEMPTS,
+        attempt: MAX_AUTOMATIC_RETRIES,
         ..Default::default()
     };
 
@@ -313,7 +247,7 @@ async fn server_budget_exhaustion_becomes_fatal() {
     let (tx, _rx) = broadcast::channel::<SystemEvent>(64);
     let (_itx, mut irx) = watch::channel::<Option<InterruptCause>>(None);
     let mut state = RetryState {
-        server_attempts: MAX_SERVER_ATTEMPTS,
+        attempt: MAX_AUTOMATIC_RETRIES,
         ..Default::default()
     };
 
@@ -334,37 +268,27 @@ async fn server_budget_exhaustion_becomes_fatal() {
 }
 
 #[tokio::test]
-async fn fatal_error_returns_immediately_without_status_change() {
+async fn authentication_errors_enter_reconnecting_instead_of_halting_immediately() {
     let pool = crate::common::test_pool().await;
     let agent = crate::common::create_test_agent(&pool, "worker", None).await;
     set_executing(&pool, &agent.id).await;
-
-    let (tx, mut rx) = broadcast::channel::<SystemEvent>(64);
+    let (tx, _rx) = broadcast::channel::<SystemEvent>(64);
     let (_itx, mut irx) = watch::channel::<Option<InterruptCause>>(None);
     let mut state = RetryState::default();
-
     let err = genai::Error::RequiresApiKey {
         model_iden: genai::ModelIden::new(genai::adapter::AdapterKind::Anthropic, "claude-test"),
     };
     let res = llm_failure_backoff(&pool, &tx, &agent.id, err, false, &mut state, &mut irx).await;
-    assert!(matches!(res, Err(ExecutorError::Llm(_))));
-    assert!(!state.entered_reconnecting);
-    let row = db::get_agent(&pool, &agent.id).await.unwrap().unwrap();
+    assert!(res.unwrap().is_none());
+    assert!(state.entered_reconnecting);
+    assert_eq!(state.attempt, 1);
     assert_eq!(
-        row.status,
-        AgentStatus::Executing,
-        "fatal path must not touch status"
-    );
-    assert!(
-        rx.try_recv().is_err(),
-        "terminal observables wait for the dispatcher's model-gated halt boundary"
-    );
-    assert!(
-        db::get_history_entries(&pool, &agent.id, 10, 0, db::HistoryOrder::Asc)
+        db::get_agent(&pool, &agent.id)
             .await
             .unwrap()
-            .is_empty(),
-        "a model switch must still be able to stale this terminal outcome"
+            .unwrap()
+            .status,
+        AgentStatus::Reconnecting
     );
 }
 
@@ -420,7 +344,7 @@ async fn live_interrupt_during_backoff_sleep_wakes_immediately() {
     let agent_id = agent.id.clone();
     let handle = tokio::spawn(async move {
         let mut state = RetryState {
-            attempt: 16,
+            attempt: 0,
             ..Default::default()
         };
         let mut irx = irx;
@@ -1145,10 +1069,12 @@ async fn fatal_race_provider(
             )
                 .into_response();
         }
-        state
-            .fatal_started
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        state.release_fatal.notified().await;
+        if attempt == 3 {
+            state
+                .fatal_started
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            state.release_fatal.notified().await;
+        }
         return (
             axum::http::StatusCode::BAD_REQUEST,
             axum::Json(serde_json::json!({"error":{"message":"old fatal"}})),
@@ -1226,7 +1152,7 @@ async fn accepted_model_put_supersedes_recovered_old_fatal_response() {
     let first_agent = agent.clone();
     let first = tokio::spawn(async move { first_ctx.execute(first_agent, interrupt_rx).await });
 
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+    tokio::time::timeout(std::time::Duration::from_secs(12), async {
         while !provider_state
             .fatal_started
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -1328,7 +1254,7 @@ async fn accepted_model_put_supersedes_recovered_old_fatal_response() {
         .unwrap();
     assert_eq!(
         provider_state.seen.lock().unwrap().as_slice(),
-        ["old", "old", "new"]
+        ["old", "old", "old", "old", "new"]
     );
     provider_task.abort();
 }
@@ -1455,5 +1381,455 @@ async fn terminal_stop_beats_model_put_and_old_fatal_boundary() {
             .iter()
             .any(|entry| entry.to_string().contains("could not be completed")),
         "the old fatal outcome must not replace the terminal interrupt"
+    );
+}
+
+fn anthropic_refusal_frames() -> String {
+    [
+        ("message_start", serde_json::json!({"type":"message_start", "message":{"id":"refusal", "type":"message", "role":"assistant", "model":"claude-test", "content":[], "usage":{"input_tokens":1,"output_tokens":0}}})),
+        ("message_delta", serde_json::json!({"type":"message_delta", "delta":{"stop_reason":"refusal"}, "usage":{"output_tokens":0}})),
+        ("message_stop", serde_json::json!({"type":"message_stop"})),
+    ].into_iter().map(|(event, data)| format!("event: {event}\ndata: {data}\n\n")).collect()
+}
+
+#[tokio::test]
+async fn every_provider_failure_has_four_attempts_and_preserves_the_request() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+    for failure in ["400", "401", "503", "parse", "eof", "refusal", "mixed"] {
+        let server = MockServer::start().await;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let count = attempts.clone();
+        let model = if failure == "refusal" {
+            "claude-test"
+        } else {
+            "gpt-4o"
+        };
+        Mock::given(method("POST"))
+            .respond_with(move |_: &wiremock::Request| {
+                let number = count.fetch_add(1, Ordering::SeqCst);
+                let kind = if failure == "mixed" {
+                    ["400", "503", "parse", "eof"][number.min(3)]
+                } else {
+                    failure
+                };
+                match kind {
+                    "refusal" => ResponseTemplate::new(200)
+                        .insert_header("content-type", "text/event-stream")
+                        .set_body_string(anthropic_refusal_frames()),
+                    "parse" => ResponseTemplate::new(200)
+                        .insert_header("content-type", "text/event-stream")
+                        .set_body_string("data: {invalid-json\n\n"),
+                    "eof" => ResponseTemplate::new(200)
+                        .insert_header("content-type", "text/event-stream")
+                        .set_body_string(""),
+                    code => ResponseTemplate::new(code.parse::<u16>().unwrap()).set_body_json(
+                        serde_json::json!({"error":{"message":"PRIVATE-ERROR-BODY"}}),
+                    ),
+                }
+            })
+            .mount(&server)
+            .await;
+        let (_app, state) =
+            crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
+        let agent = crate::common::create_test_agent(&state.pool, "retry-all", None).await;
+        let message =
+            crate::common::create_test_message(&state.pool, &agent.id, "preserve this request")
+                .await;
+        set_executing(&state.pool, &agent.id).await;
+        let mut ctx = switching_executor(&state, model, format!("{}/", server.uri()));
+        ctx.skills_config.enabled = false;
+        ctx.context_config.compact_threshold = 100_000;
+        for provider in [
+            saturn::provider_keys::ProviderName::OpenAI,
+            saturn::provider_keys::ProviderName::Anthropic,
+        ] {
+            ctx.provider_keys
+                .write()
+                .unwrap()
+                .set(provider, "fixture-key".into());
+        }
+        let (_sender, receiver) = watch::channel(None);
+        let result = ctx.execute(agent.clone(), receiver).await;
+        assert!(result.is_err(), "{failure}: {result:?}");
+        assert_eq!(attempts.load(Ordering::SeqCst), 4, "{failure}");
+        let requests = server.received_requests().await.unwrap();
+        for request in &requests[1..] {
+            assert_eq!(
+                request.body, requests[0].body,
+                "{failure}: retry changed prompt/model"
+            );
+            assert_eq!(
+                request.headers.get("authorization"),
+                requests[0].headers.get("authorization")
+            );
+            assert_eq!(
+                request.headers.get("x-api-key"),
+                requests[0].headers.get("x-api-key")
+            );
+        }
+        assert!(
+            !db::get_message(&state.pool, &message.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .processed
+        );
+        let history = db::get_history_messages(&state.pool, &agent.id)
+            .await
+            .unwrap();
+        assert!(!serde_json::to_string(&history)
+            .unwrap()
+            .contains("PRIVATE-ERROR-BODY"));
+    }
+}
+
+#[tokio::test]
+async fn fourth_provider_attempt_can_complete_without_replaying_a_tool() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let count = attempts.clone();
+    let (_app, state) =
+        crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
+    let target = crate::common::create_test_agent(&state.pool, "recipient", None).await;
+    let target_id = target.id.clone();
+    Mock::given(method("POST")).respond_with(move |_: &wiremock::Request| {
+        let number = count.fetch_add(1, Ordering::SeqCst);
+        let body = match number {
+            0 => {
+                let delta = serde_json::json!({"tool_calls":[{"index":0,"id":"call_once","type":"function","function":{"name":"send_message","arguments":serde_json::json!({"to_agent":target_id,"payload":"one effect only"}).to_string()}}]});
+                format!("data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                    serde_json::json!({"id":"tool", "object":"chat.completion.chunk","choices":[{"index":0,"delta":delta,"finish_reason":null}]}),
+                    serde_json::json!({"id":"tool", "object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}))
+            },
+            1..=3 => return ResponseTemplate::new(400).set_body_json(serde_json::json!({"error":{"message":"retry"}})),
+            _ => openai_frames("gpt-4o", "completed after retries"),
+        };
+        ResponseTemplate::new(200).insert_header("content-type", "text/event-stream").set_body_string(body)
+    }).mount(&server).await;
+    let agent = crate::common::create_test_agent(&state.pool, "sender", None).await;
+    let message =
+        crate::common::create_test_message(&state.pool, &agent.id, "send once then answer").await;
+    set_executing(&state.pool, &agent.id).await;
+    let mut ctx = switching_executor(&state, "gpt-4o", format!("{}/", server.uri()));
+    ctx.skills_config.enabled = false;
+    ctx.provider_keys.write().unwrap().set(
+        saturn::provider_keys::ProviderName::OpenAI,
+        "fixture-key".into(),
+    );
+    let (_sender, receiver) = watch::channel(None);
+    ctx.execute(agent, receiver).await.unwrap();
+    assert_eq!(attempts.load(Ordering::SeqCst), 5);
+    let delivered: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE to_agent = ? AND payload = ?")
+            .bind(&target.id)
+            .bind("one effect only")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(delivered, 1);
+    assert!(
+        db::get_message(&state.pool, &message.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .processed
+    );
+    let requests = server.received_requests().await.unwrap();
+    for request in &requests[2..] {
+        assert_eq!(request.body, requests[1].body);
+    }
+}
+
+#[tokio::test]
+async fn attachment_read_recovers_at_setup_before_a_single_provider_dispatch() {
+    use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(openai_frames("gpt-4o", "attachment received")),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let (_app, state) =
+        crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
+    let agent = crate::common::create_test_agent(&state.pool, "attachment-retry", None).await;
+    let message =
+        crate::common::create_test_message(&state.pool, &agent.id, "read the attachment").await;
+    let uploads = tempfile::tempdir().unwrap();
+    let path = uploads.path().join("delayed.txt");
+    sqlx::query("UPDATE messages SET attachments = ? WHERE id = ?")
+        .bind(serde_json::json!([path]).to_string())
+        .bind(&message.id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let mut ctx = switching_executor(&state, "gpt-4o", format!("{}/", server.uri()));
+    ctx.uploads_dir = uploads.path().to_string_lossy().into_owned();
+    ctx.skills_config.enabled = false;
+    ctx.context_config.compact_threshold = 100_000;
+    ctx.provider_keys.write().unwrap().set(
+        saturn::provider_keys::ProviderName::OpenAI,
+        "fixture".into(),
+    );
+    let mut events = ctx.events.subscribe();
+    let id = agent.id.clone();
+    let restore = tokio::spawn(async move {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Ok(event) = events.recv().await {
+                if matches!(event, SystemEvent::AgentProviderError { id: ref failed_id, retrying: true, .. } if failed_id == &id) {
+                    std::fs::write(path, "attachment restored after first read failure").unwrap();
+                    return;
+                }
+            }
+            panic!("missing setup retry event");
+        }).await.unwrap();
+    });
+    let (_sender, receiver) = watch::channel(None);
+    ctx.execute(agent, receiver).await.unwrap();
+    restore.await.unwrap();
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    let body = String::from_utf8_lossy(&requests[0].body);
+    assert!(
+        body.contains("delayed.txt"),
+        "attachment reference missing: {body}"
+    );
+    use sha2::Digest;
+    let digest = hex::encode(sha2::Sha256::digest(
+        b"attachment restored after first read failure",
+    ));
+    assert!(
+        body.contains(&digest),
+        "request must reference the successfully read attachment bytes"
+    );
+    let persisted: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM agent_history WHERE message_id = ?")
+            .bind(&message.id)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        persisted, 1,
+        "setup recovery must not replay message persistence"
+    );
+    assert!(
+        db::get_message(&state.pool, &message.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .processed
+    );
+}
+
+#[tokio::test]
+async fn post_turn_summary_exhaustion_surfaces_without_replaying_the_completed_turn() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+    for failure in ["503", "refusal"] {
+        let server = MockServer::start().await;
+        let (turns, summaries) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (turn_count, summary_count) = (turns.clone(), summaries.clone());
+        let answer = "x ".repeat(30_000);
+        let response_text = answer.clone();
+        Mock::given(method("POST")).respond_with(move |request: &wiremock::Request| {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            if body["stream"] == true {
+                assert_eq!(summary_count.load(Ordering::SeqCst), 0, "summary failure must happen only after the completed turn");
+                turn_count.fetch_add(1, Ordering::SeqCst);
+                return ResponseTemplate::new(200).insert_header("content-type", "text/event-stream").set_body_string(openai_frames("gpt-4o", &response_text));
+            }
+            assert_eq!(turn_count.load(Ordering::SeqCst), 1, "no pre/in-turn summary request");
+            summary_count.fetch_add(1, Ordering::SeqCst);
+            if failure == "refusal" {
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id":"refusal", "object":"chat.completion", "model":"gpt-4o",
+                    "choices":[{"index":0,"message":{"role":"assistant","content":null},"finish_reason":"refusal"}],
+                    "usage":{"prompt_tokens":1,"completion_tokens":0,"total_tokens":1}
+                }))
+            } else {
+                ResponseTemplate::new(503).set_body_json(serde_json::json!({"error":{"message":"fixture"}}))
+            }
+        }).mount(&server).await;
+        let (_app, state) =
+            crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
+        let agent = crate::common::create_test_agent(&state.pool, "post-turn-retry", None).await;
+        for row in [
+            genai::chat::ChatMessage::user("older question"),
+            genai::chat::ChatMessage::assistant("older answer"),
+        ] {
+            db::append_history_message(&state.pool, &agent.id, &row, None, Some("self"))
+                .await
+                .unwrap();
+        }
+        let message =
+            crate::common::create_test_message(&state.pool, &agent.id, "answer once").await;
+        set_executing(&state.pool, &agent.id).await;
+        let uploads = tempfile::tempdir().unwrap();
+        let mut ctx = switching_executor(&state, "gpt-4o", format!("{}/", server.uri()));
+        ctx.uploads_dir = uploads.path().to_string_lossy().into_owned();
+        ctx.skills_config.enabled = false;
+        ctx.context_config.max_tokens = 1_000_000;
+        ctx.context_config.compact_threshold = 20_000;
+        ctx.context_config.compact_tail_tokens = 100;
+        ctx.provider_keys.write().unwrap().set(
+            saturn::provider_keys::ProviderName::OpenAI,
+            "fixture".into(),
+        );
+        let (_sender, receiver) = watch::channel(None);
+        let result = ctx.execute(agent.clone(), receiver).await;
+        assert_eq!(turns.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            summaries.load(Ordering::SeqCst),
+            4,
+            "post-turn summary attempts: {result:?}"
+        );
+        let error =
+            result.expect_err("exhausted post-turn compaction must not silently return success");
+        assert!(
+            match failure {
+                "refusal" => matches!(
+                    error,
+                    ExecutorError::Compaction(saturn::context::CompactionError::Refusal { .. })
+                ),
+                _ => matches!(
+                    error,
+                    ExecutorError::Compaction(saturn::context::CompactionError::Llm(_))
+                ),
+            },
+            "{failure}: {error:?}"
+        );
+        assert_eq!(turns.load(Ordering::SeqCst), 1);
+        assert_eq!(summaries.load(Ordering::SeqCst), 4);
+        assert!(
+            db::get_message(&state.pool, &message.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .processed
+        );
+        let history = db::get_history_messages(&state.pool, &agent.id)
+            .await
+            .unwrap();
+        let answers: Vec<_> = history
+            .iter()
+            .filter(|row| {
+                row.role == genai::chat::ChatRole::Assistant
+                    && row.content.first_text() == Some(answer.as_str())
+            })
+            .collect();
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].content.first_text(), Some(answer.as_str()));
+        assert_eq!(
+            saturn::dispatcher::finalize_terminal_outcome(
+                &state.pool,
+                &state.events,
+                &state.config.workspace,
+                &state.interrupt_map,
+                &agent.id,
+                agent.model.as_deref(),
+                false,
+                &error,
+            )
+            .await,
+            Some(true)
+        );
+        let halted = db::get_agent(&state.pool, &agent.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(halted.status, AgentStatus::Errored);
+        let requests = server.received_requests().await.unwrap();
+        for request in &requests[2..] {
+            assert_eq!(request.body, requests[1].body);
+        }
+    }
+}
+
+#[tokio::test]
+async fn exhausted_accepted_batch_database_read_halts_instead_of_resetting_the_budget() {
+    let server = wiremock::MockServer::start().await;
+    let (_app, state) =
+        crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
+    let agent = crate::common::create_test_agent(&state.pool, "database-retry", None).await;
+    let message =
+        crate::common::create_test_message(&state.pool, &agent.id, "do not reclaim forever").await;
+    let (claim, receiver) =
+        saturn::dispatcher::claim_dispatch_turn(&state.pool, &state.interrupt_map, &agent.id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(claim.messages()[0].id, message.id);
+    let mut ctx = switching_executor(&state, "gpt-4o", format!("{}/", server.uri()));
+    ctx.skills_config.enabled = false;
+    ctx.context_config.compact_threshold = 100_000;
+    ctx.provider_keys.write().unwrap().set(
+        saturn::provider_keys::ProviderName::OpenAI,
+        "fixture".into(),
+    );
+    // Persistent failure in the real prompt-setup DB read. History/agent storage
+    // remains available so terminal status and queue retention are observable.
+    sqlx::query("DROP TABLE settings")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let error = ctx
+        .execute_claimed(agent.clone(), receiver, claim)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ExecutorError::Database(_)), "{error:?}");
+    assert_eq!(
+        saturn::dispatcher::finalize_terminal_outcome(
+            &state.pool,
+            &state.events,
+            &state.config.workspace,
+            &state.interrupt_map,
+            &agent.id,
+            agent.model.as_deref(),
+            false,
+            &error,
+        )
+        .await,
+        Some(true)
+    );
+    assert_eq!(
+        db::get_agent(&state.pool, &agent.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentStatus::Errored
+    );
+    assert!(
+        !db::get_message(&state.pool, &message.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .processed
+    );
+    assert!(
+        saturn::dispatcher::claim_dispatch_turn(&state.pool, &state.interrupt_map, &agent.id)
+            .await
+            .unwrap()
+            .is_none(),
+        "exhaustion must not reclaim with a fresh retry budget"
+    );
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "failed setup must not dispatch the provider"
     );
 }

@@ -19,6 +19,8 @@ impl ExecutorContext {
         batch: &[BatchItem],
         history: Vec<ChatMessage>,
         github: Option<&GithubAuth>,
+        retry: &mut super::llm_retry::RetryState,
+        interrupt_rx: &mut tokio::sync::watch::Receiver<Option<crate::interrupt::InterruptCause>>,
     ) -> Result<(Vec<ChatMessage>, usize, StandingInstructions), ExecutorError> {
         let system_prompt = build_system_prompt(
             agent,
@@ -27,10 +29,11 @@ impl ExecutorContext {
             github,
             &self.uploads_dir,
         );
-        let settings_addendum = db::get_setting(&self.pool, "system_prompt_addendum")
-            .await
-            .ok()
-            .flatten();
+        let settings_addendum = self
+            .retry_read(&agent.id, retry, interrupt_rx, || {
+                db::get_setting(&self.pool, "system_prompt_addendum")
+            })
+            .await?;
         let mut standing = StandingInstructions {
             core: system_prompt,
             settings: settings_addendum,
@@ -49,10 +52,13 @@ impl ExecutorContext {
                 .to_string();
             if prompt_cache::needs_build(&self.skills_prompt_cache, &key) {
                 // Store only on success; a DB error retries next turn, not freeze-empty.
-                if let Ok(attached) = db::list_attached_skills(&self.pool, &key).await {
-                    let section = message_builder::build_skills_section(&attached);
-                    prompt_cache::store(&self.skills_prompt_cache, &key, section);
-                }
+                let attached = self
+                    .retry_read(&agent.id, retry, interrupt_rx, || {
+                        db::list_attached_skills(&self.pool, &key)
+                    })
+                    .await?;
+                let section = message_builder::build_skills_section(&attached);
+                prompt_cache::store(&self.skills_prompt_cache, &key, section);
             }
             if let Some(section) = prompt_cache::cached_section(&self.skills_prompt_cache, &key) {
                 standing.skills = Some(section);
@@ -61,17 +67,24 @@ impl ExecutorContext {
         let mut messages = vec![ChatMessage::system(standing.render(None))];
         messages.extend(history);
 
-        crate::context::ingress::reference_automatic_history(
+        messages = crate::context::reference_history_with_retry(
             &self.pool,
+            &self.events,
             &agent.id,
-            &mut messages,
+            &messages,
             Some(self.archive()),
+            retry,
+            interrupt_rx,
         )
         .await?;
         self.normalize_history_for_provider(&agent.id, &mut messages);
 
         // Skip messages a prior partial attempt persisted; loaded history has them.
-        let to_append = select_batch_items_to_append(&self.pool, &agent.id, batch).await?;
+        let to_append = self
+            .retry_read(&agent.id, retry, interrupt_rx, || {
+                select_batch_items_to_append(&self.pool, &agent.id, batch)
+            })
+            .await?;
         for &idx in &to_append {
             let item = &batch[idx];
             let message = &item.message;

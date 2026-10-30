@@ -275,8 +275,12 @@ pub enum ExecutorError {
     Ingress(#[from] std::io::Error),
     #[error("Database error: {0}")]
     Database(#[from] sqlx::Error),
-    #[error("LLM error: {0}")]
+    #[error("LLM error: {}", llm_retry::error_detail(.0))]
     Llm(#[from] genai::Error),
+    #[error("Turn interrupted: {cause:?}")]
+    Interrupted {
+        cause: crate::interrupt::InterruptCause,
+    },
     #[error("No message to process")]
     NoMessage,
     #[error("Tool error: {0}")]
@@ -301,6 +305,15 @@ pub enum ExecutorError {
     StreamTruncated { attempts: u32 },
 }
 
+impl<E: Into<ExecutorError>> From<llm_retry::RetryError<E>> for ExecutorError {
+    fn from(error: llm_retry::RetryError<E>) -> Self {
+        match error {
+            llm_retry::RetryError::Failed(error) => error.into(),
+            llm_retry::RetryError::Interrupted(cause) => Self::Interrupted { cause },
+        }
+    }
+}
+
 impl From<message_builder::AttachmentError> for ExecutorError {
     fn from(error: message_builder::AttachmentError) -> Self {
         Self::Attachment(error.to_string())
@@ -308,6 +321,30 @@ impl From<message_builder::AttachmentError> for ExecutorError {
 }
 
 impl ExecutorContext {
+    pub(super) async fn retry_read<T, E, F, Fut>(
+        &self,
+        agent_id: &str,
+        retry: &mut llm_retry::RetryState,
+        interrupt_rx: &mut watch::Receiver<Option<crate::interrupt::InterruptCause>>,
+        operation: F,
+    ) -> Result<T, ExecutorError>
+    where
+        E: std::fmt::Display + Into<ExecutorError>,
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T, E>>,
+    {
+        llm_retry::retry_operation(
+            &self.pool,
+            &self.events,
+            agent_id,
+            retry,
+            interrupt_rx,
+            operation,
+        )
+        .await
+        .map_err(Into::into)
+    }
+
     /// Execute one turn for an agent: process a single message.
     pub async fn execute(
         &self,
@@ -336,11 +373,54 @@ impl ExecutorContext {
         mut interrupt_rx: watch::Receiver<Option<crate::interrupt::InterruptCause>>,
         accepted: Option<Vec<db::Message>>,
     ) -> Result<(), ExecutorError> {
+        let ids = accepted
+            .as_ref()
+            .map(|messages| messages.iter().map(|m| m.id.clone()).collect::<Vec<_>>());
+        let mut retry = llm_retry::RetryState::default();
+        match self
+            .execute_batch_inner(&agent, &mut interrupt_rx, accepted, &mut retry)
+            .await
+        {
+            Err(ExecutorError::Interrupted { cause }) => {
+                self.emit_interrupt_notice(&agent.id, cause).await?;
+                if matches!(
+                    cause,
+                    crate::interrupt::InterruptCause::OperatorStop
+                        | crate::interrupt::InterruptCause::Terminated
+                ) {
+                    let ids = match ids {
+                        Some(ids) => ids,
+                        None => db::get_next_message_batch(
+                            &self.pool,
+                            &agent.id,
+                            agent.workstream.as_deref(),
+                        )
+                        .await?
+                        .into_iter()
+                        .map(|message| message.id)
+                        .collect(),
+                    };
+                    self.consume_messages(&agent.id, &ids).await?;
+                }
+                self.settle_fork_ask(&agent, &TurnEnd::Interrupted(cause))
+                    .await?;
+                Ok(())
+            }
+            other => other,
+        }
+    }
+
+    async fn execute_batch_inner(
+        &self,
+        agent: &Agent,
+        interrupt_rx: &mut watch::Receiver<Option<crate::interrupt::InterruptCause>>,
+        accepted: Option<Vec<db::Message>>,
+        retry: &mut llm_retry::RetryState,
+    ) -> Result<(), ExecutorError> {
         info!(
             "Executing agent: {} ({}) [model={}]",
             agent.title, agent.id, self.model
         );
-
         let queued_control = { *interrupt_rx.borrow() };
         if let Some(cause) = queued_control {
             if matches!(
@@ -364,28 +444,45 @@ impl ExecutorContext {
             }
             self.emit_interrupt_notice(&agent.id, cause).await?;
             let mut end = TurnEnd::Interrupted(cause);
-            self.settle_fork_ask(&agent, &end).await?;
+            self.settle_fork_ask(agent, &end).await?;
             return self
-                .post_turn_cleanup(&agent, &[], &mut end, &mut interrupt_rx)
+                .post_turn_cleanup(agent, &[], &mut end, interrupt_rx, retry)
                 .await;
         }
 
-        // BYOK gate before the message locks so key-set + /retry re-dispatches cleanly.
-        if let Some(err) = self.check_provider_key_or_error(&agent) {
-            return Err(err);
-        }
-
         let batch = match accepted {
-            Some(messages) => self.setup_messages(&agent, messages).await?,
-            None => self.fetch_message_and_setup(&agent).await?,
+            Some(messages) => {
+                self.retry_read(&agent.id, retry, interrupt_rx, || {
+                    self.setup_messages(agent, messages.clone())
+                })
+                .await?
+            }
+            None => {
+                self.fetch_message_and_setup(agent, retry, interrupt_rx)
+                    .await?
+            }
         };
 
-        let mut history = db::get_history_messages(&self.pool, &agent.id).await?;
-        context::ingress::reference_automatic_history(
+        // Establish real/claimed work before publishing key-failure notices.
+        // No delivery/history mutation has occurred; key repair leaves it queued.
+        self.retry_read(&agent.id, retry, interrupt_rx, || async {
+            self.check_provider_key_or_error(agent).map_or(Ok(()), Err)
+        })
+        .await?;
+
+        let mut history = self
+            .retry_read(&agent.id, retry, interrupt_rx, || {
+                db::get_history_messages(&self.pool, &agent.id)
+            })
+            .await?;
+        history = crate::context::reference_history_with_retry(
             &self.pool,
+            &self.events,
             &agent.id,
-            &mut history,
+            &history,
             Some(self.archive()),
+            retry,
+            interrupt_rx,
         )
         .await?;
         self.normalize_history_for_provider(&agent.id, &mut history);
@@ -396,27 +493,45 @@ impl ExecutorContext {
             0
         });
         let history = match self
-            .pre_turn_compaction(&agent.id, history, token_count, Some(&mut interrupt_rx))
+            .pre_turn_compaction_with_retry(
+                &agent.id,
+                history,
+                token_count,
+                Some(interrupt_rx),
+                retry,
+            )
             .await
         {
             Ok(history) => history,
             // The in-turn guard will try bounded model-request recovery after
             // compaction; the authoritative history is not truncated.
-            Err(ExecutorError::Compaction(
-                context::CompactionError::SummaryInputTooLarge { .. }
-                | context::CompactionError::NoSummary
-                | context::CompactionError::Truncated { .. },
-            )) => self.reload_bounded_history(&agent.id).await?,
+            Err(ExecutorError::Compaction(context::CompactionError::SummaryInputTooLarge {
+                ..
+            })) => {
+                self.reload_bounded_history(&agent.id, retry, interrupt_rx)
+                    .await?
+            }
             Err(ExecutorError::InterruptedDuringCompaction { cause }) => {
-                let history = db::get_history_messages(&self.pool, &agent.id).await?;
-                let github = self.resolve_github_auth(&agent.id).await;
-                self.build_message_history(&agent, &batch, history, github.as_ref())
+                let history = self
+                    .retry_read(&agent.id, retry, interrupt_rx, || {
+                        db::get_history_messages(&self.pool, &agent.id)
+                    })
                     .await?;
+                let github = self.resolve_github_auth(&agent.id).await;
+                self.build_message_history(
+                    agent,
+                    &batch,
+                    history,
+                    github.as_ref(),
+                    retry,
+                    interrupt_rx,
+                )
+                .await?;
                 self.emit_interrupt_notice(&agent.id, cause).await?;
                 let mut end = TurnEnd::Interrupted(cause);
-                self.settle_fork_ask(&agent, &end).await?;
+                self.settle_fork_ask(agent, &end).await?;
                 return self
-                    .post_turn_cleanup(&agent, &batch, &mut end, &mut interrupt_rx)
+                    .post_turn_cleanup(agent, &batch, &mut end, interrupt_rx, retry)
                     .await;
             }
             Err(error) => return Err(error),
@@ -426,7 +541,7 @@ impl ExecutorContext {
         let github = self.resolve_github_auth(&agent.id).await;
 
         let (mut messages, appended, standing) = self
-            .build_message_history(&agent, &batch, history, github.as_ref())
+            .build_message_history(agent, &batch, history, github.as_ref(), retry, interrupt_rx)
             .await?;
 
         // Re-dispatch of a batch a prior attempt fully persisted AND answered
@@ -437,7 +552,12 @@ impl ExecutorContext {
         // urgency-jumped priority turn) from being mistaken for this batch's.
         if appended == 0 && utilities::batch_already_answered(&messages) {
             let batch_ids: Vec<String> = batch.iter().map(|i| i.message.id.clone()).collect();
-            if !db::has_delivery_after_batch(&self.pool, &agent.id, &batch_ids).await? {
+            if !self
+                .retry_read(&agent.id, retry, interrupt_rx, || {
+                    db::has_delivery_after_batch(&self.pool, &agent.id, &batch_ids)
+                })
+                .await?
+            {
                 info!(
                     agent_id = %agent.id,
                     batch_len = batch.len(),
@@ -446,25 +566,26 @@ impl ExecutorContext {
                 // The prior attempt may have died before delivering; the CAS
                 // claim makes a second settle a no-op if it didn't.
                 let mut end = TurnEnd::Answered(None);
-                self.settle_fork_ask(&agent, &end).await?;
+                self.settle_fork_ask(agent, &end).await?;
                 return self
-                    .post_turn_cleanup(&agent, &batch, &mut end, &mut interrupt_rx)
+                    .post_turn_cleanup(agent, &batch, &mut end, interrupt_rx, retry)
                     .await;
             }
         }
 
         let mut end = self
             .run_tool_loop(
-                &agent,
+                agent,
                 &mut messages,
-                &mut interrupt_rx,
+                interrupt_rx,
                 github.as_ref(),
                 &standing,
+                retry,
             )
             .await?;
 
-        self.settle_fork_ask(&agent, &end).await?;
-        self.post_turn_cleanup(&agent, &batch, &mut end, &mut interrupt_rx)
+        self.settle_fork_ask(agent, &end).await?;
+        self.post_turn_cleanup(agent, &batch, &mut end, interrupt_rx, retry)
             .await
     }
 }

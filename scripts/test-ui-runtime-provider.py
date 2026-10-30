@@ -399,17 +399,16 @@ class ToolWireTest(unittest.TestCase):
                 system = {'role': 'system', 'content': 'Disposable lifecycle system prompt.'}
                 with provider.DAILY_RETRY_LOCK:
                     provider.MANAGEMENT_RETRY_ATTEMPTS.pop(provider.management_marker(failure), None)
-                status, error_html = request([system, failed])
-                self.assertEqual(status, 401)
-                fatal = {'role': 'system', 'content':
-                         "[Provider error: Web stream error for model 'openai::mock (adapter: OpenAI)'.\n"
-                         'Cause: HTTP error.\nStatus: 401 Unauthorized Unauthorized\nBody: '
-                         + error_html + '. The turn could not be completed.]'}
+                errors = [request([system, failed]) for _ in range(4)]
+                self.assertEqual([status for status, _ in errors], [401] * 4)
+                self.assertEqual(len({body for _, body in errors}), 1)
+                retry = {'role': 'system', 'content': provider.MANAGEMENT_RETRY_NOTICE}
+                fatal = {'role': 'system', 'content': provider.MANAGEMENT_TERMINAL_NOTICE}
                 trigger_id = ('18b8fb24-35a6-4a85-b08e-66c801f202a6' if structured
                               else '9a2aec64-3cbb-465e-b0e0-cab644de6451')
                 current_native = {**native, 'content': native['content'].replace(
                     '9a2aec64-3cbb-465e-b0e0-cab644de6451', trigger_id)}
-                delivered_history = [system, failed, fatal, current_native]
+                delivered_history = [system, failed, retry, fatal, current_native]
                 status, reply = request(delivered_history)
                 self.assertEqual(status, 200)
                 chunks = frames(reply)
@@ -454,30 +453,34 @@ class ToolWireTest(unittest.TestCase):
                                 current_native['content'] + '\n' + prefix + delivery,
                                 current_native['content'].replace(delivery, 'ordinary unknown task'),
                                 current_native['content'].replace(delivery, 'UI lifecycle ordinary callback.')]:
-                    changed(3, content=content)
+                    changed(4, content=content)
                 for content in [completed.rstrip(), completed + ' ', 'wrong completed reply', None,
                                 {'text': completed}, [], [{'type': 'text', 'text': 17}],
                                 [{'type': 'text', 'text': completed}, {'type': 'image_url', 'image_url': {}}]]:
-                    changed(4, content=content)
+                    changed(5, content=content)
                 for content in [continuation + ' ', continuation.replace('wrap up.', 'do other work.'),
                                 'ordinary unknown task', [{'type': 'text', 'text': 17}],
                                 [{'type': 'text', 'text': continuation}, {'type': 'unknown'}]]:
-                    changed(5, content=content)
-                for index in [1, 2, 3]:
+                    changed(6, content=content)
+                for index in [1, 2, 3, 4]:
                     changed(index, content=[{'type': 'text', 'text':
                             delivered_history[index]['content']}, {'type': 'unknown'}])
                     changed(index, content=[{'type': 'text'}])
                 for index, roles in [(1, ['assistant', 'system']), (2, ['user', 'tool']),
-                                     (3, ['assistant', 'system', 'tool']),
-                                     (4, ['user', 'system', 'tool', 'developer']),
-                                     (5, ['assistant', 'system', 'tool'])]:
+                                     (3, ['user', 'assistant', 'tool']),
+                                     (4, ['assistant', 'system', 'tool']),
+                                     (5, ['user', 'system', 'tool', 'developer']),
+                                     (6, ['assistant', 'system', 'tool'])]:
                     for role in roles:
                         changed(index, role=role)
                 changed(2, content='unrelated system message')
-                changed(4, tool_calls=[call])
-                changed(4, tool_calls=[])
-                changed(4, function_call=call['function'])
-                for index in [1, 2, 3, 4]:
+                changed(3, content='unrelated system message')
+                changed(2, content=provider.MANAGEMENT_TERMINAL_NOTICE)
+                changed(3, content=provider.MANAGEMENT_RETRY_NOTICE)
+                changed(5, tool_calls=[call])
+                changed(5, tool_calls=[])
+                changed(5, function_call=call['function'])
+                for index in [1, 2, 3, 4, 5]:
                     messages = deepcopy(delivered_history + [
                         {'role': 'assistant', 'content': completed},
                         {'role': 'user', 'content': continuation}])
@@ -493,7 +496,7 @@ class ToolWireTest(unittest.TestCase):
                 messages = deepcopy(delivered_history + [
                     {'role': 'assistant', 'content': completed},
                     {'role': 'user', 'content': continuation}])
-                messages[3], messages[4] = messages[4], messages[3]
+                messages[4], messages[5] = messages[5], messages[4]
                 mutations.append(messages)
                 for messages in mutations:
                     if structured:
@@ -624,11 +627,14 @@ class ToolWireTest(unittest.TestCase):
         attempts = {}
         for name in ['first', 'second']:
             marker = f'next16 management failed:{name}.'
-            self.assertTrue(provider.management_retry_rejected(marker, attempts))
+            for _ in range(4):
+                self.assertTrue(provider.management_retry_rejected(marker, attempts))
         for name in ['first', 'second']:
             marker = f'next16 management failed:{name}.'
             self.assertFalse(provider.management_retry_rejected(marker, attempts))
-            messages = [{'role':'user', 'content':marker}, {'role':'system','content':'fatal'},
+            messages = [{'role':'user', 'content':marker},
+                        {'role':'system','content':provider.MANAGEMENT_RETRY_NOTICE},
+                        {'role':'system','content':provider.MANAGEMENT_TERMINAL_NOTICE},
                         {'role':'user','content':'[The previous turn ended without a reply. Continue where you left off, or wrap up.]'}]
             self.assertEqual(provider.management_retry_continuation_body(messages), marker)
         for _ in range(2):
@@ -639,9 +645,12 @@ class ToolWireTest(unittest.TestCase):
         attempts = {}
         for marker in ['UI lifecycle next16 management failed:alias.',
                        'UI lifecycle next16 management failed:another.']:
-            self.assertTrue(provider.management_retry_rejected(marker, attempts))
+            for _ in range(4):
+                self.assertTrue(provider.management_retry_rejected(marker, attempts))
             self.assertFalse(provider.management_retry_rejected(marker, attempts))
-            messages = [{'role':'user', 'content':marker}, {'role':'system','content':'fatal'},
+            messages = [{'role':'user', 'content':marker},
+                        {'role':'system','content':provider.MANAGEMENT_RETRY_NOTICE},
+                        {'role':'system','content':provider.MANAGEMENT_TERMINAL_NOTICE},
                         {'role':'user','content':'[The previous turn ended without a reply. Continue where you left off, or wrap up.]'}]
             self.assertEqual(provider.management_retry_continuation_body(messages), marker)
         self.assertTrue(provider.management_retry_rejected('UI lifecycle next16 management failed.', attempts))
@@ -672,12 +681,15 @@ class ToolWireTest(unittest.TestCase):
                     finally:
                         connection.close()
                 for marker in ['next16 management failed:first.', 'next16 management failed:second.']:
-                    self.assertEqual(request(marker)[0], 401)
+                    errors = [request(marker) for _ in range(4)]
+                    self.assertEqual([status for status, _ in errors], [401] * 4)
+                    self.assertEqual(len({body for _, body in errors}), 1)
                     status, body = request(marker)
                     self.assertEqual(status, 200)
                     self.assertIn('next16 management recovered', body)
                 self.assertEqual(request('next16 management healthy')[0], 200)
-                self.assertEqual(request('UI lifecycle next16 management failed:browser.')[0], 401)
+                for _ in range(4):
+                    self.assertEqual(request('UI lifecycle next16 management failed:browser.')[0], 401)
                 self.assertEqual(request('UI lifecycle next16 management failed:browser.')[0], 200)
                 self.assertEqual(request('UI lifecycle next16 management reconnecting.')[0], 503)
                 from unittest.mock import patch
@@ -690,8 +702,11 @@ class ToolWireTest(unittest.TestCase):
                 self.assertEqual(request('Execute the skill now.', system=seed)[0], 200)
                 self.assertEqual(request('Ordinary non-fixture request.')[0], 400)
                 rows = [json.loads(line) for line in Path(server.request_log).read_text().splitlines()]
-                self.assertEqual(len(rows), 11)
+                self.assertEqual(len(rows), 20)
                 self.assertTrue(all(row['request']['messages'][0]['content'] == 'UI314-REWRITTEN-BODY' for row in rows[:-1]))
+                for start in [0, 5, 11]:
+                    self.assertTrue(all(row['request'] == rows[start]['request']
+                                        for row in rows[start:start + 4]))
                 self.assertEqual(rows[-1]['marker'], 'UI lifecycle next16 rewritten skill.')
                 self.assertEqual(rows[-1]['request']['messages'][0]['content'], seed)
             finally:
@@ -700,6 +715,142 @@ class ToolWireTest(unittest.TestCase):
                 thread.join(timeout=2)
                 with provider.DAILY_RETRY_LOCK:
                     provider.MANAGEMENT_RETRY_ATTEMPTS.clear()
+
+    def test_management_peer_manual_retry_accepts_only_exact_sanitized_history(self):
+        from copy import deepcopy
+        from http.client import HTTPConnection
+        import json
+        import threading
+        server = provider.ThreadingHTTPServer(('127.0.0.1', 0), provider.Provider)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            def request(messages):
+                connection = HTTPConnection(*server.server_address, timeout=3)
+                try:
+                    connection.request('POST', '/v1/chat/completions', json.dumps({
+                        'model': 'mock', 'messages': messages}), {'Content-Type': 'application/json'})
+                    response = connection.getresponse()
+                    return response.status, response.read().decode()
+                finally:
+                    connection.close()
+            source = '09b19644-965d-4893-82bb-2a8147b30659'
+            target = 'a936f503-367f-4625-a4aa-a167d3a20ec4'
+            stamp = '[2026-10-28 19:11:00]\n'
+            for mode in ['normal', 'priority']:
+                for structured in [False, True]:
+                    marker = f'UI lifecycle next16 management failed:peer-{mode}-{structured}.'
+                    initial = [{'role': 'system', 'content': 'Disposable lifecycle system prompt.'},
+                               {'role': 'user', 'content': stamp + 'From: UI lifecycle tester (human user)\n'
+                                + 'Type: Standard\n\n' + marker}]
+                    errors = [request(initial) for _ in range(4)]
+                    self.assertEqual([status for status, _ in errors], [401] * 4)
+                    self.assertEqual(len({body for _, body in errors}), 1)
+                    delivered = f'UI lifecycle next16 peer {mode} delivered:{target}.'
+                    banner = '*** PRIORITY MESSAGE ***\n' if mode == 'priority' else ''
+                    context = initial + [
+                        {'role': 'system', 'content': provider.MANAGEMENT_RETRY_NOTICE},
+                        {'role': 'system', 'content': provider.MANAGEMENT_TERMINAL_NOTICE},
+                        {'role': 'user', 'content': stamp + f'From: UI next16 peer {mode} source (agent:{source})\n'
+                         + 'Type: Standard\n' + banner + '\n' + delivered},
+                        {'role': 'assistant', 'content': 'Runtime reply retained for: ' + delivered + ' '},
+                        {'role': 'user', 'content': '[The previous turn ended without a reply. Continue where you left off, or wrap up.]'}]
+                    def wire(messages):
+                        return [{**message, 'content': [{'type': 'text', 'text': message['content']}]}
+                                if structured and isinstance(message.get('content'), str) else message
+                                for message in messages]
+                    status, reply = request(wire(context))
+                    self.assertEqual(status, 200)
+                    self.assertEqual(json.loads(reply)['choices'][0]['message']['content'],
+                                     'next16 management recovered')
+                    mutations = []
+                    for index, changes in [
+                            (1, {'content': initial[1]['content'].replace('(human user)', '(agent:' + source + ')')}),
+                            (2, {'content': provider.MANAGEMENT_RETRY_NOTICE.replace('connection failed', 'returned HTTP 401')}),
+                            (3, {'content': provider.MANAGEMENT_TERMINAL_NOTICE + ' '}),
+                            (3, {'content': '[Provider error: Web stream error for model mock. Body: raw401]'}),
+                            (4, {'role': 'system'}),
+                            (4, {'content': context[4]['content'].replace('(agent:' + source + ')', '(human user)')}),
+                            (4, {'content': context[4]['content'].replace('source', 'other')}),
+                            (4, {'content': context[4]['content'].replace(source, 'invalid')}),
+                            (4, {'content': context[4]['content'].replace(f'peer {mode} delivered', 'peer urgent delivered')}),
+                            (5, {'content': context[5]['content'].rstrip()}),
+                            (5, {'tool_calls': []}),
+                            (5, {'tool_call_id': 'unexpected-call'}),
+                            (5, {'function_call': {}}),
+                            (6, {'role': 'assistant'})]:
+                        changed = deepcopy(context)
+                        changed[index].update(changes)
+                        mutations.append(changed)
+                    for extra in [context[4], {'role': 'user', 'content': 'ordinary non-fixture task'}]:
+                        mutations.append(context[:-1] + [extra, context[-1]])
+                    mutations.append(context[:3] + context[4:])
+                    for changed in mutations:
+                        with self.subTest(mode=mode, structured=structured, history=changed):
+                            self.assertEqual(request(wire(changed))[0], 400)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+            with provider.DAILY_RETRY_LOCK:
+                provider.MANAGEMENT_RETRY_ATTEMPTS.clear()
+
+    def test_native_executor_connection_failure_notices_recover_without_status_guessing(self):
+        from copy import deepcopy
+        # Native Executor + this HTML-error provider yields these exact notices,
+        # even though its wire response is HTTP 401. Do not infer notice text from status.
+        marker = 'UI lifecycle next16 management failed:native-direct.'
+        context = [
+            {'role': 'user', 'content': '[2026-10-30 04:34:55]\nFrom: UI lifecycle tester (human user)\n'
+             + 'Type: Standard\n\n' + marker},
+            {'role': 'system', 'content': '[Provider error: LLM error: Provider connection failed. '
+             + 'Retrying — the partial reply was discarded.]'},
+            {'role': 'system', 'content': '[Provider error: Provider connection failed. '
+             + 'The turn could not be completed.]'},
+            {'role': 'user', 'content': '[The previous turn ended without a reply. Continue where you left off, or wrap up.]'}]
+        self.assertEqual(provider.management_retry_continuation_body(context), marker)
+        for index in [1, 2]:
+            for detail in ['Provider returned HTTP 401', 'Provider returned HTTP 403',
+                           'Provider authentication unavailable', 'arbitrary provider failure']:
+                changed = deepcopy(context)
+                changed[index]['content'] = changed[index]['content'].replace('Provider connection failed', detail)
+                self.assertIsNone(provider.management_retry_continuation_body(changed))
+        changed = deepcopy(context)
+        for message in changed[1:3]:
+            message['content'] = message['content'].replace('Provider connection failed', 'Provider returned HTTP 401')
+        self.assertIsNone(provider.management_retry_continuation_body(changed))
+
+    def test_native_daily_notice_pair_keeps_its_owned_fixture_namespace(self):
+        from copy import deepcopy
+        marker = 'UI lifecycle daily retry:native-daily.'
+        context = [
+            {'role': 'user', 'content': '[2026-10-30 04:37:29]\nFrom: UI lifecycle tester (human user)\n'
+             + 'Type: Standard\n\n' + marker},
+            {'role': 'system', 'content': '[Provider error: LLM error: Provider connection failed. '
+             + 'Retrying — the partial reply was discarded.]'},
+            {'role': 'system', 'content': '[Provider error: Provider connection failed. '
+             + 'The turn could not be completed.]'},
+            {'role': 'user', 'content': '[The previous turn ended without a reply. Continue where you left off, or wrap up.]'}]
+        self.assertEqual(provider.management_retry_continuation_body(context), '')
+        self.assertEqual(provider.daily_retry_continuation_body(context), marker)
+        for index, fields in [(0, {'role': 'assistant'}),
+                              (0, {'content': context[0]['content'].replace('(human user)', '(agent:synthetic)')}),
+                              (0, {'content': context[0]['content'].replace('UI lifecycle tester', 'Other')}),
+                              (0, {'content': context[0]['content'] + ' extra'}),
+                              (1, {'tool_calls': []}),
+                              (2, {'role': 'user'}),
+                              (3, {'role': 'assistant'})]:
+            changed = deepcopy(context)
+            changed[index].update(fields)
+            self.assertIsNone(provider.management_retry_continuation_body(changed))
+
+    def test_fixture_failure_count_matches_literal_runtime_retry_policy(self):
+        import re
+        runtime = Path(__file__).parents[1].joinpath('saturn/src/executor/llm_retry.rs').read_text()
+        cap = re.search(r'pub const MAX_AUTOMATIC_RETRIES: u32 = ([0-9]+);', runtime)
+        self.assertIsNotNone(cap)
+        self.assertEqual(int(cap.group(1)), 3)
+        self.assertEqual(provider.FAILURE_ATTEMPTS, 1 + int(cap.group(1)))
 
     def test_daily_single_and_grouped_tools_keep_call_identity_and_stream_fidelity(self):
         import json
@@ -718,12 +869,13 @@ class ToolWireTest(unittest.TestCase):
                 self.assertEqual(failed['timeout_ms'], 4000)
                 self.assertTrue(failed['command'].startswith('sleep 5;'))
 
-    def test_daily_retry_rejects_only_first_synthetic_attempt_per_distinct_marker(self):
+    def test_daily_retry_exhausts_four_attempts_per_distinct_marker(self):
         attempts = {}
         self.assertFalse(provider.daily_retry_rejected('ordinary input', attempts))
         self.assertEqual(attempts, {})
         for body in ['UI lifecycle daily retry:first.', 'UI lifecycle daily retry:other.']:
-            self.assertTrue(provider.daily_retry_rejected(body, attempts))
+            for _ in range(4):
+                self.assertTrue(provider.daily_retry_rejected(body, attempts))
             self.assertFalse(provider.daily_retry_rejected(body, attempts))
             self.assertFalse(provider.daily_retry_rejected(body, attempts))
 
@@ -778,9 +930,10 @@ class ToolWireTest(unittest.TestCase):
                         return response.status, response.read().decode()
                     finally:
                         connection.close()
-                status, body = request(messages[:1])
-                self.assertEqual(status, 400)
-                self.assertIn('Synthetic daily-driver retry rejection', body)
+                errors = [request(messages[:1]) for _ in range(4)]
+                self.assertEqual([status for status, _ in errors], [400] * 4)
+                self.assertEqual(len({body for _, body in errors}), 1)
+                self.assertIn('Synthetic daily-driver retry rejection', errors[0][1])
                 status, body = request(messages)
                 self.assertEqual(status, 200)
                 self.assertTrue(body.rstrip().endswith('data: [DONE]'))
@@ -788,7 +941,7 @@ class ToolWireTest(unittest.TestCase):
                           if line.startswith('data: ') and line != 'data: [DONE]']
                 reply = ''.join(frame['choices'][0]['delta'].get('content', '') for frame in deltas)
                 self.assertIn(marker, reply)
-                self.assertEqual(provider.DAILY_RETRY_ATTEMPTS, {marker: 2})
+                self.assertEqual(provider.DAILY_RETRY_ATTEMPTS, {marker: 5})
         finally:
             server.shutdown()
             server.server_close()

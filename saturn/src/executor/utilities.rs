@@ -347,18 +347,26 @@ impl ExecutorContext {
     pub(super) async fn reload_bounded_history(
         &self,
         agent_id: &str,
+        retry: &mut super::llm_retry::RetryState,
+        interrupt_rx: &mut tokio::sync::watch::Receiver<Option<InterruptCause>>,
     ) -> Result<Vec<ChatMessage>, super::ExecutorError> {
-        let mut history = crate::db::get_history_snapshot(&self.pool, agent_id)
+        let history = self
+            .retry_read(agent_id, retry, interrupt_rx, || {
+                crate::db::get_history_snapshot(&self.pool, agent_id)
+            })
             .await?
             .ok_or(super::ExecutorError::Compaction(
                 crate::context::CompactionError::AgentMissing,
             ))?
             .messages;
-        crate::context::ingress::reference_automatic_history(
+        let mut history = crate::context::reference_history_with_retry(
             &self.pool,
+            &self.events,
             agent_id,
-            &mut history,
+            &history,
             Some(self.archive()),
+            retry,
+            interrupt_rx,
         )
         .await?;
         self.normalize_history_for_provider(agent_id, &mut history);
@@ -420,18 +428,25 @@ impl ExecutorContext {
         token_count: usize,
         interrupt_rx: Option<&mut tokio::sync::watch::Receiver<Option<InterruptCause>>>,
     ) -> Result<Vec<ChatMessage>, crate::context::CompactionError> {
-        self.compact_with_reconciliation(agent_id, token_count, interrupt_rx)
-            .await
-            .map(|(history, _)| history)
+        self.compact_with_retry(
+            agent_id,
+            token_count,
+            interrupt_rx,
+            &mut super::llm_retry::RetryState::default(),
+        )
+        .await
+        .map(|(history, _)| history)
     }
 
-    pub(super) async fn compact_with_reconciliation(
+    pub(super) async fn compact_with_retry(
         &self,
         agent_id: &str,
         token_count: usize,
-        mut interrupt_rx: Option<&mut tokio::sync::watch::Receiver<Option<InterruptCause>>>,
+        interrupt_rx: Option<&mut tokio::sync::watch::Receiver<Option<InterruptCause>>>,
+        retry: &mut super::llm_retry::RetryState,
     ) -> Result<(Vec<ChatMessage>, usize), crate::context::CompactionError> {
-        const MAX_HISTORY_RACE_ATTEMPTS: usize = 3;
+        let (_sender, mut fallback_rx) = tokio::sync::watch::channel(None);
+        let interrupt_rx = interrupt_rx.unwrap_or(&mut fallback_rx);
         let _compaction = crate::interrupt::begin_compaction(&self.interrupt_map, agent_id).await;
         events::emit(
             &self.events,
@@ -456,32 +471,39 @@ impl ExecutorContext {
                 )),
                 Some(self.archive()),
                 &self.compaction_chat_options(),
-                interrupt_rx.as_deref_mut(),
+                Some(&mut *interrupt_rx),
                 Some(&self.interrupt_map),
+                retry,
             )
             .await;
             match result {
-                Err(crate::context::CompactionError::HistoryChanged {
-                    expected_rows,
-                    actual_rows,
-                }) if attempt < MAX_HISTORY_RACE_ATTEMPTS => {
-                    tracing::warn!(
-                        agent_id = %agent_id,
-                        attempt,
-                        expected_rows,
-                        actual_rows,
-                        "History changed during compaction; retrying fresh snapshot"
-                    );
-                }
-                Err(crate::context::CompactionError::HistoryChanged {
-                    expected_rows,
-                    actual_rows,
-                }) => {
-                    break Err(crate::context::CompactionError::HistoryRaceExhausted {
-                        attempts: attempt,
-                        expected_rows,
-                        actual_rows,
-                    });
+                Err(error @ crate::context::CompactionError::HistoryChanged { .. }) => {
+                    match super::llm_retry::failure_backoff(
+                        &self.pool,
+                        &self.events,
+                        agent_id,
+                        error,
+                        retry,
+                        interrupt_rx,
+                    )
+                    .await
+                    {
+                        Ok(None) => continue,
+                        Ok(Some(cause)) => {
+                            break Err(crate::context::CompactionError::Interrupted { cause })
+                        }
+                        Err(crate::context::CompactionError::HistoryChanged {
+                            expected_rows,
+                            actual_rows,
+                        }) => {
+                            break Err(crate::context::CompactionError::HistoryRaceExhausted {
+                                attempts: attempt,
+                                expected_rows,
+                                actual_rows,
+                            });
+                        }
+                        Err(error) => break Err(error),
+                    }
                 }
                 other => break other,
             }

@@ -31,6 +31,7 @@ async function runComposerSpacing({page,api,check,until,agent,output,awaitProces
       await until(()=>page.locator('.cv-transcript').getAttribute('id'),id=>id===`production-history-${target.id}`,'spacing target selected');
       const sent=await api('POST',`agents/${target.id}/priority`,{payload:'UI lifecycle sidebar fade history.'});await awaitProcessed(sent.id);
       await until(()=>page.locator('.cv-transcript').innerText(),text=>text.includes('Section-39'),'spacing long history');await capture('ordinary');
+      await require('./ui-production-composer-growth-runtime.cjs').assertComposerGrowth({page,until,receipt});
       const question=await api('POST',`agents/${target.id}/priority`,{payload:'UI lifecycle ordinary callback.'});await awaitProcessed(question.id);
       const request=page.locator('.cv-request').filter({hasText:'Choose a color'});await request.waitFor();
       const answer=request.getByRole('textbox',{name:'Answer: Add a note',exact:true});await answer.fill('An unsent human answer draft');await capture('human-pending');

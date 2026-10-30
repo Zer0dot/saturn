@@ -679,11 +679,36 @@ fn dispatcher_halt_message_for_stream_truncated_halts() {
 
 #[test]
 fn dispatcher_halt_message_for_non_halting_variants_returns_none() {
-    // NoMessage/Tool/Database fall through to the catch-all `_` arm; locked
-    // exhaustively so splitting one into a halting branch must update this test.
     assert!(halt_message_for_error(&ExecutorError::NoMessage).is_none());
     assert!(halt_message_for_error(&ExecutorError::Tool("x".into())).is_none());
-    assert!(halt_message_for_error(&ExecutorError::Database(sqlx::Error::RowNotFound)).is_none());
+    for cause in [
+        saturn::interrupt::InterruptCause::PriorityMessage,
+        saturn::interrupt::InterruptCause::ModelChanged,
+        saturn::interrupt::InterruptCause::OperatorStop,
+        saturn::interrupt::InterruptCause::Terminated,
+    ] {
+        assert!(halt_message_for_error(&ExecutorError::Interrupted { cause }).is_none());
+        assert!(
+            halt_message_for_error(&ExecutorError::InterruptedDuringCompaction { cause }).is_none()
+        );
+    }
+}
+
+#[test]
+fn dispatcher_database_failure_halts_without_exposing_storage_details() {
+    for error in [
+        sqlx::Error::RowNotFound,
+        sqlx::Error::Protocol("synthetic-private-query-and-credential".into()),
+    ] {
+        let message = halt_message_for_error(&ExecutorError::Database(error))
+            .expect("exhausted reads and uncertain writes must halt, not reset through redispatch");
+        assert_eq!(
+            message,
+            "Turn storage operation failed. Safe reads exhausted automatic retries or a write outcome is uncertain; inspect storage before retrying. Unfinished queued messages are retained."
+        );
+        assert!(!message.contains("synthetic-private-query-and-credential"));
+        assert!(!message.contains(saturn::dispatcher::COMPACTION_HALT_MESSAGE));
+    }
 }
 
 #[test]

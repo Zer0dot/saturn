@@ -18,6 +18,13 @@ NEXT16_PEER = re.compile(
 NEXT16_SLOW = 'UI lifecycle next16 priorityslow.'
 NEXT16_FOLLOWUP = 'UI lifecycle next16 priorityfollowup.'
 
+# Initial failure plus the runtime's three automatic retries, then manual recovery.
+FAILURE_ATTEMPTS = 4
+MANAGEMENT_RETRY_NOTICE = ('[Provider error: LLM error: Provider connection failed. '
+                           'Retrying — the partial reply was discarded.]')
+MANAGEMENT_TERMINAL_NOTICE = ('[Provider error: Provider connection failed. '
+                              'The turn could not be completed.]')
+
 
 def next16_priority_handoff_body(latest):
     """Only the real adjacent Human slow/priority envelopes may change marker selection."""
@@ -237,7 +244,7 @@ def daily_retry_rejected(body, attempts):
     if not re.fullmatch(r'UI lifecycle daily retry:[a-zA-Z0-9_-]+\.', body):
         return False
     attempts[body] = attempts.get(body, 0) + 1
-    return attempts[body] == 1
+    return attempts[body] <= FAILURE_ATTEMPTS
 
 
 def management_marker(body):
@@ -267,15 +274,11 @@ def management_retry_continuation_body(messages):
     failure = r'(?:UI lifecycle )?next16 management failed:[a-zA-Z0-9_-]+\.'
     human = (stamp + r'From: UI lifecycle tester \(human user\)\nType: Standard\n'
              + r'(?:\*\*\* PRIORITY MESSAGE \*\*\*\n)?\n')
-    error_html = BaseHTTPRequestHandler.error_message_format % {
-        'code': 401, 'message': 'Synthetic next16 management fatal error',
-        'explain': BaseHTTPRequestHandler.responses[401][1]}
-    fatal = ("[Provider error: Web stream error for model 'openai::mock (adapter: OpenAI)'.\n"
-             'Cause: HTTP error.\nStatus: 401 Unauthorized Unauthorized\nBody: '
-             + error_html + '. The turn could not be completed.]')
     first = text(context[0].get('content')) or ''
     candidate = (re.match(r'(?:' + human + r')?(?:UI lifecycle )?next16 management failed:', first)
-                 or (len(context) > 1 and text(context[1].get('content')) == fatal))
+                 or (len(context) > 2
+                     and text(context[1].get('content')) == MANAGEMENT_RETRY_NOTICE
+                     and text(context[2].get('content')) == MANAGEMENT_TERMINAL_NOTICE))
     if not candidate:
         return ''
     last = text(context[-1].get('content'))
@@ -286,18 +289,37 @@ def management_retry_continuation_body(messages):
                    for key in ('tool_calls', 'tool_call_id', 'function_call'))):
         return None
     roles = [message.get('role') for message in context]
-    if roles == ['user', 'system', 'user']:
+    if (roles[1:3] != ['system', 'system']
+            or text(context[1].get('content')) != MANAGEMENT_RETRY_NOTICE
+            or text(context[2].get('content')) != MANAGEMENT_TERMINAL_NOTICE):
+        return None
+    if roles == ['user', 'system', 'system', 'user']:
+        # This native notice pair also belongs to the daily-retry fixture.
+        # Keep its exact owned-human continuation in that fixture's namespace.
+        if re.fullmatch(human + r'UI lifecycle daily retry:[a-zA-Z0-9_-]+\.', first):
+            return ''
         match = re.fullmatch(r'(?:' + human + r')?(' + failure + ')', first)
         return match.group(1) if match else None
-    if roles != ['user', 'system', 'user', 'assistant', 'user']:
+    if roles != ['user', 'system', 'system', 'user', 'assistant', 'user']:
         return None
     match = re.fullmatch(human + '(' + failure + ')', first)
     delivery = 'UI lifecycle next16 pending schedule delivered.'
     native = (stamp + r'From: SYSTEM\nType: System\n\*\*\* PRIORITY MESSAGE \*\*\*\n\n'
               + rf'\[trigger:schedule:{UUID_PATTERN}\]\n' + re.escape(delivery))
-    if (not match or text(context[1].get('content')) != fatal
-            or not re.fullmatch(native, text(context[2].get('content')))
-            or text(context[3].get('content')) != 'Runtime reply retained for: ' + delivery + ' '):
+    delivered = text(context[3].get('content'))
+    if not re.fullmatch(native, delivered):
+        delivery = None
+        for mode in ['normal', 'priority']:
+            banner = r'\*\*\* PRIORITY MESSAGE \*\*\*\n' if mode == 'priority' else ''
+            peer = (stamp + rf'From: UI next16 peer {mode} source \(agent:{UUID_PATTERN}\)\n'
+                    + r'Type: Standard\n' + banner + r'\n'
+                    + rf'(UI lifecycle next16 peer {mode} delivered:{UUID_PATTERN}\.)')
+            peer_match = re.fullmatch(peer, delivered)
+            if peer_match:
+                delivery = peer_match.group(1)
+                break
+    if (not match or delivery is None
+            or text(context[4].get('content')) != 'Runtime reply retained for: ' + delivery + ' '):
         return None
     return match.group(1)
 
@@ -309,7 +331,7 @@ def management_retry_rejected(body, attempts):
     if not re.fullmatch(r'next16 management failed:[a-zA-Z0-9_-]+\.', body):
         return False
     attempts[body] = attempts.get(body, 0) + 1
-    return attempts[body] == 1
+    return attempts[body] <= FAILURE_ATTEMPTS
 
 
 def management_reconnect_rejected(body, attempts):

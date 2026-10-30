@@ -382,7 +382,18 @@ async fn truncated_summary_is_refused_rather_than_committed() {
     let reserved = compaction_options().max_tokens.expect("anthropic reserves");
     assert!(msg.contains(&reserved.to_string()), "budget missing: {msg}");
     let after = db::get_history_messages(&pool, &agent_id).await.unwrap();
-    assert_eq!(after.len(), before.len(), "history must survive intact");
+    assert_eq!(server.received_requests().await.unwrap().len(), 4);
+    assert_eq!(
+        after.len(),
+        before.len() + 1,
+        "one retry notice, no committed summary"
+    );
+    assert_eq!(
+        serde_json::to_value(&after[..before.len()]).unwrap(),
+        serde_json::to_value(&before).unwrap(),
+        "history must survive intact"
+    );
+    assert_eq!(after.last().unwrap().role, genai::chat::ChatRole::System);
 }
 
 struct TestExecutor {
@@ -522,7 +533,18 @@ async fn blank_summary_is_refused_rather_than_committed() {
 
     assert!(matches!(err, CompactionError::NoSummary), "got {err:?}");
     let after = db::get_history_messages(&pool, &agent_id).await.unwrap();
-    assert_eq!(after.len(), before.len(), "history must survive intact");
+    assert_eq!(server.received_requests().await.unwrap().len(), 4);
+    assert_eq!(
+        after.len(),
+        before.len() + 1,
+        "one retry notice, no committed summary"
+    );
+    assert_eq!(
+        serde_json::to_value(&after[..before.len()]).unwrap(),
+        serde_json::to_value(&before).unwrap(),
+        "history must survive intact"
+    );
+    assert_eq!(after.last().unwrap().role, genai::chat::ChatRole::System);
 }
 
 /// Executor whose compaction call hits `server`, with a low enough threshold
@@ -593,7 +615,7 @@ async fn a_terminal_compaction_failure_halts_the_turn() {
 }
 
 #[tokio::test]
-async fn a_transient_compaction_failure_lets_the_turn_proceed() {
+async fn exhausted_transient_compaction_failure_halts_after_four_attempts() {
     // A 503 clears on its own; halting would strand the agent on a blip.
     let pool = test_pool().await;
     let agent_id = agent_with_history(&pool).await;
@@ -604,13 +626,16 @@ async fn a_transient_compaction_failure_lets_the_turn_proceed() {
         .await;
     let ctx = executor_against(pool.clone(), &server).await;
     let history = db::get_history_messages(&pool, &agent_id).await.unwrap();
-    let len = history.len();
 
-    let kept = ctx
+    let error = ctx
         .pre_turn_compaction(&agent_id, history, 50_000, None)
         .await
-        .expect("a transient failure must not halt the turn");
-    assert_eq!(kept.len(), len, "the turn proceeds on uncompacted history");
+        .expect_err("the shared retry budget must eventually halt");
+    assert!(matches!(
+        error,
+        saturn::executor::ExecutorError::Compaction(CompactionError::Llm(_))
+    ));
+    assert_eq!(server.received_requests().await.unwrap().len(), 4);
 }
 
 #[tokio::test]
@@ -903,7 +928,7 @@ async fn repeated_history_races_exhaust_with_observable_bounded_diagnostic() {
         async move { ctx.compact(&agent_id, 50_000, None).await }
     });
 
-    for attempt in 1..=3 {
+    for attempt in 1..=4 {
         assert_eq!(started.recv().await, Some(attempt));
         let edited =
             serde_json::to_string(&genai::chat::ChatMessage::user(format!("race-{attempt}")))
@@ -920,21 +945,21 @@ async fn repeated_history_races_exhaust_with_observable_bounded_diagnostic() {
         .unwrap();
     }
 
-    let error = compact.await.unwrap().expect_err("three races exhaust");
+    let error = compact.await.unwrap().expect_err("four races exhaust");
     assert!(matches!(
         error,
-        CompactionError::HistoryRaceExhausted { attempts: 3, .. }
+        CompactionError::HistoryRaceExhausted { attempts: 4, .. }
     ));
     let diagnostic = error.to_string();
-    assert!(diagnostic.contains("exhausted 3 same-turn attempts"));
+    assert!(diagnostic.contains("exhausted 4 same-turn attempts"));
     assert!(
         !diagnostic.contains("race-"),
         "diagnostic leaked history: {diagnostic}"
     );
-    assert_eq!(attempts.lock().unwrap().len(), 3);
+    assert_eq!(attempts.lock().unwrap().len(), 4);
     let history = db::get_history_messages(&pool, &agent_id).await.unwrap();
     let rendered = format!("{history:?}");
-    assert!(rendered.contains("race-3"), "{rendered}");
+    assert!(rendered.contains("race-4"), "{rendered}");
     assert!(!rendered.contains("race-1"), "{rendered}");
 }
 
@@ -2465,4 +2490,101 @@ async fn oversized_summary_input_is_preserved_before_provider_dispatch() {
         })
     ));
     assert!(attempts.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn summary_retries_use_the_same_request_and_stop_on_the_fourth_failure() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let pool = test_pool().await;
+    let agent_id = agent_with_history(&pool).await;
+    let server = MockServer::start().await;
+    let count = Arc::new(AtomicUsize::new(0));
+    let attempts = count.clone();
+    Mock::given(method("POST")).respond_with(move |_: &wiremock::Request| {
+        let number = attempts.fetch_add(1, Ordering::SeqCst);
+        match number {
+            0 => ResponseTemplate::new(400),
+            1 => ResponseTemplate::new(200).set_body_json(refusal_body()),
+            2 => ResponseTemplate::new(200).set_body_json(serde_json::json!({"type":"message","role":"assistant","content":[],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":0}})),
+            _ => ResponseTemplate::new(503),
+        }
+    }).mount(&server).await;
+    let ctx = executor_against(pool.clone(), &server).await;
+    let result = ctx.compact(&agent_id, 50_000, None).await;
+    assert!(matches!(result, Err(CompactionError::Llm(_))));
+    assert_eq!(count.load(Ordering::SeqCst), 4);
+    let requests = server.received_requests().await.unwrap();
+    for request in &requests[1..] {
+        assert_eq!(request.body, requests[0].body);
+    }
+    let history = db::get_history_messages(&pool, &agent_id).await.unwrap();
+    assert!(!format!("{history:?}").contains("COMPACTED HISTORY"));
+}
+
+#[tokio::test]
+async fn summary_and_turn_errors_cannot_multiply_the_retry_budget() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let server = MockServer::start().await;
+    let summaries = Arc::new(AtomicUsize::new(0));
+    let turns = Arc::new(AtomicUsize::new(0));
+    let (summary_count, turn_count) = (summaries.clone(), turns.clone());
+    Mock::given(method("POST"))
+        .respond_with(move |request: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            if body["stream"] == true {
+                turn_count.fetch_add(1, Ordering::SeqCst);
+            } else if summary_count.fetch_add(1, Ordering::SeqCst) >= 2 {
+                return ResponseTemplate::new(200).set_body_json(summary_body());
+            }
+            ResponseTemplate::new(503)
+                .set_body_json(serde_json::json!({"error":{"message":"fixture"}}))
+        })
+        .mount(&server)
+        .await;
+    let pool = test_pool().await;
+    let agent_id = agent_with_history(&pool).await;
+    let agent = db::get_agent(&pool, &agent_id).await.unwrap().unwrap();
+    let message =
+        crate::common::create_test_message(&pool, &agent_id, "answer after compaction").await;
+    let mut ctx = executor_against(pool.clone(), &server).await;
+    ctx.context_config.max_tokens = 1_000_000;
+    ctx.context_config.compact_threshold = 20_000;
+    ctx.skills_config.enabled = false;
+    ctx.provider_keys.write().unwrap().set(
+        saturn::provider_keys::ProviderName::Anthropic,
+        "fixture".into(),
+    );
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let error = ctx.execute(agent, rx).await.unwrap_err();
+    assert!(
+        matches!(error, saturn::executor::ExecutorError::Llm(_)),
+        "{error:?}"
+    );
+    assert_eq!(
+        summaries.load(Ordering::SeqCst),
+        3,
+        "two retries then summary success"
+    );
+    assert_eq!(
+        turns.load(Ordering::SeqCst),
+        2,
+        "only one retry remains for the normal turn"
+    );
+    assert!(
+        !db::get_message(&pool, &message.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .processed
+    );
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests[0].body, requests[1].body);
+    assert_eq!(requests[1].body, requests[2].body);
+    assert_eq!(requests[3].body, requests[4].body);
 }

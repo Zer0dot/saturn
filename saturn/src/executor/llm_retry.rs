@@ -1,8 +1,4 @@
-//! LLM-call failure classification + reconnect backoff for the turn stream.
-//! Connect-phase transport failures (net down — provably nothing billed)
-//! retry unbounded; transport failures past the connect and provider-side
-//! failures (408/429/5xx, overloaded stream events) get bounded budgets;
-//! everything else halts the turn as before.
+//! Shared, interruptible retry budget for provider calls and compaction.
 
 use crate::db::{self, SqlitePool};
 use crate::events::{self, SystemEvent};
@@ -14,8 +10,30 @@ use tracing::warn;
 
 use super::ExecutorError;
 
-/// Retry budget for `Server`-class failures; the next one becomes fatal.
-pub const MAX_SERVER_ATTEMPTS: u32 = 5;
+/// Provider bodies may contain private prompt data and must not reach history/SSE.
+pub fn error_detail(error: &genai::Error) -> String {
+    if let Some(status) = error.status() {
+        return format!("Provider returned HTTP {}", status.as_u16());
+    }
+    match error {
+        genai::Error::RequiresApiKey { .. }
+        | genai::Error::NoAuthResolver { .. }
+        | genai::Error::NoAuthData { .. } => "Provider authentication unavailable",
+        genai::Error::ChatResponseGeneration { .. }
+        | genai::Error::ChatResponse { .. }
+        | genai::Error::NoChatResponse { .. }
+        | genai::Error::StreamParse { .. }
+        | genai::Error::SerdeJson(_) => "Invalid provider response",
+        genai::Error::WebStream { .. }
+        | genai::Error::WebModelCall { .. }
+        | genai::Error::WebAdapterCall { .. } => "Provider connection failed",
+        _ => "Provider request failed",
+    }
+    .to_string()
+}
+
+/// Automatic retries after the initial attempt.
+pub const MAX_AUTOMATIC_RETRIES: u32 = 3;
 
 /// Records a provider failure as a `system` history row + SSE so the user
 /// sees why a reply stopped or paused. Callers gate `retrying: true` to one
@@ -53,25 +71,9 @@ pub async fn note_api_error(
     );
 }
 
-/// Retry budget for transport failures where the request may have been
-/// billed (anything past TCP connect — input tokens count on receipt): a
-/// deterministic mid-body/first-byte killer must not burn tokens forever.
-/// Pure connect-phase failures (provably nothing sent) stay unbounded.
-pub const MAX_BILLED_TRANSPORT_ATTEMPTS: u32 = 10;
-
 const BACKOFF_BASE_MS: u64 = 1_000;
 const BACKOFF_CAP_MS: u64 = 60_000;
 const BACKOFF_FLOOR_MS: u64 = 50;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LlmRetryClass {
-    /// Network-layer failure — retry forever; the retried call is the probe.
-    Transport,
-    /// Provider-side failure (429/5xx/529, overload events) — bounded retry.
-    Server,
-    /// Auth/request/parse failure — retrying can never succeed.
-    Fatal,
-}
 
 /// Full-jitter backoff: uniform in [floor, min(cap, base * 2^attempt)].
 /// Jitter decorrelates 100+ agents that all fail (and recover) in the same
@@ -83,23 +85,6 @@ pub fn backoff_delay(attempt: u32) -> Duration {
     )
 }
 
-/// Classify by error source chain, never by message string — genai boxes the
-/// transport error (connect refused, cut mid-body) inside `WebStream` because
-/// its streams connect lazily, and boxes non-2xx responses as `HttpError`.
-pub fn classify_llm_error(err: &genai::Error) -> LlmRetryClass {
-    match err {
-        genai::Error::WebModelCall { webc_error, .. }
-        | genai::Error::WebAdapterCall { webc_error, .. } => classify_webc(webc_error),
-        genai::Error::WebStream { error, .. } => classify_boxed(error.as_ref()),
-        genai::Error::HttpError { status, .. } => classify_status(status.as_u16()),
-        genai::Error::ChatResponse { body, .. } => classify_stream_error_body(body),
-        // A connection cut mid-SSE-event flushes the truncated tail as data,
-        // surfacing as a parse error — bounded retry, not fatal.
-        genai::Error::StreamParse { .. } => LlmRetryClass::Server,
-        _ => LlmRetryClass::Fatal,
-    }
-}
-
 /// True for events proving the provider actually responded. genai's
 /// `Start` is synthetic — emitted on first poll BEFORE any I/O — so it
 /// must not count as progress (it would exit `reconnecting` prematurely).
@@ -107,75 +92,10 @@ pub fn is_stream_progress(ev: &genai::chat::ChatStreamEvent) -> bool {
     !matches!(ev, genai::chat::ChatStreamEvent::Start)
 }
 
-fn classify_webc(err: &genai::webc::Error) -> LlmRetryClass {
-    match err {
-        genai::webc::Error::Reqwest(e) => classify_reqwest(e),
-        genai::webc::Error::ResponseFailedStatus { status, .. } => classify_status(status.as_u16()),
-        // Non-JSON 200s (captive portals, LB error pages): bounded retry.
-        // Non-streaming calls only — the streaming path never builds these.
-        genai::webc::Error::ResponseFailedNotJson { .. }
-        | genai::webc::Error::ResponseFailedInvalidJson { .. } => LlmRetryClass::Server,
-        _ => LlmRetryClass::Fatal,
-    }
-}
-
-/// genai is pinned on reqwest 0.13 (saturn's own reqwest is 0.12) — the
-/// downcast MUST target `reqwest013::Error` or it silently never matches.
-fn classify_boxed(err: &(dyn std::error::Error + Send + Sync + 'static)) -> LlmRetryClass {
-    if let Some(e) = err.downcast_ref::<reqwest013::Error>() {
-        return classify_reqwest(e);
-    }
-    if let Some(inner) = err.downcast_ref::<genai::Error>() {
-        return classify_llm_error(inner);
-    }
-    // Unknown stream break (e.g. invalid UTF-8 mid-body): bounded retry.
-    LlmRetryClass::Server
-}
-
-fn classify_reqwest(err: &reqwest013::Error) -> LlmRetryClass {
-    // At this call site every non-builder failure is I/O-shaped (connect,
-    // timeout, send, body read); `is_status` never fires (no error_for_status).
-    if err.is_builder() || err.is_redirect() || err.is_status() {
-        LlmRetryClass::Fatal
-    } else {
-        LlmRetryClass::Transport
-    }
-}
-
-fn classify_status(code: u16) -> LlmRetryClass {
-    match code {
-        408 | 429 | 500..=599 => LlmRetryClass::Server,
-        _ => LlmRetryClass::Fatal,
-    }
-}
-
-/// Mid-stream `event: error` payloads (`{"type":"error","error":{"type":..}}`).
-fn classify_stream_error_body(body: &serde_json::Value) -> LlmRetryClass {
-    let kind = body
-        .get("error")
-        .and_then(|e| e.get("type"))
-        .and_then(|t| t.as_str())
-        .unwrap_or("");
-    match kind {
-        "overloaded_error"
-        | "api_error"
-        | "internal_server_error"
-        | "timeout_error"
-        | "rate_limit_error" => LlmRetryClass::Server,
-        _ => LlmRetryClass::Fatal,
-    }
-}
-
-/// Per-round retry state; counters reset each tool round.
+/// One budget shared by nested recovery paths; successful calls do not refill it.
 #[derive(Default)]
 pub struct RetryState {
     pub attempt: u32,
-    pub server_attempts: u32,
-    /// Transport failures where the request may have been billed (streamed
-    /// content, or any failure past the TCP connect) — bounded.
-    pub billed_transport_attempts: u32,
-    /// Episode marker: gates the status flip and the one user notice per
-    /// reconnecting episode; the caller resets it on real stream progress.
     pub entered_reconnecting: bool,
 }
 
@@ -232,30 +152,58 @@ pub async fn exit_reconnecting(
     }
 }
 
-/// True when the failure happened before the TCP connect completed (refused,
-/// unreachable, DNS, connect timeout) — the one transport shape where the
-/// request provably never reached the provider, so nothing was billed.
-fn is_connect_failure(err: &genai::Error) -> bool {
-    let reqwest_err = match err {
-        genai::Error::WebModelCall { webc_error, .. }
-        | genai::Error::WebAdapterCall { webc_error, .. } => match webc_error {
-            genai::webc::Error::Reqwest(e) => Some(e),
-            _ => None,
-        },
-        genai::Error::WebStream { error, .. } => error.downcast_ref::<reqwest013::Error>(),
-        _ => None,
-    };
-    reqwest_err.is_some_and(|e| e.is_connect())
-}
-
-/// Classify a failed LLM call and, when retryable, back off racing the
-/// agent's interrupt channel. `saw_progress` = this attempt streamed real
-/// content before failing. `Ok(None)` = retry now; `Ok(Some(cause))` =
-/// interrupted during the wait; `Err` = fatal or retry budget exhausted.
 pub fn latched_interrupt(
     interrupt_rx: &watch::Receiver<Option<InterruptCause>>,
 ) -> Option<InterruptCause> {
     *interrupt_rx.borrow()
+}
+
+pub enum RetryError<E> {
+    Failed(E),
+    Interrupted(InterruptCause),
+}
+
+pub async fn retry_operation<T, E, F, Fut>(
+    pool: &SqlitePool,
+    events: &broadcast::Sender<SystemEvent>,
+    agent_id: &str,
+    state: &mut RetryState,
+    interrupt_rx: &mut watch::Receiver<Option<InterruptCause>>,
+    mut operation: F,
+) -> Result<T, RetryError<E>>
+where
+    E: std::fmt::Display,
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>>,
+{
+    loop {
+        if let Some(cause) = latched_interrupt(interrupt_rx) {
+            return Err(RetryError::Interrupted(cause));
+        }
+        let result = tokio::select! {
+            biased;
+            signal = interrupt_rx.wait_for(|cause| cause.is_some()) => {
+                return Err(RetryError::Interrupted(signal.ok().and_then(|value| *value).unwrap_or(InterruptCause::Terminated)));
+            }
+            result = operation() => result,
+        };
+        match result {
+            Ok(value) => {
+                if state.entered_reconnecting {
+                    exit_reconnecting(pool, events, agent_id).await;
+                    state.entered_reconnecting = false;
+                }
+                return Ok(value);
+            }
+            Err(error) => {
+                match failure_backoff(pool, events, agent_id, error, state, interrupt_rx).await {
+                    Ok(None) => {}
+                    Ok(Some(cause)) => return Err(RetryError::Interrupted(cause)),
+                    Err(error) => return Err(RetryError::Failed(error)),
+                }
+            }
+        }
+    }
 }
 
 pub async fn llm_failure_backoff(
@@ -263,55 +211,41 @@ pub async fn llm_failure_backoff(
     events_tx: &broadcast::Sender<SystemEvent>,
     agent_id: &str,
     err: genai::Error,
-    saw_progress: bool,
+    _saw_progress: bool,
     state: &mut RetryState,
     interrupt_rx: &mut watch::Receiver<Option<InterruptCause>>,
 ) -> Result<Option<InterruptCause>, ExecutorError> {
-    // Terminal notices are deferred to the dispatcher's gated halt boundary;
-    // retrying notices still land once per reconnecting episode.
-    macro_rules! give_up {
-        () => {{
-            if let Some(cause) = latched_interrupt(interrupt_rx) {
-                return Ok(Some(cause));
-            }
-            return Err(ExecutorError::Llm(err));
-        }};
-    }
+    failure_backoff(
+        pool,
+        events_tx,
+        agent_id,
+        ExecutorError::Llm(err),
+        state,
+        interrupt_rx,
+    )
+    .await
+}
+
+pub async fn failure_backoff<E: std::fmt::Display>(
+    pool: &SqlitePool,
+    events_tx: &broadcast::Sender<SystemEvent>,
+    agent_id: &str,
+    err: E,
+    state: &mut RetryState,
+    interrupt_rx: &mut watch::Receiver<Option<InterruptCause>>,
+) -> Result<Option<InterruptCause>, E> {
     if let Some(cause) = latched_interrupt(interrupt_rx) {
         return Ok(Some(cause));
     }
-    match classify_llm_error(&err) {
-        LlmRetryClass::Fatal => give_up!(),
-        LlmRetryClass::Server => {
-            state.server_attempts += 1;
-            if state.server_attempts > MAX_SERVER_ATTEMPTS {
-                give_up!();
-            }
-        }
-        LlmRetryClass::Transport => {
-            // Anything past the connect MAY have billed the request (input
-            // tokens count once received, even with zero streamed output).
-            if saw_progress || !is_connect_failure(&err) {
-                state.billed_transport_attempts += 1;
-                if state.billed_transport_attempts > MAX_BILLED_TRANSPORT_ATTEMPTS {
-                    give_up!();
-                }
-            }
-        }
+    if state.attempt >= MAX_AUTOMATIC_RETRIES {
+        return Err(err);
     }
-    // First failure of the episode only — a retry loop must not append a
-    // duplicate notice row + toast per attempt. Repeats are log-only.
     if !state.entered_reconnecting {
         note_api_error(pool, events_tx, agent_id, &err.to_string(), true).await;
         enter_reconnecting(pool, events_tx, agent_id).await;
         state.entered_reconnecting = true;
     }
-    warn!(
-        agent_id,
-        attempt = state.attempt,
-        error = %err,
-        "LLM call failed; retrying after backoff"
-    );
+    warn!(agent_id, attempt = state.attempt, error = %err, "Call failed; retrying after backoff");
     Ok(backoff_wait(state, interrupt_rx).await)
 }
 
@@ -327,9 +261,7 @@ pub async fn backoff_wait(
     tokio::select! {
         biased;
         res = interrupt_rx.wait_for(|c| c.is_some()) => {
-            let cause = (*res.expect("interrupt sender lives for the turn"))
-                .expect("wait_for predicate guarantees Some");
-            Some(cause)
+            Some(res.ok().and_then(|value| *value).unwrap_or(InterruptCause::Terminated))
         }
         _ = tokio::time::sleep(delay) => None,
     }
@@ -341,33 +273,6 @@ mod tests {
     use genai::adapter::AdapterKind;
     use genai::ModelIden;
     use serde_json::json;
-
-    /// Retry notices originate here, but terminal notices must wait for the
-    /// dispatcher's model-gated outcome boundary.
-    #[test]
-    fn give_up_defers_terminal_notice() {
-        let src = include_str!("llm_retry.rs");
-        let body = src
-            .split("pub async fn llm_failure_backoff")
-            .nth(1)
-            .expect("backoff entry point must exist");
-        let macro_body = body
-            .split("match classify_llm_error")
-            .next()
-            .expect("give-up macro must precede classification");
-        assert!(
-            !macro_body.contains("note_api_error"),
-            "terminal notice would race the model-gated dispatcher outcome"
-        );
-        assert!(
-            body.matches("give_up!()").count() >= 3,
-            "all terminal classes must share the deferred give-up path"
-        );
-        assert!(
-            body.contains("note_api_error(pool, events_tx, agent_id, &err.to_string(), true)"),
-            "retrying episodes still need their one visible notice"
-        );
-    }
 
     #[tokio::test]
     async fn notice_lands_as_a_system_row_the_fork_cannot_answer_with() {
@@ -440,6 +345,7 @@ mod tests {
         // flag reset mirroring streaming.rs's progress gate.
         exit_reconnecting(&pool, &tx, &agent.id).await;
         state.entered_reconnecting = false;
+        state.attempt = 0;
         let signal = itx.clone();
         let wake = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -525,7 +431,7 @@ mod tests {
         itx.send(None).unwrap();
         irx.borrow_and_update();
 
-        state.server_attempts = MAX_SERVER_ATTEMPTS;
+        state.attempt = MAX_AUTOMATIC_RETRIES;
         let last = llm_failure_backoff(
             &pool,
             &tx,
@@ -575,6 +481,117 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn mixed_errors_share_exactly_three_retries() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        db::run_migrations(&pool).await.unwrap();
+        let agent = db::create_agent(&pool, "Scribe", None, None, None, None, None, None, false)
+            .await
+            .unwrap();
+        let (tx, _rx) = broadcast::channel(64);
+        let (_itx, mut irx) = watch::channel(None);
+        let mut state = RetryState::default();
+        for error in [
+            http_error(400),
+            http_error(503),
+            genai::Error::RequiresApiKey { model_iden: iden() },
+        ] {
+            assert!(
+                llm_failure_backoff(&pool, &tx, &agent.id, error, false, &mut state, &mut irx)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let error = failure_backoff(
+            &pool,
+            &tx,
+            &agent.id,
+            "truncated stream",
+            &mut state,
+            &mut irx,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, "truncated stream");
+        assert_eq!(state.attempt, MAX_AUTOMATIC_RETRIES);
+    }
+
+    #[tokio::test]
+    async fn safe_reads_and_provider_failures_share_one_budget() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        db::run_migrations(&pool).await.unwrap();
+        let agent = db::create_agent(&pool, "Scribe", None, None, None, None, None, None, false)
+            .await
+            .unwrap();
+        let (tx, _rx) = broadcast::channel(64);
+        let (_itx, mut irx) = watch::channel(None);
+        let mut state = RetryState::default();
+        let mut reads = 0;
+        let result = retry_operation(&pool, &tx, &agent.id, &mut state, &mut irx, || {
+            reads += 1;
+            std::future::ready(if reads < 4 {
+                Err(sqlx::Error::PoolTimedOut)
+            } else {
+                Ok(42)
+            })
+        })
+        .await;
+        assert!(matches!(result, Ok(42)));
+        assert_eq!(reads, 4);
+        assert_eq!(state.attempt, 3);
+        assert!(llm_failure_backoff(
+            &pool,
+            &tx,
+            &agent.id,
+            http_error(500),
+            false,
+            &mut state,
+            &mut irx
+        )
+        .await
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn every_latched_control_prevents_safe_operation_dispatch() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let (events, _rx) = broadcast::channel(8);
+        for cause in [
+            InterruptCause::OperatorStop,
+            InterruptCause::Terminated,
+            InterruptCause::PriorityMessage,
+            InterruptCause::ModelChanged,
+        ] {
+            let (_tx, mut rx) = watch::channel(Some(cause));
+            let mut state = RetryState::default();
+            let result = retry_operation(&pool, &events, "unused", &mut state, &mut rx, || async {
+                panic!("latched control dispatched operation");
+                #[allow(unreachable_code)]
+                Ok::<_, sqlx::Error>(())
+            })
+            .await;
+            assert!(matches!(result, Err(RetryError::Interrupted(value)) if value == cause));
+            assert_eq!(state.attempt, 0);
+        }
+    }
+
+    #[test]
+    fn provider_error_display_does_not_expose_payloads() {
+        let error = genai::Error::ChatResponseGeneration {
+            model_iden: iden(),
+            request_payload: Box::new(json!({"messages": "PRIVATE-PROMPT"})),
+            response_body: Box::new(json!("PRIVATE-REPLY")),
+            cause: "PRIVATE-CAUSE".into(),
+        };
+        assert_eq!(
+            ExecutorError::Llm(error).to_string(),
+            "LLM error: Invalid provider response"
+        );
+        let error = http_error(401);
+        assert_eq!(error_detail(&error), "Provider returned HTTP 401");
+    }
+
     fn iden() -> ModelIden {
         ModelIden::new(AdapterKind::Anthropic, "claude-test")
     }
@@ -588,22 +605,6 @@ mod tests {
         }
     }
 
-    async fn connect_refused() -> reqwest013::Error {
-        // Bind-then-drop guarantees a closed port.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        reqwest013::get(format!("http://127.0.0.1:{port}/"))
-            .await
-            .unwrap_err()
-    }
-
-    #[tokio::test]
-    async fn connect_refused_is_transport() {
-        let e = connect_refused().await;
-        assert_eq!(classify_reqwest(&e), LlmRetryClass::Transport);
-    }
-
     #[test]
     fn synthetic_start_is_not_progress() {
         // genai emits Start on first poll before any I/O; counting it as
@@ -615,87 +616,6 @@ mod tests {
                 content: String::new()
             }
         )));
-    }
-
-    #[test]
-    fn stream_parse_gets_bounded_retry() {
-        // A FIN mid-SSE-event flushes a truncated tail that fails to parse.
-        let serde_error = serde_json::from_str::<serde_json::Value>("{\"tr").unwrap_err();
-        let err = genai::Error::StreamParse {
-            model_iden: iden(),
-            serde_error,
-        };
-        assert_eq!(classify_llm_error(&err), LlmRetryClass::Server);
-    }
-
-    #[tokio::test]
-    async fn boxed_reqwest_in_web_stream_is_transport() {
-        // Mirrors genai's lazy-connect path: the reqwest error arrives boxed
-        // as the first stream item, wrapped in Error::WebStream.
-        let e = connect_refused().await;
-        let err = genai::Error::WebStream {
-            model_iden: iden(),
-            cause: e.to_string(),
-            error: Box::new(e),
-        };
-        assert_eq!(classify_llm_error(&err), LlmRetryClass::Transport);
-    }
-
-    #[test]
-    fn boxed_http_error_in_web_stream_uses_status_class() {
-        // web_stream.rs boxes a genai HttpError for non-2xx stream responses.
-        for (code, class) in [
-            (429u16, LlmRetryClass::Server),
-            (529, LlmRetryClass::Server),
-            (500, LlmRetryClass::Server),
-            (401, LlmRetryClass::Fatal),
-            (400, LlmRetryClass::Fatal),
-        ] {
-            let err = genai::Error::WebStream {
-                model_iden: iden(),
-                cause: String::new(),
-                error: Box::new(http_error(code)),
-            };
-            assert_eq!(classify_llm_error(&err), class, "status {code}");
-        }
-    }
-
-    #[test]
-    fn top_level_http_status_classes() {
-        assert_eq!(classify_llm_error(&http_error(408)), LlmRetryClass::Server);
-        assert_eq!(classify_llm_error(&http_error(529)), LlmRetryClass::Server);
-        assert_eq!(classify_llm_error(&http_error(403)), LlmRetryClass::Fatal);
-    }
-
-    #[test]
-    fn stream_error_events_classify_by_error_type() {
-        let overloaded = genai::Error::ChatResponse {
-            model_iden: iden(),
-            body: json!({"type":"error","error":{"type":"overloaded_error"}}),
-        };
-        assert_eq!(classify_llm_error(&overloaded), LlmRetryClass::Server);
-
-        let invalid = genai::Error::ChatResponse {
-            model_iden: iden(),
-            body: json!({"type":"error","error":{"type":"invalid_request_error"}}),
-        };
-        assert_eq!(classify_llm_error(&invalid), LlmRetryClass::Fatal);
-    }
-
-    #[test]
-    fn auth_and_input_errors_are_fatal() {
-        let err = genai::Error::RequiresApiKey { model_iden: iden() };
-        assert_eq!(classify_llm_error(&err), LlmRetryClass::Fatal);
-    }
-
-    #[test]
-    fn unknown_boxed_stream_break_gets_bounded_retry() {
-        let err = genai::Error::WebStream {
-            model_iden: iden(),
-            cause: "utf8".into(),
-            error: Box::new(String::from_utf8(vec![0xff]).unwrap_err()),
-        };
-        assert_eq!(classify_llm_error(&err), LlmRetryClass::Server);
     }
 
     #[test]

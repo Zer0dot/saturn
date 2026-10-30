@@ -224,15 +224,34 @@ pub(crate) async fn compact_history_with_reconciliation(
     chat_options: &genai::chat::ChatOptions,
     mut interrupt_rx: Option<&mut watch::Receiver<Option<InterruptCause>>>,
     interrupt_map: Option<&crate::InterruptMap>,
+    retry: &mut crate::executor::llm_retry::RetryState,
 ) -> Result<(Vec<ChatMessage>, usize), CompactionError> {
-    if let Some(cause) = interrupt_rx.as_deref_mut().and_then(compaction_interrupt) {
+    let (_sender, mut fallback_rx) = watch::channel(None);
+    let interrupt_rx = interrupt_rx.get_or_insert(&mut fallback_rx);
+    if let Some(cause) = compaction_interrupt(interrupt_rx) {
         return Err(CompactionError::Interrupted { cause });
     }
-    let snapshot = db::get_history_snapshot(pool, agent_id)
-        .await?
-        .ok_or(CompactionError::AgentMissing)?;
+    let snapshot = crate::executor::llm_retry::retry_operation(
+        pool,
+        events,
+        agent_id,
+        retry,
+        interrupt_rx,
+        || db::get_history_snapshot(pool, agent_id),
+    )
+    .await?
+    .ok_or(CompactionError::AgentMissing)?;
     let mut bounded_history = snapshot.messages.clone();
-    ingress::reference_automatic_history(pool, agent_id, &mut bounded_history, archive).await?;
+    bounded_history = reference_history_with_retry(
+        pool,
+        events,
+        agent_id,
+        &bounded_history,
+        archive,
+        retry,
+        interrupt_rx,
+    )
+    .await?;
     let aggregate_projected = ingress::bound_messages(
         &mut bounded_history,
         input_budget.unwrap_or(200_000),
@@ -358,10 +377,8 @@ pub(crate) async fn compact_history_with_reconciliation(
     } else {
         count_history_tokens(&messages)
     };
-    if let Some(rx) = interrupt_rx.as_deref_mut() {
-        if let Some(cause) = compaction_interrupt(rx) {
-            return Err(CompactionError::Interrupted { cause });
-        }
+    if let Some(cause) = compaction_interrupt(interrupt_rx) {
+        return Err(CompactionError::Interrupted { cause });
     }
     if let Some(budget) = input_budget {
         if summarizer_request_tokens > budget {
@@ -373,91 +390,26 @@ pub(crate) async fn compact_history_with_reconciliation(
     }
     ingress::check_request(&messages, &[], input_budget.unwrap_or(200_000))?;
     let chat_req = ChatRequest::new(messages);
-    // Both transports feed the same guards below — the checks are about what
-    // the model returned, not how it was delivered.
-    let request = async {
-        if pretail.is_empty() {
-            return Ok((Some("Recent working history retained. tool#/result# are historical records; output bodies omitted; never replay automatically.".to_string()), None));
-        }
-        if requires_streaming(model) {
-            stream_summary(client, model, chat_req, chat_options).await
-        } else {
-            let response = client
-                .exec_chat(model, chat_req, Some(chat_options))
-                .await?;
-            debug!(agent_id = %agent_id, response = ?response, "Raw compaction response");
-            Ok((
-                response.first_text().map(str::to_string),
-                response.stop_reason,
-            ))
-        }
-    };
-    tokio::pin!(request);
-    let (summary, stop_reason) = if let Some(rx) = interrupt_rx.as_deref_mut() {
-        loop {
-            if let Some(cause) = compaction_interrupt(rx) {
-                return Err(CompactionError::Interrupted { cause });
+    let mut summary_text = crate::executor::llm_retry::retry_operation(
+        pool, events, agent_id, retry, interrupt_rx,
+        || async {
+            let (summary, stop_reason) = if pretail.is_empty() {
+                (Some("Recent working history retained. tool#/result# are historical records; output bodies omitted; never replay automatically.".to_string()), None)
+            } else if requires_streaming(model) {
+                stream_summary(client, model, chat_req.clone(), chat_options).await?
+            } else {
+                let response = client.exec_chat(model, chat_req.clone(), Some(chat_options)).await?;
+                (response.first_text().map(str::to_string), response.stop_reason)
+            };
+            if crate::executor::is_refusal_stop(stop_reason.as_ref()) {
+                return Err(CompactionError::Refusal { model: model.to_string() });
             }
-            tokio::select! {
-                result = &mut request => break result?,
-                changed = rx.changed() => {
-                    if changed.is_err() {
-                        break request.await?;
-                    }
-                }
+            if stop_reason.as_ref().is_some_and(genai::chat::StopReason::is_max_tokens) {
+                return Err(CompactionError::Truncated { reserved: chat_options.max_tokens });
             }
-        }
-    } else {
-        request.await?
-    };
-
-    debug!(
-        agent_id = %agent_id,
-        has_text = summary.is_some(),
-        ?stop_reason,
-        "Compaction LLM response received"
-    );
-
-    // A classifier decline is HTTP 200 with empty content — indistinguishable
-    // from an empty completion unless the stop reason is read first.
-    if crate::executor::is_refusal_stop(stop_reason.as_ref()) {
-        warn!(agent_id = %agent_id, model = %model, "Compaction declined by safety classifier");
-        return Err(CompactionError::Refusal {
-            model: model.to_string(),
-        });
-    }
-
-    // Committing a truncated summary would delete the rows it failed to
-    // cover — the one irreversible way compaction can lose history. Match the
-    // normalized variant: providers spell this `length`/`MAX_TOKENS`/
-    // `incomplete`, and non-Anthropic calls run at the provider's own (often
-    // small) default cap, so truncation is likeliest exactly there.
-    if stop_reason
-        .as_ref()
-        .is_some_and(genai::chat::StopReason::is_max_tokens)
-    {
-        let reserved = chat_options.max_tokens;
-        warn!(agent_id = %agent_id, ?reserved, "Compaction summary hit max_tokens; refusing to commit");
-        return Err(CompactionError::Truncated { reserved });
-    }
-
-    // genai's Anthropic parser keeps blank text blocks, so `Some("\n")` is
-    // reachable — committing it deletes the prefix it was meant to replace.
-    let mut summary_text = match summary {
-        Some(t) if !t.trim().is_empty() => t,
-        Some(_) => {
-            warn!(agent_id = %agent_id, "Compaction returned a blank summary; refusing to commit");
-            return Err(CompactionError::NoSummary);
-        }
-        None => {
-            warn!(
-                agent_id = %agent_id,
-                ?stop_reason,
-                "Compaction failed: LLM returned no text summary"
-            );
-            return Err(CompactionError::NoSummary);
-        }
-    };
+            summary.filter(|text| !text.trim().is_empty()).ok_or(CompactionError::NoSummary)
+        },
+    ).await?;
 
     summary_text = ingress::bound_text(&summary_text, input_budget.unwrap_or(200_000), archive)?;
     if let Some(reference) = source_receipt {
@@ -486,10 +438,8 @@ pub(crate) async fn compact_history_with_reconciliation(
         Some(map) => crate::interrupt::lock_finalization(map, agent_id).await,
         None => None,
     };
-    if let Some(rx) = interrupt_rx {
-        if let Some(cause) = compaction_interrupt(rx) {
-            return Err(CompactionError::Interrupted { cause });
-        }
+    if let Some(cause) = compaction_interrupt(interrupt_rx) {
+        return Err(CompactionError::Interrupted { cause });
     }
     let mode = if aggregate_projected || split == history.len() {
         db::HistoryCompactionMode::WholeReplace
@@ -523,11 +473,28 @@ pub(crate) async fn compact_history_with_reconciliation(
             actual_rows,
         },
     })?;
-    let mut new_history = db::get_history_snapshot(pool, agent_id)
-        .await?
-        .ok_or(CompactionError::AgentMissing)?
-        .messages;
-    ingress::reference_automatic_history(pool, agent_id, &mut new_history, archive).await?;
+    drop(_finalization);
+    let mut new_history = crate::executor::llm_retry::retry_operation(
+        pool,
+        events,
+        agent_id,
+        retry,
+        interrupt_rx,
+        || db::get_history_snapshot(pool, agent_id),
+    )
+    .await?
+    .ok_or(CompactionError::AgentMissing)?
+    .messages;
+    new_history = reference_history_with_retry(
+        pool,
+        events,
+        agent_id,
+        &new_history,
+        archive,
+        retry,
+        interrupt_rx,
+    )
+    .await?;
     ingress::bound_messages(&mut new_history, input_budget.unwrap_or(200_000), archive)?;
 
     info!(
@@ -553,6 +520,28 @@ pub(crate) async fn compact_history_with_reconciliation(
     );
 
     Ok((new_history, preserved_appends))
+}
+
+/// Clone the working view so a failed read/projection never leaves a partial edit.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn reference_history_with_retry(
+    pool: &SqlitePool,
+    events: &broadcast::Sender<SystemEvent>,
+    agent_id: &str,
+    messages: &[ChatMessage],
+    archive: Option<ingress::Archive<'_>>,
+    retry: &mut crate::executor::llm_retry::RetryState,
+    interrupt_rx: &mut watch::Receiver<Option<InterruptCause>>,
+) -> Result<Vec<ChatMessage>, CompactionError> {
+    crate::executor::llm_retry::retry_operation(pool, events, agent_id, retry, interrupt_rx, || {
+        let mut projected = messages.to_vec();
+        async move {
+            ingress::reference_automatic_history(pool, agent_id, &mut projected, archive).await?;
+            Ok::<_, CompactionError>(projected)
+        }
+    })
+    .await
+    .map_err(Into::into)
 }
 
 /// Compact history, hiding append-only reconciliation metadata from direct callers.
@@ -583,6 +572,7 @@ pub async fn compact_history_in_workspace(
         chat_options,
         interrupt_rx,
         interrupt_map,
+        &mut crate::executor::llm_retry::RetryState::default(),
     )
     .await
     .map(|(history, _)| history)
@@ -612,6 +602,7 @@ pub async fn compact_history(
         chat_options,
         interrupt_rx,
         interrupt_map,
+        &mut crate::executor::llm_retry::RetryState::default(),
     )
     .await
     .map(|(history, _)| history)
@@ -735,7 +726,7 @@ pub enum CompactionError {
     Ingress(#[from] std::io::Error),
     #[error("Database error: {0}")]
     Database(#[from] sqlx::Error),
-    #[error("LLM error: {0}")]
+    #[error("LLM error: {}", crate::executor::llm_retry::error_detail(.0))]
     Llm(#[from] genai::Error),
     #[error("compaction input exceeds model budget ({tokens} tokens, {budget} available); no summary request sent")]
     SummaryInputTooLarge { tokens: usize, budget: usize },
@@ -762,6 +753,17 @@ pub enum CompactionError {
     },
     #[error("compaction interrupted by {cause:?}")]
     Interrupted { cause: InterruptCause },
+}
+
+impl<E: Into<CompactionError>> From<crate::executor::llm_retry::RetryError<E>> for CompactionError {
+    fn from(error: crate::executor::llm_retry::RetryError<E>) -> Self {
+        match error {
+            crate::executor::llm_retry::RetryError::Failed(error) => error.into(),
+            crate::executor::llm_retry::RetryError::Interrupted(cause) => {
+                Self::Interrupted { cause }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

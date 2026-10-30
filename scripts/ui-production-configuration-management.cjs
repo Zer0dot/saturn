@@ -165,18 +165,13 @@ module.exports.runManagementConfiguration = async ({page, api, check, until, set
       const avatar=()=>page.locator(`#avatar-editor-${id}`);
       const image=Buffer.from(await page.evaluate(()=>{const canvas=document.createElement('canvas');canvas.width=64;canvas.height=64;const context=canvas.getContext('2d');context.fillStyle='#345abc';context.fillRect(0,0,64,64);return canvas.toDataURL('image/png').split(',')[1];}),'base64');
       const pick=async()=>{const chooser=await withEvent(page,'filechooser',()=>true,()=>avatar().getByRole('button',{name:'UPLOAD IMAGE',exact:true}).click());await chooser.setFiles({name:'avatar.png',mimeType:'image/png',buffer:image});await until(()=>avatar().getByRole('button',{name:'SAVE',exact:true}).isEnabled(),Boolean,'crop image decoded');};
-      await page.mouse.move(500,500);await headerEdit().focus();
-      await until(()=>headerEdit().evaluate(node=>getComputedStyle(node).opacity),value=>Number(value)===1,'keyboard exposes the chat avatar pencil');
+      const pencil=await require('./ui-production-avatar-target-runtime.cjs').assertAvatarTarget(page);
       await headerEdit().press('Enter');await avatar().waitFor();
       await avatar().getByRole('button',{name:'CANCEL',exact:true}).click();await avatar().waitFor({state:'detached'});
       await page.locator('.cv-composer-text').focus();await page.mouse.move(500,500);
-      await until(()=>headerEdit().evaluate(node=>getComputedStyle(node).opacity),value=>Number(value)===0,'pencil rests hidden without hover or focus');
-      await page.locator('.ui-shell-header-avatar').hover();
-      await until(()=>headerEdit().evaluate(node=>getComputedStyle(node).opacity),value=>Number(value)===1,'hover reveals the pencil');
-      const pencil=await headerEdit().evaluate(button=>{const r=button.getBoundingClientRect(),avatar=button.parentElement.getBoundingClientRect(),hit=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);return{width:r.width,height:r.height,top:r.top,left:r.left,avatarTop:avatar.top,avatarLeft:avatar.left,hittable:button.contains(hit),label:button.getAttribute('aria-label')};});
-      assert(pencil.width>=24&&pencil.height>=24);assert(pencil.left<pencil.avatarLeft&&pencil.top<pencil.avatarTop);assert.equal(pencil.hittable,true);assert.equal(pencil.label,'Edit avatar');
       await page.screenshot({path:path.join(output,'avatar-chat-pencil.png')});
-      await headerEdit().click();await avatar().waitFor();await pick();
+      // Open from the picture's edge, not just the overlaid pencil.
+      await headerEdit().click({position:{x:5,y:16}});await avatar().waitFor();await pick();
       const zoom=avatar().locator('input[type=range]');await zoom.focus();await zoom.press('ArrowRight');await zoom.press('ArrowRight');
       const hit=await avatarHit(avatar());
       const receipt={hit,pencil,keyboardOpened:true};const record=async()=>fs.writeFile(path.join(output,'avatar-modal-hit.json'),JSON.stringify(receipt,null,2));await record();

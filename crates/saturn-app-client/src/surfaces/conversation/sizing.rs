@@ -130,13 +130,47 @@ impl Sizing {
                 }
                 Height::Manual(height) => height,
                 Height::Content => {
-                    let _ = style.set_property("height", "auto");
-                    f64::from(element.scroll_height())
+                    let Some(height) = content_height(&element) else {
+                        return;
+                    };
+                    height
                 }
             };
             let _ = style.set_property("height", &format!("{}px", bounded(height, viewport())));
         }
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn content_height(element: &web_sys::HtmlElement) -> Option<f64> {
+    use wasm_bindgen::JsCast;
+    let input = element.dyn_ref::<web_sys::HtmlTextAreaElement>()?;
+    let probe = element
+        .clone_node_with_deep(true)
+        .ok()?
+        .dyn_into::<web_sys::HtmlTextAreaElement>()
+        .ok()?;
+    probe.remove_attribute("id").ok()?;
+    probe.set_tab_index(-1);
+    probe.set_value(&input.value());
+    let style = probe.style();
+    // Measure outside layout so autosizing never clamps the history scrollport.
+    style.set_property("position", "fixed").ok()?;
+    style.set_property("visibility", "hidden").ok()?;
+    style.set_property("top", "0").ok()?;
+    style.set_property("left", "0").ok()?;
+    style.set_property("height", "0").ok()?;
+    style.set_property("overflow", "hidden").ok()?;
+    style
+        .set_property(
+            "width",
+            &format!("{}px", element.get_bounding_client_rect().width()),
+        )
+        .ok()?;
+    element.parent_element()?.append_child(&probe).ok()?;
+    let height = f64::from(probe.scroll_height());
+    probe.remove();
+    Some(height)
 }
 
 #[cfg(target_arch = "wasm32")]

@@ -64,6 +64,7 @@ impl ExecutorContext {
         batch: &[BatchItem],
         end: &mut TurnEnd,
         interrupt_rx: &mut tokio::sync::watch::Receiver<Option<crate::interrupt::InterruptCause>>,
+        retry: &mut super::llm_retry::RetryState,
     ) -> Result<(), ExecutorError> {
         if matches!(end, TurnEnd::Interrupted(cause) if cause.retries_batch()) {
             info!(agent_id = %agent.id, "Model change left batch queued for re-dispatch");
@@ -94,12 +95,19 @@ impl ExecutorContext {
         }
 
         // Compact now so the next message doesn't wait.
-        let mut history = db::get_history_messages(&self.pool, &agent.id).await?;
-        context::ingress::reference_automatic_history(
+        let mut history = self
+            .retry_read(&agent.id, retry, interrupt_rx, || {
+                db::get_history_messages(&self.pool, &agent.id)
+            })
+            .await?;
+        history = crate::context::reference_history_with_retry(
             &self.pool,
+            &self.events,
             &agent.id,
-            &mut history,
+            &history,
             Some(self.archive()),
+            retry,
+            interrupt_rx,
         )
         .await?;
         self.normalize_history_for_provider(&agent.id, &mut history);
@@ -108,7 +116,7 @@ impl ExecutorContext {
         if token_count >= self.context_config.compact_threshold {
             info!(agent_id = %agent.id, tokens = token_count, "Post-turn compaction triggered");
             match self
-                .compact(&agent.id, token_count, Some(interrupt_rx))
+                .compact_with_retry(&agent.id, token_count, Some(interrupt_rx), retry)
                 .await
             {
                 Ok(_) => {
@@ -116,9 +124,10 @@ impl ExecutorContext {
                     // Prefix rewritten — refresh the frozen SKILLS section next turn.
                     crate::skills::prompt_cache::invalidate(&self.skills_prompt_cache, &agent.id);
                 }
-                Err(e) => {
-                    warn!(agent_id = %agent.id, error = %e, "Post-turn compaction failed");
-                }
+                Err(context::CompactionError::Interrupted { .. }) => {}
+                // The answer and input are already committed/consumed. Surface
+                // exhaustion without restarting the turn or an uncertain commit.
+                Err(error) => return Err(ExecutorError::Compaction(error)),
             }
         }
 
@@ -314,7 +323,7 @@ mod tests {
             .find("settle_fork_ask")
             .expect("a normal turn must settle the fork's ask");
         let cleanup_at = src[loop_at..]
-            .find("post_turn_cleanup(&agent")
+            .find("post_turn_cleanup(")
             .expect("post_turn_cleanup must follow the tool loop");
         assert!(
             settle_at < cleanup_at,
