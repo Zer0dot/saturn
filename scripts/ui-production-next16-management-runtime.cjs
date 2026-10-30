@@ -469,7 +469,7 @@ async function runNext16Management(input = {}) {
         await until(() => writesMatching(recorder, new RegExp(`/agents/${id}$`)),
           list => list.length === 1, 'one PUT for the instruction Apply');
         const saved = await until(() => api('GET', `agents/${id}`),
-          row => row.system_prompt.includes('UI410 second line'), 'guidance commit readable from the API');
+          row => row.system_prompt === typed, 'guidance commit readable from the API');
         assert(saved.system_prompt.includes('\n'), 'saved body retains the newline');
         await until(() => area.inputValue(), value => value === saved.system_prompt,
           'editor shows the committed body after settling');

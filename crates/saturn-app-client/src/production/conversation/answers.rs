@@ -249,7 +249,7 @@ pub(super) fn SecureForm(question: PendingQuestion, answers: AnswersProps) -> El
     let can_submit = !submitting && values.read().iter().all(|value| !value.trim().is_empty());
     let mut close = owner;
     let submit = owner;
-    let on_submit = EventHandler::new(move |_| {
+    let on_submit = use_callback(move |_| {
         if can_submit && submit.submit(id.clone(), Some(values.peek().clone())) {
             let length = values.peek().len();
             values.set(vec![String::new(); length]);

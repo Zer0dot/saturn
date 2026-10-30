@@ -342,7 +342,7 @@ pub(super) fn AgentContextMenu(
     let agent_id = header.agent.id.clone();
     let conversation_id = agent_id.clone();
     let label = format!("{} actions", header.agent.name);
-    let act = EventHandler::new(move |action| {
+    let act = use_callback(move |action| {
         on_intent.call(ShellIntent::CloseAgentMenu);
         on_intent.call(ShellIntent::AgentAction {
             agent_id: agent_id.clone(),
@@ -433,7 +433,7 @@ pub fn ShellHeader(
     on_intent: EventHandler<ShellIntent>,
 ) -> Element {
     let agent_id = model.agent.id.clone();
-    let act = EventHandler::new(move |action| {
+    let act = use_callback(move |action| {
         on_intent.call(ShellIntent::AgentAction {
             agent_id: agent_id.clone(),
             action,

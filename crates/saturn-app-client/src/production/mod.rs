@@ -72,7 +72,7 @@ pub(crate) fn ProductionRoot() -> Element {
     );
     let mut nav = navigation::use_navigation(chat.needs_you.clone());
     let on_management_committed =
-        EventHandler::new(move |completion: management::ManagementCommitted| {
+        use_callback(move |completion: management::ManagementCommitted| {
             // The leaf has already rechecked its session. The sole selection owner
             // still waits for canonical graph liveness rather than optimistic removal.
             if user
@@ -88,7 +88,7 @@ pub(crate) fn ProductionRoot() -> Element {
         chat.create.clone(),
         chat.files.clone(),
         on_management_committed,
-        EventHandler::new(move |intent| resume_route.peek().call(intent)),
+        use_callback(move |intent| resume_route.peek().call(intent)),
     );
     if *slash_skills.peek() != config.slash_skills {
         slash_skills.set(config.slash_skills.clone());
@@ -109,7 +109,7 @@ pub(crate) fn ProductionRoot() -> Element {
     let on_config = config.on_shell_intent;
     let on_management = config.on_management;
     let request_composer_focus = chat.request_composer_focus;
-    let dispatch = EventHandler::new(move |(intent, user_selection): (ShellIntent, bool)| {
+    let dispatch = use_callback(move |(intent, user_selection): (ShellIntent, bool)| {
         if let ShellIntent::AgentAction { agent_id, .. } = &intent {
             if preferences.peek().selected_node.as_ref() != Some(agent_id) {
                 on_chat.call(ShellIntent::SelectAgent(agent_id.clone()));
@@ -157,11 +157,9 @@ pub(crate) fn ProductionRoot() -> Element {
     });
     // A resumed guard action was already admitted after explicit discard. Do not
     // send it through the guard a second time or select behind the user's dialog.
-    resume_route.set(EventHandler::new(move |intent| {
-        dispatch.call((intent, true))
-    }));
+    resume_route.set(use_callback(move |intent| dispatch.call((intent, true))));
     let request_navigation = config.request_navigation;
-    let route = EventHandler::new(move |intent: ShellIntent| {
+    let route = use_callback(move |intent: ShellIntent| {
         if request_navigation.call(intent.clone()) {
             dispatch.call((intent, true));
         }
@@ -272,3 +270,6 @@ mod tests {
         assert!(query_requested("?other=1&ui-production=1"));
     }
 }
+
+#[cfg(test)]
+mod callback_tests;

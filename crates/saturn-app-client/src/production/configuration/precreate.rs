@@ -70,7 +70,7 @@ pub(super) fn use_precreate(input: SectionsInput, controls: CreateControls) -> P
             }
         },
     ));
-    let resolve_create = Callback::new(move |target: CreateTarget| {
+    let resolve_create = use_callback(move |target: CreateTarget| {
         let active = current.try_peek().ok()?;
         if !active.accepts(&target) {
             return None;
@@ -82,7 +82,7 @@ pub(super) fn use_precreate(input: SectionsInput, controls: CreateControls) -> P
         }
         value.options(&target)
     });
-    let on_create_committed = EventHandler::new(move |completion: CreateCommitted| {
+    let on_create_committed = use_callback(move |completion: CreateCommitted| {
         let Ok(active) = current.try_peek() else {
             return;
         };
@@ -97,7 +97,7 @@ pub(super) fn use_precreate(input: SectionsInput, controls: CreateControls) -> P
             draft.committed(&completion);
         }
     });
-    let on_open = EventHandler::new(move |_| {
+    let on_open = use_callback(move |_| {
         let active = current.peek();
         if !active
             .input
@@ -120,7 +120,7 @@ pub(super) fn use_precreate(input: SectionsInput, controls: CreateControls) -> P
     });
     let models = use_context::<Signal<ModelsState>>();
     let tiers = use_context::<Signal<TierModelsState>>();
-    let read_targets = Callback::new(move |_| {
+    let read_targets = use_callback(move |_| {
         let Ok(active) = current.try_peek() else {
             return vec![];
         };
@@ -133,7 +133,7 @@ pub(super) fn use_precreate(input: SectionsInput, controls: CreateControls) -> P
             .is_some_and(|target| active.accepts(target));
         vec![value.guard_target(valid, active.controls.pending)]
     });
-    let on_guard = Callback::new(move |command| {
+    let on_guard = use_callback(move |command| {
         if !matches!(command,SectionGuardCommand::Discard(ref id) if id=="precreate") {
             return false;
         }
@@ -166,5 +166,102 @@ pub(super) fn use_precreate(input: SectionsInput, controls: CreateControls) -> P
         targets,
         read_targets,
         on_guard,
+    }
+}
+
+#[cfg(test)]
+mod callback_tests {
+    use super::super::sections::SectionSession;
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    #[derive(Clone, Copy, PartialEq)]
+    struct Handles {
+        resolve: Callback<CreateTarget, Option<CreateOptions>>,
+        committed: EventHandler<CreateCommitted>,
+        open: EventHandler<()>,
+        targets: Callback<(), Vec<SectionTarget>>,
+        guard: Callback<SectionGuardCommand, bool>,
+    }
+    thread_local! {
+        static TARGET: RefCell<CreateTarget> = RefCell::new(target("a", 1));
+        static HANDLES: Cell<Option<Handles>> = const { Cell::new(None) };
+    }
+    fn target(user: &str, epoch: u64) -> CreateTarget {
+        CreateTarget {
+            user_id: user.into(),
+            epoch,
+            new_key: format!("new-{user}-{epoch}"),
+        }
+    }
+    fn root() -> Element {
+        use_context_provider(|| Signal::new(ModelsState::default()));
+        use_context_provider(|| Signal::new(TierModelsState::default()));
+        let target = TARGET.with(|current| current.borrow().clone());
+        let session = SectionSession {
+            user_id: target.user_id.clone(),
+            epoch: target.epoch,
+        };
+        let input = SectionsInput {
+            session: Some(session),
+            active: None,
+            is_current: use_callback(|expected: SectionSession| {
+                TARGET.with(|current| {
+                    let current = current.borrow();
+                    expected.user_id == current.user_id && expected.epoch == current.epoch
+                })
+            }),
+        };
+        let controls = CreateControls {
+            target: Some(target),
+            pending: false,
+            error: None,
+            on_create_only: use_callback(|_| {}),
+        };
+        let output = use_precreate(input, controls);
+        HANDLES.with(|slot| {
+            slot.set(Some(Handles {
+                resolve: output.resolve_create,
+                committed: output.on_create_committed,
+                open: output.on_open,
+                targets: output.read_targets,
+                guard: output.on_guard,
+            }))
+        });
+        rsx! {}
+    }
+
+    #[test]
+    fn callback_retention_precreate_keeps_handles_and_rejects_stale_session_completion() {
+        let a = target("a", 1);
+        TARGET.with(|slot| *slot.borrow_mut() = a.clone());
+        let mut dom = VirtualDom::new(root);
+        dom.rebuild_in_place();
+        let first = HANDLES.with(Cell::get).unwrap();
+        let old = first.resolve.call(a.clone()).unwrap();
+        let b = target("b", 2);
+        TARGET.with(|slot| *slot.borrow_mut() = b.clone());
+        for _ in 0..1_000 {
+            dom.mark_dirty(ScopeId::APP);
+            dom.render_immediate_to_vec();
+            assert!(HANDLES.with(Cell::get) == Some(first));
+            assert!(first.resolve.call(a.clone()).is_none());
+            assert!(first.resolve.call(b.clone()).is_some());
+        }
+        let before = first.resolve.call(b.clone()).unwrap();
+        first.committed.call(CreateCommitted {
+            target: a,
+            revision: old.revision,
+            agent_id: "old".into(),
+        });
+        assert_eq!(first.resolve.call(b.clone()), Some(before.clone()));
+        first.committed.call(CreateCommitted {
+            target: b.clone(),
+            revision: before.revision,
+            agent_id: "new".into(),
+        });
+        assert!(first.resolve.call(b).unwrap().revision > before.revision);
+        drop(dom);
+        HANDLES.with(|slot| slot.set(None));
     }
 }

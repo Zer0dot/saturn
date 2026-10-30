@@ -481,7 +481,7 @@ pub(super) fn use_conversation(
             .flatten(),
         pending: actions.flow.read().busy(&create_key),
         error: actions.flow.read().errors.get(&create_key).cloned(),
-        on_create_only: EventHandler::new(move |target| actions.create_only(target)),
+        on_create_only: use_callback(move |target| actions.create_only(target)),
     };
     ConversationAdapter {
         create: create_controls,

@@ -231,6 +231,7 @@ pub fn use_connections(input: SectionsInput) -> SectionsOutput {
         targets,
         on_guard,
         read_targets,
-        ..Default::default()
+        models: rsx! {},
+        overlays: rsx! {},
     }
 }

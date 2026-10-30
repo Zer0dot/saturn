@@ -180,13 +180,13 @@ pub(super) fn use_personal(
     PersonalOutput {
         content,
         targets,
-        read_targets: Callback::new(move |_| {
+        read_targets: use_callback(move |_| {
             state
                 .try_peek()
                 .map(|state| state.targets())
                 .unwrap_or_default()
         }),
-        on_guard: Callback::new(move |command| {
+        on_guard: use_callback(move |command| {
             let controller = controller.clone();
             if !controller.live() {
                 return false;

@@ -25,6 +25,12 @@ pub(super) fn PrecreateView(
     models: ModelsState,
     tiers: TierModelsState,
 ) -> Element {
+    let close = use_callback(move |_: ()| {
+        if !current.peek().controls.pending {
+            let mut draft = draft;
+            draft.write().open = false;
+        }
+    });
     let value = draft.read().clone();
     if !value.open {
         return rsx! {};
@@ -53,12 +59,6 @@ pub(super) fn PrecreateView(
         value.model.as_deref(),
     );
     let create = active.controls.on_create_only;
-    let close = Callback::new(move |_: ()| {
-        if !current.peek().controls.pending {
-            let mut draft = draft;
-            draft.write().open = false;
-        }
-    });
     rsx! {
         DialogFrame {id:"production-precreate-dialog", title:"New agent configuration", class:"loadout-dialog", on_close:move |_|close.call(()),
             p {class:"ui-secondary","Optional overrides apply to this new-agent draft only. Leave the title blank for the existing neutral Agent N name. Create does not send a message; first Send uses this same draft and the sole creator."}

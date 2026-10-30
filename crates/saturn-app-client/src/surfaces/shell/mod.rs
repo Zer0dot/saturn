@@ -74,7 +74,7 @@ pub fn ShellFrame(
     }));
     let narrow = platform::use_narrow();
     let compact = platform::use_compact();
-    let on_intent = EventHandler::new(move |intent: ShellIntent| {
+    let on_intent = use_callback(move |intent: ShellIntent| {
         if compact && !sidebar.collapsed && intent.closes_compact_navigation() {
             on_intent.call(ShellIntent::SidebarChanged(SidebarState {
                 collapsed: true,

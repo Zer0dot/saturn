@@ -114,7 +114,7 @@ pub(super) fn use_shortcuts(routes: Routes) -> EventHandler<()> {
             None::<Rc<()>>
         }
     });
-    EventHandler::new(move |_| {
+    use_callback(move |_| {
         if keymap
             .peek()
             .lookup(&KeyBinding::new("Escape", false, false, false))

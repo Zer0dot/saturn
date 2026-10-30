@@ -39,11 +39,11 @@ pub(super) fn use_configuration() -> ConfigurationAdapter {
             target: None,
             pending: false,
             error: None,
-            on_create_only: EventHandler::new(|_| {}),
+            on_create_only: use_callback(|_| {}),
         },
         rsx! {},
-        EventHandler::new(|_: ManagementCommitted| {}),
-        EventHandler::new(|_: ShellIntent| {}),
+        use_callback(|_: ManagementCommitted| {}),
+        use_callback(|_: ShellIntent| {}),
     )
 }
 
@@ -184,12 +184,12 @@ pub(super) fn use_configuration_with_controls(
             .settings
             .open
             .then_some(state.read().settings.category),
-        is_current: Callback::new(move |expected: sections::SectionSession| {
+        is_current: use_callback(move |expected: sections::SectionSession| {
             context.in_session(expected.epoch)
                 && context.state.peek().user.as_ref() == Some(&expected.user_id)
         }),
     };
-    let sign_out = EventHandler::new(move |_| {
+    let sign_out = use_callback(move |_| {
         if context.in_session(state.peek().life.session) {
             context.navigate(Destination::SignOut);
         }
@@ -239,7 +239,7 @@ pub(super) fn use_configuration_with_controls(
 
     let session = state.peek().life.session;
     let open_precreate = precreate.on_open;
-    let on_shell_intent = EventHandler::new(move |intent| {
+    let on_shell_intent = use_callback(move |intent| {
         if !context.in_session(session) {
             return;
         }
@@ -265,18 +265,34 @@ pub(super) fn use_configuration_with_controls(
             _ => {}
         }
     });
-    let on_settings = EventHandler::new(move |intent| {
+    let on_settings = use_callback(move |intent| {
         if context.in_session(session) {
             context.settings_intent(intent);
         }
     });
-    let request_editor = EventHandler::new(move |request: EditorRequest| {
+    let request_editor = use_callback(move |request: EditorRequest| {
         if context.in_session(session) {
             context.navigate(Destination::Editor(request));
         }
     });
 
     let selected = context.ui.read().selected_node.clone();
+    let loadout_id = selected.clone();
+    let on_loadout = use_callback(move |intent| {
+        if let Some(id) = &loadout_id {
+            if context.in_session(session) {
+                context.loadout_intent(id.clone(), intent);
+            }
+        }
+    });
+    let name_id = selected.clone();
+    let on_apply_name = use_callback(move |_| {
+        if let Some(id) = &name_id {
+            if context.in_session(session) {
+                context.save_agent(id.clone(), SavePart::Name);
+            }
+        }
+    });
     let snapshot = state.read();
     let loadout_open = snapshot.loadout;
     let loadout = if let Some((id, draft)) = selected
@@ -298,14 +314,6 @@ pub(super) fn use_configuration_with_controls(
                 .values
                 .patch(&draft.baseline, draft.hydrated, SavePart::Configuration)
                 .is_none();
-        let on_loadout = EventHandler::new({
-            let id = id.clone();
-            move |intent| {
-                if context.in_session(session) {
-                    context.loadout_intent(id.clone(), intent);
-                }
-            }
-        });
         let name_can_apply = !busy
             && !inactive
             && draft.state != saturn_app_client::ui::EditorState::Conflict
@@ -313,13 +321,12 @@ pub(super) fn use_configuration_with_controls(
                 .values
                 .patch(&draft.baseline, draft.hydrated, SavePart::Name)
                 .is_some();
-        let name_id = id.clone();
         let reset_id = id.clone();
         let save_id = id.clone();
         let refresh_id = id.clone();
         rsx! {
             LoadoutView { model, show_heading: false, on_intent: on_loadout, name_can_apply,
-                on_apply_name: EventHandler::new(move |_| { if context.in_session(session) { context.save_agent(name_id.clone(), SavePart::Name); } }),
+                on_apply_name,
                 capabilities: LoadoutCapabilities {
                     role: false, fallback: false, keep_workspace: false,
                     integration_attach: true, integration_remove: true, integration_edit: true,
@@ -433,7 +440,7 @@ pub(super) fn use_configuration_with_controls(
         resolve_create: precreate.resolve_create,
         on_create_committed: precreate.on_create_committed,
         on_management: management.on_intent,
-        request_navigation: Callback::new(move |intent| context.request_navigation(intent)),
+        request_navigation: use_callback(move |intent| context.request_navigation(intent)),
     }
 }
 

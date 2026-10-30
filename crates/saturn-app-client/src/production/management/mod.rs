@@ -309,10 +309,10 @@ pub(super) fn use_management(
             controller.request(ManagementIntent::Open);
         }
     }));
-    let on_intent = EventHandler::new(move |intent| controller.request_confirmed(intent));
+    let on_intent = use_callback(move |intent| controller.request_confirmed(intent));
     let targets = vec![operation_target(&state.read())];
-    let read_targets = Callback::new(move |_| vec![operation_target(&state.peek())]);
-    let on_guard = Callback::new(move |command| {
+    let read_targets = use_callback(move |_| vec![operation_target(&state.peek())]);
+    let on_guard = use_callback(move |command| {
         let SectionGuardCommand::Discard(id) = command else {
             return false;
         };

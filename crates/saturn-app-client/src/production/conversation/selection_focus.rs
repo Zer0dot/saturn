@@ -57,7 +57,7 @@ pub(super) fn use_selection_focus(actions: Actions) -> EventHandler<String> {
                     .collect::<Vec<_>>(),
             )
         });
-        EventHandler::new(move |agent: String| {
+        use_callback(move |agent: String| {
             let session = actions.flow.peek().session.clone();
             if !state.borrow().alive
                 || session.user.is_none()
@@ -88,7 +88,7 @@ pub(super) fn use_selection_focus(actions: Actions) -> EventHandler<String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let _ = actions;
-        EventHandler::new(|_: String| {})
+        use_callback(|_: String| {})
     }
 }
 

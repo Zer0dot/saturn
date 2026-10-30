@@ -96,7 +96,7 @@ pub(super) fn use_navigation(needs_you: Vec<NeedsYouRow>) -> NavigationAdapter {
         }
     });
 
-    let execute = EventHandler::new(move |confirm: Confirmation| {
+    let execute = use_callback(move |confirm: Confirmation| {
         let user = authenticated_user(&current_user.peek());
         let selected = ui.peek().selected_node.clone();
         favorites::observe(&mut requests.write(), user.as_deref(), selected.as_deref());
@@ -207,7 +207,7 @@ pub(super) fn use_navigation(needs_you: Vec<NeedsYouRow>) -> NavigationAdapter {
         });
     });
 
-    let on_shell_intent = EventHandler::new(move |intent: ShellIntent| {
+    let on_shell_intent = use_callback(move |intent: ShellIntent| {
         match intent {
             ShellIntent::ToggleSidebar => {
                 let mut p = presentation.write();
