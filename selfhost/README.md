@@ -199,8 +199,9 @@ guest `127.0.0.1` stays guest-internal and can't reach host loopback. gvproxy's
 host-access conveniences (`host.containers.internal`, gateway forwarding) are not
 wired. `http://localhost:<port>` reaches the guest via gvproxy's forwarder;
 `saturn up` still refuses to boot on a conflicting host-loopback listener.
-`--mount` / `SATURN_MOUNTS` work identically (same syntax, same isolation
-caveats).
+`--mount` / `SATURN_MOUNTS` are unsupported on macOS: secondary virtio-fs
+shares do not attach on Hypervisor.framework. Omit mounts to boot; the Linux
+mount syntax above does not enable macOS workspace shares.
 
 The tap's `Formula/saturn.rb` is CI-synced from
 `selfhost/package/homebrew/Formula/saturn.rb` in this repo; it installs the signed

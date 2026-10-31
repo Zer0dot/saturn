@@ -1,0 +1,49 @@
+name: Constrained preview browser diagnostics
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  demo-browser:
+    name: constrained preview (real Chromium)
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+    defaults:
+      run:
+        working-directory: saturn
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Record the exact tested head
+        working-directory: ${{ github.workspace }}
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          echo "TESTED_HEAD=$EXPECTED_HEAD"
+      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: saturn
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install pinned browser transport test dependencies
+        run: |
+          npm install --prefix "$RUNNER_TEMP/preview-browser" --no-audit --no-fund playwright@1.64.0
+          "$RUNNER_TEMP/preview-browser/node_modules/.bin/playwright" install --with-deps chromium
+      - name: Compile the browser fixture before measuring startup
+        run: cargo test --no-default-features --lib api::demos::tests::browser_fixture --no-run
+      - name: Prove opaque viewer transport and management origin boundary
+        run: |
+          NODE_PATH="$RUNNER_TEMP/preview-browser/node_modules" node tests/demo_browser.cjs
+

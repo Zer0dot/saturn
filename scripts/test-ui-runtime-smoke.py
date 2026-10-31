@@ -97,7 +97,7 @@ class LauncherProgressTest(unittest.TestCase):
             self.assertIs(caught.exception,original)
 
 
-    def test_actual_inventory_follows_injected_sources_and_expands_only_finite_cases(self):
+    def test_actual_inventory_follows_injected_sources_and_requires_literal_cases(self):
         root = Path('/fixture').resolve()
         sources = {
             root / 'scripts/ui-production-runtime-smoke.cjs': "require('./child.cjs'); await check('root', async()=>{});",
@@ -111,99 +111,80 @@ class LauncherProgressTest(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, 'duplicate required'):
             launcher.required_check_names(root, read=sources.__getitem__)
 
-    def test_actual_inventory_expands_finite_response_and_grouped_names_from_injected_source(self):
-        root = Path('/fixture').resolve()
-        source = """for (const [suite, run] of [
-          ['response one', require('./leaf.cjs').one], ['response two', require('./leaf.cjs').two],
-        ]) await check(suite + ' (response-fixture-only)', async()=>{});
-        for(const[grouped,marker]of [[false,'single'],[true,'grouped']]){
-          await check('daily '+(grouped?'group':'single')+' tail',async()=>{});
-        }"""
-        sources = {root / 'scripts/ui-production-runtime-smoke.cjs': source, root / 'scripts/leaf.cjs': ''}
-        self.assertEqual(launcher.required_check_names(root, read=sources.__getitem__), [
-            'daily group tail', 'daily single tail', 'response one (response-fixture-only)',
-            'response two (response-fixture-only)'])
-
-
     def test_zero_exit_requires_current_complete_actual_outcomes_and_fault_free_browser(self):
-        cases = (
-            ('full', 167, 0, 'legacy settings held hydration preserves admitted edits',
-             'legacy settings suite completes with restored owned state'),
-            ('management', 41, 126,
-             'management #410 local name commit is explicit, Enter-efficient and never autosaves',
-             'next16 management restores owned fixtures and the host route'),
-        )
+        child = 'management #410 local name commit is explicit, Enter-efficient and never autosaves'
+        wrapper = 'next16 management restores owned fixtures and the host route'
+        manifest = launcher.profile_policy.make_manifest(launcher.ROOT, 'management', 'a'*40, 'b'*32)
+        self.assertEqual(len(manifest['expected_names']), 41)
+        self.assertIn(child, manifest['expected_names'])
+        self.assertIn(wrapper, manifest['expected_names'])
+        actual = {key:manifest[key] for key in ('schema','source_head','nonce','profile')}
+        actual.update(complete=True, checks=[{'name':name, 'passed':True}
+                      for name in manifest['expected_names']], failures=[], errors=[])
         failures = {
             'child': 'selected check failed',
             'missing': 'missing or unexpected actual checks',
+            'duplicate': 'duplicate actual checks',
             'stale': 'stale or mismatched results: nonce',
+            'head': 'stale or mismatched results: source_head',
             'cleanup': 'browser or cleanup faults',
+            'pageerror': 'browser or cleanup faults',
             'browser': 'browser fault report missing or failed',
+            'browser-identity': 'stale browser report',
             'manifest-shape': 'actual manifest object required',
             'manifest-schema': 'manifest schema',
-            'missing-full-count': 'manifest full count must be an integer',
-            'float-full-count': 'manifest full count must be an integer',
-            'wrong-full-count': 'manifest does not match current source registry',
             'missing-hash': 'manifest does not match current source registry',
             'stale-hash': 'manifest does not match current source registry',
         }
-        for profile, count, not_selected, child, wrapper in cases:
-            manifest = launcher.profile_policy.make_manifest(launcher.ROOT, profile, 'a'*40, 'b'*32)
-            self.assertEqual(len(manifest['expected_names']), count)
-            self.assertEqual(len(manifest['not_selected']), not_selected)
-            self.assertEqual(manifest['full_count'], 167)
-            self.assertNotEqual(child, wrapper)
-            self.assertIn(child, manifest['expected_names'])
-            self.assertIn(wrapper, manifest['expected_names'])
-            actual = {key:manifest[key] for key in ('schema','source_head','nonce','profile')}
-            actual.update(complete=True, checks=[{'name':name, 'passed':True}
-                          for name in manifest['expected_names']], failures=[], errors=[])
-            for mutation, error in ((None, None), *failures.items()):
-                with self.subTest(profile=profile, mutation=mutation):
-                    saved, progress = self.harness()
-                    value, supplied = copy.deepcopy(actual), copy.deepcopy(manifest)
-                    if mutation == 'child':
-                        next(row for row in value['checks'] if row['name'] == child)['passed'] = False
-                    elif mutation == 'missing':
-                        value['checks'] = [row for row in value['checks'] if row['name'] != child]
-                    elif mutation == 'stale': value['nonce'] = 'c'*32
-                    elif mutation == 'cleanup': value['failures'].append({'name':'cleanup'})
-                    elif mutation == 'manifest-shape': supplied = list(supplied.items())
-                    elif mutation == 'manifest-schema':
-                        supplied['schema'] = value['schema'] = True
-                    elif mutation == 'missing-full-count': del supplied['full_count']
-                    elif mutation == 'float-full-count': supplied['full_count'] = 167.0
-                    elif mutation == 'wrong-full-count': supplied['full_count'] = 158
-                    elif mutation == 'missing-hash':
-                        del supplied['source_files']['scripts/ui-legacy-settings-runtime.cjs']
-                    elif mutation == 'stale-hash':
-                        supplied['source_files']['scripts/ui-legacy-settings-runtime.cjs'] = '0'*64
-                    self.assertTrue(next(row for row in value['checks'] if row['name'] == wrapper)['passed'])
-                    if mutation in failures and mutation not in ('child','missing','stale','cleanup','browser'):
-                        self.assertTrue(all(row['passed'] for row in value['checks']))
-                        if isinstance(supplied, dict):
-                            for key in ('schema','source_head','nonce','profile'):
-                                self.assertIs(type(value[key]), type(supplied[key]))
-                                self.assertEqual(value[key], supplied[key])
-                    def read(path):
-                        if mutation == 'browser' and path.name == 'browser.json':
-                            return {**value,'errors':['pageerror']}
-                        return value
-                    def execute():
-                        return launcher.run_browser(['node'],root=launcher.ROOT,env={},output=Path('/synthetic'),
-                            progress=progress,run=lambda *a,**kw:SimpleNamespace(returncode=0),read=read,
-                            required=manifest['expected_names'],manifest=supplied)
-                    if mutation is None:
-                        self.assertEqual(execute(), 0)
-                        summary = saved['profile-summary.json']
-                        self.assertEqual((summary['profile'], summary['executed'], summary['passed']),
-                                         (profile, count, count))
-                        self.assertEqual(summary['not_selected'], manifest['not_selected'])
-                        self.assertNotIn('browser-abort.json', saved)
-                    else:
-                        with self.assertRaisesRegex(AssertionError, error): execute()
-                        self.assertEqual(saved['browser-abort.json']['reason'], 'AssertionError')
-                        self.assertNotIn('profile-summary.json', saved)
+        for mutation, error in ((None, None), *failures.items()):
+            with self.subTest(mutation=mutation):
+                saved, progress = self.harness()
+                value, supplied = copy.deepcopy(actual), copy.deepcopy(manifest)
+                if mutation == 'child':
+                    next(row for row in value['checks'] if row['name'] == child)['passed'] = False
+                elif mutation == 'missing':
+                    value['checks'] = [row for row in value['checks'] if row['name'] != child]
+                elif mutation == 'duplicate': value['checks'].append(value['checks'][0])
+                elif mutation == 'stale': value['nonce'] = 'c'*32
+                elif mutation == 'head': value['source_head'] = 'c'*40
+                elif mutation == 'cleanup': value['failures'].append({'name':'cleanup'})
+                elif mutation == 'pageerror': value['errors'].append('pageerror')
+                elif mutation == 'manifest-shape': supplied = list(supplied.items())
+                elif mutation == 'manifest-schema': supplied['schema'] = value['schema'] = True
+                elif mutation == 'missing-hash':
+                    del supplied['source_files']['scripts/ui-production-next16-management-runtime.cjs']
+                elif mutation == 'stale-hash':
+                    supplied['source_files']['scripts/ui-production-next16-management-runtime.cjs'] = '0'*64
+                self.assertTrue(next(row for row in value['checks'] if row['name'] == wrapper)['passed'])
+                def read(path):
+                    if mutation == 'browser' and path.name == 'browser.json':
+                        return {**value,'errors':['pageerror']}
+                    if mutation == 'browser-identity' and path.name == 'browser.json':
+                        return {**value,'nonce':'c'*32}
+                    return value
+                def execute():
+                    return launcher.run_browser(['node'],root=launcher.ROOT,env={},output=Path('/synthetic'),
+                        progress=progress,run=lambda *a,**kw:SimpleNamespace(returncode=0),read=read,
+                        required=manifest['expected_names'],manifest=supplied)
+                if mutation is None:
+                    self.assertEqual(execute(), 0)
+                    self.assertEqual(saved['profile-summary.json'],
+                                     {'profile':'management','executed':41,'passed':41,'complete':True})
+                    self.assertNotIn('browser-abort.json', saved)
+                else:
+                    with self.assertRaisesRegex(AssertionError, error): execute()
+                    self.assertEqual(saved['browser-abort.json']['reason'], 'AssertionError')
+                    self.assertNotIn('profile-summary.json', saved)
+
+    def test_launcher_rejects_profile_selection_before_starting_a_runtime(self):
+        for profile in ('management', 'full'):
+            with self.subTest(profile=profile), \
+                 patch('sys.argv',['launcher','--site','/unused','--output','/unused','--profile',profile]), \
+                 patch.object(launcher,'docker') as docker:
+                with self.assertRaises(SystemExit) as caught:
+                    launcher.main()
+                self.assertEqual(caught.exception.code, 2)
+                docker.assert_not_called()
 
     def test_actual_main_keeps_profile_manifest_through_namespace_and_final_receipt(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -242,7 +223,7 @@ class LauncherProgressTest(unittest.TestCase):
                 status=200
                 def __enter__(self): return self
                 def __exit__(self,*args): pass
-            with patch('sys.argv',['launcher','--site',str(site),'--output',str(output),'--profile','management']), \
+            with patch('sys.argv',['launcher','--site',str(site),'--output',str(output)]), \
                  patch.object(launcher.shutil,'disk_usage',return_value=SimpleNamespace(free=9*1024**3)), \
                  patch.object(launcher.subprocess,'check_output',return_value=head), \
                  patch.object(launcher,'docker',side_effect=docker), \

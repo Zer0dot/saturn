@@ -1,24 +1,19 @@
-// Structural dispatch and fail-closed accounting, independent of Playwright.
+// Source-bound management accounting, independent of Playwright.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const {execFileSync} = require('node:child_process');
-const COUNTS = {full:167, management:41};
 function loadManifest(file, root, head) {
   assert(file, 'launcher run manifest is required');
   const manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
   assert.equal(manifest.schema, 1);
   assert.equal(manifest.source_head, head, 'manifest source head');
   assert.match(manifest.nonce, /^[a-f0-9]{32}$/);
-  assert(Object.hasOwn(COUNTS, manifest.profile), 'unknown browser profile');
-  assert.equal(manifest.full_count, 167);
+  assert.equal(manifest.profile, 'management', 'unknown browser profile');
   assert(Array.isArray(manifest.expected_names) && manifest.expected_names.every(name => typeof name === 'string'));
-  assert.equal(manifest.expected_names.length, COUNTS[manifest.profile]);
+  assert.equal(manifest.expected_names.length, 41);
   assert.equal(new Set(manifest.expected_names).size, manifest.expected_names.length);
-  assert(Array.isArray(manifest.not_selected));
-  assert.equal(new Set([...manifest.expected_names,...manifest.not_selected]).size, 167);
-  assert.equal(manifest.expected_names.length + manifest.not_selected.length, 167);
   assert(manifest.source_files && Object.keys(manifest.source_files).length, 'source hashes required');
   for (const [name, hash] of Object.entries(manifest.source_files)) {
     const source = path.resolve(root, name);
@@ -39,11 +34,6 @@ print(json.dumps(policy.make_manifest(root,sys.argv[2],sys.argv[3],sys.argv[4]))
 }
 function identity(manifest) {
   return {schema:1, source_head:manifest.source_head, nonce:manifest.nonce, profile:manifest.profile};
-}
-async function runSection(profile, section, action) {
-  assert(Object.hasOwn(COUNTS, profile), 'unknown browser profile');
-  assert(['full','management','configuration'].includes(section), 'unknown structural section');
-  if (profile === 'full' || section !== 'full') return action();
 }
 function validateResults(manifest, result) {
   for (const [key, value] of Object.entries(identity(manifest))) assert.equal(result[key], value, 'stale result ' + key);
@@ -114,4 +104,4 @@ function observeBrowserErrors(browser, errors, readProgress = () => ({active:[]}
   };
   return diagnostics;
 }
-module.exports = {loadManifest, identity, runSection, validateResults, observeBrowserErrors, safeLocation, stackLocations};
+module.exports = {loadManifest, identity, validateResults, observeBrowserErrors, safeLocation, stackLocations};

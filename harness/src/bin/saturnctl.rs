@@ -13,6 +13,10 @@ use serde_json::{json, Value};
 use saturn_harness::watch::{Goal, Stop};
 use saturn_harness::{render, DEFAULT_SCRIPT};
 
+#[cfg(test)]
+#[path = "../../tests/deadlines/mod.rs"]
+mod deadlines;
+
 /// `println!` panics once a downstream `head`/`grep -q` closes the pipe, and
 /// every read verb here is meant to be piped. Exit quietly instead.
 macro_rules! outln {
@@ -356,46 +360,60 @@ impl Api {
     /// Only present work counts — a schedule due later leaves the canvas
     /// quiet now.
     async fn wait_quiet(&self, timeout: Duration, stable_polls: u32) -> Result<bool> {
-        let deadline = Instant::now() + timeout;
-        let mut stable = 0;
-        while Instant::now() < deadline {
-            let agents = self.agents().await?;
-            let live: Vec<&Value> = agents
-                .iter()
-                .filter(|a| a.get("status").and_then(Value::as_str) != Some("errored"))
-                .collect();
-            let busy = live.iter().any(|a| {
-                matches!(
-                    a.get("status").and_then(Value::as_str),
-                    Some("executing") | Some("reconnecting")
-                )
-            });
-            let mut pending = 0usize;
-            if !busy {
-                for a in &live {
-                    let id = a.get("id").and_then(Value::as_str).unwrap_or_default();
-                    let path = format!("/api/v1/agents/{id}/inbox");
-                    // A shape change here must fail loudly: counting an
-                    // unreadable inbox as empty would pass every scenario.
-                    if let Some(inbox) = self.get_opt(&path).await? {
-                        pending += inbox
-                            .as_array()
-                            .with_context(|| format!("{path} did not return an array"))?
-                            .len();
+        self.wait_quiet_with_agents(timeout, stable_polls)
+            .await
+            .map(|(quiet, _)| quiet)
+    }
+
+    async fn wait_quiet_with_agents(
+        &self,
+        timeout: Duration,
+        stable_polls: u32,
+    ) -> Result<(bool, Option<Vec<Value>>)> {
+        let mut last_agents = None;
+        let quiet: Result<bool> = tokio::time::timeout(timeout, async {
+            let mut stable = 0;
+            loop {
+                let agents = last_agents.insert(self.agents().await?);
+                let live: Vec<&Value> = agents
+                    .iter()
+                    .filter(|a| a.get("status").and_then(Value::as_str) != Some("errored"))
+                    .collect();
+                let busy = live.iter().any(|a| {
+                    matches!(
+                        a.get("status").and_then(Value::as_str),
+                        Some("executing") | Some("reconnecting")
+                    )
+                });
+                let mut pending = 0usize;
+                if !busy {
+                    for a in &live {
+                        let id = a.get("id").and_then(Value::as_str).unwrap_or_default();
+                        let path = format!("/api/v1/agents/{id}/inbox");
+                        // A shape change here must fail loudly: counting an
+                        // unreadable inbox as empty would pass every scenario.
+                        if let Some(inbox) = self.get_opt(&path).await? {
+                            pending += inbox
+                                .as_array()
+                                .with_context(|| format!("{path} did not return an array"))?
+                                .len();
+                        }
                     }
                 }
-            }
-            if !busy && pending == 0 {
-                stable += 1;
-                if stable >= stable_polls {
-                    return Ok(true);
+                if !busy && pending == 0 {
+                    stable += 1;
+                    if stable >= stable_polls {
+                        return Ok(true);
+                    }
+                } else {
+                    stable = 0;
                 }
-            } else {
-                stable = 0;
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        Ok(false)
+        })
+        .await
+        .unwrap_or(Ok(false));
+        Ok((quiet?, last_agents))
     }
 }
 
@@ -548,19 +566,21 @@ fn free_ports() -> Result<(u16, u16)> {
 
 async fn wait_ok(url: &str, timeout: Duration) -> bool {
     let http = reqwest::Client::new();
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if http
-            .get(url)
-            .send()
-            .await
-            .is_ok_and(|r| r.status().is_success())
-        {
-            return true;
+    tokio::time::timeout(timeout, async {
+        loop {
+            if http
+                .get(url)
+                .send()
+                .await
+                .is_ok_and(|r| r.status().is_success())
+            {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    false
+    })
+    .await
+    .unwrap_or(false)
 }
 
 fn saturn_toml(api_port: u16, mock_port: u16) -> String {
@@ -878,11 +898,17 @@ async fn cmd_say(a: &Args, api: &Api) -> Result<()> {
     }
     let timeout = Duration::from_secs(a.num("--timeout", 30u64)?);
     let settle = a.num("--settle", 3u32)?;
-    let quiet = api.wait_quiet(timeout, settle).await?;
-    let agents = api.agents().await?;
+    let (quiet, agents) = api.wait_quiet_with_agents(timeout, settle).await?;
     if !quiet {
-        outln!("TIMEOUT after {}s — canvas still busy:", timeout.as_secs());
+        outln!(
+            "TIMEOUT after {}s — could not confirm quiet:",
+            timeout.as_secs()
+        );
     }
+    let Some(agents) = agents else {
+        outln!("no agent state received");
+        std::process::exit(1);
+    };
     outln!("{}", render::agents(&agents));
     if !quiet {
         std::process::exit(1);
@@ -939,17 +965,32 @@ async fn cmd_watch(a: &Args, api: &Api) -> Result<()> {
         Some(other) => bail!("--until {other:?} is not supported; the only value is `quiet`"),
     };
 
-    let resp = api
-        .http
-        .get(format!("{}/api/v1/events", api.base))
-        .header("Cookie", &api.cookie)
-        .send()
-        .await
-        .context("GET /events")?
-        .error_for_status()
-        .context("SSE stream rejected")?;
-
     let deadline = Instant::now() + timeout;
+    let resp = match tokio::time::timeout_at(
+        deadline.into(),
+        api.http
+            .get(format!("{}/api/v1/events", api.base))
+            .header("Cookie", &api.cookie)
+            .send(),
+    )
+    .await
+    {
+        Ok(resp) => resp.context("GET /events")?,
+        Err(_) => {
+            return saturn_harness::watch::verdict(
+                Stop::Timeout,
+                &Goal {
+                    until_quiet,
+                    max,
+                    shown: 0,
+                    timeout_secs: timeout.as_secs(),
+                },
+            );
+        }
+    }
+    .error_for_status()
+    .context("SSE stream rejected")?;
+
     let mut parser = saturn_harness::sse::Parser::default();
     let mut body = resp.bytes_stream();
     let mut shown = 0usize;

@@ -3,8 +3,8 @@
 ## Scope and capabilities
 
 - `production/configuration` shares the existing App/session/SSE and `UiState.selected_node`. One state owner holds Settings, per-agent drafts and the shared skill editor; handlers bind the rendered target ID.
-- Settings exposes canvas instructions and shared Skills. Loadout supports agent name/model/effort, Scout model/effort, separate agent instructions and skill membership. Other categories and unmapped controls stay hidden; no role or permission is inferred from display name/build mode.
-- Integration summaries are read-only; no integration details or credential bodies are fetched. Shared skill editing saves only the body, preserving supporting files; no agent-local variant or multi-file save is offered.
+- Settings exposes canvas instructions, shared Skills, Models, Connections, Integrations, Files, Agents and personal preferences. Loadout supports agent name/model/effort, Scout model/effort, separate agent instructions, skill membership and integration attach/remove/edit. Unmapped controls stay hidden; no role or permission is inferred from display name/build mode.
+- Integration inventory supports HTTP definition editing and tokenless creation, plus supported schedule/watcher actions. HTTP edits preserve tool identity and immutable auth kind; credential values are never accepted in that editor or fetched for display. Shared skill editing saves only the body, preserving supporting files; no agent-local variant or multi-file save is offered.
 - Skill catalog attachment associations and the full base system prompt are unavailable; absent data is not presented as Unattached or an empty real prompt.
 
 ## Save flow

@@ -1,38 +1,35 @@
 ---
 name: saturn-harness
-description: Run a real Saturn instance end-to-end for free to verify a change actually works — boots the runtime against a scripted fake LLM, so agent turns are deterministic, instant, and cost no provider tokens. Use when you need to see a runtime feature work live (tools, integrations, schedules, callbacks, prompt assembly) rather than only in cargo tests, or to reproduce a bug against a running canvas.
+description: Build and test Saturn’s deterministic mock-provider and HTTP/SSE client helpers without provider spend. Native saturnctl up does not provision the runtime’s required managed isolation; use the packaged VM stack for agent-capable end-to-end verification.
 argument-hint: "[what you want to verify]"
 ---
 
 # Saturn dev harness
 
 `harness/` provides `mockllm`, a TOML-scripted OpenAI-compatible provider, and
-`saturnctl`, which boots the real runtime against it. It covers `main.rs`, the
-dispatcher, HTTP/SSE, MCP supervisor, and scheduler without provider spend.
-Prefer it to the user's dev ports; it uses random ports and a temporary DB.
-Full reference: `harness/README.md`.
+`saturnctl`, an HTTP/SSE client with a native startup helper. That helper does
+not provision managed isolation, so current runtime startup fails closed.
+Do not bypass the guard or treat harness unit tests as full runtime proof.
+Use the packaged VM launcher through `dev.sh` for agent-capable verification;
+see `selfhost/README.md` and `selfhost/ISOLATION.md`.
 
-## Quick start
+## Supported local checks
 
 ```sh
 cargo build --manifest-path harness/Cargo.toml
-H=./harness/target/debug/saturnctl
-$H up --fresh
-$H spawn Scout --role researcher
-$H say Scout "hello"          # waits for canvas quiescence
-$H history Scout
-$H down --purge
+cargo test --manifest-path harness/Cargo.toml
 ```
 
-State defaults to `<repo>/.saturn-harness`. `SATURN_BIN` and
-`SATURN_HARNESS_DIR` override the binary and state directory; `--no-build`
-skips rebuilding Saturn.
+Full CLI reference: `harness/README.md`. State defaults to
+`<repo>/.saturn-harness`. `SATURN_BIN` and `SATURN_HARNESS_DIR` override the
+binary and state directory; `--no-build` skips compilation, not isolation.
+The command reference below does not make native `up` a supported launcher.
 
 ## Commands
 
 | Command | Effect |
 |---|---|
-| `up [--fresh] [--script p] [--port n] [--mock-port n] [--no-build]` | Boot and log in |
+| `up [--fresh] [--script p] [--port n] [--mock-port n] [--no-build]` | Native startup helper; currently unsupported by the runtime isolation contract |
 | `down [--purge]` · `status` | Stop / inspect |
 | `spawn <title> [--role r] [--model m] [--prompt p]` | Create agent |
 | `say <agent> <text> [--priority] [--no-wait] [--timeout s] [--settle n]` | Post, await quiet |

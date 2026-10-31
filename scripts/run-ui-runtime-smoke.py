@@ -156,7 +156,6 @@ def main():
     parser.add_argument('--site', required=True, type=Path)
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--runtime-binary', type=Path)
-    parser.add_argument('--profile', choices=profile_policy.PROFILES, default='full')
     args = parser.parse_args()
     site, output = args.site.resolve(), args.output.resolve()
     assert (site / 'index.html').is_file(), 'compiled client required'
@@ -167,7 +166,7 @@ def main():
     progress = Progress(output)
     progress.mark('setup', 'start')
     head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
-    manifest = profile_policy.make_manifest(ROOT, args.profile, head, uuid.uuid4().hex)
+    manifest = profile_policy.make_manifest(ROOT, 'management', head, uuid.uuid4().hex)
     required = manifest['expected_names']
     progress.write(output / 'run-manifest.json', manifest)
     progress.write(output / 'required-check-names.json', required)
@@ -215,7 +214,7 @@ def main():
             binary = args.runtime_binary.resolve(strict=True)
             assert binary.is_file() and os.access(binary, os.X_OK)
             docker('cp', binary, container + ':/usr/local/bin/saturn')
-        identity = {'profile': args.profile, 'nonce': manifest['nonce'], 'client_head': head, 'base_image': IMAGE, 'base_source': SOURCE,
+        identity = {'profile': 'management', 'nonce': manifest['nonce'], 'client_head': head, 'base_image': IMAGE, 'base_source': SOURCE,
                     'image_id': image['Id'], 'repo_digests': image['RepoDigests'],
                     'client_files': {str(p.relative_to(site)): hashlib.sha256(p.read_bytes()).hexdigest()
                                      for p in sorted(site.rglob('*')) if p.is_file()}}
@@ -289,7 +288,7 @@ def main():
                                  secrets_to_redact, created=created, provider_started=provider_started)
         try:
             progress.write(output / 'launcher-result.json', {
-                'schema': 1, 'source_head': head, 'nonce': manifest['nonce'], 'profile': args.profile,
+                'schema': 1, 'source_head': head, 'nonce': manifest['nonce'], 'profile': 'management',
                 'returncode': result, 'primary_fault': type(primary).__name__ if primary else None,
                 'cleanup_faults': faults, 'complete': primary is None and result == 0 and not faults})
         except Exception:

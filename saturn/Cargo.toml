@@ -88,7 +88,6 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 tokio-tungstenite = "0.28"
 axum-extra = { version = "0.10", features = ["cookie", "cookie-signed"] }
 mime_guess = "2"
-tower-http = { version = "0.6", features = ["cors"] }
 
 # Configuration
 config = "0.14"
