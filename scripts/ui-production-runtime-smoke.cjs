@@ -816,6 +816,9 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
       await check('legacy settings suite completes with restored owned state', async () => {
         await require('./ui-legacy-settings-runtime.cjs').runLegacySettings({context,api,check,until,baseURL:base.href});
       });
+      await check('legacy composer suite completes with owned cleanup', async () => {
+        await require('./ui-legacy-composer-runtime.cjs').runLegacyComposer({context,api,check,until,baseURL:base.href,awaitProcessed});
+      });
     });
     await check('no uncaught browser error', async () => {
       globalErrorBoundaryCount = errors.length;

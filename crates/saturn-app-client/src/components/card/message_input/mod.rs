@@ -29,6 +29,14 @@ use crate::net::{api, ws};
 const TEXTAREA_MIN_HEIGHT: f64 = 48.0;
 const TEXTAREA_MAX_HEIGHT: f64 = 360.0;
 
+fn submit_composer_enter(evt: &KeyboardEvent, mut send: impl FnMut()) {
+    if evt.is_composing() || evt.key() != Key::Enter || evt.modifiers().shift() {
+        return;
+    }
+    evt.prevent_default();
+    send();
+}
+
 /// False for unnamed `local-` drafts, which show "name me first" instead of chat.
 fn composer_enabled(agent_id: &str) -> bool {
     !agent_id.starts_with("local-")
@@ -148,66 +156,6 @@ pub fn MessageInput(agent_id: String) -> Element {
         sending_answer.set(false);
         naming.set(false);
         model_probed.set(false);
-    }
-
-    let handles: Rc<RefCell<Vec<ListenerHandle>>> = use_hook(|| Rc::new(RefCell::new(Vec::new())));
-
-    {
-        let handles = handles.clone();
-        use_effect(move || {
-            handles.borrow_mut().clear();
-            let document = web_sys::window().unwrap().document().unwrap();
-            let container_id = format!("message-input-{}", aid.read());
-
-            if let Some(el) = document.get_element_by_id(&container_id) {
-                let target: &web_sys::EventTarget = el.unchecked_ref();
-                let mut h = handles.borrow_mut();
-
-                h.push(add_listener(target, "paste", move |evt| {
-                    if let Some(clip) = evt.dyn_ref::<web_sys::ClipboardEvent>() {
-                        if let Some(dt) = clip.clipboard_data() {
-                            if let Some(files) = dt.files() {
-                                if files.length() > 0 {
-                                    evt.prevent_default();
-                                    let id = aid.read().clone();
-                                    ingest_files(&files, drafts, &id);
-                                }
-                            }
-                        }
-                    }
-                }));
-
-                h.push(add_listener(target, "dragover", move |evt| {
-                    evt.prevent_default();
-                    is_dragging.set(true);
-                }));
-
-                h.push(add_listener(target, "dragleave", move |_| {
-                    is_dragging.set(false);
-                }));
-
-                h.push(add_listener(target, "drop", move |evt| {
-                    evt.prevent_default();
-                    is_dragging.set(false);
-                    if let Some(drag) = evt.dyn_ref::<web_sys::DragEvent>() {
-                        if let Some(dt) = drag.data_transfer() {
-                            if let Some(files) = dt.files() {
-                                let id = aid.read().clone();
-                                ingest_files(&files, drafts, &id);
-                            }
-                        }
-                    }
-                }));
-            }
-        });
-    }
-
-    {
-        let handles = handles.clone();
-        // No URL revocation here — cached attachments outlive the composer.
-        use_drop(move || {
-            handles.borrow_mut().clear();
-        });
     }
 
     let resize_handles: Rc<RefCell<Vec<ListenerHandle>>> =
@@ -532,6 +480,9 @@ pub fn MessageInput(agent_id: String) -> Element {
     }
     let composer_empty = draft_text.trim().is_empty();
     if should_take_over(active_idx.is_some(), composer_empty, force_open()) {
+        if is_dragging() {
+            is_dragging.set(false);
+        }
         let idx = active_idx.expect("should_take_over implies an active question");
         let q = &pending_for_agent[idx];
         let n = pending_for_agent.len();
@@ -646,6 +597,8 @@ pub fn MessageInput(agent_id: String) -> Element {
     let file_picker_id = format!("file-picker-{}", aid.read());
     let textarea_id = format!("textarea-{}", aid.read());
     let textarea_id_for_keydown = textarea_id.clone();
+    let paste_agent = agent_id.clone();
+    let drop_agent = agent_id.clone();
 
     rsx! {
         if pending_count > 0 {
@@ -681,6 +634,42 @@ pub fn MessageInput(agent_id: String) -> Element {
             id: "{container_id}",
             class: "p-2 border-t border-gray-700 transition-colors",
             class: if is_dragging() { "bg-gold/10 border-gold/60" } else { "" },
+            onpaste: move |evt| {
+                if *aid.peek() != paste_agent {
+                    return;
+                }
+                // Dioxus erases the clipboard event's browser subtype to Event.
+                if let Some(files) = evt
+                    .downcast::<web_sys::Event>()
+                    .and_then(|event| event.dyn_ref::<web_sys::ClipboardEvent>())
+                    .and_then(|clip| clip.clipboard_data())
+                    .and_then(|data| data.files())
+                {
+                    if files.length() > 0 {
+                        evt.prevent_default();
+                        ingest_files(&files, drafts, &paste_agent);
+                    }
+                }
+            },
+            ondragover: move |evt| {
+                evt.prevent_default();
+                is_dragging.set(true);
+            },
+            ondragleave: move |_| is_dragging.set(false),
+            ondrop: move |evt| {
+                if *aid.peek() != drop_agent {
+                    return;
+                }
+                evt.prevent_default();
+                is_dragging.set(false);
+                if let Some(files) = evt
+                    .downcast::<web_sys::DragEvent>()
+                    .and_then(|drag| drag.data_transfer())
+                    .and_then(|data| data.files())
+                {
+                    ingest_files(&files, drafts, &drop_agent);
+                }
+            },
 
             if let Some(ref warning) = media_warning {
                 div {
@@ -759,10 +748,7 @@ pub fn MessageInput(agent_id: String) -> Element {
                                 modifiers.alt(),
                             );
                         }
-                        if evt.key() == Key::Enter && !evt.modifiers().shift() {
-                            evt.prevent_default();
-                            do_send();
-                        }
+                        submit_composer_enter(&evt, do_send);
                     },
                 }
                 // Manual resize grip — top-right corner. Drag up to grow.
@@ -938,6 +924,196 @@ fn focus_draft_name(input_id: String) {
 mod tests {
     use super::*;
     use crate::models::AgentNode;
+    use dioxus::dioxus_core::{ElementId, Mutation, Mutations};
+    use dioxus::html::{Code, HasKeyboardData, KeyboardData, Location, Modifiers};
+
+    struct EnterKey {
+        shift: bool,
+        composing: bool,
+    }
+
+    impl ModifiersInteraction for EnterKey {
+        fn modifiers(&self) -> Modifiers {
+            if self.shift {
+                Modifiers::SHIFT
+            } else {
+                Modifiers::empty()
+            }
+        }
+    }
+
+    impl HasKeyboardData for EnterKey {
+        fn key(&self) -> Key {
+            Key::Enter
+        }
+        fn code(&self) -> Code {
+            Code::Enter
+        }
+        fn location(&self) -> Location {
+            Location::Standard
+        }
+        fn is_auto_repeating(&self) -> bool {
+            false
+        }
+        fn is_composing(&self) -> bool {
+            self.composing
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    fn enter(shift: bool, composing: bool) -> KeyboardEvent {
+        Event::new(
+            Rc::new(KeyboardData::new(EnterKey { shift, composing })),
+            true,
+        )
+    }
+
+    #[test]
+    fn composing_enter_keeps_confirmation_native_and_only_plain_enter_sends() {
+        let mut draft = "日本語".to_string();
+        let mut sent = Vec::new();
+        for (shift, composing) in [(false, true), (true, true), (true, false)] {
+            let event = enter(shift, composing);
+            submit_composer_enter(&event, || sent.push(std::mem::take(&mut draft)));
+            assert!(event.default_action_enabled());
+            assert_eq!(draft, "日本語");
+            assert!(sent.is_empty());
+        }
+        let event = enter(false, false);
+        submit_composer_enter(&event, || sent.push(std::mem::take(&mut draft)));
+        assert!(!event.default_action_enabled());
+        assert_eq!(sent, ["日本語"]);
+        assert!(draft.is_empty());
+    }
+
+    #[derive(Clone, Copy)]
+    struct ComposerControls {
+        agent: Signal<String>,
+        visible: Signal<bool>,
+        drafts: Signal<DraftsState>,
+        questions: Signal<AskUserState>,
+    }
+
+    fn composer_fixture(output: Rc<RefCell<Option<ComposerControls>>>) -> Element {
+        let agent = use_signal(|| "a".to_string());
+        let visible = use_signal(|| true);
+        let drafts = use_context_provider(|| Signal::new(DraftsState::default()));
+        let questions = use_context_provider(|| Signal::new(AskUserState::default()));
+        use_context_provider(|| Signal::new(None::<web_sys::WebSocket>));
+        use_context_provider(|| Signal::new(GraphState::default()));
+        use_context_provider(|| Signal::new(UiState::default()));
+        use_context_provider(|| Signal::new(crate::models::NodePositions::default()));
+        use_context_provider(|| Signal::new(PendingSendsState::default()));
+        use_context_provider(|| Signal::new(ToastState::default()));
+        use_context_provider(|| Signal::new(TierModelsState::default()));
+        use_context_provider(|| Signal::new(ModelsState::default()));
+        use_context_provider(|| {
+            Signal::new(CurrentUserState {
+                user: Some(crate::models::User {
+                    id: "alice".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        });
+        *output.borrow_mut() = Some(ComposerControls {
+            agent,
+            visible,
+            drafts,
+            questions,
+        });
+        rsx! {
+            if visible() {
+                MessageInput { agent_id: agent() }
+            }
+        }
+    }
+
+    fn render_composer(dom: &mut VirtualDom) -> Mutations {
+        // Keep browser-only effects queued; this fixture exercises VDOM ownership.
+        dom.mark_dirty(ScopeId::ROOT);
+        dom.render_immediate_to_vec()
+    }
+
+    fn editor_listeners(mutations: &Mutations) -> ElementId {
+        let mut target = None;
+        for event in ["paste", "dragover", "dragleave", "drop"] {
+            let ids: Vec<_> = mutations
+                .edits
+                .iter()
+                .filter_map(|edit| match edit {
+                    Mutation::NewEventListener { name, id } if name == event => Some(*id),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(ids.len(), 1, "{event}: {mutations:?}");
+            assert_eq!(*target.get_or_insert(ids[0]), ids[0]);
+        }
+        target.unwrap()
+    }
+
+    fn assert_editor_absent(dom: &VirtualDom, detached: ElementId) {
+        assert!(!dioxus_ssr::render(dom).contains("message-input-"));
+        for name in ["paste", "dragover", "dragleave", "drop"] {
+            let event = Event::new(Rc::new(()), true);
+            dom.runtime()
+                .handle_event(name, event.clone().into_any(), detached);
+            assert!(event.default_action_enabled());
+        }
+    }
+
+    #[test]
+    fn editor_listeners_follow_takeover_defer_reopen_and_panel_remount() {
+        let output = Rc::new(RefCell::new(None));
+        let mut dom = VirtualDom::new_with_props(composer_fixture, output.clone());
+        let initial = dom.rebuild_to_vec();
+        let mut controls = output.borrow().unwrap();
+        let mut detached = editor_listeners(&initial);
+        for _ in 0..3 {
+            dom.in_runtime(|| {
+                let mut questions = controls.questions.write();
+                questions.pending = vec![q("c1")];
+                questions.deferred.clear();
+            });
+            render_composer(&mut dom);
+            assert_editor_absent(&dom, detached);
+
+            dom.in_runtime(|| {
+                controls.questions.write().deferred.insert("c1".into());
+            });
+            detached = editor_listeners(&render_composer(&mut dom));
+            assert!(dioxus_ssr::render(&dom).contains("message-input-a"));
+            let unchanged = render_composer(&mut dom);
+            assert!(!unchanged.edits.iter().any(|edit| matches!(
+                edit,
+                Mutation::NewEventListener { name, .. }
+                    if ["paste", "dragover", "dragleave", "drop"].contains(&name.as_str())
+            )));
+        }
+        dom.in_runtime(|| controls.visible.set(false));
+        render_composer(&mut dom);
+        assert_editor_absent(&dom, detached);
+        dom.in_runtime(|| controls.visible.set(true));
+        editor_listeners(&render_composer(&mut dom));
+        assert!(dioxus_ssr::render(&dom).contains("message-input-a"));
+
+        dom.in_runtime(|| {
+            controls
+                .drafts
+                .write()
+                .set_chat_text("a", "saved draft".into());
+            controls.agent.set("b".into());
+        });
+        render_composer(&mut dom);
+        assert!(dioxus_ssr::render(&dom).contains("message-input-b"));
+        dom.in_runtime(|| controls.agent.set("a".into()));
+        render_composer(&mut dom);
+        let html = dioxus_ssr::render(&dom);
+        assert!(html.contains("message-input-a"));
+        assert!(html.contains("saved draft"));
+    }
 
     #[test]
     fn ctrl_left_steps_before_shift_enter_newline_for_native_word_navigation() {

@@ -39,7 +39,45 @@ pub fn status(status: &RuntimeStatus) -> AgentStatus {
         RuntimeStatus::Terminated => AgentStatus::Idle,
     }
 }
-fn sorted(nodes: &mut [&AgentNode]) {
+#[derive(Clone, PartialEq)]
+pub(super) struct NavigationNode {
+    id: String,
+    title: String,
+    role: Option<String>,
+    status: RuntimeStatus,
+    parent_id: Option<String>,
+    ephemeral_parent_id: Option<String>,
+    avatar_path: Option<String>,
+}
+
+pub(super) fn nodes(graph: &GraphState) -> HashMap<String, NavigationNode> {
+    graph
+        .nodes
+        .iter()
+        .filter(|(_, node)| visible(node))
+        .map(|(id, node)| {
+            (
+                id.clone(),
+                NavigationNode {
+                    id: node.id.clone(),
+                    title: node.title.clone(),
+                    role: node.role.clone(),
+                    status: node.status.clone(),
+                    parent_id: node.parent_id.clone(),
+                    ephemeral_parent_id: node.ephemeral_parent_id.clone(),
+                    avatar_path: node.avatar_path.clone(),
+                },
+            )
+        })
+        .collect()
+}
+
+#[cfg(test)]
+pub fn rows(graph: &GraphState, favorites: &HashSet<String>, connected: bool) -> Vec<AgentRow> {
+    rows_from_nodes(&nodes(graph), favorites, connected)
+}
+
+fn sorted(nodes: &mut [&NavigationNode]) {
     nodes.sort_by(|a, b| {
         a.title
             .to_lowercase()
@@ -47,14 +85,16 @@ fn sorted(nodes: &mut [&AgentNode]) {
             .then_with(|| a.id.cmp(&b.id))
     });
 }
-pub fn rows(graph: &GraphState, favorites: &HashSet<String>, connected: bool) -> Vec<AgentRow> {
-    let nodes: HashMap<_, _> = graph
-        .nodes
+pub(super) fn rows_from_nodes(
+    values: &HashMap<String, NavigationNode>,
+    favorites: &HashSet<String>,
+    connected: bool,
+) -> Vec<AgentRow> {
+    let nodes: HashMap<_, _> = values
         .iter()
-        .filter(|(_, n)| visible(n))
-        .map(|(id, n)| (id.as_str(), n))
+        .map(|(id, node)| (id.as_str(), node))
         .collect();
-    let mut children: HashMap<&str, Vec<&AgentNode>> = HashMap::new();
+    let mut children: HashMap<&str, Vec<&NavigationNode>> = HashMap::new();
     let mut roots = Vec::new();
     for node in nodes.values() {
         let parent = node
@@ -74,9 +114,9 @@ pub fn rows(graph: &GraphState, favorites: &HashSet<String>, connected: bool) ->
     let mut result = Vec::new();
     let mut visited = HashSet::new();
     fn walk(
-        node: &AgentNode,
+        node: &NavigationNode,
         depth: u8,
-        children: &HashMap<&str, Vec<&AgentNode>>,
+        children: &HashMap<&str, Vec<&NavigationNode>>,
         seen: &mut HashSet<String>,
         result: &mut Vec<AgentRow>,
         favorites: &HashSet<String>,

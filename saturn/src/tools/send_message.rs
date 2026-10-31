@@ -249,7 +249,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         .await
         .map(|(callback, message)| (Some(callback), message))
     } else {
-        db::create_message(
+        db::create_message_if_recipient_active(
             ctx.pool,
             &sender,
             &to_id,
@@ -261,6 +261,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             attachments_opt.as_deref(),
         )
         .await
+        .and_then(|message| message.ok_or(sqlx::Error::RowNotFound))
         .map(|message| (None, message))
     };
 
@@ -297,6 +298,9 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             }
             ToolResult::Success(response)
         }
+        Err(sqlx::Error::RowNotFound) => ToolResult::Error(
+            "Sender or recipient is no longer active; no message or callback was queued.".into(),
+        ),
         Err(e) => ToolResult::Error(format!("DB error: {}", e)),
     }
 }

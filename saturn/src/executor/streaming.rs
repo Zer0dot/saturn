@@ -429,16 +429,17 @@ impl ExecutorContext {
                 ),
             )))
             .with_tools(tools_def.clone());
-            context::ingress::check_request(&chat_req.messages, &tools_def, self.input_budget())?;
+            let accounting = context::ingress::check_request_accounting(
+                &chat_req.messages,
+                &tools_def,
+                self.input_budget(),
+            )?;
             info!(
                 agent_id = %agent.id,
-                assembled_request_tokens = context::count_history_tokens(&chat_req.messages) + tools_def_tokens,
-                history_and_system_tokens = context::count_history_tokens(&chat_req.messages),
-                tool_schema_tokens = tools_def_tokens,
-                native_tool_tokens = chat_req.messages.iter()
-                    .filter(|m| m.content.parts().iter().any(|p| matches!(p, ContentPart::ToolCall(_) | ContentPart::ToolResponse(_))))
-                    .map(|m| context::count_history_tokens(std::slice::from_ref(m)))
-                    .sum::<usize>(),
+                assembled_request_tokens = accounting.total_tokens(),
+                history_and_system_tokens = accounting.history_tokens,
+                tool_schema_tokens = accounting.tool_schema_tokens,
+                native_tool_tokens = accounting.native_tool_tokens,
                 tail_budget_tokens = self.context_config.compact_tail_tokens,
                 threshold = self.context_config.compact_threshold,
                 "Provider request token accounting"

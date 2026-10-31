@@ -66,23 +66,38 @@ pub fn count_tokens(text: &str) -> usize {
 fn message_to_text(msg: &ChatMessage) -> String {
     use genai::chat::ContentPart;
 
-    msg.content
+    use std::borrow::Cow;
+    let mut text = String::new();
+    for (index, part) in msg
+        .content
         .parts()
         .iter()
         .filter_map(|part| match part {
-            ContentPart::Text(t) | ContentPart::ReasoningContent(t) => Some(t.clone()),
-            ContentPart::ToolCall(tc) => {
-                Some(format!("tool_call: {} {}", tc.fn_name, tc.fn_arguments))
+            ContentPart::Text(t) | ContentPart::ReasoningContent(t) => {
+                Some(Cow::Borrowed(t.as_str()))
             }
-            ContentPart::ToolResponse(tr) => Some(format!("tool_response: {}", tr.content)),
-            ContentPart::Binary(binary) => {
-                let name = binary.name.as_deref().unwrap_or("unnamed");
-                Some(format!("[File: {} ({})]", name, binary.content_type))
+            ContentPart::ToolCall(tc) => Some(Cow::Owned(format!(
+                "tool_call: {} {}",
+                tc.fn_name, tc.fn_arguments
+            ))),
+            ContentPart::ToolResponse(tr) => {
+                Some(Cow::Owned(format!("tool_response: {}", tr.content)))
             }
+            ContentPart::Binary(binary) => Some(Cow::Owned(format!(
+                "[File: {} ({})]",
+                binary.name.as_deref().unwrap_or("unnamed"),
+                binary.content_type
+            ))),
             _ => None,
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .enumerate()
+    {
+        if index > 0 {
+            text.push('\n');
+        }
+        text.push_str(&part);
+    }
+    text
 }
 
 /// Opaque protocol state counts toward context but never enters summary text.
@@ -102,10 +117,50 @@ fn opaque_tokens(msg: &ChatMessage) -> usize {
 
 /// Count total tokens across a slice of ChatMessages.
 pub fn count_history_tokens(messages: &[ChatMessage]) -> usize {
-    messages
-        .iter()
-        .map(|m| count_tokens(&message_to_text(m)) + opaque_tokens(m))
-        .sum()
+    messages.iter().map(message_tokens).sum()
+}
+
+fn message_tokens(message: &ChatMessage) -> usize {
+    count_tokens(&message_to_text(message)) + opaque_tokens(message)
+}
+
+/// One pass over the immutable final provider request. Native tool messages
+/// are a subset of history, not an additional budget charge.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RequestAccounting {
+    pub history_tokens: usize,
+    pub tool_schema_tokens: usize,
+    pub native_tool_tokens: usize,
+}
+
+impl RequestAccounting {
+    pub fn total_tokens(&self) -> usize {
+        self.history_tokens + self.tool_schema_tokens
+    }
+}
+
+pub(crate) fn request_accounting(
+    messages: &[ChatMessage],
+    tools: &[genai::chat::Tool],
+) -> RequestAccounting {
+    let mut accounting = RequestAccounting {
+        history_tokens: 0,
+        tool_schema_tokens: count_tools_def_tokens(tools),
+        native_tool_tokens: 0,
+    };
+    for message in messages {
+        let tokens = message_tokens(message);
+        accounting.history_tokens += tokens;
+        if message.content.parts().iter().any(|part| {
+            matches!(
+                part,
+                genai::chat::ContentPart::ToolCall(_) | genai::chat::ContentPart::ToolResponse(_)
+            )
+        }) {
+            accounting.native_tool_tokens += tokens;
+        }
+    }
+    accounting
 }
 
 /// Tokens contributed by tool definitions (name+description+JSON schema).
@@ -770,6 +825,56 @@ impl<E: Into<CompactionError>> From<crate::executor::llm_retry::RetryError<E>> f
 mod tests {
     use super::*;
     use genai::chat::{ContentPart, MessageContent};
+
+    #[test]
+    fn borrowed_render_and_single_pass_accounting_preserve_all_part_weights() {
+        use genai::chat::{ToolCall, ToolResponse};
+        let native = ChatMessage::assistant(MessageContent::from_parts(vec![
+            ContentPart::Text("".into()),
+            ContentPart::ReasoningContent("世界\nreasoning".into()),
+            ContentPart::ThoughtSignature("opaque-signature".into()),
+            ContentPart::from_custom(serde_json::json!({"type":"opaque", "data":"secret"}), None),
+            ContentPart::ToolCall(ToolCall {
+                call_id: "call".into(),
+                fn_name: "lookup".into(),
+                fn_arguments: serde_json::json!({"q":"é"}),
+                thought_signatures: None,
+            }),
+            ContentPart::Binary(genai::chat::Binary::from_base64(
+                "image/png",
+                "iVBORw0KGgo=",
+                Some("é.png".into()),
+            )),
+        ]));
+        let response = ChatMessage::tool(vec![ToolResponse::new("call", "done")]);
+        assert_eq!(
+            message_to_text(&native),
+            "\n世界\nreasoning\ntool_call: lookup {\"q\":\"é\"}\n[File: é.png (image/png)]"
+        );
+        let messages = vec![
+            ChatMessage::system("policy"),
+            native.clone(),
+            response.clone(),
+            ChatMessage::user("next"),
+        ];
+        let tools = vec![genai::chat::Tool::new("lookup")
+            .with_description("a schema")
+            .with_schema(serde_json::json!({"type":"object"}))];
+        let accounting = request_accounting(&messages, &tools);
+        assert_eq!(accounting.history_tokens, count_history_tokens(&messages));
+        assert_eq!(
+            accounting.tool_schema_tokens,
+            count_tools_def_tokens(&tools)
+        );
+        assert_eq!(
+            accounting.native_tool_tokens,
+            count_history_tokens(&[native, response])
+        );
+        assert_eq!(
+            accounting.total_tokens(),
+            count_history_tokens(&messages) + count_tools_def_tokens(&tools)
+        );
+    }
 
     fn msg_with_signature(sig: &str) -> ChatMessage {
         ChatMessage::assistant(MessageContent::from_parts(vec![

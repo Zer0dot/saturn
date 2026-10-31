@@ -144,10 +144,10 @@ class ManifestTest(unittest.TestCase):
     def test_real_source_registry_retains_full_and_whole_management_boundaries(self):
         full = policy.make_manifest(ROOT, 'full', HEAD, NONCE)
         focused = policy.make_manifest(ROOT, 'management', HEAD, NONCE)
-        self.assertEqual(len(full['expected_names']), 164)
+        self.assertEqual(len(full['expected_names']), 167)
         self.assertEqual(full['not_selected'], [])
         self.assertEqual(len(focused['expected_names']), 41)
-        self.assertEqual(len(focused['not_selected']), 123)
+        self.assertEqual(len(focused['not_selected']), 126)
         children, _ = policy.inventory(ROOT, entries=policy.MANAGEMENT_ENTRIES)
         self.assertEqual(set(focused['expected_names']), set(children) | set(policy.ROOT_NAMES))
         self.assertEqual(set(focused['expected_names']) | set(focused['not_selected']), set(full['expected_names']))
@@ -180,7 +180,7 @@ class ManifestTest(unittest.TestCase):
         result.update(complete=True, failures=[], errors=[], checks=[
             {'name':name, 'passed':True} for name in manifest['expected_names']])
         summary = policy.validate_results(manifest, result)
-        self.assertEqual((summary['executed'], summary['passed'], summary['not_selected']), (164,164,[]))
+        self.assertEqual((summary['executed'], summary['passed'], summary['not_selected']), (167,167,[]))
         for child in children:
             for fault in ('missing', 'failed'):
                 with self.subTest(child=child, fault=fault):
@@ -235,7 +235,10 @@ class ManifestTest(unittest.TestCase):
     def test_stale_158_full_inventory_with_its_matching_ledger_is_rejected(self):
         manifest = policy.make_manifest(ROOT, 'full', HEAD, NONCE)
         children, _ = policy.inventory(ROOT, entries=('ui-legacy-settings-runtime.cjs',))
-        excluded = set(children) | {'legacy settings suite completes with restored owned state'}
+        composer, _ = policy.inventory(ROOT, entries=('ui-legacy-composer-runtime.cjs',))
+        excluded = set(children) | set(composer) | {
+            'legacy settings suite completes with restored owned state',
+            'legacy composer suite completes with owned cleanup'}
         manifest['expected_names'] = [name for name in manifest['expected_names'] if name not in excluded]
         manifest['full_count'] = 158
         self.assertEqual(len(manifest['expected_names']), 158)
@@ -247,7 +250,7 @@ class ManifestTest(unittest.TestCase):
 
     def test_native_manifest_types_reject_booleans_floats_and_non_dicts(self):
         manifest, result = self.fixture()
-        for field, value in (('schema', True), ('schema', 1.0), ('full_count', True), ('full_count', 164.0)):
+        for field, value in (('schema', True), ('schema', 1.0), ('full_count', True), ('full_count', 167.0)):
             with self.subTest(field=field, value=value):
                 changed = copy.deepcopy(manifest)
                 changed[field] = value
@@ -288,7 +291,7 @@ for name,action in (
     def test_actual_outcomes_not_wrapper_or_full_registry_padding(self):
         manifest, result = self.fixture()
         summary = policy.validate_results(manifest, result)
-        self.assertEqual((summary['executed'], summary['passed'], len(summary['not_selected'])), (41,41,123))
+        self.assertEqual((summary['executed'], summary['passed'], len(summary['not_selected'])), (41,41,126))
         mutations = {
             'missing':lambda value:value['checks'].pop(),
             'duplicate':lambda value:value['checks'].append(value['checks'][0]),
@@ -358,13 +361,13 @@ class CompletedFullTest(unittest.TestCase):
                 receipts,invoke,_,_,_=self.fixture(Path(directory),red)
                 result=invoke()
                 self.assertTrue(result['execution_complete'])
-                self.assertEqual((result['executed'],result['passed'],result['failed']),(164,162 if red else 164,2 if red else 0))
+                self.assertEqual((result['executed'],result['passed'],result['failed']),(167,165 if red else 167,2 if red else 0))
                 self.assertEqual(result['verdict'],'FAILED' if red else 'PASSED')
                 if red:
                     with self.assertRaises(AssertionError):policy.validate_results(receipts['run-manifest.json'],receipts['check-results.json'])
 
     def test_completed_manifest_rejects_coherent_boolean_schema_and_float_count(self):
-        for field, value in (('schema', True), ('full_count', 164.0)):
+        for field, value in (('schema', True), ('full_count', 167.0)):
             with self.subTest(field=field), tempfile.TemporaryDirectory() as directory:
                 receipts, invoke, _, _, _ = self.fixture(Path(directory))
                 receipts['run-manifest.json'][field] = value

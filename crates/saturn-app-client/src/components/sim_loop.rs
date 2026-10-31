@@ -12,7 +12,7 @@ type RafCallback = Rc<RefCell<Option<Closure<dyn FnMut()>>>>;
 
 /// Invisible component driving the force simulation via requestAnimationFrame.
 #[component]
-pub fn SimLoop() -> Element {
+pub fn SimLoop(graph_mounted: ReadSignal<bool>) -> Element {
     let graph = use_context::<Signal<GraphState>>();
     let asked_edges = use_context::<Signal<AskedEdgesState>>();
     let mut positions = use_context::<Signal<NodePositions>>();
@@ -69,7 +69,7 @@ pub fn SimLoop() -> Element {
                     let s = sim_state.read();
                     (s.running, !s.ephemeral_ids.is_empty())
                 };
-                if !is_running && !has_particles && !has_ephemerals {
+                if !graph_frame_active(graph_mounted(), is_running, has_particles, has_ephemerals) {
                     schedule_next_frame(&cb_clone, &raf_id_clone);
                     return;
                 }
@@ -201,6 +201,10 @@ fn should_tick_forces(running: bool, authoritative: bool) -> bool {
     running && authoritative
 }
 
+fn graph_frame_active(mounted: bool, running: bool, particles: bool, ephemerals: bool) -> bool {
+    mounted && (running || particles || ephemerals)
+}
+
 fn schedule_next_frame(cb: &RafCallback, raf_id: &Rc<Cell<i32>>) {
     if let Some(window) = web_sys::window() {
         let cb_ref = cb.borrow();
@@ -259,6 +263,48 @@ mod tests {
             position
         });
         assert_eq!(position, Some((12.0, 34.0)));
+    }
+
+    #[test]
+    fn unmounted_graph_never_runs_frame_work_and_legacy_wakes() {
+        let mut graph_frames = 0;
+        for running in [false, true] {
+            for particles in [false, true] {
+                for ephemerals in [false, true] {
+                    if graph_frame_active(false, running, particles, ephemerals) {
+                        graph_frames += 1;
+                    }
+                    assert_eq!(
+                        graph_frame_active(true, running, particles, ephemerals),
+                        running || particles || ephemerals,
+                    );
+                }
+            }
+        }
+        assert_eq!(graph_frames, 0);
+    }
+
+    #[test]
+    fn particle_expiry_does_not_depend_on_a_mounted_graph() {
+        let mut particles = ParticleState::default();
+        particles.particles.push(crate::models::ActiveParticle {
+            key: 1,
+            from_id: "a".into(),
+            to_id: "b".into(),
+            from_x: 0.0,
+            from_y: 0.0,
+            color: "gold".into(),
+            spawn_at: 0.0,
+        });
+        assert!(particles.front_expired(MSG_LIFETIME_MS));
+        particles.sweep_expired(MSG_LIFETIME_MS);
+        assert!(particles.is_empty());
+        assert!(!graph_frame_active(
+            false,
+            true,
+            !particles.is_empty(),
+            true
+        ));
     }
 
     #[test]

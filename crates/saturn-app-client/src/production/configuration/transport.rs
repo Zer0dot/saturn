@@ -8,18 +8,35 @@ use super::{
     lifecycle::{Override, Target, Ticket},
 };
 use crate::{
-    models::{AgentStatus, CurrentUserState, GraphState, UiState},
+    models::{AgentNode, AgentStatus, CurrentUserState, GraphState, UiState},
     net::api,
 };
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct Context {
     pub state: Signal<ConfigurationState>,
+    pub agent_reads: Signal<std::collections::HashMap<String, Ticket>>,
     pub graph: Signal<GraphState>,
     pub user: Signal<CurrentUserState>,
     pub ui: Signal<UiState>,
     pub sections: Signal<super::sections::SectionCoordinator>,
     pub on_navigate: EventHandler<saturn_app_client::surfaces::shell::ShellIntent>,
+}
+
+struct AgentRead {
+    reads: Signal<std::collections::HashMap<String, Ticket>>,
+    id: String,
+    ticket: Ticket,
+}
+
+impl Drop for AgentRead {
+    fn drop(&mut self) {
+        if let Ok(mut reads) = self.reads.try_write() {
+            if reads.get(&self.id) == Some(&self.ticket) {
+                reads.remove(&self.id);
+            }
+        }
+    }
 }
 
 impl Context {
@@ -326,27 +343,36 @@ impl Context {
         }
     }
 
-    pub fn load_agent(mut self, id: String, refresh: bool) {
+    pub fn load_agent(self, id: String, refresh: bool) {
+        self.try_load_agent(id, refresh);
+    }
+
+    fn begin_agent_read(
+        mut self,
+        id: String,
+        refresh: bool,
+    ) -> Option<(AgentNode, Ticket, AgentRead)> {
         if !self.session_ready() {
-            return;
+            return None;
         }
-        let Some(node) = self.graph.peek().nodes.get(&id).cloned() else {
-            return;
-        };
+        let node = self.graph.peek().nodes.get(&id).cloned()?;
         if id.starts_with("local-") {
-            return;
+            return None;
+        }
+        if self.agent_reads.peek().contains_key(&id) {
+            return None;
         }
         {
             let state = self.state.peek();
             if state.user.is_none() || state.life.busy(&Target::Agent(id.clone())) {
-                return;
+                return None;
             }
             if state
                 .agents
                 .get(&id)
                 .is_some_and(|draft| !refresh || draft.loading)
             {
-                return;
+                return None;
             }
         }
         let ticket = {
@@ -359,7 +385,21 @@ impl Context {
             draft.skills_ready = false;
             state.life.begin_read(Target::Agent(id.clone()))
         };
+        self.agent_reads.write().insert(id.clone(), ticket.clone());
+        let read = AgentRead {
+            reads: self.agent_reads,
+            id: id.clone(),
+            ticket: ticket.clone(),
+        };
+        Some((node, ticket, read))
+    }
+
+    pub(super) fn try_load_agent(mut self, id: String, refresh: bool) -> bool {
+        let Some((node, ticket, read)) = self.begin_agent_read(id.clone(), refresh) else {
+            return false;
+        };
         spawn(async move {
+            let _read = read;
             if !self.valid(&ticket, false) {
                 return;
             }
@@ -428,6 +468,7 @@ impl Context {
             }
             state.sync_dirty();
         });
+        true
     }
 
     pub fn load_settings(mut self) {
@@ -913,6 +954,67 @@ mod navigation_tests {
     use crate::models::User;
     use saturn_app_client::surfaces::shell::ShellIntent;
     #[test]
+    fn hydrated_refreshes_coalesce_and_replay_the_last_invalidation() {
+        fn root() -> Element {
+            let node = AgentNode::new("a".into(), "A".into(), None, None, None);
+            let state = use_signal(|| {
+                let mut state = ConfigurationState {
+                    user: Some("u".into()),
+                    ..Default::default()
+                };
+                let mut draft = AgentDraft::new(&node);
+                draft.loading = false;
+                draft.hydrated = true;
+                state.agents.insert("a".into(), draft);
+                state
+            });
+            let context = Context {
+                state,
+                agent_reads: use_signal(Default::default),
+                sections: use_signal(SectionCoordinator::default),
+                graph: use_signal(|| GraphState {
+                    nodes: [("a".into(), node)].into(),
+                    ..Default::default()
+                }),
+                user: use_signal(|| CurrentUserState {
+                    user: Some(User {
+                        id: "u".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ui: use_signal(UiState::default),
+                on_navigate: EventHandler::new(|_| {}),
+            };
+            let (_, _, held) = context.begin_agent_read("a".into(), true).unwrap();
+            assert!(!state.peek().agents["a"].loading);
+            assert!(context.begin_agent_read("a".into(), true).is_none());
+            let seen = (1, 0, 0);
+            for revision in [(2, 0, 0), (3, 1, 0)] {
+                assert!(!super::super::lifecycle::needs_agent_refresh(
+                    revision,
+                    Some(&seen),
+                    false,
+                    context.agent_reads.peek().contains_key("a"),
+                ));
+            }
+            drop(held);
+            assert!(super::super::lifecycle::needs_agent_refresh(
+                (3, 1, 0),
+                Some(&seen),
+                false,
+                context.agent_reads.peek().contains_key("a"),
+            ));
+            let (_, _, replay) = context.begin_agent_read("a".into(), true).unwrap();
+            assert!(context.begin_agent_read("a".into(), true).is_none());
+            drop(replay);
+            assert!(context.agent_reads.peek().is_empty());
+            rsx! {}
+        }
+        VirtualDom::new(root).rebuild_in_place();
+    }
+
+    #[test]
     fn external_navigation_keeps_one_intent_rechecks_live_guards_and_resumes_once() {
         fn root() -> Element {
             let mut dirty = use_signal(|| true);
@@ -941,6 +1043,7 @@ mod navigation_tests {
             });
             let mut context = Context {
                 state,
+                agent_reads: use_signal(Default::default),
                 sections,
                 graph: use_signal(GraphState::default),
                 user: use_signal(|| CurrentUserState {
@@ -996,6 +1099,7 @@ mod navigation_tests {
             let mut resumes = use_signal(Vec::<ShellIntent>::new);
             let context = Context {
                 state,
+                agent_reads: use_signal(Default::default),
                 sections: use_signal(|| SectionCoordinator {
                     readers: vec![Callback::new(move |_| {
                         vec![SectionTarget {
@@ -1063,6 +1167,7 @@ mod navigation_tests {
             let mut state = use_signal(ConfigurationState::default);
             let context = Context {
                 state,
+                agent_reads: use_signal(Default::default),
                 sections: use_signal(SectionCoordinator::default),
                 graph: use_signal(GraphState::default),
                 user: use_signal(CurrentUserState::default),
@@ -1105,6 +1210,7 @@ mod navigation_tests {
             let mut dirty = use_signal(|| true);
             let context = Context {
                 state,
+                agent_reads: use_signal(Default::default),
                 sections: use_signal(|| SectionCoordinator {
                     readers: vec![Callback::new(move |_| {
                         vec![SectionTarget {

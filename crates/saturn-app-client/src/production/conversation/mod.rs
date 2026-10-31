@@ -428,11 +428,8 @@ pub(super) fn use_conversation(
         priority: draft.is_priority,
         readonly,
     };
-    let ask_entries = selected
-        .as_ref()
-        .map(|id| asks.entries(id))
-        .unwrap_or_default();
-    let mut conversation = history::display(&history, streaming, visible_stream(), ask_entries);
+    let conversation_display = history::use_display(history.clone(), asks, visible_stream);
+    let mut conversation = conversation_display();
     conversation.working = agent_working;
     if let Some(id) = &selected {
         conversation.entries.extend(answers.entries(id));

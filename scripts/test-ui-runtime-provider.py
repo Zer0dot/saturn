@@ -60,6 +60,49 @@ class ToolWireTest(unittest.TestCase):
             else:
                 self.assertEqual(message['content'], 'Runtime reply retained for: ' + expected)
 
+    def test_legacy_composition_requires_lifecycle_marker_and_preserves_newline_on_wire(self):
+        import io
+        import json
+        import tempfile
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        header = ('[2026-01-01 01:02:03]\nFrom: UI fixture (human user)\n'
+                  'Type: Standard\n*** PRIORITY MESSAGE ***\n\n')
+        marker = 'UI lifecycle Synthetic composition fixture'
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / 'requests.jsonl'
+            for content, status in [(marker + '\nx', 200), ('Synthetic composition fixture\nx', 400)]:
+                with self.subTest(content=content):
+                    request = {'model': 'mock', 'stream': True,
+                               'messages': [{'role': 'user', 'content': header + content}]}
+                    raw = json.dumps(request).encode()
+                    handler = provider.Provider.__new__(provider.Provider)
+                    handler.path = '/v1/chat/completions'
+                    handler.headers = {'Content-Length': str(len(raw))}
+                    handler.rfile, handler.wfile = io.BytesIO(raw), io.BytesIO()
+                    handler.server = SimpleNamespace(request_log=str(log))
+                    statuses = []
+                    handler.send_response = statuses.append
+                    handler.send_header = lambda *args: None
+                    handler.end_headers = lambda: None
+                    handler.send_error = lambda code, message: statuses.append(code)
+                    with patch.object(provider.time, 'sleep', return_value=None):
+                        handler.do_POST()
+                    self.assertEqual(statuses, [status])
+                    output = handler.wfile.getvalue().decode()
+                    if status == 200:
+                        frames = [json.loads(line.removeprefix('data: ')) for line in output.splitlines()
+                                  if line.startswith('data: ') and line != 'data: [DONE]']
+                        text = ''.join(frame['choices'][0]['delta'].get('content', '') for frame in frames)
+                        self.assertEqual(text.strip(), 'Runtime reply retained for: ' + marker)
+                        self.assertEqual(frames[-1]['choices'][0]['finish_reason'], 'stop')
+                        self.assertTrue(output.rstrip().endswith('data: [DONE]'))
+                    else:
+                        self.assertEqual(output, '')
+                    self.assertEqual([json.loads(line) for line in log.read_text().splitlines()],
+                                     [{'marker': marker, 'request': {'model': 'mock', 'stream': True,
+                                       'messages': [{'role': 'user', 'content': header + marker + '\nx'}]}}])
+
     def test_admission_receipts_are_written_only_for_scoped_handoff_inputs_after_headers(self):
         import io
         import json

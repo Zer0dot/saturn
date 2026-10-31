@@ -330,10 +330,13 @@ pub(super) fn use_navigation(needs_you: Vec<NeedsYouRow>) -> NavigationAdapter {
         }
     });
 
+    let connected = use_memo(move || connection.read().sse_connected);
+    let row_inputs = use_row_inputs(graph, requests, connected);
+    let agents = use_memo(move || row_inputs.read().rows());
     let graph_snapshot = graph.read();
     let local = requests.read();
-    let connected = connection.read().sse_connected;
-    let agents = projection::rows(&graph_snapshot, &local.favorites, connected);
+    let connected = connected();
+    let agents = agents();
     let selected = ui.read().selected_node.clone();
     let p = presentation.read().clone();
     let user_name = current_user
@@ -430,6 +433,33 @@ pub(super) fn use_navigation(needs_you: Vec<NeedsYouRow>) -> NavigationAdapter {
             }
         },
     }
+}
+
+#[derive(Clone, PartialEq)]
+struct RowInputs {
+    nodes: std::collections::HashMap<String, projection::NavigationNode>,
+    favorites: std::collections::HashSet<String>,
+    connected: bool,
+}
+
+impl RowInputs {
+    fn rows(&self) -> Vec<saturn_app_client::surfaces::shell::AgentRow> {
+        projection::rows_from_nodes(&self.nodes, &self.favorites, self.connected)
+    }
+}
+
+fn use_row_inputs(
+    graph: Signal<GraphState>,
+    requests: Signal<Requests>,
+    connected: Memo<bool>,
+) -> Memo<RowInputs> {
+    let nodes = use_memo(move || projection::nodes(&graph.read()));
+    let favorites = use_memo(move || requests.read().favorites.clone());
+    use_memo(move || RowInputs {
+        nodes: nodes(),
+        favorites: favorites(),
+        connected: connected(),
+    })
 }
 
 fn authenticated_user(auth: &CurrentUserState) -> Option<String> {
@@ -534,5 +564,84 @@ mod presentation_tests {
             }
         }
         assert!(!Presentation::default().sidebar.collapsed);
+    }
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+    use dioxus::dioxus_core::NoOpMutations;
+    use std::cell::RefCell;
+
+    type Inputs = (
+        Signal<GraphState>,
+        Signal<Requests>,
+        Signal<ConnectionState>,
+        Signal<String>,
+    );
+    thread_local! {
+        static INPUTS: RefCell<Option<Inputs>> = const { RefCell::new(None) };
+        static PROJECTS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn root() -> Element {
+        let graph = use_signal(|| {
+            let node = crate::models::AgentNode::new("a".into(), "A".into(), None, None, None);
+            GraphState {
+                nodes: [("a".into(), node)].into(),
+                ..Default::default()
+            }
+        });
+        let requests = use_signal(Requests::default);
+        let connection = use_signal(|| ConnectionState {
+            sse_connected: true,
+            ..Default::default()
+        });
+        let draft = use_signal(String::new);
+        INPUTS.with(|slot| *slot.borrow_mut() = Some((graph, requests, connection, draft)));
+        let connected = use_memo(move || connection.read().sse_connected);
+        let inputs = use_row_inputs(graph, requests, connected);
+        let rows = use_memo(move || {
+            PROJECTS.with(|count| count.set(count.get() + 1));
+            inputs.read().rows()
+        });
+        let _ = rows();
+        let _ = draft();
+        rsx! {}
+    }
+
+    #[test]
+    fn draft_timestamp_and_unrendered_fields_skip_navigation_projection() {
+        PROJECTS.with(|count| count.set(0));
+        let mut dom = VirtualDom::new(root);
+        dom.rebuild_in_place();
+        dom.in_runtime(|| {
+            let (mut graph, mut requests, mut connection, mut draft) =
+                INPUTS.with(|slot| slot.borrow().unwrap());
+            draft.set("typing".into());
+            connection.write().last_event_at = Some(123.0);
+            requests.write().notice = Some("complete".into());
+            graph.write().nodes.get_mut("a").unwrap().inbox_count = 4;
+        });
+        dom.render_immediate(&mut NoOpMutations);
+        assert_eq!(PROJECTS.with(Cell::get), 1);
+        dom.in_runtime(|| {
+            let (mut graph, _, _, _) = INPUTS.with(|slot| slot.borrow().unwrap());
+            graph.write().nodes.get_mut("a").unwrap().title = "Renamed".into();
+        });
+        dom.render_immediate(&mut NoOpMutations);
+        assert_eq!(PROJECTS.with(Cell::get), 2);
+        dom.in_runtime(|| {
+            let (_, _, mut connection, _) = INPUTS.with(|slot| slot.borrow().unwrap());
+            connection.write().sse_connected = false;
+        });
+        dom.render_immediate(&mut NoOpMutations);
+        assert_eq!(PROJECTS.with(Cell::get), 3);
+        dom.in_runtime(|| {
+            let (_, mut requests, _, _) = INPUTS.with(|slot| slot.borrow().unwrap());
+            requests.write().favorites.insert("a".into());
+        });
+        dom.render_immediate(&mut NoOpMutations);
+        assert_eq!(PROJECTS.with(Cell::get), 4);
     }
 }

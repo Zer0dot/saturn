@@ -59,6 +59,93 @@ pub(super) struct History {
     pub requests: api::HistoryRequests,
     pub files: Signal<FilesState>,
     pub actions: Actions,
+    identity: Memo<(String, String, String)>,
+    selected: Memo<String>,
+    canonical: Memo<Canonical>,
+    live: Memo<SelectedStream>,
+}
+
+#[derive(Clone, PartialEq)]
+struct Canonical {
+    rows: Vec<(f64, Option<i64>, TranscriptEntry)>,
+    dates: HashMap<String, RecordedMessageDate>,
+}
+
+#[derive(Clone, PartialEq)]
+struct SelectedStream {
+    reasoning: Option<String>,
+    live: bool,
+    sequence: Option<i64>,
+    connected: bool,
+}
+
+#[derive(Clone, PartialEq)]
+struct CanonicalInputs {
+    identity: (String, String, String),
+    rows: Vec<crate::models::HistoryEntry>,
+}
+
+impl CanonicalInputs {
+    fn project(&self) -> Canonical {
+        project_history(
+            &self.rows,
+            &self.identity.0,
+            &self.identity.1,
+            &self.identity.2,
+        )
+    }
+}
+
+fn use_canonical_inputs(
+    view: Signal<View>,
+    identity: Memo<(String, String, String)>,
+) -> Memo<CanonicalInputs> {
+    let rows = use_memo(move || view.read().snapshot.entries.clone());
+    use_memo(move || CanonicalInputs {
+        identity: identity(),
+        rows: rows(),
+    })
+}
+
+fn use_selected_stream(
+    identity: Memo<(String, String, String)>,
+    streaming: Signal<StreamingState>,
+    stream: Signal<HistoryStreamState>,
+) -> Memo<SelectedStream> {
+    use_memo(move || {
+        let identity = identity.read();
+        let id = &identity.0;
+        let streams = streaming.read();
+        let history = stream.read();
+        SelectedStream {
+            reasoning: streams.reasoning.get(id).cloned(),
+            live: streams.streams.contains_key(id),
+            sequence: history.assistant_sequence.get(id).copied(),
+            connected: history.connected,
+        }
+    })
+}
+
+fn use_stream_preview(
+    visible_stream: Signal<Option<String>>,
+    live: Memo<SelectedStream>,
+    identity: Memo<(String, String, String)>,
+    handoff: Signal<super::handoff::Handoff>,
+) -> Memo<(bool, Option<i64>)> {
+    use_memo(move || {
+        let present = visible_stream
+            .read()
+            .as_ref()
+            .is_some_and(|text| !text.is_empty());
+        let replacement = if present {
+            live.read()
+                .sequence
+                .and_then(|sequence| handoff.read().replacement_for(&identity.read().0, sequence))
+        } else {
+            None
+        };
+        (present, replacement)
+    })
 }
 
 // Inbox management authority matches the existing API and legacy per-item Delete.
@@ -291,6 +378,28 @@ pub(super) fn use_history(actions: Actions) -> History {
     let requests = use_context::<api::HistoryRequests>();
     let files = use_context::<Signal<FilesState>>();
     let batch = use_context::<Signal<SimState>>();
+    let selected = use_memo(move || actions.ui.read().selected_node.clone().unwrap_or_default());
+    let identity = use_memo(move || {
+        let id = view.read().id.clone();
+        let name = actions
+            .graph
+            .read()
+            .nodes
+            .get(&id)
+            .map(|node| node.title.clone())
+            .unwrap_or_default();
+        let me = actions
+            .user
+            .read()
+            .user
+            .as_ref()
+            .map(|user| user.id.clone())
+            .unwrap_or_default();
+        (id, name, me)
+    });
+    let canonical_inputs = use_canonical_inputs(view, identity);
+    let canonical = use_memo(move || canonical_inputs.read().project());
+    let live = use_selected_stream(identity, streaming, stream);
     let mut history = History {
         view,
         handoff,
@@ -301,6 +410,10 @@ pub(super) fn use_history(actions: Actions) -> History {
         requests,
         files,
         actions,
+        identity,
+        selected,
+        canonical,
+        live,
     };
     let request_key = use_memo(move || {
         let id = actions.ui.read().selected_node.clone().unwrap_or_default();
@@ -552,6 +665,10 @@ pub(super) fn use_history(actions: Actions) -> History {
         requests: use_context::<api::HistoryRequests>(),
         files,
         actions,
+        identity,
+        selected,
+        canonical,
+        live,
     }
 }
 
@@ -594,26 +711,42 @@ fn fold_inbox(
     view.inbox.retain(|message| ledger.accepts(&message.id));
 }
 
-pub(super) fn display(
+pub(super) fn use_display(
+    history: History,
+    asks: super::asks::Asks,
+    visible_stream: Signal<Option<String>>,
+) -> Memo<ConversationDisplay> {
+    let selected = history.selected;
+    let asked = use_memo(move || {
+        asks.entries(&selected())
+            .into_iter()
+            .map(|row| (row.at_ms, row.value))
+            .collect::<Vec<_>>()
+    });
+    let live = history.live;
+    let identity = history.identity;
+    let handoff = history.handoff;
+    let preview = use_stream_preview(visible_stream, live, identity, handoff);
+    let canonical = history.canonical;
+    let transcript = use_memo(move || {
+        let asks = asked()
+            .into_iter()
+            .map(|(at_ms, value)| Timed::millis(at_ms, value))
+            .collect();
+        entries_from_canonical(&canonical.read(), asks, preview())
+    });
+    use_memo(move || display(&history, visible_stream(), transcript()))
+}
+
+fn display(
     history: &History,
-    streaming: Signal<StreamingState>,
     visible_stream: Option<String>,
-    asks: Vec<Timed<TranscriptEntry>>,
+    mut entries: Vec<TranscriptEntry>,
 ) -> ConversationDisplay {
     let view = history.view.read();
-    let user = history.actions.user.read();
-    let me = user
-        .user
-        .as_ref()
-        .map(|user| user.id.as_str())
-        .unwrap_or("");
-    let selected = history
-        .actions
-        .ui
-        .read()
-        .selected_node
-        .clone()
-        .unwrap_or_default();
+    let identity = history.identity.read();
+    let me = identity.2.as_str();
+    let selected = (history.selected)();
     if view.id != selected {
         return ConversationDisplay {
             older_cursor: None,
@@ -625,39 +758,18 @@ pub(super) fn display(
             recorded_dates: Default::default(),
             queue: vec![],
             history: HistoryState::Loading,
-            reconnecting: !history.stream.read().connected,
+            reconnecting: !history.live.read().connected,
             scroll: ScrollState::Following,
         };
     }
-    let name = history
-        .actions
-        .graph
-        .read()
-        .nodes
-        .get(&view.id)
-        .map(|node| node.title.clone())
-        .unwrap_or_default();
-    let stream_snapshot = streaming.read();
-    let replacement = visible_stream.as_ref().and_then(|_| {
-        let sequence = history
-            .stream
-            .read()
-            .assistant_sequence
-            .get(&view.id)
-            .copied()?;
-        history.handoff.peek().replacement_for(&view.id, sequence)
-    });
-    let mut entries = entries_with_stream_replacement(
-        &view.snapshot.entries,
-        asks,
-        &view.id,
-        &name,
-        me,
-        (visible_stream.as_deref(), replacement),
-    );
+    let name = identity.1.clone();
+    if let Some(text) = visible_stream.filter(|text| !text.is_empty()) {
+        entries.push(stream_entry(&view.id, text));
+    }
+    let stream_snapshot = history.live.read();
     if let Some(reasoning) = stream_snapshot
         .reasoning
-        .get(&view.id)
+        .as_ref()
         .filter(|text| !text.is_empty())
     {
         let item = TranscriptEntry::Activity(ActivityBlock {
@@ -672,7 +784,7 @@ pub(super) fn display(
                 },
             }],
         });
-        let index = if stream_snapshot.streams.contains_key(&view.id) {
+        let index = if stream_snapshot.live {
             entries.len().saturating_sub(1)
         } else {
             entries.len()
@@ -738,7 +850,7 @@ pub(super) fn display(
                     .sender
                     .as_ref()
                     .map(|sender| (sender.kind.as_str(), sender.id.as_deref())),
-                user.user.as_ref().map(|user| user.id.as_str()),
+                (!me.is_empty()).then_some(me),
                 queue_session_current,
             ) {
                 continue;
@@ -777,7 +889,7 @@ pub(super) fn display(
         agent_name: name,
         viewer_id: me.to_owned(),
         entries,
-        recorded_dates: super::projection::recorded_dates(&view.snapshot.entries),
+        recorded_dates: history.canonical.read().dates.clone(),
         queue,
         history: if let Some(error) = &view.error {
             HistoryState::Failed(error.clone())
@@ -789,7 +901,7 @@ pub(super) fn display(
                 loading_older: view.older,
             }
         },
-        reconnecting: !history.stream.read().connected,
+        reconnecting: !history.live.read().connected,
         scroll: if view.following.get(&view.id).copied().unwrap_or(true) {
             ScrollState::Following
         } else {
@@ -812,9 +924,10 @@ fn entries_with_stream(
     entries_with_stream_replacement(rows, asks, agent, name, me, (stream, None))
 }
 
+#[cfg(test)]
 fn entries_with_stream_replacement(
     rows: &[crate::models::HistoryEntry],
-    mut asks: Vec<Timed<TranscriptEntry>>,
+    asks: Vec<Timed<TranscriptEntry>>,
     agent: &str,
     name: &str,
     me: &str,
@@ -822,10 +935,22 @@ fn entries_with_stream_replacement(
 ) -> Vec<TranscriptEntry> {
     let (stream, replacement) = preview;
     let stream = stream.filter(|text| !text.is_empty());
-    // A block may collect details from ONE canonical row, never multiple rows
-    // across an intervening Ask/answer that has not yet been merged.
+    let canonical = project_history(rows, agent, name, me);
+    let mut entries = entries_from_canonical(&canonical, asks, (stream.is_some(), replacement));
+    if let Some(text) = stream {
+        entries.push(stream_entry(agent, text.to_owned()));
+    }
+    entries
+}
+
+fn project_history(
+    rows: &[crate::models::HistoryEntry],
+    agent: &str,
+    name: &str,
+    me: &str,
+) -> Canonical {
     let names = super::projection::tool_names(rows);
-    let mut timed: Vec<_> = rows
+    let rows_projected = rows
         .iter()
         .flat_map(|row| {
             super::projection::history_entries_named(
@@ -836,29 +961,44 @@ fn entries_with_stream_replacement(
                 &names,
             )
             .into_iter()
-            .filter(|entry| {
-                !(stream.is_some()
-                    && replacement.is_some()
-                    && row.seq == replacement
-                    && matches!(entry, TranscriptEntry::Assistant { .. }))
-            })
-            .map(|entry| Timed::seconds(row.created_at, entry))
+            .map(|entry| (row.created_at, row.seq, entry))
         })
         .collect();
-    timed.append(&mut asks);
-    // Group only AFTER the unified chronology is known. Retaining the oldest
-    // block id/event ids keeps ActivityView's mounted summary, open state,
-    // focus and singleton→group promotion owner intact as live events arrive.
-    let mut entries = coalesce_activities(chronological(timed));
-    if let Some(text) = stream.filter(|text| !text.is_empty()) {
-        entries.push(TranscriptEntry::Assistant {
-            id: format!("{agent}-stream"),
-            text: text.to_owned(),
-            attachments: vec![],
-            streaming: true,
-        });
+    Canonical {
+        rows: rows_projected,
+        dates: super::projection::recorded_dates(rows),
     }
-    entries
+}
+
+fn entries_from_canonical(
+    canonical: &Canonical,
+    mut asks: Vec<Timed<TranscriptEntry>>,
+    preview: (bool, Option<i64>),
+) -> Vec<TranscriptEntry> {
+    let (stream, replacement) = preview;
+    let mut timed: Vec<_> = canonical
+        .rows
+        .iter()
+        .filter(|(_, seq, entry)| {
+            !(stream
+                && replacement.is_some()
+                && *seq == replacement
+                && matches!(entry, TranscriptEntry::Assistant { .. }))
+        })
+        .map(|(at, _, entry)| Timed::seconds(*at, entry.clone()))
+        .collect();
+    timed.append(&mut asks);
+    // Coalesce only after Ask events and canonical rows share one chronology.
+    coalesce_activities(chronological(timed))
+}
+
+fn stream_entry(agent: &str, text: String) -> TranscriptEntry {
+    TranscriptEntry::Assistant {
+        id: format!("{agent}-stream"),
+        text,
+        attachments: vec![],
+        streaming: true,
+    }
 }
 
 fn complete_tool(events: &mut Vec<ActivityEvent>, event: ActivityEvent) {
@@ -1681,5 +1821,195 @@ mod pending_system_handoff_tests {
         assert!(project(&[], &[message]).is_empty());
         // display() retains the original Queue visibility/delete authority;
         // only its Transcript branch calls pending_transcript_entry().
+    }
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+    use crate::models::HistoryEntry;
+    use dioxus::dioxus_core::NoOpMutations;
+    use std::cell::{Cell, RefCell};
+
+    #[derive(Clone, Copy)]
+    struct Inputs {
+        view: Signal<View>,
+        identity: Signal<(String, String, String)>,
+        streaming: Signal<StreamingState>,
+        stream: Signal<HistoryStreamState>,
+        visible: Signal<Option<String>>,
+        draft: Signal<String>,
+    }
+    thread_local! {
+        static INPUTS: RefCell<Option<Inputs>> = const { RefCell::new(None) };
+        static COUNTS: Cell<(usize, usize, usize)> = const { Cell::new((0, 0, 0)) };
+        static OUTPUT: RefCell<(Vec<TranscriptEntry>, Option<SelectedStream>)> = const { RefCell::new((Vec::new(), None)) };
+    }
+
+    fn root() -> Element {
+        let view = use_signal(|| View {
+            id: "a".into(),
+            snapshot: HistorySnapshot {
+                entries: vec![
+                    HistoryEntry {
+                        origin: None,
+                        msg_type: None,
+                        message_id: None,
+                        seq: Some(1),
+                        role: "assistant".into(),
+                        content: serde_json::json!("history"),
+                        created_at: 1.0,
+                        from: None,
+                    },
+                    HistoryEntry {
+                        origin: Some(crate::models::HistoryOrigin::User),
+                        msg_type: Some(crate::models::HistorySourceType::Standard),
+                        message_id: Some("own-message".into()),
+                        seq: Some(2),
+                        role: "user".into(),
+                        content: serde_json::json!("own question"),
+                        created_at: 2.0,
+                        from: Some("user:u:Original".into()),
+                    },
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let identity = use_signal(|| ("a".into(), "A".into(), "u".into()));
+        let streaming = use_signal(StreamingState::default);
+        let stream = use_signal(HistoryStreamState::default);
+        let visible = use_signal(|| None);
+        let draft = use_signal(String::new);
+        let handoff = use_signal(super::super::handoff::Handoff::default);
+        INPUTS.with(|slot| {
+            *slot.borrow_mut() = Some(Inputs {
+                view,
+                identity,
+                streaming,
+                stream,
+                visible,
+                draft,
+            })
+        });
+        let identity = use_memo(move || identity.read().clone());
+        let inputs = use_canonical_inputs(view, identity);
+        let canonical = use_memo(move || {
+            COUNTS.with(|count| {
+                let (a, b, c) = count.get();
+                count.set((a + 1, b, c));
+            });
+            inputs.read().project()
+        });
+        let live = use_selected_stream(identity, streaming, stream);
+        let selected = use_memo(move || {
+            COUNTS.with(|count| {
+                let (a, b, c) = count.get();
+                count.set((a, b, c + 1));
+            });
+            live()
+        });
+        let preview = use_stream_preview(visible, live, identity, handoff);
+        let transcript = use_memo(move || {
+            COUNTS.with(|count| {
+                let (a, b, c) = count.get();
+                count.set((a, b + 1, c));
+            });
+            entries_from_canonical(&canonical.read(), vec![], preview())
+        });
+        OUTPUT.with(|output| *output.borrow_mut() = (transcript(), Some(selected())));
+        let _ = visible();
+        let _ = draft();
+        rsx! {}
+    }
+
+    #[test]
+    fn draft_typewriter_and_foreign_streams_skip_history_projection() {
+        COUNTS.with(|count| count.set((0, 0, 0)));
+        let mut dom = VirtualDom::new(root);
+        dom.rebuild_in_place();
+        OUTPUT.with(|output| {
+            assert!(output.borrow().0.iter().any(|entry| matches!(entry,
+                TranscriptEntry::Human(message) if message.id == "own-message"
+                    && message.sender_id == "u" && message.sender_name == "You"
+                    && message.can_edit)));
+        });
+        dom.in_runtime(|| {
+            let mut input = INPUTS.with(|slot| slot.borrow().unwrap());
+            input.visible.set(Some("s".into()));
+        });
+        dom.render_immediate(&mut NoOpMutations);
+        assert_eq!(COUNTS.with(Cell::get), (1, 2, 1));
+        for n in 2..5 {
+            dom.in_runtime(|| {
+                let mut input = INPUTS.with(|slot| slot.borrow().unwrap());
+                input.visible.set(Some("界".repeat(n)));
+                input.draft.set(format!("draft {n}"));
+                input
+                    .streaming
+                    .write()
+                    .streams
+                    .insert("foreign".into(), "text".repeat(n));
+                input
+                    .streaming
+                    .write()
+                    .reasoning
+                    .insert("foreign".into(), "thinking".repeat(n));
+                input
+                    .stream
+                    .write()
+                    .assistant_sequence
+                    .insert("foreign".into(), n as i64);
+                input.view.write().unseen += 1;
+            });
+            dom.render_immediate(&mut NoOpMutations);
+        }
+        assert_eq!(COUNTS.with(Cell::get), (1, 2, 1));
+        dom.in_runtime(|| {
+            let mut input = INPUTS.with(|slot| slot.borrow().unwrap());
+            input
+                .streaming
+                .write()
+                .streams
+                .insert("a".into(), "selected".into());
+            input
+                .streaming
+                .write()
+                .reasoning
+                .insert("a".into(), "selected reasoning".into());
+        });
+        dom.render_immediate(&mut NoOpMutations);
+        assert_eq!(COUNTS.with(Cell::get), (1, 2, 2));
+        OUTPUT.with(|output| {
+            let output = output.borrow();
+            let selected = output.1.as_ref().unwrap();
+            assert!(selected.live);
+            assert_eq!(selected.reasoning.as_deref(), Some("selected reasoning"));
+        });
+        dom.in_runtime(|| {
+            let mut input = INPUTS.with(|slot| slot.borrow().unwrap());
+            input.view.write().snapshot.entries[0].content = serde_json::json!("changed");
+        });
+        dom.render_immediate(&mut NoOpMutations);
+        assert_eq!(COUNTS.with(Cell::get), (2, 3, 2));
+        dom.in_runtime(|| {
+            let mut input = INPUTS.with(|slot| slot.borrow().unwrap());
+            input
+                .identity
+                .set(("b".into(), "B".into(), "other-user".into()));
+        });
+        dom.render_immediate(&mut NoOpMutations);
+        let (canonical, transcript, _) = COUNTS.with(Cell::get);
+        assert_eq!((canonical, transcript), (3, 4));
+        OUTPUT.with(|output| {
+            let output = output.borrow();
+            assert!(output.0.iter().any(|entry| matches!(entry,
+                TranscriptEntry::Human(message) if message.id == "own-message"
+                    && message.sender_id == "user:u:Original"
+                    && message.sender_name == "Original" && !message.can_edit)));
+            let selected = output.1.as_ref().unwrap();
+            assert!(!selected.live);
+            assert!(selected.reasoning.is_none());
+        });
     }
 }

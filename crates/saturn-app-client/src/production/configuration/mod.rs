@@ -57,6 +57,7 @@ pub(super) fn use_configuration_with_controls(
     let mut section_coordinator = use_signal(sections::SectionCoordinator::default);
     let context = Context {
         state,
+        agent_reads: use_signal(Default::default),
         sections: section_coordinator,
         on_navigate,
         graph: use_context::<Signal<GraphState>>(),
@@ -77,6 +78,8 @@ pub(super) fn use_configuration_with_controls(
             .as_ref()
             .map(|user| user.id.clone());
         if state.peek().user != user {
+            let mut reads = context.agent_reads;
+            reads.write().clear();
             let mut state = state;
             let mut current = state.write();
             let mut life = current.life.clone();
@@ -97,10 +100,10 @@ pub(super) fn use_configuration_with_controls(
             context.navigate(Destination::Settings);
         }
     });
+    let selected_agent = agent_selection(context.ui, state);
     use_effect(move || {
-        let selected = context.ui.read().selected_node.clone();
-        let _ = context.user.read().user.clone();
-        if let Some(id) = selected {
+        let (selected, user, _) = selected_agent();
+        if let Some((id, _)) = selected.zip(user) {
             context.load_agent(id, true);
         }
     });
@@ -138,13 +141,15 @@ pub(super) fn use_configuration_with_controls(
             remote_revision,
             configuration_seen.peek().get(&key),
             current.life.busy(&Target::Agent(id.clone())),
-            current.agents.get(&id).is_some_and(|draft| draft.loading),
+            current.agents.get(&id).is_some_and(|draft| draft.loading)
+                || context.agent_reads.read().contains_key(&id),
         ) {
             return;
         }
         drop(current);
-        configuration_seen.write().insert(key, remote_revision);
-        context.load_agent(id, true);
+        if context.try_load_agent(id, true) {
+            configuration_seen.write().insert(key, remote_revision);
+        }
     });
     let mut skill_editor_seen = use_signal(std::collections::HashMap::<(String, String), u32>::new);
     use_effect(move || {
@@ -498,4 +503,69 @@ fn personal_controls() -> Vec<saturn_app_client::surfaces::settings::ControlDest
         },
     ]);
     controls
+}
+
+fn agent_selection(
+    ui: Signal<UiState>,
+    state: Signal<ConfigurationState>,
+) -> Memo<(Option<String>, Option<String>, u64)> {
+    use_memo(move || {
+        (
+            ui.read().selected_node.clone(),
+            state.read().user.clone(),
+            state.read().life.session,
+        )
+    })
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+    use dioxus::dioxus_core::NoOpMutations;
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        static UI: RefCell<Option<Signal<UiState>>> = const { RefCell::new(None) };
+        static REFRESHES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn root() -> Element {
+        let ui = use_signal(|| UiState {
+            selected_node: Some("a".into()),
+            ..Default::default()
+        });
+        let state = use_signal(|| ConfigurationState {
+            user: Some("u".into()),
+            ..Default::default()
+        });
+        UI.with(|slot| *slot.borrow_mut() = Some(ui));
+        let selected = agent_selection(ui, state);
+        use_effect(move || {
+            let _ = selected();
+            REFRESHES.with(|count| count.set(count.get() + 1));
+        });
+        rsx! {}
+    }
+
+    #[test]
+    fn preferences_do_not_schedule_agent_refresh_but_selection_does() {
+        REFRESHES.with(|count| count.set(0));
+        let mut dom = VirtualDom::new(root);
+        dom.rebuild_in_place();
+        dom.render_immediate(&mut NoOpMutations);
+        assert_eq!(REFRESHES.with(Cell::get), 1);
+        dom.in_runtime(|| {
+            let mut ui = UI.with(|slot| slot.borrow().unwrap());
+            ui.write().typewriter_rate_cps += 1.0;
+            ui.write().agent_panel_font_scale += 0.1;
+            ui.write().camera.zoom += 0.1;
+        });
+        dom.render_immediate(&mut NoOpMutations);
+        assert_eq!(REFRESHES.with(Cell::get), 1);
+        dom.in_runtime(|| {
+            UI.with(|slot| slot.borrow().unwrap()).write().selected_node = Some("b".into());
+        });
+        dom.render_immediate(&mut NoOpMutations);
+        assert_eq!(REFRESHES.with(Cell::get), 2);
+    }
 }

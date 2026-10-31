@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const {execFileSync} = require('node:child_process');
-const COUNTS = {full:164, management:41};
+const COUNTS = {full:167, management:41};
 function loadManifest(file, root, head) {
   assert(file, 'launcher run manifest is required');
   const manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -12,13 +12,13 @@ function loadManifest(file, root, head) {
   assert.equal(manifest.source_head, head, 'manifest source head');
   assert.match(manifest.nonce, /^[a-f0-9]{32}$/);
   assert(Object.hasOwn(COUNTS, manifest.profile), 'unknown browser profile');
-  assert.equal(manifest.full_count, 164);
+  assert.equal(manifest.full_count, 167);
   assert(Array.isArray(manifest.expected_names) && manifest.expected_names.every(name => typeof name === 'string'));
   assert.equal(manifest.expected_names.length, COUNTS[manifest.profile]);
   assert.equal(new Set(manifest.expected_names).size, manifest.expected_names.length);
   assert(Array.isArray(manifest.not_selected));
-  assert.equal(new Set([...manifest.expected_names,...manifest.not_selected]).size, 164);
-  assert.equal(manifest.expected_names.length + manifest.not_selected.length, 164);
+  assert.equal(new Set([...manifest.expected_names,...manifest.not_selected]).size, 167);
+  assert.equal(manifest.expected_names.length + manifest.not_selected.length, 167);
   assert(manifest.source_files && Object.keys(manifest.source_files).length, 'source hashes required');
   for (const [name, hash] of Object.entries(manifest.source_files)) {
     const source = path.resolve(root, name);

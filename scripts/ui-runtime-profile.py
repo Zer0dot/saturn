@@ -9,7 +9,7 @@ import re
 import subprocess
 import sys
 
-PROFILES = {'full': 164, 'management': 41}
+PROFILES = {'full': 167, 'management': 41}
 MANAGEMENT_PATHS = frozenset({
     'crates/saturn-app-client/src/production/management/' + name
     for name in ('avatar.rs', 'contract.rs', 'mod.rs', 'mutate.rs', 'tests.rs', 'view.rs')

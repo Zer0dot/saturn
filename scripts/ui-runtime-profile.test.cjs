@@ -79,7 +79,7 @@ test('canonical manifests reject stale arithmetic, substituted selection and mis
     }
     const stale=structuredClone(manifests.full);
     stale.full_count=158;
-    stale.expected_names=stale.expected_names.filter(name=>!legacyChildren.includes(name)&&name!==legacyWrapper);
+    stale.expected_names=stale.expected_names.filter(name=>!legacyChildren.includes(name)&&name!==legacyWrapper&&!name.startsWith('legacy composer '));
     fs.writeFileSync(file,JSON.stringify(stale));
     assert.equal(stale.expected_names.length,158);
     assert.throws(()=>loadManifest(file,root,'a'.repeat(40)));
@@ -171,7 +171,7 @@ test('actual canonical source/import failure cannot fall back to a supplied part
   }finally{fs.rmSync(dir,{recursive:true});}
 });
 
-test('full 164 and management 41 validate real rows, not successful wrapper or padded inventory',()=>{
+test('full 167 and management 41 validate real rows, not successful wrapper or padded inventory',()=>{
   for (const manifest of Object.values(manifests)) validateResults(manifest,result(manifest));
   const manifest=manifests.management;
   const controls={
@@ -195,11 +195,11 @@ test('full 164 and management 41 validate real rows, not successful wrapper or p
   }
 });
 test('real source graph binds five legacy children and their hashes to full only',()=>{
-  assert.equal(manifests.full.expected_names.length,164);
-  assert.equal(manifests.full.full_count,164);
+  assert.equal(manifests.full.expected_names.length,167);
+  assert.equal(manifests.full.full_count,167);
   assert.deepEqual(manifests.full.not_selected,[]);
   assert.equal(manifests.management.expected_names.length,41);
-  assert.equal(manifests.management.not_selected.length,123);
+  assert.equal(manifests.management.not_selected.length,126);
   assert.equal(legacyChildren.length,5);
   for(const name of [...legacyChildren,legacyWrapper]){
     assert(manifests.full.expected_names.includes(name));
@@ -211,11 +211,14 @@ test('real source graph binds five legacy children and their hashes to full only
   assert.equal(manifests.management.source_files[legacyModule],hash);
 });
 
-test('actual legacy wrapper is full-only and immediately precedes the final global-error boundary',()=>{
+test('actual legacy wrappers are full-only and precede the final global-error boundary',()=>{
   const source=fs.readFileSync(path.join(root,'scripts/ui-production-runtime-smoke.cjs'),'utf8');
   const section=`    await runSection(profile, 'full', async () => {
       await check('legacy settings suite completes with restored owned state', async () => {
         await require('./ui-legacy-settings-runtime.cjs').runLegacySettings({context,api,check,until,baseURL:base.href});
+      });
+      await check('legacy composer suite completes with owned cleanup', async () => {
+        await require('./ui-legacy-composer-runtime.cjs').runLegacyComposer({context,api,check,until,baseURL:base.href,awaitProcessed});
       });
     });
 `;

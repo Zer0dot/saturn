@@ -15,6 +15,7 @@ use sqlx::SqlitePool;
 use tokio::sync::broadcast;
 use tracing::warn;
 
+#[derive(Default)]
 pub struct TerminateOutcome {
     /// True if this call transitioned the agent to Terminated. False if the
     /// agent was already terminated (in which case no events are emitted).
@@ -252,60 +253,114 @@ pub async fn terminate(
     agent_id: &str,
     reason: &str,
 ) -> Result<TerminateOutcome, sqlx::Error> {
-    let obligations_failed = fail_obligations_and_emit(
+    terminate_inner(
         pool,
         events_tx,
         workspace,
         interrupt_map,
         agent_id,
-        db::ObligationFailReason::Terminated,
+        reason,
+        None,
     )
-    .await?;
-    let user_callbacks_failed = fail_user_callbacks_and_emit(pool, events_tx, agent_id).await;
-    let outgoing_asks_failed =
-        fail_outgoing_asks_and_emit(pool, events_tx, workspace, interrupt_map, agent_id)
+    .await
+}
+
+/// Dispatcher-only conditional admission. Reuses the owned teardown and its
+/// restore fence; callers must not turn a stale timeout scan into forced death.
+pub async fn terminate_if_expired(
+    pool: &SqlitePool,
+    events_tx: &broadcast::Sender<SystemEvent>,
+    workspace: &WorkspaceConfig,
+    interrupt_map: &InterruptMap,
+    agent_id: &str,
+    idle_timeout_secs: u64,
+) -> Result<TerminateOutcome, sqlx::Error> {
+    terminate_inner(
+        pool,
+        events_tx,
+        workspace,
+        interrupt_map,
+        agent_id,
+        "expired",
+        Some(idle_timeout_secs),
+    )
+    .await
+}
+
+fn terminate_inner<'a>(
+    pool: &'a SqlitePool,
+    events_tx: &'a broadcast::Sender<SystemEvent>,
+    workspace: &'a WorkspaceConfig,
+    interrupt_map: &'a InterruptMap,
+    agent_id: &'a str,
+    reason: &'a str,
+    idle_timeout_secs: Option<u64>,
+) -> futures::future::BoxFuture<'a, Result<TerminateOutcome, sqlx::Error>> {
+    Box::pin(async move {
+        // Restore and terminal admission share this ownership fence. Claim before
+        // any sweep: a rejected stale expiry must have absolutely no side effects.
+        let workspace_guard = crate::workspace::lock_agent_workspace(agent_id).await;
+        let transitioned = match idle_timeout_secs {
+            Some(timeout) => db::claim_idle_agent_expiry(pool, agent_id, timeout).await?,
+            None => db::force_terminate_agent(pool, agent_id).await?,
+        };
+        if !transitioned && idle_timeout_secs.is_some() {
+            return Ok(TerminateOutcome::default());
+        }
+        let owned_pool = pool.clone();
+        let owned_events = events_tx.clone();
+        let owned_interrupts = interrupt_map.clone();
+        let owned_workspace = workspace.clone();
+        let id = agent_id.to_owned();
+        let (signal_done, signal_gate) = tokio::sync::oneshot::channel::<()>();
+        // The entire post-transition sweep is owned, not just disk deletion. A
+        // self-signal may drop the caller immediately, but cannot strand callbacks.
+        // Holding the workspace fence also prevents a restore from admitting fresh
+        // obligations into an unfinished old terminal sweep.
+        let teardown = tokio::spawn(async move {
+            let _guard = workspace_guard;
+            let _ = signal_gate.await;
+            let obligations_failed = fail_obligations_and_emit(
+                &owned_pool,
+                &owned_events,
+                &owned_workspace,
+                &owned_interrupts,
+                &id,
+                db::ObligationFailReason::Terminated,
+            )
+            .await?;
+            let user_callbacks_failed =
+                fail_user_callbacks_and_emit(&owned_pool, &owned_events, &id).await;
+            let outgoing_asks_failed = fail_outgoing_asks_and_emit(
+                &owned_pool,
+                &owned_events,
+                &owned_workspace,
+                &owned_interrupts,
+                &id,
+            )
             .await
             .unwrap_or(0);
-
-    // Restore's cleanup and CAS must not overtake the terminal DB transition.
-    let workspace_guard = crate::workspace::lock_agent_workspace(agent_id).await;
-    // A forced terminate must succeed from any non-terminated status (idle,
-    // executing, or errored), so it isn't pinned to a specific `from`.
-    let transitioned = db::force_terminate_agent(pool, agent_id).await?;
-
-    if transitioned {
-        emit_terminated(events_tx, agent_id, reason);
-    }
-    let pool = pool.clone();
-    let workspace = workspace.clone();
-    let id = agent_id.to_owned();
-    let (signal_done, signal_gate) = tokio::sync::oneshot::channel::<()>();
-    // The owned task survives self-interruption and holds restore off until
-    // the terminal signal fires; sender drop also releases it on cancellation.
-    let cleanup = tokio::spawn(async move {
-        let _guard = workspace_guard;
-        let _ = signal_gate.await;
-        cleanup_workspace_locked(&pool, &workspace, &id).await
-    });
-    if transitioned {
-        crate::interrupt::signal(interrupt_map, agent_id, InterruptCause::Terminated);
-    }
-    let _ = signal_done.send(());
-    let (workspace_cleaned, workspace_removed) = match cleanup.await {
-        Ok(cleaned) => cleaned,
-        Err(e) => {
-            warn!(agent_id, error = %e, "workspace cleanup: task failed; retry required");
-            (false, false)
+            let (workspace_cleaned, workspace_removed) =
+                cleanup_workspace_locked(&owned_pool, &owned_workspace, &id).await;
+            Ok::<_, sqlx::Error>(TerminateOutcome {
+                transitioned,
+                workspace_cleaned,
+                workspace_removed,
+                obligations_failed,
+                user_callbacks_failed,
+                outgoing_asks_failed,
+            })
+        });
+        if transitioned {
+            crate::interrupt::signal(interrupt_map, agent_id, InterruptCause::Terminated);
+            emit_terminated(events_tx, agent_id, reason);
         }
-    };
-
-    Ok(TerminateOutcome {
-        transitioned,
-        workspace_cleaned,
-        workspace_removed,
-        obligations_failed,
-        user_callbacks_failed,
-        outgoing_asks_failed,
+        let _ = signal_done.send(());
+        teardown.await.map_err(|error| {
+            sqlx::Error::Io(std::io::Error::other(format!(
+                "owned termination task failed: {error}"
+            )))
+        })?
     })
 }
 
@@ -508,7 +563,9 @@ pub async fn maybe_auto_terminate_after_callback(
     let Some(agent) = db::get_agent(pool, agent_id).await? else {
         return Ok(false);
     };
-    if !agent.auto_terminate_after_callback {
+    // A terminal ancestor may already own its workspace while cascading into
+    // this fork. Re-entering its teardown would wait on that same fence.
+    if agent.status == AgentStatus::Terminated || !agent.auto_terminate_after_callback {
         return Ok(false);
     }
     if agent.spawn_callback_id.as_deref() != Some(fulfilled_callback_id) {

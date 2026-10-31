@@ -190,35 +190,16 @@ fn App() -> Element {
         settings_loaded.set(true);
     });
 
+    let (sim_settings, ui_settings) = settings_projections(sim, ui, settings_loaded);
     use_effect(move || {
-        if !settings_loaded() {
-            return;
+        if let Some(params) = sim_settings() {
+            helpers::storage::set_json(SIM_SETTINGS_KEY, &SimSettings { params });
         }
-        let settings = SimSettings {
-            params: sim.read().params.clone(),
-        };
-        helpers::storage::set_json(SIM_SETTINGS_KEY, &settings);
     });
-
     use_effect(move || {
-        if !settings_loaded() {
-            return;
+        if let Some(settings) = ui_settings() {
+            helpers::storage::set_json(UI_SETTINGS_KEY, &settings.into_settings());
         }
-        let ui_r = ui.read();
-        let settings = UiSettings {
-            font_scale: ui_r.agent_panel_font_scale,
-            sidebar_open: ui_r.sidebar_open,
-            agent_panel_open: ui_r.agent_panel_open,
-            typewriter_enabled: Some(ui_r.typewriter_enabled),
-            typewriter_rate_cps: Some(ui_r.typewriter_rate_cps),
-            typewriter_drain_multiplier: Some(ui_r.typewriter_drain_multiplier),
-            show_hotkey_hints: Some(ui_r.show_hotkey_hints),
-            show_xyzoom: Some(ui_r.show_xyzoom),
-            show_minimap: Some(ui_r.show_minimap),
-            terminated_linger_secs: Some(ui_r.terminated_linger_secs),
-        };
-        drop(ui_r);
-        helpers::storage::set_json(UI_SETTINGS_KEY, &settings);
     });
 
     use_effect(move || {
@@ -901,7 +882,7 @@ fn App() -> Element {
             LegacyRoot { visible: show_app, dev_panel_open }
         }
         {production_layer}
-        SimLoop {}
+        SimLoop { graph_mounted: !production_ui_on }
         Toasts {}
         Lightbox {}
         components::card::avatar_modal::AvatarModalHost {}
@@ -941,5 +922,140 @@ fn LegacyRoot(visible: bool, dev_panel_open: bool) -> Element {
             components::shell::questions_panel::QuestionsPanel {}
             FilesPanel {}
         }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct PersistedUi {
+    font_scale: f64,
+    sidebar_open: bool,
+    agent_panel_open: bool,
+    typewriter_enabled: bool,
+    typewriter_rate_cps: f64,
+    typewriter_drain_multiplier: f64,
+    show_hotkey_hints: bool,
+    show_xyzoom: bool,
+    show_minimap: bool,
+    terminated_linger_secs: f64,
+}
+
+impl From<&UiState> for PersistedUi {
+    fn from(ui: &UiState) -> Self {
+        Self {
+            font_scale: ui.agent_panel_font_scale,
+            sidebar_open: ui.sidebar_open,
+            agent_panel_open: ui.agent_panel_open,
+            typewriter_enabled: ui.typewriter_enabled,
+            typewriter_rate_cps: ui.typewriter_rate_cps,
+            typewriter_drain_multiplier: ui.typewriter_drain_multiplier,
+            show_hotkey_hints: ui.show_hotkey_hints,
+            show_xyzoom: ui.show_xyzoom,
+            show_minimap: ui.show_minimap,
+            terminated_linger_secs: ui.terminated_linger_secs,
+        }
+    }
+}
+
+impl PersistedUi {
+    fn into_settings(self) -> UiSettings {
+        UiSettings {
+            font_scale: self.font_scale,
+            sidebar_open: self.sidebar_open,
+            agent_panel_open: self.agent_panel_open,
+            typewriter_enabled: Some(self.typewriter_enabled),
+            typewriter_rate_cps: Some(self.typewriter_rate_cps),
+            typewriter_drain_multiplier: Some(self.typewriter_drain_multiplier),
+            show_hotkey_hints: Some(self.show_hotkey_hints),
+            show_xyzoom: Some(self.show_xyzoom),
+            show_minimap: Some(self.show_minimap),
+            terminated_linger_secs: Some(self.terminated_linger_secs),
+        }
+    }
+}
+
+fn settings_projections(
+    sim: Signal<SimState>,
+    ui: Signal<UiState>,
+    loaded: Signal<bool>,
+) -> (Memo<Option<models::SimParams>>, Memo<Option<PersistedUi>>) {
+    let sim = use_memo(move || loaded().then(|| sim.read().params.clone()));
+    let ui = use_memo(move || loaded().then(|| PersistedUi::from(&*ui.read())));
+    (sim, ui)
+}
+
+#[cfg(test)]
+mod persistence_tests {
+    use super::*;
+    use dioxus::dioxus_core::NoOpMutations;
+    use std::cell::{Cell, RefCell};
+
+    type Inputs = (Signal<SimState>, Signal<UiState>, Signal<bool>);
+    thread_local! {
+        static INPUTS: RefCell<Option<Inputs>> = const { RefCell::new(None) };
+        static SAVES: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+        static SAVED: RefCell<Option<(f64, f64)>> = const { RefCell::new(None) };
+    }
+
+    fn root() -> Element {
+        let sim = use_signal(SimState::default);
+        let ui = use_signal(UiState::default);
+        let loaded = use_signal(|| false);
+        INPUTS.with(|slot| *slot.borrow_mut() = Some((sim, ui, loaded)));
+        let (sim, ui) = settings_projections(sim, ui, loaded);
+        use_effect(move || {
+            if let Some(value) = sim() {
+                SAVES.with(|count| count.set((count.get().0 + 1, count.get().1)));
+                SAVED.with(|saved| {
+                    let font = saved.borrow().as_ref().map_or(0.0, |(_, font)| *font);
+                    *saved.borrow_mut() = Some((value.repulsion_strength, font));
+                });
+            }
+        });
+        use_effect(move || {
+            if let Some(value) = ui() {
+                SAVES.with(|count| count.set((count.get().0, count.get().1 + 1)));
+                SAVED.with(|saved| {
+                    let force = saved.borrow().as_ref().map_or(0.0, |(force, _)| *force);
+                    *saved.borrow_mut() = Some((force, value.font_scale));
+                });
+            }
+        });
+        rsx! {}
+    }
+
+    #[test]
+    fn settings_load_before_save_and_ignore_camera_and_simulation_frames() {
+        SAVES.with(|count| count.set((0, 0)));
+        SAVED.with(|saved| *saved.borrow_mut() = None);
+        let mut dom = VirtualDom::new(root);
+        dom.rebuild_in_place();
+        dom.render_immediate(&mut NoOpMutations);
+        assert_eq!(SAVES.with(Cell::get), (0, 0));
+        dom.in_runtime(|| {
+            let (mut sim, mut ui, mut loaded) = INPUTS.with(|slot| slot.borrow().unwrap());
+            sim.write().params.repulsion_strength = 777.0;
+            ui.write().agent_panel_font_scale = 1.5;
+            loaded.set(true);
+        });
+        dom.render_immediate(&mut NoOpMutations);
+        assert_eq!(SAVES.with(Cell::get), (1, 1));
+        assert_eq!(SAVED.with(|saved| *saved.borrow()), Some((777.0, 1.5)));
+        for _ in 0..4 {
+            dom.in_runtime(|| {
+                let (mut sim, mut ui, _) = INPUTS.with(|slot| slot.borrow().unwrap());
+                sim.write().orbit_angle += 0.1;
+                sim.write().running = true;
+                ui.write().camera.zoom += 0.1;
+            });
+            dom.render_immediate(&mut NoOpMutations);
+        }
+        assert_eq!(SAVES.with(Cell::get), (1, 1));
+        dom.in_runtime(|| {
+            let (mut sim, mut ui, _) = INPUTS.with(|slot| slot.borrow().unwrap());
+            sim.write().params.repulsion_strength = 888.0;
+            ui.write().agent_panel_font_scale = 1.75;
+        });
+        dom.render_immediate(&mut NoOpMutations);
+        assert_eq!(SAVES.with(Cell::get), (2, 2));
     }
 }

@@ -879,7 +879,7 @@ async fn termination_status_waits_for_restore_workspace_gate() {
     let pool = crate::common::test_pool().await;
     let agent = crate::common::create_test_agent(&pool, "terminate-gate", None).await;
     let responder = crate::common::create_test_agent(&pool, "gate-responder", None).await;
-    db::create_callback(
+    let callback = db::create_callback(
         &pool,
         &db::MessageSender::Agent(agent.id.clone()),
         Some(&responder.id),
@@ -904,50 +904,36 @@ async fn termination_status_waits_for_restore_workspace_gate() {
     std::fs::write(dir.join("old-private"), "remove me").unwrap();
     let gate = saturn::workspace::lock_agent_workspace(&agent.id).await;
     let (events, mut rx) = broadcast::channel(32);
-    let pool2 = pool.clone();
-    let id = agent.id.clone();
-    let task = tokio::spawn(async move {
-        saturn::lifecycle::terminate(
-            &pool2,
-            &events,
-            &ws,
-            &crate::common::empty_interrupt_map(),
-            &id,
-            "test",
-        )
-        .await
-        .unwrap()
-    });
-    // The callback event proves termination passed its pre-transition work.
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        loop {
-            if matches!(rx.recv().await.unwrap(), SystemEvent::CallbackFailed { .. }) {
-                break;
-            }
-        }
-    })
-    .await
-    .expect("termination reached the transition gate");
-    // Never cancel a query: this fixture loses its sole in-memory connection.
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(150);
-    loop {
-        assert_ne!(
-            db::get_agent(&pool, &agent.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .status,
-            AgentStatus::Terminated,
-            "termination DB status bypassed the restore gate"
-        );
-        if tokio::time::Instant::now() >= deadline {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    assert!(!task.is_finished());
+    let interrupts = crate::common::empty_interrupt_map();
+    let termination =
+        saturn::lifecycle::terminate(&pool, &events, &ws, &interrupts, &agent.id, "test");
+    tokio::pin!(termination);
+    // Poll the real termination future up to its held workspace boundary.
+    // The old callback-failed handshake was itself the pre-claim side effect
+    // this repair removes; neither terminal status nor callbacks may change.
+    assert!(futures::poll!(termination.as_mut()).is_pending());
+    assert_eq!(
+        db::get_agent(&pool, &agent.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentStatus::Idle
+    );
+    assert_eq!(
+        db::get_callback(&pool, &callback.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        db::CallbackStatus::Pending
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "a held admission cannot publish terminal or callback events"
+    );
     drop(gate);
-    let outcome = task.await.unwrap();
+    let outcome = termination.await.unwrap();
     assert!(outcome.transitioned && outcome.workspace_cleaned);
     assert!(!dir.exists());
     assert_eq!(

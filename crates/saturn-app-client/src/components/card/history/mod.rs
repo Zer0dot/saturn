@@ -39,6 +39,73 @@ fn history_request_current(
             .is_ok_and(|current| current.epoch(id) == epoch)
 }
 
+#[derive(Clone, PartialEq)]
+struct HistoryInputs {
+    entries: Vec<HistoryEntry>,
+    names: std::collections::HashMap<String, String>,
+    sender: (String, String, Option<String>),
+}
+
+impl HistoryInputs {
+    fn sender(&self) -> SenderInfo {
+        SenderInfo {
+            default_name: self.sender.0.clone(),
+            default_color: self.sender.1.clone(),
+            current_user_id: self.sender.2.clone(),
+        }
+    }
+
+    fn project(&self) -> Vec<(String, items::DisplayItem)> {
+        let graph = GraphState {
+            nodes: self
+                .names
+                .iter()
+                .map(|(id, name)| {
+                    (
+                        id.clone(),
+                        crate::models::AgentNode::new(id.clone(), name.clone(), None, None, None),
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        };
+        build_display_items(&self.entries, &graph, &self.sender())
+    }
+}
+
+fn use_history_inputs(
+    entries: Signal<Vec<HistoryEntry>>,
+    graph: Signal<GraphState>,
+    user: Signal<CurrentUserState>,
+) -> Memo<HistoryInputs> {
+    let names = use_memo(move || {
+        graph
+            .read()
+            .nodes
+            .iter()
+            .map(|(id, node)| (id.clone(), node.title.clone()))
+            .collect()
+    });
+    let sender = use_memo(move || {
+        user.read()
+            .user
+            .as_ref()
+            .map(|user| {
+                (
+                    user.display_name.clone(),
+                    user_color(&user.id).to_owned(),
+                    Some(user.id.clone()),
+                )
+            })
+            .unwrap_or_else(|| ("User".into(), "#7a92b0".into(), None))
+    });
+    use_memo(move || HistoryInputs {
+        entries: entries(),
+        names: names(),
+        sender: sender(),
+    })
+}
+
 #[component]
 pub fn HistoryView(agent_id: String) -> Element {
     let sim = use_context::<Signal<SimState>>();
@@ -544,7 +611,8 @@ pub fn HistoryView(agent_id: String) -> Element {
         }
     };
 
-    let entry_list = entries.read().clone();
+    let history_inputs = use_history_inputs(entries, graph, current_user);
+    let display_items = use_memo(move || history_inputs.read().project());
     // Read at the top level, not inside block-wrapped rsx below, or reactivity
     // tracking silently fails and the "Sending…" bubble only updates on
     // unrelated re-renders.
@@ -571,22 +639,7 @@ pub fn HistoryView(agent_id: String) -> Element {
     let expanded_snapshot = expanded_set.read().clone();
 
     // Resolve current user info for sender attribution on human-sent messages.
-    let sender_info = {
-        let cu = current_user.read();
-        match cu.user.as_ref() {
-            Some(u) => SenderInfo {
-                default_name: u.display_name.clone(),
-                default_color: user_color(&u.id).to_string(),
-                current_user_id: Some(u.id.clone()),
-            },
-            None => SenderInfo {
-                default_name: "User".to_string(),
-                // Saturn sky tone — fallback during the bootstrap window.
-                default_color: "#7a92b0".to_string(),
-                current_user_id: None,
-            },
-        }
-    };
+    let sender_info = history_inputs.read().sender();
 
     // Agent title and status for labeling + executing indicator.
     let agent_node = graph_read.nodes.get(&agent_id);
@@ -603,7 +656,7 @@ pub fn HistoryView(agent_id: String) -> Element {
     let agent_compacting = agent_node.is_some_and(|n| n.compacting);
 
     // Merges consecutive ToolCall + ToolResponse pairs into display items.
-    let display_items = build_display_items(&entry_list, &graph_read, &sender_info);
+    let display_items = display_items.read();
 
     // Resolve the same name+color the finalized self-sent entry will use.
     let (optimistic_name, optimistic_color) = optimistic_sender(&sender_info);
@@ -620,7 +673,7 @@ pub fn HistoryView(agent_id: String) -> Element {
     } else {
         "display: none;"
     };
-    let empty_display = if entry_list.is_empty() && !loading() {
+    let empty_display = if entries.read().is_empty() && !loading() {
         ""
     } else {
         "display: none;"
@@ -1414,5 +1467,95 @@ mod request_freshness_tests {
         assert!(!history_request_current(
             "a", 2, epoch, agent, navigation, stream
         ));
+    }
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+    use dioxus::dioxus_core::NoOpMutations;
+    use std::cell::{Cell, RefCell};
+
+    type Inputs = (
+        Signal<Vec<HistoryEntry>>,
+        Signal<GraphState>,
+        Signal<CurrentUserState>,
+        Signal<usize>,
+    );
+    thread_local! {
+        static INPUTS: RefCell<Option<Inputs>> = const { RefCell::new(None) };
+        static PROJECTS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn root() -> Element {
+        let entries = use_signal(|| {
+            vec![HistoryEntry {
+                origin: None,
+                msg_type: None,
+                message_id: None,
+                seq: Some(1),
+                role: "Assistant".into(),
+                content: serde_json::json!("hello"),
+                created_at: 1.0,
+                from: None,
+            }]
+        });
+        let graph = use_signal(|| GraphState {
+            nodes: [(
+                "a".into(),
+                crate::models::AgentNode::new("a".into(), "A".into(), None, None, None),
+            )]
+            .into(),
+            ..Default::default()
+        });
+        let user = use_signal(CurrentUserState::default);
+        let visible = use_signal(|| 0usize);
+        INPUTS.with(|slot| *slot.borrow_mut() = Some((entries, graph, user, visible)));
+        let inputs = use_history_inputs(entries, graph, user);
+        let items = use_memo(move || {
+            PROJECTS.with(|count| count.set(count.get() + 1));
+            inputs.read().project()
+        });
+        let _ = items();
+        let _ = visible();
+        rsx! {}
+    }
+
+    #[test]
+    fn typewriter_frames_skip_legacy_projection_and_real_inputs_recompute() {
+        PROJECTS.with(|count| count.set(0));
+        let mut dom = VirtualDom::new(root);
+        dom.rebuild_in_place();
+        for _ in 0..4 {
+            dom.in_runtime(|| {
+                let (_, mut graph, _, mut visible) = INPUTS.with(|slot| slot.borrow().unwrap());
+                visible += 1;
+                graph.write().nodes.get_mut("a").unwrap().inbox_count += 1;
+            });
+            dom.render_immediate(&mut NoOpMutations);
+        }
+        assert_eq!(PROJECTS.with(Cell::get), 1);
+        dom.in_runtime(|| {
+            let (_, mut graph, _, _) = INPUTS.with(|slot| slot.borrow().unwrap());
+            graph.write().nodes.get_mut("a").unwrap().title = "Renamed".into();
+        });
+        dom.render_immediate(&mut NoOpMutations);
+        assert_eq!(PROJECTS.with(Cell::get), 2);
+        dom.in_runtime(|| {
+            let (mut entries, _, _, _) = INPUTS.with(|slot| slot.borrow().unwrap());
+            entries.write()[0].content = serde_json::json!("changed");
+        });
+        dom.render_immediate(&mut NoOpMutations);
+        assert_eq!(PROJECTS.with(Cell::get), 3);
+        dom.in_runtime(|| {
+            let (_, _, mut user, _) = INPUTS.with(|slot| slot.borrow().unwrap());
+            user.write().user = Some(crate::models::User {
+                id: "u".into(),
+                display_name: "User".into(),
+                ..Default::default()
+            });
+        });
+        dom.render_immediate(&mut NoOpMutations);
+        assert_eq!(PROJECTS.with(Cell::get), 4);
     }
 }

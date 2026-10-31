@@ -127,9 +127,9 @@ class LauncherProgressTest(unittest.TestCase):
 
     def test_zero_exit_requires_current_complete_actual_outcomes_and_fault_free_browser(self):
         cases = (
-            ('full', 164, 0, 'legacy settings held hydration preserves admitted edits',
+            ('full', 167, 0, 'legacy settings held hydration preserves admitted edits',
              'legacy settings suite completes with restored owned state'),
-            ('management', 41, 123,
+            ('management', 41, 126,
              'management #410 local name commit is explicit, Enter-efficient and never autosaves',
              'next16 management restores owned fixtures and the host route'),
         )
@@ -151,7 +151,7 @@ class LauncherProgressTest(unittest.TestCase):
             manifest = launcher.profile_policy.make_manifest(launcher.ROOT, profile, 'a'*40, 'b'*32)
             self.assertEqual(len(manifest['expected_names']), count)
             self.assertEqual(len(manifest['not_selected']), not_selected)
-            self.assertEqual(manifest['full_count'], 164)
+            self.assertEqual(manifest['full_count'], 167)
             self.assertNotEqual(child, wrapper)
             self.assertIn(child, manifest['expected_names'])
             self.assertIn(wrapper, manifest['expected_names'])
@@ -172,7 +172,7 @@ class LauncherProgressTest(unittest.TestCase):
                     elif mutation == 'manifest-schema':
                         supplied['schema'] = value['schema'] = True
                     elif mutation == 'missing-full-count': del supplied['full_count']
-                    elif mutation == 'float-full-count': supplied['full_count'] = 164.0
+                    elif mutation == 'float-full-count': supplied['full_count'] = 167.0
                     elif mutation == 'wrong-full-count': supplied['full_count'] = 158
                     elif mutation == 'missing-hash':
                         del supplied['source_files']['scripts/ui-legacy-settings-runtime.cjs']

@@ -8,7 +8,9 @@ pub mod ping;
 use crate::config::{Config, ResolvedTiers};
 #[cfg(test)]
 use crate::db::AgentStatus;
-use crate::db::{self, Agent, ReadyAgent, SqlitePool};
+#[cfg(test)]
+use crate::db::ReadyAgent;
+use crate::db::{self, Agent, SqlitePool};
 use crate::events::{self, SystemEvent};
 use crate::executor::ExecutorContext;
 use crate::tools::protected::ProtectedPaths;
@@ -288,13 +290,16 @@ pub fn available_dispatch_slots(max_concurrent: usize, executing: usize, parked:
 /// (a human is waiting; a saturated cap must not read as a dead send); the
 /// rest fill `available_slots` in ready order (urgent-first from the query).
 /// Over-cap dispatches self-heal: slot math saturates to zero on later ticks.
-fn select_dispatch_batch(ready: Vec<ReadyAgent>, available_slots: usize) -> Vec<Agent> {
+fn select_dispatch_batch<T>(
+    ready: Vec<T>,
+    available_slots: usize,
+    user_priority: impl Fn(&T) -> bool,
+) -> Vec<T> {
     // User-priority bypasses the cap; machine-urgent only pre-sorts, awaits a slot.
-    let (bypass, capped): (Vec<_>, Vec<_>) = ready.into_iter().partition(|r| r.user_priority);
+    let (bypass, capped): (Vec<_>, Vec<_>) = ready.into_iter().partition(user_priority);
     bypass
         .into_iter()
         .chain(capped.into_iter().take(available_slots))
-        .map(|r| r.agent)
         .collect()
 }
 
@@ -430,6 +435,46 @@ pub async fn claim_dispatch_turn(
     }
 }
 
+fn spawn_idle_expiry_worker(
+    pool: SqlitePool,
+    events: broadcast::Sender<SystemEvent>,
+    workspace: crate::config::WorkspaceConfig,
+    interrupt_map: InterruptMap,
+    idle_timeout_secs: u64,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        match db::list_agents_for_termination(&pool, idle_timeout_secs).await {
+            Ok(agents) if !agents.is_empty() => {
+                for agent in agents {
+                    info!(
+                        "Auto-terminating idle agent: {} ({})",
+                        agent.title, agent.id
+                    );
+                    match crate::lifecycle::terminate_if_expired(
+                        &pool,
+                        &events,
+                        &workspace,
+                        &interrupt_map,
+                        &agent.id,
+                        idle_timeout_secs,
+                    )
+                    .await
+                    {
+                        Ok(outcome) if outcome.transitioned => {}
+                        Ok(_) => debug!(
+                            "Agent {} no longer idle at auto-termination time, skipping",
+                            agent.id
+                        ),
+                        Err(e) => warn!("Failed to terminate {}: {}", agent.id, e),
+                    }
+                }
+            }
+            Err(e) => warn!("Error finding agents for termination: {}", e),
+            _ => {}
+        }
+    })
+}
+
 pub async fn run_dispatcher(deps: DispatcherDeps) {
     let DispatcherDeps {
         pool,
@@ -494,6 +539,9 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
 
     let mut next_workspace_retry = std::time::Instant::now();
     let mut workspace_retry_task: Option<tokio::task::JoinHandle<()>> = None;
+    // Exactly one owned expiry worker may wait on filesystem teardown. The
+    // dispatcher continues schedules, watchers and readiness while it runs.
+    let mut idle_expiry_task: Option<tokio::task::JoinHandle<()>> = None;
     loop {
         // Pause gate: skip every per-tick step; executing turns finish
         // naturally. In-memory only (no restart persistence).
@@ -547,34 +595,29 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
             warn!("Watcher tick failed: {}", e);
         }
 
-        match db::list_agents_for_termination(&pool, config.dispatcher.idle_timeout_secs).await {
-            Ok(agents) if !agents.is_empty() => {
-                for agent in agents {
-                    info!(
-                        "Auto-terminating idle agent: {} ({})",
-                        agent.title, agent.id
-                    );
-                    match crate::lifecycle::terminate(
-                        &pool,
-                        &events,
-                        &config.workspace,
-                        &interrupt_map,
-                        &agent.id,
-                        "expired",
-                    )
-                    .await
-                    {
-                        Ok(outcome) if outcome.transitioned => {}
-                        Ok(_) => debug!(
-                            "Agent {} no longer idle at auto-termination time, skipping",
-                            agent.id
-                        ),
-                        Err(e) => warn!("Failed to terminate {}: {}", agent.id, e),
-                    }
+        if idle_expiry_task
+            .as_ref()
+            .is_some_and(|task| task.is_finished())
+        {
+            if let Some(task) = idle_expiry_task.take() {
+                if let Err(error) = task.await {
+                    warn!(%error, "idle expiry worker failed");
                 }
             }
-            Err(e) => warn!("Error finding agents for termination: {}", e),
-            _ => {}
+        }
+        if idle_expiry_task.is_none() {
+            let pool = pool.clone();
+            let events = events.clone();
+            let workspace = config.workspace.clone();
+            let interrupt_map = interrupt_map.clone();
+            let idle_timeout_secs = config.dispatcher.idle_timeout_secs;
+            idle_expiry_task = Some(spawn_idle_expiry_worker(
+                pool,
+                events,
+                workspace,
+                interrupt_map,
+                idle_timeout_secs,
+            ));
         }
 
         match db::list_idle_workstreams(&pool).await {
@@ -653,7 +696,7 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
             _ => {}
         }
 
-        let ready_agents = match db::list_ready_agents(&pool).await {
+        let ready_agents = match db::list_ready_agent_candidates(&pool).await {
             Ok(agents) => agents,
             Err(e) => {
                 warn!("Error finding ready agents: {}", e);
@@ -689,7 +732,7 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
             );
         }
         let waiting = ready_agents.len();
-        let batch = select_dispatch_batch(ready_agents, available_slots);
+        let batch = select_dispatch_batch(ready_agents, available_slots, |r| r.user_priority);
         if batch.is_empty() {
             debug!(
                 "Max concurrent reached ({}/{}), {} agents waiting",
@@ -706,7 +749,15 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
         );
 
         // Reserve controls before accepting a copied batch.
-        for agent in batch {
+        for candidate in batch {
+            let agent = match db::get_agent(&pool, &candidate.id).await {
+                Ok(Some(agent)) => agent,
+                Ok(None) => continue,
+                Err(error) => {
+                    warn!(agent_id = %candidate.id, %error, "Failed to hydrate selected ready agent");
+                    continue;
+                }
+            };
             let (claim, interrupt_rx) =
                 match claim_dispatch_turn(&pool, &interrupt_map, &agent.id).await {
                     Ok(Some(turn)) => turn,
@@ -964,9 +1015,9 @@ mod tests {
     }
 
     fn batch_ids(ready_list: Vec<ReadyAgent>, slots: usize) -> Vec<String> {
-        select_dispatch_batch(ready_list, slots)
+        select_dispatch_batch(ready_list, slots, |r| r.user_priority)
             .into_iter()
-            .map(|a| a.id)
+            .map(|r| r.agent.id)
             .collect()
     }
 
@@ -1010,6 +1061,107 @@ mod tests {
             .expect("in-memory pool");
         crate::db::run_migrations(&pool).await.expect("migrations");
         pool
+    }
+
+    #[tokio::test]
+    async fn held_expiry_cleanup_does_not_block_unrelated_ready_admission() {
+        let pool = memory_pool().await;
+        crate::db::ensure_system_user(&pool).await.unwrap();
+        let victim = db::create_agent(
+            &pool,
+            "expired",
+            None,
+            None,
+            Some(1),
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE agents SET last_activity = 0 WHERE id = ?")
+            .bind(&victim.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let workspace = crate::config::WorkspaceConfig {
+            enabled: true,
+            root: root.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let interrupts = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let (events, _) = broadcast::channel(16);
+        let held_cleanup = crate::workspace::lock_agent_workspace(&victim.id).await;
+        let worker =
+            spawn_idle_expiry_worker(pool.clone(), events, workspace, interrupts.clone(), 1);
+        // The held workspace fence deliberately stops expiry before its CAS;
+        // unrelated dispatch must still progress while the owned worker waits.
+        tokio::task::yield_now().await;
+        assert!(
+            !worker.is_finished(),
+            "the workspace gate must still hold cleanup"
+        );
+        let live = db::create_agent(&pool, "ready", None, None, Some(0), None, None, None, false)
+            .await
+            .unwrap();
+        db::create_message(
+            &pool,
+            &db::MessageSender::System,
+            &live.id,
+            db::MessageType::Standard,
+            db::Urgency::Normal,
+            None,
+            "work",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let candidates = tokio::time::timeout(
+            Duration::from_secs(5),
+            db::list_ready_agent_candidates(&pool),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(candidates.len(), 1);
+        let selected = select_dispatch_batch(candidates, 1, |r| r.user_priority);
+        let turn = tokio::time::timeout(
+            Duration::from_secs(5),
+            claim_dispatch_turn(&pool, &interrupts, &selected[0].id),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            turn.is_some(),
+            "ready admission must progress before cleanup is released"
+        );
+        assert!(!worker.is_finished());
+        drop(held_cleanup);
+        tokio::time::timeout(Duration::from_secs(5), worker)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
+    fn thin_candidates_keep_human_priority_bypass_at_zero_slots() {
+        let candidates = vec![
+            db::ReadyAgentCandidate {
+                id: "machine".into(),
+                user_priority: false,
+            },
+            db::ReadyAgentCandidate {
+                id: "human".into(),
+                user_priority: true,
+            },
+        ];
+        let batch = select_dispatch_batch(candidates, 0, |r| r.user_priority);
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].id, "human");
     }
 
     fn test_turn_deps(

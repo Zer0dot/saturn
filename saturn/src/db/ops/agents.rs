@@ -1054,9 +1054,9 @@ fn row_to_ready_agent(r: ReadyAgentRow) -> ReadyAgent {
 /// `get_next_message`'s eligibility, else ready agents dispatch to no-ops.
 /// Ordered for slot contention: user-priority first (cap bypass), then any
 /// urgent, then oldest-waiting message; flags aggregate eligible rows only.
-pub async fn list_ready_agents(pool: &SqlitePool) -> Result<Vec<ReadyAgent>, sqlx::Error> {
-    sqlx::query_as::<_, ReadyAgentRow>(&format!(
-        "SELECT {AGENT_COLUMNS_A},
+fn ready_agent_query(columns: &str) -> String {
+    format!(
+        "SELECT {columns},
                 MAX(m.urgency = 'priority' AND m.sender_kind = 'user') AS user_priority
          FROM agents a
          INNER JOIN messages m ON m.to_agent = a.id AND m.processed = 0
@@ -1069,10 +1069,30 @@ pub async fn list_ready_agents(pool: &SqlitePool) -> Result<Vec<ReadyAgent>, sql
            )
          GROUP BY a.id
          ORDER BY user_priority DESC, MAX(m.urgency = 'priority') DESC, MIN(m.created_at) ASC"
-    ))
-    .fetch_all(pool)
-    .await
-    .map(|rows| rows.into_iter().map(row_to_ready_agent).collect())
+    )
+}
+
+/// Minimal contention scan: prompts and other per-agent metadata are hydrated
+/// only after selecting this tick's capped/user-priority candidate batch.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ReadyAgentCandidate {
+    pub id: String,
+    pub user_priority: bool,
+}
+
+pub async fn list_ready_agent_candidates(
+    pool: &SqlitePool,
+) -> Result<Vec<ReadyAgentCandidate>, sqlx::Error> {
+    sqlx::query_as(&ready_agent_query("a.id"))
+        .fetch_all(pool)
+        .await
+}
+
+pub async fn list_ready_agents(pool: &SqlitePool) -> Result<Vec<ReadyAgent>, sqlx::Error> {
+    sqlx::query_as::<_, ReadyAgentRow>(&ready_agent_query(AGENT_COLUMNS_A))
+        .fetch_all(pool)
+        .await
+        .map(|rows| rows.into_iter().map(row_to_ready_agent).collect())
 }
 
 /// Find agents eligible for auto-termination: idle past the timeout, no
@@ -1104,6 +1124,28 @@ pub async fn list_agents_for_termination(
     .fetch_all(pool)
     .await
     .map(|rows| rows.into_iter().map(row_to_agent).collect())
+}
+
+/// Recheck the complete idle-expiry predicate while holding SQLite's writer
+/// boundary. A stale scan is never permission to terminate a newly busy agent.
+pub async fn claim_idle_agent_expiry(
+    pool: &SqlitePool,
+    id: &str,
+    idle_timeout_secs: u64,
+) -> Result<bool, sqlx::Error> {
+    let ts = now();
+    let global_timeout = idle_timeout_secs as i64;
+    let result = sqlx::query(
+        "UPDATE agents SET status = 'terminated', last_activity = ?
+         WHERE id = ? AND status = 'idle'
+           AND workstream IS NULL
+           AND COALESCE(idle_timeout_secs, ?) > 0
+           AND last_activity < (? - COALESCE(idle_timeout_secs, ?))
+           AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.to_agent = agents.id AND m.processed = 0)
+           AND NOT EXISTS (SELECT 1 FROM callbacks c WHERE c.sender_kind = 'agent' AND c.sender_id = agents.id AND c.status = 'pending')
+           AND NOT EXISTS (SELECT 1 FROM callbacks c WHERE c.to_agent = agents.id AND c.status = 'pending')"
+    ).bind(ts).bind(id).bind(global_timeout).bind(ts).bind(global_timeout).execute(pool).await?;
+    Ok(result.rows_affected() != 0)
 }
 
 /// Search live persistent agents by title/role, excluding the caller.

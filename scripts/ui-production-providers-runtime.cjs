@@ -12,6 +12,48 @@ async function until(read, predicate, label, timeout = 15000) {
   throw new Error(`Timed out: ${label}`);
 }
 
+async function restoreProvidersRuntime({request, baseURL, before, providerID, displayName}) {
+  const base = new URL(baseURL), failures = [];
+  const attempt = async action => {
+    try { await action(); } catch (error) { failures.push(error); }
+  };
+  const call = async (method, path, data) => {
+    const response = await request.fetch(new URL(`/api/v1${path}`, base).href, {
+      method, headers: {Origin: base.origin}, ...(data === undefined ? {} : {data}),
+    });
+    assert.equal(response.status(), method === 'GET' ? 200 : 204, `restore ${method} ${path}`);
+    return method === 'GET' ? response.json() : undefined;
+  };
+  const settings = [
+    ['/settings/tier-models', before.tier],
+    ['/settings/models/default', before.default],
+    ['/settings/reasoning-effort', before.effort],
+  ];
+  for (const [path, value] of settings) await attempt(() => call('POST', path, value));
+  await attempt(async () => {
+    const owned = row => row.id === providerID || row.display_name === displayName;
+    for (const row of (await call('GET', '/custom-providers')).providers.filter(owned)) {
+      await call('DELETE', `/custom-providers/${encodeURIComponent(row.id)}`);
+    }
+    assert.equal((await call('GET', '/custom-providers')).providers.some(owned), false);
+  });
+  await attempt(async () => {
+    if ((await call('GET', '/provider-keys')).groq) await call('DELETE', '/provider-keys/groq');
+    assert.equal((await call('GET', '/provider-keys')).groq, false);
+  });
+  for (const provider of ['tavily', 'exa']) await attempt(async () => {
+    if ((await call('GET', '/web-search')).providers[provider].removable) {
+      await call('DELETE', `/web-search/keys/${provider}`);
+    }
+    assert.equal((await call('GET', '/web-search')).providers[provider].set, false);
+  });
+  for (const [path, value] of settings) await attempt(async () => {
+    assert.deepEqual(await call('GET', path), value, `canonical restore ${path}`);
+  });
+  await attempt(async () => assert.deepEqual(await call('GET', '/web-search'), before.search));
+  if (failures.length) throw new AggregateError(failures, 'provider fixture restoration failed');
+}
+
 async function runProvidersRuntime({ page, baseURL, isolated }) {
   assert.equal(isolated, true, 'disposable synthetic runtime required');
   const base = new URL(baseURL);
@@ -44,12 +86,16 @@ async function runProvidersRuntime({ page, baseURL, isolated }) {
   };
   const models = settings.locator('[data-testid="settings-providers"]');
   const connections = settings.locator('[data-testid="settings-connections"]');
-  let providerID;
+  let providerID, primaryError;
   const acceptDialog = async action => {
     page.once('dialog', dialog => dialog.accept());
     await action();
   };
   try {
+    const rejected = await request.post(new URL('/api/v1/settings/tier-models', base).href, {data: beforeTier});
+    assert.equal(rejected.status(), 403, 'management mutation without Origin is rejected');
+    assert.equal((await rejected.json()).code, 'management_origin_required');
+    assert.deepEqual(await read('/settings/tier-models'), beforeTier, 'rejected request cannot mutate tiers');
     await category('Models & providers');
     await models.getByLabel('Add provider', { exact: true }).waitFor();
     await models.locator('#provider-catalog').selectOption('groq');
@@ -155,19 +201,20 @@ async function runProvidersRuntime({ page, baseURL, isolated }) {
     assert.ok(!storage.includes(secret), 'no credential persistence in browser storage');
     assert.deepEqual(failures, []);
     return { providerID, modelID, checks: ['write-only provider keys', 'real SSRF rejection and draft retention', 'manual custom model catalog', 'fixed tier/default', 'all effort values', 'context override/reset', 'search keys/selection', 'GitHub setup/PAT-cancel presentation'], limitations: ['No external discovery or inference requested', 'No GitHub/PAT validation/installation or Codex consent performed', 'Private-host positive revoke requires separately seeded synthetic grant'] };
+  } catch (error) {
+    primaryError = error;
+    throw error;
   } finally {
-    // Restore only this disposable fixture's settings; never external credentials.
-    await request.post(new URL('/api/v1/settings/tier-models', base).href, { data: beforeTier });
-    await request.post(new URL('/api/v1/settings/models/default', base).href, { data: beforeDefault });
-    await request.post(new URL('/api/v1/settings/reasoning-effort', base).href, { data: beforeEffort });
-    if (providerID) await request.delete(new URL(`/api/v1/custom-providers/${providerID}`, base).href);
-    await request.delete(new URL('/api/v1/provider-keys/groq', base).href);
-    await request.delete(new URL('/api/v1/web-search/keys/tavily', base).href);
-    await request.delete(new URL('/api/v1/web-search/keys/exa', base).href);
-    page.off('pageerror', onPageError);
+    try {
+      await restoreProvidersRuntime({request, baseURL, providerID, displayName,
+        before: {tier: beforeTier, default: beforeDefault, effort: beforeEffort, search: beforeSearch}});
+    } catch (error) {
+      if (primaryError) throw new AggregateError([primaryError, error], 'provider case and restoration failed');
+      throw error;
+    } finally { page.off('pageerror', onPageError); }
   }
 }
-module.exports = { runProvidersRuntime };
+module.exports = { runProvidersRuntime, restoreProvidersRuntime };
 
 // Response-fixture-only projection. Never navigate to consent or call a provider.
 async function runProvidersFixtures({ page, isolated }) {

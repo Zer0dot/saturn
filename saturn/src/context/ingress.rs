@@ -183,6 +183,24 @@ fn reference_legacy_attachment(
     )))
 }
 
+fn automatic_provenance(
+    rows: Vec<(String, String, String)>,
+) -> std::collections::HashMap<String, (String, String)> {
+    let mut provenance = std::collections::HashMap::with_capacity(rows.len());
+    for (original, paths, payload) in rows {
+        let Ok(message) = serde_json::from_str::<ChatMessage>(&original) else {
+            continue;
+        };
+        let Ok(key) = serde_json::to_string(&message) else {
+            continue;
+        };
+        // Same first-match rule as the former ordered Vec::find. Never let a
+        // duplicate later row replace its authoritative paths or payload.
+        provenance.entry(key).or_insert((paths, payload));
+    }
+    provenance
+}
+
 pub(crate) async fn reference_automatic_history(
     pool: &sqlx::SqlitePool,
     agent_id: &str,
@@ -194,21 +212,13 @@ pub(crate) async fn reference_automatic_history(
     ).bind(agent_id).fetch_all(pool).await?;
     // Canonical typed serialization tolerates JSON key order/omitted None
     // fields while requiring the complete authoritative message shape.
-    let rows = rows
-        .into_iter()
-        .filter_map(|(original, paths, payload)| {
-            let message: ChatMessage = serde_json::from_str(&original).ok()?;
-            Some((serde_json::to_string(&message).ok()?, paths, payload))
-        })
-        .collect::<Vec<_>>();
+    let provenance = automatic_provenance(rows);
     for message in messages {
         if message.role != genai::chat::ChatRole::User {
             continue;
         }
         let serialized = serde_json::to_string(message).map_err(std::io::Error::other)?;
-        let Some((_, paths, payload)) =
-            rows.iter().find(|(original, _, _)| *original == serialized)
-        else {
+        let Some((paths, payload)) = provenance.get(&serialized) else {
             continue;
         };
         let paths: Vec<String> = serde_json::from_str(paths).unwrap_or_default();
@@ -463,18 +473,77 @@ pub(crate) fn check_request(
     tools: &[Tool],
     input_budget: usize,
 ) -> std::io::Result<()> {
+    check_request_accounting(messages, tools, input_budget).map(|_| ())
+}
+
+pub(crate) fn check_request_accounting(
+    messages: &[ChatMessage],
+    tools: &[Tool],
+    input_budget: usize,
+) -> std::io::Result<super::RequestAccounting> {
     check_request_bytes(messages, tools, input_budget)?;
-    let tokens = super::count_history_tokens(messages) + super::count_tools_def_tokens(tools);
+    let accounting = super::request_accounting(messages, tools);
+    let tokens = accounting.total_tokens();
     if tokens > input_budget {
         return Err(std::io::Error::other(format!("request exceeds selected model input budget ({tokens} tokens, {input_budget} available); no provider request sent")));
     }
-    Ok(())
+    Ok(accounting)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use genai::chat::{MessageContent, ToolCall, ToolResponse};
+
+    #[test]
+    fn provenance_index_preserves_exact_typed_shape_and_first_match() {
+        let original = ChatMessage::user("same authoritative shape");
+        let canonical = serde_json::to_string(&original).unwrap();
+        let index = automatic_provenance(vec![
+            ("malformed".into(), "ignored".into(), "ignored".into()),
+            (
+                serde_json::to_string_pretty(&original).unwrap(),
+                "first-paths".into(),
+                "first-payload".into(),
+            ),
+            (
+                canonical.clone(),
+                "later-paths".into(),
+                "later-payload".into(),
+            ),
+            (
+                serde_json::to_string(&ChatMessage::assistant("same authoritative shape")).unwrap(),
+                "assistant-paths".into(),
+                "assistant-payload".into(),
+            ),
+        ]);
+        assert_eq!(index.len(), 2);
+        assert_eq!(
+            index[&canonical],
+            ("first-paths".into(), "first-payload".into())
+        );
+        assert!(!index
+            .contains_key(&serde_json::to_string(&ChatMessage::user("edited shape")).unwrap()));
+    }
+
+    #[test]
+    fn final_accounting_keeps_exact_budget_and_byte_checks() {
+        let messages = vec![
+            ChatMessage::system("policy"),
+            ChatMessage::user("hello 世界"),
+        ];
+        let tokens = super::super::count_history_tokens(&messages);
+        let accounting = check_request_accounting(&messages, &[], tokens).unwrap();
+        assert_eq!(accounting.history_tokens, tokens);
+        assert_eq!(accounting.total_tokens(), tokens);
+        assert_eq!(accounting.native_tool_tokens, 0);
+        assert!(check_request(&messages, &[], tokens - 1).is_err());
+        let oversized = vec![ChatMessage::user("x".repeat(1024 * 1024 + 1))];
+        assert!(check_request(&oversized, &[], 1)
+            .unwrap_err()
+            .to_string()
+            .contains("byte"));
+    }
 
     fn archived_files(dir: &Path) -> Vec<Vec<u8>> {
         std::fs::read_dir(dir)

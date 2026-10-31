@@ -528,6 +528,29 @@ pub async fn create_callback_request_message(
     attachments: Option<&[String]>,
 ) -> Result<(Callback, Message), sqlx::Error> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    // The writer reservation orders admission with terminal transitions. If
+    // termination wins first, its sweep cannot be followed by a new pending
+    // obligation; if admission wins first, the later sweep observes both rows.
+    let recipient_active: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM agents WHERE id = ? AND status != 'terminated')",
+    )
+    .bind(to_agent)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !recipient_active {
+        return Err(sqlx::Error::RowNotFound);
+    }
+    if let MessageSender::Agent(asker_id) = asker {
+        let asker_active: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM agents WHERE id = ? AND status != 'terminated')",
+        )
+        .bind(asker_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !asker_active {
+            return Err(sqlx::Error::RowNotFound);
+        }
+    }
     let callback = create_callback(
         &mut *tx,
         asker,

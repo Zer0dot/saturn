@@ -1244,8 +1244,11 @@ mod tests {
         let source = tempfile::TempDir::new().unwrap();
         let db = source.path().join("saturn.db");
         let pool = seed_runtime_db(db.to_str().unwrap()).await;
+        let snapshot = source.path().join("snapshot.db");
+        vacuum_into(&pool, &snapshot).await.unwrap();
         pool.close().await;
-        let db_bytes = std::fs::read(&db).unwrap();
+        validate_runtime_db(&snapshot).await.unwrap();
+        let db_bytes = std::fs::read(&snapshot).unwrap();
         let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         let mut tarball = tar::Builder::new(encoder);
         for name in [RUNTIME_DB_MEMBER, VIZ_DB_MEMBER] {
