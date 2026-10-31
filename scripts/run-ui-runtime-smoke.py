@@ -4,8 +4,7 @@ import argparse
 import hashlib
 import json
 import os
-import re
-import ast
+import importlib.util
 from pathlib import Path
 import secrets
 import shutil
@@ -46,50 +45,30 @@ class Progress:
             'active_phase': self.active[-1] if self.active else None, 'active': self.active[:], 'elapsed_seconds': elapsed, 'events': self.events})
 
 
+_spec = importlib.util.spec_from_file_location('ui_profile', Path(__file__).with_name('ui-runtime-profile.py'))
+profile_policy = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(profile_policy)
+
+
 def required_check_names(root, read=None):
-    """Source-only diagnostic inventory; reject any unresolved check expression."""
-    read = read or (lambda path: path.read_text())
-    pending, seen, names = [root / 'scripts/ui-production-runtime-smoke.cjs'], set(), []
-    literal = r"'(?:[^'\\]|\\.)*'"
-    while pending:
-        path = pending.pop()
-        if path in seen:
-            continue
-        seen.add(path)
-        source = read(path)
-        for dep in re.findall(r"require\('([^']+\.cjs)'\)", source):
-            if dep.startswith('.'):
-                pending.append((path.parent / dep).resolve())
-        for match in re.finditer(r"(?<![.\w])(?:check|runCase)\(\s*(" + literal + r")\s*,", source):
-            names.append(ast.literal_eval(match.group(1)))
-        expressions = re.findall(r"(?<![.\w])(?:check|runCase)\(([^\n]*?),\s*async", source)
-        for expression in expressions:
-            expression = expression.strip()
-            if re.fullmatch(literal, expression) or expression == 'label':
-                continue
-            suffix = re.fullmatch(r"suite \+ (" + literal + ')', expression)
-            grouped = re.fullmatch(r"(" + literal + r")\+\(grouped\?(" + literal + r"):(" + literal + r")\)\+(" + literal + ')', expression)
-            if suffix:
-                choices = re.findall(r"\[('(?:[^'\\]|\\.)*'), require\(", source)
-                assert choices, 'finite suite choices are required'
-                names.extend(ast.literal_eval(choice) + ast.literal_eval(suffix[1]) for choice in choices)
-            elif grouped:
-                assert re.search(r"for\(const\[grouped,marker\]of \[\[false,'[^']+'\],\[true,'[^']+'\]\]\)", source), 'finite grouped choices are required'
-                names.extend(ast.literal_eval(grouped[1]) + ast.literal_eval(grouped[index]) + ast.literal_eval(grouped[4])
-                             for index in (3, 2))
-            else:
-                raise AssertionError('unresolved required check expression: ' + expression)
-    assert len(names) == len(set(names)), 'duplicate required check names'
-    return sorted(names)
+    return profile_policy.inventory(root, read=read)[0]
 
 
-def run_browser(command, *, root, env, output, progress, run=subprocess.run, read=None, required=()):
+def run_browser(command, *, root, env, output, progress, run=subprocess.run, read=None, required=(), manifest=None):
     read = read or (lambda path: json.loads(path.read_text()) if path.is_file() else None)
     progress.mark('browser', 'start', deadline_seconds=BROWSER_TIMEOUT_SECONDS)
     started = progress.clock()
     try:
         result = run(command, cwd=root, env=env, timeout=BROWSER_TIMEOUT_SECONDS)
         progress.mark('browser', 'end', duration_seconds=progress.clock() - started, returncode=result.returncode)
+        if result.returncode == 0:
+            assert manifest is not None, 'source-bound run manifest required'
+            summary = profile_policy.validate_results(manifest, read(output / 'check-results.json'))
+            browser = read(output / 'browser.json')
+            assert isinstance(browser, dict) and browser.get('failures') == [] and browser.get('errors') == [], 'browser fault report missing or failed'
+            for key in ('schema', 'source_head', 'nonce', 'profile'):
+                assert type(browser.get(key)) is type(manifest[key]) and browser.get(key) == manifest[key], 'stale browser report'
+            progress.write(output / 'profile-summary.json', summary)
         return result.returncode
     except BaseException as error:
         # Preserve partial observed results; absent registry names are never synthesized as checks.
@@ -102,16 +81,26 @@ def run_browser(command, *, root, env, output, progress, run=subprocess.run, rea
                 return None
         node = partial('browser-progress.json')
         results = partial('check-results.json')
-        observed = {row['name'] for row in (results or {}).get('checks', [])}
-        progress.write(output / 'browser-abort.json', {
-            'reason': type(error).__name__, 'deadline_seconds': BROWSER_TIMEOUT_SECONDS,
-            'duration_seconds': progress.clock() - started,
-            'node_progress': node, 'partial_checks': [
-                {'name': row['name'], 'passed': row['passed']} for row in (results or {}).get('checks', [])],
-            'diagnostic_errors': diagnostic_errors,
-            'not_executed': sorted(set(required) - observed),
-            'required_count': len(required), 'missing_outcome': 'NOT EXECUTED', 'complete': False})
-        progress.mark('browser', 'abort', duration_seconds=progress.clock() - started)
+        rows = results.get('checks', []) if isinstance(results, dict) else []
+        rows = rows if isinstance(rows, list) else []
+        rows = [row for row in rows if isinstance(row, dict) and isinstance(row.get('name'), str) and type(row.get('passed')) is bool]
+        observed = {row['name'] for row in rows}
+        try:
+            progress.write(output / 'browser-abort.json', {
+                'reason': type(error).__name__, 'deadline_seconds': BROWSER_TIMEOUT_SECONDS,
+                'duration_seconds': progress.clock() - started,
+                'node_progress': node, 'partial_checks': [
+                    {'name': row['name'], 'passed': row['passed']} for row in rows],
+                'diagnostic_errors': diagnostic_errors,
+                'not_executed': sorted(set(required) - observed),
+                'required_count': len(required), 'missing_outcome': 'NOT EXECUTED', 'complete': False})
+        except BaseException:
+            pass  # A broken forensic sink must not replace the original process/protocol fault.
+        try:
+            progress.mark('browser', 'abort', duration_seconds=progress.clock() - started)
+        except BaseException:
+            pass
+
         raise
 
 
@@ -122,24 +111,70 @@ def docker(*args):
     return result.stdout.strip()
 
 
+def cleanup_runtime(container, provider_log, output, progress, secrets_to_redact,
+                    *, created, provider_started, run=subprocess.run):
+    """Attempt every owned cleanup, retaining faults without masking the primary error."""
+    faults = []
+    def attempt(phase, action):
+        try:
+            progress.mark(phase, 'start')
+        except BaseException as error:
+            faults.append(phase + '-progress:' + type(error).__name__)
+        try:
+            action()
+        except BaseException as error:
+            faults.append(phase + ':' + type(error).__name__)
+        finally:
+            try:
+                progress.mark(phase, 'end')
+            except BaseException as error:
+                faults.append(phase + '-progress:' + type(error).__name__)
+    def capture(command, target, redact=False):
+        result = run(command, text=True, capture_output=True)
+        assert result.returncode == 0, 'cleanup command failed'
+        text = result.stdout + (result.stderr if redact else '')
+        if redact:
+            text = text[-50000:]
+            for secret in secrets_to_redact:
+                text = text.replace(secret, '[synthetic credential redacted]')
+        (output / target).write_text(text)
+    def remove():
+        result = run(['docker', 'rm', '-fv', container], capture_output=True)
+        assert result.returncode == 0, 'container removal failed'
+    def cleanup():
+        if provider_started:
+            attempt('cleanup-provider-receipt', lambda: capture(['docker','exec',container,'cat',provider_log], 'provider-requests.jsonl'))
+        if created:
+            attempt('cleanup-runtime-log', lambda: capture(['docker','logs',container], 'runtime.log', True))
+            attempt('cleanup-container', remove)
+    attempt('cleanup', cleanup)
+    return faults
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--site', required=True, type=Path)
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--runtime-binary', type=Path)
+    parser.add_argument('--profile', choices=profile_policy.PROFILES, default='full')
     args = parser.parse_args()
     site, output = args.site.resolve(), args.output.resolve()
     assert (site / 'index.html').is_file(), 'compiled client required'
     assert shutil.disk_usage(ROOT).free >= 8 * 1024**3, 'disposable runner needs 8 GiB free'
     output.mkdir(parents=True, exist_ok=True)
+    for name in ('run-manifest.json', 'check-results.json', 'browser.json', 'identity.json', 'launcher-result.json'):
+        assert not (output / name).exists(), 'fresh output directory required: ' + name
     progress = Progress(output)
     progress.mark('setup', 'start')
-    required = required_check_names(ROOT)
-    progress.write(output / 'required-check-names.json', required)
     head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+    manifest = profile_policy.make_manifest(ROOT, args.profile, head, uuid.uuid4().hex)
+    required = manifest['expected_names']
+    progress.write(output / 'run-manifest.json', manifest)
+    progress.write(output / 'required-check-names.json', required)
     token = secrets.token_hex(32)
     container = 'saturn-ui-regression-' + uuid.uuid4().hex[:12]
-    result = 1
+    result, primary = 1, None
+    created = provider_started = False
     provider_request_log = '/tmp/ui-runtime-provider-requests.jsonl'
     secrets_to_redact = [token]
     try:
@@ -173,18 +208,23 @@ def main():
                '--cap-add', 'SYS_PTRACE', '--security-opt', 'seccomp=unconfined',
                '--security-opt', 'apparmor=unconfined', '--tmpfs', '/run:mode=0755',
                '--tmpfs', '/tmp:mode=1777', '--publish', '127.0.0.1::8080', *options, IMAGE)
+        created = True
         docker('cp', str(site) + '/.', container + ':/app/static/web/public/')
         docker('cp', ROOT / 'scripts/ui-runtime-provider.py', container + ':/app/ui-runtime-provider.py')
         if args.runtime_binary:
             binary = args.runtime_binary.resolve(strict=True)
             assert binary.is_file() and os.access(binary, os.X_OK)
             docker('cp', binary, container + ':/usr/local/bin/saturn')
-        identity = {'client_head': head, 'base_image': IMAGE, 'base_source': SOURCE,
+        identity = {'profile': args.profile, 'nonce': manifest['nonce'], 'client_head': head, 'base_image': IMAGE, 'base_source': SOURCE,
                     'image_id': image['Id'], 'repo_digests': image['RepoDigests'],
                     'client_files': {str(p.relative_to(site)): hashlib.sha256(p.read_bytes()).hexdigest()
                                      for p in sorted(site.rglob('*')) if p.is_file()}}
         if args.runtime_binary:
             identity['runtime_binary_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
+            build_receipt = json.loads((output / 'runtime-build-receipt.json').read_text())
+            assert build_receipt['source_head'] == head, 'same-head runtime build receipt'
+            assert build_receipt['runtime_binary_sha256'] == identity['runtime_binary_sha256'], 'same built runtime bytes'
+            identity['runtime_build_receipt'] = build_receipt
         review_manifest = output / 'compiled-site-manifest.json'
         if review_manifest.is_file():
             exported = json.loads(review_manifest.read_text())
@@ -193,12 +233,16 @@ def main():
                 'review archive must describe the exact delivered static files'
             receipt = json.loads((output / 'compiled-site-receipt.json').read_text())
             assert hashlib.sha256(review_manifest.read_bytes()).hexdigest() == receipt['manifest']['sha256']
+            assert receipt['source_head'] == head
+            archive = output / receipt['archive']['name']
+            assert hashlib.sha256(archive.read_bytes()).hexdigest() == receipt['archive']['sha256'] == exported['archive']['sha256'], 'compiled archive bytes'
             identity['review_static_artifact'] = receipt
         (output / 'identity.json').write_text(json.dumps(identity, indent=2) + '\n')
         docker('start', container)
         docker('exec', container, 'touch', provider_request_log)
         docker('exec', '-d', container, '/usr/bin/python3', '/app/ui-runtime-provider.py',
                '--port', '18765', '--request-log', provider_request_log)
+        provider_started = True
         bindings = json.loads(docker('inspect', '--format', '{{json .NetworkSettings.Ports}}', container))
         port = bindings['8080/tcp'][0]['HostPort']
         url = 'http://127.0.0.1:' + port
@@ -219,9 +263,9 @@ def main():
             assert installed == identity['runtime_binary_sha256'], 'same-head runtime bytes'
             identity['runtime_head'] = head
             (output / 'identity.json').write_text(json.dumps(identity, indent=2) + '\n')
-        manifest = json.loads(docker('exec', container, 'cat', '/run/saturn-agent-ns.pid'))
-        assert manifest['version'] == 1 and manifest['pid'] > 1
-        docker('exec', container, 'test', '-d', f'/proc/{manifest["pid"]}/ns')
+        namespace = json.loads(docker('exec', container, 'cat', '/run/saturn-agent-ns.pid'))
+        assert namespace['version'] == 1 and namespace['pid'] > 1
+        docker('exec', container, 'test', '-d', f'/proc/{namespace["pid"]}/ns')
         delivered = docker('exec', container, 'sha256sum', '/app/static/web/public/index.html').split()[0]
         assert delivered == identity['client_files']['index.html']
         # Health implies migrations completed; seed only the fresh managed disposable DB.
@@ -233,29 +277,28 @@ def main():
         child_env.update({'UI_RUNTIME_URL': url, 'UI_RUNTIME_EVIDENCE': str(output),
                           'UI_RUNTIME_OPERATOR_TOKEN': token,
                           'UI_RUNTIME_PROVIDER_REQUEST_LOG': provider_request_log,
-                          'UI_RUNTIME_PROVIDER_CONTAINER': container})
+                          'UI_RUNTIME_PROVIDER_CONTAINER': container,
+                          'UI_RUNTIME_MANIFEST': str(output / 'run-manifest.json')})
         progress.mark('setup', 'end')
         result = run_browser(['node', str(ROOT / 'scripts/ui-production-runtime-smoke.cjs')],
-                             root=ROOT, env=child_env, output=output, progress=progress, required=required)
+                             root=ROOT, env=child_env, output=output, progress=progress, required=required, manifest=manifest)
+    except BaseException as error:
+        primary = error
     finally:
-        progress.mark('cleanup', 'start')
-        # Only accepted synthetic fixture requests are logged; never point this runner at private state.
-        progress.mark('cleanup-provider-receipt', 'start')
-        captured = subprocess.run(['docker','exec',container,'cat',provider_request_log], text=True, capture_output=True)
-        if captured.returncode == 0:
-            (output / 'provider-requests.jsonl').write_text(captured.stdout)
-        progress.mark('cleanup-provider-receipt', 'end')
-        progress.mark('cleanup-runtime-log', 'start')
-        logs = subprocess.run(['docker', 'logs', container], text=True, capture_output=True)
-        text = (logs.stdout + logs.stderr)[-50000:]
-        for secret in secrets_to_redact:
-            text = text.replace(secret, '[synthetic credential redacted]')
-        (output / 'runtime.log').write_text(text)
-        progress.mark('cleanup-runtime-log', 'end')
-        progress.mark('cleanup-container', 'start')
-        removed = subprocess.run(['docker', 'rm', '-fv', container], capture_output=True)
-        progress.mark('cleanup-container', 'end', returncode=removed.returncode)
-        progress.mark('cleanup', 'end')
+        faults = cleanup_runtime(container, provider_request_log, output, progress,
+                                 secrets_to_redact, created=created, provider_started=provider_started)
+        try:
+            progress.write(output / 'launcher-result.json', {
+                'schema': 1, 'source_head': head, 'nonce': manifest['nonce'], 'profile': args.profile,
+                'returncode': result, 'primary_fault': type(primary).__name__ if primary else None,
+                'cleanup_faults': faults, 'complete': primary is None and result == 0 and not faults})
+        except Exception:
+            if primary is None:
+                raise
+    if primary is not None:
+        raise primary
+    if faults:
+        raise RuntimeError('managed runtime cleanup failed: ' + ', '.join(faults))
     if result:
         raise SystemExit(result)
     print('PASS managed production runtime + compiled App lifecycle')

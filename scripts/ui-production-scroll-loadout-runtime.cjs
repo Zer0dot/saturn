@@ -17,9 +17,11 @@ async function runScrollLoadout({page,context,api,check,until,output,awaitProces
   const receipt={kind:'isolated real runtime/dispatcher/REST/SSE/history; scripted model only',poses:[],reads:[],errors:[]};
   const isolated=await context.browser().newContext({storageState:await context.storageState(),viewport:{width:1174,height:900}});
   await isolated.addInitScript(()=>{
-    const settings=JSON.parse(localStorage.getItem('saturn_settings_ui')||'{}');
-    localStorage.setItem('saturn_settings_ui',JSON.stringify({...settings,typewriter_enabled:false}));
-    localStorage.setItem('saturn_ui_sidebar_collapsed','true');
+    if (location.protocol === 'http:' || location.protocol === 'https:') {
+      const settings=JSON.parse(localStorage.getItem('saturn_settings_ui')||'{}');
+      localStorage.setItem('saturn_settings_ui',JSON.stringify({...settings,typewriter_enabled:false}));
+      localStorage.setItem('saturn_ui_sidebar_collapsed','true');
+    }
   });
   const view=await isolated.newPage();view.on('pageerror',error=>receipt.errors.push(error.message));
   let target;const seeds=[];

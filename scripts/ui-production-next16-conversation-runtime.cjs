@@ -416,7 +416,7 @@ module.exports.runNext16Conversation = async ({page, context, api, check: report
     },
     stop: () => page.evaluate(() => {
       window.lifecycle.sampling = false;
-      return {frames: window.lifecycle.frames.slice(), events: window.lifecycle.events.slice()};
+      return {frames: window.lifecycle.frames.slice(), events: window.lifecycle.events.slice(), diagnosticClock:window.lifecycleClock};
     }),
   };
 
@@ -1431,7 +1431,7 @@ ${message}` : message);
       await page.evaluate(() => {
         window.next16StatusMutations = [];
         const root = document.querySelector('.cv-transcript') || document.body;
-        const sample = () => window.next16StatusMutations.push({at: Date.now(),
+        const sample = () => window.next16StatusMutations.push({at: Date.now(), diagnostic:window.lifecycleStamp(),
           working: [...document.querySelectorAll('.cv-transcript [role=status], .cv-working')]
             .some(node => /working/i.test(node.textContent || ''))});
         sample();
@@ -1463,8 +1463,8 @@ ${message}` : message);
       });
       const status = captured.events.filter(event => event.type === 'agent.status_changed' &&
         (event.id === subject.id || event.agent_id === subject.id))
-        .map(event => ({at: event.at, status: String(event.status || '').toLowerCase()}));
-      const frames = captured.frames.map(frame => ({at: frame.at,
+        .map(event => ({at: event.at, status: String(event.status || '').toLowerCase(), diagnostic:event.diagnostic}));
+      const frames = captured.frames.map(frame => ({at: frame.at, diagnostic:frame.diagnostic,
         working: (frame.status || []).some(text => /working/i.test(text))}));
       const statusBefore = at => status.filter(item => item.at <= at).pop() ?? null;
       // Causal, not existence-based: "a status existed at some point before" is always true
@@ -1506,10 +1506,10 @@ ${message}` : message);
           values: values.slice(-limit)});
         const boundary = {
           agentId: subject.id, slowMessageId: slow.row.message_id, followupMessageId: followup.row.message_id,
-          coherenceMs: COHERENCE_MS,
+          coherenceMs: COHERENCE_MS, diagnosticClock:captured.diagnosticClock,
           captured: {frameCount: captured.frames.length, eventCount: captured.events.length,
             events: bounded(captured.events.filter(event => event.id === subject.id || event.agent_id === subject.id)
-              .map(({at, type, id, agent_id, status}) => ({at, type, id, agent_id, status})))},
+              .map(({at, type, id, agent_id, status, diagnostic}) => ({at, type, id, agent_id, status, diagnostic})))},
           status: bounded(status), frames: bounded(frames, 1600), mutations: bounded(mutations, 1600),
           lifecycleFlips: bounded(lifecycleFlips), transitions: bounded(transitions),
           mutationTransitions: bounded(mutationTransitions),

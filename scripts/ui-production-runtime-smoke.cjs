@@ -3,6 +3,10 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const {execFileSync} = require('node:child_process');
+const {loadManifest, identity, runSection, validateResults, observeBrowserErrors} = require('./ui-runtime-profile.cjs');
+const manifest = loadManifest(process.env.UI_RUNTIME_MANIFEST, path.resolve(__dirname, '..'),
+  execFileSync('git', ['rev-parse','HEAD'], {cwd:path.resolve(__dirname,'..'),encoding:'utf8'}).trim());
+const runIdentity = identity(manifest), profile = manifest.profile;
 const {chromium} = require('playwright-core');
 const {withResponse} = require('./ui-observe-response.cjs');
 function createProgress({now = () => Number(process.hrtime.bigint()) / 1e6, write}) {
@@ -16,12 +20,13 @@ function createProgress({now = () => Number(process.hrtime.bigint()) / 1e6, writ
       elapsedMs, remainingProgressWindowMs: Math.max(0, 1500000 - elapsedMs),
       active: active.slice(), events: events.slice()});
   };
-  return {mark};
+  return {mark, snapshot: () => ({active:active.slice()})};
 }
 const base = new URL(process.env.UI_RUNTIME_URL);
 assert.equal(base.hostname, '127.0.0.1', 'disposable loopback gateway only');
 const output = path.resolve(process.env.UI_RUNTIME_EVIDENCE);
 fs.mkdirSync(output, {recursive: true});
+assert(!fs.existsSync(path.join(output,'check-results.json')), 'fresh browser output required');
 const progress = createProgress({write: value => fs.writeFileSync(path.join(output, 'browser-progress.json'), JSON.stringify(value, null, 2))});
 progress.mark('browser-setup', 'start');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -41,6 +46,8 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
   const failures = [], requests = [], history = [], errors = [], traces = [], uploads = [], files = [], suiteReports = [], checks = [];
   const browser = await chromium.launch({headless: true,
     ...(process.env.CHROMIUM_PATH ? {executablePath: process.env.CHROMIUM_PATH} : {})});
+  const errorDiagnostics = observeBrowserErrors(browser, errors, progress.snapshot);
+  let globalErrorBoundaryCount = null;
   const context = await browser.newContext({viewport: {width: 1440, height: 1000},
     recordVideo: {dir: output, size: {width: 1440, height: 1000}}});
   const api = async (method, endpoint, data) => {
@@ -49,6 +56,8 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
     assert(response.ok(), `${method} ${endpoint}: ${response.status()} ${await response.text()}`);
     return response.status() === 204 ? null : response.json();
   };
+  const recordResults = complete => fs.writeFileSync(path.join(output,'check-results.json'),
+    JSON.stringify({...runIdentity,complete,checks,failures,errors,errorDiagnostics,global_error_boundary_count:globalErrorBoundaryCount},null,2));
   const check = async (name, action) => {
     progress.mark(name, 'start');
     try { await action(); checks.push({name, passed:true}); console.log('PASS ' + name); }
@@ -58,12 +67,11 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
     } finally {
       progress.mark(name, 'end');
       // Preserve completed case evidence even if an unrelated async harness error aborts Node.
-      fs.writeFileSync(path.join(output,'check-results.json'), JSON.stringify({checks,failures},null,2));
+      recordResults(false);
     }
   };
   const page = await context.newPage();
   const saveDogfoodTrace = await require('./ui-production-dogfood-runtime.cjs').lifecycleTrace(page,output);
-  page.on('pageerror', error => errors.push(error.message));
   page.on('request', request => {
     const url = new URL(request.url());
     if (request.method() === 'POST' && /\/agents(?:\/|$)/.test(url.pathname))
@@ -78,8 +86,18 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
     }
   });
   await context.addInitScript(() => {
-    localStorage.setItem('saturn_viz_tutorial_v2', JSON.stringify({completed: true}));
+    if (location.protocol === 'http:' || location.protocol === 'https:') {
+      localStorage.setItem('saturn_viz_tutorial_v2', JSON.stringify({completed: true}));
+    }
     window.lifecycle = {events: [], duplicates: [], frames: [], sampling: false};
+    let observationSequence = 0;
+    window.lifecycleClock = {domain:'page performance.now', timeOrigin:null, faults:0};
+    try { window.lifecycleClock.timeOrigin = performance.timeOrigin; } catch { window.lifecycleClock.faults++; }
+    window.lifecycleStamp = () => {
+      const sequence = ++observationSequence;
+      try { return {sequence, monotonicMs:performance.now()}; }
+      catch { window.lifecycleClock.faults++; return {sequence, monotonicMs:null}; }
+    };
     const nodes = new WeakMap();
     let serial = 0;
     const describe = selector => {
@@ -103,7 +121,7 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
       const key = JSON.stringify(frame);
       if (window.lifecycle.lastFrame !== key) {
         window.lifecycle.lastFrame = key;
-        window.lifecycle.frames.push({at: Date.now(), ...frame});
+        window.lifecycle.frames.push({at: Date.now(), ...frame, diagnostic:window.lifecycleStamp()});
         window.lifecycle.frames = window.lifecycle.frames.slice(-1600);
       }
     };
@@ -120,7 +138,7 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
             window.lifecycle.events.push({at: Date.now(), type, id: data.id, agent_id: data.agent_id,
               status: data.status, urgency: data.urgency,
               entry: data.entry && {role: data.entry.role, from: data.entry.from,
-                seq: data.entry.seq, message_id: data.entry.message_id}});
+                seq: data.entry.seq, message_id: data.entry.message_id}, diagnostic:window.lifecycleStamp()});
             window.lifecycle.events = window.lifecycle.events.slice(-200);
           });
         }
@@ -211,6 +229,7 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
       await sleep(300);
       assert((await transcript().innerText()).includes(reply(first)));
     });
+    await runSection(profile, 'full', async () => {
     await check('priority first send has no queue or duplicate', async () => {
       assert.equal(await page.locator('.cv-queue-item').count(), 0);
       assert.deepEqual(await page.evaluate(() => window.lifecycle.duplicates), []);
@@ -219,7 +238,9 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
       assert.match(agent.title, /^Agent \d+$/);
       assert(!agent.title.includes(first));
     });
+    });
     await endTrace();
+    await runSection(profile, 'full', async () => {
     await page.reload();
     await page.locator('[data-production-ui="opt-in"]').waitFor();
     await page.locator('.ui-shell-agent-row').filter({hasText: agent.title}).first().click();
@@ -683,6 +704,8 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
     await require('./ui-production-scroll-loadout-runtime.cjs').runScrollLoadout({page,context,api,check,until,output,awaitProcessed});
     await require('./ui-production-selection-focus-runtime.cjs').runSelectionFocus({page,api,check,until,agent,output});
     await require('./ui-production-next16-conversation-runtime.cjs').runNext16Conversation({page,context,api,check,until,agent,output,awaitProcessed,phase:progress.mark});
+    });
+    await runSection(profile, 'management', async () => {
     const management = require('./ui-production-next16-management-runtime.cjs');
     const skillFixture = {name:'ui-next16-generated'};
     const originalSkill = await api('GET', `skills/${skillFixture.name}`);
@@ -726,6 +749,8 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
         assert.deepEqual(cleanupErrors,[],'next16 management cleanup must not silently leak state');
       });
     }
+    });
+    await runSection(profile, 'full', async () => {
     await require('./ui-production-message-dates-runtime.cjs').runMessageDates({page,context,api,check,until,agent,output,awaitProcessed});
     await require('./ui-production-ask-navigation-runtime.cjs').runAskNavigation({page,api,check,until,agent,output,awaitProcessed});
     await require('./ui-production-composer-placeholder-runtime.cjs').runComposerPlaceholder({page,context,check,until,output});
@@ -738,14 +763,19 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
       assertLayout:async label=>{await spacing.assertComposerSpacing(page,label,queuedLayout);fs.writeFileSync(path.join(output,'composer-spacing-queue.json'),JSON.stringify(queuedLayout,null,2));}});
     await require('./ui-production-daily-shell-runtime.cjs').runDailyShell({page,context,api,check,until,agent,output,awaitProcessed});
     await require('./ui-production-daily-conversation-runtime.cjs').runDailyConversation({page,context,api,check,until,agent,output,awaitProcessed});
+    });
+    await runSection(profile, 'configuration', async () => {
     await check('C1 configuration suite completes independently', async () => {
       const configurationContext = await browser.newContext({
         storageState:await context.storageState(), viewport:{width:1440,height:1000},
         recordVideo:{dir:output,size:{width:1440,height:1000}},
       });
-      await configurationContext.addInitScript(()=>localStorage.setItem('saturn_viz_tutorial_v2',JSON.stringify({completed:true})));
+      await configurationContext.addInitScript(() => {
+        if (location.protocol === 'http:' || location.protocol === 'https:') {
+          localStorage.setItem('saturn_viz_tutorial_v2',JSON.stringify({completed:true}));
+        }
+      });
       const configurationPage = await configurationContext.newPage();
-      configurationPage.on('pageerror',error=>errors.push(error.message));
       const configurationApi = async (method, endpoint, data) => {
         const response = await configurationContext.request.fetch(new URL('/api/v1/'+endpoint,base).href,
           {method,data,headers:{Origin:base.origin}});
@@ -759,6 +789,8 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
           .runConfiguration({page:configurationPage, api:configurationApi, check, until, output});
       } finally { await configurationContext.close(); }
     });
+    });
+    await runSection(profile, 'full', async () => {
     await check('C2 provider and connections real-runtime suite', async () => {
       // A clean page avoids retained Settings drafts from an earlier failed assertion.
       const providerPage = await context.newPage();
@@ -779,29 +811,41 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
         suiteReports.push(await run({page:fixturePage,isolated:true}));
       } finally { await fixturePage.close(); }
     });
-    await check('no uncaught browser error', async () => assert.deepEqual(errors, []));
+    });
+    await check('no uncaught browser error', async () => {
+      globalErrorBoundaryCount = errors.length;
+      assert.deepEqual(errors, []);
+    });
     await page.screenshot({path: path.join(output, 'completed-chat.png')});
   } catch (error) {
     failures.push({name: 'runtime/browser setup or lifecycle', error: error.stack});
   } finally {
-    progress.mark('browser-final-cleanup', 'start');
-    const observed = await page.evaluate(() => window.lifecycle).catch(() => null);
-    const visible = await page.locator('body').innerText().catch(() => 'Page unavailable');
-    await page.screenshot({path: path.join(output, 'final-browser.png')}).catch(() => {});
-    fs.writeFileSync(path.join(output, 'browser.json'), JSON.stringify({agent: agent &&
-      {id: agent.id, title: agent.title}, requests, history, observed, errors, failures,
-      traces, uploads, files, suiteReports, checks, visible: visible.slice(0, 12000)}, null, 2));
-    progress.mark('final-dogfood-trace', 'start');
-    await saveDogfoodTrace();
-    progress.mark('final-dogfood-trace', 'end');
-    progress.mark('final-context-close', 'start');
-    await context.close();
-    progress.mark('final-context-close', 'end');
-    progress.mark('final-browser-close', 'start');
-    await browser.close();
-    progress.mark('final-browser-close', 'end');
-    progress.mark('browser-final-cleanup', 'end');
+    const finish = async (phase, action) => {
+      const mark = state => {
+        try { progress.mark(phase, state); }
+        catch (error) { failures.push({name:phase+' progress',error:error.message}); }
+      };
+      mark('start');
+      try { await action(); }
+      catch (error) { failures.push({name:phase,error:error.message}); }
+      finally { mark('end'); }
+    };
+    await finish('browser-final-cleanup', async () => {
+      await finish('final-browser-evidence', async () => {
+        const observed = await page.evaluate(() => window.lifecycle).catch(() => null);
+        const visible = await page.locator('body').innerText().catch(() => 'Page unavailable');
+        await page.screenshot({path: path.join(output, 'final-browser.png')}).catch(() => {});
+        fs.writeFileSync(path.join(output, 'browser.json'), JSON.stringify({...runIdentity, agent: agent &&
+          {id: agent.id, title: agent.title}, requests, history, observed, errors, errorDiagnostics, global_error_boundary_count:globalErrorBoundaryCount, failures,
+          traces, uploads, files, suiteReports, checks, visible: visible.slice(0, 12000)}, null, 2));
+      });
+      await finish('final-dogfood-trace', saveDogfoodTrace);
+      await finish('final-context-close', () => context.close());
+      await finish('final-browser-close', () => browser.close());
+    });
   }
+  recordResults(true);
+  validateResults(manifest, {...runIdentity,complete:true,checks,failures,errors});
   assert.deepEqual(failures, [], 'actual runtime lifecycle regressions');
-  console.log('PASS actual runtime chat lifecycle');
+  console.log(`PASS actual runtime ${profile} profile: ${checks.length} executed; ${manifest.not_selected.length} not selected`);
 })().catch(error => {console.error(error); process.exitCode = 1;});

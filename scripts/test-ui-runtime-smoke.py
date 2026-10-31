@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """Actual launcher diagnostics with injected process, clock and disk; no runtime."""
 import importlib.util
+import copy
+import tempfile
+import json
+import hashlib
+from unittest.mock import patch
 from pathlib import Path
 from types import SimpleNamespace
 import subprocess
@@ -75,6 +80,23 @@ class LauncherProgressTest(unittest.TestCase):
         self.assertEqual(saved['browser-abort.json']['diagnostic_errors'], ['ValueError', 'ValueError'])
         self.assertNotIn('private disk detail', str(saved))
 
+    def test_abort_diagnostics_cannot_mask_primary_with_malformed_rows_or_broken_sink(self):
+        for broken in (False, True):
+            saved, progress = self.harness()
+            original = RuntimeError('primary process fault')
+            def run(*args, **kwargs): raise original
+            if broken:
+                original_write = progress.write
+                def write(path, value):
+                    if path.name == 'browser-abort.json': raise OSError('secondary diagnostic fault')
+                    original_write(path,value)
+                progress.write = write
+            with self.assertRaises(RuntimeError) as caught:
+                launcher.run_browser(['node'],root='/repo',env={},output=Path('/synthetic'),progress=progress,
+                    run=run,read=lambda path:{'checks':None},required=['unexecuted'])
+            self.assertIs(caught.exception,original)
+
+
     def test_actual_inventory_follows_injected_sources_and_expands_only_finite_cases(self):
         root = Path('/fixture').resolve()
         sources = {
@@ -101,6 +123,115 @@ class LauncherProgressTest(unittest.TestCase):
         self.assertEqual(launcher.required_check_names(root, read=sources.__getitem__), [
             'daily group tail', 'daily single tail', 'response one (response-fixture-only)',
             'response two (response-fixture-only)'])
+
+
+    def test_zero_exit_requires_current_complete_actual_outcomes_and_fault_free_browser(self):
+        manifest = {'schema':1,'source_head':'a'*40,'nonce':'b'*32,'profile':'management',
+                    'expected_names':['child','wrapper'],'not_selected':['outside']}
+        actual = {key:manifest[key] for key in ('schema','source_head','nonce','profile')}
+        actual.update(complete=True,checks=[{'name':'child','passed':True},{'name':'wrapper','passed':True}],failures=[],errors=[])
+        for mutation in (None,'child','missing','stale','cleanup','browser'):
+            saved, progress = self.harness()
+            value = copy.deepcopy(actual)
+            if mutation == 'child': value['checks'][0]['passed'] = False
+            if mutation == 'missing': value['checks'].pop()
+            if mutation == 'stale': value['nonce'] = 'c'*32
+            if mutation == 'cleanup': value['failures'].append({'name':'cleanup'})
+            def read(path):
+                if mutation == 'browser' and path.name == 'browser.json':
+                    return {**value,'errors':['pageerror']}
+                return value
+            def execute():
+                return launcher.run_browser(['node'],root='/repo',env={},output=Path('/synthetic'),
+                    progress=progress,run=lambda *a,**kw:SimpleNamespace(returncode=0),read=read,
+                    required=manifest['expected_names'],manifest=manifest)
+            with self.subTest(mutation=mutation):
+                if mutation is None:
+                    self.assertEqual(execute(),0)
+                    self.assertEqual(saved['profile-summary.json']['executed'],2)
+                else:
+                    with self.assertRaises(AssertionError): execute()
+                    self.assertEqual(saved['browser-abort.json']['reason'],'AssertionError')
+
+    def test_actual_main_keeps_profile_manifest_through_namespace_and_final_receipt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            site, output = Path(directory,'site'), Path(directory,'output')
+            site.mkdir(); (site / 'index.html').write_text('synthetic compiled client')
+            head='a'*40
+            def docker(*args):
+                if args[:2] == ('image','inspect'):
+                    return json.dumps([{'Id':'synthetic','RepoDigests':[launcher.IMAGE.removeprefix('ghcr.io/')],
+                        'Config':{'Labels':{'org.opencontainers.image.version':'0.2.36'}}}])
+                if args[0] == 'inspect':
+                    return json.dumps({'8080/tcp':[{'HostPort':'12345'}]})
+                if args[:3] == ('exec',args[1],'cat'):
+                    return json.dumps({'version':1,'pid':42})
+                if args[0] == 'exec' and 'sha256sum' in args:
+                    return hashlib.sha256((site/'index.html').read_bytes()).hexdigest()+'  index.html'
+                if args[0] == 'exec' and '/usr/bin/python3' in args:
+                    return '{}'
+                return ''
+            browser_helper=launcher.run_browser
+            def browser(command,**options):
+                manifest=options['manifest']
+                self.assertEqual(manifest['profile'],'management')
+                self.assertEqual(len(manifest['expected_names']),41)
+                def node(*args,**kwargs):
+                    record={key:manifest[key] for key in ('schema','source_head','nonce','profile')}
+                    record.update(complete=True,checks=[{'name':name,'passed':True} for name in manifest['expected_names']],failures=[],errors=[])
+                    for name in ('check-results.json','browser.json'):
+                        (output/name).write_text(json.dumps(record))
+                    return SimpleNamespace(returncode=0)
+                return browser_helper(command,run=node,**options)
+            cleanup_helper=launcher.cleanup_runtime
+            def cleanup(*args,**kwargs):
+                return cleanup_helper(*args,run=lambda *a,**kw:SimpleNamespace(returncode=0,stdout='',stderr=''),**kwargs)
+            class Health:
+                status=200
+                def __enter__(self): return self
+                def __exit__(self,*args): pass
+            with patch('sys.argv',['launcher','--site',str(site),'--output',str(output),'--profile','management']), \
+                 patch.object(launcher.shutil,'disk_usage',return_value=SimpleNamespace(free=9*1024**3)), \
+                 patch.object(launcher.subprocess,'check_output',return_value=head), \
+                 patch.object(launcher,'docker',side_effect=docker), \
+                 patch.object(launcher,'urlopen',return_value=Health()), \
+                 patch.object(launcher,'run_browser',side_effect=browser), \
+                 patch.object(launcher,'cleanup_runtime',side_effect=cleanup):
+                launcher.main()
+            manifest=json.loads((output/'run-manifest.json').read_text())
+            receipt=json.loads((output/'launcher-result.json').read_text())
+            self.assertTrue(receipt['complete'])
+            self.assertEqual(receipt['cleanup_faults'],[])
+            for key in ('schema','source_head','nonce','profile'):
+                self.assertEqual(receipt[key],manifest[key])
+            self.assertEqual(json.loads((output/'profile-summary.json').read_text())['executed'],41)
+
+
+    def test_cleanup_attempts_removal_despite_receipt_failure_and_reports_removal_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            saved, progress = self.harness()
+            calls=[]
+            def run(command,**kwargs):
+                calls.append(command)
+                return SimpleNamespace(returncode=1 if command[1] in ('exec','rm') else 0,stdout='synthetic-key',stderr='')
+            faults=launcher.cleanup_runtime('owned','/synthetic',Path(directory),progress,['synthetic-key'],
+                created=True,provider_started=True,run=run)
+            self.assertEqual([call[1] for call in calls],['exec','logs','rm'])
+            self.assertEqual(len(faults),2)
+            self.assertNotIn('synthetic-key',Path(directory,'runtime.log').read_text())
+            self.assertIsNone(saved['launcher-progress.json']['active_phase'])
+
+    def test_cleanup_instrument_fault_cannot_skip_owned_resource_removal(self):
+        calls=[]
+        class BrokenProgress:
+            def mark(self,*args,**kwargs): raise OSError('withheld detail')
+        with tempfile.TemporaryDirectory() as directory:
+            faults=launcher.cleanup_runtime('owned','/synthetic',Path(directory),BrokenProgress(),[],
+                created=True,provider_started=False,
+                run=lambda command,**kw:(calls.append(command) or SimpleNamespace(returncode=0,stdout='',stderr='')))
+        self.assertEqual([call[1] for call in calls],['logs','rm'])
+        self.assertTrue(faults)
+        self.assertNotIn('withheld detail',str(faults))
 
 
 if __name__ == '__main__':
