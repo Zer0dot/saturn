@@ -1,6 +1,6 @@
 use crate::credentials::{decrypt, encrypt, CredentialKey};
 use crate::db::models::*;
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 use tracing::warn;
 
 use super::{new_id, now};
@@ -34,8 +34,8 @@ pub async fn insert_custom_provider(
     Ok(id)
 }
 
-/// Update a custom provider; key rewritten only when `api_key` is `Some` so
-/// metadata-only edits don't resend the secret. Returns true if updated.
+/// Storage update; API writers use `update_custom_provider_checked`.
+/// Rewrites the key only when supplied; metadata-only edits keep it.
 ///
 /// A changed `wire_protocol` renames every `<wire>::<model>` this provider
 /// offers, so the old names are unpinned first — they would otherwise name a
@@ -49,7 +49,30 @@ pub async fn update_custom_provider(
     wire_protocol: &str,
     api_key: Option<&str>,
 ) -> Result<bool, sqlx::Error> {
-    let mut conn = pool.acquire().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let updated = update_custom_provider_on(
+        &mut tx,
+        credential_key,
+        id,
+        display_name,
+        base_url,
+        wire_protocol,
+        api_key,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(updated)
+}
+
+async fn update_custom_provider_on(
+    conn: &mut SqliteConnection,
+    credential_key: &CredentialKey,
+    id: &str,
+    display_name: &str,
+    base_url: &str,
+    wire_protocol: &str,
+    api_key: Option<&str>,
+) -> Result<bool, sqlx::Error> {
     let renamed: Option<String> =
         sqlx::query_scalar("SELECT wire_protocol FROM custom_providers WHERE id = ?")
             .bind(id)
@@ -57,10 +80,9 @@ pub async fn update_custom_provider(
             .await?
             .filter(|old: &String| old != wire_protocol);
     if renamed.is_some() {
-        let stale = provider_model_names(&mut conn, id).await?;
-        unpin_models(&mut conn, &stale).await?;
+        let stale = provider_model_names(conn, id).await?;
+        unpin_models(conn, &stale).await?;
     }
-    drop(conn);
 
     let result = if let Some(k) = api_key {
         let blob = encrypt(credential_key, k);
@@ -72,7 +94,7 @@ pub async fn update_custom_provider(
         .bind(wire_protocol)
         .bind(blob)
         .bind(id)
-        .execute(pool)
+        .execute(&mut *conn)
         .await?
     } else {
         sqlx::query(
@@ -82,7 +104,7 @@ pub async fn update_custom_provider(
         .bind(base_url)
         .bind(wire_protocol)
         .bind(id)
-        .execute(pool)
+        .execute(&mut *conn)
         .await?
     };
     Ok(result.rows_affected() > 0)
@@ -132,10 +154,20 @@ pub async fn list_custom_providers_with_key_status(
         .collect())
 }
 
-/// Insert a model under a provider. Duplicate `(provider_id, model_id)`
-/// surfaces as a UNIQUE sqlx error (handler maps to 409). Returns the id.
+/// Unchecked storage insert; API writers use `insert_custom_model_checked`.
 pub async fn insert_custom_model(
     pool: &SqlitePool,
+    provider_id: &str,
+    model_id: &str,
+    display_label: &str,
+    tier_hint: Option<&str>,
+) -> Result<String, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    insert_custom_model_on(&mut conn, provider_id, model_id, display_label, tier_hint).await
+}
+
+async fn insert_custom_model_on(
+    conn: &mut SqliteConnection,
     provider_id: &str,
     model_id: &str,
     display_label: &str,
@@ -152,7 +184,7 @@ pub async fn insert_custom_model(
     .bind(display_label)
     .bind(tier_hint)
     .bind(now())
-    .execute(pool)
+    .execute(conn)
     .await?;
     Ok(id)
 }
@@ -196,7 +228,7 @@ pub async fn list_custom_models(
 
 /// Loads `(genai_name, ModelOverride)` pairs for the override map;
 /// `genai_name` = `<wire_protocol>::<model_id>` pins the genai adapter. Bad
-/// rows (no key/undecryptable) skip with a WARN.
+/// rows without a usable key retain denied ownership.
 ///
 /// `include_managed = false` withholds OAuth-owned rows: with their sign-in
 /// disabled nothing refreshes the token, so it dies within the hour and every
@@ -235,25 +267,22 @@ pub async fn list_custom_model_overrides(
             ));
             continue;
         }
-        let Some(blob) = encrypted_key else {
-            warn!(model_id = %model_id, "list_custom_model_overrides: provider has no key — skipping model");
-            continue;
-        };
-        let resolved_key = match decrypt(credential_key, &blob) {
-            Ok(k) => k,
-            Err(e) => {
-                warn!(model_id = %model_id, error = %e, "list_custom_model_overrides: key decrypt failed — skipping model");
-                continue;
+        let resolved_key = encrypted_key.and_then(|blob| match decrypt(credential_key, &blob) {
+            Ok(key) if !key.trim().is_empty() => Some(key),
+            _ => {
+                warn!(model_id = %model_id, "custom provider key is unusable; denying model");
+                None
             }
-        };
+        });
+        let deny = resolved_key.is_none();
         out.push((
             format!("{}::{}", wire_protocol, model_id),
             crate::config::ModelOverride {
                 endpoint: Some(crate::config::normalize_base_url(&base_url)),
                 api_key_env: None,
                 byok_provider: None,
-                resolved_key: Some(resolved_key),
-                deny: false,
+                resolved_key,
+                deny,
             },
         ));
     }
@@ -659,6 +688,15 @@ pub async fn genai_name_taken_elsewhere(
     provider_id: &str,
     model_id: &str,
 ) -> Result<bool, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    genai_name_taken_on(&mut conn, provider_id, model_id).await
+}
+
+async fn genai_name_taken_on(
+    conn: &mut SqliteConnection,
+    provider_id: &str,
+    model_id: &str,
+) -> Result<bool, sqlx::Error> {
     let count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM custom_models m JOIN custom_providers p ON m.provider_id = p.id \
          WHERE m.model_id = ? AND p.id != ? AND p.wire_protocol = \
@@ -667,7 +705,7 @@ pub async fn genai_name_taken_elsewhere(
     .bind(model_id)
     .bind(provider_id)
     .bind(provider_id)
-    .fetch_one(pool)
+    .fetch_one(conn)
     .await?;
     Ok(count > 0)
 }
@@ -684,10 +722,19 @@ pub async fn wire_protocol_change_collides(
     provider_id: &str,
     wire_protocol: &str,
 ) -> Result<bool, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    wire_protocol_change_collides_on(&mut conn, provider_id, wire_protocol).await
+}
+
+async fn wire_protocol_change_collides_on(
+    conn: &mut SqliteConnection,
+    provider_id: &str,
+    wire_protocol: &str,
+) -> Result<bool, sqlx::Error> {
     let current: Option<String> =
         sqlx::query_scalar("SELECT wire_protocol FROM custom_providers WHERE id = ?")
             .bind(provider_id)
-            .fetch_optional(pool)
+            .fetch_optional(&mut *conn)
             .await?;
     if current.as_deref() == Some(wire_protocol) {
         return Ok(false);
@@ -701,17 +748,14 @@ pub async fn wire_protocol_change_collides(
     .bind(provider_id)
     .bind(provider_id)
     .bind(wire_protocol)
-    .fetch_one(pool)
+    .fetch_one(conn)
     .await?;
     Ok(count > 0)
 }
 
 /// `<wire_protocol>::<model_id>` for every registered custom model.
 ///
-/// Existence, not usability: `list_custom_model_overrides` drops rows whose
-/// key won't decrypt, so a rotated `SATURN_CREDENTIALS__KEY` would make the
-/// override map look empty. Callers deciding whether a pin still names
-/// something real must ask the DB, or one bad boot unpins every custom model.
+/// Existence, not usability: denied credentials must not erase stored pins.
 pub async fn all_custom_model_names(pool: &SqlitePool) -> Result<Vec<String>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT p.wire_protocol || '::' || m.model_id FROM custom_models m \
@@ -846,4 +890,100 @@ pub async fn delete_codex_login(pool: &SqlitePool, managed_by: &str) -> Result<(
         .execute(&mut *tx)
         .await?;
     tx.commit().await
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CustomModelMutationError {
+    #[error(transparent)]
+    Sqlx(#[from] sqlx::Error),
+    #[error("no such provider")]
+    NotFound,
+    #[error("provider is managed by a sign-in")]
+    Managed,
+    #[error("another provider already registers that model name")]
+    NameTaken,
+    #[error("a built-in or operator-configured model already uses that name")]
+    NameReserved,
+}
+
+async fn editable_provider_protocol(
+    conn: &mut SqliteConnection,
+    provider_id: &str,
+) -> Result<String, CustomModelMutationError> {
+    let (wire, managed): (String, Option<String>) =
+        sqlx::query_as("SELECT wire_protocol, managed_by FROM custom_providers WHERE id = ?")
+            .bind(provider_id)
+            .fetch_optional(conn)
+            .await?
+            .ok_or(CustomModelMutationError::NotFound)?;
+    if managed.is_some() {
+        return Err(CustomModelMutationError::Managed);
+    }
+    Ok(wire)
+}
+
+/// Claim a model name under the same write exclusion as managed catalog writers.
+pub async fn insert_custom_model_checked(
+    pool: &SqlitePool,
+    config: &crate::config::Config,
+    provider_id: &str,
+    model_id: &str,
+    display_label: &str,
+    tier_hint: Option<&str>,
+) -> Result<String, CustomModelMutationError> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let wire = editable_provider_protocol(&mut tx, provider_id).await?;
+    if config.genai_name_is_reserved(&format!("{wire}::{model_id}")) {
+        return Err(CustomModelMutationError::NameReserved);
+    }
+    if genai_name_taken_on(&mut tx, provider_id, model_id).await? {
+        return Err(CustomModelMutationError::NameTaken);
+    }
+    let id =
+        insert_custom_model_on(&mut tx, provider_id, model_id, display_label, tier_hint).await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+/// Rename validation, unpinning, and mutation commit together or not at all.
+pub async fn update_custom_provider_checked(
+    pool: &SqlitePool,
+    config: &crate::config::Config,
+    credential_key: &CredentialKey,
+    id: &str,
+    display_name: &str,
+    base_url: &str,
+    wire_protocol: &str,
+    api_key: Option<&str>,
+) -> Result<bool, CustomModelMutationError> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let current = editable_provider_protocol(&mut tx, id).await?;
+    if current != wire_protocol {
+        if wire_protocol_change_collides_on(&mut tx, id, wire_protocol).await? {
+            return Err(CustomModelMutationError::NameTaken);
+        }
+        let models: Vec<String> =
+            sqlx::query_scalar("SELECT model_id FROM custom_models WHERE provider_id = ?")
+                .bind(id)
+                .fetch_all(&mut *tx)
+                .await?;
+        if models
+            .iter()
+            .any(|model| config.genai_name_is_reserved(&format!("{wire_protocol}::{model}")))
+        {
+            return Err(CustomModelMutationError::NameReserved);
+        }
+    }
+    let updated = update_custom_provider_on(
+        &mut tx,
+        credential_key,
+        id,
+        display_name,
+        base_url,
+        wire_protocol,
+        api_key,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(updated)
 }

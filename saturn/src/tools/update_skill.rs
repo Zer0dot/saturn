@@ -10,10 +10,11 @@ use super::{ToolContext, ToolResult};
 use crate::db;
 use crate::events::{self, SystemEvent};
 use crate::skills::load::{LoadError, OwnerGate, SupportingFileError};
+use crate::skills::storage::SkillSnapshot;
 use crate::skills::{self};
 use genai::chat::Tool;
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use tracing::info;
 
 pub fn tool() -> Tool {
@@ -65,61 +66,6 @@ fn supporting_file_error(error: SupportingFileError) -> String {
         SupportingFileError::Write { path, source } => {
             format!("Failed to write file '{}': {}", path, source)
         }
-    }
-}
-
-struct SkillSnapshot {
-    directories: Vec<PathBuf>,
-    files: Vec<(PathBuf, Vec<u8>)>,
-}
-
-impl SkillSnapshot {
-    fn capture(root: &Path, name: &str) -> Result<Self, std::io::Error> {
-        let dir = skills::storage::skill_dir(root, name);
-        let mut snapshot = Self {
-            directories: Vec::new(),
-            files: Vec::new(),
-        };
-        snapshot.capture_dir(&dir, Path::new(""))?;
-        Ok(snapshot)
-    }
-
-    fn capture_dir(&mut self, dir: &Path, relative: &Path) -> Result<(), std::io::Error> {
-        for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            let child = relative.join(entry.file_name());
-            let metadata = std::fs::symlink_metadata(&path)?;
-            if metadata.is_dir() {
-                self.directories.push(child.clone());
-                self.capture_dir(&path, &child)?;
-            } else if metadata.is_file() {
-                self.files.push((child, std::fs::read(path)?));
-            } else {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "skill contains a non-regular file",
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    fn restore(&self, root: &Path, name: &str) -> Result<(), std::io::Error> {
-        let dir = skills::storage::skill_dir(root, name);
-        std::fs::remove_dir_all(&dir)?;
-        std::fs::create_dir_all(&dir)?;
-        for relative in &self.directories {
-            std::fs::create_dir_all(dir.join(relative))?;
-        }
-        for (relative, contents) in &self.files {
-            let path = dir.join(relative);
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(path, contents)?;
-        }
-        Ok(())
     }
 }
 

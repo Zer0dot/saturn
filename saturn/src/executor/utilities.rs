@@ -861,7 +861,7 @@ pub(super) fn normalize_tool_rounds(messages: &mut Vec<ChatMessage>) -> ToolRoun
                                 tc.call_id.clone(),
                                 serde_json::json!({
                                     "error": format!(
-                                        "Tool '{}' did not complete — previous execution attempt failed. You may retry.",
+                                        "Tool '{}' has no recorded result; its execution outcome is unknown. Inspect the current state before deciding whether to retry.",
                                         tc.fn_name
                                     )
                                 })
@@ -1743,7 +1743,10 @@ mod tests {
         assert!(matches!(
             msgs[2].content.parts().first(),
             Some(ContentPart::ToolResponse(tr))
-                if tr.call_id == "call_lost" && tr.content.contains("did not complete")
+                if tr.call_id == "call_lost"
+                    && tr.content.contains("execution outcome is unknown")
+                    && tr.content.contains("Inspect the current state")
+                    && !tr.content.contains("You may retry")
         ));
     }
 
@@ -1837,7 +1840,7 @@ mod tests {
         assert_eq!(msgs.len(), 6);
         assert!(matches!(
             msgs[2].content.parts().first(),
-            Some(ContentPart::ToolResponse(tr)) if tr.content.contains("did not complete")
+            Some(ContentPart::ToolResponse(tr)) if tr.content.contains("execution outcome is unknown")
         ));
         assert!(
             matches!(

@@ -3,7 +3,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const COUNTS = {full:158, management:41};
+const {execFileSync} = require('node:child_process');
+const COUNTS = {full:164, management:41};
 function loadManifest(file, root, head) {
   assert(file, 'launcher run manifest is required');
   const manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -11,19 +12,29 @@ function loadManifest(file, root, head) {
   assert.equal(manifest.source_head, head, 'manifest source head');
   assert.match(manifest.nonce, /^[a-f0-9]{32}$/);
   assert(Object.hasOwn(COUNTS, manifest.profile), 'unknown browser profile');
-  assert.equal(manifest.full_count, 158);
+  assert.equal(manifest.full_count, 164);
   assert(Array.isArray(manifest.expected_names) && manifest.expected_names.every(name => typeof name === 'string'));
   assert.equal(manifest.expected_names.length, COUNTS[manifest.profile]);
   assert.equal(new Set(manifest.expected_names).size, manifest.expected_names.length);
   assert(Array.isArray(manifest.not_selected));
-  assert.equal(new Set([...manifest.expected_names,...manifest.not_selected]).size, 158);
-  assert.equal(manifest.expected_names.length + manifest.not_selected.length, 158);
+  assert.equal(new Set([...manifest.expected_names,...manifest.not_selected]).size, 164);
+  assert.equal(manifest.expected_names.length + manifest.not_selected.length, 164);
   assert(manifest.source_files && Object.keys(manifest.source_files).length, 'source hashes required');
   for (const [name, hash] of Object.entries(manifest.source_files)) {
     const source = path.resolve(root, name);
     assert(source.startsWith(path.resolve(root) + path.sep), 'source path must remain in checkout');
     assert.equal(crypto.createHash('sha256').update(fs.readFileSync(source)).digest('hex'), hash, 'manifest source bytes');
   }
+  const canonical = JSON.parse(execFileSync('python3', ['-I', '-B', '-c', `
+import importlib.util,json,sys
+from pathlib import Path
+root=Path(sys.argv[1]).resolve(strict=True)
+spec=importlib.util.spec_from_file_location('ui_runtime_profile',root/'scripts/ui-runtime-profile.py')
+policy=importlib.util.module_from_spec(spec);spec.loader.exec_module(policy)
+print(json.dumps(policy.make_manifest(root,sys.argv[2],sys.argv[3],sys.argv[4])))
+`, path.resolve(root), manifest.profile, head, manifest.nonce],
+  {cwd:path.resolve(root), shell:false, encoding:'utf8', timeout:5000, killSignal:'SIGKILL', maxBuffer:1024*1024}));
+  assert.deepEqual(manifest, canonical, 'manifest does not match current source registry');
   return manifest;
 }
 function identity(manifest) {

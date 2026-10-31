@@ -4,13 +4,14 @@ use super::{
 use crate::api::{error_response, AppState};
 use crate::db;
 use crate::events::{self, SystemEvent};
-use crate::skills::{self, models::SaturnSidecar};
+use crate::skills::{self, models::SaturnSidecar, storage::SkillSnapshot};
 use axum::extract::{Multipart, Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::Engine;
 use serde::Deserialize;
+use std::path::{Path as FsPath, PathBuf};
 
 #[derive(Deserialize)]
 pub(super) struct CreateSkillRequest {
@@ -91,18 +92,16 @@ pub(super) async fn create_skill(
     let lock = skills::storage::skill_lock(&root, &req.name);
     let _guard = lock.lock().await;
 
-    // Refuse pre-existing name (use PUT for update).
-    if db::get_skill(&state.pool, &req.name)
-        .await
-        .ok()
-        .flatten()
-        .is_some()
-    {
-        return error_response(
-            StatusCode::CONFLICT,
-            "skill_exists",
-            "Skill with this name already exists; use PUT /skills/{name} to update",
-        );
+    match db::get_skill(&state.pool, &req.name).await {
+        Ok(Some(_)) => {
+            return error_response(
+                StatusCode::CONFLICT,
+                "skill_exists",
+                "Skill with this name already exists; use PUT /skills/{name} to update",
+            )
+        }
+        Ok(None) => {}
+        Err(e) => return db_error(e),
     }
 
     let now = chrono::Utc::now().timestamp();
@@ -112,54 +111,67 @@ pub(super) async fn create_skill(
         updated_at: now,
     };
 
-    if let Err(e) = skills::storage::write_skill(&root, &req.name, &fm, &req.body, &sidecar, false)
-    {
-        return storage_error(e);
-    }
-
-    // Write supporting files (each validated for extension + path safety).
-    for f in &req.files {
-        if let Err(e) = skills::validate::validate_file_path(&f.path) {
-            let _ = skills::storage::soft_delete_skill(&root, &req.name);
+    let skill_md = match skills::storage::render_skill_md(&fm, &req.body) {
+        Ok(text) => text,
+        Err(e) => return storage_error(e),
+    };
+    let sidecar_yaml = match serde_norway::to_string(&sidecar) {
+        Ok(text) => text,
+        Err(e) => return storage_error(e.into()),
+    };
+    let mut files = std::collections::BTreeMap::from([
+        (PathBuf::from("SKILL.md"), skill_md.into_bytes()),
+        (PathBuf::from("_saturn.yaml"), sidecar_yaml.into_bytes()),
+    ]);
+    for file in &req.files {
+        if let Err(e) = skills::validate::validate_supporting_file_path(&file.path) {
             return error_response(StatusCode::BAD_REQUEST, "invalid_file_path", &e.to_string());
         }
         if let Err(e) = skills::validate::validate_file_extension(
-            &f.path,
+            &file.path,
             &state.config.skills.allowed_file_extensions,
         ) {
-            let _ = skills::storage::soft_delete_skill(&root, &req.name);
             return error_response(
                 StatusCode::BAD_REQUEST,
                 "file_extension_denied",
                 &e.to_string(),
             );
         }
-        let content = match base64::engine::general_purpose::STANDARD.decode(&f.content_base64) {
-            Ok(b) => b,
+        let content = match base64::engine::general_purpose::STANDARD.decode(&file.content_base64) {
+            Ok(content) => content,
             Err(e) => {
-                let _ = skills::storage::soft_delete_skill(&root, &req.name);
                 return error_response(
                     StatusCode::BAD_REQUEST,
                     "invalid_base64",
-                    &format!("file {}: {}", f.path, e),
-                );
+                    &format!("file {}: {}", file.path, e),
+                )
             }
         };
-        if let Err(e) = skills::storage::write_supporting_file(&root, &req.name, &f.path, &content)
-        {
-            let _ = skills::storage::soft_delete_skill(&root, &req.name);
-            return storage_error(e);
-        }
+        let path = FsPath::new(&file.path)
+            .components()
+            .filter(|component| !matches!(component, std::path::Component::CurDir))
+            .collect::<PathBuf>();
+        files.insert(path, content);
     }
-
-    if let Err(resp) = enforce_size_cap(&state, &req.name).await {
-        let _ = skills::storage::soft_delete_skill(&root, &req.name);
+    let total = files.values().fold(0u64, |total, content| {
+        total.saturating_add(content.len() as u64)
+    });
+    if let Some(resp) = check_size_cap(&state, total) {
         return resp;
     }
-
+    let files: Vec<_> = files.into_iter().collect();
+    if let Err(e) = skills::storage::write_new_skill_files_atomically(&root, &req.name, &files) {
+        return storage_error(e);
+    }
     let skill_row = skills::index::skill_row_from_parts(&req.name, &fm, &sidecar, &req.name, now);
-    if let Err(e) = db::upsert_skill(&state.pool, &skill_row).await {
-        let _ = skills::storage::soft_delete_skill(&root, &req.name);
+    if let Err(e) = db::insert_skill(&state.pool, &skill_row).await {
+        if let Err(rollback) = skills::storage::remove_new_skill(&root, &req.name) {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "rollback_failed",
+                &format!("Index insert failed: {e}; failed to remove skill: {rollback}"),
+            );
+        }
         return db_error(e);
     }
 
@@ -284,6 +296,32 @@ pub(super) async fn update_skill(
         });
     sidecar.updated_at = chrono::Utc::now().timestamp();
 
+    let skill_md = match skills::storage::render_skill_md(&parsed.frontmatter, &parsed.body) {
+        Ok(text) => text,
+        Err(e) => return storage_error(e),
+    };
+    let sidecar_yaml = match serde_norway::to_string(&sidecar) {
+        Ok(text) => text,
+        Err(e) => return storage_error(e.into()),
+    };
+    let total = match skills::storage::skill_total_size_after_update(
+        &root,
+        &name,
+        &skill_md,
+        &sidecar_yaml,
+        &[],
+    ) {
+        Ok(total) => total,
+        Err(e) => return storage_error(e),
+    };
+    if let Some(resp) = check_size_cap(&state, total) {
+        return resp;
+    }
+    let snapshot = match SkillSnapshot::capture(&root, &name) {
+        Ok(snapshot) => snapshot,
+        Err(e) => return storage_error(e.into()),
+    };
+
     if let Err(e) = skills::storage::write_skill(
         &root,
         &name,
@@ -292,11 +330,11 @@ pub(super) async fn update_skill(
         &sidecar,
         true,
     ) {
-        return storage_error(e);
+        return rollback_response(&root, &name, &snapshot, storage_error(e));
     }
 
     if let Err(resp) = enforce_size_cap(&state, &name).await {
-        return resp;
+        return rollback_response(&root, &name, &snapshot, resp);
     }
 
     let updated = skills::index::skill_row_from_parts(
@@ -307,7 +345,7 @@ pub(super) async fn update_skill(
         sidecar.updated_at,
     );
     if let Err(e) = db::upsert_skill(&state.pool, &updated).await {
-        return db_error(e);
+        return rollback_response(&root, &name, &snapshot, db_error(e));
     }
 
     events::emit(
@@ -439,7 +477,7 @@ pub(super) async fn add_supporting_file(
         }
     };
 
-    if let Err(e) = skills::validate::validate_file_path(&rel_path) {
+    if let Err(e) = skills::validate::validate_supporting_file_path(&rel_path) {
         return error_response(StatusCode::BAD_REQUEST, "invalid_file_path", &e.to_string());
     }
     if let Err(e) = skills::validate::validate_file_extension(
@@ -464,13 +502,26 @@ pub(super) async fn add_supporting_file(
     {
         return error_response(StatusCode::NOT_FOUND, "not_found", "Skill not found");
     }
-    if let Err(e) = skills::storage::write_supporting_file(&root, &name, &rel_path, &content) {
-        return storage_error(e);
-    }
-
-    if let Err(resp) = enforce_size_cap(&state, &name).await {
-        let _ = skills::storage::delete_supporting_file(&root, &name, &rel_path);
+    let total = match skills::storage::skill_total_size_after_replacements(
+        &root,
+        &name,
+        &[(&rel_path, &content)],
+    ) {
+        Ok(total) => total,
+        Err(e) => return storage_error(e),
+    };
+    if let Some(resp) = check_size_cap(&state, total) {
         return resp;
+    }
+    let snapshot = match SkillSnapshot::capture(&root, &name) {
+        Ok(snapshot) => snapshot,
+        Err(e) => return storage_error(e.into()),
+    };
+    if let Err(e) = skills::storage::write_supporting_file(&root, &name, &rel_path, &content) {
+        return rollback_response(&root, &name, &snapshot, storage_error(e));
+    }
+    if let Err(resp) = enforce_size_cap(&state, &name).await {
+        return rollback_response(&root, &name, &snapshot, resp);
     }
 
     StatusCode::CREATED.into_response()
@@ -483,7 +534,7 @@ pub(super) async fn delete_supporting_file(
     if let Some(r) = enforce_enabled(&state) {
         return r;
     }
-    if let Err(e) = skills::validate::validate_file_path(&file_path) {
+    if let Err(e) = skills::validate::validate_supporting_file_path(&file_path) {
         return error_response(StatusCode::BAD_REQUEST, "invalid_file_path", &e.to_string());
     }
     let root = skills_root(&state);
@@ -492,5 +543,36 @@ pub(super) async fn delete_supporting_file(
     match skills::storage::delete_supporting_file(&root, &name, &file_path) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => storage_error(e),
+    }
+}
+
+fn check_size_cap(state: &AppState, total: u64) -> Option<Response> {
+    let cap = state.config.skills.max_skill_size_bytes;
+    if total > cap {
+        return Some(error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "skill_too_large",
+            &format!("Skill is {total} bytes, exceeds max_skill_size_bytes={cap}"),
+        ));
+    }
+    None
+}
+
+fn rollback_response(
+    root: &FsPath,
+    name: &str,
+    snapshot: &SkillSnapshot,
+    response: Response,
+) -> Response {
+    match snapshot.restore(root, name) {
+        Ok(()) => response,
+        Err(error) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "rollback_failed",
+            &format!(
+                "Mutation failed ({}); failed to restore skill: {error}",
+                response.status()
+            ),
+        ),
     }
 }

@@ -96,9 +96,7 @@ pub struct ModelOverride {
     /// Decrypted key for a DB-backed custom-provider model; in-memory only,
     /// takes precedence over every other auth branch.
     pub resolved_key: Option<String>,
-    /// The model is registered but withheld this boot (its OAuth sign-in is
-    /// off). Present-and-denied rather than absent: absence would fall through
-    /// to the adapter's BYOK slot and bill the user's own account.
+    /// Registered but unusable: never fall through to the native BYOK slot.
     pub deny: bool,
 }
 
@@ -413,7 +411,8 @@ pub fn overlay_custom_models(base: &mut ModelOverridesMap, custom: Vec<(String, 
             Some(held)
                 if held.resolved_key.is_none()
                     && held.api_key_env.is_none()
-                    && held.byok_provider.is_none() =>
+                    && held.byok_provider.is_none()
+                    && !held.deny =>
             {
                 tracing::warn!(model = %genai_name, "keyless model entry replaced by the custom provider that owns the credential");
                 base.insert(genai_name, ovr);

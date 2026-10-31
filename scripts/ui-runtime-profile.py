@@ -7,8 +7,9 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 
-PROFILES = {'full': 158, 'management': 41}
+PROFILES = {'full': 164, 'management': 41}
 MANAGEMENT_PATHS = frozenset({
     'crates/saturn-app-client/src/production/management/' + name
     for name in ('avatar.rs', 'contract.rs', 'mod.rs', 'mutate.rs', 'tests.rs', 'view.rs')
@@ -74,6 +75,8 @@ def inventory(root, read=None, entries=('ui-production-runtime-smoke.cjs',)):
 
 
 def make_manifest(root, profile, head, nonce):
+    if sys.flags.optimize:
+        raise AssertionError('canonical manifest validation requires unoptimized Python')
     assert profile in PROFILES, 'unknown browser profile'
     assert re.fullmatch(r'[0-9a-f]{40}', head), 'exact source head required'
     assert re.fullmatch(r'[0-9a-f]{32}', nonce), 'fresh run nonce required'
@@ -91,7 +94,19 @@ def make_manifest(root, profile, head, nonce):
             'full_count': len(all_names), 'source_files': hashes}
 
 
+def _require_canonical_manifest(manifest, root=None):
+    if sys.flags.optimize:
+        raise AssertionError('canonical manifest validation requires unoptimized Python')
+    assert type(manifest) is dict, 'actual manifest object required'
+    assert type(manifest.get('schema')) is int and manifest['schema'] == 1, 'manifest schema'
+    assert type(manifest.get('full_count')) is int, 'manifest full count must be an integer'
+    canonical = make_manifest(root or Path(__file__).resolve().parents[1], manifest['profile'],
+                              manifest['source_head'], manifest['nonce'])
+    assert manifest == canonical, 'manifest does not match current source registry'
+
+
 def validate_results(manifest, result):
+    _require_canonical_manifest(manifest)
     assert isinstance(result, dict), 'missing or malformed actual browser results'
     for key in ('schema', 'source_head', 'nonce', 'profile'):
         assert type(result.get(key)) is type(manifest[key]) and result.get(key) == manifest[key], 'stale or mismatched results: ' + key
@@ -122,7 +137,8 @@ def inspect_completed_full(root, output, site, binary, *, head, run_id, run_atte
         with path.open('rb') as stream:
             return hashlib.file_digest(stream, 'sha256').hexdigest()
     manifest, actual = read('run-manifest.json'), read('check-results.json')
-    assert manifest == make_manifest(root, 'full', head, manifest['nonce']), 'current full source registry'
+    _require_canonical_manifest(manifest, root)
+    assert manifest['profile'] == 'full' and manifest['source_head'] == head, 'current full source registry'
     identity_keys = ('schema', 'source_head', 'nonce', 'profile')
     launcher, browser = read('launcher-result.json'), read('browser.json')
     for receipt in (actual, launcher, browser):

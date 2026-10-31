@@ -1104,16 +1104,46 @@ fn warn_on_version_skew(cfg: &Config) {
     }
 }
 
-/// A `data_dir` we must never `remove_dir_all`: a relative path (resolves against
-/// cwd), the filesystem root, or the user's home itself. `SATURN_HOME` is
-/// user-supplied, so a fat-fingered value must not turn `nuke` into `rm -rf $HOME`.
-fn is_dangerous_data_dir(data_dir: &Path, home: Option<&Path>) -> bool {
-    !data_dir.is_absolute() || data_dir.parent().is_none() || home == Some(data_dir)
+/// Reject root/home traversal without following a final symlink for deletion.
+fn is_dangerous_data_dir(data_dir: &Path, home: Option<&Path>) -> Result<bool> {
+    if !data_dir.is_absolute() || data_dir.parent().is_none() || home == Some(data_dir) {
+        return Ok(true);
+    }
+    match fs::symlink_metadata(data_dir) {
+        Ok(metadata) if metadata.file_type().is_symlink() => return Ok(false),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).context("cannot inspect data dir before deletion"),
+    }
+    let target = fs::canonicalize(data_dir).context("cannot resolve data dir before deletion")?;
+    if target.parent().is_none() {
+        return Ok(true);
+    }
+    let home = home
+        .map(fs::canonicalize)
+        .transpose()
+        .context("cannot resolve home before deletion")?;
+    Ok(home.as_deref() == Some(target.as_path()))
 }
 
 /// Stop, then delete the persistent state and secrets — clean slate.
 pub fn nuke(cfg: &Config) -> Result<()> {
-    down(cfg)?;
+    let home = directories::BaseDirs::new();
+    nuke_with_shutdown(cfg, home.as_ref().map(|b| b.home_dir()), || down(cfg))
+}
+
+fn nuke_with_shutdown(
+    cfg: &Config,
+    home: Option<&Path>,
+    shutdown: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if is_dangerous_data_dir(&cfg.data_dir, home)? {
+        anyhow::bail!(
+            "refusing to delete suspicious data dir {} (root, relative, or home itself)",
+            cfg.data_dir.display()
+        );
+    }
+    shutdown()?;
     if cfg.secrets_file.exists() {
         fs::remove_file(&cfg.secrets_file)?;
         println!("removed {}", cfg.secrets_file.display());
@@ -1121,13 +1151,6 @@ pub fn nuke(cfg: &Config) -> Result<()> {
     // A crashed `up` (pre-health) can strand the plaintext boot-env carriers in
     // the run dir; nuke targets a different dir, so purge them explicitly.
     scrub_boot_secrets(&cfg.boot_dir(), &cfg.boot_env_image());
-    let home = directories::BaseDirs::new();
-    if is_dangerous_data_dir(&cfg.data_dir, home.as_ref().map(|b| b.home_dir())) {
-        anyhow::bail!(
-            "refusing to delete suspicious data dir {} (root, relative, or home itself)",
-            cfg.data_dir.display()
-        );
-    }
     if cfg.data_dir.exists() {
         // Under libkrun-direct virtiofs the guest writes through as the host
         // user (no subuid mapping), so a plain recursive remove suffices. The
@@ -2421,14 +2444,141 @@ mod tests {
     #[test]
     fn nuke_refuses_root_relative_or_home() {
         let home = Path::new("/home/u");
-        assert!(is_dangerous_data_dir(Path::new("/"), Some(home)));
-        assert!(is_dangerous_data_dir(Path::new("relative/dir"), Some(home)));
-        assert!(is_dangerous_data_dir(home, Some(home)));
+        assert!(is_dangerous_data_dir(Path::new("/"), Some(home)).unwrap());
+        assert!(is_dangerous_data_dir(Path::new("relative/dir"), Some(home)).unwrap());
+        assert!(is_dangerous_data_dir(home, Some(home)).unwrap());
         // The real default is safe.
-        assert!(!is_dangerous_data_dir(
-            Path::new("/home/u/.saturn"),
-            Some(home)
-        ));
+        assert!(!is_dangerous_data_dir(Path::new("/home/u/.saturn"), Some(home)).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn desloppify_i_home_aliases_fail_before_shutdown_or_secret_removal() {
+        use std::cell::Cell;
+        use std::os::unix::fs::symlink;
+
+        let temporary = tmp_scratch();
+        let home = temporary.join("home");
+        fs::create_dir_all(home.join("child")).unwrap();
+        fs::write(home.join("keep"), b"persistent home bytes").unwrap();
+        let alias = temporary.join("alias");
+        symlink(home.join("child"), &alias).unwrap();
+        let mut cfg = test_cfg();
+        cfg.secrets_file = temporary.join("secrets.env");
+        cfg.run_dir = temporary.join("run");
+        fs::create_dir_all(cfg.boot_dir()).unwrap();
+        fs::write(&cfg.secrets_file, b"synthetic stored secret").unwrap();
+        fs::write(cfg.boot_dir().join("env.sh"), b"synthetic boot secret").unwrap();
+        fs::write(cfg.boot_env_image(), b"synthetic boot image").unwrap();
+        for data_dir in [home.join("child/.."), alias.join(".."), home.join(".")] {
+            cfg.data_dir = data_dir;
+            let stopped = Cell::new(false);
+            let result = nuke_with_shutdown(&cfg, Some(&home), || {
+                stopped.set(true);
+                Ok(())
+            });
+            assert!(result.is_err(), "accepted {}", cfg.data_dir.display());
+            assert!(!stopped.get());
+            assert_eq!(
+                fs::read(&cfg.secrets_file).unwrap(),
+                b"synthetic stored secret"
+            );
+            assert_eq!(
+                fs::read(cfg.boot_dir().join("env.sh")).unwrap(),
+                b"synthetic boot secret"
+            );
+            assert_eq!(
+                fs::read(cfg.boot_env_image()).unwrap(),
+                b"synthetic boot image"
+            );
+            assert_eq!(
+                fs::read(home.join("keep")).unwrap(),
+                b"persistent home bytes"
+            );
+        }
+        fs::remove_dir_all(temporary).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn desloppify_i_root_aliases_are_checked_without_deleting_them() {
+        let temporary = tmp_scratch();
+        let alias = temporary.join("root");
+        std::os::unix::fs::symlink("/", &alias).unwrap();
+        assert!(is_dangerous_data_dir(&alias.join("."), None).unwrap());
+        assert!(is_dangerous_data_dir(&alias.join(".."), None).unwrap());
+        assert!(!is_dangerous_data_dir(&alias, None).unwrap());
+        fs::remove_file(alias).unwrap();
+        fs::remove_dir(temporary).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn desloppify_i_final_symlink_is_removed_without_deleting_its_target() {
+        use std::cell::Cell;
+
+        let temporary = tmp_scratch();
+        let home = temporary.join("home");
+        fs::create_dir(&home).unwrap();
+        fs::write(home.join("keep"), b"persistent home bytes").unwrap();
+        let mut cfg = test_cfg();
+        cfg.data_dir = temporary.join("data-link");
+        cfg.secrets_file = temporary.join("secrets.env");
+        cfg.run_dir = temporary.join("run");
+        std::os::unix::fs::symlink(&home, &cfg.data_dir).unwrap();
+        fs::write(&cfg.secrets_file, b"synthetic stored secret").unwrap();
+        let stopped = Cell::new(false);
+        nuke_with_shutdown(&cfg, Some(&home), || {
+            assert!(cfg
+                .data_dir
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert!(cfg.secrets_file.exists());
+            stopped.set(true);
+            Ok(())
+        })
+        .unwrap();
+        assert!(stopped.get());
+        assert!(fs::symlink_metadata(&cfg.data_dir).is_err());
+        assert!(!cfg.secrets_file.exists());
+        assert_eq!(
+            fs::read(home.join("keep")).unwrap(),
+            b"persistent home bytes"
+        );
+        let parent_alias = temporary.join("home-alias");
+        std::os::unix::fs::symlink(&home, &parent_alias).unwrap();
+        cfg.data_dir = parent_alias.join(".saturn");
+        fs::create_dir(&cfg.data_dir).unwrap();
+        fs::write(cfg.data_dir.join("data"), b"disposable state").unwrap();
+        nuke_with_shutdown(&cfg, Some(&home), || Ok(())).unwrap();
+        assert!(!home.join(".saturn").exists());
+        assert_eq!(
+            fs::read(home.join("keep")).unwrap(),
+            b"persistent home bytes"
+        );
+        fs::remove_dir_all(temporary).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn desloppify_i_unresolvable_traversal_fails_before_shutdown() {
+        let temporary = tmp_scratch();
+        let alias = temporary.join("loop");
+        std::os::unix::fs::symlink(&alias, &alias).unwrap();
+        let mut cfg = test_cfg();
+        cfg.data_dir = alias.join("data");
+        cfg.secrets_file = temporary.join("secrets.env");
+        cfg.run_dir = temporary.join("run");
+        fs::write(&cfg.secrets_file, b"synthetic stored secret").unwrap();
+        assert!(nuke_with_shutdown(&cfg, None, || panic!("shutdown before preflight")).is_err());
+        assert_eq!(
+            fs::read(&cfg.secrets_file).unwrap(),
+            b"synthetic stored secret"
+        );
+        fs::remove_file(alias).unwrap();
+        fs::remove_dir_all(temporary).unwrap();
     }
 
     #[test]

@@ -24,6 +24,8 @@ pub enum ValidationError {
     FileExtensionDenied { ext: String, allowed: Vec<String> },
     #[error("file path `{path}` rejected: must not contain `..`, absolute root, or null byte")]
     PathTraversal { path: String },
+    #[error("supporting file path `{path}` is reserved for skill metadata")]
+    ReservedFile { path: String },
     #[error("frontmatter `name` `{frontmatter_name}` does not match directory `{dir_name}`")]
     NameMismatch {
         frontmatter_name: String,
@@ -130,6 +132,21 @@ pub fn validate_file_path(path: &str) -> Result<(), ValidationError> {
         return Err(ValidationError::PathTraversal {
             path: path.to_string(),
         });
+    }
+    Ok(())
+}
+
+/// Supporting-file mutations cannot replace the skill's structural root files.
+pub fn validate_supporting_file_path(path: &str) -> Result<(), ValidationError> {
+    validate_file_path(path)?;
+    let normalized: std::path::PathBuf = std::path::Path::new(path)
+        .components()
+        .filter(|component| !matches!(component, std::path::Component::CurDir))
+        .collect();
+    if normalized == std::path::Path::new("SKILL.md")
+        || normalized == std::path::Path::new("_saturn.yaml")
+    {
+        return Err(ValidationError::ReservedFile { path: path.into() });
     }
     Ok(())
 }

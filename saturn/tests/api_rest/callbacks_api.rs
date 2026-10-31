@@ -617,20 +617,52 @@ async fn reopen_callback_makes_a_failed_post_claim_write_retryable() {
         .await
         .unwrap();
 
-    // Guard: reopen never resurrects a row that isn't currently fulfilled.
-    db::fail_callback(&pool, &cb.id, "agent terminated")
+    assert!(!db::fail_callback(&pool, &cb.id, "agent terminated")
         .await
-        .unwrap();
-    assert!(
-        !db::reopen_callback(&pool, &cb.id).await.unwrap(),
-        "reopen is a no-op on a non-fulfilled (failed) callback"
-    );
-    assert_eq!(
-        db::get_callback(&pool, &cb.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
-        db::CallbackStatus::Failed
-    );
+        .unwrap());
+    let answered = db::get_callback(&pool, &cb.id).await.unwrap().unwrap();
+    assert_eq!(answered.status, db::CallbackStatus::Fulfilled);
+    assert_eq!(answered.response_payload.as_deref(), Some("a"));
+    assert!(answered.fail_reason.is_none());
+
+    let pending = db::create_callback(
+        &pool,
+        &MessageSender::Agent(asker.id.clone()),
+        None,
+        60,
+        None,
+        Some("another question"),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(pending.status, db::CallbackStatus::Pending);
+    assert!(pending.response_payload.is_none());
+    assert!(!db::reopen_callback(&pool, &pending.id).await.unwrap());
+    let unchanged = db::get_callback(&pool, &pending.id).await.unwrap().unwrap();
+    assert_eq!(unchanged.status, db::CallbackStatus::Pending);
+    assert!(unchanged.response_payload.is_none());
+
+    assert!(db::fail_callback(&pool, &pending.id, "agent terminated")
+        .await
+        .unwrap());
+    let failed = db::get_callback(&pool, &pending.id).await.unwrap().unwrap();
+    assert_eq!(failed.status, db::CallbackStatus::Failed);
+    assert!(failed.response_payload.is_none());
+    assert_eq!(failed.fail_reason.as_deref(), Some("agent terminated"));
+
+    assert!(!db::reopen_callback(&pool, &pending.id).await.unwrap());
+    let unchanged = db::get_callback(&pool, &pending.id).await.unwrap().unwrap();
+    assert_eq!(unchanged.status, db::CallbackStatus::Failed);
+    assert!(unchanged.response_payload.is_none());
+    assert_eq!(unchanged.fail_reason, failed.fail_reason);
+
+    assert!(!db::fulfill_callback(&pool, &pending.id).await.unwrap());
+    let unchanged = db::get_callback(&pool, &pending.id).await.unwrap().unwrap();
+    assert_eq!(unchanged.status, db::CallbackStatus::Failed);
+    assert!(unchanged.response_payload.is_none());
+    assert_eq!(unchanged.fail_reason, failed.fail_reason);
 }

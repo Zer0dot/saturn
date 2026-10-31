@@ -60,7 +60,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
 
     // Serialize writes per path to prevent TOCTOU races
     let lock = file_lock(&abs_path);
-    let _guard = lock.lock().await;
+    let path_guard = lock.lock_owned().await;
 
     let exists_path = path.clone();
     let file_exists =
@@ -90,11 +90,20 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         }
     }
 
-    let new_hash =
-        match write_and_track(ctx, &path, path_str, &abs_path, content, !file_exists).await {
-            Ok(h) => h,
-            Err(e) => return e,
-        };
+    let new_hash = match write_and_track(
+        ctx,
+        &path,
+        path_str,
+        &abs_path,
+        content,
+        !file_exists,
+        path_guard,
+    )
+    .await
+    {
+        Ok(h) => h,
+        Err(e) => return e,
+    };
 
     debug!(
         agent_id = %ctx.agent_id,

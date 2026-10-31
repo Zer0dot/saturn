@@ -9,6 +9,7 @@ use genai::chat::{ContentPart, Tool};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::Path;
+use tokio::sync::OwnedMutexGuard;
 use tracing::debug;
 
 pub fn tool() -> Tool {
@@ -158,7 +159,7 @@ pub(crate) fn attachment_parts_from_bytes(path: &Path, bytes: Vec<u8>) -> Vec<Co
     content_parts_from_bytes(path, bytes, false)
 }
 
-fn explicit_parts_from_bytes(path: &Path, bytes: Vec<u8>) -> Vec<ContentPart> {
+pub(crate) fn explicit_parts_from_bytes(path: &Path, bytes: Vec<u8>) -> Vec<ContentPart> {
     let mime = mime_guess::from_path(path).first_or_octet_stream();
     let inline_text = (mime.essence_str().starts_with("text/")
         && !matches!(mime.essence_str(), "text/html" | "text/xml"))
@@ -399,15 +400,26 @@ pub(super) async fn write_and_track(
     abs_path: &str,
     contents: &str,
     create_parents: bool,
+    path_guard: OwnedMutexGuard<()>,
 ) -> Result<String, ToolResult> {
-    let write_res = write_with_lifecycle_guard(
+    let write_path = path.to_path_buf();
+    let write_contents = contents.to_string();
+    let write_res = guarded_file_mutation(
         ctx.pool,
         ctx.agent_id,
         ctx.workspace.enabled,
         ctx.config.bash.user.clone(),
-        path.to_path_buf(),
-        contents.to_string(),
-        create_parents,
+        path_guard,
+        move || {
+            if create_parents {
+                if let Some(parent) = write_path.parent() {
+                    if !parent.exists() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                }
+            }
+            super::agent_fs::write_regular(&write_path, write_contents.as_bytes())
+        },
     )
     .await;
     match write_res {
@@ -440,40 +452,19 @@ pub(super) async fn write_and_track(
     Ok(new_hash)
 }
 
-async fn write_with_lifecycle_guard(
-    pool: &sqlx::SqlitePool,
-    agent_id: &str,
-    workspace_enabled: bool,
-    fs_user: Option<String>,
-    write_path: std::path::PathBuf,
-    contents: String,
-    create_parents: bool,
-) -> Result<std::io::Result<()>, String> {
-    guarded_file_mutation(pool, agent_id, workspace_enabled, fs_user, move || {
-        if create_parents {
-            if let Some(parent) = write_path.parent() {
-                if !parent.exists() {
-                    std::fs::create_dir_all(parent)?;
-                }
-            }
-        }
-        super::agent_fs::write_regular(&write_path, contents.as_bytes())
-    })
-    .await
-}
-
-/// Keep the cleanup guard owned by the non-cancelled task until actual worker
-/// I/O finishes. Operations are internal file mutations, not user callbacks.
+/// Retain path then workspace exclusion until detached worker I/O finishes.
 async fn guarded_file_mutation(
     pool: &sqlx::SqlitePool,
     agent_id: &str,
     workspace_enabled: bool,
     fs_user: Option<String>,
+    path_guard: OwnedMutexGuard<()>,
     mutation: impl FnOnce() -> std::io::Result<()> + Send + 'static,
 ) -> Result<std::io::Result<()>, String> {
     let pool = pool.clone();
     let agent_id = agent_id.to_string();
     tokio::spawn(async move {
+        let _path_guard = path_guard;
         let _guard = if workspace_enabled {
             Some(crate::workspace::lock_agent_workspace(&agent_id).await)
         } else {
@@ -494,9 +485,11 @@ async fn guarded_file_mutation(
 
 #[cfg(test)]
 mod tests {
-    use super::{guarded_file_mutation, resolve_path_from, write_with_lifecycle_guard};
+    use super::{guarded_file_mutation, resolve_path_from};
     use crate::db;
+    use crate::tools::{file_lock, ToolContext, ToolResult};
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use std::future::Future;
     use std::path::{Path, PathBuf};
 
     async fn test_agent() -> (tempfile::TempDir, sqlx::SqlitePool, db::Agent) {
@@ -534,15 +527,12 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let file = tmp.path().join("agents").join(&agent.id).join("new.txt");
         db::force_terminate_agent(&pool, &agent.id).await.unwrap();
-        let result = write_with_lifecycle_guard(
-            &pool,
-            &agent.id,
-            true,
-            None,
-            file.clone(),
-            "late write".into(),
-            true,
-        )
+        let path_guard = file_lock(file.to_str().unwrap()).lock_owned().await;
+        let write_path = file.clone();
+        let result = guarded_file_mutation(&pool, &agent.id, true, None, path_guard, move || {
+            std::fs::create_dir_all(write_path.parent().unwrap())?;
+            super::super::agent_fs::write_regular(&write_path, b"late write")
+        })
         .await;
         assert!(result.is_err());
         assert!(!file.parent().unwrap().exists());
@@ -560,10 +550,11 @@ mod tests {
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let pool2 = pool.clone();
         let id = agent.id.clone();
+        let path_guard = file_lock(file.to_str().unwrap()).lock_owned().await;
         let writer = tokio::spawn(async move {
             // Regular-inode-only writes reject FIFO. Block at the internal
             // mutation boundary, then perform an actual regular-file write.
-            guarded_file_mutation(&pool2, &id, true, None, move || {
+            guarded_file_mutation(&pool2, &id, true, None, path_guard, move || {
                 ready_tx.send(()).unwrap();
                 release_rx.recv().unwrap();
                 super::super::agent_fs::write_regular(&file, b"completed regular write")
@@ -619,6 +610,114 @@ mod tests {
         let outcome = termination.await.unwrap();
         assert!(outcome.transitioned && outcome.workspace_cleaned);
         assert!(!dir.exists());
+    }
+
+    #[tokio::test]
+    async fn cancelled_mutation_keeps_stale_competitors_behind_path_gate() {
+        for workspace_enabled in [false, true] {
+            for tool in ["write_file", "edit_file"] {
+                let (_db_dir, pool, agent) = test_agent().await;
+                let tmp = tempfile::tempdir().unwrap();
+                let file = tmp.path().join("shared.txt");
+                std::fs::write(&file, "original").unwrap();
+                let mut config = crate::config::Config::default();
+                config.workspace.enabled = workspace_enabled;
+                let ctx = ToolContext {
+                    pool: &pool,
+                    agent_id: &agent.id,
+                    config: &config.tools,
+                    workspace: &config.workspace,
+                    limits: &config.limits,
+                    skills: &config.skills,
+                    mcp_config: &config.mcp,
+                    api: &config.api,
+                    events: &tokio::sync::broadcast::channel(16).0,
+                    sandbox: &Default::default(),
+                    protected_paths: &Default::default(),
+                    uploads_dir: tmp.path().to_str().unwrap(),
+                    injected_integrations: &[],
+                    resolved_tiers: &config.resolve_tiers().unwrap(),
+                    workspace_dir: None,
+                    shared_dir: None,
+                    github: None,
+                    github_config: &config.github,
+                    credential_key: &crate::credentials::CredentialKey::from_secret(
+                        "synthetic file-tool test key",
+                    ),
+                    mcp: &crate::mcp::McpSupervisor::new(pool.clone(), Default::default()),
+                    demos: Default::default(),
+                    mcp_namespace_map: &std::collections::HashMap::new(),
+                    ephemeral_parent_id: None,
+                    is_skill_scout: false,
+                    interrupt_map: &crate::InterruptMap::default(),
+                    sync_parked: &crate::skills::sync_wait::new_parked(),
+                    watcher_runtime: &crate::watcher::WatcherRuntime::new(),
+                };
+                let hash = match super::exec(&ctx, &serde_json::json!({"path": file})).await {
+                    ToolResult::Success(value) => value["file_hash"].as_str().unwrap().to_string(),
+                    _ => panic!("read_file did not record the original hash"),
+                };
+                let args = serde_json::json!({
+                    "path": file,
+                    "content": "stale overwrite",
+                    "old_string": "original",
+                    "new_string": "stale edit",
+                    "expected_hash": hash,
+                });
+                let path_lock = file_lock(file.to_str().unwrap());
+                let path_guard = path_lock.clone().lock_owned().await;
+                let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+                let (release_tx, release_rx) = std::sync::mpsc::channel();
+                let writer_pool = pool.clone();
+                let writer_id = agent.id.clone();
+                let write_path = file.clone();
+                let writer = tokio::spawn(async move {
+                    guarded_file_mutation(
+                        &writer_pool,
+                        &writer_id,
+                        workspace_enabled,
+                        None,
+                        path_guard,
+                        move || {
+                            ready_tx.send(()).unwrap();
+                            release_rx.recv().unwrap();
+                            super::super::agent_fs::write_regular(&write_path, b"winner")
+                        },
+                    )
+                    .await
+                });
+                tokio::time::timeout(std::time::Duration::from_secs(2), ready_rx)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                writer.abort();
+                assert!(writer.await.unwrap_err().is_cancelled());
+                assert!(
+                    path_lock.try_lock().is_err(),
+                    "cancelled caller released path gate"
+                );
+
+                let competitor = crate::tools::execute_tool(&ctx, tool, &args);
+                tokio::pin!(competitor);
+                std::future::poll_fn(|cx| {
+                    assert!(competitor.as_mut().poll(cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                release_tx.send(()).unwrap();
+                let result = tokio::time::timeout(std::time::Duration::from_secs(2), competitor)
+                    .await
+                    .unwrap();
+                match result {
+                    ToolResult::Error(error) => assert!(
+                        error.contains("File has changed since you read it"),
+                        "{tool}: {error}"
+                    ),
+                    _ => panic!("{tool} accepted a stale hash after cancellation"),
+                }
+                assert_eq!(std::fs::read(&file).unwrap(), b"winner");
+            }
+        }
     }
 
     #[test]

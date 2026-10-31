@@ -110,7 +110,7 @@ pub async fn delete_skill(pool: &SqlitePool, name: &str) -> Result<(), sqlx::Err
 }
 
 /// Attach a skill to an agent's prompt-visibility set. Returns `false` when
-/// already attached (existing row untouched, including its usage counters).
+/// already attached; user promotion preserves existing usage counters.
 pub async fn attach_skill(
     pool: &SqlitePool,
     agent_id: &str,
@@ -121,7 +121,9 @@ pub async fn attach_skill(
     let res = sqlx::query(
         "INSERT INTO agent_skills (agent_id, skill_name, attached_at, attached_by, use_count) \
          VALUES (?, ?, ?, ?, 0) \
-         ON CONFLICT(agent_id, skill_name) DO NOTHING",
+         ON CONFLICT(agent_id, skill_name) DO UPDATE SET \
+            attached_by = excluded.attached_by, attached_at = excluded.attached_at \
+         WHERE excluded.attached_by = 'user' AND agent_skills.attached_by != 'user'",
     )
     .bind(agent_id)
     .bind(skill_name)
@@ -129,18 +131,6 @@ pub async fn attach_skill(
     .bind(attached_by.as_str())
     .execute(pool)
     .await?;
-    if res.rows_affected() == 0 && attached_by == AttachedBy::User {
-        let promoted = sqlx::query(
-            "UPDATE agent_skills SET attached_by = 'user', attached_at = ?
-             WHERE agent_id = ? AND skill_name = ? AND attached_by != 'user'",
-        )
-        .bind(now)
-        .bind(agent_id)
-        .bind(skill_name)
-        .execute(pool)
-        .await?;
-        return Ok(promoted.rows_affected() == 1);
-    }
     Ok(res.rows_affected() > 0)
 }
 
@@ -155,6 +145,22 @@ pub async fn detach_skill(
         .bind(skill_name)
         .execute(pool)
         .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+/// Ordinary agents cannot remove a row promoted to a user pin concurrently.
+pub async fn detach_skill_unless_user(
+    pool: &SqlitePool,
+    agent_id: &str,
+    skill_name: &str,
+) -> Result<bool, sqlx::Error> {
+    let res = sqlx::query(
+        "DELETE FROM agent_skills WHERE agent_id = ? AND skill_name = ? AND attached_by != 'user'",
+    )
+    .bind(agent_id)
+    .bind(skill_name)
+    .execute(pool)
+    .await?;
     Ok(res.rows_affected() > 0)
 }
 

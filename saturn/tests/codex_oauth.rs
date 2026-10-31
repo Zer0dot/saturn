@@ -1209,10 +1209,10 @@ async fn model_existence_survives_an_unreadable_key() {
         .unwrap();
     let registered = saturn::db::all_custom_model_names(&pool).await.unwrap();
 
-    assert!(
-        overrides.is_empty(),
-        "precondition: an unreadable key drops the model from the override map"
-    );
+    assert_eq!(overrides.len(), 1);
+    assert_eq!(overrides[0].0, "openai_resp::gpt-5.5");
+    assert!(overrides[0].1.deny);
+    assert!(overrides[0].1.resolved_key.is_none());
     assert_eq!(
         registered,
         vec!["openai_resp::gpt-5.5"],

@@ -116,52 +116,42 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         return ToolResult::Error(msg);
     }
 
-    // Detects "was disabled, now enabled" to trigger next_fire_at reseed.
-    let mut cfg: WatcherConfig = match serde_json::from_value(integration.config.clone()) {
-        Ok(c) => c,
-        Err(e) => {
-            return ToolResult::Error(format!("Existing watcher config failed to parse: {}", e))
-        }
-    };
-    let was_enabled = cfg.enabled;
+    if let Err(e) = serde_json::from_value::<WatcherConfig>(integration.config.clone()) {
+        return ToolResult::Error(format!("Existing watcher config failed to parse: {}", e));
+    }
 
+    let mut patch = serde_json::Map::new();
     let mut fields_changed: Vec<String> = Vec::new();
     if let Some(d) = new_description {
-        cfg.description = if d.is_empty() {
-            None
-        } else {
-            Some(d.to_string())
-        };
+        patch.insert(
+            "description".into(),
+            if d.is_empty() { Value::Null } else { json!(d) },
+        );
         fields_changed.push("description".into());
     }
     if let Some(p) = new_poll_command {
-        cfg.poll_command = p.to_string();
+        patch.insert("poll_command".into(), json!(p));
         fields_changed.push("poll_command".into());
     }
     if let Some(i) = new_interval {
-        cfg.interval_seconds = i;
+        patch.insert("interval_seconds".into(), json!(i));
         fields_changed.push("interval_seconds".into());
     }
     if let Some(m) = new_on_fire {
-        cfg.on_fire_message = m.to_string();
+        patch.insert("on_fire_message".into(), json!(m));
         fields_changed.push("on_fire_message".into());
     }
     if let Some(t) = new_timeout {
-        cfg.timeout_seconds = t as u32;
+        patch.insert("timeout_seconds".into(), json!(t));
         fields_changed.push("timeout_seconds".into());
     }
     if let Some(p) = new_persistent {
-        cfg.persistent = p;
+        patch.insert("persistent".into(), json!(p));
         fields_changed.push("persistent".into());
     }
     if let Some(e) = new_enabled {
-        cfg.enabled = e;
+        patch.insert("enabled".into(), json!(e));
         fields_changed.push("enabled".into());
-        // Re-enable clears consecutive_errors; last_errors kept as audit trail.
-        if e && !was_enabled && cfg.consecutive_errors > 0 {
-            cfg.consecutive_errors = 0;
-            fields_changed.push("consecutive_errors".into());
-        }
     }
 
     // `name` maps to the integration's `title`; must stay unique per agent.
@@ -189,38 +179,18 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         }
     }
 
-    let config_str = match serde_json::to_string(&cfg) {
-        Ok(s) => s,
-        Err(e) => return ToolResult::Error(format!("Failed to serialize config: {}", e)),
-    };
-
-    if let Err(e) = db::update_integration(
-        ctx.pool,
-        integration_id,
-        new_title.as_deref(),
-        Some(&config_str),
-        None,
-    )
-    .await
-    {
-        return ToolResult::Error(format!("Failed to update watcher: {}", e));
-    }
-
-    // Reseed next_fire_at on re-enable — the old value may be stale.
-    let mut reseeded_next_fire_at: Option<i64> = None;
-    if let Some(true) = new_enabled {
-        if !was_enabled {
-            let now_secs = chrono::Utc::now().timestamp();
-            if let Err(e) =
-                db::set_integration_next_fire_at(ctx.pool, integration_id, now_secs).await
-            {
-                return ToolResult::Error(format!(
-                    "Config updated but failed to reseed next_fire_at on re-enable: {}",
-                    e
-                ));
+    let update =
+        match db::patch_watcher_metadata(ctx.pool, integration_id, new_title.as_deref(), &patch)
+            .await
+        {
+            Ok(Some(update)) => update,
+            Ok(None) => {
+                return ToolResult::Error(format!("Watcher '{}' not found", integration_id))
             }
-            reseeded_next_fire_at = Some(now_secs);
-        }
+            Err(e) => return ToolResult::Error(format!("Failed to update watcher: {}", e)),
+        };
+    if update.errors_reset {
+        fields_changed.push("consecutive_errors".into());
     }
 
     let target_agent_id = integration_target_for_event(ctx.pool, ctx.agent_id, &integration).await;
@@ -239,6 +209,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         "status": "updated",
         "integration_id": integration_id,
         "fields_changed": fields_changed,
-        "next_fire_at_reseeded": reseeded_next_fire_at,
+        "next_fire_at_reseeded": update.reseeded_next_fire_at,
     }))
 }

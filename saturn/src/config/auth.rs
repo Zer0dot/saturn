@@ -64,8 +64,7 @@ pub fn resolve_byok_auth(
     adapter_kind: AdapterKind,
 ) -> Option<AuthData> {
     if let Some(ovr) = overrides.get(model_name) {
-        // Withheld: fail loudly rather than fall through to the BYOK slot,
-        // which would spend the user's own key for a subscription model.
+        // Denied ownership must never spend the adapter's native BYOK key.
         if ovr.deny {
             return Some(AuthData::None);
         }

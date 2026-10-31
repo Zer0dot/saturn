@@ -812,6 +812,11 @@ const bodyText = row => typeof row.content === 'string' ? row.content :
       } finally { await fixturePage.close(); }
     });
     });
+    await runSection(profile, 'full', async () => {
+      await check('legacy settings suite completes with restored owned state', async () => {
+        await require('./ui-legacy-settings-runtime.cjs').runLegacySettings({context,api,check,until,baseURL:base.href});
+      });
+    });
     await check('no uncaught browser error', async () => {
       globalErrorBoundaryCount = errors.length;
       assert.deepEqual(errors, []);

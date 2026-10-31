@@ -436,7 +436,7 @@ async fn send_guarded_response(
     let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
     let client = super::ssrf_guard::pin_resolution(builder, url, &addrs)
         .build()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?;
+        .map_err(|e| format!("HTTP client init failed: {}", e.without_url()))?;
     let mut req = match method.to_uppercase().as_str() {
         "GET" => client.get(url),
         "POST" => client.post(url),
@@ -475,7 +475,7 @@ async fn send_guarded_response(
     req.timeout(timeout)
         .send()
         .await
-        .map_err(|e| format!("HTTP request failed: {}", e))
+        .map_err(|e| format!("HTTP request failed: {}", e.without_url()))
 }
 
 #[allow(clippy::too_many_arguments)]

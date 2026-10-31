@@ -185,6 +185,64 @@ pub async fn update_integration(
     get_integration(pool, id).await
 }
 
+pub(crate) struct WatcherMetadataUpdate {
+    pub reseeded_next_fire_at: Option<i64>,
+    pub errors_reset: bool,
+}
+
+pub(crate) async fn patch_watcher_metadata(
+    pool: &SqlitePool,
+    id: &str,
+    title: Option<&str>,
+    patch: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Option<WatcherMetadataUpdate>, sqlx::Error> {
+    // Reserve the write before reading cursor, credentials, and re-enable state.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let raw: Option<String> =
+        sqlx::query_scalar("SELECT config FROM integrations WHERE id = ? AND kind = 'watcher'")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let mut config: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&raw).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+    let was_enabled = config
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let reenable = patch.get("enabled").and_then(|v| v.as_bool()) == Some(true) && !was_enabled;
+    let errors_reset = reenable
+        && config
+            .get("consecutive_errors")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            > 0;
+    config.extend(patch.clone());
+    if reenable {
+        config.insert("consecutive_errors".into(), serde_json::json!(0));
+    }
+    let ts = now();
+    let reseeded_next_fire_at = reenable.then_some(ts);
+    sqlx::query(
+        "UPDATE integrations SET title = COALESCE(?, title), config = ?, \
+         next_fire_at = COALESCE(?, next_fire_at), updated_at = ? WHERE id = ?",
+    )
+    .bind(title)
+    .bind(serde_json::Value::Object(config).to_string())
+    .bind(reseeded_next_fire_at)
+    .bind(ts)
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Some(WatcherMetadataUpdate {
+        reseeded_next_fire_at,
+        errors_reset,
+    }))
+}
+
 /// Search discoverable integrations: only `scope = 'shared'` ones, or ones
 /// the caller created. Other agents' self_only/pending_review rows are hidden.
 pub async fn search_integrations(

@@ -1,24 +1,27 @@
-//! HTTP integration Add/Edit modal.
-//!
-//! Wire contract: `credential_token` only on create (POST); PUT takes
-//! `{ name?, config_patch? }` with no credential update path, so Edit mode
-//! hides the credential input. `auth_kind` ∈ none | bearer | api_key | basic
-//! (no OAuth). Body schema is raw JSON, parsed and validated before submit.
+//! HTTP integration Add/Edit modal; credentials are collected by agents.
 
 use std::collections::HashMap;
 
 use dioxus::prelude::*;
 
-use crate::components::shell::{LabeledInput, LabeledTextarea, ModalBackdrop};
+#[cfg(not(test))]
+use crate::components::shell::ModalBackdrop;
+use crate::components::shell::{LabeledInput, LabeledTextarea};
 use crate::helpers::errors::report_api_error;
 use crate::helpers::hooks::{call_if_mounted, use_mounted};
 use crate::models::{
     HttpAuthKind, HttpIntegrationConfig, Integration, IntegrationConfig, IntegrationsState,
     ToastKind, ToastState,
 };
+#[cfg(not(test))]
 use crate::net::api;
+#[cfg(test)]
+use tests::{request_api as api, NativeBackdrop as ModalBackdrop};
 
-/// Some(existing) → Edit mode (prefilled, no credential input); None → Add.
+#[cfg(test)]
+mod tests;
+
+/// Some(existing) → Edit mode; None → Add.
 #[component]
 pub fn HttpFormModal(
     agent_id: String,
@@ -68,7 +71,6 @@ pub fn HttpFormModal(
     });
     let mut body_schema_err = use_signal(|| Option::<String>::None);
     let mut auth_kind = use_signal(|| init_cfg.auth_kind);
-    let mut credential = use_signal(String::new);
     let mut tool_description = use_signal(|| init_cfg.tool_description.clone());
 
     let mut saving = use_signal(|| false);
@@ -76,7 +78,7 @@ pub fn HttpFormModal(
     let mounted = use_mounted();
 
     let aid_save = agent_id.clone();
-    let save = move |_| {
+    let save = use_callback(move |()| {
         if saving() {
             return;
         }
@@ -100,8 +102,6 @@ pub fn HttpFormModal(
             form_err.set(Some("URL is required.".to_string()));
             return;
         }
-        // tool_name mirrors integration name; wire still requires the field.
-        let tn = n.clone();
         form_err.set(None);
 
         let m = method.read().clone();
@@ -113,32 +113,23 @@ pub fn HttpFormModal(
             .collect();
         let ak = *auth_kind.read();
         let td = tool_description.read().clone();
-        let cred = credential.read().clone();
         let aid = aid_save.clone();
         let existing_id = existing_id.clone();
 
         saving.set(true);
         let mounted = mounted.clone();
-        wasm_bindgen_futures::spawn_local(async move {
+        dioxus::core::spawn_forever(async move {
             let result = if let Some(int_id) = existing_id.as_deref() {
-                // Edit: PUT with name + config_patch (no credential update).
                 let patch = serde_json::json!({
+                    "kind": "http",
                     "url": u,
                     "method": m,
                     "headers": h_map,
                     "body_schema": parsed_body,
-                    "auth_kind": auth_kind_str(ak),
-                    "tool_name": tn,
                     "tool_description": td,
                 });
                 api::update_integration(&aid, int_id, Some(&n), Some(&patch)).await
             } else {
-                // Add: POST with full body + optional credential.
-                let cred_opt = if cred.is_empty() {
-                    None
-                } else {
-                    Some(cred.as_str())
-                };
                 api::create_http_integration(
                     &aid,
                     &n,
@@ -147,8 +138,8 @@ pub fn HttpFormModal(
                     &h_map,
                     &parsed_body,
                     ak,
-                    cred_opt,
-                    &tn,
+                    None,
+                    &n,
                     &td,
                 )
                 .await
@@ -183,7 +174,18 @@ pub fn HttpFormModal(
                 *s = false;
             }
         });
-    };
+    });
+    #[cfg(test)]
+    tests::capture(tests::Controls {
+        name,
+        url: url_field,
+        method,
+        headers,
+        body: body_schema_text,
+        auth: auth_kind,
+        description: tool_description,
+        save,
+    });
 
     let modal_title = if is_edit {
         "Edit HTTP integration"
@@ -282,39 +284,31 @@ pub fn HttpFormModal(
                                 class: "block text-[10px] uppercase tracking-wide text-gray-400 mb-1",
                                 "Auth"
                             }
-                            select {
-                                class: "w-full bg-gray-800 border border-gray-700 rounded px-2 py-1 text-xs text-gray-200",
-                                value: "{auth_kind_str(*auth_kind.read())}",
-                                onchange: move |evt| {
-                                    auth_kind.set(parse_auth_kind(&evt.value()));
-                                },
-                                option { value: "none", "none" }
-                                option { value: "bearer", "bearer" }
-                                option { value: "api_key", "api_key" }
-                                option { value: "basic", "basic" }
-                            }
-                        }
-                        if !is_edit && *auth_kind.read() != HttpAuthKind::None {
-                            div {
-                                class: "flex-1 min-w-0",
-                                label {
-                                    class: "block text-[10px] uppercase tracking-wide text-gray-400 mb-1",
-                                    "Credential"
-                                }
-                                input {
-                                    r#type: "password",
-                                    class: "w-full bg-gray-800 border border-gray-700 rounded px-2 py-1 text-xs text-gray-200 focus:outline-none focus:border-blue-500",
-                                    placeholder: "Token (optional — agent can be asked later)",
-                                    value: "{credential}",
-                                    oninput: move |evt| credential.set(evt.value()),
+                            if is_edit {
+                                p { class: "text-gray-200", "{auth_kind_str(*auth_kind.read())} (fixed)" }
+                            } else {
+                                select {
+                                    class: "w-full bg-gray-800 border border-gray-700 rounded px-2 py-1 text-xs text-gray-200",
+                                    value: "{auth_kind_str(*auth_kind.read())}",
+                                    onchange: move |evt| {
+                                        auth_kind.set(parse_auth_kind(&evt.value()));
+                                    },
+                                    option { value: "none", "none" }
+                                    option { value: "bearer", "bearer" }
+                                    option { value: "api_key", "api_key" }
+                                    option { value: "basic", "basic" }
                                 }
                             }
                         }
                     }
+                    p {
+                        class: "text-[10px] text-gray-500 -mt-1",
+                        "This form cannot store credentials. Ask an agent to set up or rotate authenticated integrations."
+                    }
                     if is_edit {
                         p {
-                            class: "text-[10px] text-gray-500 -mt-1",
-                            "Credentials can't be updated here yet — delete and recreate to rotate, or wait for the agent to ask."
+                            class: "text-[10px] text-gray-500",
+                            "Tool name: {init_cfg.tool_name} (unchanged by renaming this integration)."
                         }
                     }
 
@@ -344,7 +338,7 @@ pub fn HttpFormModal(
                     button {
                         class: "text-xs px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded disabled:opacity-50",
                         disabled: saving(),
-                        onclick: save,
+                        onclick: move |_| save.call(()),
                         if saving() { "Saving…" } else if is_edit { "Save" } else { "Create" }
                     }
                 }

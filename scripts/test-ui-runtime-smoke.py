@@ -126,32 +126,84 @@ class LauncherProgressTest(unittest.TestCase):
 
 
     def test_zero_exit_requires_current_complete_actual_outcomes_and_fault_free_browser(self):
-        manifest = {'schema':1,'source_head':'a'*40,'nonce':'b'*32,'profile':'management',
-                    'expected_names':['child','wrapper'],'not_selected':['outside']}
-        actual = {key:manifest[key] for key in ('schema','source_head','nonce','profile')}
-        actual.update(complete=True,checks=[{'name':'child','passed':True},{'name':'wrapper','passed':True}],failures=[],errors=[])
-        for mutation in (None,'child','missing','stale','cleanup','browser'):
-            saved, progress = self.harness()
-            value = copy.deepcopy(actual)
-            if mutation == 'child': value['checks'][0]['passed'] = False
-            if mutation == 'missing': value['checks'].pop()
-            if mutation == 'stale': value['nonce'] = 'c'*32
-            if mutation == 'cleanup': value['failures'].append({'name':'cleanup'})
-            def read(path):
-                if mutation == 'browser' and path.name == 'browser.json':
-                    return {**value,'errors':['pageerror']}
-                return value
-            def execute():
-                return launcher.run_browser(['node'],root='/repo',env={},output=Path('/synthetic'),
-                    progress=progress,run=lambda *a,**kw:SimpleNamespace(returncode=0),read=read,
-                    required=manifest['expected_names'],manifest=manifest)
-            with self.subTest(mutation=mutation):
-                if mutation is None:
-                    self.assertEqual(execute(),0)
-                    self.assertEqual(saved['profile-summary.json']['executed'],2)
-                else:
-                    with self.assertRaises(AssertionError): execute()
-                    self.assertEqual(saved['browser-abort.json']['reason'],'AssertionError')
+        cases = (
+            ('full', 164, 0, 'legacy settings held hydration preserves admitted edits',
+             'legacy settings suite completes with restored owned state'),
+            ('management', 41, 123,
+             'management #410 local name commit is explicit, Enter-efficient and never autosaves',
+             'next16 management restores owned fixtures and the host route'),
+        )
+        failures = {
+            'child': 'selected check failed',
+            'missing': 'missing or unexpected actual checks',
+            'stale': 'stale or mismatched results: nonce',
+            'cleanup': 'browser or cleanup faults',
+            'browser': 'browser fault report missing or failed',
+            'manifest-shape': 'actual manifest object required',
+            'manifest-schema': 'manifest schema',
+            'missing-full-count': 'manifest full count must be an integer',
+            'float-full-count': 'manifest full count must be an integer',
+            'wrong-full-count': 'manifest does not match current source registry',
+            'missing-hash': 'manifest does not match current source registry',
+            'stale-hash': 'manifest does not match current source registry',
+        }
+        for profile, count, not_selected, child, wrapper in cases:
+            manifest = launcher.profile_policy.make_manifest(launcher.ROOT, profile, 'a'*40, 'b'*32)
+            self.assertEqual(len(manifest['expected_names']), count)
+            self.assertEqual(len(manifest['not_selected']), not_selected)
+            self.assertEqual(manifest['full_count'], 164)
+            self.assertNotEqual(child, wrapper)
+            self.assertIn(child, manifest['expected_names'])
+            self.assertIn(wrapper, manifest['expected_names'])
+            actual = {key:manifest[key] for key in ('schema','source_head','nonce','profile')}
+            actual.update(complete=True, checks=[{'name':name, 'passed':True}
+                          for name in manifest['expected_names']], failures=[], errors=[])
+            for mutation, error in ((None, None), *failures.items()):
+                with self.subTest(profile=profile, mutation=mutation):
+                    saved, progress = self.harness()
+                    value, supplied = copy.deepcopy(actual), copy.deepcopy(manifest)
+                    if mutation == 'child':
+                        next(row for row in value['checks'] if row['name'] == child)['passed'] = False
+                    elif mutation == 'missing':
+                        value['checks'] = [row for row in value['checks'] if row['name'] != child]
+                    elif mutation == 'stale': value['nonce'] = 'c'*32
+                    elif mutation == 'cleanup': value['failures'].append({'name':'cleanup'})
+                    elif mutation == 'manifest-shape': supplied = list(supplied.items())
+                    elif mutation == 'manifest-schema':
+                        supplied['schema'] = value['schema'] = True
+                    elif mutation == 'missing-full-count': del supplied['full_count']
+                    elif mutation == 'float-full-count': supplied['full_count'] = 164.0
+                    elif mutation == 'wrong-full-count': supplied['full_count'] = 158
+                    elif mutation == 'missing-hash':
+                        del supplied['source_files']['scripts/ui-legacy-settings-runtime.cjs']
+                    elif mutation == 'stale-hash':
+                        supplied['source_files']['scripts/ui-legacy-settings-runtime.cjs'] = '0'*64
+                    self.assertTrue(next(row for row in value['checks'] if row['name'] == wrapper)['passed'])
+                    if mutation in failures and mutation not in ('child','missing','stale','cleanup','browser'):
+                        self.assertTrue(all(row['passed'] for row in value['checks']))
+                        if isinstance(supplied, dict):
+                            for key in ('schema','source_head','nonce','profile'):
+                                self.assertIs(type(value[key]), type(supplied[key]))
+                                self.assertEqual(value[key], supplied[key])
+                    def read(path):
+                        if mutation == 'browser' and path.name == 'browser.json':
+                            return {**value,'errors':['pageerror']}
+                        return value
+                    def execute():
+                        return launcher.run_browser(['node'],root=launcher.ROOT,env={},output=Path('/synthetic'),
+                            progress=progress,run=lambda *a,**kw:SimpleNamespace(returncode=0),read=read,
+                            required=manifest['expected_names'],manifest=supplied)
+                    if mutation is None:
+                        self.assertEqual(execute(), 0)
+                        summary = saved['profile-summary.json']
+                        self.assertEqual((summary['profile'], summary['executed'], summary['passed']),
+                                         (profile, count, count))
+                        self.assertEqual(summary['not_selected'], manifest['not_selected'])
+                        self.assertNotIn('browser-abort.json', saved)
+                    else:
+                        with self.assertRaisesRegex(AssertionError, error): execute()
+                        self.assertEqual(saved['browser-abort.json']['reason'], 'AssertionError')
+                        self.assertNotIn('profile-summary.json', saved)
 
     def test_actual_main_keeps_profile_manifest_through_namespace_and_final_receipt(self):
         with tempfile.TemporaryDirectory() as directory:

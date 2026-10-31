@@ -154,7 +154,16 @@ async fn get_models(State(state): State<AppState>) -> Response {
     match db::list_custom_models_for_discovery(&state.pool, state.config.selfhost.codex_oauth).await
     {
         Ok(rows) => {
+            let overrides = state
+                .models_overrides
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut seen = HashSet::new();
             for row in rows {
+                let owns_name = seen.insert(row.genai_name.clone());
+                let usable = overrides
+                    .get(&row.genai_name)
+                    .is_some_and(|o| !o.deny && o.resolved_key.is_some());
                 // A row registered before the name guard can hold a reserved
                 // name; the built-in keeps the override slot, so picking it
                 // would spend that entry's key instead of this provider's.
@@ -170,7 +179,7 @@ async fn get_models(State(state): State<AppState>) -> Response {
                     source: "custom",
                     tier_hint: row.tier_hint,
                     recommended: false,
-                    dispatchable: row.has_key && !reserved,
+                    dispatchable: owns_name && row.has_key && usable && !reserved,
                     supports_images,
                     max_input_tokens: None,
                     max_output_tokens: None,

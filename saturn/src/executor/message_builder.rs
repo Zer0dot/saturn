@@ -522,7 +522,8 @@ pub(super) fn build_user_content(
                     }
                     pos = abs_start + end + 1;
                 } else {
-                    pos += 1;
+                    result_parts.push(ContentPart::Text(text[pos..].to_string()));
+                    break;
                 }
             } else {
                 // No more markers.
@@ -1035,6 +1036,40 @@ mod tests {
     use super::*;
     use crate::db::{Agent, AgentStatus};
     use std::path::Path;
+
+    #[test]
+    fn unterminated_attachment_markers_preserve_utf8_suffix_and_part_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("note.txt");
+        std::fs::write(&file, "attachment body").unwrap();
+        let expected_attachment = format!(
+            "[File: note.txt (text/plain)] at {}; 15 bytes; \
+             sha256=baebb75e3b75608ff9c4483c5c93ae00b989a63378a9d0831fecc26f8c75f90e. \
+             Use read_upload with filename or read_file to read it explicitly.",
+            file.display()
+        );
+        for suffix in ["é [attachment:", "🙂 [attachment:2", "中文 [attachment:尾"] {
+            let message = Message {
+                id: "message".into(),
+                sender: MessageSender::System,
+                to_agent: "agent".into(),
+                msg_type: MessageType::Standard,
+                urgency: crate::db::Urgency::Normal,
+                workstream: None,
+                payload: format!("before [attachment:1]{suffix}"),
+                callback_id: None,
+                processed: false,
+                created_at: 0,
+                attachments: Some(vec![file.to_string_lossy().into_owned()]),
+            };
+            let parts =
+                build_user_content(&message, "system", None, dir.path().to_str().unwrap()).unwrap();
+            assert_eq!(parts.len(), 3);
+            assert!(matches!(&parts[0], ContentPart::Text(t) if t.ends_with("before ")));
+            assert!(matches!(&parts[1], ContentPart::Text(t) if t == &expected_attachment));
+            assert!(matches!(&parts[2], ContentPart::Text(t) if t == suffix));
+        }
+    }
 
     fn call(id: &str) -> ToolCall {
         ToolCall {

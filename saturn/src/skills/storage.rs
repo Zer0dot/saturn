@@ -180,6 +180,9 @@ fn write_new_skill_with<F>(
 where
     F: FnMut(&Path, &[u8]) -> std::io::Result<()>,
 {
+    for (path, _) in files {
+        validate_supporting_path(path)?;
+    }
     let target = skill_dir(root, name);
     if target.exists() {
         return Err(StorageError::AlreadyExists {
@@ -282,6 +285,62 @@ fn publish_new_skill(_stage: &Path, _target: &Path) -> std::io::Result<()> {
     ))
 }
 
+/// Captured bytes for rollback while the caller holds the skill mutation lock.
+pub(crate) struct SkillSnapshot {
+    directories: Vec<PathBuf>,
+    files: Vec<(PathBuf, Vec<u8>)>,
+}
+
+impl SkillSnapshot {
+    pub(crate) fn capture(root: &Path, name: &str) -> Result<Self, std::io::Error> {
+        let dir = skill_dir(root, name);
+        let mut snapshot = Self {
+            directories: Vec::new(),
+            files: Vec::new(),
+        };
+        snapshot.capture_dir(&dir, Path::new(""))?;
+        Ok(snapshot)
+    }
+
+    fn capture_dir(&mut self, dir: &Path, relative: &Path) -> Result<(), std::io::Error> {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let child = relative.join(entry.file_name());
+            let metadata = std::fs::symlink_metadata(&path)?;
+            if metadata.is_dir() {
+                self.directories.push(child.clone());
+                self.capture_dir(&path, &child)?;
+            } else if metadata.is_file() {
+                self.files.push((child, std::fs::read(path)?));
+            } else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "skill contains a non-regular file",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn restore(&self, root: &Path, name: &str) -> Result<(), std::io::Error> {
+        let dir = skill_dir(root, name);
+        std::fs::remove_dir_all(&dir)?;
+        std::fs::create_dir_all(&dir)?;
+        for relative in &self.directories {
+            std::fs::create_dir_all(dir.join(relative))?;
+        }
+        for (relative, contents) in &self.files {
+            let path = dir.join(relative);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(path, contents)?;
+        }
+        Ok(())
+    }
+}
+
 /// Remove a newly-published skill after its index insert fails. Failed creates
 /// never enter the archive, which is reserved for user-requested deletions.
 pub fn remove_new_skill(root: &Path, name: &str) -> Result<(), StorageError> {
@@ -312,6 +371,29 @@ pub fn read_sidecar(root: &Path, name: &str) -> Result<Option<SaturnSidecar>, St
     Ok(Some(sidecar))
 }
 
+fn validate_supporting_path(path: &str) -> Result<(), StorageError> {
+    super::validate::validate_supporting_file_path(path).map_err(|error| {
+        let kind = match &error {
+            super::validate::ValidationError::ReservedFile { .. } => {
+                std::io::ErrorKind::PermissionDenied
+            }
+            _ => std::io::ErrorKind::InvalidInput,
+        };
+        StorageError::Io(std::io::Error::new(kind, error))
+    })
+}
+
+fn reject_structural_target(root: &Path, name: &str, target: &Path) -> Result<(), StorageError> {
+    let dir = skill_dir(root, name).canonicalize()?;
+    if target == dir.join("SKILL.md") || target == dir.join("_saturn.yaml") {
+        return Err(StorageError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "structural skill files cannot be changed via supporting-file mutations",
+        )));
+    }
+    Ok(())
+}
+
 /// Add or overwrite a supporting file in a skill's directory. `relative_path`
 /// is validated upstream; this fn additionally enforces resolution under
 /// the skill's root after canonicalization.
@@ -321,6 +403,7 @@ pub fn write_supporting_file(
     relative_path: &str,
     content: &[u8],
 ) -> Result<(), StorageError> {
+    validate_supporting_path(relative_path)?;
     let dir = skill_dir(root, name);
     if !dir.exists() {
         return Err(StorageError::NotFound {
@@ -336,6 +419,7 @@ pub fn write_supporting_file(
     }
 
     let resolved = resolve_under_root(root, &target_rel)?;
+    reject_structural_target(root, name, &resolved)?;
     fs::write(resolved, content)?;
     Ok(())
 }
@@ -365,15 +449,10 @@ pub fn delete_supporting_file(
     name: &str,
     relative_path: &str,
 ) -> Result<(), StorageError> {
+    validate_supporting_path(relative_path)?;
     let target_rel = PathBuf::from(name).join(relative_path);
     let resolved = resolve_under_root(root, &target_rel)?;
-    if resolved == skill_md_path(root, name) {
-        // SKILL.md is structural; body edits go through PUT /skills/{name}, not here.
-        return Err(StorageError::Io(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "SKILL.md cannot be deleted via the per-file endpoint",
-        )));
-    }
+    reject_structural_target(root, name, &resolved)?;
     fs::remove_file(resolved)?;
     Ok(())
 }
@@ -447,13 +526,33 @@ pub fn skill_total_size_after_update(
     sidecar: &str,
     files: &[(&str, &str)],
 ) -> Result<u64, StorageError> {
+    let mut replacements = vec![
+        ("SKILL.md", skill_md.as_bytes()),
+        ("_saturn.yaml", sidecar.as_bytes()),
+    ];
+    replacements.extend(
+        files
+            .iter()
+            .map(|(path, content)| (*path, content.as_bytes())),
+    );
+    skill_total_size_after_replacements(root, name, &replacements)
+}
+
+/// Measure replacements without mutating disk; normalized duplicates use the last value.
+pub fn skill_total_size_after_replacements(
+    root: &Path,
+    name: &str,
+    files: &[(&str, &[u8])],
+) -> Result<u64, StorageError> {
     let dir = skill_dir(root, name);
     let mut total = skill_total_size(root, name)?;
     let mut final_files = std::collections::BTreeMap::new();
-    final_files.insert("SKILL.md", skill_md);
-    final_files.insert("_saturn.yaml", sidecar);
     for (path, content) in files {
-        final_files.insert(*path, *content);
+        let path: PathBuf = Path::new(path)
+            .components()
+            .filter(|component| !matches!(component, std::path::Component::CurDir))
+            .collect();
+        final_files.insert(path, *content);
     }
     for (path, content) in final_files {
         total = total
@@ -626,7 +725,7 @@ pub fn write_new_skill_files_atomically(
     }
     let stage = root.join(format!(".{name}.creating-{}", uuid::Uuid::new_v4()));
     fs::create_dir(&stage)?;
-    let result = (|| {
+    let result = (|| -> Result<(), StorageError> {
         for (relative, contents) in files {
             if relative.is_absolute()
                 || relative.components().any(|component| {
@@ -639,7 +738,8 @@ pub fn write_new_skill_files_atomically(
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     "unsafe staged skill path",
-                ));
+                )
+                .into());
             }
             let path = stage.join(relative);
             if let Some(parent) = path.parent() {
@@ -647,20 +747,20 @@ pub fn write_new_skill_files_atomically(
             }
             fs::write(path, contents)?;
         }
-        publish_new_skill(&stage, &target)
+        publish_new_skill(&stage, &target).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                StorageError::AlreadyExists {
+                    name: name.to_string(),
+                }
+            } else {
+                StorageError::Io(error)
+            }
+        })
     })();
     if result.is_err() {
         let _ = fs::remove_dir_all(&stage);
     }
-    result.map_err(|error| {
-        if error.kind() == std::io::ErrorKind::AlreadyExists {
-            StorageError::AlreadyExists {
-                name: name.to_string(),
-            }
-        } else {
-            StorageError::Io(error)
-        }
-    })
+    result
 }
 
 /// Unpacks a `.tar.gz` into the skills root. Prefer [`prepare_tar_gz`] plus

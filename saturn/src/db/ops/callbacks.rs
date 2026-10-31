@@ -713,22 +713,27 @@ async fn mark_callback_failed(
     executor: &mut sqlx::SqliteConnection,
     id: &str,
     reason: &str,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "UPDATE callbacks SET status = 'failed', resolved_at = ?, fail_reason = ? WHERE id = ?",
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE callbacks SET status = 'failed', resolved_at = ?, fail_reason = ? WHERE id = ? AND status = 'pending'",
     )
     .bind(now())
     .bind(reason)
     .bind(id)
     .execute(&mut *executor)
     .await?;
-    retract_callback_reminder(executor, id).await
+    let failed = result.rows_affected() == 1;
+    if failed {
+        retract_callback_reminder(executor, id).await?;
+    }
+    Ok(failed)
 }
 
-pub async fn fail_callback(pool: &SqlitePool, id: &str, reason: &str) -> Result<(), sqlx::Error> {
+pub async fn fail_callback(pool: &SqlitePool, id: &str, reason: &str) -> Result<bool, sqlx::Error> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    mark_callback_failed(&mut tx, id, reason).await?;
-    tx.commit().await
+    let failed = mark_callback_failed(&mut tx, id, reason).await?;
+    tx.commit().await?;
+    Ok(failed)
 }
 
 /// Callbacks this agent must fulfill; blocks termination while pending.

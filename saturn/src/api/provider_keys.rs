@@ -15,6 +15,28 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, post};
 use axum::Json;
+use std::future::Future;
+
+static KEY_MUTATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn complete_key_mutation(
+    mutation: impl Future<Output = Response> + Send + 'static,
+) -> Response {
+    // The task owns exclusion through publication even if its request disappears.
+    match tokio::spawn(serialized_key_mutation(mutation)).await {
+        Ok(response) => response,
+        Err(_) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "key_mutation_failed",
+            "provider key mutation failed",
+        ),
+    }
+}
+
+async fn serialized_key_mutation(mutation: impl Future<Output = Response>) -> Response {
+    let _mutation = KEY_MUTATION.lock().await;
+    mutation.await
+}
 
 pub fn routes() -> axum::Router<AppState> {
     axum::Router::new()
@@ -64,18 +86,29 @@ async fn post_provider_key(
         );
     }
 
+    let value = trimmed.to_string();
+    complete_key_mutation(async move { set_provider_key(state, user.id, provider, value).await })
+        .await
+}
+
+async fn set_provider_key(
+    state: AppState,
+    user_id: String,
+    provider: ProviderName,
+    value: String,
+) -> Response {
     if let Err(e) =
-        db::upsert_system_provider_key(&state.pool, &state.credential_key, provider, trimmed).await
+        db::upsert_system_provider_key(&state.pool, &state.credential_key, provider, &value).await
     {
         return db_error(e);
     }
 
     // Update in-memory store so the next LLM dispatch sees the new key (rare writes).
     match state.provider_keys.write() {
-        Ok(mut guard) => guard.set(provider, trimmed.to_string()),
+        Ok(mut guard) => guard.set(provider, value.clone()),
         Err(poisoned) => {
             // Write through the poisoned guard so a panic elsewhere doesn't drop this key.
-            poisoned.into_inner().set(provider, trimmed.to_string());
+            poisoned.into_inner().set(provider, value.clone());
         }
     }
 
@@ -84,7 +117,7 @@ async fn post_provider_key(
         SystemEvent::ProviderKeyUpdated {
             provider: provider.as_str().to_string(),
             kind: "set".to_string(),
-            set_by_user_id: user.id.clone(),
+            set_by_user_id: user_id,
         },
     );
     // Paired: GET /models may shift — this provider's models are now dispatchable.
@@ -99,7 +132,7 @@ async fn post_provider_key(
     // Fire-and-forget model discovery with the fresh key; never blocks the
     // response, and a failed refresh keeps the previously persisted set.
     if crate::model_discovery::supports_discovery(provider) {
-        let key = trimmed.to_string();
+        let key = value.clone();
         let st = state.clone();
         tokio::spawn(async move {
             let Some(url) = crate::model_discovery::discovery_url(&st.config, provider) else {
@@ -196,6 +229,10 @@ async fn delete_provider_key(
         );
     };
 
+    complete_key_mutation(async move { remove_provider_key(state, user.id, parsed).await }).await
+}
+
+async fn remove_provider_key(state: AppState, user_id: String, parsed: ProviderName) -> Response {
     let removed = match db::delete_system_provider_key(&state.pool, parsed).await {
         Ok(b) => b,
         Err(e) => return db_error(e),
@@ -204,7 +241,7 @@ async fn delete_provider_key(
         return error_response(
             StatusCode::NOT_FOUND,
             "not_found",
-            &format!("no provider key set for '{}'", provider),
+            &format!("no provider key set for '{}'", parsed.as_str()),
         );
     }
 
@@ -218,7 +255,7 @@ async fn delete_provider_key(
         SystemEvent::ProviderKeyUpdated {
             provider: parsed.as_str().to_string(),
             kind: "removed".to_string(),
-            set_by_user_id: user.id.clone(),
+            set_by_user_id: user_id,
         },
     );
     // Paired: GET /models may shift — this provider's models are now non-dispatchable.
@@ -231,4 +268,98 @@ async fn delete_provider_key(
     super::heal_broken_tiers(&state).await;
 
     StatusCode::NO_CONTENT.into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::credentials::CredentialKey;
+    use crate::provider_keys::ProviderKeys;
+    use std::sync::{Arc, RwLock};
+    use tokio::sync::oneshot;
+
+    async fn cancellation_interleaving(delete: bool) {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        db::run_migrations(&pool).await.unwrap();
+        db::ensure_system_user(&pool).await.unwrap();
+        let credential_key = Arc::new(CredentialKey::from_secret("fixture-credential-key"));
+        let keys = Arc::new(RwLock::new(ProviderKeys::empty()));
+        let (committed, committed_rx) = oneshot::channel();
+        let (release, release_rx) = oneshot::channel();
+        let first = {
+            let pool = pool.clone();
+            let credential_key = credential_key.clone();
+            let keys = keys.clone();
+            tokio::spawn(complete_key_mutation(async move {
+                db::upsert_system_provider_key(&pool, &credential_key, ProviderName::Groq, "first")
+                    .await
+                    .unwrap();
+                committed.send(()).unwrap();
+                release_rx.await.unwrap();
+                keys.write()
+                    .unwrap()
+                    .set(ProviderName::Groq, "first".into());
+                StatusCode::NO_CONTENT.into_response()
+            }))
+        };
+        committed_rx.await.unwrap();
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        let (second_entered, mut second_entered_rx) = oneshot::channel();
+        let mut second = Box::pin(serialized_key_mutation({
+            let pool = pool.clone();
+            let credential_key = credential_key.clone();
+            let keys = keys.clone();
+            async move {
+                second_entered.send(()).unwrap();
+                if delete {
+                    assert!(db::delete_system_provider_key(&pool, ProviderName::Groq)
+                        .await
+                        .unwrap());
+                    keys.write().unwrap().remove(ProviderName::Groq);
+                } else {
+                    db::upsert_system_provider_key(
+                        &pool,
+                        &credential_key,
+                        ProviderName::Groq,
+                        "second",
+                    )
+                    .await
+                    .unwrap();
+                    keys.write()
+                        .unwrap()
+                        .set(ProviderName::Groq, "second".into());
+                }
+                StatusCode::NO_CONTENT.into_response()
+            }
+        }));
+        assert!(futures::poll!(&mut second).is_pending());
+        assert!(matches!(
+            second_entered_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        release.send(()).unwrap();
+        assert_eq!(second.await.status(), StatusCode::NO_CONTENT);
+        second_entered_rx.await.unwrap();
+        let persisted = db::get_system_provider_keys(&pool, &credential_key)
+            .await
+            .unwrap();
+        let expected = if delete { None } else { Some("second") };
+        assert_eq!(persisted.get(ProviderName::Groq), expected);
+        assert_eq!(keys.read().unwrap().get(ProviderName::Groq), expected);
+    }
+
+    #[tokio::test]
+    async fn cancelled_post_cannot_publish_after_a_later_post() {
+        cancellation_interleaving(false).await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_post_cannot_resurrect_a_deleted_key() {
+        cancellation_interleaving(true).await;
+    }
 }

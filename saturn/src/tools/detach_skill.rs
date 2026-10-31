@@ -115,7 +115,19 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                 name
             ));
         }
-        db::detach_skill(ctx.pool, target, name).await
+        match db::detach_skill_unless_user(ctx.pool, target, name).await {
+            Ok(false) => match db::get_skill_attachment(ctx.pool, target, name).await {
+                Ok(Some(meta)) if meta.attached_by == AttachedBy::User.as_str() => {
+                    return ToolResult::Error(format!(
+                        "Skill '{}' was attached by the user; only the user can detach it.",
+                        name
+                    ));
+                }
+                Ok(_) => Ok(false),
+                Err(error) => Err(error),
+            },
+            result => result,
+        }
     };
 
     match detached {

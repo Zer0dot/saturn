@@ -144,10 +144,10 @@ class ManifestTest(unittest.TestCase):
     def test_real_source_registry_retains_full_and_whole_management_boundaries(self):
         full = policy.make_manifest(ROOT, 'full', HEAD, NONCE)
         focused = policy.make_manifest(ROOT, 'management', HEAD, NONCE)
-        self.assertEqual(len(full['expected_names']), 158)
+        self.assertEqual(len(full['expected_names']), 164)
         self.assertEqual(full['not_selected'], [])
         self.assertEqual(len(focused['expected_names']), 41)
-        self.assertEqual(len(focused['not_selected']), 117)
+        self.assertEqual(len(focused['not_selected']), 123)
         children, _ = policy.inventory(ROOT, entries=policy.MANAGEMENT_ENTRIES)
         self.assertEqual(set(focused['expected_names']), set(children) | set(policy.ROOT_NAMES))
         self.assertEqual(set(focused['expected_names']) | set(focused['not_selected']), set(full['expected_names']))
@@ -156,6 +156,45 @@ class ManifestTest(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 policy.make_manifest(ROOT, profile, HEAD, NONCE)
 
+    def test_actual_legacy_children_and_hash_join_full_only_through_the_real_require(self):
+        full = policy.make_manifest(ROOT, 'full', HEAD, NONCE)
+        focused = policy.make_manifest(ROOT, 'management', HEAD, NONCE)
+        children, hashes = policy.inventory(ROOT, entries=('ui-legacy-settings-runtime.cjs',))
+        wrapper = 'legacy settings suite completes with restored owned state'
+        self.assertEqual(len(children), 5)
+        additions = set(children) | {wrapper}
+        self.assertEqual(len(additions), 6)
+        self.assertTrue(additions <= set(full['expected_names']))
+        self.assertTrue(additions.isdisjoint(focused['expected_names']))
+        self.assertTrue(additions <= set(focused['not_selected']))
+        module = 'scripts/ui-legacy-settings-runtime.cjs'
+        self.assertEqual(hashes[module], hashlib.sha256((ROOT / module).read_bytes()).hexdigest())
+        for path, digest in hashes.items():
+            self.assertEqual(full['source_files'][path], digest)
+            self.assertEqual(focused['source_files'][path], digest)
+
+    def test_full_requires_each_actual_legacy_child_even_with_a_passing_wrapper(self):
+        manifest = policy.make_manifest(ROOT, 'full', HEAD, NONCE)
+        children, _ = policy.inventory(ROOT, entries=('ui-legacy-settings-runtime.cjs',))
+        result = {key:manifest[key] for key in ('schema','source_head','nonce','profile')}
+        result.update(complete=True, failures=[], errors=[], checks=[
+            {'name':name, 'passed':True} for name in manifest['expected_names']])
+        summary = policy.validate_results(manifest, result)
+        self.assertEqual((summary['executed'], summary['passed'], summary['not_selected']), (164,164,[]))
+        for child in children:
+            for fault in ('missing', 'failed'):
+                with self.subTest(child=child, fault=fault):
+                    changed = copy.deepcopy(result)
+                    if fault == 'missing':
+                        changed['checks'] = [row for row in changed['checks'] if row['name'] != child]
+                    else:
+                        next(row for row in changed['checks'] if row['name'] == child)['passed'] = False
+                    wrapper = next(row for row in changed['checks'] if row['name'] ==
+                                   'legacy settings suite completes with restored owned state')
+                    self.assertTrue(wrapper['passed'])
+                    with self.assertRaises(AssertionError):
+                        policy.validate_results(manifest, changed)
+
     def fixture(self):
         manifest = policy.make_manifest(ROOT, 'management', HEAD, NONCE)
         result = {key:manifest[key] for key in ('schema','source_head','nonce','profile')}
@@ -163,10 +202,93 @@ class ManifestTest(unittest.TestCase):
             {'name':name, 'passed':True} for name in manifest['expected_names']])
         return manifest, result
 
+    def test_manifest_arithmetic_selection_and_hashes_cannot_be_redefined_by_the_ledger(self):
+        for profile in ('full', 'management'):
+            for fault in ('stale-count', 'missing-legacy-hash', 'wrong-legacy-hash', 'extra-legacy-hash', 'selected',
+                          'not-selected', 'swapped-selection'):
+                if profile == 'full' and fault in ('not-selected', 'swapped-selection'):
+                    continue
+                with self.subTest(profile=profile, fault=fault):
+                    manifest = policy.make_manifest(ROOT, profile, HEAD, NONCE)
+                    if fault == 'stale-count':
+                        manifest['full_count'] = 158
+                    elif fault == 'missing-legacy-hash':
+                        del manifest['source_files']['scripts/ui-legacy-settings-runtime.cjs']
+                    elif fault == 'wrong-legacy-hash':
+                        manifest['source_files']['scripts/ui-legacy-settings-runtime.cjs'] = '0' * 64
+                    elif fault == 'extra-legacy-hash':
+                        path = 'scripts/ui-legacy-settings-runtime.test.cjs'
+                        manifest['source_files'][path] = hashlib.sha256((ROOT / path).read_bytes()).hexdigest()
+                    elif fault == 'selected':
+                        manifest['expected_names'][0] = 'unregistered selected check'
+                    elif fault == 'not-selected':
+                        manifest['not_selected'][0] = 'unregistered not-selected check'
+                    else:
+                        manifest['expected_names'][0], manifest['not_selected'][0] = (
+                            manifest['not_selected'][0], manifest['expected_names'][0])
+                    result = {key:manifest[key] for key in ('schema','source_head','nonce','profile')}
+                    result.update(complete=True, failures=[], errors=[], checks=[
+                        {'name':name, 'passed':True} for name in manifest['expected_names']])
+                    with self.assertRaises(AssertionError):
+                        policy.validate_results(manifest, result)
+
+    def test_stale_158_full_inventory_with_its_matching_ledger_is_rejected(self):
+        manifest = policy.make_manifest(ROOT, 'full', HEAD, NONCE)
+        children, _ = policy.inventory(ROOT, entries=('ui-legacy-settings-runtime.cjs',))
+        excluded = set(children) | {'legacy settings suite completes with restored owned state'}
+        manifest['expected_names'] = [name for name in manifest['expected_names'] if name not in excluded]
+        manifest['full_count'] = 158
+        self.assertEqual(len(manifest['expected_names']), 158)
+        result = {key:manifest[key] for key in ('schema','source_head','nonce','profile')}
+        result.update(complete=True, failures=[], errors=[], checks=[
+            {'name':name, 'passed':True} for name in manifest['expected_names']])
+        with self.assertRaises(AssertionError):
+            policy.validate_results(manifest, result)
+
+    def test_native_manifest_types_reject_booleans_floats_and_non_dicts(self):
+        manifest, result = self.fixture()
+        for field, value in (('schema', True), ('schema', 1.0), ('full_count', True), ('full_count', 164.0)):
+            with self.subTest(field=field, value=value):
+                changed = copy.deepcopy(manifest)
+                changed[field] = value
+                ledger = copy.deepcopy(result)
+                if field == 'schema':
+                    ledger[field] = value
+                with self.assertRaises(AssertionError):
+                    policy.validate_results(changed, ledger)
+        for changed in (None, [], list(manifest.items())):
+            with self.subTest(manifest=changed), self.assertRaises(AssertionError):
+                policy.validate_results(changed, result)
+
+    def test_optimized_python_explicitly_rejects_both_public_manifest_paths(self):
+        manifest, result = self.fixture()
+        program = '''
+import importlib.util,json,sys
+from pathlib import Path
+root=Path(sys.argv[1])
+spec=importlib.util.spec_from_file_location('policy',root/'scripts/ui-runtime-profile.py')
+policy=importlib.util.module_from_spec(spec);spec.loader.exec_module(policy)
+manifest,result=json.loads(sys.argv[2]),json.loads(sys.argv[3])
+for name,action in (
+    ('make_manifest',lambda:policy.make_manifest(root,manifest['profile'],manifest['source_head'],manifest['nonce'])),
+    ('validate_results',lambda:policy.validate_results(manifest,result)),
+):
+    try: action()
+    except AssertionError as error:
+        if 'unoptimized Python' not in str(error): raise
+        print(name+': optimized execution rejected')
+    else: raise RuntimeError(name+' admitted optimized validation')
+'''
+        outcome = subprocess.run([sys.executable, '-I', '-B', '-O', '-c', program, str(ROOT),
+                                  json.dumps(manifest), json.dumps(result)],
+                                 text=True, capture_output=True, check=True)
+        self.assertEqual(outcome.stdout.splitlines(), [
+            'make_manifest: optimized execution rejected', 'validate_results: optimized execution rejected'])
+
     def test_actual_outcomes_not_wrapper_or_full_registry_padding(self):
         manifest, result = self.fixture()
         summary = policy.validate_results(manifest, result)
-        self.assertEqual((summary['executed'], summary['passed'], len(summary['not_selected'])), (41,41,117))
+        self.assertEqual((summary['executed'], summary['passed'], len(summary['not_selected'])), (41,41,123))
         mutations = {
             'missing':lambda value:value['checks'].pop(),
             'duplicate':lambda value:value['checks'].append(value['checks'][0]),
@@ -236,10 +358,21 @@ class CompletedFullTest(unittest.TestCase):
                 receipts,invoke,_,_,_=self.fixture(Path(directory),red)
                 result=invoke()
                 self.assertTrue(result['execution_complete'])
-                self.assertEqual((result['executed'],result['passed'],result['failed']),(158,156 if red else 158,2 if red else 0))
+                self.assertEqual((result['executed'],result['passed'],result['failed']),(164,162 if red else 164,2 if red else 0))
                 self.assertEqual(result['verdict'],'FAILED' if red else 'PASSED')
                 if red:
                     with self.assertRaises(AssertionError):policy.validate_results(receipts['run-manifest.json'],receipts['check-results.json'])
+
+    def test_completed_manifest_rejects_coherent_boolean_schema_and_float_count(self):
+        for field, value in (('schema', True), ('full_count', 164.0)):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as directory:
+                receipts, invoke, _, _, _ = self.fixture(Path(directory))
+                receipts['run-manifest.json'][field] = value
+                if field == 'schema':
+                    for name in ('check-results.json', 'browser.json', 'launcher-result.json'):
+                        receipts[name][field] = value
+                with self.assertRaises(AssertionError):
+                    invoke()
 
     def test_partial_stale_faulted_or_contradictory_full_never_qualifies(self):
         def stale_build(receipts):

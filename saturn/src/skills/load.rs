@@ -98,7 +98,8 @@ pub fn parse_supporting_files<'a>(
             let (Some(path), Some(content)) = (path, content) else {
                 return Err(SupportingFileError::MissingFields);
             };
-            super::validate::validate_file_path(path).map_err(SupportingFileError::Validation)?;
+            super::validate::validate_supporting_file_path(path)
+                .map_err(SupportingFileError::Validation)?;
             super::validate::validate_file_extension(path, allowed_extensions)
                 .map_err(SupportingFileError::Validation)?;
             Ok(SupportingFile { path, content })

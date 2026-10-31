@@ -374,12 +374,19 @@ async fn handle_callback_response(
         }
     }
 
+    let credential_purpose = callback
+        .purpose
+        .as_deref()
+        .and_then(CredentialPurpose::parse);
+    let public_answer = credential_purpose
+        .map(CredentialPurpose::agent_history_hint)
+        .unwrap_or(&body.payload);
     let sender = MessageSender::User(user.id.clone());
     let framed_payload = frame_ask_user_answer(
         callback.question.as_deref(),
         callback.options.as_deref(),
         callback.sub_questions.as_deref(),
-        &body.payload,
+        public_answer,
         callback.purpose.as_deref(),
     );
     let atts = (!body.attachments.is_empty()).then_some(body.attachments.as_slice());
@@ -387,7 +394,7 @@ async fn handle_callback_response(
         let published = db::publish_callback_answer(
             &state.pool,
             callback_id,
-            &body.payload,
+            public_answer,
             Some(db::CallbackInboxDelivery {
                 sender: &sender,
                 recipient: agent_id,
@@ -405,7 +412,7 @@ async fn handle_callback_response(
                     &state.events,
                     SystemEvent::CallbackFulfilled {
                         id: callback_id.to_string(),
-                        response: body.payload.clone(),
+                        response: public_answer.to_string(),
                         options: callback.options.clone().unwrap_or_default(),
                     },
                 );
@@ -452,7 +459,7 @@ async fn handle_callback_response(
         Err(e) => return db_error(e),
     }
     // Persisted on the callback row so asked-questions reads backfill SSE-missed answers.
-    if let Err(e) = db::set_callback_response_payload(&state.pool, callback_id, &body.payload).await
+    if let Err(e) = db::set_callback_response_payload(&state.pool, callback_id, public_answer).await
     {
         // Revert to pending so a retry re-claims cleanly (nothing delivered yet).
         // A crash before this revert leaves it fulfilled-but-empty — accepted,
@@ -464,17 +471,13 @@ async fn handle_callback_response(
         &state.events,
         SystemEvent::CallbackFulfilled {
             id: callback_id.to_string(),
-            response: body.payload.clone(),
+            response: public_answer.to_string(),
             options: callback.options.clone().unwrap_or_default(),
         },
     );
 
     // Credential callbacks encrypt+persist the answer, then run kind-specific work below.
-    let credential_outcome = match callback
-        .purpose
-        .as_deref()
-        .and_then(CredentialPurpose::parse)
-    {
+    let credential_outcome = match credential_purpose {
         Some(CredentialPurpose::Integration) => {
             credentials::handle_http_integration_credential(
                 state,
@@ -528,7 +531,7 @@ async fn handle_callback_response(
         callback.question.as_deref(),
         callback.options.as_deref(),
         callback.sub_questions.as_deref(),
-        &body.payload,
+        public_answer,
         callback.purpose.as_deref(),
     );
     let sender = MessageSender::User(user.id.clone());
@@ -638,11 +641,12 @@ async fn apply_inbox_message_cascade(state: &AppState, msg: &db::Message) -> Inb
         Ok(Some(cb)) => cb,
         _ => return outcome,
     };
-    // Already-failed (clear-all fan-out): skip cascade; caller still deletes the row.
-    if cb.status == db::CallbackStatus::Failed {
+    if !matches!(
+        db::fail_callback(&state.pool, callback_id, "message_deleted").await,
+        Ok(true)
+    ) {
         return outcome;
     }
-    let _ = db::fail_callback(&state.pool, callback_id, "message_deleted").await;
     outcome.callback_failed = true;
     events::emit(
         &state.events,

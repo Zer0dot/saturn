@@ -7,13 +7,16 @@ const {execFileSync} = require('node:child_process');
 const {EventEmitter} = require('node:events');
 const {loadManifest,identity,runSection,validateResults,observeBrowserErrors} = require('./ui-runtime-profile.cjs');
 const root = path.resolve(__dirname,'..');
-const manifests = JSON.parse(execFileSync('python3',['-c', `
+const manifests = JSON.parse(execFileSync('python3',['-B','-c', `
 import importlib.util,json
 from pathlib import Path
 s=importlib.util.spec_from_file_location('policy',Path('scripts/ui-runtime-profile.py'))
 p=importlib.util.module_from_spec(s);s.loader.exec_module(p)
 print(json.dumps({name:p.make_manifest(Path.cwd(),name,'a'*40,'b'*32) for name in p.PROFILES}))
 `],{cwd:root,encoding:'utf8'}));
+const legacyWrapper = 'legacy settings suite completes with restored owned state';
+const legacyModule = 'scripts/ui-legacy-settings-runtime.cjs';
+const legacyChildren = manifests.full.expected_names.filter(name => name.startsWith('legacy settings ') && name !== legacyWrapper);
 function result(manifest) {
   return {...identity(manifest),complete:true,failures:[],errors:[],
     checks:manifest.expected_names.map(name=>({name,passed:true}))};
@@ -51,7 +54,124 @@ test('source-bound manifests reject wrong head, source bytes and unsupported pro
     }
   } finally {fs.rmSync(dir,{recursive:true});}
 });
-test('full 158 and management 41 validate real rows, not successful wrapper or padded inventory',()=>{
+test('canonical manifests reject stale arithmetic, substituted selection and missing legacy hashes',()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'ui-profile-'));
+  const file=path.join(dir,'manifest.json');
+  const controls={
+    stale158:value=>value.full_count=158,
+    missingLegacyHash:value=>delete value.source_files[legacyModule],
+    wrongLegacyHash:value=>value.source_files[legacyModule]='0'.repeat(64),
+    extraLegacyHash:value=>value.source_files['scripts/ui-legacy-settings-runtime.test.cjs']=
+      require('node:crypto').createHash('sha256').update(fs.readFileSync(path.join(root,'scripts/ui-legacy-settings-runtime.test.cjs'))).digest('hex'),
+    substitutedSelected:value=>value.expected_names[0]='unregistered selected check',
+    shortNotSelected:value=>value.not_selected.pop(),
+    substitutedNotSelected:value=>value.not_selected[0]='unregistered not-selected check',
+    swappedSelection:value=>{
+      [value.expected_names[0],value.not_selected[0]]=[value.not_selected[0],value.expected_names[0]];
+    },
+  };
+  try{
+    for(const [label,mutate] of Object.entries(controls)){
+      const manifest=structuredClone(manifests.management);mutate(manifest);
+      fs.writeFileSync(file,JSON.stringify(manifest));
+      const matchingLedger=result(manifest);
+      assert.throws(()=>validateResults(loadManifest(file,root,'a'.repeat(40)),matchingLedger),undefined,label);
+    }
+    const stale=structuredClone(manifests.full);
+    stale.full_count=158;
+    stale.expected_names=stale.expected_names.filter(name=>!legacyChildren.includes(name)&&name!==legacyWrapper);
+    fs.writeFileSync(file,JSON.stringify(stale));
+    assert.equal(stale.expected_names.length,158);
+    assert.throws(()=>loadManifest(file,root,'a'.repeat(40)));
+  }finally{fs.rmSync(dir,{recursive:true});}
+});
+
+function isolatedManifestLoad(file,sourceRoot=root,env={}){
+  const program=`
+const {loadManifest}=require(process.argv[1]);
+try{
+  const value=loadManifest(process.argv[2],process.argv[3],'a'.repeat(40));
+  process.stdout.write(JSON.stringify({accepted:true,profile:value.profile}));
+}catch(error){
+  process.stdout.write(JSON.stringify({accepted:false,name:error.name,code:error.code,
+    status:error.status,signal:error.signal,message:error.message.slice(0,256)}));
+}
+`;
+  return JSON.parse(execFileSync(process.execPath,['-e',program,
+    path.join(root,'scripts/ui-runtime-profile.cjs'),file,sourceRoot],
+  {env:{...process.env,...env},encoding:'utf8',timeout:8000,killSignal:'SIGKILL',maxBuffer:1024*1024}));
+}
+
+test('actual canonical bridge pins isolated argv and terminating resource limits',()=>{
+  const source=fs.readFileSync(path.join(root,'scripts/ui-runtime-profile.cjs'),'utf8');
+  const bridge=source.slice(source.indexOf('  const canonical = JSON.parse(execFileSync('),
+    source.indexOf('  assert.deepEqual(manifest, canonical,'));
+  assert(bridge.includes("execFileSync('python3', ['-I', '-B', '-c', `"));
+  assert(bridge.includes("root/'scripts/ui-runtime-profile.py'"));
+  const literal=bridge.match(/\n  (\{cwd:[^\n]+\})\)\);/);
+  assert(literal,'actual bridge options remain explicitly reviewable');
+  const options=vm.runInNewContext('('+literal[1]+')',{path,root});
+  assert.equal(options.cwd,root);
+  assert.equal(options.shell,false);
+  assert.equal(options.timeout,5000);
+  assert.equal(options.killSignal,'SIGKILL');
+  assert.equal(options.maxBuffer,1024*1024);
+  assert.equal(options.encoding,'utf8');
+});
+
+test('isolated canonical Python ignores inherited optimization and still rejects coherent selection swaps',()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'ui-profile-'));
+  const file=path.join(dir,'manifest.json');
+  try{
+    fs.writeFileSync(file,JSON.stringify(manifests.management));
+    assert.deepEqual(isolatedManifestLoad(file,root,{PYTHONOPTIMIZE:'2'}),{accepted:true,profile:'management'});
+    const manifest=structuredClone(manifests.management);
+    [manifest.expected_names[0],manifest.not_selected[0]]=[manifest.not_selected[0],manifest.expected_names[0]];
+    fs.writeFileSync(file,JSON.stringify(manifest));
+    assert.equal(isolatedManifestLoad(file,root,{PYTHONOPTIMIZE:'2'}).accepted,false);
+  }finally{fs.rmSync(dir,{recursive:true});}
+});
+
+// Process-failure fixtures exercise the actual loader without replacing its exports.
+for(const [fault,body,expected] of [
+  ['spawn',null,{code:'ENOENT'}],
+  ['nonzero','raise SystemExit(23)',{status:23}],
+  ['signal','import os,signal;os.kill(os.getpid(),signal.SIGTERM)',{signal:'SIGTERM'}],
+  ['timeout','import time;time.sleep(60)',{code:'ETIMEDOUT',signal:'SIGKILL'}],
+  ['overflow',"import sys,time;sys.stdout.write('x'*(1024*1024+65536));sys.stdout.flush();time.sleep(60)",{code:'ENOBUFS',signal:'SIGKILL'}],
+  ['invalid JSON',"print('{')",{name:'SyntaxError'}],
+  ['invalid schema',"print('{}')",{name:'AssertionError'}],
+])test('actual manifest loader fails closed on canonical subprocess '+fault,()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'ui-profile-process-'));
+  const file=path.join(dir,'manifest.json');
+  try{
+    fs.writeFileSync(file,JSON.stringify(manifests.management));
+    if(body!==null){
+      const python=execFileSync('python3',['-I','-B','-c','import sys;print(sys.executable)'],{encoding:'utf8'}).trim();
+      fs.writeFileSync(path.join(dir,'python3'),'#!'+python+' -B\n'+body+'\n',{mode:0o755});
+    }
+    const outcome=isolatedManifestLoad(file,root,{PATH:dir});
+    assert.equal(outcome.accepted,false);
+    for(const [key,value] of Object.entries(expected))assert.equal(outcome[key],value,fault+': '+key);
+  }finally{fs.rmSync(dir,{recursive:true});}
+});
+
+test('actual canonical source/import failure cannot fall back to a supplied partial hash graph',()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'ui-profile-source-'));
+  const file=path.join(dir,'manifest.json');
+  try{
+    const manifest=structuredClone(manifests.management);
+    const bytes=fs.readFileSync(path.join(root,legacyModule));
+    fs.writeFileSync(path.join(dir,'entry.cjs'),bytes);
+    manifest.source_files={'entry.cjs':require('node:crypto').createHash('sha256').update(bytes).digest('hex')};
+    fs.writeFileSync(file,JSON.stringify(manifest));
+    const outcome=isolatedManifestLoad(file,dir);
+    assert.equal(outcome.accepted,false);
+    assert.equal(outcome.status,1);
+  }finally{fs.rmSync(dir,{recursive:true});}
+});
+
+test('full 164 and management 41 validate real rows, not successful wrapper or padded inventory',()=>{
   for (const manifest of Object.values(manifests)) validateResults(manifest,result(manifest));
   const manifest=manifests.management;
   const controls={
@@ -74,6 +194,46 @@ test('full 158 and management 41 validate real rows, not successful wrapper or p
     assert.throws(()=>validateResults(manifest,value),undefined,name);
   }
 });
+test('real source graph binds five legacy children and their hashes to full only',()=>{
+  assert.equal(manifests.full.expected_names.length,164);
+  assert.equal(manifests.full.full_count,164);
+  assert.deepEqual(manifests.full.not_selected,[]);
+  assert.equal(manifests.management.expected_names.length,41);
+  assert.equal(manifests.management.not_selected.length,123);
+  assert.equal(legacyChildren.length,5);
+  for(const name of [...legacyChildren,legacyWrapper]){
+    assert(manifests.full.expected_names.includes(name));
+    assert(!manifests.management.expected_names.includes(name));
+    assert(manifests.management.not_selected.includes(name));
+  }
+  const hash=require('node:crypto').createHash('sha256').update(fs.readFileSync(path.join(root,legacyModule))).digest('hex');
+  assert.equal(manifests.full.source_files[legacyModule],hash);
+  assert.equal(manifests.management.source_files[legacyModule],hash);
+});
+
+test('actual legacy wrapper is full-only and immediately precedes the final global-error boundary',()=>{
+  const source=fs.readFileSync(path.join(root,'scripts/ui-production-runtime-smoke.cjs'),'utf8');
+  const section=`    await runSection(profile, 'full', async () => {
+      await check('legacy settings suite completes with restored owned state', async () => {
+        await require('./ui-legacy-settings-runtime.cjs').runLegacySettings({context,api,check,until,baseURL:base.href});
+      });
+    });
+`;
+  const start=source.indexOf(section);
+  assert(start>=0 && source.indexOf(section,start+section.length)<0,'one genuine full-only wrapper');
+  assert(source.slice(start+section.length).startsWith("    await check('no uncaught browser error', async () => {"));
+});
+
+test('every actual legacy child is required even when its full-only wrapper passes',()=>{
+  for(const child of legacyChildren)for(const fault of ['missing','failed']){
+    const actual=result(manifests.full);
+    if(fault==='missing')actual.checks=actual.checks.filter(row=>row.name!==child);
+    else actual.checks.find(row=>row.name===child).passed=false;
+    assert.equal(actual.checks.find(row=>row.name===legacyWrapper).passed,true);
+    assert.throws(()=>validateResults(manifests.full,actual),undefined,child+': '+fault);
+  }
+});
+
 test('browser error observer covers secondary pages and fresh mobile/C1 contexts',async()=>{
   const browser={async newContext(){return new EventEmitter();}}, errors=[];
   observeBrowserErrors(browser,errors);

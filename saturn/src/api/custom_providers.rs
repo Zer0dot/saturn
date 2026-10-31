@@ -288,9 +288,6 @@ async fn update_provider(
     if let Err(resp) = require_non_empty("display_name", &body.display_name) {
         return resp;
     }
-    // Renaming the wire protocol re-mints every genai name this provider
-    // offers; landing on another provider's makes the override winner an
-    // ordering accident, and against a managed row that misbills.
     match db::wire_protocol_change_collides(&state.pool, &id, &body.wire_protocol).await {
         Ok(true) => {
             return error_response(
@@ -308,40 +305,15 @@ async fn update_provider(
     if let Err(resp) = validate_base_url(body.base_url.trim()) {
         return resp;
     }
-    // Same hazard against the built-in/operator entries, which win the
-    // override slot: the re-minted name would spend their key, not this row's.
-    // Only on an actual rename — a row already holding a reserved name must
-    // stay editable, or its key can never be rotated.
-    let renaming = db::get_custom_provider(&state.pool, &id)
-        .await
-        .map(|p| p.is_some_and(|p| p.wire_protocol != body.wire_protocol));
-    match renaming {
-        Ok(true) => match db::list_custom_models(&state.pool, &id).await {
-            Ok(models) => {
-                for m in &models {
-                    let renamed = format!("{}::{}", body.wire_protocol, m.model_id);
-                    if state.config.genai_name_is_reserved(&renamed) {
-                        return error_response(
-                            StatusCode::CONFLICT,
-                            "genai_name_reserved",
-                            "a built-in or operator-configured model already uses one of these names",
-                        );
-                    }
-                }
-            }
-            Err(e) => return db_error(e),
-        },
-        Ok(false) => {}
-        Err(e) => return db_error(e),
-    }
     let api_key = body
         .api_key
         .as_deref()
         .map(str::trim)
         .filter(|k| !k.is_empty());
     let base_url = normalize_base_url(body.base_url.trim());
-    let updated = match db::update_custom_provider(
+    let updated = match db::update_custom_provider_checked(
         &state.pool,
+        &state.config,
         &state.credential_key,
         &id,
         body.display_name.trim(),
@@ -352,7 +324,7 @@ async fn update_provider(
     .await
     {
         Ok(b) => b,
-        Err(e) => return db_error(e),
+        Err(e) => return model_mutation_error(e),
     };
     if !updated {
         return error_response(StatusCode::NOT_FOUND, "not_found", "no such provider");
@@ -415,38 +387,9 @@ async fn add_model(
     if let Err(resp) = require_non_empty("display_label", &body.display_label) {
         return resp;
     }
-    // 404 (not FK error) when the provider doesn't exist.
-    let provider = match db::get_custom_provider(&state.pool, &provider_id).await {
-        Ok(Some(p)) => p,
-        Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found", "no such provider"),
-        Err(e) => return db_error(e),
-    };
-    // A built-in or operator entry keeps the override slot, so this row would
-    // never dispatch — it would silently spend that entry's key instead.
-    let genai_name = format!("{}::{}", provider.wire_protocol, model_id);
-    if state.config.genai_name_is_reserved(&genai_name) {
-        return error_response(
-            StatusCode::CONFLICT,
-            "genai_name_reserved",
-            "a built-in or operator-configured model already uses that name",
-        );
-    }
-    // Two providers minting one `<wire>::<model>` leaves the override map's
-    // winner to row order — and if one is OAuth-managed, the loser's traffic
-    // bills the wrong account.
-    match db::genai_name_taken_elsewhere(&state.pool, &provider_id, model_id).await {
-        Ok(true) => {
-            return error_response(
-                StatusCode::CONFLICT,
-                "genai_name_taken",
-                "another provider already registers this model under the same wire protocol",
-            )
-        }
-        Ok(false) => {}
-        Err(e) => return db_error(e),
-    }
-    let id = match db::insert_custom_model(
+    let id = match db::insert_custom_model_checked(
         &state.pool,
+        &state.config,
         &provider_id,
         model_id,
         body.display_label.trim(),
@@ -459,14 +402,16 @@ async fn add_model(
     {
         Ok(id) => id,
         // UNIQUE(provider_id, model_id) violation → 409.
-        Err(sqlx::Error::Database(dbe)) if dbe.is_unique_violation() => {
+        Err(db::CustomModelMutationError::Sqlx(sqlx::Error::Database(dbe)))
+            if dbe.is_unique_violation() =>
+        {
             return error_response(
                 StatusCode::CONFLICT,
                 "duplicate_model",
                 "that model_id is already registered for this provider",
             );
         }
-        Err(e) => return db_error(e),
+        Err(e) => return model_mutation_error(e),
     };
     if let Err(e) = rebuild_and_swap(&state).await {
         return db_error(e);
@@ -575,4 +520,19 @@ async fn test_provider(
 /// 500 helper for non-DB failure paths.
 fn db_error_like(code: &str, msg: &str) -> Response {
     error_response(StatusCode::INTERNAL_SERVER_ERROR, code, msg)
+}
+
+fn model_mutation_error(error: db::CustomModelMutationError) -> Response {
+    use db::CustomModelMutationError::*;
+    match error {
+        Sqlx(e) => db_error(e),
+        NotFound => error_response(StatusCode::NOT_FOUND, "not_found", "no such provider"),
+        Managed => error_response(StatusCode::CONFLICT, "provider_managed", &error.to_string()),
+        NameTaken => error_response(StatusCode::CONFLICT, "genai_name_taken", &error.to_string()),
+        NameReserved => error_response(
+            StatusCode::CONFLICT,
+            "genai_name_reserved",
+            &error.to_string(),
+        ),
+    }
 }

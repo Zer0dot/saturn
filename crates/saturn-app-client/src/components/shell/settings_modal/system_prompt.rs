@@ -1,10 +1,16 @@
 use dioxus::prelude::*;
 
+#[cfg(test)]
+mod tests;
+
 use crate::components::shell::LabeledTextarea;
 use crate::helpers::errors::report_api_error;
 use crate::helpers::hooks::{call_if_mounted, use_mounted};
 use crate::models::ToastState;
+#[cfg(not(test))]
 use crate::net::api;
+#[cfg(test)]
+use tests::request_api as api;
 
 #[component]
 pub fn SystemPromptSection(on_close: EventHandler) -> Element {
@@ -16,39 +22,30 @@ pub fn SystemPromptSection(on_close: EventHandler) -> Element {
     let mut error_msg = use_signal(|| None::<String>);
     let mounted = use_mounted();
 
-    use_effect(move || {
-        if !loaded() {
-            wasm_bindgen_futures::spawn_local(async move {
-                match api::fetch_system_prompt().await {
-                    Ok(Some(val)) => {
-                        if let Ok(mut t) = prompt_text.try_write() {
-                            *t = val;
-                        }
-                    }
-                    Ok(None) => {
-                        if let Ok(mut t) = prompt_text.try_write() {
-                            t.clear();
-                        }
-                    }
-                    Err(e) => {
-                        if let Ok(mut em) = error_msg.try_write() {
-                            *em = Some(e);
-                        }
-                    }
-                }
-                if let Ok(mut l) = loaded.try_write() {
-                    *l = true;
-                }
-            });
+    use_future(move || async move {
+        match api::fetch_system_prompt().await {
+            Ok(value) => {
+                prompt_text.set(value.unwrap_or_default());
+                loaded.set(true);
+            }
+            Err(e) => error_msg.set(Some(e)),
         }
     });
 
-    let save_handler = move |_| {
+    let on_input = use_callback(move |value| {
+        if loaded() && !saving() {
+            prompt_text.set(value);
+        }
+    });
+    let save_handler = use_callback(move |()| {
+        if !loaded() || saving() {
+            return;
+        }
         let text = prompt_text.read().clone();
         saving.set(true);
         error_msg.set(None);
         let mounted = mounted.clone();
-        wasm_bindgen_futures::spawn_local(async move {
+        dioxus::core::spawn_forever(async move {
             match api::set_system_prompt(&text).await {
                 Ok(()) => {
                     if let Ok(mut s) = saving.try_write() {
@@ -68,7 +65,9 @@ pub fn SystemPromptSection(on_close: EventHandler) -> Element {
                 }
             }
         });
-    };
+    });
+    #[cfg(test)]
+    tests::capture(on_input, save_handler);
 
     let save_text = if saving() { "Saving..." } else { "Save" };
 
@@ -83,12 +82,25 @@ pub fn SystemPromptSection(on_close: EventHandler) -> Element {
                 class: "text-xs text-gray-500",
                 "Text appended to every agent's system prompt. Read fresh each turn."
             }
-            LabeledTextarea {
-                label: "".to_string(),
-                placeholder: "Enter system prompt addendum...".to_string(),
-                value: prompt_text.read().clone(),
-                rows: 6u32,
-                on_input: move |v| prompt_text.set(v),
+            fieldset {
+                disabled: !loaded() || saving(),
+                LabeledTextarea {
+                    label: "".to_string(),
+                    placeholder: "Enter system prompt addendum...".to_string(),
+                    value: prompt_text.read().clone(),
+                    rows: 6u32,
+                    on_input,
+                }
+            }
+            if !loaded() {
+                p {
+                    class: "text-xs text-gray-500",
+                    if error_msg.read().is_some() {
+                        "Instructions could not load. Close and reopen settings to retry before editing."
+                    } else {
+                        "Loading instructions..."
+                    }
+                }
             }
             if let Some(ref err) = *error_msg.read() {
                 p {
@@ -100,9 +112,9 @@ pub fn SystemPromptSection(on_close: EventHandler) -> Element {
                 class: "flex justify-end",
                 button {
                     class: "text-xs px-3 py-1.5 rounded font-medium disabled:opacity-50",
-                    class: if saving() { "text-mute/60 border border-gray-700 bg-transparent" } else { "text-bg bg-gold hover:bg-amber" },
-                    disabled: saving(),
-                    onclick: save_handler,
+                    class: if !loaded() || saving() { "text-mute/60 border border-gray-700 bg-transparent" } else { "text-bg bg-gold hover:bg-amber" },
+                    disabled: !loaded() || saving(),
+                    onclick: move |_| save_handler.call(()),
                     "{save_text}"
                 }
             }

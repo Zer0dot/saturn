@@ -77,7 +77,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
 
     // Serialize writes to the same path to prevent TOCTOU races
     let lock = file_lock(&abs_path);
-    let _guard = lock.lock().await;
+    let path_guard = lock.lock_owned().await;
 
     let contents =
         match read_verified(ctx, &path, path_str, &abs_path, expected_hash, "editing").await {
@@ -106,11 +106,20 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
 
     let replacements = count;
 
-    let new_hash =
-        match write_and_track(ctx, &path, path_str, &abs_path, &new_contents, false).await {
-            Ok(h) => h,
-            Err(e) => return e,
-        };
+    let new_hash = match write_and_track(
+        ctx,
+        &path,
+        path_str,
+        &abs_path,
+        &new_contents,
+        false,
+        path_guard,
+    )
+    .await
+    {
+        Ok(h) => h,
+        Err(e) => return e,
+    };
 
     debug!(
         agent_id = %ctx.agent_id,
