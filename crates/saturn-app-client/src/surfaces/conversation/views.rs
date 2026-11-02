@@ -792,12 +792,55 @@ impl ActivityPromotion {
     }
 }
 
+#[derive(Default)]
+pub(super) struct ActivityLabelTransition {
+    block_id: String,
+    event_id: String,
+    pub(super) current: String,
+    pub(super) previous: Option<String>,
+    pub(super) revision: u64,
+}
+
+impl ActivityLabelTransition {
+    pub(super) fn update(&mut self, block_id: &str, event_id: &str, label: String) {
+        if self.block_id != block_id {
+            *self = Self {
+                block_id: block_id.into(),
+                event_id: event_id.into(),
+                current: label,
+                ..Self::default()
+            };
+        } else {
+            if self.current != label {
+                if self.event_id != event_id {
+                    self.previous = Some(std::mem::replace(&mut self.current, label));
+                    self.revision = self.revision.wrapping_add(1);
+                } else {
+                    self.current = label;
+                }
+            }
+            self.event_id = event_id.into();
+        }
+    }
+}
+
 #[component]
 pub fn ActivityView(
     block: ActivityBlock,
     #[props(default)] on_intent: Option<EventHandler<ConversationIntent>>,
 ) -> Element {
-    let summary = activity_summary(&block.events);
+    let transition =
+        use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(ActivityLabelTransition::default())));
+    transition.borrow_mut().update(
+        &block.id,
+        block
+            .events
+            .last()
+            .map(|event| event.id.as_str())
+            .unwrap_or_default(),
+        activity_summary(&block.events),
+    );
+    let transition = transition.borrow();
     let node_id = use_hook(|| format!("cv-activity-{}", dioxus::dioxus_core::current_scope_id().0));
     let promotion =
         use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(ActivityPromotion::default())));
@@ -812,8 +855,17 @@ pub fn ActivityView(
         Styles {}
         details { class: "ui-conversation cv-activity", id: node_id,
             summary { span { class: "cv-activity-chevron", aria_hidden: "true" }
-                span { "{summary.0}" }
-                if summary.1 > 0 { span { class: "cv-more", "{summary.1} more" } }
+                span { class: "cv-inline-tool-label",
+                    if let Some(previous) = &transition.previous {
+                        span { key: "previous-{transition.revision}", class: "cv-inline-tool-previous", aria_hidden: "true", "{previous}" }
+                    }
+                    // A keyed template root is required to restart the incoming animation.
+                    for revision in [transition.revision] {
+                        span { key: "current-{revision}", class: if transition.previous.is_some() { "cv-inline-tool-current cv-inline-tool-enter" } else { "cv-inline-tool-current" },
+                            "data-tool-label": transition.current.clone(), "{transition.current}"
+                        }
+                    }
+                }
             }
             if let [event] = block.events.as_slice() {
                 ActivityEventBody { event: event.clone(), on_intent }
@@ -916,15 +968,37 @@ pub fn RequestView(request: HumanRequest, on_intent: EventHandler<ConversationIn
     let blocked = !request.eligible
         || matches!(
             request.state,
-            RequestState::Submitting | RequestState::Resolved { .. }
+            RequestState::Submitting | RequestState::Declining | RequestState::Resolved { .. }
         );
     let answered = matches!(request.state, RequestState::Resolved { .. });
+    let minimized = request.state == RequestState::Minimized;
+    let ordinary = matches!(request.content, RequestContent::Questions(_));
+    let minimize_id = id.clone();
+    let decline_id = id.clone();
+    let restore_id = id.clone();
     let can_submit = request.can_submit();
     rsx! {
         Styles {}
-        section { class: "ui-conversation cv-request", id: request.id.clone(), tabindex: "-1", aria_label: format!("Request from {}", request.agent_name),
-            h3 { if answered { "Answered" } else { "{request.agent_name} needs you" } }
-            match &request.content {
+        section { class: if minimized { "ui-conversation cv-request cv-request-minimized" } else { "ui-conversation cv-request" },
+            id: request.id.clone(), "data-request-id": request.id.clone(), tabindex: "-1", aria_label: format!("Request from {}", request.agent_name),
+            div { class: "cv-request-header",
+                h3 { if answered { "Answered" } else { "{request.agent_name} needs you" } }
+                if ordinary && !answered && !minimized {
+                    div { class: "cv-request-controls",
+                        button { r#type: "button", class: "cv-request-minimize", aria_label: "Minimize request", title: "Minimize request", disabled: blocked,
+                            onclick: move |_| on_intent.call(ConversationIntent::MinimizeRequest(minimize_id.clone())), "−" }
+                        button { r#type: "button", class: "cv-request-decline", aria_label: "Refuse to answer", title: "Refuse to answer", disabled: blocked,
+                            onclick: move |_| on_intent.call(ConversationIntent::DeclineRequest(decline_id.clone())), "×" }
+                    }
+                }
+            }
+            if minimized {
+                if let RequestContent::Questions(questions) = &request.content {
+                    if let Some(question) = questions.first() { p { class: "cv-minimized-question", "{question.prompt}" } }
+                }
+                ActionButton { label: "Restore request", disabled: blocked,
+                    onclick: move |_| on_intent.call(ConversationIntent::RestoreRequest(restore_id.clone())) }
+            } else { match &request.content {
                 RequestContent::Protected { label } => rsx! {
                     p { "{label}" }
                     div { class: "cv-protected", "Protected credential request" }
@@ -980,7 +1054,7 @@ pub fn RequestView(request: HumanRequest, on_intent: EventHandler<ConversationIn
                         }
                     }
                 },
-            }
+            } }
             match &request.state {
                 RequestState::Failed(error) => rsx! { Feedback { state: FeedbackState::Error(error.clone()) } },
                 _ => rsx! {},
@@ -988,6 +1062,8 @@ pub fn RequestView(request: HumanRequest, on_intent: EventHandler<ConversationIn
             div { class: "cv-muted cv-request-status", role: "status", aria_live: "polite", aria_atomic: "true",
                 match &request.state {
                     RequestState::Submitting => rsx! { "Submitting answer…" },
+                    RequestState::Declining => rsx! { "Declining request…" },
+                    RequestState::Minimized => rsx! { "Still waiting for your response" },
                     RequestState::Resolved { answered_by, .. } => rsx! { "Answered by {answered_by}" },
                     _ if !request.eligible => rsx! { "Waiting for an eligible person" },
                     _ => rsx! {},

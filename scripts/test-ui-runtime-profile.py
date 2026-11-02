@@ -42,6 +42,23 @@ class ManifestTest(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, 'current source registry'):
             policy.validate_results(manifest, result)
 
+    def test_controls_profile_keeps_six_source_checks_separate_from_other_profiles(self):
+        manifest, result = self.fixture('controls')
+        self.assertEqual(manifest['expected_names'], sorted(policy.CONTROLS_NAMES))
+        self.assertEqual(policy.validate_results(manifest, result)['executed'], 6)
+        self.assertIn('scripts/ui-production-controls-runtime.cjs', manifest['source_files'])
+        self.assertIn('scripts/ui-controls-observation.cjs', manifest['source_files'])
+        self.assertNotIn(ENTRY, manifest['source_files'])
+        self.assertNotIn('scripts/ui-production-asks-runtime.cjs', manifest['source_files'])
+        for profile in ('management', 'asks'):
+            with self.subTest(profile=profile), self.assertRaises(AssertionError):
+                policy.validate_results(manifest, self.fixture(profile)[1])
+        for names in (list(policy.CONTROLS_NAMES)[:-1], [*policy.CONTROLS_NAMES, 'extra'],
+                      [*policy.CONTROLS_NAMES[:-1], policy.CONTROLS_NAMES[0]]):
+            with self.subTest(names=names), patch.object(policy, 'inventory', return_value=(sorted(names), {})):
+                with self.assertRaisesRegex(AssertionError, 'only controls checks'):
+                    policy.make_manifest(ROOT, 'controls', HEAD, NONCE)
+
     def test_real_registry_has_exact_focused_checks_and_dependency_hashes(self):
         manifest, _ = self.fixture()
         names, hashes = policy.inventory(ROOT)

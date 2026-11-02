@@ -9,6 +9,7 @@ on:
         options:
           - management
           - asks
+          - controls
         default: management
         required: true
 
@@ -77,7 +78,7 @@ jobs:
           python3 scripts/test-ui-runtime-smoke.py
           python3 scripts/test-ui-runtime-provider.py
           python3 scripts/test-ui-configuration-fixtures.py
-          node --test scripts/ui-observe-response.test.cjs scripts/ui-held-response.test.cjs scripts/ui-cleanup-agents.test.cjs scripts/test-ui-production-next16-management-poll.cjs
+          node --test scripts/ui-controls-observation.test.cjs scripts/ui-observe-response.test.cjs scripts/ui-held-response.test.cjs scripts/ui-cleanup-agents.test.cjs scripts/test-ui-production-next16-management-poll.cjs
       - name: Build the actual open-auth production client
         working-directory: crates/saturn-app-client
         run: dx build --release --platform web --no-default-features --features web,ui-production

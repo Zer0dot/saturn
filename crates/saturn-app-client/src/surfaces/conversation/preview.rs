@@ -438,10 +438,30 @@ impl ConversationFixture {
                     }
                 }
             }
+            action @ (ConversationIntent::MinimizeRequest(_) | ConversationIntent::RestoreRequest(_)) => {
+                let (id, minimize) = match action {
+                    ConversationIntent::MinimizeRequest(id) => (id, true),
+                    ConversationIntent::RestoreRequest(id) => (id, false),
+                    _ => unreachable!(),
+                };
+                if let Some(request) = self.request_mut(&id) {
+                    if request.eligible && matches!(request.content, RequestContent::Questions(_))
+                        && matches!(request.state, RequestState::Pending | RequestState::Failed(_) | RequestState::Minimized)
+                    {
+                        request.state = if minimize { RequestState::Minimized } else { RequestState::Pending };
+                    }
+                }
+            }
+            ConversationIntent::DeclineRequest(id) => {
+                self.conversation.entries.retain(|entry| !matches!(entry, TranscriptEntry::Request(request)
+                    if request.id == id && request.eligible && matches!(request.content, RequestContent::Questions(_))
+                    && matches!(request.state, RequestState::Pending | RequestState::Failed(_) | RequestState::Minimized)));
+                self.output = "Refusal preview · no runtime callback was submitted".into();
+            }
             ConversationIntent::SubmitAnswer(id) => {
                 let fail = self.fail_answer;
                 if let Some(request) = self.request_mut(&id) {
-                    if !request.eligible || matches!(request.state, RequestState::Resolved { .. }) { return; }
+                    if !request.can_submit() { return; }
                     if let RequestContent::Questions(questions) = &request.content {
                         if questions.iter().any(|question| question.draft.trim().is_empty()) { return; }
                         request.state = if fail { RequestState::Failed("Answer not accepted. Draft kept.".into()) }
@@ -830,6 +850,27 @@ mod tests {
         fixture.append_activity(true);
         assert_eq!(fixture.conversation.entries.len(), count + 2);
         assert_eq!(fixture.conversation.entries[count].id(), "intervening");
+    }
+
+    #[test]
+    fn ordinary_request_preview_restores_draft_without_simulating_an_answer() {
+        let mut fixture = ConversationFixture::new("Failures");
+        fixture.conversation_intent(ConversationIntent::AnswerDraft {
+            request_id: "request-1".into(),
+            question: 0,
+            text: "Kept draft".into(),
+        });
+        fixture.conversation_intent(ConversationIntent::MinimizeRequest("request-1".into()));
+        assert!(fixture.request_mut("request-1").unwrap().state == RequestState::Minimized);
+        fixture.conversation_intent(ConversationIntent::RestoreRequest("request-1".into()));
+        let request = fixture.request_mut("request-1").unwrap();
+        assert!(request.state == RequestState::Pending);
+        assert!(
+            matches!(&request.content, RequestContent::Questions(questions) if questions[0].draft == "Kept draft")
+        );
+        fixture.conversation_intent(ConversationIntent::DeclineRequest("request-1".into()));
+        assert!(fixture.request_mut("request-1").is_none());
+        assert!(fixture.output.contains("no runtime callback"));
     }
 
     #[test]

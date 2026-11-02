@@ -59,6 +59,24 @@ test('Ask manifest admits only its five checks and cannot reuse management resul
     assert.throws(()=>loadManifest(file,root,'a'.repeat(40)));
   } finally {fs.rmSync(dir,{recursive:true});}
 });
+test('controls manifest requires its six actual outcomes and the observation helper hash',()=>{
+  const controls=makeManifest('controls'), dir=fs.mkdtempSync(path.join(os.tmpdir(),'ui-controls-profile-'));
+  const file=path.join(dir,'manifest.json');
+  try{
+    fs.writeFileSync(file,JSON.stringify(controls));
+    assert.equal(loadManifest(file,root,'a'.repeat(40)).profile,'controls');
+    assert.equal(controls.expected_names.length,6);
+    assert(controls.source_files['scripts/ui-controls-observation.cjs']);
+    validateResults(controls,result(controls));
+    for(const other of [manifest,makeManifest('asks')])assert.throws(()=>validateResults(controls,result(other)));
+    for(const change of [value=>value.checks.pop(),value=>value.checks[0].passed=false,
+      value=>value.checks[0].name='unregistered controls check']){
+      const ledger=result(controls);change(ledger);assert.throws(()=>validateResults(controls,ledger));
+    }
+    delete controls.source_files['scripts/ui-controls-observation.cjs'];
+    fs.writeFileSync(file,JSON.stringify(controls));assert.throws(()=>loadManifest(file,root,'a'.repeat(40)));
+  }finally{fs.rmSync(dir,{recursive:true});}
+});
 test('canonical manifests reject name substitutions and incomplete or extended hash graphs',()=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'ui-profile-'));
   const file=path.join(dir,'manifest.json');
@@ -286,9 +304,9 @@ test('stack truncation discards a cut-mid-URL final line',()=>{
 });
 
 function initializerSource(site='primary') {
-  if(site==='asks') {
-    const source=fs.readFileSync(path.join(root,'scripts/ui-production-asks-runtime.cjs'),'utf8');
-    return extracted(source,'await context.addInitScript(','\n  const page =').trim().replace(/\);$/,'');
+  if(site==='asks'||site==='controls') {
+    const source=fs.readFileSync(path.join(root,`scripts/ui-production-${site}-runtime.cjs`),'utf8');
+    return extracted(source,'await context.addInitScript(',site==='asks'?'\n  const page =':'\n  const page=').trim().replace(/\);$/,'');
   }
   const source=fs.readFileSync(path.join(root,'scripts/ui-production-runtime-smoke.cjs'),'utf8');
   assert(['primary','configuration'].includes(site));
@@ -309,13 +327,13 @@ function storageInitializer(site,protocol,storageDenied=false) {
   return {writes,accesses};
 }
 test('all actual tutorial bootstraps skip opaque storage',()=>{
-  for(const site of ['primary','configuration','asks'])for(const protocol of ['data:','about:','blob:','file:']){
+  for(const site of ['primary','configuration','asks','controls'])for(const protocol of ['data:','about:','blob:','file:']){
     const value=storageInitializer(site,protocol,true);
     assert.equal(value.accesses,0);assert.deepEqual(value.writes,[]);
   }
 });
 test('all actual tutorial bootstraps preserve HTTP writes and ordinary storage failures',()=>{
-  for(const site of ['primary','configuration','asks']){
+  for(const site of ['primary','configuration','asks','controls']){
     for(const protocol of ['http:','https:']){
       const value=storageInitializer(site,protocol);
       assert.equal(value.accesses,1);assert.equal(value.writes.length,1);
@@ -326,7 +344,7 @@ test('all actual tutorial bootstraps preserve HTTP writes and ordinary storage f
   }
 });
 test('independent errors survive opaque bootstraps and fail the actual global callback',async()=>{
-  for(const site of ['primary','configuration','asks']){
+  for(const site of ['primary','configuration','asks','controls']){
     storageInitializer(site,'data:',true);
     const errors=[],browser={async newContext(){return new EventEmitter();}};
     observeBrowserErrors(browser,errors);

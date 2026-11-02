@@ -10,6 +10,60 @@ spec.loader.exec_module(provider)
 
 
 class ToolWireTest(unittest.TestCase):
+    def test_controls_sequence_keeps_one_ordinary_prompt_and_ordered_metadata_then_fallback(self):
+        import json
+        messages = []
+        calls = []
+        for _ in range(5):
+            call = provider.fixture_tool(provider.CONTROLS_MARKER, messages)
+            calls.append(call)
+            messages.extend([{'role': 'assistant', 'tool_calls': [call]},
+                             {'role': 'tool', 'tool_call_id': call['id'], 'content': 'synthetic result'}])
+        self.assertEqual([call['id'] for call in calls],
+                         ['controls-prompt', 'controls-redaction', 'controls-inspect', 'controls-check', 'controls-fallback'])
+        self.assertEqual([call['function']['name'] for call in calls],
+                         ['ask_user', 'bash', 'bash', 'bash', 'search_agents'])
+        arguments = [json.loads(call['function']['arguments']) for call in calls]
+        self.assertEqual(arguments[0], {'questions': [
+            {'question': 'Choose a color', 'options': ['Amber', 'Blue']},
+            {'question': 'Add a note'}], 'target_user': 'UI lifecycle tester'})
+        self.assertNotIn('_task_description', arguments[1])
+        self.assertIn('api_key=synthetic-controls-hidden', arguments[1]['command'])
+        self.assertEqual([args['_task_description'] for args in arguments[2:4]], list(provider.CONTROLS_LABELS))
+        self.assertEqual([args['command'] for args in arguments[2:4]], [
+            "sleep 3; printf 'controls output\\n'", "sleep 3; printf 'controls restored output\\n'"])
+        self.assertEqual(arguments[4], {'query': 'synthetic-controls-labels'})
+        self.assertIsNone(provider.fixture_tool(provider.CONTROLS_MARKER, messages))
+        self.assertIsNone(provider.fixture_tool('UI lifecycle controls labels forged.', []))
+        self.assertEqual(provider.fixture_tool('UI lifecycle ordinary callback.', [])['id'], 'lifecycle-callback')
+
+    def test_controls_followup_holds_only_the_final_scripted_model_for_static_fallback(self):
+        import io
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        messages = [{'role': 'user', 'content': provider.CONTROLS_MARKER}]
+        for _ in range(5):
+            call = provider.fixture_tool(provider.CONTROLS_MARKER, messages)
+            messages.append({'role': 'assistant', 'tool_calls': [call]})
+        messages.append({'role': 'user', 'content': '[unknown time]\nType: CallbackResponse\nUser declined to answer.'})
+        raw = json.dumps({'model': 'mock', 'stream': False, 'messages': messages}).encode()
+        handler = provider.Provider.__new__(provider.Provider)
+        handler.path = '/v1/chat/completions'
+        handler.headers = {'Content-Length': str(len(raw))}
+        handler.rfile, handler.wfile = io.BytesIO(raw), io.BytesIO()
+        handler.server = SimpleNamespace(request_log=None)
+        statuses = []
+        handler.send_response = statuses.append
+        handler.send_header = lambda *args: None
+        handler.end_headers = lambda: None
+        handler.send_error = lambda *args: self.fail(str(args))
+        with patch.object(provider.time, 'sleep') as sleep:
+            handler.do_POST()
+        self.assertEqual(statuses, [200])
+        sleep.assert_called_once_with(4)
+        self.assertIn(provider.CONTROLS_MARKER, handler.wfile.getvalue().decode())
+
     def test_ask_fixture_uses_one_real_tool_call_and_holds_only_model_stream(self):
         import io
         import json

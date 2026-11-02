@@ -66,57 +66,179 @@ fn event(label: &str) -> ActivityEvent {
 }
 
 #[test]
-fn summary_limits_labels_and_reports_exact_remaining_count() {
-    let events: Vec<_> = [
-        "Read notes",
-        "Asked Juniper",
-        "Updated instructions",
-        "Compacted",
-        "Attached review",
-    ]
-    .into_iter()
-    .map(event)
-    .collect();
-    assert_eq!(
-        activity_summary(&events),
-        ("Read notes, Asked Juniper, Updated instructions".into(), 2)
-    );
-    assert_eq!(activity_summary(&[]), (String::new(), 0));
+fn inline_summary_follows_latest_label_and_always_has_an_ellipsis() {
+    let events = vec![event("Thinking"), event("Inspect current failures")];
+    assert_eq!(activity_summary(&events), "Inspect current failures…");
+    assert_eq!(events.len(), 2);
+    assert_eq!(activity_summary(&[]), "");
+    assert_eq!(activity_summary(&[event("Thinking...")]), "Thinking…");
+    assert_eq!(activity_summary(&[event("Thinking…")]), "Thinking…");
 }
 
 #[test]
-fn summary_stops_before_over_budget_label_without_dropping_underlying_events() {
-    let events = vec![
-        event(&"a".repeat(45)),
-        event(&"b".repeat(45)),
-        event("Long third label"),
-    ];
-    let (summary, more) = activity_summary(&events);
-    assert_eq!(summary, format!("{}, {}", "a".repeat(45), "b".repeat(45)));
-    assert_eq!(more, 1);
-    assert_eq!(events.len(), 3);
+fn inline_summary_uses_tool_identity_not_arguments_when_metadata_is_missing() {
+    let mut tool = event("");
+    tool.detail = ActivityDetail::Tool {
+        name: "read_file".into(),
+        status: "Called".into(),
+        detail: "raw-secret-arguments".into(),
+    };
+    assert_eq!(activity_summary(&[tool.clone()]), "read_file…");
+    tool.detail = ActivityDetail::Tool {
+        name: String::new(),
+        status: "Failed".into(),
+        detail: "raw-secret-arguments".into(),
+    };
+    assert_eq!(activity_summary(&[tool]), "Tool activity…");
 }
 
 #[test]
-fn summary_truncates_at_grapheme_boundaries_not_scalar_or_byte_boundaries() {
+fn summary_truncates_latest_label_at_complete_grapheme_boundaries() {
     use unicode_segmentation::UnicodeSegmentation;
     let family = "👩‍👩‍👧‍👦";
-    let events = vec![event(&family.repeat(100)), event("Next")];
-    let (summary, more) = activity_summary(&events);
+    let events = vec![event("Earlier"), event(&family.repeat(100))];
+    let summary = activity_summary(&events);
     assert_eq!(summary, format!("{}…", family.repeat(95)));
     assert_eq!(summary.graphemes(true).count(), 96);
-    assert_eq!(more, 1);
 }
 
 #[test]
-fn exact_96_grapheme_budget_includes_separators() {
-    let events = vec![
-        event(&"e\u{301}".repeat(47)),
-        event(&"x".repeat(47)),
-        event("z"),
-    ];
-    assert_eq!(activity_summary(&events).1, 1);
-    assert!(!activity_summary(&events).0.ends_with('…'));
+fn inline_label_replacement_keeps_old_and_new_only_when_text_changes() {
+    use super::views::ActivityLabelTransition;
+    let mut transition = ActivityLabelTransition::default();
+    transition.update("block-a", "thinking", "Thinking…".into());
+    assert_eq!(transition.current, "Thinking…");
+    assert!(transition.previous.is_none());
+    transition.update("block-a", "call-1", "Read notes…".into());
+    assert_eq!(transition.previous.as_deref(), Some("Thinking…"));
+    assert_eq!(transition.current, "Read notes…");
+    let revision = transition.revision;
+    transition.update("block-a", "call-1", "Read notes…".into());
+    assert_eq!(transition.revision, revision);
+    transition.update("block-a", "call-2", "Read notes…".into());
+    assert_eq!(transition.revision, revision);
+    transition.update("block-a", "call-2", "Completed read_file…".into());
+    assert_eq!(transition.current, "Completed read_file…");
+    assert_eq!(transition.revision, revision);
+    assert_eq!(transition.previous.as_deref(), Some("Thinking…"));
+    transition.update("block-a", "call-3", "Inspect failures…".into());
+    assert_eq!(transition.previous.as_deref(), Some("Completed read_file…"));
+    assert!(transition.revision > revision);
+    transition.update("block-b", "new-call", "New conversation…".into());
+    assert!(transition.previous.is_none());
+}
+
+#[test]
+fn inline_label_remounts_for_new_text_not_status_or_identical_labels() {
+    use dioxus::dioxus_core::{AttributeValue, ElementId, Mutation};
+    use std::{cell::RefCell, rc::Rc};
+
+    fn tool(id: &str, label: &str, status: &str) -> ActivityEvent {
+        ActivityEvent {
+            id: id.into(),
+            tool_call_id: Some(id.into()),
+            arrival_label: label.into(),
+            detail: ActivityDetail::Tool {
+                name: "bash".into(),
+                status: status.into(),
+                detail: format!("Details for {id}"),
+            },
+        }
+    }
+    fn fixture(events: Rc<RefCell<Vec<ActivityEvent>>>) -> Element {
+        rsx! { ActivityView { block: ActivityBlock {
+            id: "stable-activity".into(), events: events.borrow().clone(),
+        } } }
+    }
+    fn attribute_node(edits: &[Mutation], name: &str) -> Option<ElementId> {
+        edits.iter().find_map(|edit| match edit {
+            Mutation::SetAttribute {
+                name: attribute,
+                id,
+                ..
+            } if *attribute == name => Some(*id),
+            _ => None,
+        })
+    }
+    fn removed(edits: &[Mutation], node: ElementId) -> bool {
+        edits.iter().any(|edit| {
+            matches!(edit,
+            Mutation::Remove { id } | Mutation::ReplaceWith { id, .. } if *id == node)
+        })
+    }
+    fn loaded(edits: &[Mutation], node: ElementId) -> bool {
+        edits
+            .iter()
+            .any(|edit| matches!(edit, Mutation::LoadTemplate { id, .. } if *id == node))
+    }
+
+    let events = Rc::new(RefCell::new(vec![tool(
+        "first",
+        "Inspect current state",
+        "Called",
+    )]));
+    let mut dom = VirtualDom::new_with_props(fixture, events.clone());
+    let initial = dom.rebuild_to_vec().edits;
+    let details = initial
+        .iter()
+        .find_map(|edit| match edit {
+            Mutation::SetAttribute {
+                name: "id",
+                value: AttributeValue::Text(value),
+                id,
+                ..
+            } if value.starts_with("cv-activity-") => Some(*id),
+            _ => None,
+        })
+        .expect("outer native disclosure");
+    let mut current = attribute_node(&initial, "data-tool-label").expect("current label node");
+
+    for (append, id, label, status, remount) in [
+        (true, "second", "Check restored state", "Called", true),
+        (false, "second", "Check restored state", "Completed", false),
+        (true, "third", "Check restored state", "Called", false),
+        (true, "fourth", "Called search_agents", "Called", true),
+        (
+            false,
+            "fourth",
+            "Completed search_agents",
+            "Completed",
+            false,
+        ),
+    ] {
+        if append {
+            events.borrow_mut().push(tool(id, label, status));
+        } else {
+            *events.borrow_mut().last_mut().unwrap() = tool(id, label, status);
+        }
+        dom.mark_dirty(ScopeId::APP);
+        let edits = dom.render_immediate_to_vec().edits;
+        let next = attribute_node(&edits, "data-tool-label").unwrap_or(current);
+        if remount {
+            assert!(
+                removed(&edits, current),
+                "new invocation must replace the current label: {edits:?}"
+            );
+            assert!(
+                loaded(&edits, next),
+                "replacement must create an actual label element: {edits:?}"
+            );
+        } else {
+            assert_eq!(
+                next, current,
+                "status and identical labels retain the current node"
+            );
+            assert!(
+                !removed(&edits, current) && !loaded(&edits, current),
+                "unchanged animation identity must not remount: {edits:?}"
+            );
+        }
+        assert!(
+            !removed(&edits, details) && !loaded(&edits, details),
+            "the outer disclosure must stay mounted: {edits:?}"
+        );
+        current = next;
+    }
 }
 
 #[test]
@@ -361,6 +483,8 @@ fn protected_request_has_no_credential_input_or_value() {
     });
     assert!(html.contains("Provide securely"));
     assert!(html.contains("Protected credential request"));
+    assert!(!html.contains("Refuse to answer"));
+    assert!(!html.contains("Minimize request"));
     assert!(!html.contains("<input"));
     assert!(!html.contains("<textarea"));
 }
@@ -587,7 +711,7 @@ fn request_anchor_supports_programmatic_focus_without_an_extra_tab_stop() {
         };
         rsx! { RequestView { request, on_intent: |_| {} } }
     });
-    assert_eq!(html.matches("id=\"request-anchor\"").count(), 1);
+    assert_eq!(html.matches(" id=\"request-anchor\"").count(), 1);
     assert!(html.contains("tabindex=\"-1\""));
     assert!(html.contains("Request from Atlas"));
 }
@@ -755,7 +879,7 @@ fn singleton_activity_has_one_direct_disclosure_and_group_keeps_each_event() {
     let one = render(|| rsx! { ActivityView { block: activity(1) } });
     assert_eq!(one.matches("<details").count(), 1);
     assert_eq!(one.matches("<summary").count(), 1);
-    assert_eq!(one.matches("Arrival 0").count(), 1);
+    assert_eq!(one.matches(">Arrival 0…</span>").count(), 1);
     assert!(one.contains("Detail 0"));
     let group = render(|| rsx! { ActivityView { block: activity(2) } });
     assert_eq!(group.matches("<details").count(), 3);
@@ -1290,4 +1414,44 @@ fn idle_conversation_has_no_working_motion_or_status() {
     let html = render(|| rsx! { Conversation { display: conversation(), on_intent: |_| {} } });
     assert!(!html.contains("cv-working"));
     assert!(!html.contains("Working…"));
+}
+
+#[test]
+fn ordinary_request_has_distinct_refuse_minimize_and_restore_controls() {
+    fn request(state: RequestState) -> HumanRequest {
+        HumanRequest {
+            id: "same-callback".into(),
+            agent_name: "Agent".into(),
+            eligible: true,
+            content: RequestContent::Questions(vec![QuestionDisplay {
+                prompt: "Choose a path".into(),
+                options: vec![],
+                draft: "Kept answer".into(),
+            }]),
+            state,
+        }
+    }
+    let pending = render(
+        || rsx! { RequestView { request: request(RequestState::Pending), on_intent: |_| {} } },
+    );
+    assert!(pending.contains("aria-label=\"Refuse to answer\""));
+    assert!(pending.contains("aria-label=\"Minimize request\""));
+    assert!(pending.contains("Kept answer"));
+    assert!(pending.contains("data-request-id=\"same-callback\""));
+    let minimized = render(
+        || rsx! { RequestView { request: request(RequestState::Minimized), on_intent: |_| {} } },
+    );
+    assert!(minimized.contains("data-request-id=\"same-callback\""));
+    assert!(minimized.contains("Restore request"));
+    assert!(minimized.contains("Still waiting for your response"));
+    assert!(!minimized.contains("<textarea"));
+    assert!(!minimized.contains("Submit answer"));
+    assert!(!minimized.contains("Answered by"));
+    let declining = render(
+        || rsx! { RequestView { request: request(RequestState::Declining), on_intent: |_| {} } },
+    );
+    assert!(declining.contains("Declining request…"));
+    assert!(!declining.contains("Submitting answer…"));
+    assert!(!declining.contains("Answered by"));
+    assert!(declining.contains("class=\"cv-request-decline\" aria-label=\"Refuse to answer\" title=\"Refuse to answer\" disabled"));
 }

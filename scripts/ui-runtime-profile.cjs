@@ -10,7 +10,7 @@ function loadManifest(file, root, head) {
   assert.equal(manifest.schema, 1);
   assert.equal(manifest.source_head, head, 'manifest source head');
   assert.match(manifest.nonce, /^[a-f0-9]{32}$/);
-  const count = {management:41, asks:5}[manifest.profile];
+  const count = {management:41, asks:5, controls:6}[manifest.profile];
   assert(count, 'unknown browser profile');
   assert(Array.isArray(manifest.expected_names) && manifest.expected_names.every(name => typeof name === 'string'));
   assert.equal(manifest.expected_names.length, count);

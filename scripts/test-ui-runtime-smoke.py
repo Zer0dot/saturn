@@ -187,7 +187,7 @@ class LauncherProgressTest(unittest.TestCase):
                 docker.assert_not_called()
 
     def test_actual_main_keeps_each_profile_through_namespace_and_final_receipt(self):
-        for profile, count in [('management', 41), ('asks', 5)]:
+        for profile, count in [('management', 41), ('asks', 5), ('controls', 6)]:
             with self.subTest(profile=profile):
                 self.exercise_main(profile, count)
 

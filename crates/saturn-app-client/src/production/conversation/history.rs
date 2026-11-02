@@ -1288,10 +1288,7 @@ mod timeline_projection_tests {
         assert_eq!(before.id, after.id);
         assert_eq!(after.events.len(), 1);
         assert_eq!(before.events[0].id, after.events[0].id);
-        assert_eq!(
-            activity_summary(&after.events),
-            ("Completed read_file".into(), 0)
-        );
+        assert_eq!(activity_summary(&after.events), "Completed read_file…");
         let ActivityDetail::Tool { status, detail, .. } = &after.events[0].detail else {
             panic!("tool")
         };
@@ -1453,10 +1450,7 @@ mod timeline_projection_tests {
                 .collect::<Vec<_>>(),
             ["history-1-tool-0", "history-2-tool-0"]
         );
-        assert_eq!(
-            activity_summary(&block.events),
-            ("Called read_file, Completed read_file".into(), 0)
-        );
+        assert_eq!(activity_summary(&block.events), "Completed read_file…");
     }
     #[test]
     fn adjacent_tool_question_and_later_answer_share_one_chronological_block() {
@@ -1482,13 +1476,7 @@ mod timeline_projection_tests {
                 .collect::<Vec<_>>(),
             ["history-1-tool-0", "ask-cb", "ask-cb-answer"]
         );
-        assert_eq!(
-            activity_summary(&block.events),
-            (
-                "Called read_file, Person asked Agent, Agent answered Person".into(),
-                0
-            )
-        );
+        assert_eq!(activity_summary(&block.events), "Agent answered Person…");
     }
     #[test]
     fn normal_content_breaks_adjacent_activity_groups() {
@@ -1549,13 +1537,7 @@ mod timeline_projection_tests {
                 "ask-cb-answer"
             ]
         );
-        assert_eq!(
-            activity_summary(&promoted.events),
-            (
-                "Called read_file, Person asked Agent, Completed read_file".into(),
-                1
-            )
-        );
+        assert_eq!(activity_summary(&promoted.events), "Agent answered Person…");
     }
 }
 

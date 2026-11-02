@@ -23,6 +23,33 @@ ASK_PUBLIC = 'Ask snapshot public sentinel.'
 ASK_LATER = 'Receiver text published after the Ask snapshot.'
 ASK_RELEASE = threading.Event()
 
+CONTROLS_MARKER = 'UI lifecycle controls labels.'
+CONTROLS_LABELS = ('Inspect active request controls', 'Check restored request state')
+
+
+def controls_tool(messages):
+    seen = {call.get('id') for message in messages if message.get('role') == 'assistant'
+            for call in message.get('tool_calls', [])}
+    steps = [
+        ('prompt', 'ask_user', {'questions': [
+            {'question': 'Choose a color', 'options': ['Amber', 'Blue']},
+            {'question': 'Add a note'}], 'target_user': 'UI lifecycle tester'}),
+        # Credential-bearing input intentionally uses the generic, unlabeled fallback.
+        ('redaction', 'bash', {'command': "printf 'api_key=synthetic-controls-hidden\\n'"}),
+        ('inspect', 'bash', {'command': "sleep 3; printf 'controls output\\n'",
+                             '_task_description': CONTROLS_LABELS[0]}),
+        ('check', 'bash', {'command': "sleep 3; printf 'controls restored output\\n'",
+                           '_task_description': CONTROLS_LABELS[1]}),
+        ('fallback', 'search_agents', {'query': 'synthetic-controls-labels'}),
+    ]
+    for suffix, name, arguments in steps:
+        call_id = 'controls-' + suffix
+        if call_id not in seen:
+            return {'id': call_id, 'type': 'function', 'function': {
+                'name': name, 'arguments': json.dumps(arguments)}}
+    return None
+
+
 # Initial failure plus the runtime's three automatic retries, then manual recovery.
 FAILURE_ATTEMPTS = 4
 MANAGEMENT_RETRY_NOTICE = ('[Provider error: LLM error: Provider connection failed. '
@@ -42,6 +69,8 @@ def next16_priority_handoff_body(latest):
 
 
 def fixture_tool(body, messages):
+    if body == CONTROLS_MARKER:
+        return controls_tool(messages)
     ask = re.fullmatch(rf'UI lifecycle asks a2a target:({UUID_PATTERN})\.', body)
     if ask:
         if any(call.get('id') == 'asks-a2a' for message in messages
@@ -423,7 +452,8 @@ class Provider(BaseHTTPRequestHandler):
             prior = json.dumps(messages)
             body = next((marker for marker in ['UI lifecycle ordinary callback.',
                         'UI lifecycle protected callback.', 'UI lifecycle sidebar request details.',
-                        'UI lifecycle shortcut questions.', 'UI lifecycle shortcut protected.'] if marker in prior), '')
+                        'UI lifecycle shortcut questions.', 'UI lifecycle shortcut protected.',
+                        CONTROLS_MARKER] if marker in prior), '')
         if not body and any(message.get('role') == 'system'
                             and '[SKILL EXECUTION: ui-next16-generated]' in str(message.get('content', ''))
                             and 'UI314-REWRITTEN-BODY.' in str(message.get('content', ''))
@@ -498,6 +528,8 @@ class Provider(BaseHTTPRequestHandler):
             text += '\nBefore ' + ' middle '.join(markers) + ' after'
         if management_marker(body) in ['next16 management running', 'next16 management reconnecting']:
             time.sleep(25)
+        if body == CONTROLS_MARKER and not tool:
+            time.sleep(4)
         if body == 'UI lifecycle sidebar ask waiting.':
             time.sleep(8)  # Only the scripted model is held; the actual fork is observable.
         model = request.get('model', 'mock')

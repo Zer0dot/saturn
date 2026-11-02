@@ -222,6 +222,11 @@ pub(super) fn use_conversation(
             ConversationIntent::SubmitAnswer(id) => {
                 conv_answers.submit(id, None);
             }
+            ConversationIntent::DeclineRequest(id) => {
+                conv_answers.decline(id);
+            }
+            ConversationIntent::MinimizeRequest(id) => conv_answers.set_minimized(id, true),
+            ConversationIntent::RestoreRequest(id) => conv_answers.set_minimized(id, false),
             ConversationIntent::OpenProtectedRequest(id) => {
                 preview.set(None);
                 conv_answers.open_secure(id);

@@ -1,12 +1,14 @@
 //! One callback submission owner. Protected values never enter shared drafts/history.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use dioxus::prelude::*;
-use saturn_app_client::surfaces::conversation::{answer_shortcut, TranscriptEntry};
+use saturn_app_client::surfaces::conversation::{
+    answer_shortcut, HumanRequest, RequestState, TranscriptEntry,
+};
 use saturn_app_client::ui::{ActionButton, DialogFrame};
 
 use super::{actions::Actions, projection};
-use crate::components::shell::question_answer::build_batched_answer_payload;
+use crate::components::shell::question_answer::{build_batched_answer_payload, DECLINE_ANSWER};
 use crate::models::{AskUserState, PendingQuestion};
 use crate::net::api;
 
@@ -15,6 +17,44 @@ pub(super) struct AnswerState {
     pub drafts: HashMap<String, Vec<String>>,
     pub errors: HashMap<String, String>,
     pub secure: Option<String>,
+    declining: HashSet<String>,
+}
+
+impl AnswerState {
+    fn request(&self, question: &PendingQuestion, pending: &AskUserState) -> HumanRequest {
+        let id = &question.callback_id;
+        let submitting = pending.submitting.contains(id);
+        let mut request = projection::request(
+            question,
+            self.drafts.get(id).map(Vec::as_slice).unwrap_or(&[]),
+            submitting,
+            self.errors.get(id),
+        );
+        if !projection::protected(question) {
+            if submitting && self.declining.contains(id) {
+                request.state = RequestState::Declining;
+            } else if !submitting && pending.deferred.contains(id) {
+                request.state = RequestState::Minimized;
+            }
+        }
+        request
+    }
+}
+
+fn answer_payload(question: &PendingQuestion, answers: &[String], decline: bool) -> Option<String> {
+    if decline {
+        return (!projection::protected(question)).then(|| DECLINE_ANSWER.into());
+    }
+    if answers.len() != question.sub_questions.len().max(1)
+        || answers.iter().any(|answer| answer.trim().is_empty())
+    {
+        return None;
+    }
+    Some(if question.sub_questions.is_empty() {
+        answers[0].clone()
+    } else {
+        build_batched_answer_payload(&question.sub_questions, answers)
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -73,7 +113,32 @@ impl Answers {
             })
     }
 
-    pub fn submit(mut self, id: String, secure_answers: Option<Vec<String>>) -> bool {
+    pub fn set_minimized(mut self, id: String, minimized: bool) {
+        if !self.actions.live()
+            || self.pending.peek().submitting.contains(&id)
+            || !self
+                .questions()
+                .iter()
+                .any(|question| question.callback_id == id && !projection::protected(question))
+        {
+            return;
+        }
+        if minimized {
+            self.pending.write().deferred.insert(id);
+        } else {
+            self.pending.write().deferred.remove(&id);
+        }
+    }
+
+    pub fn submit(self, id: String, secure_answers: Option<Vec<String>>) -> bool {
+        self.send(id, secure_answers, false)
+    }
+
+    pub fn decline(self, id: String) -> bool {
+        self.send(id, None, true)
+    }
+
+    fn send(mut self, id: String, secure_answers: Option<Vec<String>>, decline: bool) -> bool {
         if !self
             .actions
             .session_current(&self.actions.flow.peek().session)
@@ -99,21 +164,17 @@ impl Answers {
                 .cloned()
                 .unwrap_or_default()
         });
-        if answers.len() != question.sub_questions.len().max(1)
-            || answers.iter().any(|answer| answer.trim().is_empty())
-        {
+        let Some(payload) = answer_payload(&question, &answers, decline) else {
             return false;
-        }
+        };
         if !self.pending.write().claim_submit(&id) {
             return false;
         }
         self.state.write().errors.remove(&id);
         let session = self.actions.flow.peek().session.clone();
-        let payload = if question.sub_questions.is_empty() {
-            answers[0].clone()
-        } else {
-            build_batched_answer_payload(&question.sub_questions, &answers)
-        };
+        if decline {
+            self.state.write().declining.insert(id.clone());
+        }
         // No pending bubble here: the server's redacted/canonical row is the only
         // transcript source for callback answers. Especially never push credential data.
         spawn(async move {
@@ -129,6 +190,9 @@ impl Answers {
                 if let Ok(mut pending) = self.pending.try_write() {
                     pending.release_submit(&id);
                 }
+                if let Ok(mut state) = self.state.try_write() {
+                    state.declining.remove(&id);
+                }
                 return;
             };
             if !self.actions.session_current(&session)
@@ -143,12 +207,14 @@ impl Answers {
                     self.pending.write().remove_pending(&id);
                     self.state.write().drafts.remove(&id);
                     self.state.write().errors.remove(&id);
+                    self.state.write().declining.remove(&id);
                     if self.state.peek().secure.as_deref() == Some(&id) {
                         self.state.write().secure = None;
                     }
                 }
                 Err(_) => {
                     self.pending.write().release_submit(&id);
+                    self.state.write().declining.remove(&id);
                     // Reconcile first-answer-wins from the canonical pending route. Its
                     // session revision/tombstones prevent stale callback resurrection.
                     let refresh = self.pending.write().begin_refresh(session.user.as_deref());
@@ -188,6 +254,7 @@ impl Answers {
                         .any(|question| question.callback_id == id)
                     {
                         self.state.write().errors.insert(id, if secure { "Protected submission was not confirmed. Re-enter the value to retry.".into() }
+                            else if decline { "Refusal was not confirmed. Check whether another person resolved the request before retrying.".into() }
                             else { "Answer was not confirmed. Check whether another person answered before retrying.".into() });
                     }
                 }
@@ -202,18 +269,7 @@ impl Answers {
         self.questions()
             .iter()
             .filter(|question| question.agent_id == agent)
-            .map(|question| {
-                TranscriptEntry::Request(projection::request(
-                    question,
-                    state
-                        .drafts
-                        .get(&question.callback_id)
-                        .map(Vec::as_slice)
-                        .unwrap_or(&[]),
-                    pending.submitting.contains(&question.callback_id),
-                    state.errors.get(&question.callback_id),
-                ))
-            })
+            .map(|question| TranscriptEntry::Request(state.request(question, &pending)))
             .collect()
     }
 
@@ -286,5 +342,123 @@ pub(super) struct AnswersProps(pub Answers);
 impl PartialEq for AnswersProps {
     fn eq(&self, other: &Self) -> bool {
         self.0.state == other.0.state && self.0.pending == other.0.pending
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::SubQuestion;
+    use saturn_app_client::surfaces::conversation::RequestContent;
+
+    fn question() -> PendingQuestion {
+        PendingQuestion {
+            agent_id: "agent".into(),
+            agent_title: "Agent".into(),
+            callback_id: "callback".into(),
+            question: "Choose a path".into(),
+            options: vec!["Accept".into()],
+            sub_questions: vec![],
+            target_user: None,
+            purpose: None,
+            created_at: 1.0,
+        }
+    }
+
+    #[test]
+    fn refusal_uses_the_bare_canonical_payload_not_draft_or_batch_answers() {
+        let mut question = question();
+        assert_eq!(
+            answer_payload(&question, &[], true).as_deref(),
+            Some(DECLINE_ANSWER)
+        );
+        let draft = vec!["An unfinished answer".into()];
+        assert_eq!(
+            answer_payload(&question, &draft, true).as_deref(),
+            Some(DECLINE_ANSWER)
+        );
+        question.sub_questions = vec![
+            SubQuestion {
+                question: "First".into(),
+                options: vec![],
+            },
+            SubQuestion {
+                question: "Second".into(),
+                options: vec![],
+            },
+        ];
+        assert_eq!(
+            answer_payload(&question, &draft, true).as_deref(),
+            Some(DECLINE_ANSWER)
+        );
+        assert!(answer_payload(&question, &draft, false).is_none());
+        let answers = vec!["One".into(), "Two".into()];
+        let payload = answer_payload(&question, &answers, false).unwrap();
+        let batch: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(batch[0]["answer"], "One");
+        assert_eq!(batch[1]["answer"], "Two");
+        question.purpose = Some("mcp_credential".into());
+        assert!(answer_payload(&question, &[], true).is_none());
+    }
+
+    #[test]
+    fn minimizing_preserves_pending_identity_and_draft_until_restore_or_settlement() {
+        let question = question();
+        let mut pending = AskUserState::default();
+        pending.upsert_for_user(question.clone(), Some("person"));
+        let mut state = AnswerState::default();
+        state
+            .drafts
+            .insert(question.callback_id.clone(), vec!["Kept draft".into()]);
+        let before = state.request(&question, &pending);
+        pending.deferred.insert(question.callback_id.clone());
+        let minimized = state.request(&question, &pending);
+        assert_eq!(before.id, minimized.id);
+        assert!(minimized.state == RequestState::Minimized);
+        assert_eq!(
+            pending.questions_for_user(Some("person")),
+            vec![question.clone()]
+        );
+        assert_eq!(state.drafts[&question.callback_id], vec!["Kept draft"]);
+        let refresh = pending.begin_refresh(Some("person"));
+        pending.reconcile_refresh(refresh, vec![question.clone()], Some("person"));
+        assert!(state.request(&question, &pending).state == RequestState::Minimized);
+        pending.deferred.remove(&question.callback_id);
+        let restored = state.request(&question, &pending);
+        assert!(restored.state == RequestState::Pending);
+        assert!(
+            matches!(restored.content, RequestContent::Questions(questions) if questions[0].draft == "Kept draft")
+        );
+        assert!(pending.claim_submit(&question.callback_id));
+        assert!(!pending.claim_submit(&question.callback_id));
+        state.declining.insert(question.callback_id.clone());
+        assert!(state.request(&question, &pending).state == RequestState::Declining);
+        pending.release_submit(&question.callback_id);
+        state.declining.remove(&question.callback_id);
+        state.errors.insert(
+            question.callback_id.clone(),
+            "Refusal was not confirmed".into(),
+        );
+        assert!(matches!(
+            state.request(&question, &pending).state,
+            RequestState::Failed(_)
+        ));
+        assert_eq!(state.drafts[&question.callback_id], vec!["Kept draft"]);
+        pending.remove_pending(&question.callback_id);
+        assert!(pending.questions_for_user(Some("person")).is_empty());
+        assert!(!pending.deferred.contains(&question.callback_id));
+    }
+
+    #[test]
+    fn ordinary_control_presentation_never_applies_to_protected_requests() {
+        let mut question = question();
+        question.purpose = Some("http_credential".into());
+        let mut pending = AskUserState::default();
+        pending.deferred.insert(question.callback_id.clone());
+        let mut state = AnswerState::default();
+        state.declining.insert(question.callback_id.clone());
+        assert!(state.request(&question, &pending).state == RequestState::Pending);
+        pending.claim_submit(&question.callback_id);
+        assert!(state.request(&question, &pending).state == RequestState::Submitting);
     }
 }

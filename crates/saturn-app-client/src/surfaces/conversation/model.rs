@@ -432,7 +432,9 @@ pub struct QuestionDisplay {
 #[derive(Clone, PartialEq)]
 pub enum RequestState {
     Pending,
+    Minimized,
     Submitting,
+    Declining,
     Failed(String),
     Resolved {
         answered_by: String,
@@ -484,6 +486,9 @@ pub enum ConversationIntent {
         text: String,
     },
     SubmitAnswer(String),
+    DeclineRequest(String),
+    MinimizeRequest(String),
+    RestoreRequest(String),
     OpenProtectedRequest(String),
     PreviewAttachment(String),
     DownloadAttachment(String),
@@ -518,26 +523,24 @@ pub enum AttachmentSelection {
     Paste(ClipboardEvent),
 }
 
-pub fn activity_summary(events: &[ActivityEvent]) -> (String, usize) {
+pub fn activity_summary(events: &[ActivityEvent]) -> String {
     use unicode_segmentation::UnicodeSegmentation;
-    let mut visible = Vec::new();
-    let mut characters = 0;
-    for event in events {
-        let graphemes: Vec<_> = event.arrival_label.graphemes(true).collect();
-        let length = graphemes.len().min(96);
-        let next = characters + usize::from(!visible.is_empty()) * 2 + length;
-        if visible.len() >= 3 || (!visible.is_empty() && next > 96) {
-            break;
+    let Some(event) = events.last() else {
+        return String::new();
+    };
+    let label = if event.arrival_label.trim().is_empty() {
+        match &event.detail {
+            ActivityDetail::Tool { name, .. } if !name.trim().is_empty() => name.as_str(),
+            ActivityDetail::Tool { .. } => "Tool activity",
+            ActivityDetail::System { .. } => "Runtime update",
+            ActivityDetail::Ask(_) => "Side question",
         }
-        let label = if graphemes.len() > 96 {
-            format!("{}…", graphemes[..95].concat())
-        } else {
-            event.arrival_label.clone()
-        };
-        visible.push(label);
-        characters = next;
-    }
-    (visible.join(", "), events.len() - visible.len())
+    } else {
+        &event.arrival_label
+    };
+    let label = label.trim().trim_end_matches(['.', '…']).trim_end();
+    let label: String = label.graphemes(true).take(95).collect();
+    format!("{label}…")
 }
 
 #[cfg(test)]
