@@ -169,16 +169,52 @@ pub(super) async fn handle_fire(
         public_payload.clone()
     };
 
+    // Delivery edits apply to the next fire, even if its long poll was already
+    // running. Refresh only delivery flags: the captured command, credentials,
+    // templates and payload remain bound to the poll that actually ran.
+    let (persistent, priority) = match db::get_integration(pool, &watcher.id).await {
+        Ok(Some(current)) if current.kind == "watcher" => {
+            match serde_json::from_value::<WatcherConfig>(current.config) {
+                Ok(current) if !current.priority || current.persistent => {
+                    (current.persistent, current.priority)
+                }
+                _ => {
+                    warn!(integration_id = %watcher.id, "watcher: invalid current delivery configuration");
+                    return;
+                }
+            }
+        }
+        Ok(None) => return, // deleted while the poll was running
+        Ok(Some(_)) => return,
+        Err(error) => {
+            warn!(integration_id = %watcher.id, %error, "watcher: delivery configuration unavailable");
+            return;
+        }
+    };
     // Persistent: System message into the target's inbox (permanent history).
     // Default: ephemeral fork, same spawn-callback ask shape as schedule fires.
-    if cfg.persistent {
+    if persistent {
         let sender = MessageSender::System;
+        let urgency = if priority {
+            db::Urgency::Priority
+        } else {
+            db::Urgency::Normal
+        };
+        // Match priority send_message: signal BEFORE enqueue, so the dispatcher
+        // cannot install a fresh turn channel and then accidentally interrupt it.
+        if priority {
+            crate::interrupt::signal(
+                interrupt_map,
+                &target.id,
+                crate::interrupt::InterruptCause::PriorityMessage,
+            );
+        }
         match db::create_message(
             pool,
             &sender,
             &target.id,
             MessageType::System,
-            db::Urgency::Normal,
+            urgency,
             None, // triggers cross workstreams
             &payload,
             None,
@@ -194,7 +230,7 @@ pub(super) async fn handle_fire(
                         sender: sender.clone(),
                         to: target.id.clone(),
                         msg_type: MessageType::System.as_str().to_string(),
-                        urgency: "normal".to_string(),
+                        urgency: urgency.as_str().to_string(),
                         payload: public_payload.clone(),
                         created_at: msg.created_at,
                         workstream: None,
@@ -619,6 +655,7 @@ mod tests {
             timeout_seconds: 5,
             description: None,
             persistent: false,
+            priority: false,
             enabled: true,
             last_polled_at: None,
             consecutive_errors: 0,

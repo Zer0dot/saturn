@@ -763,6 +763,7 @@ mod tests {
             timeout_seconds: 5,
             description: None,
             persistent: true,
+            priority: false,
             enabled: true,
             last_polled_at: None,
             consecutive_errors: 0,

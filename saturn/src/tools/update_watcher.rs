@@ -19,16 +19,12 @@ use serde_json::{json, Value};
 pub fn tool() -> Tool {
     Tool::new("update_watcher")
         .with_description(
-            "Update a watcher integration. Pass `integration_id` plus any subset of \
+            "Update a watcher by `integration_id`; omit fields to preserve them. Editable: \
              `name`, `description`, `poll_command`, `interval_seconds`, `on_fire_message`, \
-             `timeout_seconds`, `enabled`, `persistent`. Editing `poll_command` is allowed \
-             (no delete-and-recreate dance for trivial fixes). `persistent` toggles apply \
-             from the next fire. \
-             \
-             Re-enabling a previously disabled watcher (`enabled: true` after `false`) \
-             reseeds `next_fire_at = now()` so the first poll runs on the next dispatcher \
-             tick — agents don't have to wait through a stale interval. Auth: you must be \
-             the creator OR currently attached.",
+             `timeout_seconds`, `enabled`, `persistent`, `priority`. Delivery changes apply \
+             to the next fire. `priority: true` requires `persistent: true` and interrupts \
+             the recipient ahead of ordinary messages. Re-enabling reseeds `next_fire_at = now()` \
+             and resets consecutive errors. Caller must be creator OR attached."
         )
         .with_schema(json!({
             "type": "object",
@@ -44,6 +40,7 @@ pub fn tool() -> Tool {
                 "on_fire_message": { "type": "string" },
                 "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 600 },
                 "enabled": { "type": "boolean" },
+                "priority": { "type": "boolean", "description": "Default false. Interrupts the recipient; requires persistent: true." },
                 "persistent": { "type": "boolean", "description": "false: fires spawn an ephemeral fork. true: fires land in the inbox." }
             },
             "required": ["integration_id"],
@@ -69,6 +66,11 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     let new_timeout = args.get("timeout_seconds").and_then(|v| v.as_i64());
     let new_enabled = args.get("enabled").and_then(|v| v.as_bool());
     let new_persistent = args.get("persistent").and_then(|v| v.as_bool());
+    let new_priority = match args.get("priority") {
+        None => None,
+        Some(Value::Bool(priority)) => Some(*priority),
+        _ => return ToolResult::Error("'priority' must be a boolean".into()),
+    };
 
     if new_name.is_none()
         && new_description.is_none()
@@ -78,6 +80,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         && new_timeout.is_none()
         && new_enabled.is_none()
         && new_persistent.is_none()
+        && new_priority.is_none()
     {
         return ToolResult::Error("Nothing to update: pass at least one editable field".into());
     }
@@ -121,7 +124,13 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     }
 
     let mut patch = serde_json::Map::new();
+    if let Some(priority) = new_priority {
+        patch.insert("priority".into(), json!(priority));
+    }
     let mut fields_changed: Vec<String> = Vec::new();
+    if new_priority.is_some() {
+        fields_changed.push("priority".into());
+    }
     if let Some(d) = new_description {
         patch.insert(
             "description".into(),

@@ -66,6 +66,7 @@ async fn cancel_reaps_http_poll_post_process_subprocess() {
         timeout_seconds: 120,
         description: None,
         persistent: false,
+        priority: false,
         enabled: true,
         last_polled_at: None,
         consecutive_errors: 0,

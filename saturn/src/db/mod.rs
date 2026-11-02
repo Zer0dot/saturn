@@ -1,5 +1,6 @@
 pub mod models;
 pub mod ops;
+mod watcher_priority_upgrade;
 
 use crate::config::DatabaseConfig;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -25,8 +26,8 @@ pub async fn create_pool(config: &DatabaseConfig) -> Result<SqlitePool, sqlx::Er
 
 /// Highest migration id this binary applies; canvas-import rejects DBs with
 /// a higher `schema_migrations` max (migrations are forward-only). Keep in
-/// sync with the list in [`run_migrations`].
-pub const LATEST_MIGRATION_ID: i64 = 29;
+/// sync with the SQL list and the final data migration in [`run_migrations`].
+pub const LATEST_MIGRATION_ID: i64 = 30;
 
 pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     // Tracked so re-runs skip applied ALTERs (SQLite lacks IF-NOT-EXISTS).
@@ -122,6 +123,7 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             .execute(pool)
             .await?;
     }
+    watcher_priority_upgrade::run(pool).await?;
     Ok(())
 }
 
@@ -183,6 +185,8 @@ mod tests {
              CREATE TABLE agent_history (seq INTEGER PRIMARY KEY, agent_id TEXT);
              CREATE TABLE custom_providers (id TEXT PRIMARY KEY);
              CREATE TABLE callbacks (id TEXT PRIMARY KEY);
+             CREATE TABLE integrations (id TEXT PRIMARY KEY, kind TEXT, config TEXT,
+                 created_by_id TEXT, created_by_kind TEXT, scope TEXT);
              CREATE TABLE agents (id TEXT PRIMARY KEY, model TEXT, skill_scout_model TEXT);
              CREATE TABLE skills (id TEXT PRIMARY KEY, model TEXT);
              CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -225,6 +229,8 @@ mod tests {
              CREATE TABLE agent_history (seq INTEGER PRIMARY KEY, agent_id TEXT);
              CREATE TABLE custom_providers (id TEXT PRIMARY KEY);
              CREATE TABLE callbacks (id TEXT PRIMARY KEY);
+             CREATE TABLE integrations (id TEXT PRIMARY KEY, kind TEXT, config TEXT,
+                 created_by_id TEXT, created_by_kind TEXT, scope TEXT);
              CREATE TABLE agents (id TEXT PRIMARY KEY);
              CREATE TABLE skills (name TEXT PRIMARY KEY);
              CREATE TABLE messages (
@@ -389,6 +395,8 @@ mod tests {
              CREATE TABLE schema_migrations (id INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
              CREATE TABLE custom_providers (id TEXT PRIMARY KEY);
              CREATE TABLE callbacks (id TEXT PRIMARY KEY);
+             CREATE TABLE integrations (id TEXT PRIMARY KEY, kind TEXT, config TEXT,
+                 created_by_id TEXT, created_by_kind TEXT, scope TEXT);
              CREATE TABLE messages (id TEXT PRIMARY KEY, msg_type TEXT NOT NULL);
              INSERT INTO agents (id) VALUES ('a1');",
         )

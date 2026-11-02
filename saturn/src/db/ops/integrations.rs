@@ -220,6 +220,13 @@ pub(crate) async fn patch_watcher_metadata(
             .unwrap_or(0)
             > 0;
     config.extend(patch.clone());
+    if config.get("priority").and_then(|v| v.as_bool()) == Some(true)
+        && config.get("persistent").and_then(|v| v.as_bool()) != Some(true)
+    {
+        return Err(sqlx::Error::Protocol(
+            "priority: true requires persistent: true".into(),
+        ));
+    }
     if reenable {
         config.insert("consecutive_errors".into(), serde_json::json!(0));
     }

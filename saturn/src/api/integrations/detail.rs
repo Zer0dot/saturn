@@ -68,6 +68,7 @@ pub(super) async fn get_detail(State(state): State<AppState>, Path(id): Path<Str
             "description",
             "enabled",
             "persistent",
+            "priority",
         ],
         "webhook" => &["context_prefix", "last_received_at"],
         _ => &[],

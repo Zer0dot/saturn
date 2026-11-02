@@ -33,6 +33,7 @@ fn fire_cfg(persistent: bool) -> WatcherConfig {
         timeout_seconds: 5,
         description: None,
         persistent,
+        priority: false,
         enabled: true,
         last_polled_at: None,
         consecutive_errors: 0,
@@ -449,4 +450,195 @@ fn watcher_fire_forked_wire_shape_is_pinned() {
     assert_eq!(v["fork_id"], "f");
     assert_eq!(v["callback_id"], "c");
     assert_eq!(v["message"], "m");
+}
+
+/// Positive + negative controls exercise the real poll, inbox, interrupt bus,
+/// SSE urgency and dequeue paths, not only serialized option names.
+#[tokio::test]
+async fn persistent_priority_fire_interrupts_and_overtakes_normal_but_normal_does_not() {
+    for priority in [false, true] {
+        let pool = crate::common::test_pool().await;
+        let target = crate::common::create_test_agent(&pool, "busy-receiver", None).await;
+        let mut cfg = fire_cfg(true);
+        cfg.priority = priority;
+        let watcher_id = seed_due_watcher(&pool, &target.id, &cfg).await;
+        let ordinary = db::create_message(
+            &pool,
+            &MessageSender::System,
+            &target.id,
+            MessageType::System,
+            db::Urgency::Normal,
+            None,
+            "older ordinary message",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE messages SET created_at = created_at - 60 WHERE id = ?")
+            .bind(&ordinary.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let interrupts = crate::common::empty_interrupt_map();
+        let (tx, mut rx) = tokio::sync::watch::channel(None);
+        interrupts
+            .lock()
+            .unwrap()
+            .insert(target.id.clone(), tx.into());
+        let (events, mut events_rx) = broadcast::channel(256);
+        tick_once(&pool, &events, &interrupts).await;
+        let id = watcher_id.clone();
+        let p = pool.clone();
+        let a = target.id.clone();
+        let message = wait_for(move || {
+            let p = p.clone();
+            let a = a.clone();
+            let id = id.clone();
+            async move {
+                db::get_agent_inbox(&p, &a, true)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .find(|msg| msg.payload.starts_with(&format!("[trigger:watcher:{id}]")))
+            }
+        })
+        .await;
+        assert_eq!(message.msg_type, MessageType::System);
+        assert_eq!(message.urgency.is_priority(), priority);
+        assert_eq!(rx.has_changed().unwrap(), priority);
+        assert_eq!(
+            *rx.borrow_and_update(),
+            priority.then_some(saturn::interrupt::InterruptCause::PriorityMessage)
+        );
+        let next = db::get_next_message(&pool, &target.id, Some("unrelated-workstream"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            next.id,
+            if priority { &message.id } else { &ordinary.id }.to_string()
+        );
+        let mut sent = None;
+        while let Ok(event) = events_rx.try_recv() {
+            if let SystemEvent::MessageSent { id, urgency, .. } = event {
+                if id == message.id {
+                    sent = Some(urgency);
+                }
+            }
+        }
+        assert_eq!(
+            sent.as_deref(),
+            Some(if priority { "priority" } else { "normal" })
+        );
+        // Completion releases the in-flight slot and advances the timer; a
+        // second tick must not duplicate the consumed fire.
+        let p = pool.clone();
+        let id = watcher_id.clone();
+        wait_for(move || {
+            let p = p.clone();
+            let id = id.clone();
+            async move {
+                db::get_integration(&p, &id)
+                    .await
+                    .unwrap()
+                    .and_then(|i| i.last_fire_at)
+            }
+        })
+        .await;
+        tick_once(&pool, &events, &interrupts).await;
+        assert_eq!(
+            db::get_agent_inbox(&pool, &target.id, true)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        let forks: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM agents WHERE ephemeral_parent_id IS NOT NULL")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(forks, 0);
+    }
+}
+
+#[tokio::test]
+async fn delivery_updates_during_held_poll_apply_to_its_next_fire() {
+    // Both priority directions and both persistent/fork directions must use
+    // the successful update, not the options captured when polling began.
+    for (persistent, priority, next_persistent, next_priority) in [
+        (true, false, true, true),
+        (true, true, true, false),
+        (false, false, true, true),
+        (true, true, false, false),
+    ] {
+        let pool = crate::common::test_pool().await;
+        let target = crate::common::create_test_agent(&pool, "held-poll-receiver", None).await;
+        let dir = tempfile::tempdir().unwrap();
+        let started = dir.path().join("started");
+        let release = dir.path().join("release");
+        let mut cfg = fire_cfg(persistent);
+        cfg.priority = priority;
+        cfg.poll_command = format!(
+            "touch '{}'; while [ ! -f '{}' ]; do sleep 0.01; done; printf held-event",
+            started.display(),
+            release.display()
+        );
+        let id = seed_due_watcher(&pool, &target.id, &cfg).await;
+        let interrupts = crate::common::empty_interrupt_map();
+        let (tx, mut rx) = tokio::sync::watch::channel(None);
+        interrupts
+            .lock()
+            .unwrap()
+            .insert(target.id.clone(), tx.into());
+        let (events, _events_rx) = broadcast::channel(256);
+        tick_once(&pool, &events, &interrupts).await;
+        wait_for(|| async { started.exists().then_some(()) }).await;
+        match crate::watcher_priority::call(&pool, &target.id, "update_watcher",
+            serde_json::json!({"integration_id":id,"persistent":next_persistent,"priority":next_priority})).await {
+            saturn::tools::ToolResult::Success(_) => (),
+            saturn::tools::ToolResult::Error(error) => panic!("delivery edit failed: {error}"),
+            _ => panic!("unexpected binary update"),
+        }
+        std::fs::write(&release, "go").unwrap();
+        let p = pool.clone();
+        let wid = id.clone();
+        wait_for(move || {
+            let p = p.clone();
+            let wid = wid.clone();
+            async move {
+                db::get_integration(&p, &wid)
+                    .await
+                    .unwrap()
+                    .and_then(|i| i.last_fire_at)
+            }
+        })
+        .await;
+        let inbox = db::get_agent_inbox(&pool, &target.id, true).await.unwrap();
+        let forks: Vec<String> =
+            sqlx::query_scalar("SELECT id FROM agents WHERE ephemeral_parent_id = ?")
+                .bind(&target.id)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        if next_persistent {
+            assert_eq!(inbox.len(), 1);
+            assert!(forks.is_empty());
+            assert_eq!(inbox[0].urgency.is_priority(), next_priority);
+            assert!(inbox[0].payload.contains("held-event"));
+        } else {
+            assert!(inbox.is_empty());
+            assert_eq!(forks.len(), 1);
+            let fork_inbox = db::get_agent_inbox(&pool, &forks[0], true).await.unwrap();
+            assert!(fork_inbox
+                .iter()
+                .any(|message| message.payload.contains("held-event")));
+        }
+        assert_eq!(rx.has_changed().unwrap(), next_priority);
+        assert_eq!(
+            *rx.borrow_and_update(),
+            next_priority.then_some(saturn::interrupt::InterruptCause::PriorityMessage)
+        );
+    }
 }

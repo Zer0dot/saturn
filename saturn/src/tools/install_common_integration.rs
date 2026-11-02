@@ -27,6 +27,7 @@ pub fn tool() -> Tool {
              the MCP server with verified args, creates the paired watcher (if applicable), \
              and wires credential reuse so the user is prompted once per credential. For \
              services with both halves (Telegram, Slack), get send + receive in one call. \
+             Telegram inbound messages default to persistent priority delivery. \
              \
              **Use this BEFORE `create_mcp_integration` for any service in the catalog.** \
              Catalog packages are verified; manual creation risks 404'ing on the package name.",
@@ -113,6 +114,9 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
 
     // Defense in depth: a ReuseFromCompanionMcp watcher requires an MCP half.
     if let Some(watcher) = entry.watcher.as_ref() {
+        if watcher.priority && !watcher.persistent {
+            return ToolResult::Error("Catalog watcher priority requires persistent: true".into());
+        }
         if let WatcherCredentialStrategy::ReuseFromCompanionMcp { .. } =
             &watcher.credential_strategy
         {
@@ -140,6 +144,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     if let Some(watcher_part) = entry.watcher.as_ref() {
         match install_watcher_half(
             ctx,
+            slug,
             &agent_title,
             &watcher_name,
             watcher_part,
@@ -340,6 +345,7 @@ async fn install_http_half(
 /// ready_to_fire_now)`; ready_now is informational — seeding already happened.
 async fn install_watcher_half(
     ctx: &ToolContext<'_>,
+    catalog_slug: &str,
     agent_title: &str,
     watcher_name: &str,
     part: &WatcherCatalogPart,
@@ -375,7 +381,8 @@ async fn install_watcher_half(
         on_fire_message: part.on_fire_message.clone(),
         timeout_seconds: part.timeout_seconds,
         description: Some(part.description.clone()),
-        persistent: false,
+        persistent: part.persistent,
+        priority: part.priority,
         enabled: true,
         last_polled_at: None,
         consecutive_errors: 0,
@@ -387,8 +394,10 @@ async fn install_watcher_half(
         last_poll_duration_ms: None,
         http_poll: part.http_poll.clone().map(Box::new),
     };
-    let config_str =
-        serde_json::to_string(&cfg).map_err(|e| format!("Watcher config serialize: {}", e))?;
+    let mut config_value =
+        serde_json::to_value(&cfg).map_err(|e| format!("Watcher config serialize: {}", e))?;
+    config_value["catalog_origin"] = json!({"slug": catalog_slug, "watcher_delivery_version": 1});
+    let config_str = config_value.to_string();
     let integration = db::create_integration(
         ctx.pool,
         "watcher",

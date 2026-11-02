@@ -22,24 +22,18 @@ const MAX_ENV_CREDENTIALS: usize = 16;
 pub fn tool() -> Tool {
     Tool::new("create_watcher")
         .with_description(
-            "Register a watcher: a polling primitive that wakes you when something happens. \
-             Saturn runs `poll_command` in your sandbox on a cadence; exit 0 + non-empty stdout \
-             = fire, empty stdout = no fire = no LLM cost while idle. \
+            "Register a sandboxed `poll_command`: exit 0 + non-empty stdout fires; \
+             empty stdout = no fire = no LLM cost. Fires default to ephemeral one-turn \
+             forks (history untouched). `persistent: true` delivers to your inbox; \
+             `priority: true` requires `persistent: true` and interrupts your active turn. \
              \
-             **Fires default to ephemeral** — each fire spawns a one-turn fork of you; your \
-             history is untouched. Set `persistent: true` only when fires belong in your \
-             permanent record (inbox delivery). \
+             Continuous mode (`interval_seconds = 0`) reissues after exit; use long-poll \
+             APIs for low-latency alerts. \
              \
-             **Continuous mode** (`interval_seconds = 0`): re-issues immediately after exit. \
-             With a long-poll API (Telegram's `getUpdates?timeout=25`) lands chat alerts at \
-             sub-3s latency. \
-             \
-             **Credentials.** Both arrays optional and combinable. Saturn injects values into \
-             the spawn env at poll time; reference by env var name in `poll_command`. \
-             - `env_credentials_to_collect: [{name, prompt, where_to_get?}]` — Saturn asks the \
-               user once and encrypts the answer for this watcher. \
-             - `env_credentials_to_reuse: [{name, from_integration_id, from_env_var?}]` — \
-               reuse a credential from an attached MCP/HTTP/watcher integration.",
+             Credentials (optional, combinable; encrypted, never pasted in chat): \
+             - `env_credentials_to_collect: [{name, prompt, where_to_get?}]`: ask_user once per credential. \
+             - `env_credentials_to_reuse: [{name, from_integration_id, from_env_var?}]`: reuse from an \
+               attached MCP/HTTP/watcher. Reference injected env vars in `poll_command`."
         )
         .with_schema(json!({
             "type": "object",
@@ -74,6 +68,10 @@ pub fn tool() -> Tool {
                 "persistent": {
                     "type": "boolean",
                     "description": "Default false: fires spawn an ephemeral fork (history untouched). true: fires land in your inbox."
+                },
+                "priority": {
+                    "type": "boolean",
+                    "description": "Default false. true interrupts the recipient and queues ahead of ordinary messages; requires persistent: true."
                 },
                 "env_credentials_to_collect": {
                     "type": "array",
@@ -162,6 +160,14 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
     let persistent = persistent_from_args(args);
+    let priority = match args.get("priority") {
+        None => false,
+        Some(Value::Bool(priority)) => *priority,
+        _ => return ToolResult::Error("'priority' must be a boolean".into()),
+    };
+    if priority && !persistent {
+        return ToolResult::Error("priority: true requires persistent: true".into());
+    }
 
     // Per-agent name uniqueness.
     match db::get_integrations_for_agent(ctx.pool, ctx.agent_id).await {
@@ -233,6 +239,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         timeout_seconds,
         description,
         persistent,
+        priority,
         enabled: true,
         last_polled_at: None,
         consecutive_errors: 0,

@@ -810,6 +810,7 @@ async fn watcher_delete_cancels(route: &str) {
         timeout_seconds: 120,
         description: None,
         persistent: false,
+        priority: false,
         enabled: true,
         last_polled_at: None,
         consecutive_errors: 0,

@@ -317,3 +317,38 @@ async fn editable_fields_patch_without_resetting_runtime_state() {
     assert_eq!(stored.next_fire_at, Some(8_888_888_888));
     assert_eq!(response["next_fire_at_reseeded"], Value::Null);
 }
+
+#[tokio::test]
+async fn concurrent_priority_opt_in_cannot_be_invalidated_by_stale_persistence_update() {
+    let (_dir, pool, gate, watcher) = fixture().await;
+    gate.arm();
+    let writer_pool = pool.clone();
+    let id = watcher.id.clone();
+    let writer = tokio::spawn(async move {
+        update(
+            &writer_pool,
+            json!({"integration_id":id,"persistent":false,"description":"must not commit"}),
+        )
+        .await
+    });
+    gate.wait().await;
+    value(
+        update(
+            &pool,
+            json!({"integration_id":watcher.id,"persistent":true,"priority":true}),
+        )
+        .await,
+    );
+    gate.release.notify_one();
+    match writer.await.unwrap() {
+        ToolResult::Error(error) => assert!(error.contains("requires persistent: true"), "{error}"),
+        _ => panic!("stale update must not create a priority ephemeral watcher"),
+    }
+    let stored = db::get_integration(&pool, &watcher.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.config["persistent"], true);
+    assert_eq!(stored.config["priority"], true);
+    assert_eq!(stored.config["description"], "original description");
+}

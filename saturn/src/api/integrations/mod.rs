@@ -223,6 +223,10 @@ pub struct WatcherConfig {
     /// (permanent history). Default false: fires spawn an ephemeral fork.
     #[serde(default)]
     pub persistent: bool,
+    /// Interrupt the persistent recipient and dequeue ahead of ordinary messages.
+    /// Requires `persistent: true`; false preserves ordinary delivery.
+    #[serde(default)]
+    pub priority: bool,
     #[serde(default = "default_true")]
     pub enabled: bool,
     /// Epoch seconds of most recent poll completion (fired or not);
@@ -601,6 +605,7 @@ mod watcher_config_tests {
             timeout_seconds: 60,
             description: Some("telegram".into()),
             persistent: false,
+            priority: false,
             enabled: true,
             last_polled_at: None,
             consecutive_errors: 0,

@@ -76,7 +76,7 @@ pub(super) async fn list_inventory(State(state): State<AppState>) -> Response {
 pub(super) fn diagnostics(row: &db::Integration) -> Vec<(String, String)> {
     let mut facts = Vec::new();
     let config = &row.config;
-    for field in ["enabled", "persistent", "ephemeral", "oneshot"] {
+    for field in ["enabled", "persistent", "priority", "ephemeral", "oneshot"] {
         if let Some(value) = config.get(field).and_then(|v| v.as_bool()) {
             facts.push((field.to_owned(), value.to_string()));
         }

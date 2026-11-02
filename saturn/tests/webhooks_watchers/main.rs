@@ -8,3 +8,5 @@ mod watcher_ephemeral;
 mod watcher_http_poll;
 mod watcher_http_poll_cancel;
 mod watcher_runtime;
+
+mod watcher_priority;

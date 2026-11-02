@@ -204,6 +204,7 @@ async fn seed_watcher_with_mcp_ref(
         timeout_seconds: 30,
         description: None,
         persistent: false,
+        priority: false,
         enabled: true,
         last_polled_at: None,
         consecutive_errors: 0,

@@ -50,6 +50,10 @@ pub struct McpCatalogPart {
 /// Watcher portion of a catalog entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WatcherCatalogPart {
+    #[serde(default)]
+    pub persistent: bool,
+    #[serde(default)]
+    pub priority: bool,
     /// Poll command template; env vars populated per `credential_strategy`.
     pub poll_command: String,
     pub interval_seconds: u32,
@@ -140,7 +144,8 @@ fn telegram_entry() -> CatalogEntry {
         name: "Telegram".into(),
         description: "Send and receive messages via a Telegram bot. \
                       Watcher long-polls getUpdates for sub-3-second \
-                      inbound latency; HTTP integration sends messages \
+                      inbound latency and interrupts the receiver with persistent priority messages; \
+                      HTTP integration sends messages \
                       via the bot API. Bot token is collected once and \
                       reused by both halves. No MCP layer (Telegram's \
                       bot API doesn't need one)."
@@ -149,6 +154,8 @@ fn telegram_entry() -> CatalogEntry {
         verified_at: "2026-05-03".into(),
         mcp: None,
         watcher: Some(WatcherCatalogPart {
+            persistent: true,
+            priority: true,
             // http_poll mode: Saturn fetches getUpdates in-process so the bot
             // token never reaches subprocess argv/environ; poll_command is
             // unused. post_process (non-credentialed, fed via stdin) handles

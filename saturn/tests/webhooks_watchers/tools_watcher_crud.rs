@@ -23,6 +23,7 @@ async fn seed_watcher(
         timeout_seconds: 60,
         description: None,
         persistent: false,
+        priority: false,
         enabled: true,
         last_polled_at: None,
         consecutive_errors: 0,
