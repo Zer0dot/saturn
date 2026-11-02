@@ -73,6 +73,8 @@ pub struct SseSignals {
     /// Self-host Codex sign-in status; `None` until loaded or on hosted builds.
     pub codex_status: Signal<Option<CodexStatus>>,
     pub codex_status_revision: Signal<CodexStatusRequestRevision>,
+    pub claude_status: Signal<Option<ClaudeStatus>>,
+    pub claude_status_revision: Signal<ClaudeStatusRequestRevision>,
     pub model_context: Signal<ModelContextState>,
     pub web_search: Signal<WebSearchState>,
     pub presence: Signal<PresenceState>,
@@ -192,6 +194,8 @@ pub fn connect_sse(ctx: SseSignals) {
     let current_user_reconnect = ctx.current_user;
     let codex_reconnect = ctx.codex_status;
     let codex_revision_reconnect = ctx.codex_status_revision;
+    let claude_reconnect = ctx.claude_status;
+    let claude_revision_reconnect = ctx.claude_status_revision;
     let on_open = Closure::<dyn FnMut()>::new(move || {
         history_stream.write().set_connected(true);
         let mut c = conn.write();
@@ -204,6 +208,7 @@ pub fn connect_sse(ctx: SseSignals) {
         // disconnected, this authoritative status read closes a mounted
         // Settings view before its next Refresh click.
         refetch_codex_status(codex_reconnect, codex_revision_reconnect);
+        refetch_claude_status(claude_reconnect, claude_revision_reconnect);
         // Dispatcher pause is in-memory-only Saturn-side and can flip during a
         // disconnect; refetch on every (re)connect instead of trusting stale SSE.
         wasm_bindgen_futures::spawn_local(async move {

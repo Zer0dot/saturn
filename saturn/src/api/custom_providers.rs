@@ -174,7 +174,7 @@ pub(super) async fn rebuild_and_swap(state: &AppState) -> Result<(), sqlx::Error
     let custom = db::list_custom_model_overrides(
         &state.pool,
         &state.credential_key,
-        state.config.selfhost.codex_oauth,
+        state.config.selfhost.managed_providers(),
     )
     .await?;
     crate::config::overlay_custom_models(&mut map, custom);
@@ -182,6 +182,21 @@ pub(super) async fn rebuild_and_swap(state: &AppState) -> Result<(), sqlx::Error
         .models_overrides
         .write()
         .unwrap_or_else(|e| e.into_inner());
+    // Executing clients retain their resolved model through tool rounds and
+    // compaction. Keep removed Claude names denied for this process lifetime:
+    // dropping their ownership here would silently spend Anthropic's BYOK key.
+    // A fresh login's live row naturally replaces its tombstone.
+    for (name, previous) in guard.iter() {
+        if previous.claude_oauth && !map.contains_key(name) {
+            map.insert(
+                name.clone(),
+                crate::config::ModelOverride {
+                    deny: true,
+                    ..Default::default()
+                },
+            );
+        }
+    }
     *guard = map;
     Ok(())
 }

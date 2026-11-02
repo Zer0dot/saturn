@@ -296,6 +296,8 @@ pub enum ExecutorError {
     /// Pre-LLM gate: no BYOK key; dispatcher flips the agent to `Errored`.
     #[error("No provider key set for '{adapter}' — set one in /settings/provider-keys")]
     MissingProviderKey { adapter: String },
+    #[error("Claude account sign-in is unavailable — reconnect Claude in Settings → Providers")]
+    ClaudeSubscriptionUnavailable,
     /// Classifier decline (`stop_reason:"refusal"`, HTTP 200, empty content);
     /// terminal — any configured server-side fallback declined too.
     #[error("model '{model}' declined the request (safety refusal)")]
@@ -373,6 +375,7 @@ impl ExecutorContext {
         mut interrupt_rx: watch::Receiver<Option<crate::interrupt::InterruptCause>>,
         accepted: Option<Vec<db::Message>>,
     ) -> Result<(), ExecutorError> {
+        crate::interrupt::register_turn_model(&self.interrupt_map, &agent.id, self.model.as_str());
         let ids = accepted
             .as_ref()
             .map(|messages| messages.iter().map(|m| m.id.clone()).collect::<Vec<_>>());

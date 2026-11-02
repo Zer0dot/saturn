@@ -615,6 +615,14 @@ pub struct SelfhostConfig {
     pub codex_oauth: bool,
 }
 
+impl SelfhostConfig {
+    pub fn managed_providers(&self) -> crate::db::ManagedProviders {
+        crate::db::ManagedProviders {
+            codex: self.codex_oauth,
+        }
+    }
+}
+
 impl std::fmt::Debug for SelfhostConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SelfhostConfig")

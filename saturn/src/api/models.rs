@@ -151,7 +151,11 @@ async fn get_models(State(state): State<AppState>) -> Response {
         builtin_and_discovered_entries(&keys, &discovered, &claimed_names)
     };
 
-    match db::list_custom_models_for_discovery(&state.pool, state.config.selfhost.codex_oauth).await
+    match db::list_custom_models_for_discovery(
+        &state.pool,
+        state.config.selfhost.managed_providers(),
+    )
+    .await
     {
         Ok(rows) => {
             let overrides = state

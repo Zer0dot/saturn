@@ -17,6 +17,7 @@ fn target(action: &ProviderIntent) -> Option<String> {
         AddModel(id) => format!("custom-model:{id}"),
         RemoveModel(id) => format!("model:{id}"),
         CreateCustom | TestCustom => "custom:new".into(),
+        ClaudeStart | ClaudeComplete | ClaudeRefresh | ClaudeLogout => "claude:login".into(),
         CodexStart | CodexComplete | CodexRefresh | CodexLogout => "codex:login".into(),
         Tier(name, _) | ResetTier(name) if project::tier(name).is_some() => format!("tier:{name}"),
         Prefill => "tier:prefill".into(),
@@ -73,6 +74,10 @@ impl Context {
         let Some(ticket) = self.state.write().guards.begin(&target) else {
             return;
         };
+        if target == "claude:login" {
+            self.state.write().claude_epoch = self.claude_revision.peek().invalidation_epoch();
+            self.claude_revision.write().begin();
+        }
         let Some(expected) = self.state.peek().session.clone() else {
             return;
         };
@@ -94,6 +99,11 @@ impl Context {
                     let mut state = state.write();
                     match fresh {
                         Ok(fresh) => {
+                            if target == "claude:login" {
+                                // Retire background reads that began before this exchange completed.
+                                self.claude_revision.write().begin();
+                                *self.claude_status.write() = fresh.claude.clone();
+                            }
                             state.snapshot = Some(fresh);
                             {
                                 state.keys.remove(&target);
@@ -108,12 +118,19 @@ impl Context {
                                 if let Some(key) = target.strip_prefix("context:") {
                                     state.contexts.remove(key);
                                 }
+                                if target == "claude:login" {
+                                    state.claude_code.clear();
+                                }
                                 if target == "codex:login" {
                                     state.redirect.clear();
                                 }
                             }
                             if let Some(url) = outcome.authorization {
-                                state.authorize_url = Some(url);
+                                if target == "claude:login" {
+                                    state.claude_authorize_url = Some(url);
+                                } else {
+                                    state.authorize_url = Some(url);
+                                }
                             }
                             state.guards.finish(&target, ticket, Ok(outcome.note));
                         }
@@ -161,6 +178,11 @@ impl Context {
                     state.selected.clone()
                 } else {
                     Default::default()
+                },
+                claude_code: if matches!(&action, ProviderIntent::ClaudeComplete) {
+                    state.claude_code.clone()
+                } else {
+                    String::new()
                 },
                 redirect: if matches!(&action, ProviderIntent::CodexComplete) {
                     state.redirect.clone()
@@ -323,6 +345,54 @@ impl Context {
                     return Err("Model no longer exists or is sign-in managed.".into());
                 }
                 api::delete_custom_model(&id).await
+            }
+            ClaudeStart => {
+                self.state.write().claude_code.clear();
+                self.state.write().claude_authorize_url = None;
+                let url = api::start_claude_login()
+                    .await
+                    .map_err(|_| "Could not start Claude sign-in. Try again.".to_string())?;
+                if !url.starts_with("https://") {
+                    return Err("Unexpected consent URL; sign-in was not opened.".into());
+                }
+                outcome.authorization = Some(url);
+                Ok(())
+            }
+            ClaudeComplete => {
+                // Consume the code before dispatch and never echo exchange errors.
+                self.state.write().claude_code.clear();
+                self.state.write().claude_authorize_url = None;
+                api::complete_claude_login(&draft.claude_code)
+                    .await
+                    .map_err(|_| {
+                        "Claude sign-in failed or expired. Start again for a new code#state."
+                            .to_string()
+                    })
+            }
+            ClaudeRefresh => {
+                if !fresh
+                    .claude
+                    .as_ref()
+                    .is_some_and(|s| s.connected && !s.needs_relogin)
+                {
+                    return Err("Reconnect Claude before refreshing models.".into());
+                }
+                let result = api::refresh_claude_models().await.map_err(|_| "Claude model refresh failed; saved models retained. Reconnect if sign-in expired.".to_string())?;
+                outcome.note = format!(
+                    "{} Claude models; catalog {}.",
+                    result.count,
+                    if result.changed {
+                        "updated"
+                    } else {
+                        "unchanged"
+                    }
+                );
+                Ok(())
+            }
+            ClaudeLogout => {
+                self.state.write().claude_authorize_url = None;
+                self.state.write().claude_code.clear();
+                api::logout_claude().await
             }
             CodexStart => {
                 let url = api::start_codex_login().await.map_err(|_| "Could not start Codex sign-in. Callback port may be busy; refresh status and retry.".to_string())?;

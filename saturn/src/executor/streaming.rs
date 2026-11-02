@@ -421,7 +421,7 @@ impl ExecutorContext {
             // accumulate across rounds. genai maps this per-provider.
             // Reasoning normalize + trailing-role guard run on the clone too —
             // DB history keeps reasoning and never sees the synthetic turn.
-            let chat_req = ChatRequest::new(with_tail_cache_breakpoint(ensure_trailing_user(
+            let mut chat_req = ChatRequest::new(with_tail_cache_breakpoint(ensure_trailing_user(
                 normalize_replayed_reasoning(
                     messages.clone(),
                     dispatch_provider,
@@ -429,6 +429,7 @@ impl ExecutorContext {
                 ),
             )))
             .with_tools(tools_def.clone());
+            let mut options = self.chat_options(TURN_MAX_OUTPUT_TOKENS);
             let accounting = context::ingress::check_request_accounting(
                 &chat_req.messages,
                 &tools_def,
@@ -447,7 +448,6 @@ impl ExecutorContext {
             // Count real provider rounds, not bounded compaction/recovery
             // attempts. A low tool-round cap must still allow the first answer.
             tool_round += 1;
-            let options = self.chat_options(TURN_MAX_OUTPUT_TOKENS);
 
             let mut interrupted: Option<InterruptCause> = None;
 

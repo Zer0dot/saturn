@@ -51,6 +51,37 @@ pub fn codex_status_after_auth_invalidation(
     })
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClaudeStatusRequestRevision(u64, u64);
+
+impl ClaudeStatusRequestRevision {
+    pub fn invalidate(&mut self) {
+        self.begin();
+        self.1 = self.1.wrapping_add(1);
+    }
+    pub fn invalidation_epoch(self) -> u64 {
+        self.1
+    }
+
+    pub fn begin(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(1);
+        self.0
+    }
+
+    pub fn is_current(self, ticket: u64) -> bool {
+        self.0 == ticket
+    }
+}
+
+pub fn claude_status_after_auth_invalidation(
+    status: Option<super::ClaudeStatus>,
+) -> Option<super::ClaudeStatus> {
+    status.map(|s| super::ClaudeStatus {
+        needs_relogin: true,
+        ..s
+    })
+}
+
 /// Wire events from Saturn; some fields unused today but kept for wire shape.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
@@ -855,5 +886,40 @@ mod skill_mutation_wire_tests {
                 assert_eq!(skill_name, "review-build");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod claude_auth_tests {
+    use super::*;
+    #[test]
+    fn invalidation_retires_old_reads_without_affecting_codex_revision() {
+        let mut codex = CodexStatusRequestRevision::default();
+        let codex_ticket = codex.begin();
+        let mut revision = ClaudeStatusRequestRevision::default();
+        let old = revision.begin();
+        revision.invalidate();
+        assert!(!revision.is_current(old));
+        assert_eq!(revision.invalidation_epoch(), 1);
+        assert!(codex.is_current(codex_ticket));
+        let reconnect = revision.begin();
+        assert!(revision.is_current(reconnect));
+        assert_eq!(revision.invalidation_epoch(), 1);
+    }
+    #[test]
+    fn event_closes_authenticated_controls_without_advertising_absent_route() {
+        assert!(claude_status_after_auth_invalidation(None).is_none());
+        let value = claude_status_after_auth_invalidation(Some(super::super::ClaudeStatus {
+            connected: true,
+            models: vec!["anthropic::claude-test".into()],
+            ..Default::default()
+        }))
+        .unwrap();
+        assert!(value.connected && value.needs_relogin);
+        assert_eq!(value.models.len(), 1);
+        let event: SseEvent = serde_json::from_value(
+            serde_json::json!({"type":"claude_auth_invalidated","reason":"expired"}),
+        )
+        .unwrap();
     }
 }

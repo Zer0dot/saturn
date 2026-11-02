@@ -117,6 +117,9 @@ fn App() -> Element {
     let codex_status = use_context_provider(|| Signal::new(None::<models::CodexStatus>));
     let codex_status_revision =
         use_context_provider(|| Signal::new(models::CodexStatusRequestRevision::default()));
+    let claude_status = use_context_provider(|| Signal::new(None::<models::ClaudeStatus>));
+    let claude_status_revision =
+        use_context_provider(|| Signal::new(models::ClaudeStatusRequestRevision::default()));
     let model_context = use_context_provider(|| Signal::new(ModelContextState::default()));
     let web_search = use_context_provider(|| Signal::new(WebSearchState::default()));
     let presence = use_context_provider(|| Signal::new(PresenceState::default()));
@@ -571,6 +574,8 @@ fn App() -> Element {
             models_registry,
             codex_status,
             codex_status_revision,
+            claude_status,
+            claude_status_revision,
             model_context,
             web_search,
             presence,

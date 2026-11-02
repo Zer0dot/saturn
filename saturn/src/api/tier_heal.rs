@@ -42,7 +42,9 @@ pub async fn heal_broken_tiers(state: &AppState) {
     // agent with no recovery — a keyless row, a reserved name the built-in
     // permanently outranks, and a managed model whose sign-in is off.
     let withheld: std::collections::HashSet<String> =
-        match db::keyed_custom_model_names(&state.pool, state.config.selfhost.codex_oauth).await {
+        match db::keyed_custom_model_names(&state.pool, state.config.selfhost.managed_providers())
+            .await
+        {
             Ok(names) => names
                 .into_iter()
                 .filter(|n| !state.config.genai_name_is_reserved(n))
@@ -181,7 +183,8 @@ async fn candidate_rows(state: &AppState) -> Result<Vec<(String, Option<String>)
         }
     }
     for m in
-        db::list_custom_models_for_discovery(&state.pool, state.config.selfhost.codex_oauth).await?
+        db::list_custom_models_for_discovery(&state.pool, state.config.selfhost.managed_providers())
+            .await?
     {
         // A reserved name loses the override slot to the built-in, so healing
         // onto it would spend that entry's key, not this provider's.

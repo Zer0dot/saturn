@@ -20,6 +20,8 @@ mod host_grants;
 mod integration_runtime;
 mod integrations;
 mod legacy_compat;
+#[cfg(test)]
+mod managed_auth_tests;
 mod messages;
 mod provider_keys;
 mod rtk;

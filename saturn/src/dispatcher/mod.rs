@@ -44,7 +44,8 @@ pub fn halt_message_for_error(err: &crate::executor::ExecutorError) -> Option<St
             "no provider key set for '{}' — visit /settings/provider-keys",
             adapter
         )),
-        err @ crate::executor::ExecutorError::Refusal { .. }
+        err @ crate::executor::ExecutorError::ClaudeSubscriptionUnavailable
+        | err @ crate::executor::ExecutorError::Refusal { .. }
         | err @ crate::executor::ExecutorError::StreamTruncated { .. }
         | err @ crate::executor::ExecutorError::Attachment(_) => Some(err.to_string()),
         // Raised only for failures that repeat identically; idling would

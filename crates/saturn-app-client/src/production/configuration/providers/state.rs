@@ -24,6 +24,7 @@ pub struct Snapshot {
     pub effort: String,
     pub context: ModelContextResponse,
     pub codex: Option<CodexStatus>,
+    pub claude: Option<ClaudeStatus>,
 }
 #[derive(Clone, Default)]
 pub struct ContextDraft {
@@ -76,8 +77,20 @@ pub struct State {
     pub contexts: BTreeMap<String, ContextDraft>,
     pub redirect: String,
     pub authorize_url: Option<String>,
+    pub claude_code: String,
+    pub claude_authorize_url: Option<String>,
+    pub claude_epoch: u64,
 }
 impl State {
+    pub fn invalidate_claude(&mut self) {
+        self.claude_code.clear();
+        self.claude_authorize_url = None;
+        self.guards.targets.remove("claude:login");
+        if let Some(snapshot) = &mut self.snapshot {
+            snapshot.claude =
+                crate::models::claude_status_after_auth_invalidation(snapshot.claude.take());
+        }
+    }
     pub fn reset_session(&mut self, session: Option<SectionSession>) {
         *self = Self {
             session,
@@ -165,6 +178,10 @@ impl State {
         if let Some(provider) = id.strip_prefix("custom-model:") {
             self.model_drafts.remove(provider);
         }
+        if id == "claude:login" {
+            self.claude_code.clear();
+            self.claude_authorize_url = None;
+        }
         if let Some(key) = id.strip_prefix("context:") {
             self.contexts.remove(key);
         }
@@ -186,6 +203,8 @@ pub fn label(id: &str) -> String {
         "Custom model".into()
     } else if id.starts_with("tier:") {
         "Tier model setting".into()
+    } else if id.starts_with("claude:") {
+        "Claude sign-in".into()
     } else if id.starts_with("codex:") {
         "Codex sign-in".into()
     } else {
@@ -298,5 +317,46 @@ mod tests {
         assert!(!format!("{:?}", state.targets()).contains("synthetic-secret"));
         assert!(state.discard("provider:openai"));
         assert!(state.keys.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod claude_tests {
+    use super::*;
+    #[test]
+    fn invalidation_clears_paste_and_consent_and_retires_stale_completion() {
+        let mut state = State {
+            claude_code: "secret#state".into(),
+            claude_authorize_url: Some("https://consent.example".into()),
+            snapshot: Some(Snapshot {
+                claude: Some(ClaudeStatus {
+                    connected: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let ticket = state.guards.begin("claude:login").unwrap();
+        state.invalidate_claude();
+        assert!(state.claude_code.is_empty());
+        assert!(state.claude_authorize_url.is_none());
+        assert!(!state.guards.current("claude:login", ticket));
+        assert!(state.snapshot.unwrap().claude.unwrap().needs_relogin);
+    }
+    #[test]
+    fn unmount_and_discard_clear_secret_paste_without_touching_codex() {
+        let mut state = State {
+            claude_code: "secret#state".into(),
+            redirect: "codex redirect".into(),
+            ..Default::default()
+        };
+        state.guards.edit("claude:login", true);
+        assert!(state.discard("claude:login"));
+        assert!(state.claude_code.is_empty());
+        assert_eq!(state.redirect, "codex redirect");
+        state.claude_code = "other#secret".into();
+        state.reset_session(None);
+        assert!(state.claude_code.is_empty());
     }
 }

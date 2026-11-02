@@ -26,6 +26,12 @@ pub fn check_provider_key_required(
     models_overrides: &crate::config::ModelOverridesMap,
 ) -> Option<ExecutorError> {
     use genai::adapter::AdapterKind;
+    if models_overrides
+        .get(model)
+        .is_some_and(|entry| entry.claude_oauth && (entry.deny || entry.resolved_key.is_none()))
+    {
+        return Some(ExecutorError::ClaudeSubscriptionUnavailable);
+    }
     let adapter = AdapterKind::from_model(model).ok()?;
     let provider = crate::config::resolve_missing_byok_provider(
         models_overrides,

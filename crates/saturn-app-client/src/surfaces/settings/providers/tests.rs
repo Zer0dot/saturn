@@ -55,3 +55,37 @@ fn pending_context_retains_controlled_sibling_fields_and_disables_mutations() {
     assert!(html.contains("aria-busy=\"true\""));
     assert!(html.contains("Working…"));
 }
+
+#[test]
+fn claude_absent_route_is_hidden_and_expired_account_is_honestly_labelled() {
+    let absent = render(
+        || rsx! { ModelsProvidersView { data: ModelsProvidersData { loaded: true, chosen: "claude".into(), ..Default::default() }, on_intent: |_| {} } },
+    );
+    assert!(!absent.contains("Claude"));
+    assert!(!absent.contains("Connect / reconnect Claude"));
+    let expired = render(
+        || rsx! { ModelsProvidersView { data: ModelsProvidersData { loaded: true, chosen: "claude".into(), claude: ClaudeView { available: true, connected: true, needs_relogin: true, pending_login: true, ..Default::default() }, ..Default::default() }, on_intent: |_| {} } },
+    );
+    for copy in [
+        "Claude",
+        "No API-key fallback",
+        "Authorization code#state",
+        "not paste a callback URL",
+        "Sign-in expired; reconnect required.",
+    ] {
+        assert!(expired.contains(copy), "missing {copy}");
+    }
+    assert!(expired.contains("type=\"password\""));
+    let refresh = expired
+        .split("Refresh Claude models")
+        .next()
+        .unwrap()
+        .rsplit("<button")
+        .next()
+        .unwrap();
+    assert!(
+        refresh.contains("disabled"),
+        "expired account must not refresh: {refresh}"
+    );
+    assert!(!expired.contains("localhost:"));
+}

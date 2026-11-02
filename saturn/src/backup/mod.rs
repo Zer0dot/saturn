@@ -276,12 +276,11 @@ async fn scrub_plaintext_secrets(snapshot: &Path) -> Result<(), BackupError> {
         sqlx::query("DELETE FROM github_app").execute(&conn).await?;
         // Encrypted PAT = the token owner's account access — drop likewise.
         sqlx::query("DELETE FROM github_pat").execute(&conn).await?;
-        // Codex OAuth: the refresh token is the ChatGPT account, and the
-        // access token rides the managed provider row's key. Both are tied to
-        // this instance's credential key — drop the pair, re-login is a click.
-        // Unpin first: a surviving `<wire>::<model>` pin whose row is gone
-        // resolves to the adapter's BYOK slot and bills the restorer's own key.
+        // OAuth snapshots must not retain account credentials or orphaned pins.
         sqlx::query("DELETE FROM codex_auth").execute(&conn).await?;
+        sqlx::query("DELETE FROM claude_auth")
+            .execute(&conn)
+            .await?;
         let orphaned: Vec<String> = sqlx::query_scalar(
             "SELECT p.wire_protocol || '::' || m.model_id FROM custom_models m \
              JOIN custom_providers p ON m.provider_id = p.id WHERE p.managed_by IS NOT NULL",
@@ -552,6 +551,26 @@ mod tests {
         )
         .await
         .unwrap();
+        crate::db::save_managed_provider_login(
+            &pool,
+            &key,
+            "claude",
+            "Claude",
+            crate::claude_oauth::BASE_URL,
+            "anthropic",
+            "claude-access",
+            Some(&["claude-opus-4-8".into()]),
+            true,
+            crate::db::CodexRefresh {
+                token: "claude-refresh",
+                account_id: None,
+                plan: None,
+                expires_at: 0,
+                expect_generation: None,
+            },
+        )
+        .await
+        .unwrap();
         crate::db::insert_custom_provider(
             &pool,
             &key,
@@ -640,6 +659,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(codex, 0, "codex refresh token must be scrubbed");
+        let claude: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM claude_auth")
+            .fetch_one(&snap)
+            .await
+            .unwrap();
+        assert_eq!(claude, 0, "Claude refresh token must be scrubbed");
         let managed: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM custom_providers WHERE managed_by IS NOT NULL",
         )

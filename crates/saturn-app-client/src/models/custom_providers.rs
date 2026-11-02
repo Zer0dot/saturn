@@ -70,3 +70,19 @@ pub struct CodexStatus {
     #[serde(default)]
     pub models: Vec<String>,
 }
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct ClaudeStatus {
+    pub connected: bool,
+    #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub plan: Option<String>,
+    #[serde(default)]
+    pub needs_relogin: bool,
+    /// A login is parked on the runtime; the paste box stays offered.
+    #[serde(default)]
+    pub pending_login: bool,
+    #[serde(default)]
+    pub models: Vec<String>,
+}

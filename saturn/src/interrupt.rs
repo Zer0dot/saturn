@@ -20,6 +20,7 @@ pub struct InterruptEntry {
     sender: watch::Sender<Option<InterruptCause>>,
     finalization: Arc<Mutex<()>>,
     compactions: Arc<AtomicUsize>,
+    resolved_model: Option<String>,
 }
 
 impl From<watch::Sender<Option<InterruptCause>>> for InterruptEntry {
@@ -28,6 +29,7 @@ impl From<watch::Sender<Option<InterruptCause>>> for InterruptEntry {
             sender,
             finalization: Arc::new(Mutex::new(())),
             compactions: Arc::new(AtomicUsize::new(0)),
+            resolved_model: None,
         }
     }
 }
@@ -56,6 +58,33 @@ pub(crate) fn remove_turn_channel(
         .is_some_and(|entry| entry.sender.same_channel(sender))
     {
         entries.remove(agent_id);
+    }
+}
+
+/// Bind the actual dispatch snapshot, not the mutable default tier or DB alias.
+pub fn register_turn_model(map: &InterruptMap, agent_id: &str, model: &str) {
+    if let Some(entry) = map.lock().unwrap().get_mut(agent_id) {
+        entry.resolved_model = Some(model.to_string());
+    }
+}
+
+/// Signal matching active snapshots atomically with their turn controls.
+/// A late turn must pass the provider gate after registration; logout revokes
+/// ownership before calling this, so it cannot miss a newly starting request.
+pub fn signal_models(
+    map: &InterruptMap,
+    models: &std::collections::HashSet<String>,
+    cause: InterruptCause,
+) {
+    let entries = map.lock().unwrap();
+    for (agent_id, entry) in entries.iter() {
+        if entry
+            .resolved_model
+            .as_ref()
+            .is_some_and(|model| models.contains(model))
+        {
+            signal_entry(agent_id, entry, cause);
+        }
     }
 }
 
@@ -184,20 +213,24 @@ impl InterruptCause {
 pub fn signal(map: &InterruptMap, agent_id: &str, cause: InterruptCause) {
     let map = map.lock().unwrap();
     if let Some(entry) = map.get(agent_id) {
-        let _ = entry.sender.send_if_modified(|current| {
-            // Don't downgrade a terminal cause to a resumable one.
-            if current.is_some_and(|c| c.is_terminal()) && !cause.is_terminal() {
-                return false;
-            }
-            // No-op if unchanged; watch::send only notifies on actual modification.
-            if *current == Some(cause) {
-                return false;
-            }
-            *current = Some(cause);
-            true
-        });
-        tracing::info!(agent_id = %agent_id, cause = ?cause, "Signaled interrupt");
+        signal_entry(agent_id, entry, cause);
     }
+}
+
+fn signal_entry(agent_id: &str, entry: &InterruptEntry, cause: InterruptCause) {
+    let _ = entry.sender.send_if_modified(|current| {
+        // Don't downgrade a terminal cause to a resumable one.
+        if current.is_some_and(|c| c.is_terminal()) && !cause.is_terminal() {
+            return false;
+        }
+        // No-op if unchanged; watch::send only notifies on actual modification.
+        if *current == Some(cause) {
+            return false;
+        }
+        *current = Some(cause);
+        true
+    });
+    tracing::info!(agent_id = %agent_id, cause = ?cause, "Signaled interrupt");
 }
 
 #[cfg(test)]

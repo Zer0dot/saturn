@@ -247,6 +247,45 @@ pub(super) fn handle_codex_auth_invalidated(ctx: SseSignals) {
     refetch_codex_status(codex_status, codex_status_revision);
 }
 
+pub(super) fn refetch_claude_status(
+    mut claude_status: Signal<Option<ClaudeStatus>>,
+    mut revision: Signal<ClaudeStatusRequestRevision>,
+) {
+    let ticket = revision.write().begin();
+    wasm_bindgen_futures::spawn_local(async move {
+        if let Ok(status) = crate::net::api::fetch_claude_status().await {
+            let current = revision
+                .try_read()
+                .map(|r| r.is_current(ticket))
+                .unwrap_or(false);
+            if current {
+                let _ = claude_status.try_write().map(|mut w| *w = status);
+            }
+        }
+    });
+}
+
+pub(super) fn handle_claude_auth_invalidated(ctx: SseSignals) {
+    let SseSignals {
+        mut claude_status,
+        mut claude_status_revision,
+        mut toasts,
+        ..
+    } = ctx;
+    // Invalidate every request started before this event before failing
+    // closed, then start one sequenced authoritative reconciliation.
+    claude_status_revision.write().invalidate();
+    let current = claude_status.try_read().map(|s| s.clone()).unwrap_or(None);
+    let closed = crate::models::claude_status_after_auth_invalidation(current);
+    if closed.is_some() {
+        let _ = claude_status.try_write().map(|mut w| *w = closed);
+        toasts.write().push(
+            ToastKind::Info,
+        );
+    }
+    refetch_claude_status(claude_status, claude_status_revision);
+}
+
 /// `models.updated` fires when the server-computed `dispatchable` set may have
 /// shifted; the payload's `provider` is only a hint, so re-fetch the whole list.
 /// A discovery refresh also reseeds the model-context `discovered` map without

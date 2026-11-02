@@ -72,6 +72,20 @@ pub fn ProvidersAndModelsSection() -> Element {
     let codex_waiting = use_signal(|| false);
     // Pasted `localhost:1455` address, for a browser that isn't on the host.
     let mut codex_redirect = use_signal(String::new);
+    let claude_revision = use_context::<Signal<crate::models::ClaudeStatusRequestRevision>>();
+    let claude_busy = use_signal(|| false);
+    let mut claude_url = use_signal(|| None::<String>);
+    let mut claude_code = use_signal(String::new);
+    let mut observed_claude_epoch = use_signal(|| claude_revision.read().invalidation_epoch());
+    use_effect(move || {
+        let epoch = claude_revision.read().invalidation_epoch();
+        if epoch != observed_claude_epoch() {
+            observed_claude_epoch.set(epoch);
+            claude_code.set(String::new());
+            claude_url.set(None);
+        }
+    });
+    let claude_pending = claude.read().as_ref().is_some_and(|s| s.pending_login);
     let codex_pending = codex.read().as_ref().is_some_and(|s| s.pending_login);
 
     let summary = provider_keys.read().summary.clone();
@@ -205,6 +219,11 @@ pub fn ProvidersAndModelsSection() -> Element {
                         codex_status: codex,
                         codex_status_revision,
                         codex_waiting,
+                        claude_status: claude,
+                        claude_revision,
+                        claude_busy,
+                        claude_url,
+                        claude_code,
                         reload,
                     }
                 }
@@ -237,6 +256,16 @@ pub fn ProvidersAndModelsSection() -> Element {
                     }
                 }
             }
+            if claude_url.read().is_some() || claude_pending {
+                div { class: "flex flex-col gap-1.5 rounded border border-gray-700 p-2",
+                    strong { class: "text-xs text-cream", "Claude" }
+                    if let Some(url) = claude_url.read().clone() {
+                        a { class: "text-xs text-gold", href: "{url}", target: "_blank", rel: "noopener noreferrer", "Open Claude authorization" }
+                    }
+                    p { class: "text-[11px] text-mute", "Copy the displayed code#state after authorization. Paste the code, not a callback URL." }
+                    input { r#type: "password", autocomplete: "off", placeholder: "code#state", value: "{claude_code}", disabled: claude_busy(), oninput: move |event| claude_code.set(event.value()) }
+                }
+            }
             if show_catalog() {
                 ProviderCatalogDialog {
                     configured: PROVIDERS
@@ -248,11 +277,11 @@ pub fn ProvidersAndModelsSection() -> Element {
                         .iter()
                         .map(|c| c.display_name.clone())
                         .collect::<Vec<_>>(),
-                    oauth: codex
-                        .read()
-                        .as_ref()
-                        .map(|s| vec![("Codex", codex_catalog_configured(s))])
-                        .unwrap_or_default(),
+                    oauth: {
+                        let mut offers = codex.read().as_ref().map(|s| vec![("Codex", codex_catalog_configured(s))]).unwrap_or_default();
+                        if let Some(status) = claude.read().as_ref() { offers.push(("Claude", status.connected && !status.needs_relogin)); }
+                        offers
+                    },
                     on_close: move |_| show_catalog.set(false),
                     on_pick_builtin: move |id: &'static str| {
                         show_catalog.set(false);
@@ -262,8 +291,11 @@ pub fn ProvidersAndModelsSection() -> Element {
                         show_catalog.set(false);
                         add_prefill.set(Some((name, url)));
                     },
-                    on_pick_oauth: move |_| {
+                    on_pick_oauth: move |label: String| {
                         show_catalog.set(false);
+                        if label == "Claude" {
+                            return;
+                        }
                         super::codex_sign_in::start_sign_in(
                             codex,
                             codex_status_revision,
@@ -423,8 +455,12 @@ fn codex_catalog_configured(status: &crate::models::CodexStatus) -> bool {
 fn use_codex_refresh_progress_guard(
     codex_status: Signal<Option<crate::models::CodexStatus>>,
     mut refreshing_models: Signal<bool>,
+    enabled: bool,
 ) {
     use_effect(move || {
+        if !enabled {
+            return;
+        }
         let authenticated = codex_status
             .read()
             .as_ref()
@@ -448,6 +484,11 @@ fn CustomProviderRow(
     codex_status: Signal<Option<crate::models::CodexStatus>>,
     codex_status_revision: Signal<crate::models::CodexStatusRequestRevision>,
     codex_waiting: Signal<bool>,
+    claude_status: Signal<Option<crate::models::ClaudeStatus>>,
+    claude_revision: Signal<crate::models::ClaudeStatusRequestRevision>,
+    claude_busy: Signal<bool>,
+    claude_url: Signal<Option<String>>,
+    claude_code: Signal<String>,
     mut reload: Signal<u32>,
 ) -> Element {
     let mut open = use_signal(|| false);
@@ -468,9 +509,30 @@ fn CustomProviderRow(
     // is mounted (even while its own request is in flight). Retire stale
     // progress as soon as the shared status closes authenticated actions; the
     // request completion still uses try_write, so an unmounted row is safe.
-    use_codex_refresh_progress_guard(codex_status, refreshing_models);
+    use_codex_refresh_progress_guard(
+        codex_status,
+        refreshing_models,
+        provider.managed_by.as_deref() == Some("codex"),
+    );
     let mut toasts = use_context::<Signal<ToastState>>();
     let managed = provider.managed_by.is_some();
+    let managed_claude = provider.managed_by.as_deref() == Some("claude");
+    let (claude_connected, claude_relogin) = claude_status
+        .read()
+        .as_ref()
+        .map(|s| (s.connected && !s.needs_relogin, s.needs_relogin))
+        .unwrap_or_default();
+    use_effect(move || {
+        if !claude_status
+            .read()
+            .as_ref()
+            .is_some_and(|s| s.connected && !s.needs_relogin)
+            && managed_claude
+        {
+            let mut refreshing_models = refreshing_models;
+            refreshing_models.set(false);
+        }
+    });
     let expanded = open() || force_open;
     let chevron = if expanded { "\u{25be}" } else { "\u{25b8}" };
     let chevron_class = if force_open {
@@ -603,7 +665,13 @@ fn CustomProviderRow(
                         // An OAuth-owned row has no key to paste and no models
                         // to curate; the sign-in owns both, so Disconnect is
                         // the only action — the others answer 409 anyway.
-                        if managed {
+                        if managed_claude {
+                            div { class: "flex flex-col gap-1 border-t border-gray-800 pt-1.5",
+                                if claude_connected {
+                                } else if claude_relogin {
+                                }
+                            }
+                        } else if managed {
                             div {
                                 class: "flex justify-end gap-1 border-t border-gray-800 pt-1.5",
                                 if codex_connected {
@@ -880,7 +948,7 @@ fn ProviderCatalogDialog(
     on_close: EventHandler<()>,
     on_pick_builtin: EventHandler<&'static str>,
     on_pick_custom: EventHandler<(String, String)>,
-    on_pick_oauth: EventHandler<()>,
+    on_pick_oauth: EventHandler<String>,
 ) -> Element {
     use crate::components::shell::ModalBackdrop;
 
@@ -941,13 +1009,14 @@ fn ProviderCatalogDialog(
                                 disabled: entry.configured,
                                 onclick: {
                                     let action = entry.action.clone();
+                                    let label = entry.label;
                                     move |_| match &action {
                                         CatalogAction::Builtin { id } => on_pick_builtin.call(id),
                                         CatalogAction::Preset { name, base_url } => {
                                             on_pick_custom.call((name.to_string(), base_url.to_string()))
                                         }
                                         CatalogAction::Custom => on_pick_custom.call((String::new(), String::new())),
-                                        CatalogAction::OAuth => on_pick_oauth.call(()),
+                                        CatalogAction::OAuth => on_pick_oauth.call(label.to_string()),
                                     }
                                 },
                                 span { class: "text-xs text-cream truncate", "{entry.label}" }
@@ -1224,7 +1293,7 @@ mod tests {
         let running = use_signal(|| true);
         CODEX_STATUS_STASH.with(|s| *s.borrow_mut() = Some(status));
         CODEX_RUNNING_STASH.with(|s| *s.borrow_mut() = Some(running));
-        use_codex_refresh_progress_guard(status, running);
+        use_codex_refresh_progress_guard(status, running, true);
         rsx! { div { "guard" } }
     }
 

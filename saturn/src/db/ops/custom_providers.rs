@@ -3,7 +3,7 @@ use crate::db::models::*;
 use sqlx::{SqliteConnection, SqlitePool};
 use tracing::warn;
 
-use super::{new_id, now};
+use super::{codex_auth::ManagedAuth, new_id, now};
 
 // User-registered OpenAI-compatible providers; key encrypted like credentials.
 // Models fold into the live override map at startup and on every mutation.
@@ -226,19 +226,43 @@ pub async fn list_custom_models(
     .await
 }
 
+/// Enabled managed sign-ins; unknown owners are always withheld.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ManagedProviders {
+    pub codex: bool,
+    pub claude: bool,
+}
+
+impl ManagedProviders {
+    pub fn enabled(&self, owner: &str) -> bool {
+        match owner {
+            "codex" => self.codex,
+            "claude" => self.claude,
+            _ => false,
+        }
+    }
+}
+
+impl From<bool> for ManagedProviders {
+    fn from(enabled: bool) -> Self {
+        Self {
+            codex: enabled,
+            claude: enabled,
+        }
+    }
+}
+
 /// Loads `(genai_name, ModelOverride)` pairs for the override map;
 /// `genai_name` = `<wire_protocol>::<model_id>` pins the genai adapter. Bad
 /// rows without a usable key retain denied ownership.
 ///
-/// `include_managed = false` withholds OAuth-owned rows: with their sign-in
-/// disabled nothing refreshes the token, so it dies within the hour and every
-/// turn 401s. They are emitted `deny`-flagged rather than omitted — an absent
-/// name falls through to the adapter's BYOK slot and bills the wrong account.
+/// Disabled managed owners retain denied ownership, never BYOK fallback.
 pub async fn list_custom_model_overrides(
     pool: &SqlitePool,
     credential_key: &CredentialKey,
-    include_managed: bool,
+    include_managed: impl Into<ManagedProviders>,
 ) -> Result<Vec<(String, crate::config::ModelOverride)>, sqlx::Error> {
+    let include_managed = include_managed.into();
     // Deterministic order so a `<wire>::<model>` claimed by two providers
     // resolves to the same one every rebuild — `overlay_custom_models` keeps
     // the first, and a flip-flopping winner silently changes which account
@@ -257,7 +281,10 @@ pub async fn list_custom_model_overrides(
 
     let mut out = Vec::with_capacity(rows.len());
     for (wire_protocol, base_url, encrypted_key, model_id, managed_by) in rows {
-        if managed_by.is_some() && !include_managed {
+        if managed_by
+            .as_deref()
+            .is_some_and(|owner| !include_managed.enabled(owner))
+        {
             out.push((
                 format!("{}::{}", wire_protocol, model_id),
                 crate::config::ModelOverride {
@@ -334,20 +361,20 @@ pub struct CustomModelDiscovery {
 /// or the catalog advertises a model dispatch withholds.
 pub async fn list_custom_models_for_discovery(
     pool: &SqlitePool,
-    include_managed: bool,
+    include_managed: impl Into<ManagedProviders>,
 ) -> Result<Vec<CustomModelDiscovery>, sqlx::Error> {
-    let filter = if include_managed {
-        ""
-    } else {
-        "WHERE p.managed_by IS NULL "
-    };
-    let sql = format!(
+    let include_managed = include_managed.into();
+    let rows: Vec<(String, String, bool, String, String, String, Option<String>)> = sqlx::query_as(
         "SELECT p.id, p.display_name, (p.encrypted_key IS NOT NULL), p.wire_protocol, m.model_id, m.display_label, m.tier_hint \
-         FROM custom_models m JOIN custom_providers p ON m.provider_id = p.id {filter}\
-         ORDER BY p.created_at, p.rowid, m.created_at, m.rowid"
-    );
-    let rows: Vec<(String, String, bool, String, String, String, Option<String>)> =
-        sqlx::query_as(&sql).fetch_all(pool).await?;
+         FROM custom_models m JOIN custom_providers p ON m.provider_id = p.id \
+         WHERE p.managed_by IS NULL OR (p.managed_by = 'codex' AND ?) \
+           OR (p.managed_by = 'claude' AND ?) \
+         ORDER BY p.created_at, p.rowid, m.created_at, m.rowid",
+    )
+    .bind(include_managed.codex)
+    .bind(include_managed.claude)
+    .fetch_all(pool)
+    .await?;
     Ok(rows
         .into_iter()
         .map(
@@ -408,7 +435,7 @@ pub enum SaveLoginError {
 }
 
 /// Upsert the single provider row owned by `managed_by` together with the
-/// paired `codex_auth` refresh credential, in one transaction. Returns the
+/// paired refresh credential, in one transaction. Returns the
 /// provider id.
 ///
 /// `models = Some(list)` replaces the catalog wholesale, so a slug the account
@@ -430,6 +457,7 @@ pub async fn save_managed_provider_login(
     create_if_missing: bool,
     refresh: CodexRefresh<'_>,
 ) -> Result<Option<String>, SaveLoginError> {
+    let auth_table = ManagedAuth::for_owner(managed_by)?.table();
     let encrypted = encrypt(credential_key, api_key);
     let encrypted_refresh = encrypt(credential_key, refresh.token);
     // IMMEDIATE, not deferred: this reads the generation and then writes it.
@@ -450,7 +478,7 @@ pub async fn save_managed_provider_login(
     // Gated on the caller's intent, never on `models`: a refresh carries a
     // catalog too whenever the fetch succeeded.
     if existing.is_none() && !create_if_missing {
-        sqlx::query("DELETE FROM codex_auth")
+        sqlx::query(&format!("DELETE FROM {auth_table}"))
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
@@ -462,11 +490,11 @@ pub async fn save_managed_provider_login(
     // write rather than overwrite the account the user is now signed in as.
     if let Some(expected) = refresh.expect_generation {
         let current: Option<String> =
-            sqlx::query_scalar("SELECT generation FROM codex_auth WHERE id = 1")
+            sqlx::query_scalar(&format!("SELECT generation FROM {auth_table} WHERE id = 1"))
                 .fetch_optional(&mut *tx)
                 .await?;
         if current.as_deref() != Some(expected) {
-            tracing::warn!("codex refresh superseded by a newer sign-in; discarding it");
+            tracing::warn!("managed provider refresh superseded by a newer sign-in; discarding it");
             return Ok(None);
         }
     }
@@ -575,15 +603,15 @@ pub async fn save_managed_provider_login(
 
     // COALESCE, not overwrite: a refresh response carries no id_token, and a
     // NULL there would blank the plan the UI shows.
-    sqlx::query(
-        "INSERT INTO codex_auth (id, encrypted_refresh, account_id, plan, expires_at, refresh_failed, generation, updated_at) \
+    sqlx::query(&format!(
+        "INSERT INTO {auth_table} (id, encrypted_refresh, account_id, plan, expires_at, refresh_failed, generation, updated_at) \
          VALUES (1, ?, ?, ?, ?, 0, ?, ?) \
          ON CONFLICT(id) DO UPDATE SET encrypted_refresh = excluded.encrypted_refresh, \
-           account_id = COALESCE(excluded.account_id, codex_auth.account_id), \
-           plan = COALESCE(excluded.plan, codex_auth.plan), \
+           account_id = COALESCE(excluded.account_id, {auth_table}.account_id), \
+           plan = COALESCE(excluded.plan, {auth_table}.plan), \
            expires_at = excluded.expires_at, refresh_failed = 0, \
            generation = excluded.generation, updated_at = excluded.updated_at",
-    )
+    ))
     .bind(encrypted_refresh)
     .bind(refresh.account_id)
     .bind(refresh.plan)
@@ -597,7 +625,7 @@ pub async fn save_managed_provider_login(
     Ok(Some(id))
 }
 
-/// The refresh half of a Codex login, saved atomically with the provider row.
+/// A managed refresh credential, saved atomically with its provider row.
 pub struct CodexRefresh<'a> {
     pub token: &'a str,
     pub account_id: Option<&'a str>,
@@ -777,17 +805,19 @@ pub async fn all_custom_model_names(pool: &SqlitePool) -> Result<Vec<String>, sq
 /// every agent whose tier resolves to one.
 pub async fn keyed_custom_model_names(
     pool: &SqlitePool,
-    include_managed: bool,
+    include_managed: impl Into<ManagedProviders>,
 ) -> Result<Vec<String>, sqlx::Error> {
-    let sql = if include_managed {
-        "SELECT p.wire_protocol || '::' || m.model_id FROM custom_models m \
-         JOIN custom_providers p ON m.provider_id = p.id WHERE p.encrypted_key IS NOT NULL"
-    } else {
+    let include_managed = include_managed.into();
+    sqlx::query_scalar(
         "SELECT p.wire_protocol || '::' || m.model_id FROM custom_models m \
          JOIN custom_providers p ON m.provider_id = p.id \
-         WHERE p.encrypted_key IS NOT NULL AND p.managed_by IS NULL"
-    };
-    sqlx::query_scalar(sql).fetch_all(pool).await
+         WHERE p.encrypted_key IS NOT NULL AND (p.managed_by IS NULL \
+           OR (p.managed_by = 'codex' AND ?) OR (p.managed_by = 'claude' AND ?))",
+    )
+    .bind(include_managed.codex)
+    .bind(include_managed.claude)
+    .fetch_all(pool)
+    .await
 }
 
 /// Every distinct non-null model pin across agents (both slots).
@@ -840,7 +870,7 @@ async fn unpin_provider_models(
     unpin_models(&mut *tx, &names).await
 }
 
-/// Delete one provider by id, taking the Codex credential with it when the
+/// Delete one provider by id, taking its refresh credential with it when the
 /// row is managed. One transaction: a surviving credential half would keep
 /// being refreshed against a row that no longer exists.
 pub async fn delete_provider_with_credential(
@@ -854,8 +884,9 @@ pub async fn delete_provider_with_credential(
             .bind(id)
             .fetch_optional(&mut *tx)
             .await?;
-    if managed.flatten().is_some() {
-        sqlx::query("DELETE FROM codex_auth")
+    if let Some(owner) = managed.flatten() {
+        let auth_table = ManagedAuth::for_owner(&owner)?.table();
+        sqlx::query(&format!("DELETE FROM {auth_table}"))
             .execute(&mut *tx)
             .await?;
     }
@@ -868,10 +899,11 @@ pub async fn delete_provider_with_credential(
     Ok(result.rows_affected() > 0)
 }
 
-/// Drop both halves of a Codex login in one transaction — the provider row
+/// Drop both halves of a managed login in one transaction — the provider row
 /// (models cascade) and the stored refresh credential. A half-applied logout
 /// would leave a never-refreshed provider dispatching.
 pub async fn delete_codex_login(pool: &SqlitePool, managed_by: &str) -> Result<(), sqlx::Error> {
+    let auth_table = ManagedAuth::for_owner(managed_by)?.table();
     // IMMEDIATE: reads then writes — see save_managed_provider_login.
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let ids: Vec<String> =
@@ -886,7 +918,7 @@ pub async fn delete_codex_login(pool: &SqlitePool, managed_by: &str) -> Result<(
         .bind(managed_by)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("DELETE FROM codex_auth")
+    sqlx::query(&format!("DELETE FROM {auth_table}"))
         .execute(&mut *tx)
         .await?;
     tx.commit().await

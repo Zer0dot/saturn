@@ -112,6 +112,19 @@ pub fn project(state: &State) -> ModelsProvidersData {
             status: state.status("codex:login"),
         };
     }
+    if let Some(claude) = &snapshot.claude {
+        data.claude = ClaudeView {
+            available: true,
+            connected: claude.connected,
+            pending_login: claude.pending_login,
+            needs_relogin: claude.needs_relogin,
+            plan: claude.plan.clone(),
+            models: claude.models.len(),
+            code: state.claude_code.clone(),
+            authorize_url: state.claude_authorize_url.clone(),
+            status: state.status("claude:login"),
+        };
+    }
     data.models = snapshot
         .models
         .iter()
