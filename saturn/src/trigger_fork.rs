@@ -299,3 +299,78 @@ async fn setup_fork(
 
     Ok((callback, msg))
 }
+
+/// Publish a newly committed side-Ask round. Replayed admission has no new
+/// events, work, or callback delivery. The target remains the original agent
+/// even though every round uses a different invisible execution identity.
+pub(crate) fn emit_question_round(
+    events: &broadcast::Sender<SystemEvent>,
+    round: &db::CreatedAskRound,
+    target_id: &str,
+    asker: &MessageSender,
+    question: &str,
+    options: &[String],
+) {
+    let Some(message) = &round.message else {
+        return;
+    };
+    events::emit(
+        events,
+        SystemEvent::AgentSpawned {
+            id: round.fork.id.clone(),
+            parent_id: round.fork.parent_id.clone(),
+            title: round.fork.title.clone(),
+            role: round.fork.role.clone(),
+            ephemeral_parent_id: round.fork.ephemeral_parent_id.clone(),
+            avatar_path: None,
+        },
+    );
+    events::emit(
+        events,
+        SystemEvent::CallbackCreated {
+            id: round.callback.id.clone(),
+            from: match asker {
+                MessageSender::User(id) => format!("user:{id}"),
+                MessageSender::Agent(id) => id.clone(),
+                MessageSender::System => "system".into(),
+            },
+            to: round.fork.id.clone(),
+        },
+    );
+    events::emit(
+        events,
+        SystemEvent::MessageSent {
+            id: message.id.clone(),
+            sender: message.sender.clone(),
+            to: message.to_agent.clone(),
+            workstream: message.workstream.clone(),
+            msg_type: message.msg_type.as_str().into(),
+            urgency: message.urgency.as_str().into(),
+            payload: message.payload.clone(),
+            created_at: message.created_at,
+            attachments: Vec::new(),
+        },
+    );
+    let event = match asker {
+        MessageSender::User(id) => SystemEvent::UserAskAgent {
+            user_id: id.clone(),
+            target_id: target_id.into(),
+            fork_id: round.fork.id.clone(),
+            callback_id: round.callback.id.clone(),
+            question: question.into(),
+            options: options.to_vec(),
+            exchange_id: Some(round.exchange_id.clone()),
+        },
+        MessageSender::Agent(id) => SystemEvent::AgentAskAgent {
+            asker_id: id.clone(),
+            target_id: target_id.into(),
+            fork_id: round.fork.id.clone(),
+            callback_id: round.callback.id.clone(),
+            question: question.into(),
+            options: options.to_vec(),
+            exchange_id: Some(round.exchange_id.clone()),
+        },
+        MessageSender::System => return,
+    };
+    events::emit(events, event);
+}

@@ -788,7 +788,7 @@ Current dispatcher pause state. Visualizer uses this to render a "paused" banner
 
 ### POST /agents/{id}/ask
 
-Forks the target agent into a one-turn ephemeral responder that inherits the target's history, answers the user's question with its turn output, then auto-terminates. The target's permanent history is **not** touched. Multiple parallel asks against the same target run as concurrent forks.
+Starts a durable side exchange using a hidden one-turn execution fork. Its frozen context includes the target's active input, public streamed text and observed tool results through snapshot capture; private reasoning and provider replay state are excluded. Unobserved tool results are explicitly marked unknown, never replayed. An unfinished trailing tool round becomes a labeled public transcript rather than a continuation of private thinking. Ask does not interrupt the target or change its history, inbox or status. Parallel asks are independent exchanges.
 
 **Request:**
 ```json
@@ -807,11 +807,12 @@ Forks the target agent into a one-turn ephemeral responder that inherits the tar
 ```json
 {
   "fork_id": "uuid",
-  "callback_id": "uuid"
+  "callback_id": "uuid",
+  "exchange_id": "initial-callback-uuid"
 }
 ```
 
-**Status:** 202 (Accepted), 400 (`target_terminated` / `target_is_ephemeral_fork` / `setup_failed`), 401 (`unauthorized`), 404 (`target_not_found`), 500
+**Status:** 202, 400 (`invalid_question` / `target_terminated` / `target_is_ephemeral_fork`), 401 (`unauthorized`), 404 (`target_not_found`), 409 (`target_unavailable`), 500
 
 **Behavior:** creates an auto-terminating fork with a fork-specific history marker; a callback with
 `asker = {kind: "user", id: current_user.id}` and `to_agent = fork.id`, pinned as its spawn callback;
@@ -820,18 +821,75 @@ and a user-sent `CallbackRequest`. It emits `agent.spawned`,
 output—not a tool call—resolves the ask, streams under the fork ID, persists in `response_payload`, and
 emits `user.callback_fulfilled`; forks cannot answer with `send_message(callback_id=...)`. Premature
 termination emits `user.callback_failed`. Fork targets are answer-only and rejected; ask the
-persistent target instead. Failed post-creation setup terminates through the standard lifecycle to
-avoid orphans.
+persistent target instead. Context, callback, inbox message and exchange identity commit atomically;
+failed admission leaves no partial fork. `exchange_id` is the initial callback ID and remains stable
+across follow-ups.
+
+---
+
+### GET /agents/{id}/ask-exchange
+
+`{id}` is any execution fork in a human- or agent-origin side Ask. Returns the full ordered side
+conversation, including terminal failures and promotion state, independent of Asked-tab pagination.
+Visibility matches the canvas-shared Asked tab; ordinary `/callbacks` privacy rules are unchanged.
+
+**Response (200):**
+```json
+{
+  "exchange_id": "initial-callback-uuid",
+  "root_callback_id": "initial-callback-uuid",
+  "target_id": "original-persistent-target-uuid",
+  "latest_fork_id": "latest-hidden-execution-uuid",
+  "promoted_agent_id": null,
+  "turns": ["Callback (oldest first)"]
+}
+```
+
+Each turn uses the existing `Callback` shape: `id`, `asker`, `to_agent`, `question`, `options`,
+`status`, `response_payload`, `created_at`, `resolved_at` and `fail_reason`, among other callback fields.
+`promoted_agent_id` survives reload and is non-null only after explicit promotion.
+
+**Status:** 200, 401 (`unauthorized`), 404 (`not_found` — missing or not a side Ask), 500
+
+---
+
+### POST /agents/{id}/follow_up
+
+Adds a turn to the same side exchange. `{id}` may name any of its execution forks; admission always
+resolves the latest turn. The new hidden execution inherits the frozen initial context and all prior
+side Q&A, never newer context from the original target. Both fulfilled and failed latest turns can be
+followed up. A pending latest turn or promoted exchange rejects new work.
+
+**Request:**
+```json
+{
+  "question": "What does that imply?",
+  "request_id": "client-generated-unique-key",
+  "options": [],
+  "expected_wait_secs": 30
+}
+```
+
+`question` is nonblank. `request_id` is required, nonblank and at most 128 UTF-8 bytes. Reuse the same
+key and body after an uncertain response: persistent deduplication returns the same accepted IDs,
+even after settlement or promotion, without events or additional work. Reusing a key with a different
+body or authenticated sender returns `409 request_conflict`.
+
+**Response:** `202` with `fork_id`, `callback_id`, `exchange_id` and callback `Location`, as on initial
+Ask. The new callback belongs to the current user, including follow-ups to visible a2a exchanges;
+it never re-delivers an answer to the settled original agent callback or mutates that principal.
+
+**Status:** 202, 400 (`invalid_question`, `invalid_request_id`), 401 (`unauthorized`),
+404 (`not_found`), 409 (`ask_pending`, `ask_promoted`, `request_conflict`), 500
 
 ---
 
 ### POST /agents/{id}/continue
 
-Turns an ephemeral ask fork (`{id}`, from user `POST /agents/{id}/ask` or agent `ask_agent`) into a
-persistent agent with the source history through its ask snapshot plus the question and answer. It
-owns copied history, a new ID and empty workspace, and does not auto-terminate. The endpoint works
-after the fork terminates because its soft-deleted row retains snapshot/history; a terminated or
-deleted source also does not block it because the snapshot is self-contained.
+Explicitly promotes the whole side exchange into one persistent conversation. `{id}` may name any
+of its execution forks; the latest fulfilled or failed turn is used. A pending latest turn returns
+`409 ask_pending`. Repeated or concurrent promotion returns the same agent, including after restart.
+Other ephemeral fork kinds retain their existing continuation behavior.
 
 **Request:**
 ```json
@@ -840,19 +898,23 @@ deleted source also does not block it because the snapshot is self-contained.
 }
 ```
 
-- `title` (optional): name for the new agent. Omit → auto-derived from the source's title as `"<title> (continued)"`, uniquified with a `(continued N)` suffix.
+- `title` (optional): name for the new agent. Omit → auto-derived `"<title> (continued)"`, uniquified
+  with a `(continued N)` suffix. An already-promoted exchange returns its original agent.
 
-**Response:** `201 Created` with the new `Agent` (same shape as `GET /agents/{id}`).
+**Response:** `201 Created` with the full `Agent`. No message is queued and clients need not navigate;
+`GET /ask-exchange` retains the returned ID for a local “Continued as…” link.
 
-**Status:** 201, 400 (`not_a_fork` — `{id}` is a persistent agent, not an ask; `invalid_title`), 401 (`unauthorized`), 404 (`not_found`), 409 (`name_collision` — an explicit title is taken, or no free auto-name could be derived), 429 (`agent_cap_reached`), 500
+**Status:** 201, 400 (`not_a_fork`, `invalid_title`), 401 (`unauthorized`), 404 (`not_found`),
+409 (`ask_pending`, `name_collision`), 429 (`agent_cap_reached`), 500
 
-**Behavior:** copies effective history as owned rows with null `message_id`; drops fork-termination
-guidance, trims the one-turn sentence from skill/scout seeds, and adds a continuation notice. It
-inherits `role`, `workstream`, `system_prompt`, `model`, `reasoning_effort`, and the source avatar;
-sets the source as `parent_id`; counts against the persistent cap; and leaves the source untouched.
-Emits `agent.spawned { ephemeral_parent_id: null }`, then `agent.workstream_entered` when applicable.
+**Behavior:** owns the frozen context and all side Q&A; removes one-turn fork guidance and adds a
+continuation notice. Side-Ask promotion creates a same-level conversation (`parent_id` matches the
+original target's parent), inherits configuration/avatar and tool/skill attachments, but not autonomous
+schedule/webhook/watcher attachments. It counts against the persistent cap; original agents remain
+unchanged. Emits one `agent.spawned { ephemeral_parent_id: null }`, then `agent.workstream_entered`
+when applicable. Hidden follow-up forks never become listed persistent agents.
 
-**Workspace:** A fresh **empty** workspace, same as a normal spawn / restore — inherited history may reference the source's files, which the new agent won't have (file state is not copied).
+**Workspace:** Fresh and **empty**. History may reference source files; file state is not copied.
 
 ---
 
@@ -1101,7 +1163,7 @@ Every question asked OF the agent — callbacks whose responder is an ephemeral 
 
 **Query params:** `limit` (optional, default 50, max 500) / `offset` (optional, default 0).
 
-**Response:** `Callback[]` (newest-first by `created_at`). Each carries `status`, `response_payload` (when fulfilled), `resolved_at`, and `fail_reason` (when failed).
+**Response:** `Callback[]` (newest-first by `created_at`). Each carries `status`, `response_payload` (when fulfilled), `resolved_at`, and `fail_reason` (when failed). Side-Ask rows additionally carry `exchange_id`, allowing clients to group follow-up callbacks into one conversation and fetch `/agents/{to_agent}/ask-exchange`.
 
 **Status:** 200, 400 (`invalid_query_param`), 404 (`not_found`), 500
 

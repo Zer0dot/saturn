@@ -275,6 +275,8 @@ pub enum SseEvent {
 
     #[serde(rename = "agent_ask_agent")]
     AgentAskAgent {
+        #[serde(default)]
+        exchange_id: Option<String>,
         asker_id: String,
         target_id: String,
         fork_id: String,
@@ -286,6 +288,8 @@ pub enum SseEvent {
 
     #[serde(rename = "user_ask_agent")]
     UserAskAgent {
+        #[serde(default)]
+        exchange_id: Option<String>,
         user_id: String,
         target_id: String,
         fork_id: String,

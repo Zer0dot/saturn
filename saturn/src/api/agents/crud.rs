@@ -784,21 +784,6 @@ pub(super) struct ContinueConversationRequest {
     title: Option<String>,
 }
 
-/// `"<base><suffix>"` within `MAX_AGENT_TITLE_LEN`, truncating `base` on a
-/// char boundary so multibyte titles can't be sliced mid-codepoint.
-fn continued_title(base: &str, suffix: &str) -> String {
-    let budget = db::MAX_AGENT_TITLE_LEN.saturating_sub(suffix.len());
-    let mut b = base;
-    if b.len() > budget {
-        let mut end = budget;
-        while end > 0 && !b.is_char_boundary(end) {
-            end -= 1;
-        }
-        b = &b[..end];
-    }
-    format!("{}{}", b.trim_end(), suffix)
-}
-
 /// Auto-derive `"<base> (<noun>)"` / `"<base> (<noun> N)"`, uniquified against
 /// existing agent names. `Err` is a ready HTTP response (409 or DB 500).
 async fn derive_suffixed_title(
@@ -812,7 +797,7 @@ async fn derive_suffixed_title(
         } else {
             format!(" ({noun} {n})")
         };
-        let candidate = continued_title(base, &suffix);
+        let candidate = db::suffixed_agent_title(base, &suffix);
         // Auto-derived names still need validation (suffix trim can empty it out).
         if db::validate_agent_title(&candidate).is_err() {
             continue;
@@ -840,7 +825,36 @@ pub(super) async fn continue_conversation_handler(
     Path(fork_id): Path<String>,
     Json(body): Json<ContinueConversationRequest>,
 ) -> Response {
-    let fork = match db::get_agent(&state.pool, &fork_id).await {
+    let exchange = match db::get_ask_exchange(&state.pool, &fork_id).await {
+        Ok(exchange) => Some(exchange),
+        Err(db::AskExchangeError::NotAsk) => None,
+        Err(error) => return super::ask_exchange::exchange_error(error),
+    };
+    if let Some(exchange) = &exchange {
+        if let Some(id) = &exchange.state.promoted_agent_id {
+            return match db::get_agent(&state.pool, id).await {
+                Ok(Some(agent)) => (StatusCode::CREATED, Json(agent)).into_response(),
+                Ok(None) => error_response(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    "Continued agent not found",
+                ),
+                Err(error) => db_error(error),
+            };
+        }
+        if exchange
+            .turns
+            .last()
+            .is_some_and(|turn| turn.status == db::CallbackStatus::Pending)
+        {
+            return super::ask_exchange::exchange_error(db::AskExchangeError::Pending);
+        }
+    }
+    let source_fork_id = exchange
+        .as_ref()
+        .map(|e| e.state.latest_fork_id.as_str())
+        .unwrap_or(&fork_id);
+    let fork = match db::get_agent(&state.pool, source_fork_id).await {
         Ok(Some(a)) => a,
         Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found", "Ask not found"),
         Err(e) => return db_error(e),
@@ -855,44 +869,72 @@ pub(super) async fn continue_conversation_handler(
         );
     }
 
-    // Unique title: caller-provided or auto `(continued [N])` suffix.
-    let title = match body.title {
-        Some(t) => {
-            if let Err(msg) = db::validate_agent_title(&t) {
+    let (agent, created) = if exchange.is_some() {
+        if let Some(title) = &body.title {
+            if let Err(msg) = db::validate_agent_title(title) {
                 return error_response(StatusCode::BAD_REQUEST, "invalid_title", &msg);
             }
-            if let Err(msg) = db::check_agent_name_available(&state.pool, &t).await {
-                return error_response(StatusCode::CONFLICT, "name_collision", &msg);
-            }
-            t
         }
-        None => match derive_suffixed_title(&state.pool, &fork.title, "continued").await {
-            Ok(t) => t,
-            Err(resp) => return resp,
-        },
-    };
-
-    // A continuation is a fresh persistent agent; counts against the cap.
-    if state.config.limits.enabled {
-        match db::check_persistent_agent_cap(&state.pool, state.config.limits.max_persistent_agents)
-            .await
+        match db::promote_ask_exchange(
+            &state.pool,
+            &fork_id,
+            body.title.as_deref(),
+            state
+                .config
+                .limits
+                .enabled
+                .then_some(state.config.limits.max_persistent_agents),
+        )
+        .await
         {
-            Ok(()) => {}
-            Err(db::AgentCapError::Database(e)) => return db_error(e),
-            Err(e @ db::AgentCapError::Reached { .. }) => {
-                return error_response(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "agent_cap_reached",
-                    &e.to_string(),
-                );
+            Ok(result) => result,
+            Err(db::AskExchangeError::Database(error)) => {
+                return super::validate::mutation_error(error)
+            }
+            Err(error) => return super::ask_exchange::exchange_error(error),
+        }
+    } else {
+        let title = match body.title {
+            Some(t) => {
+                if let Err(msg) = db::validate_agent_title(&t) {
+                    return error_response(StatusCode::BAD_REQUEST, "invalid_title", &msg);
+                }
+                if let Err(msg) = db::check_agent_name_available(&state.pool, &t).await {
+                    return error_response(StatusCode::CONFLICT, "name_collision", &msg);
+                }
+                t
+            }
+            None => match derive_suffixed_title(&state.pool, &fork.title, "continued").await {
+                Ok(t) => t,
+                Err(resp) => return resp,
+            },
+        };
+        if state.config.limits.enabled {
+            match db::check_persistent_agent_cap(
+                &state.pool,
+                state.config.limits.max_persistent_agents,
+            )
+            .await
+            {
+                Ok(()) => {}
+                Err(db::AgentCapError::Database(e)) => return db_error(e),
+                Err(e @ db::AgentCapError::Reached { .. }) => {
+                    return error_response(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "agent_cap_reached",
+                        &e.to_string(),
+                    )
+                }
             }
         }
-    }
-
-    let agent = match db::materialize_persistent_fork(&state.pool, &fork, &title).await {
-        Ok(a) => a,
-        Err(e) => return super::validate::mutation_error(e),
+        match db::materialize_persistent_fork(&state.pool, &fork, &title).await {
+            Ok(agent) => (agent, true),
+            Err(error) => return super::validate::mutation_error(error),
+        }
     };
+    if !created {
+        return (StatusCode::CREATED, Json(agent)).into_response();
+    }
 
     // Fresh empty workspace: inherited history may reference files it lacks.
     if state.config.workspace.enabled {

@@ -4,8 +4,8 @@ use saturn_app_client::surfaces::conversation::*;
 
 use super::{actions::Actions, flow::Session, timeline::Timed};
 use crate::models::{
-    AskedQuestion, AskedQuestionStatus, AskedQuestionsState, Asker, HistoryStreamState,
-    ASKED_PAGE_SIZE,
+    AgentNode, AskedQuestion, AskedQuestionStatus, AskedQuestionsState, Asker, HistoryStreamState,
+    ToastKind, ToastState, ASKED_PAGE_SIZE,
 };
 use crate::net::api;
 
@@ -18,11 +18,61 @@ pub(super) struct AskState {
     selected: Option<String>,
     generation: u64,
     session: Option<Session>,
+    exchanges: std::collections::HashMap<String, api::AskExchangeResponse>,
+    drafts: std::collections::HashMap<String, String>,
+    attempts: std::collections::HashMap<String, (String, String)>,
+    continuing: std::collections::HashSet<String>,
+    collapsed: std::collections::HashSet<String>,
+    exchange_errors: std::collections::HashMap<String, String>,
+    promoted: std::collections::HashMap<String, AskPromotion>,
+    refresh: u64,
 }
 
 impl AskState {
     fn current_read(&self, target: &str, generation: u64) -> bool {
         self.selected.as_deref() == Some(target) && self.generation == generation
+    }
+
+    fn request_id(&mut self, exchange: &str, text: &str, candidate: String) -> String {
+        let attempt = self
+            .attempts
+            .entry(exchange.into())
+            .or_insert_with(|| (text.into(), candidate.clone()));
+        if attempt.0 != text {
+            *attempt = (text.into(), candidate);
+        }
+        attempt.1.clone()
+    }
+
+    fn inline_exchange(&self, target: &str, id: &str, rows: &[AskedQuestion]) -> bool {
+        rows.iter().any(|row| matches!(row.asker, Asker::User(_)))
+            || self.exchanges.get(id).is_some_and(|exchange| {
+                exchange.promoted_agent_id.is_some()
+                    || exchange.turns.iter().any(|turn| turn.asker.kind == "user")
+            })
+            || self.docked.get(target).is_some_and(|docked| docked == id)
+    }
+
+    fn accept_exchange(&mut self, mut incoming: api::AskExchangeResponse) {
+        if let Some(old) = self.exchanges.get(&incoming.exchange_id) {
+            for row in &old.turns {
+                if let Some(new) = incoming.turns.iter_mut().find(|t| t.id == row.id) {
+                    if row.status != "pending" && new.status == "pending" {
+                        *new = row.clone();
+                    }
+                } else {
+                    incoming.turns.push(row.clone());
+                }
+            }
+            incoming.promoted_agent_id = incoming
+                .promoted_agent_id
+                .or_else(|| old.promoted_agent_id.clone());
+            if let Some(last) = incoming.turns.last() {
+                incoming.latest_fork_id = last.to_agent.clone();
+            }
+        }
+        self.exchanges
+            .insert(incoming.exchange_id.clone(), incoming);
     }
 }
 
@@ -32,6 +82,7 @@ pub(super) struct Asks {
     pub asked: Signal<AskedQuestionsState>,
     pub actions: Actions,
     pub history: Signal<HistoryStreamState>,
+    toasts: Signal<ToastState>,
 }
 
 impl Asks {
@@ -113,6 +164,7 @@ impl Asks {
                         target.clone(),
                         AskedQuestion {
                             callback_id: response.callback_id.clone(),
+                            exchange_id: Some(response.exchange_id.clone()),
                             asker,
                             fork_id: response.fork_id,
                             question: text.clone(),
@@ -125,7 +177,8 @@ impl Asks {
                     self.state
                         .write()
                         .docked
-                        .insert(target.clone(), response.callback_id);
+                        .insert(target.clone(), response.exchange_id);
+                    self.state.write().refresh += 1;
                     if self.actions.drafts.peek().chat_text(&target) == source {
                         self.actions
                             .drafts
@@ -147,6 +200,287 @@ impl Asks {
                     );
                 }
             }
+        });
+    }
+
+    fn resolve(&self, target: &str, id: &str) -> Option<String> {
+        self.asked
+            .peek()
+            .by_target
+            .get(target)?
+            .iter()
+            .find_map(|row| {
+                (row.callback_id == id || row.exchange_id.as_deref() == Some(id)).then(|| {
+                    row.exchange_id
+                        .clone()
+                        .unwrap_or_else(|| row.callback_id.clone())
+                })
+            })
+    }
+
+    pub fn open(mut self, id: &str, continuing: bool) {
+        let Some(target) = self.actions.ui.peek().selected_node.clone() else {
+            return;
+        };
+        let Some(exchange) = self.resolve(&target, id) else {
+            return;
+        };
+        let mut state = self.state.write();
+        state.docked.insert(target, exchange.clone());
+        state.collapsed.remove(&exchange);
+        if continuing {
+            state.continuing.insert(exchange.clone());
+        }
+        state.refresh += 1;
+        drop(state);
+        super::focus_request(&format!(
+            "ask-{}-{exchange}",
+            if continuing { "followup" } else { "card" }
+        ));
+    }
+
+    pub fn toggle(mut self, exchange: &str) {
+        let mut state = self.state.write();
+        if !state.collapsed.remove(exchange) {
+            state.collapsed.insert(exchange.into());
+        }
+    }
+
+    pub fn draft(mut self, exchange: String, text: String) {
+        let Some(target) = self.actions.ui.peek().selected_node.clone() else {
+            return;
+        };
+        if self.resolve(&target, &exchange).is_some() {
+            self.state.write().drafts.insert(exchange, text);
+        }
+    }
+
+    pub fn refresh(mut self) {
+        self.state.write().refresh += 1;
+    }
+
+    pub fn open_promotion(mut self, id: String) {
+        if !self.actions.live() {
+            return;
+        }
+        let known = self.state.peek().promoted.values().any(|p| p.id == id)
+            || self
+                .state
+                .peek()
+                .exchanges
+                .values()
+                .any(|e| e.promoted_agent_id.as_ref() == Some(&id));
+        if known
+            && self
+                .actions
+                .graph
+                .peek()
+                .nodes
+                .get(&id)
+                .is_some_and(|node| !node.is_ephemeral())
+        {
+            self.actions.ui.write().selected_node = Some(id);
+            super::focus_composer();
+        }
+    }
+
+    pub fn follow_up(mut self, id: String) {
+        let Some(target) = self.actions.ui.peek().selected_node.clone() else {
+            return;
+        };
+        let Some(exchange_id) = self.resolve(&target, &id) else {
+            return;
+        };
+        let Some(exchange) = self.state.peek().exchanges.get(&exchange_id).cloned() else {
+            return;
+        };
+        if !self.actions.live()
+            || !self.capable(&target)
+            || exchange.promoted_agent_id.is_some()
+            || self.state.peek().promoted.contains_key(&exchange_id)
+            || exchange.turns.last().is_none_or(|t| t.status == "pending")
+            || self
+                .asked
+                .peek()
+                .by_target
+                .get(&target)
+                .is_some_and(|rows| {
+                    rows.iter().any(|row| {
+                        row.exchange_id.as_deref() == Some(&exchange_id)
+                            && !row.status.is_terminal()
+                    })
+                })
+        {
+            return;
+        }
+        let source = self
+            .state
+            .peek()
+            .drafts
+            .get(&exchange_id)
+            .cloned()
+            .unwrap_or_default();
+        let text = source.trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        let key = format!("ask-exchange:{exchange_id}");
+        let Some(ticket) = self.actions.flow.write().begin(&key, false) else {
+            return;
+        };
+        let request_id = {
+            let mut state = self.state.write();
+            let request_id = state.request_id(
+                &exchange_id,
+                &text,
+                format!(
+                    "ask-{}-{}-{:x}",
+                    js_sys::Date::now() as u64,
+                    ticket.serial,
+                    (js_sys::Math::random() * u64::MAX as f64) as u64
+                ),
+            );
+            state.exchange_errors.remove(&exchange_id);
+            request_id
+        };
+        spawn(async move {
+            let result = super::dispatch::if_current(
+                || self.dispatch_current(&ticket, &target),
+                || api::follow_up_ask(&exchange.latest_fork_id, &text, &request_id),
+            )
+            .await;
+            if !self.actions.ticket_current(&ticket) || !self.actions.live() {
+                return;
+            }
+            match result {
+                Some(Ok(response)) if response.exchange_id == exchange_id => {
+                    let asker = ticket
+                        .session
+                        .user
+                        .clone()
+                        .map(Asker::User)
+                        .unwrap_or(Asker::System);
+                    self.asked.write().push(
+                        target.clone(),
+                        AskedQuestion {
+                            callback_id: response.callback_id,
+                            exchange_id: Some(exchange_id.clone()),
+                            asker,
+                            fork_id: response.fork_id,
+                            question: text,
+                            options: vec![],
+                            asked_at: js_sys::Date::now(),
+                            status: AskedQuestionStatus::Pending,
+                        },
+                    );
+                    let mut state = self.state.write();
+                    if state.drafts.get(&exchange_id) == Some(&source) {
+                        state.drafts.remove(&exchange_id);
+                    }
+                    state.attempts.remove(&exchange_id);
+                    state.refresh += 1;
+                }
+                _ => {
+                    let mut state = self.state.write();
+                    state.exchange_errors.insert(
+                        exchange_id,
+                        "Follow-up was not confirmed. Draft kept; refresh before retrying.".into(),
+                    );
+                    state.refresh += 1;
+                }
+            }
+            self.actions.flow.write().finish(&ticket, None, false);
+        });
+    }
+
+    pub fn promote(mut self, id: String) {
+        self.open(&id, false);
+        let Some(target) = self.actions.ui.peek().selected_node.clone() else {
+            return;
+        };
+        let Some(exchange_id) = self.resolve(&target, &id) else {
+            return;
+        };
+        let Some(exchange) = self.state.peek().exchanges.get(&exchange_id).cloned() else {
+            self.open(&id, false);
+            return;
+        };
+        if !self.actions.live()
+            || !self.capable(&target)
+            || exchange.promoted_agent_id.is_some()
+            || self.state.peek().promoted.contains_key(&exchange_id)
+            || exchange.turns.last().is_none_or(|t| t.status == "pending")
+            || self
+                .asked
+                .peek()
+                .by_target
+                .get(&target)
+                .is_some_and(|rows| {
+                    rows.iter().any(|row| {
+                        row.exchange_id.as_deref() == Some(&exchange_id)
+                            && !row.status.is_terminal()
+                    })
+                })
+        {
+            return;
+        }
+        let key = format!("ask-exchange:{exchange_id}");
+        let Some(ticket) = self.actions.flow.write().begin(&key, false) else {
+            return;
+        };
+        self.state.write().exchange_errors.remove(&exchange_id);
+        spawn(async move {
+            let result = super::dispatch::if_current(
+                || self.dispatch_current(&ticket, &target),
+                || api::continue_conversation(&exchange.latest_fork_id, None),
+            )
+            .await;
+            if !self.actions.ticket_current(&ticket) || !self.actions.live() {
+                return;
+            }
+            match result {
+                Some(Ok(response)) => {
+                    let title = response.title.unwrap_or_else(|| "Continued agent".into());
+                    let mut node = AgentNode::new(
+                        response.id.clone(),
+                        title.clone(),
+                        None,
+                        response.parent_id,
+                        None,
+                    );
+                    node.prompt_addendum = response.system_prompt;
+                    node.model = response.model;
+                    self.actions
+                        .graph
+                        .write()
+                        .nodes
+                        .entry(response.id.clone())
+                        .or_insert(node);
+                    let mut state = self.state.write();
+                    state.promoted.insert(
+                        exchange_id,
+                        AskPromotion {
+                            id: response.id,
+                            title: title.clone(),
+                        },
+                    );
+                    state.refresh += 1;
+                    drop(state);
+                    self.toasts.write().push(
+                        ToastKind::Success,
+                        format!("Created {title}. Original conversation unchanged."),
+                    );
+                }
+                _ => {
+                    let mut state = self.state.write();
+                    state.exchange_errors.insert(
+                        exchange_id,
+                        "New agent was not confirmed. Refresh the Ask before retrying.".into(),
+                    );
+                    state.refresh += 1;
+                }
+            }
+            self.actions.flow.write().finish(&ticket, None, false);
         });
     }
 
@@ -239,67 +573,131 @@ impl Asks {
         })
     }
 
-    pub fn inline(&self, target: &str) -> Option<(String, AgentAsk)> {
+    fn card(&self, target: &str, id: &str, fallback: &[AskedQuestion]) -> AskExchangeDisplay {
         let state = self.state.read();
-        let id = state.docked.get(target)?;
-        let asked = self.asked.read();
-        let question = asked
-            .by_target
-            .get(target)?
-            .iter()
-            .find(|question| &question.callback_id == id)?;
-        let respondent = self.actions.graph.read().nodes.get(target)?.title.clone();
-        let (answer, failure) = match &question.status {
-            AskedQuestionStatus::Pending => (None, None),
-            AskedQuestionStatus::Resolved { response, .. } => (Some(response.clone()), None),
-            AskedQuestionStatus::Failed { reason, .. } => (
-                None,
-                Some(crate::helpers::format::friendly_callback_reason(reason).into()),
-            ),
-        };
-        Some((
-            id.clone(),
-            AgentAsk {
-                asker: "You".into(),
-                respondent,
-                question: question.question.clone(),
-                answer,
-                failure,
-                open_id: None,
-                continue_id: (!matches!(question.status, AskedQuestionStatus::Pending))
-                    .then(|| id.clone()),
-                delivery: AskDelivery::Snapshot,
-                presentation: AskPresentation::SeparateAnswer,
-            },
-        ))
+        let graph = self.actions.graph.read();
+        let exchange = state.exchanges.get(id);
+        let mut turns: Vec<AskedQuestion> = exchange
+            .map(|e| e.turns.iter().cloned().map(Into::into).collect())
+            .unwrap_or_default();
+        for row in fallback {
+            if let Some(known) = turns.iter_mut().find(|t| t.callback_id == row.callback_id) {
+                if row.status.is_terminal() && !known.status.is_terminal() {
+                    known.status = row.status.clone();
+                }
+            } else {
+                turns.push(row.clone());
+            }
+        }
+        let promoted = state.promoted.get(id).cloned().or_else(|| {
+            let agent = exchange?.promoted_agent_id.as_ref()?;
+            Some(AskPromotion {
+                id: agent.clone(),
+                title: graph
+                    .nodes
+                    .get(agent)
+                    .map(|n| n.title.clone())
+                    .unwrap_or_else(|| "Continued agent".into()),
+            })
+        });
+        AskExchangeDisplay {
+            id: format!("ask-{id}"),
+            exchange_id: id.into(),
+            respondent: graph
+                .nodes
+                .get(target)
+                .map(|n| n.title.clone())
+                .unwrap_or_else(|| target.into()),
+            turns: turns
+                .iter()
+                .map(|row| {
+                    let (answer, failure) = match &row.status {
+                        AskedQuestionStatus::Pending => (None, None),
+                        AskedQuestionStatus::Resolved { response, .. } => {
+                            (Some(response.clone()), None)
+                        }
+                        AskedQuestionStatus::Failed { reason, .. } => (
+                            None,
+                            Some(crate::helpers::format::friendly_callback_reason(reason).into()),
+                        ),
+                    };
+                    AskTurnDisplay {
+                        callback_id: row.callback_id.clone(),
+                        question: row.question.clone(),
+                        answer,
+                        failure,
+                    }
+                })
+                .collect(),
+            collapsed: state.collapsed.contains(id),
+            continuing: state.continuing.contains(id),
+            draft: state.drafts.get(id).cloned().unwrap_or_default(),
+            busy: self.actions.flow.read().busy(&format!("ask-exchange:{id}")),
+            loaded: exchange.is_some(),
+            error: state.exchange_errors.get(id).cloned(),
+            promoted,
+        }
     }
 
     pub fn entries(&self, target: &str) -> Vec<Timed<TranscriptEntry>> {
-        let asked = self.asked.read();
-        let graph = self.actions.graph.read();
-        let mut rows = asked.by_target.get(target).cloned().unwrap_or_default();
+        let mut rows = self
+            .asked
+            .read()
+            .by_target
+            .get(target)
+            .cloned()
+            .unwrap_or_default();
         rows.sort_by(|a, b| {
             a.asked_at
                 .total_cmp(&b.asked_at)
                 .then(a.callback_id.cmp(&b.callback_id))
         });
-        let respondent = graph
-            .nodes
-            .get(target)
-            .map(|node| node.title.clone())
-            .unwrap_or_else(|| target.to_owned());
-        let mut entries = Vec::new();
+        let mut groups: Vec<(String, Vec<AskedQuestion>)> = Vec::new();
         for question in rows {
-            let name = match &question.asker {
-                Asker::User(_) => "Person".into(),
-                Asker::Agent(id) => graph
+            let id = question
+                .exchange_id
+                .clone()
+                .unwrap_or_else(|| question.callback_id.clone());
+            if let Some((_, rows)) = groups.iter_mut().find(|(key, _)| key == &id) {
+                rows.push(question);
+            } else {
+                groups.push((id, vec![question]));
+            }
+        }
+        let mut entries = Vec::new();
+        for (id, rows) in groups {
+            let question = &rows[0];
+            let state = self.state.read();
+            let exchange = state.exchanges.get(&id);
+            let inline = state.inline_exchange(target, &id, &rows);
+            let asked_at = exchange
+                .and_then(|exchange| exchange.turns.first())
+                .map(|turn| turn.created_at as f64 * 1000.0)
+                .unwrap_or(question.asked_at);
+            drop(state);
+            if inline {
+                entries.push(Timed::millis(
+                    asked_at,
+                    TranscriptEntry::Ask(self.card(target, &id, &rows)),
+                ));
+            } else {
+                let graph = self.actions.graph.read();
+                let name = match &question.asker {
+                    Asker::User(_) => "Person".into(),
+                    Asker::Agent(id) => graph
+                        .nodes
+                        .get(id)
+                        .map(|node| node.title.clone())
+                        .unwrap_or_else(|| id.clone()),
+                    Asker::System => "Schedule".into(),
+                };
+                let respondent = graph
                     .nodes
-                    .get(id)
+                    .get(target)
                     .map(|node| node.title.clone())
-                    .unwrap_or_else(|| id.clone()),
-                Asker::System => "Schedule".into(),
-            };
-            entries.extend(project_ask(question, name, respondent.clone()));
+                    .unwrap_or_else(|| target.into());
+                entries.extend(project_ask(question.clone(), name, respondent));
+            }
         }
         entries
     }
@@ -409,16 +807,24 @@ pub(super) fn use_asks(actions: Actions) -> Asks {
     }
     let asked = use_context::<Signal<AskedQuestionsState>>();
     let history = use_context::<Signal<HistoryStreamState>>();
+    let toasts = use_context::<Signal<ToastState>>();
     let key = use_memo(move || {
         let target = actions.ui.read().selected_node.clone().unwrap_or_default();
         let epoch = history.read().epoch(&target);
         let online = history.read().connected;
         (
-            target,
+            target.clone(),
             epoch,
             online,
             actions.flow.read().session.clone(),
             state.read().generation,
+            asked
+                .read()
+                .invalidations
+                .get(&target)
+                .copied()
+                .unwrap_or_default(),
+            state.read().refresh,
         )
     });
     let mut asks = Asks {
@@ -426,9 +832,10 @@ pub(super) fn use_asks(actions: Actions) -> Asks {
         asked,
         actions,
         history,
+        toasts,
     };
     use_resource(move || {
-        let (target, epoch, online, session, generation) = key();
+        let (target, epoch, online, session, generation, _, _) = key();
         async move {
             if target.is_empty() || target.starts_with("local-") || !online {
                 return;
@@ -452,11 +859,48 @@ pub(super) fn use_asks(actions: Actions) -> Asks {
                         .get(&target)
                         .is_some_and(|page| page.initial_loaded);
                     if loaded {
-                        asks.asked.write().merge_refresh(target, rows);
+                        asks.asked.write().merge_refresh(target.clone(), rows);
                     } else {
                         asks.asked
                             .write()
-                            .hydrate_page(target, rows, ASKED_PAGE_SIZE);
+                            .hydrate_page(target.clone(), rows, ASKED_PAGE_SIZE);
+                    }
+                    let rows = asks
+                        .asked
+                        .peek()
+                        .by_target
+                        .get(&target)
+                        .cloned()
+                        .unwrap_or_default();
+                    let mut seen = std::collections::HashSet::new();
+                    for row in rows {
+                        let id = row
+                            .exchange_id
+                            .clone()
+                            .unwrap_or_else(|| row.callback_id.clone());
+                        if !seen.insert(id.clone()) {
+                            continue;
+                        }
+                        let result = api::fetch_ask_exchange(&row.fork_id).await;
+                        if !actions.session_current(&session)
+                            || history.peek().epoch(&target) != epoch
+                            || !state.peek().current_read(&target, generation)
+                        {
+                            return;
+                        }
+                        match result {
+                            Ok(exchange) if exchange.valid_for(&target, &id) => {
+                                let mut state = state.write();
+                                state.accept_exchange(exchange);
+                                state.exchange_errors.remove(&id);
+                            }
+                            _ => {
+                                state
+                                    .write()
+                                    .exchange_errors
+                                    .insert(id, "Could not load this Ask.".into());
+                            }
+                        }
                     }
                 }
                 Err(_) => {
@@ -473,6 +917,7 @@ pub(super) fn use_asks(actions: Actions) -> Asks {
         asked,
         actions,
         history,
+        toasts,
     }
 }
 
@@ -482,6 +927,7 @@ mod chronology_tests {
     fn question(status: AskedQuestionStatus) -> AskedQuestion {
         AskedQuestion {
             callback_id: "stable-callback".into(),
+            exchange_id: None,
             asker: Asker::Agent("asker".into()),
             fork_id: "fork".into(),
             question: "Question".into(),
@@ -571,5 +1017,101 @@ mod paging_identity_tests {
         state.generation += 1;
         assert!(!state.current_read("a", 4));
         assert!(state.current_read("a", 6));
+    }
+}
+
+#[cfg(test)]
+mod exchange_tests {
+    use super::*;
+
+    fn exchange() -> api::AskExchangeResponse {
+        serde_json::from_value(serde_json::json!({
+            "exchange_id": "root", "root_callback_id": "root", "target_id": "target",
+            "latest_fork_id": "first-fork", "promoted_agent_id": null,
+            "turns": [{"id": "root", "to_agent": "first-fork", "asker": {"kind": "agent", "id": "asker"},
+                "question": "Original", "created_at": 1, "status": "fulfilled", "response_payload": "First answer"}]
+        })).unwrap()
+    }
+
+    #[test]
+    fn retries_reuse_request_identity_until_the_question_changes() {
+        let mut state = AskState::default();
+        assert_eq!(state.request_id("root", "Next", "first".into()), "first");
+        assert_eq!(state.request_id("root", "Next", "retry".into()), "first");
+        assert_eq!(state.request_id("other", "Next", "other".into()), "other");
+        assert_eq!(
+            state.request_id("root", "Changed", "changed".into()),
+            "changed"
+        );
+    }
+
+    #[test]
+    fn stale_history_cannot_erase_a_round_terminal_answer_or_promotion() {
+        let mut state = AskState::default();
+        let stale = exchange();
+        let mut current = stale.clone();
+        let mut second = current.turns[0].clone();
+        second.id = "second".into();
+        second.to_agent = "second-fork".into();
+        second.question = Some("Follow-up".into());
+        second.response_payload = Some("Second answer".into());
+        current.turns.push(second);
+        current.latest_fork_id = "second-fork".into();
+        current.promoted_agent_id = Some("persistent".into());
+        assert!(current.valid_for("target", "root"));
+        state.accept_exchange(current);
+        state.accept_exchange(stale);
+        let retained = &state.exchanges["root"];
+        assert_eq!(retained.turns.len(), 2);
+        assert_eq!(retained.latest_fork_id, "second-fork");
+        assert_eq!(retained.promoted_agent_id.as_deref(), Some("persistent"));
+        let mut pending = retained.clone();
+        pending.turns[1].status = "pending".into();
+        pending.turns[1].response_payload = None;
+        state.accept_exchange(pending);
+        assert_eq!(
+            state.exchanges["root"].turns[1].response_payload.as_deref(),
+            Some("Second answer")
+        );
+    }
+
+    #[test]
+    fn agent_origin_followups_and_promotions_restore_inline_without_local_dock_state() {
+        let mut state = AskState::default();
+        let mut retained = exchange();
+        let original: AskedQuestion = retained.turns[0].clone().into();
+        let rows = [original];
+        assert!(!state.inline_exchange("target", "root", &rows));
+        let mut followup = retained.turns[0].clone();
+        followup.id = "followup".into();
+        followup.to_agent = "next-fork".into();
+        followup.asker.kind = "user".into();
+        retained.turns.push(followup);
+        retained.latest_fork_id = "next-fork".into();
+        state.accept_exchange(retained);
+        assert!(state.docked.is_empty());
+        assert!(state.inline_exchange("target", "root", &rows));
+        let mut state = AskState::default();
+        let mut promoted = exchange();
+        promoted.promoted_agent_id = Some("visible-agent".into());
+        state.accept_exchange(promoted);
+        assert!(state.inline_exchange("target", "root", &rows));
+    }
+
+    #[test]
+    fn history_rejects_foreign_root_target_latest_and_duplicate_callbacks() {
+        let original = exchange();
+        assert!(original.valid_for("target", "root"));
+        assert!(!original.valid_for("other", "root"));
+        assert!(!original.valid_for("target", "other"));
+        let mut invalid = original.clone();
+        invalid.latest_fork_id = "unknown-fork".into();
+        assert!(!invalid.valid_for("target", "root"));
+        let mut invalid = original.clone();
+        invalid.turns.push(invalid.turns[0].clone());
+        assert!(!invalid.valid_for("target", "root"));
+        let mut invalid = original;
+        invalid.turns[0].status = "unknown".into();
+        assert!(!invalid.valid_for("target", "root"));
     }
 }

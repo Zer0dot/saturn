@@ -1,6 +1,7 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod ask_exchange;
 mod compaction_options;
 mod compaction_tail;
 mod context_ingress;

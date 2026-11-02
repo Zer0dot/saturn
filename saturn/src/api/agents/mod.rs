@@ -1,4 +1,5 @@
 mod as_user;
+mod ask_exchange;
 mod crud;
 mod skills;
 mod validate;
@@ -6,7 +7,8 @@ mod validate;
 use super::AppState;
 use axum::routing::{get, post};
 
-use as_user::{ask_agent_as_user, use_skill_as_user};
+use as_user::use_skill_as_user;
+use ask_exchange::{ask_agent_as_user, follow_up, get_exchange};
 use crud::{
     clear_all_handler, continue_conversation_handler, create_agent_handler,
     duplicate_agent_handler, get_agent, list_agents, restore_agent_handler, retry_agent_handler,
@@ -33,6 +35,8 @@ pub fn routes() -> axum::Router<AppState> {
         .route("/agents/clear-all", post(clear_all_handler))
         .route("/agents/{id}/retry", post(retry_agent_handler))
         .route("/agents/{id}/ask", post(ask_agent_as_user))
+        .route("/agents/{id}/follow_up", post(follow_up))
+        .route("/agents/{id}/ask-exchange", get(get_exchange))
         .route("/agents/{id}/continue", post(continue_conversation_handler))
         .route("/agents/{id}/duplicate", post(duplicate_agent_handler))
         .route("/agents/{id}/revert", post(revert_agent_handler))

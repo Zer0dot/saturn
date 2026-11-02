@@ -1135,21 +1135,99 @@ fn slash_choices_only_offer_available_skills_and_ask_without_consuming_arguments
     assert!(display.can_submit_command(false));
 }
 
+fn side_ask() -> AskExchangeDisplay {
+    AskExchangeDisplay {
+        id: "ask-callback".into(),
+        exchange_id: "callback".into(),
+        respondent: "Atlas".into(),
+        turns: vec![AskTurnDisplay {
+            callback_id: "callback".into(),
+            question: "Full question".into(),
+            answer: Some("Full answer".into()),
+            failure: None,
+        }],
+        collapsed: false,
+        continuing: false,
+        draft: String::new(),
+        busy: false,
+        loaded: true,
+        error: None,
+        promoted: None,
+    }
+}
+
 #[test]
-fn inline_ask_keeps_question_answer_snapshot_semantics_and_supported_new_agent_action() {
-    let html = render(|| {
-        rsx! { InlineAsk { id: "callback", ask: AgentAsk {
-            asker:"You".into(), respondent:"Atlas".into(), question:"Full question".into(), answer:Some("Full answer".into()), failure:None,
-            open_id: None,
-            continue_id:Some("callback".into()), delivery:AskDelivery::Snapshot, presentation:AskPresentation::SeparateAnswer,
-        }, on_intent: |_| {}, on_close: |_| {} } }
-    });
+fn inline_ask_retains_exchange_and_exposes_distinct_native_continuations() {
+    let html = render(
+        || rsx! { InlineAsk { display: side_ask(), conversation_id: "history", on_intent: |_| {}, on_copy: |_| {} } },
+    );
     assert!(html.contains("Full question"));
     assert!(html.contains("Full answer"));
-    assert!(html.contains("not added to this agent"));
+    assert!(html.contains("not added to Atlas"));
     assert!(html.contains("Continue in new agent"));
-    assert!(!html.contains("Continue here"));
-    assert!(html.contains("Close Ask card"));
+    assert!(html.contains("Continue here"));
+    assert!(html.contains("Copy answer"));
+    assert!(html.contains("New question"));
+    assert!(html.contains("data-exchange-id=\"callback\""));
+    assert!(html.contains("Minimize side question"));
+}
+
+#[test]
+fn followup_and_promotion_keep_all_turns_in_the_same_card() {
+    let html = render(|| {
+        let mut display = side_ask();
+        display.continuing = true;
+        display.draft = "Draft follow-up".into();
+        display.turns.push(AskTurnDisplay {
+            callback_id: "second".into(),
+            question: "Follow-up".into(),
+            answer: Some("Second answer".into()),
+            failure: None,
+        });
+        rsx! { InlineAsk { display, conversation_id: "history", on_intent: |_| {} } }
+    });
+    for text in [
+        "Full question",
+        "Full answer",
+        "Follow-up",
+        "Second answer",
+        "Follow-up side question",
+        "Draft follow-up",
+        "Enter to send",
+    ] {
+        assert!(html.contains(text), "{text}");
+    }
+    assert!(!html.contains(">Continue here<"));
+    let html = render(|| {
+        let mut display = side_ask();
+        display.promoted = Some(AskPromotion {
+            id: "visible".into(),
+            title: "Atlas (continued)".into(),
+        });
+        rsx! { InlineAsk { display, conversation_id: "history", on_intent: |_| {} } }
+    });
+    assert!(html.contains("Continued as Atlas (continued) ↗"));
+    assert!(!html.contains(">Continue in new agent<"));
+    assert!(!html.contains("Follow-up side question"));
+}
+
+#[test]
+fn pending_failed_and_collapsed_side_asks_preserve_safe_controls() {
+    let mut display = side_ask();
+    assert!(display.can_continue());
+    display.turns[0].answer = None;
+    assert!(!display.can_continue());
+    display.turns[0].failure = Some("Earlier replies are unchanged".into());
+    assert!(display.can_continue());
+    display.busy = true;
+    assert!(!display.can_continue());
+    let html = render(|| {
+        let mut display = side_ask();
+        display.collapsed = true;
+        rsx! { InlineAsk { display, conversation_id: "history", on_intent: |_| {} } }
+    });
+    assert!(html.contains("Expand side question"));
+    assert!(!html.contains("Full question"));
 }
 
 #[test]

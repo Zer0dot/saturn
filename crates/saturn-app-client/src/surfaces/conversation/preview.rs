@@ -459,6 +459,13 @@ impl ConversationFixture {
             ConversationIntent::ForkFrom(id) => self.output = format!("Fork intent for {id} · local fixture"),
             ConversationIntent::OpenAsk(id) => self.output = format!("Open retained Ask {id}"),
             ConversationIntent::ContinueAsk(id) => self.output = format!("Continue intent for {id} · local fixture; no agent created"),
+            ConversationIntent::ContinueAskHere(_)
+            | ConversationIntent::ToggleAsk(_)
+            | ConversationIntent::AskFollowupDraft { .. }
+            | ConversationIntent::SubmitAskFollowup(_)
+            | ConversationIntent::RefreshAsk(_)
+            | ConversationIntent::OpenAskPromotion(_)
+            | ConversationIntent::NewAsk => self.output = "Side Ask intent · local fixture".into(),
             ConversationIntent::DownloadAttachment(id) => self.output = format!("Download intent for {id} · local fixture; no download request"),
         }
     }

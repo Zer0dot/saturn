@@ -100,7 +100,27 @@ async fn get_asked_questions(
         Err(e) => return db_error(e),
         _ => {}
     }
-    json_or_db_error(db::get_asked_questions_for_agent(&state.pool, &id, q.limit, q.offset).await)
+    let callbacks =
+        match db::get_asked_questions_for_agent(&state.pool, &id, q.limit, q.offset).await {
+            Ok(callbacks) => callbacks,
+            Err(error) => return db_error(error),
+        };
+    let exchanges = match db::ask_exchange_ids(&state.pool, &id).await {
+        Ok(exchanges) => exchanges,
+        Err(error) => return db_error(error),
+    };
+    let rows: Vec<_> = callbacks
+        .into_iter()
+        .map(|callback| {
+            let exchange_id = exchanges.get(&callback.id).cloned();
+            let mut row = serde_json::to_value(callback).expect("serializable callback");
+            if let Some(exchange_id) = exchange_id {
+                row["exchange_id"] = exchange_id.into();
+            }
+            row
+        })
+        .collect();
+    Json(rows).into_response()
 }
 
 /// A single callback by id. Agent/system callbacks are canvas-shared (any

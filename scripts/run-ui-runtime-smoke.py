@@ -156,6 +156,7 @@ def main():
     parser.add_argument('--site', required=True, type=Path)
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--runtime-binary', type=Path)
+    parser.add_argument('--profile', choices=tuple(profile_policy.PROFILE_ENTRIES), default='management')
     args = parser.parse_args()
     site, output = args.site.resolve(), args.output.resolve()
     assert (site / 'index.html').is_file(), 'compiled client required'
@@ -166,7 +167,7 @@ def main():
     progress = Progress(output)
     progress.mark('setup', 'start')
     head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
-    manifest = profile_policy.make_manifest(ROOT, 'management', head, uuid.uuid4().hex)
+    manifest = profile_policy.make_manifest(ROOT, args.profile, head, uuid.uuid4().hex)
     required = manifest['expected_names']
     progress.write(output / 'run-manifest.json', manifest)
     progress.write(output / 'required-check-names.json', required)
@@ -214,7 +215,7 @@ def main():
             binary = args.runtime_binary.resolve(strict=True)
             assert binary.is_file() and os.access(binary, os.X_OK)
             docker('cp', binary, container + ':/usr/local/bin/saturn')
-        identity = {'profile': 'management', 'nonce': manifest['nonce'], 'client_head': head, 'base_image': IMAGE, 'base_source': SOURCE,
+        identity = {'profile': args.profile, 'nonce': manifest['nonce'], 'client_head': head, 'base_image': IMAGE, 'base_source': SOURCE,
                     'image_id': image['Id'], 'repo_digests': image['RepoDigests'],
                     'client_files': {str(p.relative_to(site)): hashlib.sha256(p.read_bytes()).hexdigest()
                                      for p in sorted(site.rglob('*')) if p.is_file()}}
@@ -267,11 +268,12 @@ def main():
         docker('exec', container, 'test', '-d', f'/proc/{namespace["pid"]}/ns')
         delivered = docker('exec', container, 'sha256sum', '/app/static/web/public/index.html').split()[0]
         assert delivered == identity['client_files']['index.html']
-        # Health implies migrations completed; seed only the fresh managed disposable DB.
-        docker('cp', ROOT / 'scripts/seed-ui-configuration-fixtures.py', container + ':/app/ui-configuration-fixtures.py')
-        fixture_receipt = docker('exec', container, '/usr/bin/python3', '/app/ui-configuration-fixtures.py',
-                                 '--disposable-ui-fixture', '--skills-root', '/data/skills', '/data/state/saturn.db')
-        (output / 'configuration-seed.json').write_text(fixture_receipt + '\n')
+        if args.profile == 'management':
+            # Health implies migrations completed; seed only the fresh managed disposable DB.
+            docker('cp', ROOT / 'scripts/seed-ui-configuration-fixtures.py', container + ':/app/ui-configuration-fixtures.py')
+            fixture_receipt = docker('exec', container, '/usr/bin/python3', '/app/ui-configuration-fixtures.py',
+                                     '--disposable-ui-fixture', '--skills-root', '/data/skills', '/data/state/saturn.db')
+            (output / 'configuration-seed.json').write_text(fixture_receipt + '\n')
         child_env = os.environ.copy()
         child_env.update({'UI_RUNTIME_URL': url, 'UI_RUNTIME_EVIDENCE': str(output),
                           'UI_RUNTIME_OPERATOR_TOKEN': token,
@@ -279,7 +281,7 @@ def main():
                           'UI_RUNTIME_PROVIDER_CONTAINER': container,
                           'UI_RUNTIME_MANIFEST': str(output / 'run-manifest.json')})
         progress.mark('setup', 'end')
-        result = run_browser(['node', str(ROOT / 'scripts/ui-production-runtime-smoke.cjs')],
+        result = run_browser(['node', str(ROOT / 'scripts' / profile_policy.PROFILE_ENTRIES[args.profile])],
                              root=ROOT, env=child_env, output=output, progress=progress, required=required, manifest=manifest)
     except BaseException as error:
         primary = error
@@ -288,7 +290,7 @@ def main():
                                  secrets_to_redact, created=created, provider_started=provider_started)
         try:
             progress.write(output / 'launcher-result.json', {
-                'schema': 1, 'source_head': head, 'nonce': manifest['nonce'], 'profile': 'management',
+                'schema': 1, 'source_head': head, 'nonce': manifest['nonce'], 'profile': args.profile,
                 'returncode': result, 'primary_fault': type(primary).__name__ if primary else None,
                 'cleanup_faults': faults, 'complete': primary is None and result == 0 and not faults})
         except Exception:

@@ -19,12 +19,28 @@ ENTRY = 'scripts/ui-production-next16-management-runtime.cjs'
 
 
 class ManifestTest(unittest.TestCase):
-    def fixture(self):
-        manifest = policy.make_manifest(ROOT, 'management', HEAD, NONCE)
+    def fixture(self, profile='management'):
+        manifest = policy.make_manifest(ROOT, profile, HEAD, NONCE)
         result = {key:manifest[key] for key in ('schema','source_head','nonce','profile')}
         result.update(complete=True, failures=[], errors=[], checks=[
             {'name':name, 'passed':True} for name in manifest['expected_names']])
         return manifest, result
+
+    def test_ask_profile_contains_only_its_focused_source_checks(self):
+        manifest, result = self.fixture('asks')
+        self.assertEqual(manifest['expected_names'], sorted(policy.ASK_NAMES))
+        self.assertEqual(len(manifest['expected_names']), 5)
+        self.assertEqual(policy.validate_results(manifest, result)['executed'], 5)
+        self.assertIn('scripts/ui-production-asks-runtime.cjs', manifest['source_files'])
+        self.assertNotIn(ENTRY, manifest['source_files'])
+        result['profile'] = 'management'
+        with self.assertRaisesRegex(AssertionError, 'mismatched results: profile'):
+            policy.validate_results(manifest, result)
+        manifest['expected_names'][0] = 'substituted check'
+        result['profile'] = 'asks'
+        result['checks'][0]['name'] = 'substituted check'
+        with self.assertRaisesRegex(AssertionError, 'current source registry'):
+            policy.validate_results(manifest, result)
 
     def test_real_registry_has_exact_focused_checks_and_dependency_hashes(self):
         manifest, _ = self.fixture()

@@ -25,7 +25,7 @@ fn classify_callback_kind(
     }
 }
 
-fn row_to_callback(r: CallbackRow) -> Callback {
+pub(super) fn row_to_callback(r: CallbackRow) -> Callback {
     let status = CallbackStatus::from_str(&r.status).unwrap_or_else(|_| {
         warn!(id = %r.id, status = %r.status, "Invalid callback status, defaulting to Pending");
         CallbackStatus::Pending
@@ -160,7 +160,7 @@ mod test_hooks {
 
 /// SELECT with derived `target_id` (COALESCE ephemeral_parent_id else to_agent);
 /// `c.`-qualified since the `agents` join shares column names. Caller appends WHERE.
-const CALLBACK_SELECT_WITH_TARGET: &str = "SELECT c.id, c.sender_kind, c.sender_id, c.to_agent, c.status, c.created_at, c.expected_wait_secs, c.last_pinged_at, c.target_user_id, c.question, c.options, c.sub_questions, c.purpose, c.purpose_ref, c.response_payload, c.resolved_at, c.fail_reason, COALESCE(a.ephemeral_parent_id, c.to_agent) AS target_id FROM callbacks c LEFT JOIN agents a ON a.id = c.to_agent";
+pub(super) const CALLBACK_SELECT_WITH_TARGET: &str = "SELECT c.id, c.sender_kind, c.sender_id, c.to_agent, c.status, c.created_at, c.expected_wait_secs, c.last_pinged_at, c.target_user_id, c.question, c.options, c.sub_questions, c.purpose, c.purpose_ref, c.response_payload, c.resolved_at, c.fail_reason, COALESCE(a.ephemeral_parent_id, c.to_agent) AS target_id FROM callbacks c LEFT JOIN agents a ON a.id = c.to_agent";
 
 /// Idle, nonwaiting agents owing replies, throttled separately per callback.
 pub async fn list_agents_needing_callback_ping(
@@ -775,7 +775,10 @@ pub async fn get_pending_obligations(
 }
 
 /// Get a callback by ID.
-pub async fn get_callback(pool: &SqlitePool, id: &str) -> Result<Option<Callback>, sqlx::Error> {
+pub async fn get_callback<'e, E>(pool: E, id: &str) -> Result<Option<Callback>, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
     sqlx::query_as::<_, CallbackRow>(&format!(
         "SELECT {CALLBACK_COLUMNS}
          FROM callbacks WHERE id = ?"

@@ -1,4 +1,5 @@
 //! Controlled conversation views; submission and authority belong to adapters.
+mod asks;
 mod content;
 mod focus;
 mod model;
@@ -6,8 +7,9 @@ mod scroll;
 mod sizing;
 mod views;
 
+pub use asks::InlineAsk;
 pub use model::*;
-pub use views::{ActivityView, AttachmentPreview, Composer, Conversation, InlineAsk, RequestView};
+pub use views::{ActivityView, AttachmentPreview, Composer, Conversation, RequestView};
 
 #[cfg(feature = "ui-gallery")]
 pub mod preview;

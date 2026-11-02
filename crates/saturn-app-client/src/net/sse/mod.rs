@@ -448,6 +448,7 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
             purpose,
         ),
         SseEvent::AgentAskAgent {
+            exchange_id,
             asker_id,
             target_id,
             fork_id,
@@ -467,6 +468,7 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
                 target_id,
                 AskedQuestion {
                     callback_id,
+                    exchange_id,
                     asker: Asker::Agent(asker_id),
                     fork_id,
                     question,
@@ -479,6 +481,7 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
         // No asked-edge for user-asker (no user node to anchor to) — the orbiting
         // fork conveys activity; provenance + Q&A live in the Asked tab.
         SseEvent::UserAskAgent {
+            exchange_id,
             user_id,
             target_id,
             fork_id,
@@ -490,6 +493,7 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
                 target_id,
                 AskedQuestion {
                     callback_id,
+                    exchange_id,
                     asker: Asker::User(user_id),
                     fork_id,
                     question,

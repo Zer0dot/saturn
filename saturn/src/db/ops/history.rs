@@ -76,6 +76,44 @@ pub struct HistorySnapshot {
     pub revision: HistoryRevision,
 }
 
+pub(super) struct SnapshotMetadata {
+    pub message_id: Option<String>,
+    pub from_label: Option<String>,
+    pub created_at: i64,
+    pub origin: Option<String>,
+    pub task_labels: HashMap<String, String>,
+}
+
+impl HistorySnapshot {
+    pub(super) fn into_projectable_rows(
+        mut self,
+    ) -> Result<Vec<(ChatMessage, Option<SnapshotMetadata>)>, sqlx::Error> {
+        let inherited = self.messages.len() - self.revision.own_rows.len();
+        let own_messages = self.messages.split_off(inherited);
+        // Parent context is not a delivery into the side conversation.
+        let mut rows: Vec<_> = self
+            .messages
+            .into_iter()
+            .map(|message| (message, None))
+            .collect();
+        for (message, row) in own_messages.into_iter().zip(self.revision.own_rows) {
+            let json = serde_json::from_str(&row.message_json)
+                .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+            rows.push((
+                message,
+                Some(SnapshotMetadata {
+                    message_id: row.message_id,
+                    from_label: row.from_label,
+                    created_at: row.created_at,
+                    origin: row.origin,
+                    task_labels: crate::tools::task_metadata::preserved_labels(&json),
+                }),
+            ));
+        }
+        Ok(rows)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum HistoryCompactionMode {
     WholeReplace,
@@ -287,7 +325,7 @@ fn trim_trailing_non_self(rows: &mut Vec<(String, Option<String>)>) {
     }
 }
 
-async fn load_history_snapshot_on(
+pub(super) async fn load_history_snapshot_on(
     conn: &mut SqliteConnection,
     agent_id: &str,
 ) -> Result<Option<HistorySnapshot>, sqlx::Error> {

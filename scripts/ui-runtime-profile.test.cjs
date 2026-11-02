@@ -9,13 +9,14 @@ const {EventEmitter} = require('node:events');
 const {loadManifest,identity,validateResults,observeBrowserErrors,safeLocation,stackLocations} = require('./ui-runtime-profile.cjs');
 const root = path.resolve(__dirname,'..');
 const entry = 'scripts/ui-production-next16-management-runtime.cjs';
-const manifest = JSON.parse(execFileSync('python3',['-I','-B','-c', `
-import importlib.util,json
+function makeManifest(profile='management') { return JSON.parse(execFileSync('python3',['-I','-B','-c', `
+import importlib.util,json,sys
 from pathlib import Path
 s=importlib.util.spec_from_file_location('policy',Path('scripts/ui-runtime-profile.py'))
 p=importlib.util.module_from_spec(s);s.loader.exec_module(p)
-print(json.dumps(p.make_manifest(Path.cwd(),'management','a'*40,'b'*32)))
-`],{cwd:root,encoding:'utf8'}));
+print(json.dumps(p.make_manifest(Path.cwd(),sys.argv[1],'a'*40,'b'*32)))
+`,profile],{cwd:root,encoding:'utf8'})); }
+const manifest = makeManifest();
 function result(manifest) {
   return {...identity(manifest),complete:true,failures:[],errors:[],
     checks:manifest.expected_names.map(name=>({name,passed:true}))};
@@ -42,6 +43,20 @@ test('source-bound management manifests reject wrong identities, source bytes an
       fs.writeFileSync(file,JSON.stringify(value));
       assert.throws(()=>loadManifest(file,root,'a'.repeat(40)));
     }
+  } finally {fs.rmSync(dir,{recursive:true});}
+});
+test('Ask manifest admits only its five checks and cannot reuse management results',()=>{
+  const asks=makeManifest('asks'), dir=fs.mkdtempSync(path.join(os.tmpdir(),'ui-ask-profile-'));
+  const file=path.join(dir,'manifest.json');
+  try {
+    fs.writeFileSync(file,JSON.stringify(asks));
+    assert.equal(loadManifest(file,root,'a'.repeat(40)).profile,'asks');
+    assert.equal(asks.expected_names.length,5);
+    validateResults(asks,result(asks));
+    assert.throws(()=>validateResults(asks,result(manifest)));
+    asks.expected_names[0]='substituted check';
+    fs.writeFileSync(file,JSON.stringify(asks));
+    assert.throws(()=>loadManifest(file,root,'a'.repeat(40)));
   } finally {fs.rmSync(dir,{recursive:true});}
 });
 test('canonical manifests reject name substitutions and incomplete or extended hash graphs',()=>{
@@ -271,6 +286,10 @@ test('stack truncation discards a cut-mid-URL final line',()=>{
 });
 
 function initializerSource(site='primary') {
+  if(site==='asks') {
+    const source=fs.readFileSync(path.join(root,'scripts/ui-production-asks-runtime.cjs'),'utf8');
+    return extracted(source,'await context.addInitScript(','\n  const page =').trim().replace(/\);$/,'');
+  }
   const source=fs.readFileSync(path.join(root,'scripts/ui-production-runtime-smoke.cjs'),'utf8');
   assert(['primary','configuration'].includes(site));
   const boundaries=site==='primary'
@@ -289,14 +308,14 @@ function storageInitializer(site,protocol,storageDenied=false) {
   vm.runInNewContext('('+initializerSource(site)+')()',globals);
   return {writes,accesses};
 }
-test('both actual tutorial bootstraps skip opaque storage',()=>{
-  for(const site of ['primary','configuration'])for(const protocol of ['data:','about:','blob:','file:']){
+test('all actual tutorial bootstraps skip opaque storage',()=>{
+  for(const site of ['primary','configuration','asks'])for(const protocol of ['data:','about:','blob:','file:']){
     const value=storageInitializer(site,protocol,true);
     assert.equal(value.accesses,0);assert.deepEqual(value.writes,[]);
   }
 });
-test('both actual tutorial bootstraps preserve HTTP writes and ordinary storage failures',()=>{
-  for(const site of ['primary','configuration']){
+test('all actual tutorial bootstraps preserve HTTP writes and ordinary storage failures',()=>{
+  for(const site of ['primary','configuration','asks']){
     for(const protocol of ['http:','https:']){
       const value=storageInitializer(site,protocol);
       assert.equal(value.accesses,1);assert.equal(value.writes.length,1);
@@ -307,7 +326,7 @@ test('both actual tutorial bootstraps preserve HTTP writes and ordinary storage 
   }
 });
 test('independent errors survive opaque bootstraps and fail the actual global callback',async()=>{
-  for(const site of ['primary','configuration']){
+  for(const site of ['primary','configuration','asks']){
     storageInitializer(site,'data:',true);
     const errors=[],browser={async newContext(){return new EventEmitter();}};
     observeBrowserErrors(browser,errors);

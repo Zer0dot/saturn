@@ -1,4 +1,5 @@
 pub mod api;
+mod ask_snapshot;
 pub mod backup;
 pub mod callback_answer;
 mod callback_delivery;

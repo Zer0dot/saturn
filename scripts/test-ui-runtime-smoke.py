@@ -176,8 +176,8 @@ class LauncherProgressTest(unittest.TestCase):
                     self.assertEqual(saved['browser-abort.json']['reason'], 'AssertionError')
                     self.assertNotIn('profile-summary.json', saved)
 
-    def test_launcher_rejects_profile_selection_before_starting_a_runtime(self):
-        for profile in ('management', 'full'):
+    def test_launcher_rejects_unknown_profiles_before_starting_a_runtime(self):
+        for profile in ('unknown', 'full'):
             with self.subTest(profile=profile), \
                  patch('sys.argv',['launcher','--site','/unused','--output','/unused','--profile',profile]), \
                  patch.object(launcher,'docker') as docker:
@@ -186,7 +186,12 @@ class LauncherProgressTest(unittest.TestCase):
                 self.assertEqual(caught.exception.code, 2)
                 docker.assert_not_called()
 
-    def test_actual_main_keeps_profile_manifest_through_namespace_and_final_receipt(self):
+    def test_actual_main_keeps_each_profile_through_namespace_and_final_receipt(self):
+        for profile, count in [('management', 41), ('asks', 5)]:
+            with self.subTest(profile=profile):
+                self.exercise_main(profile, count)
+
+    def exercise_main(self, profile, count):
         with tempfile.TemporaryDirectory() as directory:
             site, output = Path(directory,'site'), Path(directory,'output')
             site.mkdir(); (site / 'index.html').write_text('synthetic compiled client')
@@ -207,8 +212,9 @@ class LauncherProgressTest(unittest.TestCase):
             browser_helper=launcher.run_browser
             def browser(command,**options):
                 manifest=options['manifest']
-                self.assertEqual(manifest['profile'],'management')
-                self.assertEqual(len(manifest['expected_names']),41)
+                self.assertEqual(manifest['profile'],profile)
+                self.assertEqual(len(manifest['expected_names']),count)
+                self.assertEqual(command[-1],str(launcher.ROOT/'scripts'/launcher.profile_policy.PROFILE_ENTRIES[profile]))
                 def node(*args,**kwargs):
                     record={key:manifest[key] for key in ('schema','source_head','nonce','profile')}
                     record.update(complete=True,checks=[{'name':name,'passed':True} for name in manifest['expected_names']],failures=[],errors=[])
@@ -223,7 +229,7 @@ class LauncherProgressTest(unittest.TestCase):
                 status=200
                 def __enter__(self): return self
                 def __exit__(self,*args): pass
-            with patch('sys.argv',['launcher','--site',str(site),'--output',str(output)]), \
+            with patch('sys.argv',['launcher','--site',str(site),'--output',str(output),'--profile',profile]), \
                  patch.object(launcher.shutil,'disk_usage',return_value=SimpleNamespace(free=9*1024**3)), \
                  patch.object(launcher.subprocess,'check_output',return_value=head), \
                  patch.object(launcher,'docker',side_effect=docker), \
@@ -237,7 +243,7 @@ class LauncherProgressTest(unittest.TestCase):
             self.assertEqual(receipt['cleanup_faults'],[])
             for key in ('schema','source_head','nonce','profile'):
                 self.assertEqual(receipt[key],manifest[key])
-            self.assertEqual(json.loads((output/'profile-summary.json').read_text())['executed'],41)
+            self.assertEqual(json.loads((output/'profile-summary.json').read_text())['executed'],count)
 
 
     def test_cleanup_attempts_removal_despite_receipt_failure_and_reports_removal_failure(self):

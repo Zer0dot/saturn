@@ -162,17 +162,25 @@ pub(super) fn use_conversation(
     let mut conv_history = history.clone();
     let on_conversation = use_callback(move |intent: ConversationIntent| {
         match intent {
-            ConversationIntent::OpenAsk(callback) => {
+            ConversationIntent::OpenAsk(callback) => asks.open(&callback, false),
+            ConversationIntent::ContinueAskHere(callback) => asks.open(&callback, true),
+            ConversationIntent::ContinueAsk(callback) => asks.promote(callback),
+            ConversationIntent::ToggleAsk(id) => asks.toggle(&id),
+            ConversationIntent::AskFollowupDraft { exchange_id, text } => {
+                asks.draft(exchange_id, text)
+            }
+            ConversationIntent::SubmitAskFollowup(id) => asks.follow_up(id),
+            ConversationIntent::RefreshAsk(_) => asks.refresh(),
+            ConversationIntent::OpenAskPromotion(id) => asks.open_promotion(id),
+            ConversationIntent::NewAsk => {
                 if let Some(target) = ui.peek().selected_node.clone() {
-                    if asks
-                        .asked
-                        .peek()
-                        .by_target
-                        .get(&target)
-                        .is_some_and(|rows| rows.iter().any(|row| row.callback_id == callback))
-                    {
-                        asks.state.write().docked.insert(target, callback);
+                    let text = drafts.peek().chat_text(&target).to_owned();
+                    if ask_question(&text).is_none() {
+                        drafts
+                            .write()
+                            .set_chat_text(&target, format!("/ask {text}"));
                     }
+                    focus_composer();
                 }
             }
             ConversationIntent::LoadOlder => conv_history.clone().older(),
@@ -204,7 +212,6 @@ pub(super) fn use_conversation(
             intent @ (ConversationIntent::BeginEdit(_)
             | ConversationIntent::ForkFrom(_)
             | ConversationIntent::ClearQueue
-            | ConversationIntent::ContinueAsk(_)
             | ConversationIntent::RemoveQueued(_)) => on_controls.call(intent),
             ConversationIntent::DismissFailedSend(_) => {}
             ConversationIntent::AnswerDraft {
@@ -441,7 +448,6 @@ pub(super) fn use_conversation(
             .into_iter()
             .find(|question| question.callback_id == id && projection::protected(question))
     });
-    let inline_ask = selected.as_deref().and_then(|id| asks.inline(id));
     let ask_error = selected
         .as_ref()
         .and_then(|id| asks.state.read().errors.get(id).cloned());
@@ -496,11 +502,6 @@ pub(super) fn use_conversation(
             if let Some(error) = inbox_error {
                 p { role: "alert", "{error}" }
                 ActionButton { label: "Refresh queue", onclick: move |_| { retry_history.retry += 1; } }
-            }
-            if let Some((callback, ask)) = inline_ask {
-                InlineAsk { id: callback, ask, on_intent: on_conversation, on_close: move |_| {
-                    if let Some(id) = ui.peek().selected_node.clone() { asks.state.write().docked.remove(&id); }
-                } }
             }
             if let Some(error) = ask_error { p { role: "alert", class: "cv-muted", "{error}" } }
             Composer { display, commands, ask_available, placeholder: if selected.is_none() { "What will you build next?" } else { "Message…" }, on_intent: on_composer, on_attachments }

@@ -536,8 +536,7 @@ async fn continue_uses_the_sources_current_config_not_the_ask_snapshot() {
 
 #[tokio::test]
 async fn continue_after_real_ask_keeps_the_addendum() {
-    // End-to-end via the real `POST /ask` path (not a hand-built fork): the
-    // source's addendum must reach the continued agent.
+    // Promotion after native Ask settlement must retain the source addendum.
     let (app, pool, cookie) = crate::common::test_app_authed().await;
     let source = db::create_agent(
         &pool,
@@ -570,6 +569,17 @@ async fn continue_after_real_ask_keeps_the_addendum() {
         serde_json::from_slice(&bytes).unwrap()
     };
     let fork_id = ask_body["fork_id"].as_str().unwrap();
+    let pending = app
+        .clone()
+        .oneshot(continue_req(fork_id, &cookie, json!({})))
+        .await
+        .unwrap();
+    assert_eq!(pending.status(), StatusCode::CONFLICT);
+    assert!(
+        db::fulfill_callback(&pool, ask_body["callback_id"].as_str().unwrap())
+            .await
+            .unwrap()
+    );
 
     let resp = app
         .clone()

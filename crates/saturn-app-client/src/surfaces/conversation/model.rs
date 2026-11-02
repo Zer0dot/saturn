@@ -71,6 +71,7 @@ pub enum TranscriptEntry {
         attachments: Vec<AttachmentDisplay>,
     },
     Activity(ActivityBlock),
+    Ask(AskExchangeDisplay),
     Request(HumanRequest),
     FailedSend {
         id: String,
@@ -85,6 +86,7 @@ impl TranscriptEntry {
             Self::Human(message) => &message.id,
             Self::Assistant { id, .. } | Self::FailedSend { id, .. } => id,
             Self::Activity(block) => &block.id,
+            Self::Ask(ask) => &ask.id,
             Self::Request(request) => &request.id,
         }
     }
@@ -333,6 +335,47 @@ pub struct AgentAsk {
     pub presentation: AskPresentation,
 }
 
+#[derive(Clone, PartialEq)]
+pub struct AskExchangeDisplay {
+    pub id: String,
+    pub exchange_id: String,
+    pub respondent: String,
+    pub turns: Vec<AskTurnDisplay>,
+    pub collapsed: bool,
+    pub continuing: bool,
+    pub draft: String,
+    pub busy: bool,
+    pub loaded: bool,
+    pub error: Option<String>,
+    pub promoted: Option<AskPromotion>,
+}
+
+impl AskExchangeDisplay {
+    pub fn pending(&self) -> bool {
+        self.turns
+            .last()
+            .is_none_or(|turn| turn.answer.is_none() && turn.failure.is_none())
+    }
+
+    pub fn can_continue(&self) -> bool {
+        self.loaded && !self.busy && !self.pending() && self.promoted.is_none()
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub struct AskTurnDisplay {
+    pub callback_id: String,
+    pub question: String,
+    pub answer: Option<String>,
+    pub failure: Option<String>,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct AskPromotion {
+    pub id: String,
+    pub title: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AskPresentation {
     ContextQuestion,
@@ -421,6 +464,16 @@ pub enum ConversationIntent {
     RemoveQueued(String),
     ClearQueue,
     ContinueAsk(String),
+    ContinueAskHere(String),
+    ToggleAsk(String),
+    AskFollowupDraft {
+        exchange_id: String,
+        text: String,
+    },
+    SubmitAskFollowup(String),
+    RefreshAsk(String),
+    OpenAskPromotion(String),
+    NewAsk,
     OpenAsk(String),
     ForkFrom(String),
     SendNow(String),

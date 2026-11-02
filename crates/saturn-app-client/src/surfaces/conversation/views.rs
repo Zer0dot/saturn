@@ -185,7 +185,7 @@ pub fn Conversation(
                     p { class: "cv-empty", "Start a conversation" }
                 }
                 for entry in &display.entries {
-                    div { key: "{entry.id()}", class: if matches!(entry, TranscriptEntry::Human(_) | TranscriptEntry::Assistant { .. }) { "cv-entry cv-message-entry" } else { "cv-entry" }, "data-entry-id": entry.id(),
+                    div { key: "{entry.id()}", class: if matches!(entry, TranscriptEntry::Human(_) | TranscriptEntry::Assistant { .. }) { "cv-entry cv-message-entry" } else if matches!(entry, TranscriptEntry::Ask(_)) { "cv-entry cv-ask-entry" } else { "cv-entry" }, "data-entry-id": entry.id(),
                         match entry {
                             TranscriptEntry::Human(message) => rsx! {
                                 HumanMessageView { message: message.clone(), viewer_id: display.viewer_id.clone(), mode: EditMode::RewindRerun, on_intent,
@@ -202,6 +202,7 @@ pub fn Conversation(
                                     recorded_date: display.recorded_dates.get(entry.id()).cloned(),
                                 }
                             },
+                            TranscriptEntry::Ask(ask) => rsx! { InlineAsk { display: ask.clone(), conversation_id: display.id.clone(), on_intent, on_copy, copy_feedback: copy_feedback.clone() } },
                             TranscriptEntry::Activity(block) => rsx! { ActivityView { block: block.clone(), on_intent: Some(on_intent) } },
                             TranscriptEntry::Request(request) => rsx! { RequestView { request: request.clone(), on_intent } },
                             TranscriptEntry::FailedSend { id, text, error } => {
@@ -856,34 +857,6 @@ fn ActivityEventBody(
 }
 
 #[component]
-pub fn InlineAsk(
-    id: String,
-    ask: AgentAsk,
-    on_intent: EventHandler<ConversationIntent>,
-    on_close: EventHandler<()>,
-) -> Element {
-    let pending = ask.answer.is_none() && ask.failure.is_none();
-    rsx! {
-        Styles {}
-        section { class: "ui-conversation cv-inline-ask", aria_label: "Snapshot Ask", "data-callback-id": id,
-            div { class: "cv-inline-ask-head", b { "Ask {ask.respondent}" }
-                button { r#type: "button", aria_label: "Close Ask card", onclick: move |_| on_close.call(()), "×" }
-            }
-            div { class: "cv-inline-ask-content",
-                div { class: "cv-ask-question", "{ask.question}" }
-                if pending { p { role: "status", class: "cv-muted", "Asking…" } }
-                if let Some(answer) = ask.answer { div { class: "cv-ask-answer", "{answer}" } }
-                if let Some(error) = ask.failure { p { role: "alert", "{error}" } }
-                if let Some(callback) = ask.continue_id {
-                    ActionButton { label: "Continue in new agent", onclick: move |_| on_intent.call(ConversationIntent::ContinueAsk(callback.clone())) }
-                }
-            }
-            p { class: "cv-ask-context", "Read-only snapshot · not added to this agent’s context. Full exchange retained in history." }
-        }
-    }
-}
-
-#[component]
 fn AgentAskBody(ask: AgentAsk, on_intent: Option<EventHandler<ConversationIntent>>) -> Element {
     match ask.presentation {
         AskPresentation::ContextQuestion => rsx! {
@@ -905,7 +878,7 @@ fn AgentAskBody(ask: AgentAsk, on_intent: Option<EventHandler<ConversationIntent
                     ActionButton { label: "View Ask", onclick: { let callback = callback.clone(); move |_| on_intent.call(ConversationIntent::OpenAsk(callback.clone())) } }
                 }
                 if ask.delivery == AskDelivery::Snapshot {
-                    div { class: "cv-ask-context", "Snapshot Ask · based on {ask.respondent}’s last completed context. This exchange wasn’t added to {ask.respondent}’s conversation context." }
+                    div { class: "cv-ask-context", "Snapshot Ask · based on {ask.respondent}’s context through receipt. This exchange wasn’t added to {ask.respondent}’s conversation context." }
                 }
             }
         },
@@ -920,6 +893,8 @@ fn AgentAskBody(ask: AgentAsk, on_intent: Option<EventHandler<ConversationIntent
                     div { class: "cv-ask-answer", "{ask.answer.as_deref().unwrap_or_default()}" }
                 }
                 if let (Some(callback), Some(on_intent)) = (&ask.continue_id, on_intent) {
+                    ActionButton { label: "View Ask", onclick: { let callback = callback.clone(); move |_| on_intent.call(ConversationIntent::OpenAsk(callback.clone())) } }
+                    ActionButton { label: "Continue here", onclick: { let callback = callback.clone(); move |_| on_intent.call(ConversationIntent::ContinueAskHere(callback.clone())) } }
                     ActionButton { label:"Continue in new agent", onclick: { let callback = callback.clone(); move |_| on_intent.call(ConversationIntent::ContinueAsk(callback.clone())) } }
                 }
                 if ask.delivery == AskDelivery::Snapshot {

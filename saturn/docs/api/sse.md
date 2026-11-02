@@ -60,8 +60,8 @@ The JSON payload always includes a `type` field (snake_case version of the event
 | `agent.reasoning_chunk` | agent_id, content | Batched reasoning/thinking chunk from streaming LLM response |
 | `agent.stream_end` | agent_id | LLM streaming finished for this turn |
 | `agent.ask_user` | agent_id, agent_title, callback_id, question, options, sub_questions, target_user, purpose | Agent is asking the user one or more questions (batched into one callback) |
-| `agent.ask_agent` | asker_id, target_id, fork_id, callback_id, question, options | Agent forked another agent via `ask_agent` for an ephemeral one-turn answer |
-| `user.ask_agent` | user_id, target_id, fork_id, callback_id, question, options | User forked an agent via `POST /agents/{id}/ask` |
+| `agent.ask_agent` | asker_id, target_id, fork_id, callback_id, question, options, exchange_id? | Agent forked another agent via `ask_agent` for an ephemeral one-turn answer |
+| `user.ask_agent` | user_id, target_id, fork_id, callback_id, question, options, exchange_id? | User forked an agent via `POST /agents/{id}/ask` |
 | `schedule.fire_forked` | schedule_id, target_id, fork_id, callback_id, message | Ephemeral schedule fired and forked the target |
 | `watcher.fire_forked` | watcher_id, target_id, fork_id, callback_id, message | Ephemeral watcher fired and forked the target |
 | `user.callback_fulfilled` | callback_id, user_id, response, options | A user's outbound ask was answered — `response` carries the fork's reply inline |
@@ -582,8 +582,9 @@ Server-side encryption does not depend on rendering: `purpose` is a UX hint, not
 }
 ```
 
-`ask_agent` created a one-turn fork with the target's history through a snapshot rowid; its turn
-output answers, then it auto-terminates. Parallel asks use concurrent forks. Render `fork_id` as a
+`ask_agent` created a hidden one-turn execution with frozen public context, including the target's
+available active turn without interruption. Its output answers, then it auto-terminates. `exchange_id`
+when present is the initial callback ID; parallel initial asks create independent exchanges. Render `fork_id` as a
 dashed/translucent orbital satellite of `target_id`, plus a transient dotted asker→target (not
 asker→fork) edge. Remove both after the matching `callback.fulfilled`/`callback.failed` and
 `agent.terminated` events.
@@ -604,7 +605,10 @@ asker→fork) edge. Remove both after the matching `callback.fulfilled`/`callbac
 
 User mirror of `agent.ask_agent`, emitted by `POST /agents/{id}/ask`; the orbital view is identical,
 but the dotted ask edge starts at the user. `user_id` supports client filtering and future per-user SSE
-gating.
+gating. Inline follow-ups emit this event with the current user, a new `fork_id`/`callback_id`,
+the original persistent `target_id`, and the same optional `exchange_id`. Refetch
+`GET /agents/{fork_id}/ask-exchange` on callback terminal events and SSE reconnect to restore all
+turns and promotion state. Replayed follow-up requests emit no duplicate events.
 
 ### schedule.fire_forked
 

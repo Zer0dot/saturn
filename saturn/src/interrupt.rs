@@ -21,6 +21,7 @@ pub struct InterruptEntry {
     finalization: Arc<Mutex<()>>,
     compactions: Arc<AtomicUsize>,
     resolved_model: Option<String>,
+    pub(crate) ask_context: Arc<std::sync::Mutex<Option<crate::ask_snapshot::ActiveAskContext>>>,
 }
 
 impl From<watch::Sender<Option<InterruptCause>>> for InterruptEntry {
@@ -30,6 +31,7 @@ impl From<watch::Sender<Option<InterruptCause>>> for InterruptEntry {
             finalization: Arc::new(Mutex::new(())),
             compactions: Arc::new(AtomicUsize::new(0)),
             resolved_model: None,
+            ask_context: Default::default(),
         }
     }
 }

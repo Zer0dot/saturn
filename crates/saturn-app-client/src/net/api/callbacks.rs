@@ -4,7 +4,7 @@ use super::{api_call, get, post, BASE_URL};
 use crate::models::{AskedQuestion, AskedQuestionStatus, Asker, PendingQuestion};
 
 /// Typed asker on a `Callback` row. `id` is omitted when `kind == "system"`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct AskerRef {
     pub kind: String,
     #[serde(default)]
@@ -12,7 +12,7 @@ pub struct AskerRef {
 }
 
 /// Pending callbacks from `GET /callbacks/pending`; only fields the UI uses.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct PendingCallback {
     pub id: String,
     pub asker: AskerRef,
@@ -58,8 +58,9 @@ pub async fn fetch_pending_callbacks() -> Result<Vec<PendingCallback>, String> {
 }
 
 #[allow(dead_code)]
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct AskAgentResponse {
+    pub exchange_id: String,
     pub fork_id: String,
     pub callback_id: String,
 }
@@ -84,9 +85,11 @@ pub async fn ask_agent(
 }
 
 /// Row from `GET /agents/{id}/asked-questions`; missing fields default (old rows).
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct AskedQuestionRow {
     pub id: String,
+    #[serde(default)]
+    pub exchange_id: Option<String>,
     pub asker: AskerRef,
     /// The answering ephemeral fork; persistent target is the route param.
     pub to_agent: String,
@@ -128,6 +131,7 @@ impl From<AskedQuestionRow> for AskedQuestion {
         };
         AskedQuestion {
             callback_id: row.id,
+            exchange_id: row.exchange_id,
             asker,
             fork_id: row.to_agent,
             question: row.question.unwrap_or_default(),
@@ -155,6 +159,64 @@ pub async fn fetch_asked_questions(
     .await
 }
 
+#[cfg(feature = "ui-production")]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct AskExchangeResponse {
+    pub exchange_id: String,
+    pub root_callback_id: String,
+    pub target_id: String,
+    pub latest_fork_id: String,
+    pub promoted_agent_id: Option<String>,
+    pub turns: Vec<AskedQuestionRow>,
+}
+
+#[cfg(feature = "ui-production")]
+impl AskExchangeResponse {
+    pub fn valid_for(&self, target: &str, exchange: &str) -> bool {
+        let mut ids = std::collections::HashSet::new();
+        self.target_id == target
+            && self.exchange_id == exchange
+            && self.root_callback_id == exchange
+            && self
+                .turns
+                .first()
+                .is_some_and(|t| t.id == self.root_callback_id)
+            && self
+                .turns
+                .last()
+                .is_some_and(|t| t.to_agent == self.latest_fork_id)
+            && self.turns.iter().all(|t| {
+                ids.insert(&t.id) && matches!(t.status.as_str(), "pending" | "fulfilled" | "failed")
+            })
+    }
+}
+
+#[cfg(feature = "ui-production")]
+pub async fn fetch_ask_exchange(fork_id: &str) -> Result<AskExchangeResponse, String> {
+    api_call(
+        get(&format!("{BASE_URL}/agents/{fork_id}/ask-exchange")),
+        None,
+        "fetch_ask_exchange",
+        false,
+    )
+    .await
+}
+
+#[cfg(feature = "ui-production")]
+pub async fn follow_up_ask(
+    fork_id: &str,
+    question: &str,
+    request_id: &str,
+) -> Result<AskAgentResponse, String> {
+    api_call(
+        post(&format!("{BASE_URL}/agents/{fork_id}/follow_up")),
+        Some(&serde_json::json!({"question": question, "request_id": request_id})),
+        "follow_up_ask",
+        false,
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,6 +224,7 @@ mod tests {
     fn row(kind: &str, id: Option<&str>, status: &str) -> AskedQuestionRow {
         AskedQuestionRow {
             id: "cb1".to_string(),
+            exchange_id: None,
             asker: AskerRef {
                 kind: kind.to_string(),
                 id: id.map(str::to_string),

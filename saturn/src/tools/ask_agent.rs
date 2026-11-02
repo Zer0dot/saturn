@@ -1,22 +1,16 @@
 //! ask_agent tool - ephemerally ask another agent a question.
 //!
 //! Forks the target into a one-turn ephemeral responder that inherits its
-//! history via `ephemeral_history_snapshot_rowid`, answers with its turn output,
+//! available active context into frozen owned history, answers with its turn output,
 //! auto-terminates — history stays untouched; parallel asks run as concurrent,
 //! non-serializing forks with a reduced toolset whose spawns cascade ephemeral.
 
 use super::{ToolContext, ToolResult};
 use crate::db::{self, MessageSender};
-use crate::events::{self, SystemEvent};
-use crate::trigger_fork::{self, AskForkParams, ForkSetupError, ForkSetupStep};
+use crate::trigger_fork;
 use genai::chat::Tool;
 use serde_json::{json, Value};
 use tracing::info;
-
-/// Injected into the fork's history as a `from_label='system'` row (not a
-/// system-prompt suffix) so the parent's prompt stays byte-identical for
-/// prefix-cache hits; canonical here so materialize-fork can strip it.
-const FORK_GUIDANCE: &str = crate::fork_guidance::ASK_FORK_GUIDANCE;
 
 pub fn tool() -> Tool {
     Tool::new("ask_agent")
@@ -60,6 +54,10 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     let Some(question) = args.get("question").and_then(|v| v.as_str()) else {
         return ToolResult::Error("Missing 'question'".into());
     };
+
+    if question.trim().is_empty() {
+        return ToolResult::Error("Question must not be empty".into());
+    }
 
     let options: Vec<String> = args
         .get("options")
@@ -107,87 +105,35 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         ));
     }
 
-    // Snapshot taken pre-inflight so a mid-reply fork starts from the last
-    // settled turn; not transactional with the fork setup, but the race is
-    // invisible and acceptable since asks are best-effort.
-    let snapshot_rowid = match db::get_pre_inflight_snapshot_rowid(ctx.pool, &target.id).await {
-        Ok(r) => r,
-        Err(e) => return ToolResult::Error(format!("Failed to read parent snapshot: {}", e)),
-    };
+    let snapshot = crate::ask_snapshot::capture(ctx.interrupt_map, &target.id);
 
     let expected_wait = args
         .get("expected_wait_secs")
         .and_then(|v| v.as_u64())
         .unwrap_or(ctx.config.callback_ping_interval_secs)
         .max(ctx.config.callback_ping_interval_secs);
-    let opts_ref: Option<&[String]> = if options.is_empty() {
-        None
-    } else {
-        Some(&options)
-    };
-
-    let spawn = trigger_fork::spawn_ask_fork(
+    let asker = MessageSender::Agent(ctx.agent_id.to_string());
+    let round = match db::create_initial_ask(
         ctx.pool,
-        ctx.events,
-        ctx.interrupt_map,
-        ctx.workspace,
         &target,
-        AskForkParams {
-            asker: MessageSender::Agent(ctx.agent_id.to_string()),
-            caller_label: ctx.agent_id.to_string(),
-            guidance: FORK_GUIDANCE,
-            expected_wait_secs: expected_wait,
-            question: Some(question),
-            options: opts_ref,
-            workstream: target.workstream.as_deref(),
-            payload: question,
-            event_payload: None,
-            snapshot_rowid,
-        },
+        &asker,
+        question,
+        &options,
+        expected_wait,
+        snapshot.as_deref(),
     )
-    .await;
-    let (fork, callback) = match spawn {
-        Ok(t) => t,
-        Err(e) => return ToolResult::Error(setup_error_message(e)),
+    .await
+    {
+        Ok(round) => round,
+        Err(error) => return ToolResult::Error(format!("Could not create Ask: {error}")),
     };
-
-    events::emit(
-        ctx.events,
-        SystemEvent::AgentAskAgent {
-            asker_id: ctx.agent_id.to_string(),
-            target_id: target.id.clone(),
-            fork_id: fork.id.clone(),
-            callback_id: callback.id.clone(),
-            question: question.to_string(),
-            options,
-        },
-    );
-
-    info!(
-        agent_id = %ctx.agent_id,
-        target_id = %target.id,
-        fork_id = %fork.id,
-        callback_id = %callback.id,
-        "ask_agent: ephemeral fork created and question dispatched"
-    );
-
+    trigger_fork::emit_question_round(ctx.events, &round, &target.id, &asker, question, &options);
+    info!(agent_id = %ctx.agent_id, target_id = %target.id, fork_id = %round.fork.id, "Ask side exchange created");
     ToolResult::Success(json!({
-        "status": "asked",
-        "fork_id": fork.id,
-        "callback_id": callback.id,
-        "note": "Ephemeral fork created from the target with its history. Continue with other work; the answer arrives as a CallbackResponse message. The fork terminates after answering — no follow-up turn."
+        "status": "asked", "fork_id": round.fork.id, "callback_id": round.callback.id,
+        "exchange_id": round.exchange_id,
+        "note": "A read-only snapshot fork will answer via CallbackResponse. The target is not interrupted or changed; this execution terminates after answering."
     }))
-}
-
-/// Maps spine failures to ask_agent's LLM-visible error strings.
-fn setup_error_message(e: ForkSetupError) -> String {
-    match e.step {
-        ForkSetupStep::CreateAgent => format!("Failed to create ephemeral fork: {}", e.source),
-        ForkSetupStep::Marker => format!("Failed to insert fork system marker: {}", e.source),
-        ForkSetupStep::CreateCallback => format!("Failed to create callback: {}", e.source),
-        ForkSetupStep::PinCallback => format!("Failed to pin spawn callback: {}", e.source),
-        ForkSetupStep::EnqueueMessage => format!("Failed to enqueue question: {}", e.source),
-    }
 }
 
 #[cfg(test)]

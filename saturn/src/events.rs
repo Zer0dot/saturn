@@ -247,6 +247,8 @@ pub enum SystemEvent {
         callback_id: String,
         question: String,
         options: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exchange_id: Option<String>,
     },
     /// User-as-asker mirror of `AgentAskAgent` (`POST /agents/:id/ask`); the
     /// "asked" edge originates at the user node. `user_id` lets clients filter
@@ -258,6 +260,8 @@ pub enum SystemEvent {
         callback_id: String,
         question: String,
         options: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exchange_id: Option<String>,
     },
     /// Schedule-fire-as-fork mirror of `AgentAskAgent`/`UserAskAgent`; emitted
     /// when an ephemeral schedule spawns a fork against the target. Groups

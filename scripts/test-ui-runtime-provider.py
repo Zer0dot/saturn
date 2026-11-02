@@ -10,6 +10,90 @@ spec.loader.exec_module(provider)
 
 
 class ToolWireTest(unittest.TestCase):
+    def test_ask_fixture_uses_one_real_tool_call_and_holds_only_model_stream(self):
+        import io
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        target = '11111111-2222-4333-8444-555555555555'
+        tool = provider.fixture_tool('UI lifecycle asks a2a target:' + target + '.', [])
+        self.assertEqual(tool['function']['name'], 'ask_agent')
+        # ask_agent resolves an exact title, unlike the REST endpoints' IDs.
+        self.assertEqual(json.loads(tool['function']['arguments'])['target_agent'],
+                         'UI Ask active agent receiver')
+        driver = Path(__file__).with_name('ui-production-asks-runtime.cjs').read_text()
+        self.assertIn("create('UI Ask active agent receiver')", driver)
+        self.assertNotEqual(json.loads(tool['function']['arguments'])['target_agent'], target)
+        self.assertIsNone(provider.fixture_tool('UI lifecycle asks a2a target:' + target + '.',
+                                              [{'role': 'assistant', 'tool_calls': [tool]}]))
+        request = json.dumps({'model': 'mock', 'stream': True, 'messages': [
+            {'role': 'user', 'content': provider.ASK_RECEIVER}]}).encode()
+        handler = provider.Provider.__new__(provider.Provider)
+        handler.path = '/v1/chat/completions'
+        handler.headers = {'Content-Length': str(len(request))}
+        handler.rfile, handler.wfile = io.BytesIO(request), io.BytesIO()
+        handler.server = SimpleNamespace(request_log=None)
+        statuses = []
+        handler.send_response = statuses.append
+        handler.send_header = lambda *args: None
+        handler.end_headers = lambda: None
+        handler.send_error = lambda *args: self.fail(str(args))
+        def while_held(timeout):
+            self.assertEqual(timeout, 60)
+            visible = handler.wfile.getvalue().decode()
+            frames = [json.loads(line.removeprefix('data: '))
+                      for line in visible.splitlines() if line.startswith('data: ')]
+            # One short delta is buffered by the real executor, so merely finding
+            # a raw sentinel in the wire is not evidence of browser publication.
+            self.assertGreaterEqual(len(frames), 4)
+            text = ''.join(frame['choices'][0]['delta']['content'] for frame in frames)
+            self.assertEqual(text.strip(), provider.ASK_PUBLIC)
+            self.assertNotIn(provider.ASK_LATER, text)
+            return True
+        with patch.object(provider.ASK_RELEASE, 'clear') as clear, \
+             patch.object(provider.ASK_RELEASE, 'wait', side_effect=while_held) as wait:
+            handler.do_POST()
+        clear.assert_called_once()
+        wait.assert_called_once()
+        self.assertEqual(statuses, [200])
+        final_frames = [json.loads(line.removeprefix('data: '))
+                        for line in handler.wfile.getvalue().decode().splitlines()
+                        if line.startswith('data: ') and line != 'data: [DONE]']
+        text = ''.join(frame['choices'][0]['delta']['content'] for frame in final_frames)
+        self.assertEqual(text.strip(), provider.ASK_PUBLIC + ' ' + provider.ASK_LATER)
+        handler.path = '/__asks/release'
+        with patch.object(provider.ASK_RELEASE, 'set') as release:
+            handler.do_POST()
+        release.assert_called_once()
+        self.assertEqual(statuses, [200, 204])
+
+    def test_agent_ask_callback_resumes_only_after_its_scripted_tool_call(self):
+        import io
+        import json
+        from types import SimpleNamespace
+        for called in [False, True]:
+            with self.subTest(called=called):
+                messages = ([{'role': 'assistant', 'tool_calls': [{'id': 'asks-a2a'}]}] if called else [])
+                messages.append({'role': 'user', 'content':
+                    '[unknown time]\nFrom: fixture (agent:fork)\nType: CallbackResponse\n'
+                    '(Response to callback: fixture)\n\n'
+                    'Runtime reply retained for: UI lifecycle asks a2a question. '})
+                raw = json.dumps({'model': 'mock', 'stream': False, 'messages': messages}).encode()
+                handler = provider.Provider.__new__(provider.Provider)
+                handler.path = '/v1/chat/completions'
+                handler.headers = {'Content-Length': str(len(raw))}
+                handler.rfile, handler.wfile = io.BytesIO(raw), io.BytesIO()
+                handler.server = SimpleNamespace(request_log=None)
+                statuses = []
+                handler.send_response = statuses.append
+                handler.send_header = lambda *args: None
+                handler.end_headers = lambda: None
+                handler.send_error = lambda status, *_: statuses.append(status)
+                handler.do_POST()
+                self.assertEqual(statuses, [200 if called else 400])
+                if called:
+                    self.assertIn('asks a2a callback received', handler.wfile.getvalue().decode())
+
     def test_priority_handoff_only_recognizes_exact_adjacent_owned_human_envelopes(self):
         header = '[2026-01-01 01:02:03]\nFrom: UI fixture (human user)\nType: Standard\n'
         slow = header + '\n' + provider.NEXT16_SLOW

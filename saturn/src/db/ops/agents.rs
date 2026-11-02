@@ -49,8 +49,21 @@ pub(super) const AGENT_COLUMNS_A: &str = "a.id, a.title, a.role, a.workstream, a
 /// Max length for agent titles + user display names (single-line render cap).
 pub const MAX_AGENT_TITLE_LEN: usize = 64;
 
-/// Validates agent titles + user display names: rejects empty, whitespace-
-/// only, oversize, or control chars. Uniqueness is checked separately.
+/// Append a suffix within the title limit without slicing a UTF-8 codepoint.
+pub fn suffixed_agent_title(base: &str, suffix: &str) -> String {
+    let budget = MAX_AGENT_TITLE_LEN.saturating_sub(suffix.len());
+    let mut b = base;
+    if b.len() > budget {
+        let mut end = budget;
+        while end > 0 && !b.is_char_boundary(end) {
+            end -= 1;
+        }
+        b = &b[..end];
+    }
+    format!("{}{}", b.trim_end(), suffix)
+}
+
+/// Reject empty, oversized or control-bearing titles; uniqueness is separate.
 pub fn validate_agent_title(title: &str) -> Result<(), String> {
     let trimmed = title.trim();
     if trimmed.is_empty() {
@@ -284,8 +297,8 @@ pub enum AgentCapError {
 /// Create an ephemeral fork: inherits the parent's history virtually via
 /// `ephemeral_history_snapshot_rowid`, auto-terminates when its spawn
 /// callback resolves; caller sets `spawn_callback_id` after creating it.
-pub async fn create_ephemeral_agent(
-    pool: &SqlitePool,
+pub async fn create_ephemeral_agent<'e, E>(
+    pool: E,
     title: &str,
     role: Option<&str>,
     parent_id: Option<&str>,
@@ -295,7 +308,10 @@ pub async fn create_ephemeral_agent(
     workstream: Option<&str>,
     ephemeral_parent_id: &str,
     ephemeral_history_snapshot_rowid: Option<i64>,
-) -> Result<Agent, sqlx::Error> {
+) -> Result<Agent, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
     let id = new_id();
     let ts = now();
 
@@ -412,6 +428,18 @@ pub async fn materialize_persistent_fork(
     fork: &Agent,
     new_title: &str,
 ) -> Result<Agent, sqlx::Error> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let agent = materialize_fork_on(&mut tx, fork, new_title, false).await?;
+    tx.commit().await?;
+    Ok(agent)
+}
+
+pub(super) async fn materialize_fork_on(
+    conn: &mut sqlx::SqliteConnection,
+    fork: &Agent,
+    new_title: &str,
+    same_level: bool,
+) -> Result<Agent, sqlx::Error> {
     let new_agent_id = new_id();
     let ts = now();
     let source_id = fork.ephemeral_parent_id.as_deref();
@@ -419,17 +447,22 @@ pub async fn materialize_persistent_fork(
     // Source rows survive termination (soft-delete), so a terminated source
     // still yields its config; only a hard-deleted one falls back to the fork.
     let source = match source_id {
-        Some(sid) => get_agent(pool, sid).await?,
+        Some(sid) => get_agent(&mut *conn, sid).await?,
         None => None,
     };
     let cfg = source.as_ref().unwrap_or(fork);
 
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    if !agent_name_available_on(&mut tx, new_title, None).await? {
+    if !agent_name_available_on(&mut *conn, new_title, None).await? {
         return Err(name_collision());
     }
 
-    // parent_id = the source agent (lineage), NOT the dead fork.
+    // Side-Ask promotion is a same-level conversation; other fork kinds
+    // retain their existing source lineage.
+    let parent_id = if same_level {
+        cfg.parent_id.as_deref()
+    } else {
+        source_id
+    };
     sqlx::query(
         "INSERT INTO agents (id, title, role, workstream, status, last_activity, parent_id, idle_timeout_secs, system_prompt, model, reasoning_effort, created_at, auto_terminate_after_callback, avatar_path, avatar_source_path, avatar_transform)
          VALUES (?, ?, ?, ?, 'idle', ?, ?, 0, ?, ?, ?, ?, 0, ?, ?, ?)",
@@ -439,7 +472,7 @@ pub async fn materialize_persistent_fork(
     .bind(&cfg.role)
     .bind(&cfg.workstream)
     .bind(ts)
-    .bind(source_id)
+    .bind(parent_id)
     .bind(&cfg.system_prompt)
     .bind(&cfg.model)
     .bind(&cfg.reasoning_effort)
@@ -451,7 +484,7 @@ pub async fn materialize_persistent_fork(
             .as_ref()
             .map(|t| serde_json::to_string(t).unwrap_or_default()),
     )
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?;
 
     // (1) Source rows up to the snapshot, trimmed of any trailing non-self
@@ -465,7 +498,7 @@ pub async fn materialize_persistent_fork(
             )
             .bind(src)
             .bind(snap)
-            .fetch_all(&mut *tx)
+            .fetch_all(&mut *conn)
             .await?;
         while let Some((_, _, label, _, _)) = parent_rows.last() {
             match label.as_deref() {
@@ -487,7 +520,7 @@ pub async fn materialize_persistent_fork(
          WHERE agent_id = ? ORDER BY rowid ASC",
         )
         .bind(&fork.id)
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut *conn)
         .await?;
     rows.extend(
         own_rows
@@ -531,11 +564,45 @@ pub async fn materialize_persistent_fork(
         .bind(&from_label)
         .bind(created_at)
         .bind(origin)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
     }
 
-    tx.commit().await?;
+    if same_level {
+        // Persistent agents resolve integrations/skills by their own id (no
+        // ephemeral-parent lookup), so attachments must be real copied rows.
+        // Tool kinds only: triggers (schedule/webhook/watcher) fire every attached
+        // agent, so copying them would double autonomous fires and spend.
+        let integration_ids: Vec<(String,)> = sqlx::query_as(
+            "SELECT ai.integration_id FROM agent_integrations ai
+         JOIN integrations i ON i.id = ai.integration_id
+         WHERE ai.agent_id = ? AND i.kind IN ('http', 'mcp')",
+        )
+        .bind(&cfg.id)
+        .fetch_all(&mut *conn)
+        .await?;
+        for (integration_id,) in integration_ids {
+            sqlx::query(
+                "INSERT INTO agent_integrations (id, agent_id, integration_id, created_at)
+             VALUES (?, ?, ?, ?)",
+            )
+            .bind(new_id())
+            .bind(&new_agent_id)
+            .bind(&integration_id)
+            .bind(ts)
+            .execute(&mut *conn)
+            .await?;
+        }
+        sqlx::query(
+        "INSERT INTO agent_skills (agent_id, skill_name, attached_at, attached_by, last_used_at, use_count)
+         SELECT ?, skill_name, attached_at, attached_by, last_used_at, use_count
+         FROM agent_skills WHERE agent_id = ?",
+    )
+    .bind(&new_agent_id)
+    .bind(&cfg.id)
+    .execute(&mut *conn)
+    .await?;
+    }
 
     Ok(Agent {
         id: new_agent_id,
@@ -544,7 +611,7 @@ pub async fn materialize_persistent_fork(
         workstream: cfg.workstream.clone(),
         status: AgentStatus::Idle,
         last_activity: ts,
-        parent_id: source_id.map(String::from),
+        parent_id: parent_id.map(String::from),
         idle_timeout_secs: Some(0),
         system_prompt: cfg.system_prompt.clone(),
         model: cfg.model.clone(),
@@ -816,7 +883,10 @@ pub async fn get_agent_by_title(
     .map(|opt| opt.map(row_to_agent))
 }
 
-pub async fn get_agent(pool: &SqlitePool, id: &str) -> Result<Option<Agent>, sqlx::Error> {
+pub async fn get_agent<'e, E>(pool: E, id: &str) -> Result<Option<Agent>, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
     sqlx::query_as::<_, AgentRow>(&format!("SELECT {AGENT_COLUMNS} FROM agents WHERE id = ?"))
         .bind(id)
         .fetch_optional(pool)

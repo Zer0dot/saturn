@@ -456,6 +456,7 @@ impl ExecutorContext {
                     self.emit_interrupt_notice(&agent.id, cause).await?;
                     return Ok(TurnEnd::Interrupted(cause));
                 }
+                crate::ask_snapshot::publish(&self.interrupt_map, &agent.id, messages);
                 // Phase A: establish the stream connection, racing interrupt.
                 // `biased;` makes a same-tick ready stream-result win over the
                 // interrupt branch — unbiased select! could drop it otherwise.
@@ -578,6 +579,11 @@ impl ExecutorContext {
 
                     match next {
                         Some(Ok(ChatStreamEvent::Chunk(chunk))) => {
+                            crate::ask_snapshot::text(
+                                &self.interrupt_map,
+                                &agent.id,
+                                &chunk.content,
+                            );
                             full_response_text.push_str(&chunk.content);
                             chunk_buffer.push_str(&chunk.content);
                             chunk_count += 1;
@@ -750,6 +756,16 @@ impl ExecutorContext {
                 .collect::<Vec<_>>();
             let assistant_msg =
                 crate::reasoning::captured_message(stream_end, dispatch_provider, source_adapter);
+
+            crate::ask_snapshot::tools(
+                &self.interrupt_map,
+                &agent.id,
+                messages,
+                &assistant_msg,
+                &tool_calls,
+                &[],
+                None,
+            );
 
             // No tool calls = LLM is done with this message
             if tool_calls.is_empty() {
@@ -973,6 +989,22 @@ impl ExecutorContext {
                 )?;
                 let content = cap_tool_response(content, &call.fn_name);
                 tool_responses.push(ToolResponse::new(call.call_id.clone(), content));
+                let binary = (!pending_binary_parts.is_empty()).then(|| {
+                    super::message_builder::tool_binary_history_references(
+                        pending_binary_parts.clone(),
+                        &self.uploads_dir,
+                        &pending_binary_src_paths,
+                    )
+                });
+                crate::ask_snapshot::tools(
+                    &self.interrupt_map,
+                    &agent.id,
+                    messages,
+                    &assistant_msg,
+                    &tool_calls,
+                    &tool_responses,
+                    binary,
+                );
             }
 
             // Save tool results (includes synthetic "interrupted" entries

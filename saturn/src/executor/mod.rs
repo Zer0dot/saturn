@@ -576,6 +576,8 @@ impl ExecutorContext {
             }
         }
 
+        crate::ask_snapshot::publish(&self.interrupt_map, &agent.id, &messages);
+
         let mut end = self
             .run_tool_loop(
                 agent,

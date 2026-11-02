@@ -18,6 +18,11 @@ NEXT16_PEER = re.compile(
 NEXT16_SLOW = 'UI lifecycle next16 priorityslow.'
 NEXT16_FOLLOWUP = 'UI lifecycle next16 priorityfollowup.'
 
+ASK_RECEIVER = 'UI lifecycle asks receiver.'
+ASK_PUBLIC = 'Ask snapshot public sentinel.'
+ASK_LATER = 'Receiver text published after the Ask snapshot.'
+ASK_RELEASE = threading.Event()
+
 # Initial failure plus the runtime's three automatic retries, then manual recovery.
 FAILURE_ATTEMPTS = 4
 MANAGEMENT_RETRY_NOTICE = ('[Provider error: LLM error: Provider connection failed. '
@@ -37,6 +42,16 @@ def next16_priority_handoff_body(latest):
 
 
 def fixture_tool(body, messages):
+    ask = re.fullmatch(rf'UI lifecycle asks a2a target:({UUID_PATTERN})\.', body)
+    if ask:
+        if any(call.get('id') == 'asks-a2a' for message in messages
+               for call in message.get('tool_calls', [])):
+            return None
+        return {'id': 'asks-a2a', 'type': 'function', 'function': {
+            'name': 'ask_agent', 'arguments': json.dumps({
+                'target_agent': 'UI Ask active agent receiver',
+                'question': 'UI lifecycle asks a2a question.',
+                'expected_wait_secs': 30})}}
     pending_schedule = NEXT16_PENDING_SCHEDULE_TARGET.fullmatch(body)
     if pending_schedule:
         if any(call.get('id') == 'next16-pending-schedule' for message in messages
@@ -358,6 +373,11 @@ class Provider(BaseHTTPRequestHandler):
                     log.write(json.dumps({'phase': 'accepted', 'marker': body, 'request': request}) + '\n')
 
     def do_POST(self):
+        if self.path == '/__asks/release':
+            ASK_RELEASE.set()
+            self.send_response(204)
+            self.end_headers()
+            return
         if self.path != '/v1/chat/completions':
             self.send_error(404)
             return
@@ -394,6 +414,11 @@ class Provider(BaseHTTPRequestHandler):
             body = daily_retry_continuation_body(messages)
         if not body:
             body = management_continuation
+        if (not body and 'Type: CallbackResponse' in str(latest)
+                and 'Runtime reply retained for: UI lifecycle asks a2a question.' in str(latest)
+                and any(call.get('id') == 'asks-a2a' for message in messages
+                        for call in message.get('tool_calls', []))):
+            body = 'UI lifecycle asks a2a callback received.'
         if not body:
             prior = json.dumps(messages)
             body = next((marker for marker in ['UI lifecycle ordinary callback.',
@@ -495,6 +520,22 @@ class Provider(BaseHTTPRequestHandler):
         self.end_headers()
         self.record_priority_admission(body, request)
         try:
+            if body == ASK_RECEIVER:
+                ASK_RELEASE.clear()
+                for content in (ASK_PUBLIC, ASK_LATER):
+                    # Publish four real deltas before holding: the runtime batches
+                    # four chunks (or 80 bytes) before forwarding to the browser.
+                    for piece in content.split(' '):
+                        frame = {'id': 'asks-receiver', 'object': 'chat.completion.chunk',
+                                 'created': 0, 'model': model, 'choices': [{'index': 0,
+                                 'delta': {'content': piece + ' '}, 'finish_reason': None}]}
+                        self.wfile.write(('data: ' + json.dumps(frame) + '\n\n').encode())
+                        self.wfile.flush()
+                    if content == ASK_PUBLIC and not ASK_RELEASE.wait(60):
+                        raise TimeoutError('Ask fixture receiver was not explicitly released')
+                self.wfile.write(b'data: [DONE]\n\n')
+                self.wfile.flush()
+                return
             if body == 'UI lifecycle next16 priorityslow.':
                 time.sleep(8)
             if body in ['UI lifecycle dogfood working delay.', 'UI lifecycle sidebar fade history.', 'UI lifecycle daily working.']:

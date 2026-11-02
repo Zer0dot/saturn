@@ -1,7 +1,16 @@
-name: Management browser diagnostics
+name: Focused browser diagnostics
 
 on:
   workflow_dispatch:
+    inputs:
+      profile:
+        description: Focused manual diagnostic
+        type: choice
+        options:
+          - management
+          - asks
+        default: management
+        required: true
 
 concurrency:
   group: ui-runtime-browser-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
@@ -124,13 +133,15 @@ jobs:
           if ! test -c /dev/net/tun; then sudo mknod /dev/net/tun c 10 200; fi
           sudo chmod 0666 /dev/net/tun
           bash .github/scripts/prepare-isolation-runner.sh
-      - name: Prove focused management coverage through a fresh managed runtime
+      - name: Run the selected manual diagnostic through a fresh managed runtime
         env:
           NODE_PATH: ${{ runner.temp }}/ui-browser/node_modules
+          BROWSER_PROFILE: ${{ inputs.profile }}
         run: |
           python3 scripts/run-ui-runtime-smoke.py \
             --site target/dx/saturn-app-client/release/web/public \
             --runtime-binary saturn/target/debug/saturn \
+            --profile "$BROWSER_PROFILE" \
             --output "$RUNNER_TEMP/ui-runtime-evidence"
       - uses: actions/upload-artifact@v4
         if: always()

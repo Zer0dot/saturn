@@ -1058,6 +1058,7 @@ mod timeline_projection_tests {
     fn question(status: AskedQuestionStatus) -> AskedQuestion {
         AskedQuestion {
             callback_id: "cb".into(),
+            exchange_id: None,
             asker: Asker::User("u".into()),
             fork_id: "ephemeral-fork".into(),
             question: "snapshot question".into(),

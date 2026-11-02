@@ -15,6 +15,15 @@ ROOT_NAMES = (
     'no uncaught browser error',
 )
 MANAGEMENT_ENTRIES = ('ui-production-next16-management-runtime.cjs', 'ui-production-configuration-runtime.cjs')
+ASK_NAMES = (
+    'human Ask snapshots active public context without interrupting the receiver',
+    'Continue here retains the frozen side history without listing a fork',
+    'explicit promotion creates one persistent same-level conversation',
+    'agent Ask supports local continuation without another callback to its asker',
+    'Ask lifecycle has no uncaught browser error',
+)
+PROFILE_ENTRIES = {'management': 'ui-production-runtime-smoke.cjs',
+                   'asks': 'ui-production-asks-runtime.cjs'}
 
 
 def inventory(root, read=None, entries=('ui-production-runtime-smoke.cjs',)):
@@ -48,15 +57,18 @@ def inventory(root, read=None, entries=('ui-production-runtime-smoke.cjs',)):
 def make_manifest(root, profile, head, nonce):
     if sys.flags.optimize:
         raise AssertionError('canonical manifest validation requires unoptimized Python')
-    assert profile == 'management', 'unknown browser profile'
+    assert profile in PROFILE_ENTRIES, 'unknown browser profile'
     assert re.fullmatch(r'[0-9a-f]{40}', head), 'exact source head required'
     assert re.fullmatch(r'[0-9a-f]{32}', nonce), 'fresh run nonce required'
-    names, hashes = inventory(root)
-    children, _ = inventory(root, entries=MANAGEMENT_ENTRIES)
-    expected = sorted([*children, *ROOT_NAMES])
-    assert len(expected) == len(set(expected)) == CHECK_COUNT, 'management source registry changed'
-    assert names == expected, 'browser source registry must contain only management checks'
-    return {'schema': 1, 'source_head': head, 'nonce': nonce, 'profile': 'management',
+    names, hashes = inventory(root, entries=(PROFILE_ENTRIES[profile],))
+    if profile == 'management':
+        children, _ = inventory(root, entries=MANAGEMENT_ENTRIES)
+        expected = sorted([*children, *ROOT_NAMES])
+        assert len(expected) == len(set(expected)) == CHECK_COUNT, 'management source registry changed'
+    else:
+        expected = sorted(ASK_NAMES)
+    assert names == expected, 'browser source registry must contain only ' + profile + ' checks'
+    return {'schema': 1, 'source_head': head, 'nonce': nonce, 'profile': profile,
             'expected_names': expected, 'source_files': hashes}
 
 

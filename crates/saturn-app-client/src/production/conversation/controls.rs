@@ -445,6 +445,7 @@ mod tests {
             "a".into(),
             vec![AskedQuestion {
                 callback_id: "callback".into(),
+                exchange_id: None,
                 fork_id: "fork".into(),
                 asker: Asker::User("u".into()),
                 question: "question".into(),

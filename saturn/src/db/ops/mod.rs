@@ -8,6 +8,7 @@
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 
 mod agents;
+mod ask_exchanges;
 mod callbacks;
 mod codex_auth;
 mod credentials;
@@ -35,6 +36,7 @@ mod web_search_keys;
 mod workstreams;
 
 pub use agents::*;
+pub use ask_exchanges::*;
 pub use callbacks::*;
 pub use codex_auth::*;
 pub use credentials::*;

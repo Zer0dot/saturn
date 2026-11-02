@@ -15,7 +15,7 @@ fn event(value: Value) -> String {
     )
 }
 
-fn anthropic(blocks: &[Value]) -> String {
+pub(super) fn anthropic(blocks: &[Value]) -> String {
     let mut s = event(
         json!({"type":"message_start", "message":{"id":"fixture", "type":"message",
         "role":"assistant", "model":MODEL, "content":[], "usage":{"input_tokens":3,"output_tokens":0}}}),

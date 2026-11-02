@@ -2,6 +2,7 @@
 mod common;
 
 mod api;
+mod ask_exchange;
 mod asked_questions;
 #[cfg(feature = "hosted")]
 mod auth_hardening;

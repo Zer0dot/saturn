@@ -33,7 +33,11 @@ impl AskedQuestionsState {
     /// arrived via hydration — ids are unique, so a repeat is always a duplicate).
     pub fn push(&mut self, target_id: String, q: AskedQuestion) {
         let entries = self.by_target.entry(target_id.clone()).or_default();
-        if entries.iter().any(|e| e.callback_id == q.callback_id) {
+        if let Some(existing) = entries.iter_mut().find(|e| e.callback_id == q.callback_id) {
+            if existing.exchange_id.is_none() && q.exchange_id.is_some() {
+                existing.exchange_id = q.exchange_id;
+                *self.invalidations.entry(target_id).or_insert(0) += 1;
+            }
             return;
         }
         entries.push(q);
@@ -45,8 +49,10 @@ impl AskedQuestionsState {
     pub fn update_status(&mut self, callback_id: &str, status: AskedQuestionStatus) {
         for (target_id, entries) in self.by_target.iter_mut() {
             if let Some(entry) = entries.iter_mut().find(|e| e.callback_id == callback_id) {
-                entry.status = status;
-                *self.invalidations.entry(target_id.clone()).or_insert(0) += 1;
+                if entry.status != status {
+                    entry.status = status;
+                    *self.invalidations.entry(target_id.clone()).or_insert(0) += 1;
+                }
                 return;
             }
         }
@@ -81,23 +87,36 @@ impl AskedQuestionsState {
             return;
         }
         let entries = self.by_target.entry(target_id.clone()).or_default();
-        Self::upsert_all(entries, fetched);
-        *self.invalidations.entry(target_id).or_insert(0) += 1;
+        if Self::upsert_all(entries, fetched) {
+            *self.invalidations.entry(target_id).or_insert(0) += 1;
+        }
     }
 
     /// Inserts or advances each row by `callback_id`, never regressing a
     /// terminal status to Pending (live SSE can be fresher than the fetch).
-    fn upsert_all(entries: &mut Vec<AskedQuestion>, fetched: Vec<AskedQuestion>) {
+    fn upsert_all(entries: &mut Vec<AskedQuestion>, fetched: Vec<AskedQuestion>) -> bool {
+        let mut changed = false;
         for q in fetched {
             match entries.iter_mut().find(|e| e.callback_id == q.callback_id) {
                 Some(existing) => {
-                    if !existing.status.is_terminal() || q.status.is_terminal() {
+                    if (!existing.status.is_terminal() || q.status.is_terminal())
+                        && existing.status != q.status
+                    {
                         existing.status = q.status;
+                        changed = true;
+                    }
+                    if q.exchange_id.is_some() && existing.exchange_id != q.exchange_id {
+                        existing.exchange_id = q.exchange_id;
+                        changed = true;
                     }
                 }
-                None => entries.push(q),
+                None => {
+                    entries.push(q);
+                    changed = true;
+                }
             }
         }
+        changed
     }
 }
 
@@ -117,6 +136,7 @@ pub struct AskedPage {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AskedQuestion {
     pub callback_id: String,
+    pub exchange_id: Option<String>,
     pub asker: Asker,
     pub fork_id: String,
     pub question: String,
@@ -162,6 +182,7 @@ mod asked_tests {
     fn q(cb: &str, status: AskedQuestionStatus) -> AskedQuestion {
         AskedQuestion {
             callback_id: cb.to_string(),
+            exchange_id: None,
             asker: Asker::Agent("a".to_string()),
             fork_id: "f".to_string(),
             question: "q".to_string(),
@@ -177,6 +198,24 @@ mod asked_tests {
             options: vec![],
             at: 1.0,
         }
+    }
+
+    #[test]
+    fn identical_refresh_is_quiet_but_thread_discovery_invalidates_once() {
+        let mut state = AskedQuestionsState::default();
+        let row = q("callback", AskedQuestionStatus::Pending);
+        state.push("target".into(), row.clone());
+        let before = state.invalidations["target"];
+        state.merge_refresh("target".into(), vec![row.clone()]);
+        state.update_status("callback", AskedQuestionStatus::Pending);
+        assert_eq!(state.invalidations["target"], before);
+        let mut identified = row;
+        identified.exchange_id = Some("root".into());
+        state.push("target".into(), identified.clone());
+        assert_eq!(state.invalidations["target"], before + 1);
+        assert_eq!(state.by_target["target"].len(), 1);
+        state.merge_refresh("target".into(), vec![identified]);
+        assert_eq!(state.invalidations["target"], before + 1);
     }
 
     #[test]
