@@ -3,7 +3,7 @@
 # saturn-selfhost + libkrun.dylib (NET=1 BLK=1) + libkrunfw.5.dylib + gvproxy +
 # mkfs.ext4, ad-hoc codesigned with the hypervisor entitlement.
 #
-# Runs ONLY on a macOS arm64 host (CI: macos-14) — it links Hypervisor.framework
+# Runs ONLY on a macOS arm64 host (CI: macos-15) — it links Hypervisor.framework
 # dylibs and calls install_name_tool/otool/codesign. On any other platform it
 # refuses to build; `--print-plan` still works everywhere as a cheap smoke check.
 #

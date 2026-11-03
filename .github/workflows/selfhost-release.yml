@@ -189,10 +189,12 @@ jobs:
   build-mac:
     needs: [gate, test]
     if: ${{ !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.present == 'true' && (needs.test.result == 'success' || needs.test.result == 'skipped') }}
-    runs-on: macos-14
+    runs-on: macos-15
     # Baked into the binary's `--version` (see the `build` job note).
     env:
       SATURN_RELEASE_VERSION: ${{ inputs.version }}
+      # Build on a supported ARM64 host without raising the macOS 14 floor.
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
     steps:
       - uses: actions/checkout@v4
       - name: Install lld
