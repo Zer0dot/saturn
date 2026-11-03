@@ -215,7 +215,7 @@ pub fn slash_matches(
     if ask_available {
         commands.push(SlashCommand {
             name: "ask".into(),
-            description: "Ask a snapshot without interrupting this agent".into(),
+            description: "Ask a side question without interrupting".into(),
         });
     }
     commands.extend(skills.iter().filter(|skill| skill.name != "ask").cloned());

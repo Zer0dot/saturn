@@ -203,12 +203,27 @@
 .saturn-ui .ui-conversation .cv-older-asks { margin:0 0 12px; }
 
 .saturn-ui .cv-composer { position: relative; }
-.saturn-ui .cv-command-menu { position:absolute; bottom:calc(100% + 8px); left:0; right:0; z-index:12; max-height:252px; overflow:auto; overscroll-behavior:contain; padding:6px; border:1px solid var(--ui-divider); border-radius:9px; background:var(--ui-surface); box-shadow:0 12px 30px #0005; }
-.saturn-ui .cv-command { width:100%; display:flex; align-items:baseline; gap:12px; border:0; border-radius:5px; padding:9px 10px; text-align:left; background:transparent; color:inherit; }
-.saturn-ui .cv-command b { min-width:90px; font-weight:500; }
-.saturn-ui .cv-command span { color:var(--ui-muted); font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.saturn-ui .cv-command-selected,.saturn-ui .cv-command:hover { background:var(--ui-raised); }
-.saturn-ui .cv-ask-hint { margin:4px 0 0; color:var(--ui-muted); font-size:10px; }
+/* Principal Dave demo index.html@7ac10c28: reversed shelf + inline amber token. */
+.saturn-ui .cv-command-menu { position:absolute; bottom:calc(100% + 10px); left:0; right:0; z-index:12; display:flex; flex-direction:column; max-height:min(252px,calc(100dvh - 175px)); padding:7px; overflow:hidden; border:1px solid #3b3832; border-radius:11px; background:#151617; box-shadow:none; }
+.saturn-ui .cv-command-heading { flex:none; background:#151617; padding:7px 10px; color:#888278; font-size:10px; }
+.saturn-ui .cv-command-options { min-height:0; overflow-y:auto; overscroll-behavior:contain; scrollbar-width:thin; scrollbar-color:#49453d transparent; }
+.saturn-ui .cv-command { width:100%; min-height:43px; display:flex; align-items:center; gap:12px; border:0; border-radius:6px; padding:10px; text-align:left; background:transparent; color:inherit; }
+.saturn-ui .cv-command b { flex:0 0 104px; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12px; font-weight:550; color:#e6dfd2; }
+.saturn-ui .cv-command span { flex:1; min-width:0; color:#989185; font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.saturn-ui .cv-command em { flex:none; font-size:9px; font-style:normal; margin-left:auto; color:#706b62; }
+.saturn-ui .cv-command[aria-selected=true] { background:#2a2823; }
+.saturn-ui .cv-command-menu[data-pointer-active=true] .cv-command[aria-selected=true] { background:transparent; }
+.saturn-ui .cv-command-menu[data-pointer-active=true] .cv-command:hover { background:#2a2823; }
+.saturn-ui .cv-command-footer { flex:none; background:#151617; font-size:9px; color:#756f65; padding:8px 10px 5px; }
+.saturn-ui .cv-command-empty { padding:15px 10px; color:#a49b8e; font-size:12px; }
+.saturn-ui .ui-conversation .cv-composer-input { position:relative; flex:0 1 auto; min-width:0; min-height:0; }
+.saturn-ui .ui-conversation .cv-command-mirror { position:absolute; z-index:0; inset:0; height:100%; min-height:0; max-height:none; width:calc(100% - var(--cv-scrollbar,0px)); margin:0; border:0; overflow:hidden; white-space:pre-wrap; overflow-wrap:break-word; pointer-events:none; }
+.saturn-ui .ui-conversation .cv-composer-input > textarea { position:relative; z-index:1; }
+.saturn-ui .ui-conversation .cv-command-mode > textarea { color:transparent; caret-color:#eee9e0; }
+.saturn-ui .ui-conversation .cv-command-mode > textarea::selection { color:HighlightText; background:Highlight; }
+.saturn-ui .cv-command-token { color:#b8b1a7; }
+.saturn-ui .cv-command-known { color:#e2b464; }
+.saturn-ui .ui-conversation.cv-valid-command { border-color:#5a4932; box-shadow:inset 0 0 0 1px rgb(214 161 78 / 5%); }
 .saturn-ui .ui-conversation .cv-ask-entry { margin-bottom:0; }
 .saturn-ui .cv-inline-ask { --cv-ask-font:-apple-system,BlinkMacSystemFont,Arial,sans-serif; font:13px/1.4 var(--cv-ask-font); position:relative; width:100%; margin:18px 0 20px; padding:7px; border:1px solid #3b3832; border-radius:11px; background:#151617; color:#d4cebf; max-height:min(470px,calc(100dvh - 175px)); overflow:auto; scrollbar-width:thin; scrollbar-color:#49453d transparent; }
 .saturn-ui .cv-inline-ask.cv-ask-collapsed { max-height:none; overflow:hidden; }

@@ -1,5 +1,6 @@
 //! Controlled conversation views; submission and authority belong to adapters.
 mod asks;
+mod commands;
 mod content;
 mod focus;
 mod model;

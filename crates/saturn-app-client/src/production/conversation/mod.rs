@@ -463,6 +463,9 @@ pub(super) fn use_conversation(
             .get(id)
             .is_some_and(|node| !node.id.starts_with("local-") && !node.is_ephemeral())
     });
+    let command_target = selected
+        .as_ref()
+        .and_then(|id| graph.read().nodes.get(id).map(|node| node.title.clone()));
     let commands = slash_skills
         .read()
         .as_ref()
@@ -509,7 +512,7 @@ pub(super) fn use_conversation(
                 ActionButton { label: "Refresh queue", onclick: move |_| { retry_history.retry += 1; } }
             }
             if let Some(error) = ask_error { p { role: "alert", class: "cv-muted", "{error}" } }
-            Composer { display, commands, ask_available, placeholder: if selected.is_none() { "What will you build next?" } else { "Message…" }, on_intent: on_composer, on_attachments }
+            Composer { display, commands, ask_available, command_target, placeholder: if selected.is_none() { "What will you build next?" } else { "Message…" }, on_intent: on_composer, on_attachments }
         },
         overlays: rsx! {
             {controls.overlays}

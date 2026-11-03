@@ -137,6 +137,7 @@ impl Sizing {
                 }
             };
             let _ = style.set_property("height", &format!("{}px", bounded(height, viewport())));
+            super::commands::sync_scroll(&memory.input);
         }
     }
 }

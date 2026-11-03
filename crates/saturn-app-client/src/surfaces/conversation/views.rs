@@ -561,6 +561,7 @@ pub fn Composer(
     display: ComposerDisplay,
     #[props(default)] commands: Vec<SlashCommand>,
     #[props(default)] ask_available: bool,
+    #[props(default)] command_target: Option<String>,
     #[props(default = "Message…".into())] placeholder: String,
     on_intent: EventHandler<ComposerIntent>,
     on_attachments: EventHandler<AttachmentSelection>,
@@ -568,13 +569,18 @@ pub fn Composer(
     let locked = display.readonly || display.phase != ComposerPhase::Ready;
     let is_ask = ask_question(&display.text).is_some();
     let can_submit = display.can_submit_command(ask_available);
-    let mut choice = use_signal(|| 0usize);
+    let mut choice = use_signal(|| None::<usize>);
+    let mut pointer_active = use_signal(|| false);
     let mut dismissed = use_signal(|| None::<String>);
-    let matches = slash_matches(&display.text, &commands, ask_available);
+    let mut matches = slash_matches(&display.text, &commands, ask_available);
+    matches.reverse();
+    let highlighted = super::commands::token(&display.text, &commands, ask_available);
     let show_menu = !locked
         && slash_query(&display.text).is_some()
         && dismissed.read().as_ref() != Some(&display.text);
-    let selected = choice().min(matches.len().saturating_sub(1));
+    let selected = choice()
+        .unwrap_or(matches.len().saturating_sub(1))
+        .min(matches.len().saturating_sub(1));
     let menu_id = format!("{}-commands", display.id);
     let options = matches.clone();
     let menu_text = display.text.clone();
@@ -582,6 +588,25 @@ pub fn Composer(
     let focus_owner = display.height_owner.clone();
     let input_id = format!("{}-text", display.id);
     let files_id = format!("{}-files", display.id);
+    let scroll_input = input_id.clone();
+    let mirror_input = input_id.clone();
+    let reveal_menu = menu_id.clone();
+    use_effect(use_reactive((&active_option,), move |(active_option,)| {
+        super::commands::reveal(&reveal_menu, active_option.as_deref());
+    }));
+    use_effect(use_reactive(
+        (&display.text, &display.height_owner),
+        move |_| {
+            super::commands::sync_scroll(&mirror_input);
+        },
+    ));
+    let ask_blocked = if is_ask && !ask_available {
+        Some("Select an existing agent to Ask.")
+    } else if is_ask && !display.attachments.is_empty() {
+        Some("Snapshot Ask does not support attachments. Remove them or keep this as a normal message.")
+    } else {
+        None
+    };
     let sizing = sizing::use_sizing(
         input_id.clone(),
         display.height_owner.clone(),
@@ -593,7 +618,7 @@ pub fn Composer(
     let keyboard_sizing = sizing.clone();
     rsx! {
         Styles {}
-        section { class: "ui-conversation cv-composer", aria_label: "Message composer",
+        section { class: if highlighted.is_some_and(|(_, _, known)| known) { "ui-conversation cv-composer cv-valid-command" } else { "ui-conversation cv-composer" }, aria_label: "Message composer",
             ondragover: move |event| if !locked { event.prevent_default(); },
             ondrop: move |event| {
                 event.prevent_default();
@@ -604,15 +629,29 @@ pub fn Composer(
             },
             if show_menu {
                 div { id: menu_id.clone(), role: "listbox", aria_label: "Commands", class: "cv-command-menu",
-                    if matches.is_empty() { p { class: "cv-muted", "No matching commands" } }
-                    for (index, command) in matches.iter().enumerate() {
-                        button { key: "{command.name}", id: format!("{menu_id}-{index}"), r#type: "button", role: "option",
-                            class: if index == selected { "cv-command cv-command-selected" } else { "cv-command" },
-                            aria_selected: (index == selected).to_string(),
-                            onmousedown: move |event| event.prevent_default(),
-                            onclick: { let name = command.name.clone(); move |_| { choice.set(0); on_intent.call(ComposerIntent::DraftChanged(format!("/{name} "))); } },
-                            b { "/{command.name}" } span { "{command.description}" }
+                    "data-compact": (matches.len() == 1).to_string(),
+                    "data-pointer-active": pointer_active().to_string(),
+                    onmousemove: move |_| pointer_active.set(true),
+                    onmouseleave: move |_| pointer_active.set(false),
+                    if matches.len() != 1 {
+                        div { class: "cv-command-heading", role: "presentation",
+                            if let Some(target) = command_target { "Commands for {target}" } else { "Commands and skills" }
                         }
+                    }
+                    div { id: format!("{menu_id}-options"), class: "cv-command-options", role: "presentation",
+                        if matches.is_empty() { p { class: "cv-command-empty", "No matching commands" } }
+                        for (index, command) in matches.iter().enumerate() {
+                            button { key: "{command.name}", id: format!("{menu_id}-{index}"), r#type: "button", role: "option",
+                                class: "cv-command", aria_selected: (index == selected).to_string(),
+                                onmousedown: move |event| event.prevent_default(),
+                                onclick: { let name = command.name.clone(); move |_| { choice.set(None); on_intent.call(ComposerIntent::DraftChanged(format!("/{name} "))); } },
+                                b { "/{command.name}" } span { "{command.description}" }
+                                em { if command.name == "ask" { "Command" } else { "Skill" } }
+                            }
+                        }
+                    }
+                    if matches.len() != 1 {
+                        div { class: "cv-command-footer", role: "presentation", "↑ ↓ navigate · Enter select · Esc dismiss" }
                     }
                 }
             }
@@ -634,19 +673,31 @@ pub fn Composer(
                 button { r#type: "button", class: "cv-auto-size", disabled: locked, onclick: move |_| on_intent.call(ComposerIntent::SetHeight(None)), "Auto size" }
             }
             label { class: "cv-sr-only", r#for: input_id.clone(), "Message" }
+            div { class: if highlighted.is_some() { "cv-composer-input cv-command-mode" } else { "cv-composer-input" },
+            if let Some((token, rest, known)) = highlighted {
+                pre { id: format!("{input_id}-mirror"), class: "cv-composer-text cv-command-mirror", aria_hidden: "true",
+                    span { class: if known { "cv-command-token cv-command-known" } else { "cv-command-token" }, "{token}" }
+                    "{rest}"
+                    // Preserve the native textarea's final empty line when scrolling.
+                    "\u{200b}"
+                }
+            }
             textarea { id: input_id, class: "cv-input cv-composer-text", placeholder, rows: "1", value: display.text,
+                "aria-description": ask_blocked,
+                onscroll: move |_| super::commands::sync_scroll(&scroll_input),
                 "data-composer-owner": focus_owner,
                 readonly: locked,
                 aria_controls: show_menu.then(|| menu_id.clone()), aria_expanded: show_menu.to_string(), aria_activedescendant: active_option,
-                oninput: move |event| if !locked { choice.set(0); dismissed.set(None); on_intent.call(ComposerIntent::DraftChanged(event.value())); },
+                oninput: move |event| if !locked { choice.set(None); pointer_active.set(false); dismissed.set(None); on_intent.call(ComposerIntent::DraftChanged(event.value())); },
                 onpaste: move |event| if !locked { on_attachments.call(AttachmentSelection::Paste(event)); },
                 onkeydown: move |event| {
-                    if show_menu && !event.is_composing() && matches!(event.key(), Key::ArrowDown | Key::ArrowUp | Key::Enter | Key::Tab | Key::Escape) {
+                    if show_menu && !event.is_composing() && !(event.key() == Key::Enter && event.modifiers().shift()) && matches!(event.key(), Key::ArrowDown | Key::ArrowUp | Key::Enter | Key::Tab | Key::Escape) {
                         event.prevent_default(); event.stop_propagation();
+                        pointer_active.set(false);
                         match event.key() {
                             Key::Escape => dismissed.set(Some(menu_text.clone())),
-                            Key::ArrowDown if !options.is_empty() => choice.set((selected + 1) % options.len()),
-                            Key::ArrowUp if !options.is_empty() => choice.set((selected + options.len() - 1) % options.len()),
+                            Key::ArrowDown if !options.is_empty() => choice.set(Some((selected + 1) % options.len())),
+                            Key::ArrowUp if !options.is_empty() => choice.set(Some((selected + options.len() - 1) % options.len())),
                             Key::Enter | Key::Tab => if let Some(command) = options.get(selected) { on_intent.call(ComposerIntent::DraftChanged(format!("/{} ", command.name))); },
                             _ => {},
                         }
@@ -661,6 +712,7 @@ pub fn Composer(
                         if can_submit { on_intent.call(ComposerIntent::Submit); }
                     }
                 },
+            }
             }
             div { class: "cv-composer-footer",
                 label { class: if locked { "cv-file-picker cv-disabled" } else { "cv-file-picker" },
@@ -696,13 +748,6 @@ pub fn Composer(
                             }
                         }
                     }
-                }
-            }
-            if is_ask {
-                p { class: "cv-ask-hint", role: "status",
-                    if !ask_available { "Select an existing agent to Ask." }
-                    else if !display.attachments.is_empty() { "Snapshot Ask does not support attachments. Remove them or keep this as a normal message." }
-                    else { "Snapshot Ask · does not interrupt or add to this agent’s context" }
                 }
             }
             if display.phase == ComposerPhase::WaitingUploads {
