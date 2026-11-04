@@ -10,6 +10,16 @@ use std::path::Path;
 use std::time::Duration;
 use tokio::sync::broadcast;
 
+async fn ensure_shell_owner(pool: &sqlx::SqlitePool) {
+    if saturn::db::get_agent(pool, "rtk-test")
+        .await
+        .unwrap()
+        .is_none()
+    {
+        sqlx::query("INSERT OR IGNORE INTO agents (id,title,last_activity,created_at) VALUES ('rtk-test','RTK test owner',0,0)").execute(pool).await.unwrap();
+    }
+}
+
 async fn bash(config: &Config, workspace: &Path, args: Value) -> ToolResult {
     let pool = common::test_pool().await;
     bash_with_pool(config, workspace, args, &pool).await
@@ -21,6 +31,7 @@ async fn bash_with_pool(
     args: Value,
     pool: &sqlx::SqlitePool,
 ) -> ToolResult {
+    ensure_shell_owner(pool).await;
     let ctx = ToolContext {
         pool,
         agent_id: "rtk-test",
@@ -315,7 +326,8 @@ async fn failed_accounting_preserves_successful_filtered_output() {
     let workspace = tempfile::tempdir().unwrap();
     fixture(workspace.path());
     let pool = common::test_pool().await;
-    pool.close().await;
+    // Fail only statistics admission, not the shell owner/lifecycle database.
+    sqlx::query("CREATE TRIGGER synthetic_rtk_failure BEFORE INSERT ON rtk_observations BEGIN SELECT RAISE(FAIL, 'synthetic accounting failure'); END").execute(&pool).await.unwrap();
     let result = value(
         bash_with_pool(
             &config,
@@ -456,6 +468,7 @@ async fn locked_accounting_does_not_hold_completed_bash_for_db_busy_timeout() {
     };
     let pool = saturn::db::create_pool(&database).await.unwrap();
     saturn::db::run_migrations(&pool).await.unwrap();
+    ensure_shell_owner(&pool).await;
     let mut lock = pool.acquire().await.unwrap();
     sqlx::query("BEGIN IMMEDIATE")
         .execute(&mut *lock)

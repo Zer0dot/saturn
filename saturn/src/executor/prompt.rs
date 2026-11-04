@@ -36,6 +36,8 @@ impl ExecutorContext {
             .await?;
         let mut standing = StandingInstructions {
             core: system_prompt,
+            shell_owner: agent.id.clone(),
+            shells: self.workspace_config.shells.clone(),
             settings: settings_addendum,
             mounts: self.workspace_config.mounts_note.clone(),
             agent: agent.system_prompt.clone(),
@@ -123,6 +125,8 @@ impl ExecutorContext {
 
 pub(super) struct StandingInstructions {
     core: String,
+    shell_owner: String,
+    shells: crate::tools::shell_sessions::ShellRuntime,
     settings: Option<String>,
     mounts: Option<String>,
     agent: Option<String>,
@@ -132,6 +136,13 @@ pub(super) struct StandingInstructions {
 impl StandingInstructions {
     fn render(&self, custom: Option<(&str, &str)>) -> String {
         let mut prompt = self.core.clone();
+        let handles = self.shells.prompt(&self.shell_owner);
+        if !handles.is_empty() {
+            prompt.push_str(&format!(
+                "\n\nLive agent-owned shell handles (completion is pushed; do not poll):\n{}",
+                handles.join("\n")
+            ));
+        }
         let (settings, agent) = custom.unwrap_or((
             self.settings.as_deref().unwrap_or(""),
             self.agent.as_deref().unwrap_or(""),

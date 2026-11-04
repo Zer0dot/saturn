@@ -61,6 +61,9 @@ enabled = false
 # local dev machine you usually leave these defaulted (run as the Saturn user,
 # cwd wherever Saturn was launched).
 # [tools.bash]
+# yield_ms = 20000                # return handle; completion pushed to owner inbox
+# default_timeout_ms = 900000     # independent hard kill deadline
+# max_sessions = 64              # per agent; exited first, then old LRU
 # user = "agent"               # drop privileges to this user (via `runuser`)
 # working_dir = "/workspace"   # default cwd for tool-launched shells
 

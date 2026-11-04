@@ -124,11 +124,13 @@ landlock = "0.4"
 # for direct use in `run_oneshot`.
 libc = "0.2"
 
+[dependencies.tempfile]
+version = "3"
+
 [dev-dependencies]
 anyhow = "1"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
-tempfile = "3"
 wiremock = "0.6"
 
 # Dev-image profile: unoptimized crate, O1 deps so the runtime stays usable.

@@ -320,6 +320,7 @@ fn terminate_inner<'a>(
         let teardown = tokio::spawn(async move {
             let _guard = workspace_guard;
             let _ = signal_gate.await;
+            owned_workspace.shells.manager().terminate(&id).await;
             let obligations_failed = fail_obligations_and_emit(
                 &owned_pool,
                 &owned_events,

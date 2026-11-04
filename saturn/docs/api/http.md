@@ -2430,3 +2430,45 @@ See [sse.md](sse.md) for the full event reference.
 **Response:** `text/event-stream` (Server-Sent Events)
 
 **Behavior:** Long-lived connection. Sends keepalive comments. Subscribers that fall behind the buffer (4096 events) receive a lagged error and may miss events.
+
+
+### Agent shell handles (phase 1)
+
+`bash` still starts a fresh, non-PTY shell per call: `cd`, exports and aliases do
+not carry over. `[tools.bash] yield_ms` defaults to 20,000 ms; a longer command
+returns a handle and capped partial output while the runtime owns the process.
+`default_timeout_ms` now defaults to 900,000 ms (also the existing maximum);
+explicit `timeout_ms` remains a hard deadline, including when shorter than the
+yield window. Existing operator timeout overrides are honored.
+
+* `shell_read(handle, wait_ms=0, offset=0)` reads up to 50,000 bytes of the full
+  combined output artifact, returning the next byte offset. Wait is bounded to
+  20,000 ms. Decoding is UTF-8 lossy; offsets always count original bytes.
+* `shell_write(handle, input, eof=false)` supplies piped stdin; `eof` closes it.
+  Input is limited to 50,000 bytes and writes to five seconds (a timed-out write
+  may have delivered a prefix). This is **not** a PTY/interactive login shell.
+* `shell_kill(handle)` kills the owned process group and awaits cleanup.
+* `shell_list` returns only the caller's managed handle statuses, not bulk output.
+
+Completion is pushed once to the owner's inbox as ordinary System/normal urgency,
+without workstream filtering. Do not poll. Canvas events withhold process output.
+Full output files are server-private; use owner-authorized `shell_read`, not file
+tools. Inline stdout/stderr previews are capped to 50,000 bytes each. Combined
+captured output is limited to 64 MiB per process; exceeding it stops the process
+and explicitly reports a capture failure, never claims a complete artifact.
+Foreground RTK originals retain their full streams within that limit.
+
+Handles survive tool-future cancellation, priority interrupts, and compaction;
+live ids/status are re-rendered into prompt state without promoting shell output
+to instructions. They do not survive a runtime restart. Per-agent `max_sessions`
+defaults to 64 (maximum 64): prune exited handles first, then least recently used
+live handles older than 60 seconds; if all are recent, reject admission rather
+than evict them. Pruning removes the associated artifacts. Agent termination
+kills/reaps owned jobs before deleting its workspace. Runtime shutdown signals
+remaining jobs to stop.
+
+For a long-lived command, run it in the foreground and retain the handle. Managed
+sessions kill remaining group members when the leader exits, preserving its exit
+code. Deliberately preserved legacy gap: a command that completes before yielding
+can still leave a redirected `cmd &` child behind, as before. Named services and
+readiness management are not part of this phase.

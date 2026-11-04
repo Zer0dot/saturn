@@ -245,14 +245,18 @@ fn build_command(
 }
 
 /// Spawn a shell command with the full sandbox stack and collect its output.
-pub async fn run_oneshot(opts: OneshotOpts<'_>) -> Result<OneshotOutput, OneshotError> {
+/// Shared spawn boundary: sessions must not bypass environment, sandbox or group setup.
+pub(crate) fn spawn_oneshot(
+    opts: &OneshotOpts<'_>,
+    pipe_stdin: bool,
+) -> Result<super::child_process::OwnedProcess, OneshotError> {
     if super::agent_ns::runtime_config().is_some() && opts.agent_ns.is_none() {
         return Err(OneshotError::Setup(
             "managed execution domain is required; no outer fallback".into(),
         ));
     }
-    let environment = target_environment(&opts)?;
-    let mut cmd = build_command(&opts, &environment)?;
+    let environment = target_environment(opts)?;
+    let mut cmd = build_command(opts, &environment)?;
     apply_safe_env(&mut cmd);
     if opts.agent_ns.is_none() {
         for (key, value) in opts.extra_env {
@@ -262,7 +266,7 @@ pub async fn run_oneshot(opts: OneshotOpts<'_>) -> Result<OneshotOutput, Oneshot
 
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
-    if opts.stdin.is_some() {
+    if pipe_stdin {
         cmd.stdin(Stdio::piped());
     }
     // OwnedProcess exclusively orders group termination before leader reaping.
@@ -285,8 +289,13 @@ pub async fn run_oneshot(opts: OneshotOpts<'_>) -> Result<OneshotOutput, Oneshot
         }
     }
 
-    let mut child =
-        super::child_process::OwnedProcess::new(cmd.spawn().map_err(OneshotError::Spawn)?);
+    Ok(super::child_process::OwnedProcess::new(
+        cmd.spawn().map_err(OneshotError::Spawn)?,
+    ))
+}
+
+pub async fn run_oneshot(opts: OneshotOpts<'_>) -> Result<OneshotOutput, OneshotError> {
+    let mut child = spawn_oneshot(&opts, opts.stdin.is_some())?;
 
     // Feeds stdin from a detached task, avoiding deadlock if the child fills stdout first;
     // EPIPE fails the write silently.

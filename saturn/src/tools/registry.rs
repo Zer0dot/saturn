@@ -17,7 +17,7 @@ use super::{
 
 /// Get all tool definitions for the LLM.
 pub fn get_tool_definitions() -> Vec<Tool> {
-    vec![
+    let mut tools = vec![
         spawn_agent::tool(),
         send_message::tool(),
         search_agents::tool(),
@@ -65,7 +65,9 @@ pub fn get_tool_definitions() -> Vec<Tool> {
         delete_skill::tool(),
         attach_skill::tool(),
         detach_skill::tool(),
-    ]
+    ];
+    tools.extend(super::shell::definitions());
+    tools
 }
 
 /// Built-in tool names for collision checking.
@@ -84,6 +86,10 @@ pub fn builtin_tool_names() -> &'static [&'static str] {
         "exit_workstream",
         "invite_to_workstream",
         "bash",
+        "shell_read",
+        "shell_write",
+        "shell_kill",
+        "shell_list",
         "publish_app",
         "read_file",
         "read_upload",

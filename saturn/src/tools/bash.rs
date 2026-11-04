@@ -4,7 +4,9 @@
 //! arg parsing, working-dir validation, GitHub env injection, and output
 //! decode/filter/truncation into a `ToolResult`.
 
-use super::oneshot::{run_oneshot, OneshotError, OneshotOpts};
+#[cfg(test)]
+use super::oneshot::run_oneshot;
+use super::oneshot::{OneshotError, OneshotOpts};
 use super::read_file::resolve_path_from;
 #[cfg(target_os = "macos")]
 use super::sandbox;
@@ -19,7 +21,7 @@ use tracing::debug;
 pub fn tool() -> Tool {
     Tool::new("bash")
         .with_description(
-            "Execute a shell command; returns stdout, stderr and exit code. \
+            "Returns stdout/stderr/exit code, or yields an agent-owned handle. Completion is pushed; do not poll. Piped stdin, no PTY; run long-lived commands in foreground. timeout_ms is a hard deadline. \
              Stdout may be lossy, not complete proof. Same-call originals: read the latest \
              matching command/cwd index in `$WS/.saturn-rtk/output/*.json`, then its streams; \
              never rerun side effects. \
@@ -38,7 +40,7 @@ pub fn tool() -> Tool {
                 },
                 "timeout_ms": {
                     "type": "integer",
-                    "description": "Timeout in milliseconds (default: 30000, max: 900000)"
+                    "description": "Hard deadline in milliseconds (default: 900000, max: 900000); independent yield window"
                 },
                 "bypass_rtk": {
                     "type": "boolean",
@@ -115,20 +117,46 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         Err(error) => return ToolResult::Error(format!("isolation unavailable: {error}")),
     };
     let started = Instant::now();
-    let result = run_oneshot(OneshotOpts {
-        command,
-        timeout: Duration::from_millis(timeout_ms),
-        working_dir: working_dir.as_deref(),
-        sandbox: ctx.sandbox,
-        run_as_user: ctx.config.bash.user.as_deref(),
-        agent_ns: agent_ns.as_ref(),
-        user_path_additions: &ctx.config.bash.user_path_additions,
-        extra_env: &extra_env,
-        stdin: None,
-    })
-    .await;
+    let session = match ctx
+        .workspace
+        .shells
+        .manager()
+        .start(
+            ctx,
+            OneshotOpts {
+                command,
+                timeout: Duration::from_millis(timeout_ms),
+                working_dir: working_dir.as_deref(),
+                sandbox: ctx.sandbox,
+                run_as_user: ctx.config.bash.user.as_deref(),
+                agent_ns: agent_ns.as_ref(),
+                user_path_additions: &ctx.config.bash.user_path_additions,
+                extra_env: &extra_env,
+                stdin: None,
+            },
+        )
+        .await
+    {
+        Ok(session) => session,
+        Err(error) => return ToolResult::Error(error),
+    };
+    let mut foreground = super::shell_sessions::Foreground(session.clone(), true);
+    session
+        .wait(Duration::from_millis(
+            ctx.config.bash.yield_ms.clamp(1, 900_000),
+        ))
+        .await;
+    let result = if session.done.load(std::sync::atomic::Ordering::SeqCst) {
+        session.result().await.map_err(OneshotError::Setup)
+    } else {
+        session.promote();
+        foreground.1 = false;
+        return ToolResult::Success(
+            serde_json::from_str(&session.snapshot()).expect("session JSON"),
+        );
+    };
 
-    match result {
+    let tool_result = match result {
         Ok(mut output) => {
             let observation = super::bash_rtk::compact(
                 ctx,
@@ -165,7 +193,9 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                 stderr
             };
 
-            let payload = completed_payload(output.exit_code, &stdout, &stderr);
+            let mut payload = completed_payload(output.exit_code, &stdout, &stderr);
+            payload["handle"] = json!(session.id);
+            payload["running"] = json!(false);
 
             debug!(
                 agent_id = %ctx.agent_id,
@@ -194,7 +224,11 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             debug!(agent_id = %ctx.agent_id, error = %e, "bash: wait failed");
             ToolResult::Error(format!("Failed to execute command: {}", e))
         }
-    }
+    };
+    // Stay armed across full-artifact reads, RTK and accounting awaits: an
+    // interrupt there must still push the already-completed result exactly once.
+    foreground.1 = false;
+    tool_result
 }
 
 fn completed_payload(exit_code: i32, stdout: &str, stderr: &str) -> Value {

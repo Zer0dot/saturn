@@ -49,6 +49,8 @@ pub mod sandbox;
 mod search_agents;
 mod search_integrations;
 mod send_message;
+mod shell;
+pub mod shell_sessions;
 mod skill_body;
 mod spawn_agent;
 pub mod ssrf_guard;

@@ -43,11 +43,11 @@ impl OwnedProcess {
         self.child.as_mut()?.stdin.take()
     }
 
-    fn take_stdout(&mut self) -> Option<ChildStdout> {
+    pub(crate) fn take_stdout(&mut self) -> Option<ChildStdout> {
         self.child.as_mut()?.stdout.take()
     }
 
-    fn take_stderr(&mut self) -> Option<ChildStderr> {
+    pub(crate) fn take_stderr(&mut self) -> Option<ChildStderr> {
         self.child.as_mut()?.stderr.take()
     }
 
@@ -112,7 +112,7 @@ impl OwnedProcess {
     /// Consume authority before any await/reap. Refuse signals if ownership is
     /// absent or indeterminate. Checking an owned unreaped Child is not a
     /// kill(0)/proc/PID-reuse check: its lifetime itself reserves the identifier.
-    fn terminate(&mut self) {
+    pub(crate) fn terminate(&mut self) {
         #[cfg(unix)]
         {
             if self.group.is_none() || self.try_exited().is_err() {
@@ -151,6 +151,24 @@ impl OwnedProcess {
         if let Some(child) = self.child.take() {
             reap(child).await;
         }
+    }
+
+    /// Only the foreground caller's disposition decides whether the old `cmd &`
+    /// escape survives. Managed handles retain group authority through cleanup.
+    pub(crate) async fn finish_capture(
+        &mut self,
+        managed: bool,
+    ) -> io::Result<std::process::ExitStatus> {
+        if managed {
+            self.terminate();
+        } else {
+            self.group = None;
+        }
+        let child = self
+            .child
+            .as_mut()
+            .ok_or_else(|| io::Error::other("missing child"))?;
+        child.wait().await
     }
 
     pub(crate) async fn wait_with_output(&mut self) -> io::Result<Output> {

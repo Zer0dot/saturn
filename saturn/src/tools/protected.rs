@@ -18,6 +18,7 @@ const BUILTIN_DENY: &[&str] = &["/proc", "/sys", "/dev"];
 /// match); caller MUST canonicalize first or symlinks bypass this.
 pub(crate) fn is_builtin_denied(canonical: &Path) -> bool {
     BUILTIN_DENY.iter().any(|root| canonical.starts_with(root))
+        || super::shell_sessions::private_artifact(canonical)
 }
 
 #[derive(Debug, Clone, Default)]

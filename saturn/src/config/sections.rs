@@ -150,6 +150,11 @@ pub struct ToolsConfig {
 /// Configuration for the bash tool.
 #[derive(Debug, Clone, Deserialize)]
 pub struct BashConfig {
+    /// Auto-yield interval; independent of the hard timeout.
+    #[serde(default = "default_bash_yield")]
+    pub yield_ms: u64,
+    #[serde(default = "default_shell_cap")]
+    pub max_sessions: usize,
     /// Default timeout in milliseconds.
     #[serde(default = "default_bash_timeout")]
     pub default_timeout_ms: u64,
@@ -639,6 +644,9 @@ impl std::fmt::Debug for SelfhostConfig {
 /// Per-agent workspace isolation configuration.
 #[derive(Debug, Clone, Deserialize)]
 pub struct WorkspaceConfig {
+    /// Runtime-owned jobs; configuration clones share this manager. Never persisted.
+    #[serde(skip)]
+    pub shells: crate::tools::shell_sessions::ShellRuntime,
     /// Enable per-agent workspace isolation; false shares one directory.
     #[serde(default = "default_workspace_enabled")]
     pub enabled: bool,
@@ -839,8 +847,14 @@ fn default_search_limit() -> i64 {
     10
 }
 
+fn default_bash_yield() -> u64 {
+    20_000
+}
+fn default_shell_cap() -> usize {
+    64
+}
 fn default_bash_timeout() -> u64 {
-    30_000 // 30 seconds
+    900_000 // hard deadline; yielding is independent
 }
 
 fn default_bash_max_timeout() -> u64 {
@@ -1101,6 +1115,8 @@ impl Default for BashConfig {
     fn default() -> Self {
         Self {
             default_timeout_ms: default_bash_timeout(),
+            yield_ms: default_bash_yield(),
+            max_sessions: default_shell_cap(),
             max_timeout_ms: default_bash_max_timeout(),
             working_dir: None,
             user: None,
@@ -1125,6 +1141,7 @@ impl Default for UploadsConfig {
 impl Default for WorkspaceConfig {
     fn default() -> Self {
         Self {
+            shells: Default::default(),
             enabled: default_workspace_enabled(),
             root: default_workspace_root(),
             mounts_note: None,
