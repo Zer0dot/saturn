@@ -618,28 +618,24 @@ pub(super) fn summarize_stderr(
 /// attached/live agent, or workspace unprovisioned). Error counter untouched.
 pub(super) async fn advance_no_target(
     pool: &SqlitePool,
-    integration_id: &str,
+    watcher: &db::Integration,
     cfg: &WatcherConfig,
+    outcome: &'static str,
 ) {
     let now_secs = chrono::Utc::now().timestamp();
-    let next_fire_at = compute_next_no_fire(cfg, now_secs);
-    apply_poll_outcome(
-        pool,
-        integration_id,
-        next_fire_at,
-        None,
-        now_secs,
-        cfg.consecutive_errors,
-        &vec_to_json_array(&preserved_last_errors(cfg)),
-        None,
-        &db::WatcherPollDiag {
-            outcome: "skipped_no_target",
-            output: None,
-            duration_ms: None,
-        },
-        "watcher: failed to advance state after skip-no-target",
-    )
-    .await;
+    // Continuous watchers normally reissue immediately. Without a ready target
+    // that would repeat only DB bookkeeping on every dispatcher tick.
+    let retry_seconds = i64::from(cfg.interval_seconds).max(30);
+    if let Err(error) =
+        db::defer_watcher_without_poll(pool, &watcher.id, now_secs + retry_seconds, outcome).await
+    {
+        tracing::warn!(integration_id = %watcher.id, error = %error,
+            "watcher: failed to defer readiness check");
+    } else if cfg.last_poll_outcome.as_deref() != Some(outcome) {
+        tracing::debug!(integration_id = %watcher.id, watcher_name = %watcher.title,
+            reason = outcome, retry_seconds,
+            "watcher: polling deferred; no poll executed");
+    }
 }
 
 #[cfg(test)]

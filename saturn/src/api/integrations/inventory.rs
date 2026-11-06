@@ -114,6 +114,7 @@ pub(super) fn diagnostics(row: &db::Integration) -> Vec<(String, String)> {
                     | "timeout"
                     | "credential_error"
                     | "skipped_no_target"
+                    | "skipped_no_workspace"
             )
         })
     {

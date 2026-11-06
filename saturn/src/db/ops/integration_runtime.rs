@@ -244,6 +244,29 @@ pub struct WatcherPollDiag<'a> {
     pub duration_ms: Option<i64>,
 }
 
+/// A readiness check is not a poll: preserve actual poll/fire times, error
+/// history and cursors. Patch only scheduling and the allowlisted skip outcome.
+pub async fn defer_watcher_without_poll(
+    pool: &SqlitePool,
+    integration_id: &str,
+    next_fire_at: i64,
+    outcome: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE integrations SET next_fire_at = ?, \
+         config = json_set(config, '$.last_poll_outcome', ?, \
+             '$.last_poll_output', NULL, '$.last_poll_duration_ms', NULL), \
+         updated_at = ? WHERE id = ? AND kind = 'watcher'",
+    )
+    .bind(next_fire_at)
+    .bind(outcome)
+    .bind(now())
+    .bind(integration_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Watcher-only: writes post-poll state in one atomic UPDATE; `last_fire_at`
 /// omitted on no-fire so a never-fired watcher stays NULL. `set_enabled` flips
 /// `$.enabled` in the same UPDATE so auto-disable can't race the runtime tick.

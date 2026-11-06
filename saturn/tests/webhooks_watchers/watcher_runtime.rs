@@ -15,7 +15,7 @@ use tokio::sync::broadcast;
 
 /// Wait a bounded time for the watcher's spawned task to drain. Tests
 /// poll a predicate; failing tests time out at 5s.
-async fn wait_for_async<F, Fut>(mut predicate: F)
+pub(super) async fn wait_for_async<F, Fut>(mut predicate: F)
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = bool>,
@@ -30,7 +30,7 @@ where
     panic!("async watcher predicate never became true within 5s");
 }
 
-fn disabled_sandbox() -> Arc<SandboxPolicy> {
+pub(super) fn disabled_sandbox() -> Arc<SandboxPolicy> {
     Arc::new(SandboxPolicy {
         enabled: false,
         allowed_roots: Vec::new(),
@@ -39,7 +39,7 @@ fn disabled_sandbox() -> Arc<SandboxPolicy> {
 
 /// Test Config with `workspace.enabled=false`: watcher polls run via bare
 /// `sh -c` in the process cwd, skipping per-agent workspace and Landlock.
-fn watcher_test_config() -> Arc<Config> {
+pub(super) fn watcher_test_config() -> Arc<Config> {
     let mut cfg = Config::default();
     cfg.workspace.enabled = false;
     Arc::new(cfg)
@@ -61,7 +61,7 @@ fn watcher_test_config_with_workspace(
 }
 
 /// Insert + attach a `kind=watcher` integration row; returns its id.
-async fn make_watcher(
+pub(super) async fn make_watcher(
     pool: &db::SqlitePool,
     agent_id: &str,
     cfg: &WatcherConfig,
@@ -94,7 +94,7 @@ async fn make_watcher(
     integration.id
 }
 
-async fn fetch_config(pool: &db::SqlitePool, id: &str) -> WatcherConfig {
+pub(super) async fn fetch_config(pool: &db::SqlitePool, id: &str) -> WatcherConfig {
     let integration = db::get_integration(pool, id)
         .await
         .expect("get_integration")
@@ -764,13 +764,15 @@ async fn skip_and_advance_when_only_attached_agent_is_terminated() {
         .await
         .expect("tick");
 
-    // last_polled_at populates even on the skip-advance path; wait for it.
+    // Readiness bookkeeping completes without claiming an actual poll.
     let pool_clone = pool.clone();
     let id = watcher_id.clone();
     wait_for_async(move || {
         let pool = pool_clone.clone();
         let id = id.clone();
-        async move { fetch_config(&pool, &id).await.last_polled_at.is_some() }
+        async move {
+            fetch_config(&pool, &id).await.last_poll_outcome.as_deref() == Some("skipped_no_target")
+        }
     })
     .await;
 
@@ -783,6 +785,7 @@ async fn skip_and_advance_when_only_attached_agent_is_terminated() {
     );
     assert_eq!(fetch_last_fire_at(&pool, &watcher_id).await, None);
     let post = fetch_config(&pool, &watcher_id).await;
+    assert_eq!(post.last_polled_at, None, "no external poll ran");
     assert_eq!(
         post.consecutive_errors, 0,
         "terminated-agent skip is not the watcher's fault — no error increment"

@@ -1807,14 +1807,16 @@ Body:
 
 Polling primitive that fills the gap between schedules (timer-driven, every fire = LLM dispatch) and webhooks (push from external service, needs a public URL). The agent owns a small `poll_command`; Saturn owns the schedule, sandbox, output capture, and the fire-on-non-empty-stdout gate. Empty stdout = no fire = no LLM cost. Headline use case: chat-style triggers (Telegram `getUpdates`, Slack-without-MCP) at sub-3-second latency via `interval_seconds=0` continuous mode.
 
-There is **no REST surface** for watchers — they're agent-tool-only. REST `POST /agents/{id}/integrations` for `kind=watcher` returns `422 use_agent_tool` mirroring schedule / webhook / mcp.
+Watcher mutations are agent-tool-only. REST `POST /agents/{id}/integrations` for `kind=watcher` returns `422 use_agent_tool` mirroring schedule / webhook / mcp.
 
 ### Agent tools
 
 - **`create_watcher(name, poll_command, interval_seconds, on_fire_message, timeout_seconds?, description?, persistent?, priority?, env_credentials_to_collect?, env_credentials_to_reuse?)`** — register a new watcher. `persistent` defaults to `false`: fires spawn an ephemeral fork of the target (see `watcher.fire_forked` in sse.md); `true` queues fires into the target's inbox instead. `priority` defaults to `false`; `priority: true` requires `persistent: true` and uses real priority delivery (interrupts an active turn, sorts ahead of ordinary messages, bypasses workstream filtering). Invalid effective priority/ephemeral combinations are rejected on create/update, including disabling persistence without disabling priority. `env_credentials_to_collect` queues `purpose='watcher_credential'` callbacks (one per entry); `env_credentials_to_reuse` lets the agent reference credentials already collected on attached MCP integrations (no re-prompt). Watcher's `next_fire_at` stays NULL until every referenced credential resolves, then a hook in `handle_callback_response` seeds it.
-- **`list_watchers(creator_only?)`** — list watchers visible to the calling agent (creator or attached target).
+- **`list_watchers(creator_only?)`** — list watchers visible to the calling agent (creator or attached target), including attached agent IDs/names/statuses and `has_live_target`.
 - **`update_watcher(integration_id, ...)`** — patch any subset of `name`, `description`, `poll_command`, `interval_seconds`, `on_fire_message`, `timeout_seconds`, `enabled`, `persistent`, `priority`. Delivery changes apply to the next fire; disabling priority leaves persistence unchanged. Re-enabling (`enabled: true` after `false`) reseeds `next_fire_at = now()` and resets `consecutive_errors = 0`; `last_errors` preserved as audit trail.
 - **`delete_watcher(integration_id)`** — detach + delete. Cleanup also (a) purges unprocessed `[trigger:watcher:<id>]` messages from the agent's inbox so a deleted watcher doesn't keep draining old fires, and (b) removes the overflow file.
+
+A logged watcher ID can also be matched to its name, status, enabled flag and attachments in operator `GET /integrations`, including retained unattached definitions. `skipped_no_target` means no non-terminated attachment; `skipped_no_workspace` means its workspace is not provisioned yet. Neither executes the shell/HTTP poll or updates `last_polled_at`. Readiness retries wait at least 30 seconds (or the configured interval, if longer); transition/recovery logs carry the watcher ID and name without poll output or credentials. These skips never disable or delete a watcher.
 
 ### Catalog (catalog β)
 

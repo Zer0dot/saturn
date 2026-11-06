@@ -116,8 +116,7 @@ pub(super) async fn run_watcher_poll(ctx: PollContext<'_>, watcher: Integration)
     let target = match target {
         Some(a) => a,
         None => {
-            debug!(integration_id = %watcher.id, "watcher: no live attached agent; advancing");
-            advance_no_target(pool, &watcher.id, &cfg).await;
+            advance_no_target(pool, &watcher, &cfg, "skipped_no_target").await;
             return;
         }
     };
@@ -131,19 +130,21 @@ pub(super) async fn run_watcher_poll(ctx: PollContext<'_>, watcher: Integration)
         if !dir.exists() {
             // Don't auto-create: a missing dir means not dispatched yet;
             // skip-and-advance rather than poll in a phantom location.
-            debug!(
-                integration_id = %watcher.id,
-                agent_id = %target.id,
-                path = %dir.display(),
-                "watcher: agent workspace not yet provisioned; advancing"
-            );
-            advance_no_target(pool, &watcher.id, &cfg).await;
+            advance_no_target(pool, &watcher, &cfg, "skipped_no_workspace").await;
             return;
         }
         Some(dir)
     } else {
         None
     };
+
+    if matches!(
+        cfg.last_poll_outcome.as_deref(),
+        Some("skipped_no_target" | "skipped_no_workspace")
+    ) {
+        debug!(integration_id = %watcher.id, watcher_name = %watcher.title,
+            agent_id = %target.id, "watcher: target ready; resuming polling");
+    }
 
     // Decrypt credential_refs; plaintext is owned here (extra_env's &str refs
     // borrow it). A failing credential aborts the poll, surfaced via last_errors.

@@ -10,3 +10,5 @@ mod watcher_http_poll_cancel;
 mod watcher_runtime;
 
 mod watcher_priority;
+
+mod watcher_no_target;

@@ -16,11 +16,10 @@ pub fn tool() -> Tool {
              watchers where you are the target. Use before update_watcher / delete_watcher \
              to find the right integration_id, or to audit what polling triggers will \
              wake you. \
-             For diagnosing a watcher that has silently stopped firing, look at \
-             `last_poll_outcome` (fired/no_fire/error/timeout/credential_error/skipped_no_target), \
-             `last_poll_output` (truncated stdout from the most recent poll — shows you \
-             what the API actually returned), `last_poll_duration_ms`, and `last_errors` \
-             (5-entry ring of recent error summaries). \
+             Diagnostics: attached_agents (id/name/status), has_live_target, \
+             last_poll_outcome (including skipped_no_target/skipped_no_workspace), \
+             last_poll_output, last_poll_duration_ms, and last_errors. \
+             Skips are readiness checks, not external polls; last_polled_at tracks actual polls. \
              A watcher's `mode` is `shell` (runs `poll_command`) or `http_poll` (Saturn \
              fetches in-process; an empty `poll_command` is then by design, not a fault). \
              Read-only.",
@@ -58,6 +57,22 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             continue;
         }
 
+        let agents = match db::get_agents_for_integration(ctx.pool, &w.id).await {
+            Ok(agents) => agents,
+            Err(e) => return ToolResult::Error(format!("DB error: {e}")),
+        };
+        let attached_agents: Vec<_> = agents
+            .iter()
+            .map(|agent| {
+                json!({
+                    "id": agent.id, "name": agent.title, "status": agent.status,
+                })
+            })
+            .collect();
+        let has_live_target = agents
+            .iter()
+            .any(|agent| agent.status != db::AgentStatus::Terminated);
+
         // On parse failure, still surface a placeholder row so delete_watcher works.
         let cfg: WatcherConfig = match serde_json::from_value(w.config.clone()) {
             Ok(c) => c,
@@ -66,20 +81,25 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                     "integration_id": w.id,
                     "name": w.title,
                     "is_creator": is_creator,
+                    "attached_agents": attached_agents,
+                    "has_live_target": has_live_target,
                     "error": format!("config parse failed: {}", e),
                 }));
                 continue;
             }
         };
 
-        out.push(watcher_summary(
+        let mut summary = watcher_summary(
             &w.id,
             &w.title,
             w.next_fire_at,
             w.last_fire_at,
             &cfg,
             is_creator,
-        ));
+        );
+        summary["attached_agents"] = json!(attached_agents);
+        summary["has_live_target"] = json!(has_live_target);
+        out.push(summary);
     }
 
     let count = out.len();
