@@ -1039,7 +1039,7 @@ pub fn RequestView(request: HumanRequest, on_intent: EventHandler<ConversationIn
             }
             if minimized {
                 if let RequestContent::Questions(questions) = &request.content {
-                    if let Some(question) = questions.first() { p { class: "cv-minimized-question", "{question.prompt}" } }
+                    if let Some(question) = questions.first() { p { class: "cv-minimized-question", "{crate::ui::markdown::markdown_to_plain(&question.prompt)}" } }
                 }
                 ActionButton { label: "Restore request", disabled: blocked,
                     onclick: move |_| on_intent.call(ConversationIntent::RestoreRequest(restore_id.clone())) }
@@ -1055,23 +1055,30 @@ pub fn RequestView(request: HumanRequest, on_intent: EventHandler<ConversationIn
                 RequestContent::Questions(questions) => rsx! {
                     for (index, question) in questions.iter().enumerate() {
                         fieldset { class: "cv-question", disabled: blocked,
-                            legend { "{question.prompt}" }
+                            legend { class: "cv-sr-only", "{crate::ui::markdown::markdown_to_plain(&question.prompt)}" }
+                            div { class: "cv-request-markdown cv-question-prompt", {render_markdown(&question.prompt)} }
                             if let RequestState::Resolved { answers, .. } = &request.state {
                                 p { class: "cv-answer", "{answers.get(index).cloned().unwrap_or_default()}" }
                             } else {
                                 div { class: "cv-options",
                                     for option in &question.options {
-                                        button { r#type: "button", class: "cv-option", aria_pressed: (question.draft == *option).to_string(),
-                                            onclick: {
-                                                let id = id.clone();
-                                                let option = option.clone();
-                                                move |_| on_intent.call(ConversationIntent::AnswerDraft { request_id: id.clone(), question: index, text: option.clone() })
-                                            },
-                                            "{option}"
+                                        div { class: "cv-option",
+                                            div { class: "cv-request-markdown cv-option-content", {render_markdown(option)} }
+                                            // A sibling selection target keeps Markdown links and code-copy
+                                            // controls out of a nested button and preserves the raw answer.
+                                            button { r#type: "button", class: "cv-option-select",
+                                                aria_label: crate::ui::markdown::markdown_to_plain(option),
+                                                aria_pressed: (question.draft == *option).to_string(),
+                                                onclick: {
+                                                    let id = id.clone();
+                                                    let option = option.clone();
+                                                    move |_| on_intent.call(ConversationIntent::AnswerDraft { request_id: id.clone(), question: index, text: option.clone() })
+                                                },
+                                            }
                                         }
                                     }
                                 }
-                                label { class: "cv-sr-only", r#for: format!("{id}-answer-{index}"), "Answer: {question.prompt}" }
+                                label { class: "cv-sr-only", r#for: format!("{id}-answer-{index}"), "Answer: {crate::ui::markdown::markdown_to_plain(&question.prompt)}" }
                                 textarea { id: format!("{id}-answer-{index}"), class: "cv-input cv-answer-input", placeholder: "Your answer…", value: question.draft.clone(),
                                     onkeydown: {
                                         let id = id.clone();

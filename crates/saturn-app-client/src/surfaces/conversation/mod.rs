@@ -17,3 +17,6 @@ pub mod preview;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod request_markdown_tests;
