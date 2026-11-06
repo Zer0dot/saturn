@@ -22,3 +22,4 @@ mod name_admission;
 mod open_auth;
 
 mod rtk;
+mod stored_transcript;

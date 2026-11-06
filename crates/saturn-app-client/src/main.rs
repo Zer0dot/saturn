@@ -4,6 +4,7 @@ use wasm_bindgen::{JsCast, JsValue};
 
 mod bootstrap;
 mod components;
+mod debug_transcript;
 #[cfg(feature = "ui-gallery")]
 mod gallery;
 mod helpers;
@@ -55,6 +56,11 @@ const MAIN_CSS: Asset = asset!("/assets/main.css");
 const TAILWIND_CSS: Asset = asset!("/assets/tailwind.css");
 
 fn main() {
+    // Read-only stored-transcript debug root; the server's auth layer gates every row.
+    if debug_transcript::requested().is_some() {
+        dioxus::launch(debug_transcript::TranscriptViewer);
+        return;
+    }
     #[cfg(feature = "ui-gallery")]
     if gallery::requested() {
         dioxus::launch(gallery::Gallery);

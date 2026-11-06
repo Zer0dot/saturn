@@ -1,0 +1,29 @@
+/* Read-only stored-transcript debug viewer (?debug-transcript=). Self-contained, no app shell. */
+/* index.html hides #main until app CSS loads; this root ships only its own sheet, so release it here. */
+#main { display: block; visibility: visible; }
+body { background: #111318; }
+.dt-root { font: 14px/1.45 system-ui, sans-serif; color: #e6e6e6; background: #111318; min-height: 100vh; margin: 0; padding: 16px 20px 40px; box-sizing: border-box; }
+.dt-head h1 { font-size: 18px; margin: 0 0 4px; }
+.dt-muted { color: #9aa0aa; margin: 0 0 8px; }
+.dt-error { color: #ff8a8a; white-space: pre-wrap; }
+.dt-controls, .dt-pager, .dt-inline { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.dt-controls { margin: 8px 0 12px; }
+.dt-root button, .dt-root select, .dt-input { font: inherit; color: inherit; background: #1d2028; border: 1px solid #3a3f4b; border-radius: 6px; padding: 4px 10px; }
+.dt-root button:disabled { opacity: .45; }
+.dt-select { max-width: 32em; }
+.dt-input { width: 22em; }
+.dt-narrow { width: 7em; }
+.dt-pager { margin: 8px 0; }
+.dt-range { color: #9aa0aa; }
+.dt-rows { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.dt-row { border: 1px solid #2b2f39; border-radius: 8px; padding: 8px 10px; background: #171a21; min-width: 0; }
+.dt-compaction { border-color: #c9a23c; background: #221e12; }
+.dt-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; color: #9aa0aa; font-size: 12px; }
+.dt-meta strong { color: #e6e6e6; }
+.dt-role { color: #8fc2ff; }
+.dt-badge { color: #111; background: #c9a23c; border-radius: 4px; padding: 0 6px; font-weight: 600; }
+.dt-part { margin-top: 6px; }
+.dt-part-head { font-size: 12px; color: #b7bcc6; font-weight: 600; }
+.dt-pre { margin: 2px 0 0; padding: 6px 8px; background: #0d0f13; border-radius: 6px; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.4 ui-monospace, monospace; max-height: 60vh; overflow: auto; }
+.dt-more { margin-top: 4px; font-size: 12px; }
+.dt-raw { margin-top: 6px; font-size: 12px; }
