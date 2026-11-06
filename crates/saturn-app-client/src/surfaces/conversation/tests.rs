@@ -1455,3 +1455,23 @@ fn ordinary_request_has_distinct_refuse_minimize_and_restore_controls() {
     assert!(!declining.contains("Answered by"));
     assert!(declining.contains("class=\"cv-request-decline\" aria-label=\"Refuse to answer\" title=\"Refuse to answer\" disabled"));
 }
+
+#[test]
+fn inline_ask_answer_renders_safe_markdown_and_keeps_question_literal() {
+    let html = render(|| {
+        let mut display = side_ask();
+        display.turns[0].question = "Is **this** literal?".into();
+        display.turns[0].answer = Some(
+            "Use **bold** and `code`\n\n- First\n- Second\n\n[Docs](https://example.com) [Unsafe](javascript:alert%281%29)\n\n<script>bad()</script>"
+                .into(),
+        );
+        rsx! { InlineAsk { display, conversation_id: "history", on_intent: |_| {} } }
+    });
+    assert!(html.contains("Is **this** literal?"));
+    assert!(html.contains(">bold</span></strong>"));
+    assert!(!html.contains("**bold**"));
+    assert!(html.contains("<ul") && html.contains(">First</span>"));
+    assert!(html.contains("href=\"https://example.com\""));
+    assert!(!html.contains("href=\"javascript:"));
+    assert!(!html.contains("<script>"));
+}

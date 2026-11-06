@@ -121,7 +121,7 @@ pub fn InlineAsk(
                         div { key: "{turn.callback_id}", class: "cv-ask-exchange", "data-callback-id": turn.callback_id.clone(),
                             div { class: "cv-ask-question", "{turn.question}" }
                             if let Some(answer) = &turn.answer {
-                                div { class: "cv-ask-answer", "{answer}" }
+                                div { class: "cv-ask-answer cv-ask-markdown", {crate::ui::markdown::render_markdown(answer)} }
                             } else if let Some(failure) = &turn.failure {
                                 div { class: "cv-ask-failure", role: "alert", "{failure}" }
                             } else {
