@@ -59,14 +59,18 @@ pub(super) fn reveal(menu_id: &str, option_id: Option<&str>) {
             if let Ok(list) = list.dyn_into::<web_sys::HtmlElement>() {
                 let viewport = list.get_bounding_client_rect();
                 let item = option.get_bounding_client_rect();
-                let delta = if item.bottom() > viewport.bottom() {
-                    item.bottom() - viewport.bottom()
-                } else if item.top() < viewport.top() {
-                    item.top() - viewport.top()
+                // Nearest-edge reveal; round away from zero so fractional
+                // row offsets never leave the selection partly clipped.
+                let delta = if item.top() < viewport.top() {
+                    (item.top() - viewport.top()).floor()
+                } else if item.bottom() > viewport.bottom() {
+                    (item.bottom() - viewport.bottom()).ceil()
                 } else {
                     0.0
                 };
-                list.set_scroll_top(list.scroll_top() + delta.ceil() as i32);
+                if delta != 0.0 {
+                    list.set_scroll_top(list.scroll_top() + delta as i32);
+                }
             }
         }
     }

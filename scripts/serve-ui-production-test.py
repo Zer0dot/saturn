@@ -133,7 +133,7 @@ class Handler(SimpleHTTPRequestHandler):
                 if body.get("reset"):
                     state.data = seed()
                 for key in ("authenticated", "user", "agents", "history", "inbox", "callbacks",
-                            "responses", "fail_next", "delays"):
+                            "responses", "fail_next", "delays", "skills", "attached_skills"):
                     if key in body:
                         state.data[key] = copy.deepcopy(body[key])
             for event in body.get("events", []):
