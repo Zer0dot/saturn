@@ -52,6 +52,7 @@ mod send_message;
 mod shell;
 pub mod shell_sessions;
 mod skill_body;
+mod skill_search;
 mod spawn_agent;
 pub mod ssrf_guard;
 pub(crate) mod task_metadata;

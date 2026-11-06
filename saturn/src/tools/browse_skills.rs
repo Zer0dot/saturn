@@ -1,19 +1,21 @@
 //! browse_skills tool — discover skills available on the canvas.
 //!
-//! Read-only (stays available to ephemeral forks). Substring match across
-//! name + description + when_to_use; empty query returns all. Surfaces owner
+//! Read-only (stays available to ephemeral forks). Ranked by
+//! `skill_search`: exact name, substring, then bounded similarity; empty
+//! query returns all alphabetically. Surfaces owner
 //! info so change requests go via plain `send_message` — no dedicated tool.
 
+use super::skill_search::{self, MatchKind, SearchFields};
 use super::{ToolContext, ToolResult};
-use crate::db::{self, Skill};
+use crate::db;
 use genai::chat::Tool;
 use serde_json::{json, Value};
 
 pub fn tool() -> Tool {
     Tool::new("browse_skills")
         .with_description(
-            "List or search the procedural skills available on this canvas. Optional `query` \
-             fuzzy-matches name + description. Returns each skill's name, description, owner, \
+            "List or search canvas procedural skills. Optional `query` ranks exact matches \
+             above similar wording (see `match`). Returns each skill's name, description, owner, \
              whether it's agent-invocable, and whether it's `attached` to your loadout. Invoke a \
              match with `use_skill`; inspect its full procedure first with `read_skill`; pin it \
              into your prompt with `attach_skill`.",
@@ -23,7 +25,7 @@ pub fn tool() -> Tool {
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Optional case-insensitive substring to filter by (matched against name, description, and when_to_use). Omit to list all skills."
+                    "description": "Optional search words (name, description, when_to_use). Omit to list all."
                 }
             }
         }))
@@ -36,7 +38,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     let query = args
         .get("query")
         .and_then(|v| v.as_str())
-        .map(|s| s.to_ascii_lowercase());
+        .map(str::trim)
+        .filter(|q| !q.is_empty());
 
     let skills = match db::list_skills(ctx.pool).await {
         Ok(s) => s,
@@ -51,24 +54,37 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             Err(e) => return ToolResult::Error(format!("DB error listing attachments: {}", e)),
         };
 
-    let matched: Vec<&Skill> = skills
+    let mut matched: Vec<_> = skills
         .iter()
-        .filter(|s| match &query {
-            None => true,
-            Some(q) => {
-                s.name.to_ascii_lowercase().contains(q)
-                    || s.description.to_ascii_lowercase().contains(q)
-                    || s.when_to_use
-                        .as_deref()
-                        .map(|w| w.to_ascii_lowercase().contains(q))
-                        .unwrap_or(false)
-            }
+        .filter_map(|s| match query {
+            None => Some((s, None)),
+            Some(q) => skill_search::score(
+                q,
+                &SearchFields {
+                    name: &s.name,
+                    description: &s.description,
+                    when_to_use: s.when_to_use.as_deref(),
+                },
+            )
+            .map(|h| (s, Some(h))),
         })
         .collect();
+    if query.is_some() {
+        matched.sort_by(|(a, ah), (b, bh)| {
+            skill_search::order((&a.name, ah.unwrap()), (&b.name, bh.unwrap()))
+        });
+        // Similar hits sort last; cap only them.
+        let lexical = matched
+            .iter()
+            .filter(|(_, h)| h.is_some_and(|h| h.kind != MatchKind::Similar))
+            .count();
+        matched.truncate(lexical + skill_search::MAX_SIMILAR);
+    }
 
     let mut out = Vec::with_capacity(matched.len());
-    for s in matched {
+    for (s, hit) in matched {
         out.push(json!({
+            "match": hit.map(|h| h.kind.as_str()),
             "name": s.name,
             "description": s.description,
             "when_to_use": s.when_to_use,
