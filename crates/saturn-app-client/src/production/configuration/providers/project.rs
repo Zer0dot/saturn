@@ -214,3 +214,54 @@ pub fn tier(value: &str) -> Option<TierName> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{ModelEntry, TierModels};
+    use dioxus::prelude::*;
+
+    fn html(data: ModelsProvidersData) -> String {
+        let mut dom = VirtualDom::new_with_props(
+            |data: ModelsProvidersData| rsx! { ModelsProvidersView { data, on_intent: |_| {} } },
+            data,
+        );
+        dom.rebuild_in_place();
+        dioxus_ssr::render(&dom)
+    }
+
+    #[test]
+    fn cold_load_shows_loading_then_stored_tiers_not_defaults() {
+        let cold = html(project(&State::default()));
+        assert!(cold.contains("Loading providers and model settings"));
+        assert!(!cold.contains("Model tiers"));
+        let model = |id: &str| -> ModelEntry {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "genai_name": id, "provider": "anthropic", "label": id, "dispatchable": true,
+            }))
+            .unwrap()
+        };
+        let loaded = State {
+            snapshot: Some(Snapshot {
+                models: vec![model("haiku"), model("sonnet"), model("opus")],
+                tiers: TierModels {
+                    cheap: "sonnet".into(),
+                    normal: "opus".into(),
+                    powerful: "opus".into(),
+                },
+                default_tier: TierName::Powerful,
+                effort: "high".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let data = project(&loaded);
+        let stored: Vec<_> = data.tiers.iter().map(|tier| tier.model.as_str()).collect();
+        assert_eq!(stored, ["sonnet", "opus", "opus"]);
+        let html = html(data);
+        assert_eq!(html.matches("value=\"opus\" selected=true").count(), 2);
+        assert_eq!(html.matches("value=\"sonnet\" selected=true").count(), 1);
+        assert!(!html.contains("value=\"haiku\" selected=true"));
+        assert!(html.contains("value=\"powerful\" selected=true"));
+    }
+}

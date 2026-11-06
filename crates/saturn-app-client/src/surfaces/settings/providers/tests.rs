@@ -89,3 +89,50 @@ fn claude_absent_route_is_hidden_and_expired_account_is_honestly_labelled() {
     );
     assert!(!expired.contains("localhost:"));
 }
+#[test]
+fn loaded_selects_mark_stored_tier_values_not_first_option() {
+    // A `value` on <select> is applied before its options mount, so the browser
+    // would show the first option; each stored value must be `selected` itself.
+    let html = render(|| {
+        let model = |id: &str| ModelChoice {
+            id: id.into(),
+            label: id.into(),
+            available: true,
+        };
+        let tier = |name: &str, model: &str| TierRow {
+            name: name.into(),
+            model: model.into(),
+            ..Default::default()
+        };
+        rsx! { ModelsProvidersView { data: ModelsProvidersData {
+            loaded: true,
+            models: vec![model("haiku"), model("sonnet"), model("opus"), ModelChoice { available: false, ..model("keyless") }],
+            tiers: vec![tier("cheap", "retired"), tier("normal", "opus"), tier("powerful", "keyless")],
+            default_tier: "powerful".into(), default_effort: "high".into(),
+            ..Default::default()
+        }, on_intent: |_| {} } }
+    });
+    for value in ["retired", "opus", "keyless", "powerful", "high"] {
+        assert!(
+            html.contains(&format!("value=\"{value}\" selected=true")),
+            "{value}"
+        );
+    }
+    assert!(!html.contains("value=\"haiku\" selected=true"));
+    assert!(!html.contains("value=\"cheap\" selected=true"));
+    assert!(!html.contains("value=\"off\" selected=true"));
+}
+#[test]
+fn unloaded_settings_show_loading_or_error_never_tier_values() {
+    let loading = render(
+        || rsx! { ModelsProvidersView { data: ModelsProvidersData::default(), on_intent: |_| {} } },
+    );
+    assert!(loading.contains("Loading providers and model settings"));
+    assert!(!loading.contains("Model tiers"));
+    let failed = render(
+        || rsx! { ModelsProvidersView { data: ModelsProvidersData { error: Some("Could not load".into()), ..Default::default() }, on_intent: |_| {} } },
+    );
+    assert!(failed.contains("Could not load"));
+    assert!(!failed.contains("Loading providers"));
+    assert!(!failed.contains("Model tiers"));
+}

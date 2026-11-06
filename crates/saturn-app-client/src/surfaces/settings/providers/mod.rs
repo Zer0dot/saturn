@@ -201,8 +201,10 @@ pub fn ModelsProvidersView(
                 ActionButton { label: "Refresh providers", onclick: move |_| on_intent.call(ProviderIntent::Reload) }
             }
             p { class: "settings-help", "Keys are write-only. Saved means configured, not verified. Provider changes apply to later model requests." }
-            if let Some(error) = data.error { p { class: "ui-error", role: "alert", "{error}" } }
-            if !data.loaded { p { role: "status", "Loading providers and model settings…" } }
+            if let Some(error) = data.error.clone() { p { class: "ui-error", role: "alert", "{error}" } }
+            if !data.loaded {
+                if data.error.is_none() { p { role: "status", "Loading providers and model settings…" } }
+            }
             else {
                 Field { id: "provider-search", label: "Search providers and models", value: data.query,
                     oninput: move |value| on_intent.call(ProviderIntent::Query(value)) }
@@ -374,8 +376,10 @@ pub fn ModelsProvidersView(
                         div { class: "provider-tier", key: "{tier.name}", label { "{tier.name}"
                             select { class: "settings-input", value: tier.model.clone(), disabled: tier.status.pending,
                                 onchange: { let name = tier.name.clone(); move |event| on_intent.call(ProviderIntent::Tier(name.clone(), event.value())) },
-                                if !data.models.iter().any(|model| model.id == tier.model) { option { value: tier.model.clone(), "{tier.model} (current / unavailable)" } }
-                                for model in data.models.iter().filter(|model| model.available) { option { value: model.id.clone(), "{model.label}" } }
+                                // `select.value` is applied before options mount on first render; `selected`
+                                // keeps a freshly loaded value from showing the first option instead.
+                                if !data.models.iter().any(|model| model.available && model.id == tier.model) { option { value: tier.model.clone(), selected: true, "{tier.model} (current / unavailable)" } }
+                                for model in data.models.iter().filter(|model| model.available) { option { value: model.id.clone(), selected: model.id == tier.model, "{model.label}" } }
                             }
                         }
                         ActionButton { label: "Reset to compiled default", busy: tier.status.pending,
@@ -387,16 +391,16 @@ pub fn ModelsProvidersView(
                         onclick: move |_| on_intent.call(ProviderIntent::Prefill) }
                     FormFeedback { status: data.prefill_status.clone() }
                     label { class: "provider-field", "Canvas default tier"
-                        select { id: "provider-default-tier", class: "settings-input", value: data.default_tier, disabled: data.default_status.pending,
+                        select { id: "provider-default-tier", class: "settings-input", value: data.default_tier.clone(), disabled: data.default_status.pending,
                             onchange: move |event| on_intent.call(ProviderIntent::DefaultTier(event.value())),
-                            for tier in ["cheap", "normal", "powerful"] { option { value: tier, "{tier}" } }
+                            for tier in ["cheap", "normal", "powerful"] { option { value: tier, selected: data.default_tier == tier, "{tier}" } }
                         }
                     }
                     FormFeedback { status: data.default_status.clone() }
                     label { class: "provider-field", "Canvas default reasoning effort"
-                        select { id: "provider-default-effort", class: "settings-input", value: data.default_effort, disabled: data.effort_status.pending,
+                        select { id: "provider-default-effort", class: "settings-input", value: data.default_effort.clone(), disabled: data.effort_status.pending,
                             onchange: move |event| on_intent.call(ProviderIntent::Effort(event.value())),
-                            for effort in ["off", "low", "medium", "high", "xhigh", "max"] { option { value: effort, "{effort}" } }
+                            for effort in ["off", "low", "medium", "high", "xhigh", "max"] { option { value: effort, selected: data.default_effort == effort, "{effort}" } }
                         }
                     }
                     FormFeedback { status: data.effort_status.clone() }
