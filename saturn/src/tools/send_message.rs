@@ -1,5 +1,6 @@
 //! send_message tool - queue messages to other agents.
 
+use super::target_ref::{self, Resolved};
 use super::{ToolContext, ToolResult};
 use crate::db::{self, AgentStatus, MessageType};
 use crate::events::{self, SystemEvent};
@@ -15,8 +16,8 @@ pub fn tool() -> Tool {
              history. **For read-only queries use `ask_agent` instead** — forks the target, \
              parallel-safe, target's history untouched. Reserve `send_message` for state the \
              target must retain. For callback responses, only `callback_id` and `payload` are \
-             needed (recipient derived). For new messages, provide `to_agent` (ID or exact title; \
-             IDs match first). `request_callback=true` requires a response (you'll get a reply or a failure). \
+             needed (recipient derived). For new messages, provide `to_agent` (ID, 4+ char \
+             ID prefix, or exact title; IDs match first). `request_callback=true` requires a response (you'll get a reply or a failure). \
              `priority=true` interrupts a mid-turn recipient and jumps their queue; \
              add `request_callback` for an urgent ask. \
              Forward files via `attachments` (paths under uploads dir); `[File: <name> \
@@ -27,7 +28,7 @@ pub fn tool() -> Tool {
             "properties": {
                 "to_agent": {
                     "type": "string",
-                    "description": "The recipient agent's ID or exact title. IDs match first. Not needed when responding to a callback (derived from callback_id)."
+                    "description": "Recipient agent ID or unique 4+ char ID prefix; exact title as fallback. IDs match first. Not needed when responding to a callback (derived from callback_id)."
                 },
                 "payload": {
                     "type": "string",
@@ -160,13 +161,16 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         };
 
         let resolved = match resolve_recipient(ctx.pool, to_agent).await {
-            Ok(Some(agent)) => agent,
-            Ok(None) => {
+            Ok(Resolved::Found(agent)) => agent,
+            Ok(Resolved::NotFound) => {
                 return ToolResult::Error(format!(
-                    "No active agent named '{}'. Use `search_agents` to see who's available.",
-                    to_agent
+                    "No active agent matches '{}' (full ID, unique 4+ char ID prefix, or exact title).{} \
+                     Use `search_agents` to find IDs.",
+                    to_agent,
+                    target_ref::not_found_hint(to_agent)
                 ));
             }
+            Ok(Resolved::Ambiguous(msg)) => return ToolResult::Error(msg),
             Err(e) => return ToolResult::Error(format!("DB error: {}", e)),
         };
 
@@ -305,16 +309,15 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     }
 }
 
-/// Resolve an exact ID before falling back to an active persistent title.
+/// Shared ID/prefix/title resolution; forks are never message recipients.
 async fn resolve_recipient(
     pool: &sqlx::SqlitePool,
     recipient: &str,
-) -> Result<Option<crate::db::Agent>, sqlx::Error> {
-    match db::get_agent(pool, recipient).await? {
-        Some(agent) if agent.ephemeral_parent_id.is_none() => Ok(Some(agent)),
-        Some(_) => Ok(None),
-        None => db::get_agent_by_title(pool, recipient).await,
-    }
+) -> Result<Resolved<crate::db::Agent>, sqlx::Error> {
+    Ok(match target_ref::resolve_agent(pool, recipient).await? {
+        Resolved::Found(agent) if agent.ephemeral_parent_id.is_some() => Resolved::NotFound,
+        other => other,
+    })
 }
 
 /// A fork's own ask is answered by its turn output, delivered by the executor;
@@ -469,9 +472,11 @@ mod tests {
             let resolved = resolve_recipient(&pool, recipient_ref)
                 .await
                 .expect("recipient lookup");
+            let Resolved::Found(agent) = resolved else {
+                panic!("recipient must resolve");
+            };
             assert_eq!(
-                resolved.expect("recipient must resolve").id,
-                recipient.id,
+                agent.id, recipient.id,
                 "exact title and UUID must resolve the recipient"
             );
         }

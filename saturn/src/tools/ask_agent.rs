@@ -5,6 +5,7 @@
 //! auto-terminates — history stays untouched; parallel asks run as concurrent,
 //! non-serializing forks with a reduced toolset whose spawns cascade ephemeral.
 
+use super::target_ref::{self, Resolved};
 use super::{ToolContext, ToolResult};
 use crate::db::{self, MessageSender};
 use crate::trigger_fork;
@@ -27,7 +28,7 @@ pub fn tool() -> Tool {
             "properties": {
                 "target_agent": {
                     "type": "string",
-                    "description": "Agent ID or exact title (as shown by `search_agents`); IDs match first. Must be a persistent (non-ephemeral) agent — forks are answer-only and not directly askable."
+                    "description": "Agent ID or unique 4+ char ID prefix; exact title as fallback. IDs match first. Must be a persistent (non-ephemeral) agent — forks are answer-only and not directly askable."
                 },
                 "question": {
                     "type": "string",
@@ -50,7 +51,8 @@ pub fn tool() -> Tool {
 pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     let Some(target_name) = args.get("target_agent").and_then(|v| v.as_str()) else {
         return ToolResult::Error(
-            "Missing 'target_agent' (ID or exact title of the agent to ask)".into(),
+            "Missing 'target_agent' (ID, 4+ char ID prefix, or exact title of the agent to ask)"
+                .into(),
         );
     };
     let Some(question) = args.get("question").and_then(|v| v.as_str()) else {
@@ -71,14 +73,17 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         })
         .unwrap_or_default();
 
-    let target = match resolve_target(ctx.pool, target_name).await {
-        Ok(Some(t)) => t,
-        Ok(None) => {
+    let target = match target_ref::resolve_agent(ctx.pool, target_name).await {
+        Ok(Resolved::Found(t)) => t,
+        Ok(Resolved::NotFound) => {
             return ToolResult::Error(format!(
-                "No active agent with ID or title '{}'. Use `search_agents` to see who's available.",
-                target_name
+                "No active agent matches '{}' (full ID, unique 4+ char ID prefix, or exact title).{} \
+                 Use `search_agents` to find IDs.",
+                target_name,
+                target_ref::not_found_hint(target_name)
             ));
         }
+        Ok(Resolved::Ambiguous(msg)) => return ToolResult::Error(msg),
         Err(e) => return ToolResult::Error(format!("DB error looking up target: {}", e)),
     };
 
@@ -137,54 +142,9 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     }))
 }
 
-/// IDs match first, then exact title (unique among active persistent agents).
-/// An ID hit is returned whatever its status so `exec` can explain why a
-/// terminated agent or fork can't be asked.
-async fn resolve_target(
-    pool: &sqlx::SqlitePool,
-    target: &str,
-) -> Result<Option<db::Agent>, sqlx::Error> {
-    match db::get_agent(pool, target).await? {
-        Some(agent) => Ok(Some(agent)),
-        None => db::get_agent_by_title(pool, target).await,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn target_resolution_accepts_ids_and_exact_titles() {
-        use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(
-                SqliteConnectOptions::new()
-                    .filename(":memory:")
-                    .create_if_missing(true)
-                    .foreign_keys(true),
-            )
-            .await
-            .expect("in-memory database");
-        db::run_migrations(&pool).await.expect("migrations");
-        let target = db::create_agent(&pool, "target", None, None, None, None, None, None, false)
-            .await
-            .expect("target");
-
-        for target_ref in [target.id.as_str(), target.title.as_str()] {
-            let resolved = resolve_target(&pool, target_ref)
-                .await
-                .expect("target lookup")
-                .expect("target must resolve");
-            assert_eq!(resolved.id, target.id);
-        }
-        assert!(resolve_target(&pool, "unknown")
-            .await
-            .expect("unknown lookup")
-            .is_none());
-    }
 
     /// Pins description framing (parallelism + zero-target-history) so edits
     /// don't erode routing vs `send_message`.

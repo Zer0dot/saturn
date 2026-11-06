@@ -1,5 +1,6 @@
 //! ask_user tool - ask the human user a question asynchronously.
 
+use super::target_ref::{self, Resolved};
 use super::{ToolContext, ToolResult};
 use crate::db;
 use crate::events::{self, SystemEvent};
@@ -45,7 +46,7 @@ pub fn tool() -> Tool {
                 },
                 "target_user": {
                     "type": "string",
-                    "description": "Optional. The name or ID of a specific user who must answer. If omitted, any user can answer. User names appear in the From header of messages from human users (e.g. 'From: Alice (human user)')."
+                    "description": "Optional. User who must answer: user ID or unique 4+ char ID prefix (`user_id` from `get_timezone`); exact name (e.g. 'Alice' from 'From: Alice (human user)') as fallback. If omitted, any user can answer."
                 }
             },
             "required": ["questions"]
@@ -135,23 +136,17 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     }
 
     let target_user_id = if let Some(target) = args.get("target_user").and_then(|v| v.as_str()) {
-        // Try ID first, then display name (agents usually know names, not IDs).
-        let user = match db::get_user(ctx.pool, target).await {
-            Ok(Some(u)) => Some(u),
-            Ok(None) => match db::get_user_by_name(ctx.pool, target).await {
-                Ok(u) => u,
-                Err(e) => return ToolResult::Error(format!("Failed to look up user: {}", e)),
-            },
-            Err(e) => return ToolResult::Error(format!("Failed to look up user: {}", e)),
-        };
-        match user {
-            Some(u) => Some(u.id),
-            None => {
+        match target_ref::resolve_user(ctx.pool, target).await {
+            Ok(Resolved::Found(u)) => Some(u.id),
+            Ok(Resolved::NotFound) => {
                 return ToolResult::Error(format!(
-                    "target_user '{}' does not match any known user (by name or ID)",
-                    target
+                    "target_user '{}' matches no user (full ID, unique 4+ char ID prefix, or exact name).{}",
+                    target,
+                    target_ref::not_found_hint(target)
                 ));
             }
+            Ok(Resolved::Ambiguous(msg)) => return ToolResult::Error(msg),
+            Err(e) => return ToolResult::Error(format!("Failed to look up user: {}", e)),
         }
     } else {
         None

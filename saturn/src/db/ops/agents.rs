@@ -883,6 +883,22 @@ pub async fn get_agent_by_title(
     .map(|opt| opt.map(row_to_agent))
 }
 
+/// Active persistent agents whose ID starts with `prefix` (lowercase), up to `limit`.
+pub async fn find_active_agents_by_id_prefix(
+    pool: &SqlitePool,
+    prefix: &str,
+    limit: i64,
+) -> Result<Vec<Agent>, sqlx::Error> {
+    sqlx::query_as::<_, AgentRow>(&format!(
+        "SELECT {AGENT_COLUMNS} FROM agents WHERE substr(id, 1, length(?1)) = ?1 AND status != 'terminated' AND ephemeral_parent_id IS NULL ORDER BY id LIMIT ?2"
+    ))
+    .bind(prefix)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .map(|rows| rows.into_iter().map(row_to_agent).collect())
+}
+
 pub async fn get_agent<'e, E>(pool: E, id: &str) -> Result<Option<Agent>, sqlx::Error>
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,

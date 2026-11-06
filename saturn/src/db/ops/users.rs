@@ -104,6 +104,24 @@ pub async fn get_user_by_name(
     Ok(row.map(row_to_user))
 }
 
+/// Users (excluding the system sentinel) whose ID starts with `prefix`, up to `limit`.
+pub async fn find_users_by_id_prefix(
+    pool: &SqlitePool,
+    prefix: &str,
+    limit: i64,
+) -> Result<Vec<User>, sqlx::Error> {
+    let sql = format!(
+        "SELECT {USER_COLUMNS} FROM users WHERE substr(id, 1, length(?1)) = ?1 AND id != ?2 ORDER BY id LIMIT ?3"
+    );
+    let rows = sqlx::query_as::<_, UserRow>(&sql)
+        .bind(prefix)
+        .bind(SYSTEM_USER_ID)
+        .bind(limit)
+        .fetch_all(pool)
+        .await?;
+    Ok(rows.into_iter().map(row_to_user).collect())
+}
+
 /// Sentinel user id owning globally-scoped BYOK credentials. Seeded at boot,
 /// filtered from `list_users`; its name is reserved (case-insensitive) at login.
 pub const SYSTEM_USER_ID: &str = "system";

@@ -55,6 +55,7 @@ mod skill_body;
 mod skill_search;
 mod spawn_agent;
 pub mod ssrf_guard;
+mod target_ref;
 pub(crate) mod task_metadata;
 mod uninstall_common_integration;
 pub mod update_http_integration;

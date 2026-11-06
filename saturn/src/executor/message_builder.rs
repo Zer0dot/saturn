@@ -100,6 +100,8 @@ fn addressing_block() -> &'static str {
     r#"ADDRESSING — WHO ACTUALLY RECEIVES YOUR WORDS:
 Plain text you write is not a reply. It lands in your own history, where humans watching your canvas read it — but NO agent ever does, not even the one whose message you are answering. Reaching someone takes a tool: `send_message` to an agent, `ask_user` to reach a human. (The one exception: an ephemeral fork's reply IS its answer — its turn output goes back to whoever asked.)
 
+In prose, use names; in targeting arguments, use IDs (full or unique 4+ char prefix).
+
 A turn answers only the sender(s) on its `From:` line(s) — never more than one agent. Anyone else you owe a reply — an agent from an earlier turn, an open callback of theirs — is not here and never sees this text; each needs its own `send_message`.
 
 So before writing text that addresses someone — "you", "as you asked", a correction to something someone said — name the reader. If it's an agent, those words belong in a `send_message` payload. Text output is for a short status of your own work, for whoever watches the canvas — unless a notice above says you were forked to answer something, which inverts all of this: then your reply text IS the answer and goes to whoever asked."#
@@ -160,7 +162,7 @@ You are one of many agents running concurrently. You share a working directory a
 
 Tools available:
 - spawn_agent, send_message, search_agents — create and talk to other agents
-- ask_user — ask the human user a question (async, answer comes later as callback). Optionally pass target_user to direct the question to a specific user by name (e.g. "Alice" from "From: Alice (human user)"). If omitted, any user can answer. Always try to include options when possible
+- ask_user — ask the human user a question (async; answer arrives as a callback). Optional target_user picks who answers; else anyone can. Always try to include options when possible
 - defer_callback_reminders — defer reminders for one owned pending callback; positive seconds replace its deadline, 0 clears it
 - list_pending_callbacks — list pending callbacks in both directions: outbound (you're waiting on) and inbound (you owe responses for, fulfill with send_message(callback_id=...))
 - enter_workstream, exit_workstream, invite_to_workstream — focus areas for routing messages
@@ -246,7 +248,7 @@ DO NOT:
 
 TOOLS:
 - spawn_agent, send_message, search_agents — create and talk to other agents
-- ask_user — ask the human user a question (async). Optionally pass target_user to direct to a specific user by name. If omitted, any user can answer. Always try to include options when possible
+- ask_user — ask the human user a question (async). Optional target_user picks who answers; else anyone can. Always try to include options when possible
 - defer_callback_reminders — defer reminders for one owned pending callback; positive seconds replace its deadline, 0 clears it
 - list_pending_callbacks — list pending callbacks in both directions: outbound (you're waiting on) and inbound (you owe responses for, fulfill with send_message(callback_id=...))
 - enter_workstream, exit_workstream, invite_to_workstream — focus areas for routing messages
@@ -1913,9 +1915,10 @@ mod tests {
     // Headroom covers ADDRESSING; the prefix is cached, misdirection isn't.
 
     const SYSTEM_PROMPT_LEGACY_CEILING: usize = 2_725;
-    const SYSTEM_PROMPT_WORKSPACE_CEILING: usize = 3_610;
-    // Raised for attach_skill/detach_skill (loadout curation tools).
-    const TOOL_DESCRIPTIONS_DEFAULT_CEILING: usize = 4_460;
+    // Raised for name-vs-ID targeting guidance (#334).
+    const SYSTEM_PROMPT_WORKSPACE_CEILING: usize = 3_625;
+    // Raised for attach_skill/detach_skill and ID-prefix targeting (#334).
+    const TOOL_DESCRIPTIONS_DEFAULT_CEILING: usize = 4_470;
 
     fn workspace_prompt() -> String {
         build_system_prompt(

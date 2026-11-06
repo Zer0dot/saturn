@@ -203,6 +203,67 @@ async fn send_resolves_exact_titles_and_ids_deterministically() {
 }
 
 #[tokio::test]
+async fn send_and_ask_accept_unique_id_prefixes_and_reject_ambiguous_ones() {
+    let pool = test_pool().await;
+    let harness = Harness::new(&pool);
+    let sender = create_test_agent(&pool, "sender", None).await;
+    let mut ids = Vec::new();
+    for (title, id) in [
+        ("one", "c0de0001-0000-4000-8000-000000000001"),
+        ("two", "c0de0002-0000-4000-8000-000000000002"),
+    ] {
+        let agent = create_test_agent(&pool, title, None).await;
+        sqlx::query("UPDATE agents SET id = ? WHERE id = ?")
+            .bind(id)
+            .bind(&agent.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        ids.push(id);
+    }
+
+    let ok = execute_tool(
+        &harness.ctx(&pool, &sender.id),
+        "send_message",
+        &json!({ "to_agent": "c0de0001", "payload": "hi" }),
+    )
+    .await;
+    assert!(
+        matches!(ok, ToolResult::Success(_)),
+        "unique prefix must send"
+    );
+    assert_eq!(
+        db::get_agent_inbox(&pool, ids[0], true)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    for tool in ["send_message", "ask_agent"] {
+        for (target, expect) in [("c0de", "more ID characters"), ("c0d", "at least 4")] {
+            let result = execute_tool(
+                &harness.ctx(&pool, &sender.id),
+                tool,
+                &json!({ "to_agent": target, "target_agent": target, "payload": "x", "question": "x" }),
+            )
+            .await;
+            match result {
+                ToolResult::Error(msg) => assert!(msg.contains(expect), "{tool} {target}: {msg}"),
+                _ => panic!("{tool} {target} must fail"),
+            }
+        }
+    }
+    assert_eq!(
+        db::get_agent_inbox(&pool, ids[1], true)
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+}
+
+#[tokio::test]
 async fn send_rejects_ephemeral_recipient_ids_without_creating_delivery_or_callback() {
     let pool = test_pool().await;
     let harness = Harness::new(&pool);
