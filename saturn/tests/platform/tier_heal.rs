@@ -438,3 +438,57 @@ async fn heal_emits_per_tier_sse_events() {
     healed_tiers.sort();
     assert_eq!(healed_tiers, vec!["cheap", "powerful"]);
 }
+
+#[tokio::test]
+async fn heal_moving_default_tier_effort_emits_legacy_effort_event() {
+    let (app, _pool, events_tx) = crate::common::test_app_with_events().await;
+    let cookie = crate::common::make_test_cookie(&app, "heal-legacy-effort")
+        .await
+        .unwrap();
+    let legacy = || async {
+        let res = app
+            .clone()
+            .oneshot(crate::common::get_req(
+                "/api/v1/settings/reasoning-effort",
+                &cookie,
+            ))
+            .await
+            .unwrap();
+        crate::common::body_json(res).await["value"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    set_key(&app, &cookie, "anthropic").await;
+    set_key(&app, &cookie, "moonshot").await;
+    // Default tier normal on opus at xhigh (kimi-k2.6 does not offer xhigh).
+    let resp = post_json(
+        app.clone(),
+        TIER_MODELS,
+        &cookie,
+        serde_json::json!({"normal": "claude-opus-4-8", "efforts": {"normal": "xhigh"}}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let before = legacy().await;
+    assert_eq!(before, "xhigh");
+    let mut rx = events_tx.subscribe();
+    // Deleting the Anthropic key heals normal to kimi-k2.6; xhigh is not in
+    // its level set, so the stored effort normalizes and the alias moves.
+    let resp = delete_uri(app.clone(), &format!("{PROVIDER_KEYS}/anthropic"), &cookie).await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let after = legacy().await;
+    assert_ne!(before, after, "scenario must move the legacy alias");
+    let mut legacy_events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        if let SystemEvent::SettingsReasoningEffortUpdated {
+            value,
+            set_by_user_id,
+        } = event
+        {
+            assert_eq!(set_by_user_id, "system");
+            legacy_events.push(value);
+        }
+    }
+    assert_eq!(legacy_events, vec![after]);
+}

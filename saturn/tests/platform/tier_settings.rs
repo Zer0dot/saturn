@@ -824,3 +824,77 @@ async fn seed_tier_efforts_migrates_legacy_default_idempotently() {
     assert_eq!(tiers.efforts.powerful.as_deref(), Some("max"));
     assert_eq!(tiers.reasoning_effort, "medium"); // default tier = normal
 }
+
+fn legacy_effort_events(rx: &mut tokio::sync::broadcast::Receiver<SystemEvent>) -> Vec<String> {
+    let mut out = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        if let SystemEvent::SettingsReasoningEffortUpdated { value, .. } = event {
+            out.push(value);
+        }
+    }
+    out
+}
+
+/// #463 legacy UI: any route that moves the default-tier effort alias must
+/// emit `settings.reasoning_effort_updated` so open legacy sessions refresh.
+#[tokio::test]
+async fn default_tier_effort_changes_emit_legacy_reasoning_effort_event() {
+    let (app, _pool, events_tx) = crate::common::test_app_with_events().await;
+    let mut rx = events_tx.subscribe();
+    let cookie = crate::common::make_test_cookie(&app, "sse-legacy-effort")
+        .await
+        .unwrap();
+    let legacy = |app| async {
+        crate::common::body_json(get_uri(app, SETTINGS_EFFORT, &cookie).await).await["value"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let start = legacy(app.clone()).await;
+
+    // Non-default tier effort: alias unchanged, no legacy event.
+    let other = if start == "low" { "high" } else { "low" };
+    let resp = post_json(
+        app.clone(),
+        SETTINGS_TIER_MODELS,
+        &cookie,
+        serde_json::json!({"efforts": {"cheap": other}}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert!(legacy_effort_events(&mut rx).is_empty());
+
+    // Default moved via /models/default to a tier with a different effort.
+    let resp = post_json(
+        app.clone(),
+        SETTINGS_DEFAULT,
+        &cookie,
+        serde_json::json!({"tier": "cheap"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(legacy_effort_events(&mut rx), vec![other.to_string()]);
+    assert_eq!(legacy(app.clone()).await, other);
+
+    // Default-tier effort changed via /tier-models.
+    let resp = post_json(
+        app.clone(),
+        SETTINGS_TIER_MODELS,
+        &cookie,
+        serde_json::json!({"efforts": {"cheap": start.clone()}}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(legacy_effort_events(&mut rx), vec![start.clone()]);
+
+    // Re-selecting the same default: no change, no event.
+    let resp = post_json(
+        app.clone(),
+        SETTINGS_DEFAULT,
+        &cookie,
+        serde_json::json!({"tier": "cheap"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert!(legacy_effort_events(&mut rx).is_empty());
+}

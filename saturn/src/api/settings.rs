@@ -389,8 +389,35 @@ async fn post_tier_models(
             },
         );
     }
+    emit_legacy_effort_if_changed(&state, &before.reasoning_effort, &user.id);
 
     StatusCode::NO_CONTENT.into_response()
+}
+
+/// Legacy clients refresh their effort display only on
+/// `settings.reasoning_effort_updated`; emit it whenever another route moves
+/// the default-tier effort alias (`GET /settings/reasoning-effort`).
+pub(super) fn emit_legacy_effort_if_changed(state: &AppState, before: &str, user_id: &str) {
+    let after = state
+        .tiers
+        .read()
+        .expect("tiers RwLock poisoned")
+        .reasoning_effort
+        .clone();
+    if after == before {
+        return;
+    }
+    events::emit(
+        &state.events,
+        SystemEvent::SettingsReasoningEffortUpdated {
+            value: if after.is_empty() {
+                "off".into()
+            } else {
+                after
+            },
+            set_by_user_id: user_id.to_string(),
+        },
+    );
 }
 
 async fn delete_tier_model(
@@ -411,6 +438,12 @@ async fn delete_tier_model(
         }
     };
 
+    let before_effort = state
+        .tiers
+        .read()
+        .expect("tiers RwLock poisoned")
+        .reasoning_effort
+        .clone();
     if let Err(e) = db::delete_setting(&state.pool, key).await {
         return db_error(e);
     }
@@ -436,6 +469,7 @@ async fn delete_tier_model(
             set_by_user_id: user.id.clone(),
         },
     );
+    emit_legacy_effort_if_changed(&state, &before_effort, &user.id);
 
     StatusCode::NO_CONTENT.into_response()
 }
@@ -463,6 +497,12 @@ async fn post_default_tier(
         );
     }
 
+    let before_effort = state
+        .tiers
+        .read()
+        .expect("tiers RwLock poisoned")
+        .reasoning_effort
+        .clone();
     if let Err(e) = db::set_setting(&state.pool, db::TIER_KEY_DEFAULT, &body.tier).await {
         return db_error(e);
     }
@@ -478,6 +518,7 @@ async fn post_default_tier(
             set_by_user_id: user.id.clone(),
         },
     );
+    emit_legacy_effort_if_changed(&state, &before_effort, &user.id);
 
     StatusCode::NO_CONTENT.into_response()
 }

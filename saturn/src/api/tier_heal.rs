@@ -23,6 +23,12 @@ const TIERS: [(&str, &str); 3] = [
 /// mutation triggered it, and the client keys its notice toast on that.
 pub async fn heal_broken_tiers(state: &AppState) {
     let before = tier_aliases(state);
+    let before_effort = state
+        .tiers
+        .read()
+        .expect("tiers RwLock poisoned")
+        .reasoning_effort
+        .clone();
     // Reload no matter what heal decides: a mutation may have deleted a tier
     // setting outright (its model's provider was removed), which leaves the
     // live snapshot pointing at a model the DB no longer names.
@@ -31,7 +37,7 @@ pub async fn heal_broken_tiers(state: &AppState) {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!(error = %e, "tier heal: failed to list candidate models");
-            emit_alias_changes(state, &before);
+            emit_alias_changes(state, &before, &before_effort);
             return;
         }
     };
@@ -51,7 +57,7 @@ pub async fn heal_broken_tiers(state: &AppState) {
                 .collect(),
             Err(e) => {
                 tracing::warn!(error = %e, "tier heal: failed to list keyed models");
-                emit_alias_changes(state, &before);
+                emit_alias_changes(state, &before, &before_effort);
                 return;
             }
         };
@@ -93,7 +99,7 @@ pub async fn heal_broken_tiers(state: &AppState) {
         (aliases, broken, candidates)
     };
     if broken.is_empty() || candidates.is_empty() {
-        emit_alias_changes(state, &before);
+        emit_alias_changes(state, &before, &before_effort);
         return;
     }
 
@@ -117,7 +123,7 @@ pub async fn heal_broken_tiers(state: &AppState) {
     if persisted {
         reload_tiers(state).await;
     }
-    emit_alias_changes(state, &before);
+    emit_alias_changes(state, &before, &before_effort);
 }
 
 fn tier_aliases(state: &AppState) -> [String; 3] {
@@ -129,7 +135,10 @@ fn tier_aliases(state: &AppState) -> [String; 3] {
     ]
 }
 
-fn emit_alias_changes(state: &AppState, before: &[String; 3]) {
+/// Per-tier events for re-pointed tiers, plus the legacy effort event when the
+/// heal (or the reload's effort normalization) moved the default-tier alias.
+fn emit_alias_changes(state: &AppState, before: &[String; 3], before_effort: &str) {
+    super::settings::emit_legacy_effort_if_changed(state, before_effort, "system");
     let efforts = state
         .tiers
         .read()

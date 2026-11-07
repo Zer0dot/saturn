@@ -2064,7 +2064,7 @@ Emitted on `POST /settings/models/default` and on `POST /settings/tier-models` w
 
 ### SSE: `settings.reasoning_effort_updated`
 
-Emitted on (deprecated) `POST /settings/reasoning-effort`, alongside `settings.tier_models_updated` for the default tier when its effort changed. Payload:
+Emitted on (deprecated) `POST /settings/reasoning-effort`, alongside `settings.tier_models_updated` for the default tier when its effort changed. Also emitted by `POST`/`DELETE /settings/tier-models` and `POST /settings/models/default` whenever they change the default tier's effective effort (the value `GET /settings/reasoning-effort` returns), so legacy clients refresh; a tier self-heal that moves it emits it with `set_by_user_id: "system"`. Payload:
 
 ```json
 { "value": "high", "set_by_user_id": "user-xyz" }
