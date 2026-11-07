@@ -21,9 +21,7 @@ const { chromium } = require('playwright-core');
     const dialog = page.locator('#settings-lane-dialog');
     const button = name => dialog.getByRole('button', { name, exact: true });
     const navigate = async name => {
-      if (await dialog.locator('#settings-category').isVisible()) {
-        await dialog.locator('#settings-category').selectOption({ label: name });
-      } else { await button(name).click(); }
+      await dialog.locator('#settings-category-strip').getByRole('button', { name, exact: true }).click();
     };
     const open = () => preview.getByRole('button', { name: 'Open Settings lane', exact: true }).click();
     const shot = async name => {
@@ -73,7 +71,7 @@ const { chromium } = require('playwright-core');
     await dialog.getByText('Not available on this backend', { exact: true }).waitFor();
     assert.equal(await dialog.getByText('0 tools', { exact: true }).count(), 0);
     await navigate('Skills');
-    await dialog.locator('.settings-inventory-item').filter({ hasText: 'Example skill' }).click();
+    await dialog.locator('.settings-split-row').filter({ hasText: 'Example skill' }).click();
     await dialog.getByText('reference.md', { exact: true }).waitFor();
     await button('Open shared skill editor').click();
     await dialog.waitFor({ state: 'detached' });
@@ -100,7 +98,7 @@ const { chromium } = require('playwright-core');
       await open();
       await dialog.waitFor();
       await navigate('Instructions');
-      assert.equal(await dialog.locator('#settings-category').isVisible(), true);
+      assert.equal(await dialog.locator('#settings-category-strip').isVisible(), true);
       const bounds = await dialog.boundingBox();
       assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= viewport.width + 1);
       assert.ok(bounds.y >= 0 && bounds.y + bounds.height <= viewport.height + 1);

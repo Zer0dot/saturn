@@ -29,7 +29,9 @@ pub use sections::*;
 pub use tiers::{
     anthropic_legacy_thinking_budget, anthropic_needs_adaptive_shim,
     anthropic_wants_refusal_fallback, build_resolved_tiers, is_valid_reasoning_effort,
-    parse_reasoning_effort, reasoning_effort_is_off, ResolvedTiers, ANTHROPIC_FALLBACK_BETA,
+    middle_reasoning_effort, model_reasoning_efforts, normalize_tier_effort,
+    parse_reasoning_effort, reasoning_effort_is_off, ResolvedTiers, TierEfforts,
+    ANTHROPIC_FALLBACK_BETA, REASONING_EFFORTS,
 };
 
 use serde::Deserialize;

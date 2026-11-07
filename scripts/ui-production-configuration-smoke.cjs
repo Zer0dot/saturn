@@ -74,8 +74,8 @@ async function until(read,predicate,label){const end=Date.now()+12000;do{const v
   assert.equal(await canvas.inputValue(),'Global synthetic guidance');await control({delays:{}});
 
   await settings.getByRole('button',{name:'Skills',exact:true}).click();
-  assert.match(await settings.getByRole('button',{name:/review-brief/}).innerText(),/Unattached/,'canonical empty associations are rendered as unattached');
-  await settings.getByRole('button',{name:/review-brief/}).click();
+  assert.match(await settings.getByRole('option',{name:/review-brief/}).innerText(),/Unattached/,'canonical empty associations are rendered as unattached');
+  await settings.getByRole('option',{name:/review-brief/}).click();
   await settings.getByRole('button',{name:'Open shared skill editor',exact:true}).click();
   const editor=page.getByRole('dialog',{name:'Edit review-brief',exact:true});await editor.waitFor();
   const body=editor.getByLabel('Main instructions',{exact:true});await until(()=>body.inputValue(),v=>v==='Keep claims supported.','shared body hydration');

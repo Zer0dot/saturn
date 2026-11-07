@@ -11,6 +11,21 @@ pub struct TierModels {
     pub normal: String,
     #[serde(default)]
     pub powerful: String,
+    /// Per-tier reasoning effort (#463). Absent on older Saturn.
+    #[serde(default)]
+    pub efforts: Option<TierEfforts>,
+}
+
+/// `efforts` in `GET /settings/tier-models`; `None` = tier model is not
+/// effort-adjustable.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct TierEfforts {
+    #[serde(default)]
+    pub cheap: Option<String>,
+    #[serde(default)]
+    pub normal: Option<String>,
+    #[serde(default)]
+    pub powerful: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Deserialize, Serialize)]
@@ -85,6 +100,7 @@ mod tests {
                 cheap: "deepseek-v4-flash".into(),
                 normal: "claude-sonnet-4-6".into(),
                 powerful: "claude-opus-4-8".into(),
+                ..Default::default()
             },
             default_tier: TierName::Cheap,
             ..Default::default()

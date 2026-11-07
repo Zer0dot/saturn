@@ -61,6 +61,21 @@ pub async fn set_tier_models(
     .await
 }
 
+/// Atomic tier-ladder apply (#463): any of `cheap|normal|powerful`,
+/// `efforts {tier: level|null}` and `default_tier` in one request; the server
+/// validates all fields before persisting any. Errors carry the response body
+/// (e.g. `unsupported_effort`).
+#[cfg_attr(not(feature = "ui-production"), allow(dead_code))]
+pub async fn apply_tier_settings(body: &serde_json::Value) -> Result<(), String> {
+    api_call_unit(
+        post(&format!("{BASE_URL}/settings/tier-models")),
+        Some(body),
+        "apply_tier_settings",
+        true,
+    )
+    .await
+}
+
 /// Built-in model catalog. `dispatchable` is a snapshot against current BYOK
 /// state — refresh on `models.updated` SSE events.
 pub async fn fetch_models() -> Result<Vec<ModelEntry>, String> {

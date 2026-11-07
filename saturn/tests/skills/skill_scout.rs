@@ -168,6 +168,7 @@ async fn resolve_scout_overrides_reads_db_and_falls_back_to_parent_effort() {
         powerful_alias: "powerful-model".into(),
         default_tier: "cheap".into(),
         reasoning_effort: "medium".into(),
+        efforts: Default::default(),
     };
 
     // No overrides: config-default model, effort inherited from the parent.

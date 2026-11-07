@@ -1,3 +1,4 @@
+use super::ladder::*;
 use super::*;
 fn render(root: fn() -> Element) -> String {
     let mut dom = VirtualDom::new(root);
@@ -18,13 +19,19 @@ fn configured_key_is_write_only_not_reported_as_verified() {
     assert!(html.contains("Remove stored key…"));
 }
 #[test]
-fn fixed_effort_catalog_includes_off_xhigh_and_max_without_new_tier_controls() {
-    let html = render(
-        || rsx! { ModelsProvidersView { data: ModelsProvidersData { loaded: true, ..Default::default() }, on_intent: |_| {} } },
-    );
-    for effort in ["off", "low", "medium", "high", "xhigh", "max"] {
-        assert!(html.contains(&format!("value=\"{effort}\"")));
-    }
+fn effort_control_offers_only_the_selected_models_levels_and_no_tier_editing() {
+    let html = render(|| {
+        let mut ladder = ladder_fixture();
+        ladder.rows[2].model.efforts = ["low", "medium", "high", "xhigh"]
+            .map(String::from)
+            .to_vec();
+        ladder.rows[2].effort = Some("xhigh".into());
+        rsx! { ModelsProvidersView { data: ModelsProvidersData { loaded: true, ladder, ..Default::default() }, on_intent: |_| {} } }
+    });
+    assert_eq!(html.matches("name=\"ladder-effort-powerful\"").count(), 4);
+    assert_eq!(html.matches("name=\"ladder-effort-normal\"").count(), 5);
+    assert!(html.contains("value=\"xhigh\" checked=true"));
+    assert!(!html.contains("name=\"ladder-effort-cheap\""));
     assert!(!html.contains("Rename tier"));
     assert!(!html.contains("Add tier"));
     assert!(!html.contains("Fallback"));
@@ -89,38 +96,103 @@ fn claude_absent_route_is_hidden_and_expired_account_is_honestly_labelled() {
     );
     assert!(!expired.contains("localhost:"));
 }
+fn ladder_fixture() -> LadderData {
+    let levels = |l: &[&str]| l.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let model = |id: &str, efforts: Vec<String>| LadderModel {
+        id: id.into(),
+        label: id.into(),
+        group: "Anthropic".into(),
+        cost: cost_rank(id),
+        efforts,
+        available: true,
+    };
+    let row = |tier: &str, m: LadderModel, effort: Option<&str>| LadderRow {
+        tier: tier.into(),
+        model: m,
+        effort: effort.map(Into::into),
+        ..Default::default()
+    };
+    let full = levels(&["off", "low", "medium", "high", "max"]);
+    LadderData {
+        rows: vec![
+            row("cheap", model("retired-model", vec![]), None),
+            row("normal", model("opus", full.clone()), Some("high")),
+            row("powerful", model("sonnet", full.clone()), Some("max")),
+        ],
+        default_tier: "powerful".into(),
+        models: vec![
+            model("haiku", full.clone()),
+            model("opus", full.clone()),
+            model("sonnet", full),
+        ],
+        ..Default::default()
+    }
+}
 #[test]
-fn loaded_selects_mark_stored_tier_values_not_first_option() {
-    // A `value` on <select> is applied before its options mount, so the browser
-    // would show the first option; each stored value must be `selected` itself.
+fn loaded_ladder_shows_stored_values_not_first_option() {
+    // #462 regression on the #463 ladder: each row renders its stored model,
+    // effort and default — never the first option.
     let html = render(|| {
-        let model = |id: &str| ModelChoice {
-            id: id.into(),
-            label: id.into(),
-            available: true,
-        };
-        let tier = |name: &str, model: &str| TierRow {
-            name: name.into(),
-            model: model.into(),
-            ..Default::default()
-        };
         rsx! { ModelsProvidersView { data: ModelsProvidersData {
-            loaded: true,
-            models: vec![model("haiku"), model("sonnet"), model("opus"), ModelChoice { available: false, ..model("keyless") }],
-            tiers: vec![tier("cheap", "retired"), tier("normal", "opus"), tier("powerful", "keyless")],
-            default_tier: "powerful".into(), default_effort: "high".into(),
-            ..Default::default()
+            loaded: true, ladder: ladder_fixture(), ..Default::default()
         }, on_intent: |_| {} } }
     });
-    for value in ["retired", "opus", "keyless", "powerful", "high"] {
-        assert!(
-            html.contains(&format!("value=\"{value}\" selected=true")),
-            "{value}"
-        );
+    for label in [
+        "Cheap model: retired-model",
+        "Normal model: opus",
+        "Powerful model: sonnet",
+    ] {
+        assert!(html.contains(label), "{label}");
     }
-    assert!(!html.contains("value=\"haiku\" selected=true"));
-    assert!(!html.contains("value=\"cheap\" selected=true"));
-    assert!(!html.contains("value=\"off\" selected=true"));
+    assert!(html.contains("value=\"high\" checked=true"), "{html}");
+    assert!(html.contains("value=\"max\" checked=true"));
+    assert!(html.contains("value=\"powerful\" checked=true"));
+    assert!(!html.contains("value=\"off\" checked=true"));
+    assert!(!html.contains("value=\"cheap\" checked=true"));
+    assert!(html.contains("Not adjustable"));
+    // Constant footprint: no notice text, Apply hidden with zero changes.
+    assert!(!html.contains("unsaved change"));
+    assert!(!html.contains(">Apply<"));
+}
+#[test]
+fn ladder_with_changes_shows_apply_and_count() {
+    let html = render(|| {
+        let mut data = ladder_fixture();
+        data.changes = 2;
+        data.rows[1].effort_changed = true;
+        rsx! { TierLadder { data, on_intent: |_| {} } }
+    });
+    assert!(html.contains("2 unsaved changes"));
+    assert!(html.contains("Apply"));
+    assert!(html.contains("Discard"));
+}
+#[test]
+fn effort_rules() {
+    let v = |l: &[&str]| l.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let full = v(&["off", "low", "medium", "high", "max"]);
+    assert_eq!(middle_effort(&full).as_deref(), Some("medium"));
+    assert_eq!(middle_effort(&v(&["low", "high"])).as_deref(), Some("low"));
+    assert_eq!(
+        middle_effort(&v(&["off", "low", "high", "xhigh"])).as_deref(),
+        Some("high")
+    );
+    assert_eq!(middle_effort(&[]), None);
+    // identical sets keep level; different sets → middle.
+    assert_eq!(
+        effort_after_switch(&full, &full, Some("max")).as_deref(),
+        Some("max")
+    );
+    assert_eq!(
+        effort_after_switch(&full, &v(&["low", "medium", "high"]), Some("max")).as_deref(),
+        Some("medium")
+    );
+    assert_eq!(
+        effort_after_switch(&full, &v(&["low", "medium", "high"]), Some("low")).as_deref(),
+        Some("medium")
+    );
+    assert_eq!(effort_after_switch(&full, &[], Some("low")), None);
+    assert_eq!(effort_range(&full), "Off–Max");
+    assert_eq!(effort_range(&[]), "No effort");
 }
 #[test]
 fn unloaded_settings_show_loading_or_error_never_tier_values() {

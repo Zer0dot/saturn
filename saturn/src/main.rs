@@ -341,6 +341,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             )
             .await?,
         );
+        saturn::db::seed_tier_efforts(&pool, &config, &discovered, &custom).await?;
         saturn::db::get_tier_settings(&pool, &config, &discovered, &custom).await?
     };
     tracing::info!(

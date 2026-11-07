@@ -1,4 +1,5 @@
 use super::providers::{Field, FormFeedback, FormStatus};
+use super::split::{effective_selection, ListInspector, ListRow};
 use crate::ui::{ActionButton, ButtonTone};
 use dioxus::prelude::*;
 
@@ -91,7 +92,90 @@ pub enum ConnectionIntent {
 pub fn ConnectionsView(
     data: ConnectionsData,
     on_intent: EventHandler<ConnectionIntent>,
+    /// Row selected on first render (`search:<id>`, `github`, `host:<target>`).
+    #[props(default)]
+    initial: Option<String>,
 ) -> Element {
+    let mut selected = use_signal(move || initial);
+    let mut query = use_signal(String::new);
+    let needle = query().trim().to_lowercase();
+    let mut rows: Vec<ListRow> = data
+        .search
+        .iter()
+        .map(|provider| ListRow {
+            id: format!("search:{}", provider.id),
+            name: provider.id.clone(),
+            status: format!(
+                "Web search · {}{}",
+                if !provider.configured {
+                    "Not configured"
+                } else if provider.removable {
+                    "Stored key"
+                } else {
+                    "Deployment key"
+                },
+                if data.selected_search.as_deref() == Some(provider.id.as_str()) {
+                    " · Active"
+                } else {
+                    ""
+                }
+            ),
+            mark: provider
+                .id
+                .chars()
+                .next()
+                .map(|c| c.to_string())
+                .unwrap_or_default(),
+            ..Default::default()
+        })
+        .collect();
+    rows.push(ListRow {
+        id: "github".into(),
+        name: "GitHub".into(),
+        status: format!(
+            "{} · {}",
+            if data.github.mode == "pat" {
+                "Personal access token"
+            } else {
+                "GitHub App"
+            },
+            data.github.app_status
+        ),
+        mark: "GH".into(),
+        ..Default::default()
+    });
+    rows.extend(data.hosts.iter().map(|grant| ListRow {
+        id: format!("host:{}", grant.target),
+        name: grant.host.clone(),
+        status: format!("Private host · {}", grant.agent_label),
+        mark: "H".into(),
+        ..Default::default()
+    }));
+    if data.hosts.is_empty() {
+        rows.push(ListRow {
+            id: "hosts".into(),
+            name: "Private hosts".into(),
+            status: "No active grants".into(),
+            mark: "H".into(),
+            ..Default::default()
+        });
+    }
+    rows.retain(|row| {
+        needle.is_empty()
+            || row.name.to_lowercase().contains(&needle)
+            || row.status.to_lowercase().contains(&needle)
+    });
+    let current = effective_selection(&rows, selected().as_deref()).unwrap_or_default();
+    let search_item = data
+        .search
+        .iter()
+        .find(|provider| current == format!("search:{}", provider.id))
+        .cloned();
+    let host_item = data
+        .hosts
+        .iter()
+        .find(|grant| current == format!("host:{}", grant.target))
+        .cloned();
     let org_valid = data.github.org.is_empty()
         || data
             .github
@@ -107,15 +191,24 @@ pub fn ConnectionsView(
         document::Stylesheet { href: asset!("/assets/ui-providers.css") }
         document::Stylesheet { href: asset!("/assets/ui-connections.css") }
         div { class: "connections-settings", "data-testid": "settings-connections",
-            div { class: "provider-heading", h2 { "Connections" }
+            if let Some(error) = data.error { p { class: "ui-error", role: "alert", "{error}" } }
+            if !data.loaded {
+                p { role: "status", "Loading connections…" }
                 ActionButton { label: "Refresh connections", onclick: move |_| on_intent.call(ConnectionIntent::Reload) }
             }
-            if let Some(error) = data.error { p { class: "ui-error", role: "alert", "{error}" } }
-            if !data.loaded { p { role: "status", "Loading connections…" } }
             else {
-                section { class: "provider-card", id: "settings-search-provider", h3 { "Web search" }
+                ListInspector { id: "settings-connections-list", label: "Connections", rows, selected: Some(current.clone()), empty: "No matching connections",
+                    on_select: move |id| selected.set(Some(id)),
+                    toolbar: rsx! {
+                        input { class: "settings-input", r#type: "search", aria_label: "Search connections", placeholder: "Search",
+                            value: query(), oninput: move |event| query.set(event.value()) }
+                        ActionButton { label: "Refresh connections", onclick: move |_| on_intent.call(ConnectionIntent::Reload) }
+                    },
+                    inspector: rsx! {
+                    if let Some(provider) = search_item {
+                section { class: "provider-card", id: "settings-search-provider", key: "{provider.id}", h3 { "{provider.id}" }
                     p { class: "settings-help", "Keys are write-only. Configured does not mean verified; selecting a provider does not send a test search." }
-                    label { class: "provider-field", "Active provider"
+                    label { class: "provider-field", "Active search provider"
                         select { class: "settings-input", value: data.selected_search.clone().unwrap_or_default(), disabled: data.search_status.pending,
                             onchange: move |event| on_intent.call(ConnectionIntent::SelectSearch(event.value())),
                             if data.selected_search.is_none() { option { value: "", disabled: true, "No provider configured" } }
@@ -125,8 +218,7 @@ pub fn ConnectionsView(
                         }
                     }
                     FormFeedback { status: data.search_status.clone() }
-                    for provider in data.search {
-                        div { class: "connection-secret", key: "{provider.id}", h4 { "{provider.id}" }
+                        div { class: "connection-secret",
                             p { class: "settings-help", if !provider.configured { "Not configured" }
                                 else if provider.removable { "Stored key configured" } else { "Deployment-supplied key configured; cannot remove here" } }
                             Field { id: format!("search-key-{}", provider.id), label: "New API key", secret: true, value: provider.key.clone(), disabled: provider.status.pending,
@@ -143,8 +235,8 @@ pub fn ConnectionsView(
                             }
                             FormFeedback { status: provider.status.clone() }
                         }
-                    }
                 }
+                    } else if current == "github" {
                 section { class: "provider-card", id: "settings-github", h3 { "GitHub" }
                     p { class: "settings-help", "App and PAT configurations coexist. Switching the active source preserves stored configuration. PAT permissions are not constrained by the App repository pool." }
                     label { class: "provider-field", "Active GitHub source"
@@ -221,11 +313,10 @@ pub fn ConnectionsView(
                     }
                     FormFeedback { status: data.github.pool_status.clone() }
                 }
-                section { class: "provider-card", id: "settings-private-hosts", h3 { "Private-host access" }
+                    } else if let Some(grant) = host_item {
+                section { class: "provider-card", id: "settings-private-hosts", key: "{grant.target}", h3 { "{grant.host}" }
                     p { class: "settings-help", "Grants are per agent, host and pinned address. Revoking removes all addresses for this host on that agent, affecting subsequent requests; other agents are unchanged." }
-                    if data.hosts.is_empty() { p { "No active grants." } }
-                    for grant in data.hosts {
-                        div { class: "connection-grant", key: "{grant.target}", h4 { "{grant.host}" }
+                        div { class: "connection-grant",
                             p { "{grant.agent_label} · {grant.agent_id}" }
                             p { "Approved addresses: " {grant.addresses.join(", ")} }
                             p { "Granted: {grant.granted}" }
@@ -233,7 +324,14 @@ pub fn ConnectionsView(
                                 onclick: { let agent = grant.agent_id.clone(); let host = grant.host.clone(); move |_| on_intent.call(ConnectionIntent::RevokeHost(agent.clone(), host.clone())) } }
                             FormFeedback { status: grant.status.clone() }
                         }
+                }
+                    } else if current == "hosts" {
+                section { class: "provider-card", id: "settings-private-hosts", h3 { "Private-host access" }
+                    p { class: "settings-help", "Grants are per agent, host and pinned address. Revoking removes all addresses for this host on that agent, affecting subsequent requests; other agents are unchanged." }
+                    p { "No active grants." }
+                }
                     }
+                    },
                 }
             }
         }

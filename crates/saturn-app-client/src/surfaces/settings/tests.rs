@@ -785,3 +785,38 @@ fn files_and_agents_are_real_searchable_capability_filtered_sections() {
     assert!(html.contains("Live inventory"));
     assert!(html.contains("settings-files"));
 }
+
+#[cfg(feature = "ui-gallery")]
+#[test]
+fn list_categories_use_list_inspector_and_rail_has_no_select() {
+    use super::preview::SettingsFixture;
+    use dioxus::prelude::*;
+    fn root(category: Category) -> Element {
+        let mut data = SettingsFixture::default().data;
+        data.open = true;
+        data.category = category;
+        rsx! { SettingsView {data, capabilities: SettingsCapabilities::default(), on_intent:move |_|{}, on_editor_request:move |_|{}} }
+    }
+    for category in [Category::Skills, Category::Users] {
+        let mut dom = VirtualDom::new_with_props(root, category);
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        assert!(html.contains("settings-category-strip"));
+        assert!(!html.contains("<select id=\"settings-category\""));
+        assert!(html.contains("class=\"settings-split\""), "{category:?}");
+        assert!(html.contains("settings-split-toolbar"));
+        assert_eq!(
+            html.matches("aria-selected=\"true\"").count(),
+            1,
+            "{category:?} first row auto-selected"
+        );
+        assert!(!html.contains("All items"));
+        assert!(!html.contains("definitions · Read only"));
+    }
+    let mut dom = VirtualDom::new_with_props(root, Category::General);
+    dom.rebuild_in_place();
+    assert!(
+        !dioxus_ssr::render(&dom).contains("class=\"settings-split\""),
+        "simple categories stay single column"
+    );
+}

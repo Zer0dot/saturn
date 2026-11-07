@@ -1,0 +1,27 @@
+.settings-split{display:grid;grid-template-columns:minmax(200px,260px) minmax(0,1fr);border:1px solid var(--ui-divider);border-radius:var(--ui-radius-control);min-height:260px;min-width:0}
+.settings-split:has(>.settings-split-toolbar){grid-template-rows:auto minmax(0,1fr)}
+.settings-split-list{display:flex;flex-direction:column;min-width:0;border-right:1px solid var(--ui-divider)}
+.settings-split-toolbar{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:8px;border-bottom:1px solid var(--ui-divider)}
+.settings-split-toolbar>*{min-width:0}.settings-split-toolbar input[type=search]{flex:1 1 160px;max-width:320px}
+.settings-split-rows{overflow:auto;max-height:60vh;overscroll-behavior:contain}
+.settings-split-row{display:flex;align-items:center;gap:9px;flex:1;min-width:0;padding:9px 12px;border:0;background:transparent;color:var(--ui-text);text-align:left;cursor:pointer}
+.settings-split-item{display:flex;align-items:center;border-bottom:1px solid var(--ui-divider)}
+.settings-split-check{margin:0 0 0 12px;flex-shrink:0;accent-color:var(--ui-accent)}
+.settings-split-row:hover{background:var(--ui-surface)}
+.settings-split-item:has(>[aria-selected=true]){background:var(--ui-selected);box-shadow:inset 2px 0 0 var(--ui-accent)}
+.settings-split-row[aria-selected=true]{background:transparent}
+.settings-split-mark{width:20px;height:20px;flex-shrink:0;display:inline-grid;place-items:center;border-radius:5px;background:var(--ui-surface);color:var(--ui-accent);font-size:10px;font-weight:700;text-transform:uppercase}
+.settings-split-text{display:flex;flex-direction:column;min-width:0}
+.settings-split-name,.settings-split-status{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.settings-split-status{color:var(--ui-muted);font-size:11px}
+.settings-split-empty{padding:16px 12px;color:var(--ui-muted)}
+.settings-split-inspector{padding:14px 16px;min-width:0;overflow-wrap:anywhere;display:grid;gap:12px;align-content:start}
+.settings-split-back{display:none;justify-self:start;border:0;background:transparent;color:var(--ui-accent);padding:4px 0;cursor:pointer}
+@media(max-width:820px){
+.settings-split{grid-template-columns:minmax(0,1fr)}
+.settings-split-list{border-right:0}
+.settings-split-rows{max-height:none}
+.settings-split[data-drilled=false] .settings-split-inspector{display:none}
+.settings-split[data-drilled=true] .settings-split-list,.settings-split[data-drilled=true] .settings-split-toolbar{display:none}
+.settings-split-back{display:inline-block}
+}

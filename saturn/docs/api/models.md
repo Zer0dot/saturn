@@ -129,7 +129,7 @@ A persistent, agent-visible human identity on the canvas.
 
 - `role`: optional tag for discovery via `search_agents` (e.g. `"researcher"`)
 - `model`: per-agent model string. `null` = uses the default tier model from config
-- `reasoning_effort`: per-agent effort override (`"off"`/`"low"`/`"medium"`/`"high"`/`"xhigh"`/`"max"`). `null` = inherit the global `/settings/reasoning-effort` default
+- `reasoning_effort`: per-agent effort override (`"off"`/`"low"`/`"medium"`/`"high"`/`"xhigh"`/`"max"`). `null` = inherit (no model → default tier's effort; a tier's model → that tier's effort; any other model → its middle level)
 - `workstream`: if set, agent only processes messages tagged with this workstream
 - `parent_id`: UUID of the agent that spawned this one; `null` for the root agent or API-created agents
 - `idle_timeout_secs`: per-agent auto-termination timeout. `null` = use global default, `0` = immortal (never auto-terminate)
@@ -466,7 +466,8 @@ One element of the `models` array returned by `GET /models` (full endpoint seman
   "dispatchable": "bool",
   "supports_images": "bool",
   "max_input_tokens": "u64 | absent",
-  "max_output_tokens": "u64 | absent"
+  "max_output_tokens": "u64 | absent",
+  "reasoning_efforts": "string[]"
 }
 ```
 
@@ -475,6 +476,7 @@ One element of the `models` array returned by `GET /models` (full endpoint seman
 - `source`: `builtin` (compile-time registry), `discovered` (provider model discovery — Anthropic/Gemini/OpenAI), or `custom` (DB-registered custom-provider model).
 - `supports_images`: whether Saturn routes supported images natively for this resolved model family and declared adapter. Recognized families include future versions subject to explicit exceptions; `false` also includes unknown/unverified combinations, not just models lacking vision; files remain accepted and are referenced by their original artifact when native routing is unverified. This PNG-derived hint does not guarantee native delivery for animated PNG or other image variants, nor promise GIF, PDF or audio support. Older Saturn omits it — serde-default to `true`.
 - `max_input_tokens` / `max_output_tokens`: context metadata from provider discovery (OpenAI discovery returns none); **absent** (not `null`) when unknown. Older Saturn versions omit these fields entirely — clients must serde-default them.
+- `reasoning_efforts`: effort levels the model accepts, an ordered subset of `["off","low","medium","high","xhigh","max"]`; `[]` = not adjustable. Derived from discovery metadata where present, else a per-provider/per-model table that mirrors what dispatch sends. The same list validates `POST /settings/tier-models` efforts. Older Saturn omits it — serde-default to `[]`.
 
 ## GithubConnectionStatus
 

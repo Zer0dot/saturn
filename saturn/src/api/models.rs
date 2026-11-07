@@ -7,7 +7,7 @@
 //! to close a prompt-injection path via provider env vars.
 
 use super::{db_error, AppState};
-use crate::config::BUILTIN_MODELS;
+use crate::config::{model_reasoning_efforts, BUILTIN_MODELS};
 use crate::db;
 use crate::model_discovery::{find_discovered_for_model, id_matches_model, DiscoveredModels};
 use crate::provider_keys::ProviderName;
@@ -49,6 +49,8 @@ struct ModelEntry {
     /// Max output tokens from provider discovery; absent when unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
     max_output_tokens: Option<usize>,
+    /// Supported effort levels in canonical order; empty = not adjustable.
+    reasoning_efforts: &'static [&'static str],
 }
 
 /// Human-facing group label for a built-in model's BYOK provider.
@@ -91,6 +93,7 @@ fn builtin_and_discovered_entries(
                 supports_images: crate::media_capabilities::supports_images(m.genai_name),
                 max_input_tokens: meta.and_then(|d| d.max_input_tokens),
                 max_output_tokens: meta.and_then(|d| d.max_output_tokens),
+                reasoning_efforts: model_reasoning_efforts(m.genai_name, discovered),
             }
         })
         .collect();
@@ -119,6 +122,7 @@ fn builtin_and_discovered_entries(
             supports_images: crate::media_capabilities::supports_images(&d.id),
             max_input_tokens: d.max_input_tokens,
             max_output_tokens: d.max_output_tokens,
+            reasoning_efforts: model_reasoning_efforts(&d.id, discovered),
         });
     }
     models
@@ -138,6 +142,11 @@ async fn get_models(State(state): State<AppState>) -> Response {
         Err(e) => return db_error(e),
     }
 
+    let discovered_snapshot = state
+        .discovered_models
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
     // Scoped so the read guards drop before the `.await` below.
     let mut models: Vec<ModelEntry> = {
         let keys = state
@@ -173,6 +182,8 @@ async fn get_models(State(state): State<AppState>) -> Response {
                 // would spend that entry's key instead of this provider's.
                 let reserved = state.config.genai_name_is_reserved(&row.genai_name);
                 let supports_images = crate::media_capabilities::supports_images(&row.genai_name);
+                let reasoning_efforts =
+                    model_reasoning_efforts(&row.genai_name, &discovered_snapshot);
                 models.push(ModelEntry {
                     id: row.genai_name.clone(),
                     genai_name: row.genai_name,
@@ -187,6 +198,7 @@ async fn get_models(State(state): State<AppState>) -> Response {
                     supports_images,
                     max_input_tokens: None,
                     max_output_tokens: None,
+                    reasoning_efforts,
                 });
             }
         }

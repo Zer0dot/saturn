@@ -78,7 +78,7 @@ try{
   const settings=page.getByRole('dialog',{name:'Settings',exact:true}),canvas=settings.getByLabel('Canvas addendum',{exact:true});
   await canvas.fill('Pending global guidance');await control({delays:{'PUT /settings/system-prompt':5000}});
   await settings.getByRole('button',{name:'Apply',exact:true}).click();await until(state,s=>s.requests.some(r=>r.method==='PUT'&&r.path==='/settings/system-prompt'),'global write admitted');
-  await settings.getByRole('button',{name:'Skills',exact:true}).click();await settings.getByRole('button',{name:/review-brief/}).click();await settings.getByRole('button',{name:'Open shared skill editor',exact:true}).click();
+  await settings.getByRole('button',{name:'Skills',exact:true}).click();await settings.getByRole('option',{name:/review-brief/}).click();await settings.getByRole('button',{name:'Open shared skill editor',exact:true}).click();
   const editor=page.getByRole('dialog',{name:'Edit review-brief',exact:true}),body=editor.getByLabel('Main instructions',{exact:true});
   await until(()=>body.inputValue(),v=>v==='Keep claims supported.','body hydrated');await body.fill('Temporary draft');
   await editor.getByRole('button',{name:'Cancel',exact:true}).click();

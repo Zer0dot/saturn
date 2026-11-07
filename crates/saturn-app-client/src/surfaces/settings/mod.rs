@@ -2,6 +2,7 @@
 pub mod connections;
 mod model;
 pub mod providers;
+pub mod split;
 mod view;
 
 pub use model::*;

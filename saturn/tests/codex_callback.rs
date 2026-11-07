@@ -350,6 +350,7 @@ async fn unavailable_selected_model_emits_its_deterministic_fallback() {
             tier,
             model,
             set_by_user_id,
+            ..
         } if tier == "powerful" => Some((model, set_by_user_id)),
         _ => None,
     });

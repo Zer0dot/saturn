@@ -28,25 +28,22 @@ pub(crate) fn InventoryActions(
     let id = target.read().clone();
     let target_valid = agents.iter().any(|a| a.0 == id);
     let create_id = id.clone();
-    let selected = data
-        .inventory()
-        .and_then(|inventory| inventory.selected.clone());
     rsx! {
-        div { class: "ui-actions",
-            label { r#for: "production-http-target", "New HTTP integration target" }
-            select { id: "production-http-target", class: "ui-select", value: id.clone(),
-                onchange: move |event| target.set(event.value()),
-                option { value: "", "Choose a live persistent agent" }
-                for (value, label) in agents { option { value, "{label}" } }
-            }
-            ActionButton { label: "Create HTTP integration", disabled: !target_valid,
-                onclick: move |_| { if context.in_session(session) { context.navigate(super::super::data::Destination::Editor(EditorRequest { kind: EditorKind::Http, item_id: String::new(), agent_id: Some(create_id.clone()) })); } } }
-        }
-        p { class: "ui-secondary", "HTTP creation does not collect secrets. Other integration kinds remain authored through their existing agent tools. Watcher attachment is not supported; existing watcher attachments can be removed." }
-        InventoryView { data, show_associations: true, on_intent, on_editor_request }
-        if let Some(id) = selected {
-            ActionButton { label: "Delete integration definition…", tone: ButtonTone::Danger,
-                onclick: move |_| { if context.in_session(session) { context.confirm_integration(Mutation::Delete(id.clone())); } } }
+        InventoryView { data, show_associations: true, on_intent, on_editor_request,
+            toolbar_extra: rsx! {
+                label { class: "settings-sr-only", r#for: "production-http-target", "New HTTP integration target" }
+                select { id: "production-http-target", class: "ui-select", value: id.clone(), aria_label: "New HTTP integration target",
+                    onchange: move |event| target.set(event.value()),
+                    option { value: "", "Choose a live persistent agent" }
+                    for (value, label) in agents { option { value, "{label}" } }
+                }
+                ActionButton { label: "Create HTTP integration", disabled: !target_valid,
+                    onclick: move |_| { if context.in_session(session) { context.navigate(super::super::data::Destination::Editor(EditorRequest { kind: EditorKind::Http, item_id: String::new(), agent_id: Some(create_id.clone()) })); } } }
+            },
+            item_actions: move |id: String| rsx! {
+                ActionButton { label: "Delete integration definition…", tone: ButtonTone::Danger,
+                    onclick: move |_| { if context.in_session(session) { context.confirm_integration(Mutation::Delete(id.clone())); } } }
+            },
         }
     }
 }

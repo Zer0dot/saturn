@@ -1,5 +1,5 @@
 use super::*;
-use crate::helpers::provider_models::{prefill_tiers, supports_discovery};
+use crate::helpers::provider_models::supports_discovery;
 use crate::models::parse_override_inputs;
 
 pub(crate) fn confirm(message: &str) -> bool {
@@ -19,10 +19,7 @@ fn target(action: &ProviderIntent) -> Option<String> {
         CreateCustom | TestCustom => "custom:new".into(),
         ClaudeStart | ClaudeComplete | ClaudeRefresh | ClaudeLogout => "claude:login".into(),
         CodexStart | CodexComplete | CodexRefresh | CodexLogout => "codex:login".into(),
-        Tier(name, _) | ResetTier(name) if project::tier(name).is_some() => format!("tier:{name}"),
-        Prefill => "tier:prefill".into(),
-        DefaultTier(_) => "models:default".into(),
-        Effort(_) => "models:effort".into(),
+        ApplyLadder => "tier:ladder".into(),
         SaveContext(key) | ResetContext(key) => format!("context:{key}"),
         _ => return None,
     })
@@ -123,6 +120,9 @@ impl Context {
                                 }
                                 if target == "codex:login" {
                                     state.redirect.clear();
+                                }
+                                if target == "tier:ladder" {
+                                    state.ladder = None;
                                 }
                             }
                             if let Some(url) = outcome.authorization {
@@ -426,44 +426,23 @@ impl Context {
                 self.state.write().authorize_url = None;
                 api::logout_codex().await
             }
-            Tier(name, model) => {
-                if !fresh
-                    .models
-                    .iter()
-                    .any(|entry| entry.id == model && entry.dispatchable)
-                {
-                    return Err("Choose a currently available model.".into());
+            ApplyLadder => {
+                let draft = self
+                    .state
+                    .peek()
+                    .ladder
+                    .clone()
+                    .ok_or("No tier changes to apply.")?;
+                let body = ladder_body(&draft, &fresh)?;
+                if body.as_object().is_some_and(|body| body.is_empty()) {
+                    outcome.note = "Tier settings already match.".into();
+                    return Ok(outcome);
                 }
-                api::set_tier_models(
-                    (name == "cheap").then_some(model.as_str()),
-                    (name == "normal").then_some(model.as_str()),
-                    (name == "powerful").then_some(model.as_str()),
-                )
-                .await
-            }
-            ResetTier(name) => {
-                api::delete_tier_model(project::tier(&name).ok_or("Unknown tier.")?).await
-            }
-            DefaultTier(name) => {
-                api::set_default_tier(project::tier(&name).ok_or("Unknown tier.")?).await
-            }
-            Effort(value) => {
-                if !["off", "low", "medium", "high", "xhigh", "max"].contains(&value.as_str()) {
-                    return Err("Unknown reasoning effort.".into());
-                }
-                api::set_default_reasoning_effort(&value).await
-            }
-            Prefill => {
-                let (cheap, normal, powerful) = prefill_tiers(&fresh.keys);
-                if ![cheap, normal, powerful].iter().flatten().all(|id| {
-                    fresh
-                        .models
-                        .iter()
-                        .any(|model| model.id == *id && model.dispatchable)
-                }) {
-                    return Err("Recommended model catalog is not available yet.".into());
-                }
-                api::set_tier_models(cheap, normal, powerful).await
+                api::apply_tier_settings(&body)
+                    .await
+                    .map_err(|error| ladder_error(&error))?;
+                outcome.note = "Tier settings applied.".into();
+                return Ok(outcome);
             }
             SaveContext(key) => {
                 let context = draft
@@ -556,5 +535,52 @@ impl Context {
             };
             self.state.write().finish_test(ticket, models);
         });
+    }
+}
+
+/// One atomic `POST /settings/tier-models` body: only fields that differ from
+/// the freshly read ladder; a changed model always carries its effort.
+pub(super) fn ladder_body(
+    draft: &state::LadderDraft,
+    fresh: &Snapshot,
+) -> Result<serde_json::Value, String> {
+    let base = fresh.ladder();
+    let mut body = serde_json::Map::new();
+    let mut efforts = serde_json::Map::new();
+    for (index, tier) in state::TIER_ORDER.iter().enumerate() {
+        let name = tier.as_str();
+        let model_changed = draft.models[index] != base.models[index];
+        if model_changed {
+            if !fresh
+                .models
+                .iter()
+                .any(|entry| entry.id == draft.models[index] && entry.dispatchable)
+            {
+                return Err(format!(
+                    "Choose a currently available {name} model. Nothing was applied."
+                ));
+            }
+            body.insert(name.into(), draft.models[index].clone().into());
+        }
+        if model_changed || draft.efforts[index] != base.efforts[index] {
+            efforts.insert(name.into(), draft.efforts[index].clone().into());
+        }
+    }
+    if !efforts.is_empty() {
+        body.insert("efforts".into(), efforts.into());
+    }
+    if draft.default_tier != base.default_tier {
+        body.insert("default_tier".into(), draft.default_tier.as_str().into());
+    }
+    Ok(body.into())
+}
+
+fn ladder_error(error: &str) -> String {
+    if error.contains("unsupported_effort") {
+        "A tier's effort isn't supported by its model. Nothing was applied; draft kept.".into()
+    } else if error.contains("unknown_model") {
+        "A chosen model isn't available. Nothing was applied; draft kept.".into()
+    } else {
+        "Apply failed or its outcome is uncertain. Draft kept; refresh before retrying.".into()
     }
 }

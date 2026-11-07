@@ -159,8 +159,39 @@ async fn get_tier_models(State(state): State<AppState>) -> Response {
         "cheap": snap.cheap_alias,
         "normal": snap.normal_alias,
         "powerful": snap.powerful_alias,
+        "default_tier": snap.default_tier,
+        "efforts": snap.efforts,
     }))
     .into_response()
+}
+
+/// Distinguishes an absent key (`None`) from an explicit `null` (`Some(None)`).
+fn explicit<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    serde::Deserialize::deserialize(d).map(Some)
+}
+
+#[derive(serde::Deserialize, Default)]
+struct PostTierEfforts {
+    #[serde(default, deserialize_with = "explicit")]
+    cheap: Option<Option<String>>,
+    #[serde(default, deserialize_with = "explicit")]
+    normal: Option<Option<String>>,
+    #[serde(default, deserialize_with = "explicit")]
+    powerful: Option<Option<String>>,
+}
+
+impl PostTierEfforts {
+    fn get(&self, tier: &str) -> Option<&Option<String>> {
+        match tier {
+            "cheap" => self.cheap.as_ref(),
+            "normal" => self.normal.as_ref(),
+            _ => self.powerful.as_ref(),
+        }
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -171,61 +202,189 @@ struct PostTierModelsRequest {
     normal: Option<String>,
     #[serde(default)]
     powerful: Option<String>,
+    #[serde(default)]
+    default_tier: Option<String>,
+    #[serde(default)]
+    efforts: Option<PostTierEfforts>,
 }
 
+impl PostTierModelsRequest {
+    fn model(&self, tier: &str) -> Option<&str> {
+        match tier {
+            "cheap" => self.cheap.as_deref(),
+            "normal" => self.normal.as_deref(),
+            _ => self.powerful.as_deref(),
+        }
+    }
+}
+
+fn unsupported_effort(tier: &str, model: &str, effort: Option<&str>, levels: &[&str]) -> Response {
+    let offered = if levels.is_empty() {
+        "none (not adjustable; send null)".to_string()
+    } else {
+        levels.join(", ")
+    };
+    error_response(
+        StatusCode::BAD_REQUEST,
+        "unsupported_effort",
+        &format!(
+            "Tier `{}` effort `{}` is not supported by model `{}`; supported: {}.",
+            tier,
+            effort.unwrap_or("null"),
+            model,
+            offered,
+        ),
+    )
+}
+
+/// Sparse, atomic tier update: every field is validated before anything is
+/// written, then models, efforts and default tier persist in one transaction.
 async fn post_tier_models(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
-    Json(body): Json<PostTierModelsRequest>,
+    Json(mut body): Json<PostTierModelsRequest>,
 ) -> Response {
-    let updates: Vec<(&str, &str, &str)> = [
-        (db::TIER_KEY_CHEAP, "cheap", body.cheap.as_deref()),
-        (db::TIER_KEY_NORMAL, "normal", body.normal.as_deref()),
-        (db::TIER_KEY_POWERFUL, "powerful", body.powerful.as_deref()),
-    ]
-    .into_iter()
-    .filter_map(|(key, tier, v)| v.map(|val| (key, tier, val)))
-    .collect();
-
-    if updates.is_empty() {
+    let efforts = body.efforts.take().unwrap_or_default();
+    let any_effort = db::TIER_KEYS
+        .iter()
+        .any(|(tier, _, _)| efforts.get(tier).is_some());
+    let any_model = db::TIER_KEYS
+        .iter()
+        .any(|(tier, _, _)| body.model(tier).is_some());
+    if !any_model && !any_effort && body.default_tier.is_none() {
         return error_response(
             StatusCode::BAD_REQUEST,
             "empty_body",
-            "Provide at least one of `cheap`, `normal`, `powerful`.",
+            "Provide at least one of `cheap`, `normal`, `powerful`, `default_tier`, `efforts`.",
         );
     }
 
-    for (_, tier, value) in &updates {
-        if !state.is_valid_model_value(value) {
+    for (tier, _, _) in db::TIER_KEYS {
+        if let Some(value) = body.model(tier) {
+            if !state.is_valid_model_value(value) {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "unknown_model",
+                    &format!(
+                        "Tier `{}` value `{}` {}. Configure it under `[models.*]` first or pick a built-in.",
+                        tier,
+                        value,
+                        crate::config::UNKNOWN_MODEL_VALUE_DETAIL,
+                    ),
+                );
+            }
+        }
+    }
+    if let Some(t) = body.default_tier.as_deref() {
+        if !matches!(t, "cheap" | "normal" | "powerful") {
             return error_response(
                 StatusCode::BAD_REQUEST,
-                "unknown_model",
-                &format!(
-                    "Tier `{}` value `{}` {}. Configure it under `[models.*]` first or pick a built-in.",
-                    tier,
-                    value,
-                    crate::config::UNKNOWN_MODEL_VALUE_DETAIL,
-                ),
+                "invalid_tier",
+                "`default_tier` must be one of: cheap, normal, powerful.",
             );
         }
     }
-
-    for (key, _, value) in &updates {
-        if let Err(e) = db::set_setting(&state.pool, key, value).await {
-            return db_error(e);
+    for (tier, _, _) in db::TIER_KEYS {
+        if let Some(Some(e)) = efforts.get(tier) {
+            if !crate::config::is_valid_reasoning_effort(e) {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_reasoning_effort",
+                    &format!(
+                        "`efforts.{}` must be one of: off, low, medium, high, xhigh, max, or null.",
+                        tier
+                    ),
+                );
+            }
         }
     }
 
+    let before = state.tiers.read().expect("tiers RwLock poisoned").clone();
+    let discovered = state
+        .discovered_models
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+
+    let mut writes: Vec<(&str, String)> = Vec::new();
+    for (tier, model_key, effort_key) in db::TIER_KEYS {
+        let current_alias = match tier {
+            "cheap" => &before.cheap_alias,
+            "normal" => &before.normal_alias,
+            _ => &before.powerful_alias,
+        };
+        let alias = body.model(tier).unwrap_or(current_alias);
+        let resolved = state.config.resolve_model(alias);
+        let levels = crate::config::model_reasoning_efforts(&resolved, &discovered);
+        let current_effort = before.efforts.get(tier).cloned().flatten();
+        let effort = match efforts.get(tier) {
+            Some(requested) => {
+                let ok = match requested.as_deref() {
+                    Some(e) => levels.contains(&e),
+                    None => levels.is_empty(),
+                };
+                if !ok {
+                    return unsupported_effort(tier, alias, requested.as_deref(), levels);
+                }
+                Some(requested.clone())
+            }
+            // A model change keeps the stored effort only where the new model
+            // supports it; otherwise the middle rule picks one.
+            None if body.model(tier).is_some() => Some(crate::config::normalize_tier_effort(
+                levels,
+                current_effort.as_deref(),
+            )),
+            None => None,
+        };
+        if let Some(value) = body.model(tier) {
+            writes.push((model_key, value.to_string()));
+        }
+        if let Some(effort) = effort {
+            writes.push((effort_key, effort.unwrap_or_default()));
+        }
+    }
+    if let Some(t) = body.default_tier.as_deref() {
+        writes.push((db::TIER_KEY_DEFAULT, t.to_string()));
+    }
+
+    let pairs: Vec<(&str, &str)> = writes.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    if let Err(e) = db::set_settings_atomic(&state.pool, &pairs).await {
+        return db_error(e);
+    }
     if let Err(e) = reload_and_swap_tiers(&state).await {
         return db_error(e);
     }
 
-    for (_, tier, value) in &updates {
+    let after = state.tiers.read().expect("tiers RwLock poisoned").clone();
+    for (tier, _, _) in db::TIER_KEYS {
+        let alias = |t: &crate::config::ResolvedTiers| match tier {
+            "cheap" => t.cheap_alias.clone(),
+            "normal" => t.normal_alias.clone(),
+            _ => t.powerful_alias.clone(),
+        };
+        let effort = after.efforts.get(tier).cloned().flatten();
+        // Explicitly posted tiers always emit (pre-#463 behavior).
+        let posted = body.model(tier).is_some() || efforts.get(tier).is_some();
+        let changed = alias(&before) != alias(&after)
+            || before.efforts.get(tier).cloned().flatten() != effort;
+        if !posted && !changed {
+            continue;
+        }
         events::emit(
             &state.events,
             SystemEvent::SettingsTierModelsUpdated {
-                tier: (*tier).to_string(),
-                model: Some((*value).to_string()),
+                tier: tier.to_string(),
+                model: Some(alias(&after)),
+                effort,
+                set_by_user_id: user.id.clone(),
+            },
+        );
+    }
+    if before.default_tier != after.default_tier {
+        events::emit(
+            &state.events,
+            SystemEvent::SettingsDefaultTierUpdated {
+                tier: after.default_tier.clone(),
                 set_by_user_id: user.id.clone(),
             },
         );
@@ -260,11 +419,20 @@ async fn delete_tier_model(
         return db_error(e);
     }
 
+    let effort = state
+        .tiers
+        .read()
+        .expect("tiers RwLock poisoned")
+        .efforts
+        .get(&tier)
+        .cloned()
+        .flatten();
     events::emit(
         &state.events,
         SystemEvent::SettingsTierModelsUpdated {
             tier,
             model: None,
+            effort,
             set_by_user_id: user.id.clone(),
         },
     );
@@ -314,9 +482,16 @@ async fn post_default_tier(
     StatusCode::NO_CONTENT.into_response()
 }
 
+/// Deprecated alias for the default tier's effort; a non-adjustable default
+/// tier model reads as `"off"` so legacy clients keep a string value.
 async fn get_reasoning_effort(State(state): State<AppState>) -> Response {
     let snap = state.tiers.read().expect("tiers RwLock poisoned").clone();
-    Json(serde_json::json!({ "value": snap.reasoning_effort })).into_response()
+    let value = if snap.reasoning_effort.is_empty() {
+        "off".to_string()
+    } else {
+        snap.reasoning_effort
+    };
+    Json(serde_json::json!({ "value": value })).into_response()
 }
 
 #[derive(serde::Deserialize)]
@@ -324,6 +499,8 @@ struct PostReasoningEffortRequest {
     value: String,
 }
 
+/// Deprecated alias: writes the default tier's effort, validated against the
+/// default tier's model like `POST /settings/tier-models`.
 async fn post_reasoning_effort(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
@@ -337,7 +514,31 @@ async fn post_reasoning_effort(
         );
     }
 
-    if let Err(e) = db::set_setting(&state.pool, db::REASONING_EFFORT_KEY, &body.value).await {
+    let snap = state.tiers.read().expect("tiers RwLock poisoned").clone();
+    let levels = {
+        let discovered = state
+            .discovered_models
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        crate::config::model_reasoning_efforts(&snap.default_model, &discovered)
+    };
+    if !levels.contains(&body.value.as_str()) {
+        return unsupported_effort(
+            &snap.default_tier,
+            &snap.default_model,
+            Some(&body.value),
+            levels,
+        );
+    }
+    let Some(effort_key) = db::TIER_KEYS
+        .iter()
+        .find(|(tier, _, _)| *tier == snap.default_tier)
+        .map(|(_, _, key)| *key)
+    else {
+        return db_error(sqlx::Error::Protocol("invalid default tier".into()));
+    };
+
+    if let Err(e) = db::set_settings_atomic(&state.pool, &[(effort_key, &body.value)]).await {
         return db_error(e);
     }
 
@@ -345,6 +546,22 @@ async fn post_reasoning_effort(
         return db_error(e);
     }
 
+    if snap.reasoning_effort != body.value {
+        let alias = match snap.default_tier.as_str() {
+            "cheap" => snap.cheap_alias.clone(),
+            "normal" => snap.normal_alias.clone(),
+            _ => snap.powerful_alias.clone(),
+        };
+        events::emit(
+            &state.events,
+            SystemEvent::SettingsTierModelsUpdated {
+                tier: snap.default_tier.clone(),
+                model: Some(alias),
+                effort: Some(body.value.clone()),
+                set_by_user_id: user.id.clone(),
+            },
+        );
+    }
     events::emit(
         &state.events,
         SystemEvent::SettingsReasoningEffortUpdated {

@@ -29,6 +29,46 @@ def agent(agent_id, title):
             "skill_scout_reasoning_effort": None}
 
 
+def model(model_id, label, provider, group, efforts, dispatchable=True):
+    return {"id": model_id, "genai_name": model_id, "provider": provider, "label": label,
+            "group": group, "dispatchable": dispatchable, "reasoning_efforts": efforts}
+
+
+FULL_EFFORTS = ["off", "low", "medium", "high", "max"]
+# Differing effort sets prove the ladder segment shows only the row model's levels.
+MODELS = [model("test-model", "Test model", "openai", "OpenAI", FULL_EFFORTS),
+          model("mini-a", "Mini A", "openai", "OpenAI", FULL_EFFORTS),
+          model("opus-x", "Opus X", "anthropic", "Anthropic", ["low", "medium", "high", "xhigh"]),
+          model("haiku-flash", "Haiku Flash", "anthropic", "Anthropic", []),
+          model("groq-llama", "Groq Llama", "groq", "Groq", ["low", "medium", "high"], False)]
+
+
+def apply_tier_settings(data, body):
+    """POST /settings/tier-models: validate every field, then persist all (atomic)."""
+    tiers = data["settings"]["/settings/tier-models"]
+    levels = {m["id"]: m["reasoning_efforts"] for m in data["models"]}
+    names = ("cheap", "normal", "powerful")
+    if not body or set(body) - set(names) - {"efforts", "default_tier"}:
+        return {"code": "empty_body" if not body else "unsupported_field"}
+    for tier in names:
+        if tier in body and body[tier] not in levels:
+            return {"code": "unknown_model", "tier": tier}
+    efforts = body.get("efforts") or {}
+    for tier, level in efforts.items():
+        if tier not in names: return {"code": "unknown_tier", "tier": tier}
+        if level is not None and level not in levels.get(body.get(tier, tiers[tier]), []):
+            return {"code": "unsupported_effort", "tier": tier}
+    if "default_tier" in body and body["default_tier"] not in names:
+        return {"code": "unknown_tier"}
+    for tier in names:
+        if tier in body: tiers[tier] = body[tier]
+    tiers["efforts"].update(efforts)
+    if "default_tier" in body:
+        tiers["default_tier"] = body["default_tier"]
+        data["settings"]["/settings/models/default"]["tier"] = body["default_tier"]
+    return None
+
+
 def seed():
     return {"user": copy.deepcopy(USER), "authenticated": True,
             "agents": {"atlas": agent("atlas", "Atlas"),
@@ -40,16 +80,21 @@ def seed():
                  "created_at": 2, "seq": 2, "from": "atlas"}], "juniper": []},
             "inbox": {}, "callbacks": [], "requests": [], "unexpected": [],
             "skills": {"review-brief": {"name":"review-brief", "description":"Review synthetic briefs",
+                "when_to_use":None, "argument_hint":None, "disable_model_invocation":False,
+                "user_invocable":True, "created_by_agent_id":None, "created_at":1, "updated_at":1,
+                "last_used_at":None, "associations":[],
                 "body":"Keep claims supported.", "files":[{"path":"reference.md","size_bytes":14}]}},
             "skill_files": {"review-brief/reference.md":"Test reference"}, "attached_skills": {},
             "responses": {}, "fail_next": [], "delays": {}, "created": 0,
             "settings": {"/settings/system-prompt": {"value": None},
-                         "/settings/tier-models": {"cheap": "test-model", "normal": "test-model", "powerful": "test-model"},
+                         "/settings/tier-models": {"cheap": "haiku-flash", "normal": "test-model", "powerful": "opus-x",
+                                                   "default_tier": "normal",
+                                                   "efforts": {"cheap": None, "normal": "high", "powerful": "xhigh"}},
                          "/settings/models/default": {"tier": "normal"},
                          "/settings/reasoning-effort": {"value": "medium"},
                          "/settings/dispatcher-cap": {"value": 4, "config_default": 4},
                          "/settings/model-context": {}},
-            "sse_total": 0}
+            "models": copy.deepcopy(MODELS), "sse_total": 0}
 
 
 class State:
@@ -222,14 +267,16 @@ class Handler(SimpleHTTPRequestHandler):
                 if route == "/users": return self.json([data["user"]])
                 if route in ("/workstreams", "/files"): return self.json([])
                 if route == "/callbacks/pending": return self.json(data["callbacks"])
-                if route == "/provider-keys": return self.json({"openai": True})
-                if route == "/models":
-                    return self.json({"models": [{"id": "test-model", "genai_name": "test-model", "provider": "openai", "label": "Test model", "dispatchable": True}]})
+                if route == "/provider-keys": return self.json({"openai": True, "anthropic": True})
+                if route == "/models": return self.json({"models": data["models"]})
+                if route == "/custom-providers": return self.json({"providers": []})
+                if route == "/auth/claude/status": return self.json({"error": "capability unavailable in test"}, 404)
                 if route in data["settings"]: return self.json(data["settings"][route])
                 if route == "/dispatcher/status": return self.json({"paused": False})
                 if route == "/auth/github/status": return self.json({"connected": False})
                 if route == "/auth/codex/status": return self.json({"error": "capability unavailable in test"}, 404)
                 if route == "/web-search": return self.json({"providers": {}, "selected": None})
+                if route == "/integrations": return self.json([])
                 match = re.fullmatch(r"/agents/([^/]+)(?:/(history|inbox|skills|integrations|asked-questions))?", route)
                 if match and match[1] in data["agents"]:
                     agent_id, section = match.groups()
@@ -309,6 +356,10 @@ class Handler(SimpleHTTPRequestHandler):
             if method == "PUT" and route == "/me":
                 data["user"]["display_name"] = body["display_name"]
                 return self.json(data["user"])
+            if method == "POST" and route == "/settings/tier-models":
+                error = apply_tier_settings(data, body)
+                if error: return self.json(error, 400)
+                return self.json(None, 204)
             if method in ("POST", "PUT", "DELETE") and route in data["settings"]:
                 if method in ("POST", "PUT"): data["settings"][route].update(body)
                 return self.json({})

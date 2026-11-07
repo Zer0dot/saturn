@@ -1,7 +1,84 @@
 use super::state::*;
-use crate::helpers::provider_models::{prefill_tiers, supports_discovery};
-use crate::models::{placeholder_defaults_for, TierName};
+use crate::helpers::provider_models::{label_for, prefill_tiers, supports_discovery};
+use crate::models::{placeholder_defaults_for, ModelEntry, TierName};
+use saturn_app_client::surfaces::settings::providers::ladder::cost_rank;
 use saturn_app_client::surfaces::settings::providers::*;
+
+fn ladder_model(entry: &ModelEntry) -> LadderModel {
+    LadderModel {
+        id: entry.id.clone(),
+        label: entry.picker_label(),
+        group: if entry.group.is_empty() {
+            label_for(&entry.provider).into()
+        } else {
+            entry.group.clone()
+        },
+        cost: cost_rank(&entry.id).or_else(|| cost_rank(&entry.genai_name)),
+        efforts: entry.effort_levels(),
+        available: entry.dispatchable,
+    }
+}
+
+pub fn ladder(state: &State, snapshot: &Snapshot) -> LadderData {
+    let base = snapshot.ladder();
+    let draft = state.ladder.clone().unwrap_or_else(|| base.clone());
+    let default_moved = draft.default_tier != base.default_tier;
+    let rows: Vec<LadderRow> = TIER_ORDER
+        .iter()
+        .enumerate()
+        .map(|(index, tier)| {
+            let id = &draft.models[index];
+            let model = snapshot
+                .models
+                .iter()
+                .find(|entry| entry.id == *id)
+                .map(|entry| {
+                    let mut model = ladder_model(entry);
+                    if !model.available {
+                        model.label.push_str(" (unavailable)");
+                    }
+                    model
+                })
+                .unwrap_or_else(|| LadderModel {
+                    id: id.clone(),
+                    label: format!("{id} (unavailable)"),
+                    efforts: snapshot.levels(id),
+                    ..Default::default()
+                });
+            LadderRow {
+                tier: tier.as_str().into(),
+                model,
+                effort: draft.efforts[index].clone(),
+                model_changed: draft.models[index] != base.models[index],
+                effort_changed: draft.efforts[index] != base.efforts[index],
+                default_changed: default_moved
+                    && (*tier == draft.default_tier || *tier == base.default_tier),
+            }
+        })
+        .collect();
+    let changes = rows
+        .iter()
+        .map(|row| row.model_changed as usize + row.effort_changed as usize)
+        .sum::<usize>()
+        + default_moved as usize;
+    let prefill = prefill_tiers(&snapshot.keys);
+    let values = [prefill.0, prefill.1, prefill.2];
+    LadderData {
+        rows,
+        default_tier: draft.default_tier.as_str().into(),
+        default_dirty: default_moved,
+        models: snapshot.models.iter().map(ladder_model).collect(),
+        changes,
+        status: state.status("tier:ladder"),
+        can_prefill: values.iter().flatten().next().is_some()
+            && values.iter().flatten().all(|id| {
+                snapshot
+                    .models
+                    .iter()
+                    .any(|model| model.id == *id && model.dispatchable)
+            }),
+    }
+}
 
 pub fn project(state: &State) -> ModelsProvidersData {
     let mut data = ModelsProvidersData {
@@ -125,41 +202,8 @@ pub fn project(state: &State) -> ModelsProvidersData {
             status: state.status("claude:login"),
         };
     }
-    data.models = snapshot
-        .models
-        .iter()
-        .map(|model| ModelChoice {
-            id: model.id.clone(),
-            label: model.picker_label(),
-            available: model.dispatchable,
-        })
-        .collect();
-    data.tiers = [
-        ("cheap", &snapshot.tiers.cheap),
-        ("normal", &snapshot.tiers.normal),
-        ("powerful", &snapshot.tiers.powerful),
-    ]
-    .into_iter()
-    .map(|(name, model)| TierRow {
-        name: name.into(),
-        model: model.clone(),
-        status: state.status(&format!("tier:{name}")),
-    })
-    .collect();
-    data.default_tier = snapshot.default_tier.as_str().into();
-    data.default_effort = snapshot.effort.clone();
-    data.default_status = state.status("models:default");
-    data.effort_status = state.status("models:effort");
-    data.prefill_status = state.status("tier:prefill");
-    let prefill = prefill_tiers(&snapshot.keys);
-    let values = [prefill.0, prefill.1, prefill.2];
-    data.can_prefill = values.iter().flatten().next().is_some()
-        && values.iter().flatten().all(|id| {
-            snapshot
-                .models
-                .iter()
-                .any(|model| model.id == *id && model.dispatchable)
-        });
+    data.ladder = ladder(state, snapshot);
+    data.selected = state.row.clone();
     let mut seen = std::collections::BTreeSet::new();
     data.contexts = snapshot
         .models
@@ -218,7 +262,7 @@ pub fn tier(value: &str) -> Option<TierName> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{ModelEntry, TierModels};
+    use crate::models::{ModelEntry, TierEfforts, TierModels};
     use dioxus::prelude::*;
 
     fn html(data: ModelsProvidersData) -> String {
@@ -230,38 +274,129 @@ mod tests {
         dioxus_ssr::render(&dom)
     }
 
-    #[test]
-    fn cold_load_shows_loading_then_stored_tiers_not_defaults() {
-        let cold = html(project(&State::default()));
-        assert!(cold.contains("Loading providers and model settings"));
-        assert!(!cold.contains("Model tiers"));
-        let model = |id: &str| -> ModelEntry {
-            serde_json::from_value(serde_json::json!({
-                "id": id, "genai_name": id, "provider": "anthropic", "label": id, "dispatchable": true,
-            }))
-            .unwrap()
-        };
-        let loaded = State {
+    fn model(id: &str, efforts: Option<&[&str]>) -> ModelEntry {
+        let mut value = serde_json::json!({
+            "id": id, "genai_name": id, "provider": "anthropic", "label": id, "dispatchable": true,
+        });
+        if let Some(efforts) = efforts {
+            value["reasoning_efforts"] = serde_json::json!(efforts);
+        }
+        serde_json::from_value(value).unwrap()
+    }
+    const FULL: &[&str] = &["off", "low", "medium", "high", "max"];
+
+    fn loaded(efforts: Option<TierEfforts>) -> State {
+        State {
             snapshot: Some(Snapshot {
-                models: vec![model("haiku"), model("sonnet"), model("opus")],
+                models: vec![
+                    model("haiku", Some(&[])),
+                    model("sonnet", Some(FULL)),
+                    model("opus", Some(FULL)),
+                    model("gpt", Some(&["low", "medium", "high", "xhigh"])),
+                ],
                 tiers: TierModels {
-                    cheap: "sonnet".into(),
-                    normal: "opus".into(),
+                    cheap: "haiku".into(),
+                    normal: "sonnet".into(),
                     powerful: "opus".into(),
+                    efforts,
                 },
                 default_tier: TierName::Powerful,
-                effort: "high".into(),
+                effort: "max".into(),
                 ..Default::default()
             }),
             ..Default::default()
-        };
-        let data = project(&loaded);
-        let stored: Vec<_> = data.tiers.iter().map(|tier| tier.model.as_str()).collect();
-        assert_eq!(stored, ["sonnet", "opus", "opus"]);
+        }
+    }
+
+    #[test]
+    fn cold_load_shows_loading_then_stored_ladder_not_defaults() {
+        let cold = html(project(&State::default()));
+        assert!(cold.contains("Loading providers and model settings"));
+        assert!(!cold.contains("Model tiers"));
+        let data = project(&loaded(Some(TierEfforts {
+            cheap: None,
+            normal: Some("high".into()),
+            powerful: Some("low".into()),
+        })));
+        let stored: Vec<_> = data
+            .ladder
+            .rows
+            .iter()
+            .map(|row| (row.model.id.as_str(), row.effort.as_deref()))
+            .collect();
+        assert_eq!(
+            stored,
+            [
+                ("haiku", None),
+                ("sonnet", Some("high")),
+                ("opus", Some("low"))
+            ]
+        );
+        assert_eq!(data.ladder.default_tier, "powerful");
+        assert_eq!(data.ladder.changes, 0);
         let html = html(data);
-        assert_eq!(html.matches("value=\"opus\" selected=true").count(), 2);
-        assert_eq!(html.matches("value=\"sonnet\" selected=true").count(), 1);
-        assert!(!html.contains("value=\"haiku\" selected=true"));
-        assert!(html.contains("value=\"powerful\" selected=true"));
+        assert!(html.contains("value=\"high\" checked=true"));
+        assert!(html.contains("value=\"low\" checked=true"));
+        assert!(html.contains("value=\"powerful\" checked=true"));
+    }
+
+    #[test]
+    fn older_server_without_tier_efforts_uses_shared_effort_or_middle() {
+        let state = loaded(None);
+        let base = state.snapshot.as_ref().unwrap().ladder();
+        assert_eq!(base.efforts, [None, Some("max".into()), Some("max".into())]);
+    }
+
+    #[test]
+    fn model_switch_keeps_identical_levels_else_middle_and_body_is_atomic_delta() {
+        let mut state = loaded(Some(TierEfforts {
+            cheap: None,
+            normal: Some("max".into()),
+            powerful: Some("max".into()),
+        }));
+        // identical level set → keep max
+        assert!(state.set_tier_model(TierName::Normal, "opus"));
+        assert_eq!(
+            state.ladder.as_ref().unwrap().efforts[1].as_deref(),
+            Some("max")
+        );
+        // different set → middle
+        state.set_tier_model(TierName::Powerful, "gpt");
+        assert_eq!(
+            state.ladder.as_ref().unwrap().efforts[2].as_deref(),
+            Some("medium")
+        );
+        // non-adjustable → none
+        state.set_tier_model(TierName::Normal, "haiku");
+        assert_eq!(state.ladder.as_ref().unwrap().efforts[1], None);
+        state.set_tier_model(TierName::Normal, "sonnet");
+        state.edit_ladder(|draft, _| draft.default_tier = TierName::Cheap);
+        let data = project(&state);
+        assert_eq!(data.ladder.changes, 4);
+        let fresh = state.snapshot.clone().unwrap();
+        let body =
+            super::super::actions::ladder_body(state.ladder.as_ref().unwrap(), &fresh).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"powerful": "gpt", "efforts": {"normal": "medium", "powerful": "medium"}, "default_tier": "cheap"})
+        );
+        // reverting every edit drops the draft
+        state.set_tier_model(TierName::Powerful, "opus");
+        state.edit_ladder(|draft, _| {
+            draft.efforts = [None, Some("max".into()), Some("max".into())];
+            draft.default_tier = TierName::Powerful;
+        });
+        assert!(state.ladder.is_none());
+        assert_eq!(project(&state).ladder.changes, 0);
+    }
+
+    #[test]
+    fn unavailable_model_cannot_be_applied() {
+        let mut state = loaded(None);
+        state.set_tier_model(TierName::Cheap, "retired");
+        let fresh = state.snapshot.clone().unwrap();
+        assert!(
+            super::super::actions::ladder_body(state.ladder.as_ref().unwrap(), &fresh).is_err()
+        );
     }
 }

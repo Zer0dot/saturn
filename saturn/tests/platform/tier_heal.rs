@@ -417,6 +417,7 @@ async fn heal_emits_per_tier_sse_events() {
             tier,
             model,
             set_by_user_id,
+            ..
         } = event
         {
             let expected = if tier == "powerful" {

@@ -98,11 +98,19 @@ pub fn resolve_agent_context_config(
 }
 
 /// Per-agent reasoning-effort override wins (incl. explicit `"off"`);
-/// `None`/`""` fall back to the global default.
-pub fn resolve_agent_reasoning_effort(stored: Option<&str>, global_default: &str) -> String {
+/// otherwise [`ResolvedTiers::effort_for_model`]: default tier's effort for an
+/// unpinned agent, the tier's effort for a tier model, else the model's
+/// middle level. `""` = unset.
+pub fn resolve_agent_reasoning_effort(
+    stored: Option<&str>,
+    agent_model: Option<&str>,
+    resolved_model: &str,
+    tiers: &ResolvedTiers,
+    discovered: &crate::model_discovery::DiscoveredModels,
+) -> String {
     match stored {
         Some(e) if !e.is_empty() => e.to_string(),
-        _ => global_default.to_string(),
+        _ => tiers.effort_for_model(agent_model, resolved_model, discovered),
     }
 }
 
@@ -346,10 +354,19 @@ fn build_turn_context(
         &tiers_snapshot.default_model,
     );
     // Per-agent override wins; genai no-ops for models that can't reason.
-    let agent_reasoning_effort = resolve_agent_reasoning_effort(
-        agent.reasoning_effort.as_deref(),
-        &tiers_snapshot.reasoning_effort,
-    );
+    let agent_reasoning_effort = {
+        let discovered = turn
+            .discovered_models
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        resolve_agent_reasoning_effort(
+            agent.reasoning_effort.as_deref(),
+            agent.model.as_deref(),
+            &agent_model,
+            &tiers_snapshot,
+            &discovered,
+        )
+    };
     let (agent_context_config, agent_max_output_tokens) = {
         let overrides = turn
             .model_context
@@ -1300,6 +1317,7 @@ mod tests {
                 provider: crate::provider_keys::ProviderName::Anthropic,
                 max_input_tokens: Some(1_000_000),
                 max_output_tokens: Some(64_000),
+                supports_thinking: None,
             });
 
         // Discovery wins: it can correct a registry row the provider moved.
@@ -1384,6 +1402,7 @@ mod tests {
             provider: crate::provider_keys::ProviderName::Anthropic,
             max_input_tokens: Some(500_000),
             max_output_tokens: Some(64_000),
+            supports_thinking: None,
         }];
         let agent_model = resolve_agent_model(Some("claude-opus-4-8"), &cfg, "default-fallback");
         let eff = resolve_agent_context_config(&agent_model, &overrides, &discovered, &cfg.context);
@@ -1416,23 +1435,27 @@ mod tests {
     }
 
     #[test]
-    fn resolve_agent_reasoning_effort_override_wins() {
-        assert_eq!(
-            resolve_agent_reasoning_effort(Some("high"), "medium"),
-            "high"
-        );
-    }
-
-    #[test]
-    fn resolve_agent_reasoning_effort_none_falls_back_to_global() {
-        assert_eq!(resolve_agent_reasoning_effort(None, "medium"), "medium");
-        assert_eq!(resolve_agent_reasoning_effort(Some(""), "low"), "low");
-    }
-
-    #[test]
-    fn resolve_agent_reasoning_effort_explicit_off_beats_global() {
-        // An explicit "off" override must defeat a non-off global default.
-        assert_eq!(resolve_agent_reasoning_effort(Some("off"), "high"), "off");
+    fn resolve_agent_reasoning_effort_rules() {
+        let mut tiers = Config::default().resolve_tiers().unwrap();
+        tiers.efforts.cheap = Some("low".into());
+        tiers.efforts.powerful = Some("max".into());
+        tiers.reasoning_effort = "high".into();
+        let none = Vec::new();
+        let resolve = |stored, model: Option<&str>| {
+            let resolved = model.unwrap_or(&tiers.default_model).to_string();
+            resolve_agent_reasoning_effort(stored, model, &resolved, &tiers, &none)
+        };
+        // Agent effort always wins, including an explicit off.
+        assert_eq!(resolve(Some("off"), Some("claude-opus-4-8")), "off");
+        // Unpinned agent: default tier's effort.
+        assert_eq!(resolve(None, None), "high");
+        assert_eq!(resolve(Some(""), Some("")), "high");
+        // Tier model: that tier's effort.
+        assert_eq!(resolve(None, Some(&tiers.cheap.clone())), "low");
+        assert_eq!(resolve(None, Some(&tiers.powerful.clone())), "max");
+        // Any other model: its middle level; non-adjustable → unset.
+        assert_eq!(resolve(None, Some("claude-sonnet-5")), "medium");
+        assert_eq!(resolve(None, Some("openai::gpt-4o")), "medium");
     }
 
     #[test]

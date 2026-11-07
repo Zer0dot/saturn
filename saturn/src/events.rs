@@ -416,6 +416,9 @@ pub enum SystemEvent {
         tier: String,
         /// Alias as POSTed, or None when DELETEd (reverts to saturn.toml default).
         model: Option<String>,
+        /// Tier's resulting effort; absent when not adjustable.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
         set_by_user_id: String,
     },
     /// The background Codex token refresh was authoritatively rejected

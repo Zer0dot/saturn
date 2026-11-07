@@ -507,7 +507,7 @@ Create a new agent via the API. Agents created this way have no parent and defau
   "idle_timeout_secs": 0,          // optional, default 0 (immortal)
   "system_prompt": "string",       // optional, per-agent system prompt addendum (stored raw)
   "model": "string",               // optional, model id OR a namespaced name that exists
-  "reasoning_effort": "string"     // optional, "off"|"low"|"medium"|"high"|"xhigh"|"max" (null = inherit global default)
+  "reasoning_effort": "string"     // optional, "off"|"low"|"medium"|"high"|"xhigh"|"max" (null = inherit tier/model default)
 }
 ```
 
@@ -549,7 +549,7 @@ Update an agent's mutable fields. Partial update — only provided fields are ch
   "idle_timeout_secs": 0,          // optional
   "system_prompt": "string",       // optional
   "model": "string | null",        // optional, tri-state: model id OR a namespaced name that exists (null = tier default)
-  "reasoning_effort": "string | null", // optional, tri-state: "off"|"low"|"medium"|"high"|"xhigh"|"max" (null = inherit global default)
+  "reasoning_effort": "string | null", // optional, tri-state: "off"|"low"|"medium"|"high"|"xhigh"|"max" (null = inherit tier/model default)
   "skill_scout_model": "string | null",   // optional, tri-state: tier keyword OR model id (null = canvas default)
   "skill_scout_reasoning_effort": "string | null", // optional, tri-state: same enum as reasoning_effort (null = inherit the agent's effort)
   "avatar_path": "string | null",         // optional, tri-state (see below)
@@ -566,7 +566,7 @@ omitted-or-value.
   state](models.md#avatartransform). Malformed transforms get 422, but the runtime otherwise does
   not validate these fields or file existence.
 - `model` follows POST `/agents`; invalid values return `unknown_model`, and null restores the default tier.
-- `reasoning_effort` accepts `off`/`low`/`medium`/`high`/`xhigh`/`max`; null inherits the global default.
+- `reasoning_effort` accepts `off`/`low`/`medium`/`high`/`xhigh`/`max`; null inherits the tier/model default (see `POST /settings/tier-models` dispatch resolution).
 - `skill_scout_model` accepts those model values plus `cheap`/`normal`/`powerful`, resolved at fork
   time; null restores `config.skills.scout.default_model`.
 - `skill_scout_reasoning_effort` uses the effort enum; null makes scouts inherit the agent's effort
@@ -1984,17 +1984,25 @@ Stored values are **model strings as POSTed** (e.g. `"kimi-k2.6"`, `"claude-haik
 
 ### GET /settings/tier-models
 
-**Response:** `{cheap: string, normal: string, powerful: string}` — model strings as last POSTed, or the `saturn.toml [tiers]` / compile-time default when nothing is stored. Compile defaults: `"claude-haiku-4-5"` / `"kimi-k2.6"` / `"claude-opus-4-8"`.
+**Response:** `{cheap: string, normal: string, powerful: string, default_tier: "cheap"|"normal"|"powerful", efforts: {cheap: string|null, normal: string|null, powerful: string|null}}` — model strings as last POSTed, or the `saturn.toml [tiers]` / compile-time default when nothing is stored. Compile defaults: `"claude-haiku-4-5"` / `"kimi-k2.6"` / `"claude-opus-4-8"`. `efforts.<tier>` is the tier's reasoning effort; `null` iff the tier's model is not adjustable (its `reasoning_efforts` is `[]`).
 
 **Status:** 200, 401.
 
 ### POST /settings/tier-models
 
-**Body:** `{cheap?: string, normal?: string, powerful?: string}` — sparse; only sent keys get upserted.
+**Body:** `{cheap?: string, normal?: string, powerful?: string, default_tier?: "cheap"|"normal"|"powerful", efforts?: {cheap?: string|null, normal?: string|null, powerful?: string|null}}` — sparse; at least one field required; only sent keys change.
 
-Each provided value must be a built-in id (e.g. `claude-opus-4-8`, `kimi-k3`), an operator `[models.*]` entry, OR a namespaced name that exists — a built-in `genai_name` or a registered custom provider's `<wire_protocol>::<model_id>`. A namespaced name with nothing behind it is rejected. Typos fail at this boundary.
+Each provided model must be a built-in id (e.g. `claude-opus-4-8`, `kimi-k3`), an operator `[models.*]` entry, OR a namespaced name that exists — a built-in `genai_name` or a registered custom provider's `<wire_protocol>::<model_id>`. A namespaced name with nothing behind it is rejected. Typos fail at this boundary.
 
-**Status:** 204 (success), 400 (`unknown_model` — value doesn't resolve; `empty_body` — no fields), 401 (no session).
+Every field is validated before anything is written; then all changes persist in one transaction and the live tiers swap. A validation failure persists nothing. Effort rules (checked against the tier's resulting model's [`reasoning_efforts`](models.md#modelentry)):
+- A sent effort must be in that list, non-null for an adjustable model and `null` for a non-adjustable one — otherwise `unsupported_effort` (never clamped).
+- A model change without an effort for that tier keeps the stored effort if the new model supports it, else applies the **middle rule**: `medium` if offered, else the lower-middle of the offered levels excluding `off`; `null` if none.
+
+**Status:** 204 (success), 400 (`unknown_model`; `invalid_tier`; `invalid_reasoning_effort` — not an effort keyword; `unsupported_effort`; `empty_body`), 401 (no session).
+
+**Dispatch resolution** for an agent without its own `reasoning_effort` (an agent effort always wins): no model → default tier's model + effort; a model one of the tiers resolves to → that tier's effort (default tier wins ties); any other model → that model's middle level (unset when not adjustable).
+
+**Boot migration:** when the per-tier effort keys are absent, each is seeded from the legacy global `default_reasoning_effort` (unsupported → middle rule). Idempotent — existing keys are never overwritten.
 
 ### DELETE /settings/tier-models/{tier}
 
@@ -2025,14 +2033,14 @@ Idempotent — DELETEing a tier that was never POSTed still returns 204.
 Emitted on every `POST /settings/tier-models` (per tier — one event per modified key), on every `DELETE /settings/tier-models/{tier}`, and per tier re-pointed by the tier self-heal after a provider-key / custom-provider mutation. Payload:
 
 ```json
-{ "tier": "normal", "model": "haiku", "set_by_user_id": "user-xyz" }
+{ "tier": "normal", "model": "haiku", "effort": "medium", "set_by_user_id": "user-xyz" }
 ```
 
-`model` is the model string as POSTed. On DELETE, `model` is `null` — signal to the visualizer that the tier reverted to its `saturn.toml`/compile default. Direct POST/DELETE events carry the acting user's id in `set_by_user_id`; self-heal re-points always carry `"system"` (clients key their heal notice on that attribution).
+One event per tier whose model or effort changed. `model` is the model string as POSTed. `effort` (optional; absent from older Saturn and from DELETE/self-heal events) is the tier's resulting effort, `null` when not adjustable. On DELETE, `model` is `null` — signal to the visualizer that the tier reverted to its `saturn.toml`/compile default. Direct POST/DELETE events carry the acting user's id in `set_by_user_id`; self-heal re-points always carry `"system"` (clients key their heal notice on that attribution).
 
 ### SSE: `settings.default_tier_updated`
 
-Emitted on `POST /settings/models/default`. Payload:
+Emitted on `POST /settings/models/default` and on `POST /settings/tier-models` when `default_tier` changes. Payload:
 
 ```json
 { "tier": "powerful", "set_by_user_id": "user-xyz" }
@@ -2040,19 +2048,23 @@ Emitted on `POST /settings/models/default`. Payload:
 
 ### GET /settings/reasoning-effort
 
-**Response:** `{value: "off"|"low"|"medium"|"high"|"xhigh"|"max"}`. Returns the stored global default reasoning effort, or `tiers.default_reasoning_effort` from `saturn.toml` (default `"medium"`) when unset.
+**Deprecated** — alias for the default tier's effort; use `GET /settings/tier-models` `efforts`.
+
+**Response:** `{value: "off"|"low"|"medium"|"high"|"xhigh"|"max"}` — the default tier's effort (`"off"` when that model is not adjustable, so legacy clients keep a string).
 
 **Status:** 200, 401.
 
 ### POST /settings/reasoning-effort
 
-**Body:** `{value: "off"|"low"|"medium"|"high"|"xhigh"|"max"}`. The global default applied to any agent whose `reasoning_effort` is `null`. Model-agnostic — passed to genai unconditionally, which no-ops it for models that can't reason.
+**Deprecated** — sets the default tier's effort; use `POST /settings/tier-models` `efforts`.
 
-**Status:** 204 (success), 400 (`invalid_reasoning_effort`), 401.
+**Body:** `{value: "off"|"low"|"medium"|"high"|"xhigh"|"max"}`. Validated against the default tier model's `reasoning_efforts`.
+
+**Status:** 204 (success), 400 (`invalid_reasoning_effort`, `unsupported_effort`), 401.
 
 ### SSE: `settings.reasoning_effort_updated`
 
-Emitted on `POST /settings/reasoning-effort`. Payload:
+Emitted on (deprecated) `POST /settings/reasoning-effort`, alongside `settings.tier_models_updated` for the default tier when its effort changed. Payload:
 
 ```json
 { "value": "high", "set_by_user_id": "user-xyz" }

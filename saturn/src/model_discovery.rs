@@ -34,6 +34,10 @@ pub struct DiscoveredModel {
     pub max_input_tokens: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<usize>,
+    /// Provider-reported thinking support (Gemini `thinking`); `Some(false)`
+    /// makes reasoning effort non-adjustable. `None` = not reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_thinking: Option<bool>,
 }
 
 /// Latest successful refresh, grouped by provider; a refresh moves its own
@@ -96,6 +100,7 @@ mod namespace_tests {
             provider,
             max_input_tokens: Some(1_000_000),
             max_output_tokens: Some(64_000),
+            supports_thinking: None,
         }
     }
 
@@ -205,6 +210,7 @@ impl PageModel {
             provider: ProviderName::Anthropic,
             max_input_tokens,
             max_output_tokens: self.max_tokens,
+            supports_thinking: None,
         }
     }
 }
@@ -230,6 +236,8 @@ struct GeminiPageModel {
     output_token_limit: Option<usize>,
     #[serde(default)]
     supported_generation_methods: Vec<String>,
+    #[serde(default)]
+    thinking: Option<bool>,
 }
 
 impl GeminiPageModel {
@@ -254,6 +262,7 @@ impl GeminiPageModel {
             provider: ProviderName::Gemini,
             max_input_tokens,
             max_output_tokens: self.output_token_limit,
+            supports_thinking: self.thinking,
         }
     }
 }
@@ -284,6 +293,7 @@ impl DeepSeekPageModel {
             // context config falls back to the global `[context]` section.
             max_input_tokens: None,
             max_output_tokens: None,
+            supports_thinking: None,
         }
     }
 }
@@ -574,6 +584,7 @@ fn push_openai_model(out: &mut DiscoveredModels, wire: &str, bare: &str) {
             provider: ProviderName::OpenAI,
             max_input_tokens: None,
             max_output_tokens: None,
+            supports_thinking: None,
         });
     }
 }

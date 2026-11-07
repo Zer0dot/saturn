@@ -432,6 +432,7 @@ mod tests {
             supports_images: true,
             max_input_tokens: None,
             max_output_tokens: None,
+            reasoning_efforts: None,
         }
     }
 

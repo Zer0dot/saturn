@@ -846,7 +846,7 @@ async function runNext16Management(input = {}) {
         assert.equal(await managementStatus(page).count(), 0, 'completed termination leaves no status overlay');
 
         await openCategory(page, 'Skills');
-        await settingsDialog(page).locator('button.settings-inventory-item').filter({hasText: skillFixture.name}).first().click();
+        await settingsDialog(page).locator('button.settings-split-row').filter({hasText: skillFixture.name}).first().click();
         await settingsDialog(page).getByRole('button', {name: 'Open shared skill editor', exact: true}).click();
         const nested = page.locator('#production-shared-editor-dialog');
         await nested.waitFor({state: 'visible'});
@@ -855,8 +855,7 @@ async function runNext16Management(input = {}) {
         await nested.getByRole('button', {name: /^Close /}).first().click();
         await nested.waitFor({state: 'detached'});
         assert.equal(await frontmost(notice(first), 'nested closes to Settings', 'settings-lane-dialog'), firstId);
-        await settingsDialog(page).getByRole('button', {name: 'All items', exact: true}).click({timeout: 4000});
-        const seedCard = settingsDialog(page).locator('button.settings-inventory-item').filter({hasText: skillFixture.name});
+        const seedCard = settingsDialog(page).locator('button.settings-split-row').filter({hasText: skillFixture.name});
         await seedCard.first().waitFor({state: 'visible', timeout: 4000});
         assert.equal(await seedCard.count(), 1, 'nested host proof restores the seeded skill inventory before leaving Settings');
         await closeSettings();
@@ -1276,7 +1275,7 @@ async function runNext16Management(input = {}) {
       // `has` is evaluated relative to the outer button, so an inner locator anchored
       // at #settings-lane-dialog (an ancestor) can never match a descendant. Use a
       // relative text match on the card instead.
-      const inventoryItem = settingsDialog(page).locator('button.settings-inventory-item')
+      const inventoryItem = settingsDialog(page).locator('button.settings-split-row')
         .filter({hasText: skillFixture.name}).first();
       await inventoryItem.waitFor({state: 'visible'});
       await inventoryItem.click();
@@ -1424,7 +1423,7 @@ module.exports = {
     loadoutModelConfiguration: '[id^="production-loadout"][id$="-model-configuration"]',
     loadoutModelEffort: '[id^="production-loadout"][id$="-model-effort"]',
     settingsDialog: '#settings-lane-dialog',
-    settingsCategory: '#settings-category',
+    settingsCategory: '#settings-category-strip',
     managementSection: '#settings-agent-management',
     managementRow: '[data-management-agent]',
     inlineConfirm: 'button.ui-inline-confirm',

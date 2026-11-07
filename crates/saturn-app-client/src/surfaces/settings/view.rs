@@ -1,3 +1,4 @@
+use super::split::{effective_selection, ListInspector, ListRow};
 use super::*;
 use crate::surfaces::{EditorKind, EditorRequest};
 use crate::ui::{
@@ -18,6 +19,45 @@ fn reveal_control(id: Option<String>) {
     }
     #[cfg(not(target_arch = "wasm32"))]
     let _ = id;
+}
+
+/// Edge-fade state of the narrow category strip: (scrolled from start, more after).
+fn strip_edges() -> (bool, bool) {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(strip) = web_sys::window()
+        .and_then(|window| window.document())
+        .and_then(|document| document.get_element_by_id("settings-category-strip"))
+    {
+        let left = strip.scroll_left();
+        let end = strip.scroll_width() - strip.client_width();
+        return (left > 1, left < end - 1);
+    }
+    (false, false)
+}
+
+/// Keeps the current category visible when the strip opens scrolled.
+fn reveal_current_category() {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsCast;
+        let Some(strip) = web_sys::window()
+            .and_then(|window| window.document())
+            .and_then(|document| document.get_element_by_id("settings-category-strip"))
+        else {
+            return;
+        };
+        let Some(current) = strip
+            .query_selector("[aria-current=page]")
+            .ok()
+            .flatten()
+            .and_then(|node| node.dyn_into::<web_sys::HtmlElement>().ok())
+        else {
+            return;
+        };
+        if strip.scroll_width() > strip.client_width() {
+            strip.set_scroll_left(current.offset_left() - 12);
+        }
+    }
 }
 
 fn section_class(data: &SettingsData, id: &str) -> String {
@@ -43,6 +83,8 @@ pub fn SettingsView(
         .collect();
     let search_results = capabilities.search(&data.query);
     let readonly = data.readonly();
+    // (more before, more after) for the narrow horizontal category strip.
+    let mut fade = use_signal(|| (false, false));
     rsx! {
         document::Stylesheet { href: asset!("/assets/ui-settings.css") }
         if data.open {
@@ -58,7 +100,15 @@ pub fn SettingsView(
                 }
                 div { class: "ui-settings-layout",
                     nav { class: "ui-settings-nav settings-navigation", aria_label: "Settings categories",
-                        div { class: "settings-wide-nav",
+                        "data-fade-start": fade().0.to_string(), "data-fade-end": fade().1.to_string(),
+                        div { id: "settings-category-strip", class: "settings-wide-nav",
+                            onmounted: move |_| { reveal_current_category(); fade.set(strip_edges()); },
+                            onresize: move |_| fade.set(strip_edges()),
+                            onscroll: move |event: Event<ScrollData>| {
+                                let left = event.scroll_left();
+                                let end = f64::from(event.scroll_width() - event.client_width());
+                                fade.set((left > 1.0, left < end - 1.0));
+                            },
                             for personal in [true, false] {
                                 p { class: "ui-nav-group", if personal { "Personal" } else { "Canvas" } }
                                 for destination in categories.iter().copied().filter(|item| item.personal() == personal) {
@@ -66,23 +116,6 @@ pub fn SettingsView(
                                         aria_current: if category == destination { Some("page") } else { None },
                                         onclick: move |_| on_intent.call(SettingsIntent::Navigate(destination)),
                                         "{destination.label()}"
-                                    }
-                                }
-                            }
-                        }
-                        div { class: "settings-narrow-nav",
-                            label { class: "settings-sr-only", r#for: "settings-category", "Category" }
-                            select { id: "settings-category", class: "ui-select", value: category.key(),
-                                onchange: move |event| {
-                                    if let Some(category) = Category::ALL.into_iter().find(|item| item.key() == event.value()) {
-                                        on_intent.call(SettingsIntent::Navigate(category));
-                                    }
-                                },
-                                for personal in [true, false] {
-                                    optgroup { label: if personal { "Personal" } else { "Canvas" },
-                                        for destination in categories.iter().copied().filter(|item| item.personal() == personal) {
-                                            option { value: destination.key(), "{destination.label()}" }
-                                        }
                                     }
                                 }
                             }
@@ -364,31 +397,74 @@ fn Keyboard(data: SettingsData, on_intent: EventHandler<SettingsIntent>) -> Elem
     }
 }
 
+fn initial(name: &str) -> String {
+    name.chars()
+        .next()
+        .map(|c| c.to_string())
+        .unwrap_or_default()
+}
+
 #[component]
 fn Users(data: SettingsData, on_intent: EventHandler<SettingsIntent>) -> Element {
     let admin = data.role == Role::Admin;
+    let mut query = use_signal(String::new);
+    let mut selected = use_signal(|| None::<String>);
+    let needle = query().trim().to_lowercase();
+    let users: Vec<_> = data
+        .users
+        .iter()
+        .filter(|user| needle.is_empty() || user.name.to_lowercase().contains(&needle))
+        .cloned()
+        .collect();
+    let rows: Vec<ListRow> = users
+        .iter()
+        .map(|user| ListRow {
+            id: user.id.clone(),
+            name: user.name.clone(),
+            status: format!(
+                "{} · {}",
+                if user.role == Role::Admin {
+                    "Admin"
+                } else {
+                    "Member"
+                },
+                user.status
+            ),
+            mark: initial(&user.name),
+            ..Default::default()
+        })
+        .collect();
+    let current = effective_selection(&rows, selected().as_deref());
+    let user = current.and_then(|id| users.into_iter().find(|user| user.id == id));
     rsx! {
         section { id: "settings-access", class: section_class(&data, "access"),
-            for user in data.users.clone() {
-                div { class: "settings-card",
-                    div { class: "settings-card-heading", strong { "{user.name}" } span { class: "settings-badge", "{user.status}" } }
-                    div { class: "settings-action-row",
-                        if admin {
-                            select { class: "ui-select", aria_label: format!("{} role", user.name),
-                                value: if user.role == Role::Admin { "admin" } else { "member" }, disabled: user.last_admin,
-                                onchange: { let id = user.id.clone(); move |event: FormEvent| on_intent.call(SettingsIntent::UserRole(id.clone(), if event.value() == "admin" { Role::Admin } else { Role::Member })) },
-                                option { value: "admin", "Admin" } option { value: "member", "Member" }
-                            }
-                            if user.last_admin { span { class: "ui-secondary", "Last admin" } }
-                            ActionButton { label: "Issue password-reset link", onclick: { let id = user.id.clone(); move |_| on_intent.call(SettingsIntent::ResetPassword(id.clone())) } }
-                            ActionButton { label: "Revoke access", tone: ButtonTone::Danger, disabled: user.last_admin,
-                                onclick: { let id = user.id.clone(); move |_| on_intent.call(SettingsIntent::RevokeUser(id.clone())) } }
-                        } else { span { class: "ui-secondary", if user.role == Role::Admin { "Admin" } else { "Member" } } }
+            ListInspector { id: "settings-users", label: "Users", rows, selected: selected(), empty: "No matching users",
+                on_select: move |id| selected.set(Some(id)),
+                toolbar: rsx! {
+                    input { class: "settings-input", r#type: "search", aria_label: "Search users", placeholder: "Search users",
+                        value: query(), oninput: move |event| query.set(event.value()) }
+                    if admin { ActionButton { label: "Create invitation link", onclick: move |_| on_intent.call(SettingsIntent::Invite) } }
+                },
+                inspector: rsx! {
+                    if let Some(user) = user {
+                        div { class: "settings-card-heading", h3 { "{user.name}" } span { class: "settings-badge", "{user.status}" } }
+                        div { class: "settings-action-row",
+                            if admin {
+                                select { class: "ui-select", aria_label: format!("{} role", user.name),
+                                    value: if user.role == Role::Admin { "admin" } else { "member" }, disabled: user.last_admin,
+                                    onchange: { let id = user.id.clone(); move |event: FormEvent| on_intent.call(SettingsIntent::UserRole(id.clone(), if event.value() == "admin" { Role::Admin } else { Role::Member })) },
+                                    option { value: "admin", "Admin" } option { value: "member", "Member" }
+                                }
+                                if user.last_admin { span { class: "ui-secondary", "Last admin" } }
+                                ActionButton { label: "Issue password-reset link", onclick: { let id = user.id.clone(); move |_| on_intent.call(SettingsIntent::ResetPassword(id.clone())) } }
+                                ActionButton { label: "Revoke access", tone: ButtonTone::Danger, disabled: user.last_admin,
+                                    onclick: { let id = user.id.clone(); move |_| on_intent.call(SettingsIntent::RevokeUser(id.clone())) } }
+                            } else { span { class: "ui-secondary", if user.role == Role::Admin { "Admin" } else { "Member" } } }
+                        }
                     }
-                }
+                },
             }
             if admin {
-                ActionButton { label: "Create invitation link", onclick: move |_| on_intent.call(SettingsIntent::Invite) }
                 if let Some(invitation) = data.invitation.clone() {
                     div { class: "settings-card", label { r#for: "settings-invitation", "Single-use link · Expires in 24 hours" }
                         input { id: "settings-invitation", class: "settings-input settings-mono", value: invitation, readonly: true }
@@ -702,6 +778,12 @@ pub fn InventoryView(
     show_associations: bool,
     on_intent: EventHandler<SettingsIntent>,
     on_editor_request: EventHandler<EditorRequest>,
+    /// Primary add action rendered after search in the toolbar.
+    #[props(default)]
+    toolbar_extra: Option<Element>,
+    /// Extra inspector controls for the shown item id (e.g. delete).
+    #[props(default)]
+    item_actions: Option<Callback<String, Element>>,
 ) -> Element {
     let Some(mut inventory) = data.inventory().cloned() else {
         return rsx! { p { "Not available on this backend" } };
@@ -723,49 +805,6 @@ pub fn InventoryView(
         }
         LoadState::Ready => (),
     }
-    if let Some(item) = inventory
-        .selected
-        .as_ref()
-        .and_then(|id| inventory.items.iter().find(|item| &item.id == id))
-        .cloned()
-    {
-        let request = item.editor.map(|kind| EditorRequest {
-            kind,
-            item_id: item.id.clone(),
-            agent_id: if kind == EditorKind::Skill {
-                None
-            } else {
-                item.agents.first().map(|(id, _)| id.clone())
-            },
-        });
-        return rsx! {
-            ActionButton { label: "All items", onclick: move |_| on_intent.call(SettingsIntent::InventorySelect(None)) }
-            section { class: "settings-inventory-detail",
-                div { class: "settings-card-heading", h3 { "{item.name}" } span { class: "settings-badge", "{item.kind}" } }
-                p { "{item.description}" }
-                dl { class: "settings-facts",
-                    dt { "Status" } dd { "{item.status}" }
-                    dt { "Creator / origin" } dd { "{item.origin}" }
-                    if show_associations {
-                        dt { "Agents" } dd { if item.agents.is_empty() { "Unattached" } else { {item.agents.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>().join(", ")} } }
-                    }
-                    for (label, value) in item.details { dt { "{label}" } dd { "{value}" } }
-                }
-                if let Some(instructions) = item.instructions {
-                    details { class: "ui-base", open: true, summary { "Instructions · Read only" } pre { "{instructions}" } }
-                }
-                for (name, content) in item.files {
-                    details { class: "ui-base", summary { "{name}" } pre { "{content}" } }
-                }
-                h3 { "How to modify" }
-                p { class: "ui-secondary", "{item.modification_route}" }
-                if let Some(request) = request {
-                    ActionButton { label: if request.kind == EditorKind::Skill { "Open shared skill editor" } else { "Open shared editor" },
-                        onclick: move |_| on_editor_request.call(request.clone()) }
-                }
-            }
-        };
-    }
     let filtered = inventory.filtered();
     let unique = |field: fn(&InventoryItem) -> String| -> Vec<(String, String)> {
         let mut values = inventory.items.iter().map(field).collect::<Vec<_>>();
@@ -784,29 +823,93 @@ pub fn InventoryView(
             }
         }
     }
+    let rows: Vec<ListRow> = filtered
+        .iter()
+        .map(|item| ListRow {
+            id: item.id.clone(),
+            name: item.name.clone(),
+            status: if show_associations {
+                format!(
+                    "{} · {} · {}",
+                    item.kind,
+                    item.status,
+                    if item.agents.is_empty() {
+                        "Unattached".to_string()
+                    } else {
+                        format!("{} agent(s)", item.agents.len())
+                    }
+                )
+            } else {
+                format!("{} · {}", item.kind, item.status)
+            },
+            mark: initial(&item.kind),
+            ..Default::default()
+        })
+        .collect();
+    let current = effective_selection(&rows, inventory.selected.as_deref());
+    let item = current.and_then(|id| filtered.iter().find(|item| item.id == id).cloned());
+    let request = item.as_ref().and_then(|item| {
+        item.editor.map(|kind| EditorRequest {
+            kind,
+            item_id: item.id.clone(),
+            agent_id: if kind == EditorKind::Skill {
+                None
+            } else {
+                item.agents.first().map(|(id, _)| id.clone())
+            },
+        })
+    });
+    let empty = if inventory.items.is_empty() {
+        "No saved definitions"
+    } else {
+        "No matching definitions"
+    };
     rsx! {
-        div { class: "settings-inventory-controls",
-            label { class: "settings-sr-only", r#for: "settings-inventory-search", "Search this inventory" }
-            input { id: "settings-inventory-search", class: "settings-input", r#type: "search", placeholder: "Search this inventory", value: inventory.query,
-                oninput: move |event| on_intent.call(SettingsIntent::InventorySearch(event.value())) }
-            InventoryFilter { name: "kind", label: "Kind", value: inventory.kind, options: unique(|item| item.kind.clone()), on_intent }
-            if show_associations {
-                InventoryFilter { name: "association", label: "Agent", value: inventory.association, options: associations, on_intent }
-            }
-            InventoryFilter { name: "origin", label: "Origin", value: inventory.origin, options: unique(|item| item.origin.clone()), on_intent }
-            InventoryFilter { name: "status", label: "Status", value: inventory.status, options: unique(|item| item.status.clone()), on_intent }
-        }
-        p { class: "settings-caption", "{filtered.len()} of {inventory.items.len()} definitions · Read only" }
-        if inventory.items.is_empty() { p { class: "ui-secondary", "No saved definitions" } }
-        else if filtered.is_empty() { p { class: "ui-secondary", "No matching definitions" } }
-        for item in filtered {
-            button { r#type: "button", class: "settings-inventory-item", onclick: move |_| on_intent.call(SettingsIntent::InventorySelect(Some(item.id.clone()))),
-                div { class: "settings-card-heading", strong { "{item.name}" } span { class: "settings-badge", "{item.kind}" } }
-                p { "{item.description}" }
-                div { class: "settings-item-meta", span { "{item.status}" } span { "{item.origin}" }
-                    if show_associations { span { if item.agents.is_empty() { "Unattached" } else { "{item.agents.len()} agent(s)" } } }
+        ListInspector { id: "settings-inventory", label: "Definitions", rows, selected: inventory.selected.clone(), empty,
+            on_select: move |id| on_intent.call(SettingsIntent::InventorySelect(Some(id))),
+            toolbar: rsx! {
+                label { class: "settings-sr-only", r#for: "settings-inventory-search", "Search this inventory" }
+                input { id: "settings-inventory-search", class: "settings-input", r#type: "search", placeholder: "Search", value: inventory.query,
+                    oninput: move |event| on_intent.call(SettingsIntent::InventorySearch(event.value())) }
+                {toolbar_extra}
+                div { class: "settings-inventory-controls",
+                    InventoryFilter { name: "kind", label: "Kind", value: inventory.kind, options: unique(|item| item.kind.clone()), on_intent }
+                    if show_associations {
+                        InventoryFilter { name: "association", label: "Agent", value: inventory.association, options: associations, on_intent }
+                    }
+                    InventoryFilter { name: "origin", label: "Origin", value: inventory.origin, options: unique(|item| item.origin.clone()), on_intent }
+                    InventoryFilter { name: "status", label: "Status", value: inventory.status, options: unique(|item| item.status.clone()), on_intent }
                 }
-            }
+            },
+            inspector: rsx! {
+                if let Some(item) = item {
+                    section { class: "settings-inventory-detail",
+                        div { class: "settings-card-heading", h3 { "{item.name}" } span { class: "settings-badge", "{item.kind}" } }
+                        p { "{item.description}" }
+                        dl { class: "settings-facts",
+                            dt { "Status" } dd { "{item.status}" }
+                            dt { "Creator / origin" } dd { "{item.origin}" }
+                            if show_associations {
+                                dt { "Agents" } dd { if item.agents.is_empty() { "Unattached" } else { {item.agents.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>().join(", ")} } }
+                            }
+                            for (label, value) in item.details { dt { "{label}" } dd { "{value}" } }
+                        }
+                        if let Some(instructions) = item.instructions {
+                            details { class: "ui-base", open: true, summary { "Instructions · Read only" } pre { "{instructions}" } }
+                        }
+                        for (name, content) in item.files {
+                            details { class: "ui-base", summary { "{name}" } pre { "{content}" } }
+                        }
+                        h3 { "How to modify" }
+                        p { class: "ui-secondary", "{item.modification_route}" }
+                        if let Some(request) = request {
+                            ActionButton { label: if request.kind == EditorKind::Skill { "Open shared skill editor" } else { "Open shared editor" },
+                                onclick: move |_| on_editor_request.call(request.clone()) }
+                        }
+                        if let Some(actions) = item_actions { {actions.call(item.id.clone())} }
+                    }
+                }
+            },
         }
     }
 }

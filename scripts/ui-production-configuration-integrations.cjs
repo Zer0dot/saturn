@@ -6,8 +6,7 @@ module.exports.runIntegrationConfiguration = async ({page, api, check, until, se
   const confirm = () => page.locator('#production-integration-confirm');
   const inventory = () => api('GET', 'integrations');
   const selectItem = async name => {
-    if (await settings().getByRole('button', {name:'All items', exact:true}).count()) await settings().getByRole('button', {name:'All items', exact:true}).click();
-    await settings().locator('.settings-inventory-item').filter({has:page.locator('strong', {hasText:name})}).click();
+    await settings().locator('.settings-split-row').filter({has:page.locator('.settings-split-name', {hasText:name})}).click();
   };
   const closeEditor = async () => {
     await editor().getByRole('button', {name:'Cancel', exact:true}).click();

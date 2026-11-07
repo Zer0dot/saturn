@@ -1,8 +1,58 @@
 use super::super::sections::{SectionSession, SectionTarget};
 use super::guard::Guards;
 use crate::models::*;
+use saturn_app_client::surfaces::settings::providers::ladder::{
+    effort_after_switch, middle_effort,
+};
 use saturn_app_client::surfaces::settings::providers::{CustomProviderDraft, FormStatus};
 use std::collections::{BTreeMap, BTreeSet};
+
+pub const TIER_ORDER: [TierName; 3] = [TierName::Cheap, TierName::Normal, TierName::Powerful];
+
+/// Draft of the whole tier ladder; `State::ladder` is `Some` only while it
+/// differs from the snapshot baseline.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LadderDraft {
+    pub models: [String; 3],
+    pub efforts: [Option<String>; 3],
+    pub default_tier: TierName,
+}
+impl Snapshot {
+    /// Effort levels for a catalog id; unknown ids get the older-server
+    /// default (`low, medium, high`).
+    pub fn levels(&self, model: &str) -> Vec<String> {
+        self.models
+            .iter()
+            .find(|entry| entry.id == model)
+            .map(ModelEntry::effort_levels)
+            .unwrap_or_else(|| ["low", "medium", "high"].map(String::from).to_vec())
+    }
+    /// Stored ladder. Older servers without per-tier efforts fall back to the
+    /// shared effort when the tier model supports it, else its middle level.
+    pub fn ladder(&self) -> LadderDraft {
+        let models = [
+            self.tiers.cheap.clone(),
+            self.tiers.normal.clone(),
+            self.tiers.powerful.clone(),
+        ];
+        let efforts = match &self.tiers.efforts {
+            Some(e) => [e.cheap.clone(), e.normal.clone(), e.powerful.clone()],
+            None => models.clone().map(|model| {
+                let levels = self.levels(&model);
+                if levels.contains(&self.effort) {
+                    Some(self.effort.clone())
+                } else {
+                    middle_effort(&levels)
+                }
+            }),
+        };
+        LadderDraft {
+            models,
+            efforts,
+            default_tier: self.default_tier,
+        }
+    }
+}
 
 pub const BUILTINS: [(&str, &str); 8] = [
     ("anthropic", "Anthropic"),
@@ -80,8 +130,36 @@ pub struct State {
     pub claude_code: String,
     pub claude_authorize_url: Option<String>,
     pub claude_epoch: u64,
+    pub ladder: Option<LadderDraft>,
+    /// Selected provider list row id.
+    pub row: String,
 }
 impl State {
+    /// Apply one ladder edit to the current draft; a draft equal to the
+    /// stored ladder is dropped so the change count returns to zero.
+    pub fn edit_ladder(&mut self, edit: impl FnOnce(&mut LadderDraft, &Snapshot)) -> bool {
+        let Some(snapshot) = &self.snapshot else {
+            return false;
+        };
+        if self.guards.busy() {
+            return false;
+        }
+        let base = snapshot.ladder();
+        let mut draft = self.ladder.clone().unwrap_or_else(|| base.clone());
+        edit(&mut draft, snapshot);
+        let dirty = draft != base;
+        self.ladder = dirty.then_some(draft);
+        self.guards.edit("tier:ladder", dirty)
+    }
+    pub fn set_tier_model(&mut self, tier: TierName, model: &str) -> bool {
+        let index = TIER_ORDER.iter().position(|t| *t == tier).unwrap_or(0);
+        self.edit_ladder(|draft, snapshot| {
+            let old = snapshot.levels(&draft.models[index]);
+            let new = snapshot.levels(model);
+            draft.efforts[index] = effort_after_switch(&old, &new, draft.efforts[index].as_deref());
+            draft.models[index] = model.into();
+        })
+    }
     pub fn invalidate_claude(&mut self) {
         self.claude_code.clear();
         self.claude_authorize_url = None;
@@ -184,6 +262,9 @@ impl State {
         }
         if let Some(key) = id.strip_prefix("context:") {
             self.contexts.remove(key);
+        }
+        if id == "tier:ladder" {
+            self.ladder = None;
         }
         true
     }

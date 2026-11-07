@@ -130,6 +130,12 @@ fn tier_aliases(state: &AppState) -> [String; 3] {
 }
 
 fn emit_alias_changes(state: &AppState, before: &[String; 3]) {
+    let efforts = state
+        .tiers
+        .read()
+        .expect("tiers RwLock poisoned")
+        .efforts
+        .clone();
     for (i, model) in tier_aliases(state).into_iter().enumerate() {
         if model == before[i] {
             continue;
@@ -139,6 +145,7 @@ fn emit_alias_changes(state: &AppState, before: &[String; 3]) {
             SystemEvent::SettingsTierModelsUpdated {
                 tier: TIERS[i].0.to_string(),
                 model: Some(model),
+                effort: efforts.get(TIERS[i].0).cloned().flatten(),
                 set_by_user_id: "system".to_string(),
             },
         );

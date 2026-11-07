@@ -83,7 +83,53 @@ impl Context {
         match intent {
             Reload => self.reload(),
             Query(value) => self.state.write().query = value,
-            Choose(value) => self.state.write().chosen = value,
+            Choose(value) => {
+                let mut state = self.state;
+                let mut state = state.write();
+                state.row = match value.as_str() {
+                    "custom" => "custom-new".into(),
+                    _ => value.clone(),
+                };
+                state.chosen = value;
+            }
+            SelectRow(id) => self.state.write().row = id,
+            LadderModel(tier, model) => {
+                if let Some(tier) = project::tier(&tier) {
+                    self.state.write().set_tier_model(tier, &model);
+                }
+            }
+            LadderEffort(tier, level) => {
+                let Some(index) = project::tier(&tier)
+                    .and_then(|tier| state::TIER_ORDER.iter().position(|t| *t == tier))
+                else {
+                    return;
+                };
+                self.state.write().edit_ladder(|draft, snapshot| {
+                    if snapshot.levels(&draft.models[index]).contains(&level) {
+                        draft.efforts[index] = Some(level);
+                    }
+                });
+            }
+            LadderDefault(tier) => {
+                if let Some(tier) = project::tier(&tier) {
+                    self.state
+                        .write()
+                        .edit_ladder(|draft, _| draft.default_tier = tier);
+                }
+            }
+            Prefill => {
+                let Some(keys) = self.state.peek().snapshot.as_ref().map(|s| s.keys.clone()) else {
+                    return;
+                };
+                let (cheap, normal, powerful) =
+                    crate::helpers::provider_models::prefill_tiers(&keys);
+                let mut state = self.state.write();
+                for (tier, model) in state::TIER_ORDER.into_iter().zip([cheap, normal, powerful]) {
+                    if let Some(model) = model {
+                        state.set_tier_model(tier, model);
+                    }
+                }
+            }
             Discard(target) => {
                 self.discard(&target);
             }

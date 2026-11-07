@@ -26,6 +26,7 @@ fn test_tiers(model: &str) -> ResolvedTiers {
         powerful_alias: model.to_string(),
         default_tier: "normal".to_string(),
         reasoning_effort: "off".to_string(),
+        efforts: Default::default(),
     }
 }
 

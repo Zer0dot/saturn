@@ -463,6 +463,7 @@ mod tests {
             powerful_alias: "claude-opus-4-8".into(),
             default_tier: "cheap".into(),
             reasoning_effort: "medium".into(),
+            efforts: Default::default(),
         }
     }
 

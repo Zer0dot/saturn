@@ -19,9 +19,31 @@ pub struct ResolvedTiers {
     pub powerful_alias: String,
     /// Which tier slot drives `default_model`: `cheap`/`normal`/`powerful`.
     pub default_tier: String,
-    /// Default reasoning effort (off/low/medium/high/xhigh/max); dispatch fallback
-    /// absent a per-agent override.
+    /// Default tier's effort (`""` = not adjustable); kept for the deprecated
+    /// `/settings/reasoning-effort` alias and default-tier dispatch.
     pub reasoning_effort: String,
+    /// Per-tier effort, normalized against the tier model's
+    /// `model_reasoning_efforts`; `None` = model not adjustable.
+    pub efforts: TierEfforts,
+}
+
+/// Per-tier reasoning effort; `None` = the tier's model is not adjustable.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct TierEfforts {
+    pub cheap: Option<String>,
+    pub normal: Option<String>,
+    pub powerful: Option<String>,
+}
+
+impl TierEfforts {
+    pub fn get(&self, tier: &str) -> Option<&Option<String>> {
+        match tier {
+            "cheap" => Some(&self.cheap),
+            "normal" => Some(&self.normal),
+            "powerful" => Some(&self.powerful),
+            _ => None,
+        }
+    }
 }
 
 impl Config {
@@ -34,7 +56,9 @@ impl Config {
             &self.tiers.normal,
             &self.tiers.powerful,
             &self.dispatcher.default_model,
+            [None, None, None],
             &self.tiers.default_reasoning_effort,
+            &[],
         )
     }
 }
@@ -53,17 +77,151 @@ impl ResolvedTiers {
             )),
         }
     }
+
+    /// Resolved model + effort per tier, default tier first so a model shared
+    /// by several tiers takes the default tier's effort.
+    fn tier_slots(&self) -> [(&str, &Option<String>); 4] {
+        let default_effort = self.efforts.get(&self.default_tier).unwrap_or(&None);
+        [
+            (self.default_model.as_str(), default_effort),
+            (self.cheap.as_str(), &self.efforts.cheap),
+            (self.normal.as_str(), &self.efforts.normal),
+            (self.powerful.as_str(), &self.efforts.powerful),
+        ]
+    }
+
+    /// Effort for an agent with no effort of its own: no model -> default
+    /// tier's; a model one of the tiers resolves to -> that tier's; any other
+    /// model -> its middle level. `""` = unset.
+    pub fn effort_for_model(
+        &self,
+        agent_model: Option<&str>,
+        resolved_model: &str,
+        discovered: &[crate::model_discovery::DiscoveredModel],
+    ) -> String {
+        if agent_model.is_none_or(str::is_empty) {
+            return self.reasoning_effort.clone();
+        }
+        if let Some((_, effort)) = self
+            .tier_slots()
+            .into_iter()
+            .find(|(m, _)| *m == resolved_model)
+        {
+            return effort.clone().unwrap_or_default();
+        }
+        middle_reasoning_effort(model_reasoning_efforts(resolved_model, discovered))
+            .unwrap_or_default()
+            .to_string()
+    }
+}
+
+/// Canonical effort order; every capability list is an ordered subset.
+pub const REASONING_EFFORTS: [&str; 6] = ["off", "low", "medium", "high", "xhigh", "max"];
+
+const EFFORTS_ALL: &[&str] = &REASONING_EFFORTS;
+const EFFORTS_NO_OFF: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+const EFFORTS_STANDARD: &[&str] = &["off", "low", "medium", "high"];
+const EFFORTS_STANDARD_NO_OFF: &[&str] = &["low", "medium", "high"];
+
+/// Effort levels a resolved model accepts, in canonical order; empty = not
+/// adjustable. Discovery metadata wins where it says thinking is absent;
+/// otherwise a per-provider table mirroring what dispatch actually sends
+/// (`provider_chat_options`). Unknown/custom models get the standard set.
+pub fn model_reasoning_efforts(
+    model: &str,
+    discovered: &[crate::model_discovery::DiscoveredModel],
+) -> &'static [&'static str] {
+    use crate::provider_keys::ProviderName;
+    use genai::adapter::AdapterKind;
+
+    let meta = crate::model_discovery::find_discovered_for_model(discovered, model);
+    if meta.and_then(|m| m.supports_thinking) == Some(false) {
+        return &[];
+    }
+    let bare = model.rsplit("::").next().unwrap_or(model);
+    let builtin = super::BUILTIN_MODELS
+        .iter()
+        .find(|m| m.genai_name == model || m.id == model)
+        .or_else(|| {
+            super::BUILTIN_MODELS
+                .iter()
+                .find(|m| m.genai_name == bare || m.id == bare)
+        });
+    let provider = builtin
+        .map(|m| m.provider)
+        .or_else(|| meta.map(|m| m.provider));
+    match provider {
+        Some(ProviderName::Moonshot) => {
+            if builtin.is_none_or(|m| m.supports_thinking_disable) {
+                EFFORTS_STANDARD
+            } else {
+                EFFORTS_STANDARD_NO_OFF
+            }
+        }
+        Some(ProviderName::OpenAI) if !model.starts_with("openai_resp::") => {
+            if openai_chat_model_reasons(bare) {
+                EFFORTS_STANDARD
+            } else {
+                &[]
+            }
+        }
+        _ => match AdapterKind::from_model(model) {
+            Ok(AdapterKind::Anthropic) => {
+                if anthropic_needs_adaptive_shim(model) {
+                    // "off" keeps adaptive thinking on these, so it isn't offered.
+                    EFFORTS_NO_OFF
+                } else if anthropic_legacy_thinking_budget(model, "high") > 0 {
+                    // Budget models: xhigh/max yield the same budget as high.
+                    EFFORTS_STANDARD
+                } else {
+                    EFFORTS_ALL
+                }
+            }
+            Ok(AdapterKind::OpenAIResp) => EFFORTS_ALL,
+            _ => EFFORTS_STANDARD,
+        },
+    }
+}
+
+/// OpenAI chat models that accept `reasoning_effort` (others 400 on it).
+fn openai_chat_model_reasons(bare: &str) -> bool {
+    bare.starts_with("gpt-5")
+        || bare.starts_with("o1")
+        || bare.starts_with("o3")
+        || bare.starts_with("o4")
+}
+
+/// Middle rule: `medium` if offered, else the lower-middle of the levels
+/// excluding `off`; `None` when nothing but `off` (or nothing) is offered.
+pub fn middle_reasoning_effort(levels: &[&'static str]) -> Option<&'static str> {
+    let on: Vec<&'static str> = levels.iter().copied().filter(|l| *l != "off").collect();
+    if on.contains(&"medium") {
+        return Some("medium");
+    }
+    on.get(on.len().checked_sub(1)? / 2).copied()
+}
+
+/// Normalize a stored/requested tier effort against the model's levels:
+/// kept if supported, else the middle level; `None` for non-adjustable models.
+pub fn normalize_tier_effort(levels: &[&'static str], stored: Option<&str>) -> Option<String> {
+    match stored {
+        Some(e) if levels.contains(&e) => Some(e.to_string()),
+        _ => middle_reasoning_effort(levels).map(String::from),
+    }
 }
 
 /// Build a `ResolvedTiers` from per-tier aliases + a default-tier selector; shared
 /// by `Config::resolve_tiers` (saturn.toml) and `db::get_tier_settings` (DB overlay).
+#[allow(clippy::too_many_arguments)]
 pub fn build_resolved_tiers(
     config: &Config,
     cheap_alias: &str,
     normal_alias: &str,
     powerful_alias: &str,
     default_tier: &str,
-    reasoning_effort: &str,
+    stored_efforts: [Option<&str>; 3],
+    legacy_effort: &str,
+    discovered: &[crate::model_discovery::DiscoveredModel],
 ) -> Result<ResolvedTiers, String> {
     let cheap = config.resolve_model(cheap_alias);
     let normal = config.resolve_model(normal_alias);
@@ -81,6 +239,24 @@ pub fn build_resolved_tiers(
         }
     };
 
+    // A tier with no stored effort inherits the legacy global default.
+    let effort = |model: &str, stored: Option<&str>| {
+        normalize_tier_effort(
+            model_reasoning_efforts(model, discovered),
+            Some(stored.unwrap_or(legacy_effort)),
+        )
+    };
+    let efforts = TierEfforts {
+        cheap: effort(&cheap, stored_efforts[0]),
+        normal: effort(&normal, stored_efforts[1]),
+        powerful: effort(&powerful, stored_efforts[2]),
+    };
+    let reasoning_effort = efforts
+        .get(default_tier)
+        .cloned()
+        .flatten()
+        .unwrap_or_default();
+
     Ok(ResolvedTiers {
         cheap,
         normal,
@@ -90,7 +266,8 @@ pub fn build_resolved_tiers(
         normal_alias: normal_alias.to_string(),
         powerful_alias: powerful_alias.to_string(),
         default_tier: default_tier.to_string(),
-        reasoning_effort: reasoning_effort.to_string(),
+        reasoning_effort,
+        efforts,
     })
 }
 
@@ -205,6 +382,94 @@ mod tests {
         for v in ["", "minimal", "none", "HIGH", "ultra"] {
             assert!(!is_valid_reasoning_effort(v), "{v} must be rejected");
         }
+    }
+
+    #[test]
+    fn middle_rule_prefers_medium_then_lower_middle_without_off() {
+        assert_eq!(middle_reasoning_effort(EFFORTS_ALL), Some("medium"));
+        assert_eq!(
+            middle_reasoning_effort(&["off", "low", "high"]),
+            Some("low")
+        );
+        assert_eq!(
+            middle_reasoning_effort(&["off", "low", "high", "xhigh", "max"]),
+            Some("high")
+        );
+        assert_eq!(middle_reasoning_effort(&["high", "max"]), Some("high"));
+        assert_eq!(middle_reasoning_effort(&["max"]), Some("max"));
+        assert_eq!(middle_reasoning_effort(&["off"]), None);
+        assert_eq!(middle_reasoning_effort(&[]), None);
+    }
+
+    #[test]
+    fn model_effort_table_matches_dispatch_capabilities() {
+        let none = Vec::new();
+        assert_eq!(
+            model_reasoning_efforts("claude-opus-4-8", &none),
+            EFFORTS_ALL
+        );
+        assert_eq!(
+            model_reasoning_efforts("claude-fable-5", &none),
+            EFFORTS_NO_OFF
+        );
+        assert_eq!(
+            model_reasoning_efforts("claude-haiku-4-5", &none),
+            EFFORTS_STANDARD
+        );
+        assert_eq!(
+            model_reasoning_efforts("kimi-k2.6", &none),
+            EFFORTS_STANDARD
+        );
+        assert_eq!(
+            model_reasoning_efforts("openai::kimi-k3", &none),
+            EFFORTS_STANDARD_NO_OFF
+        );
+        assert_eq!(
+            model_reasoning_efforts("openai_resp::gpt-5.5", &none),
+            EFFORTS_ALL
+        );
+        // OpenAI chat models come from discovery; only reasoning families adjust.
+        let openai = |id: &str| crate::model_discovery::DiscoveredModel {
+            id: id.into(),
+            display_name: id.into(),
+            provider: crate::provider_keys::ProviderName::OpenAI,
+            max_input_tokens: None,
+            max_output_tokens: None,
+            supports_thinking: None,
+        };
+        let oa = vec![openai("openai::gpt-4o"), openai("openai::gpt-5.1")];
+        assert!(model_reasoning_efforts("openai::gpt-4o", &oa).is_empty());
+        assert_eq!(
+            model_reasoning_efforts("openai::gpt-5.1", &oa),
+            EFFORTS_STANDARD
+        );
+        // Discovery saying "no thinking" wins over the table.
+        let discovered = vec![crate::model_discovery::DiscoveredModel {
+            id: "gemini::gemini-3.1-flash-lite".into(),
+            display_name: "lite".into(),
+            provider: crate::provider_keys::ProviderName::Gemini,
+            max_input_tokens: None,
+            max_output_tokens: None,
+            supports_thinking: Some(false),
+        }];
+        assert!(model_reasoning_efforts("gemini::gemini-3.1-flash-lite", &discovered).is_empty());
+    }
+
+    #[test]
+    fn normalize_keeps_supported_and_falls_back_to_middle() {
+        assert_eq!(
+            normalize_tier_effort(EFFORTS_STANDARD, Some("high")).as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            normalize_tier_effort(EFFORTS_STANDARD, Some("max")).as_deref(),
+            Some("medium")
+        );
+        assert_eq!(
+            normalize_tier_effort(EFFORTS_NO_OFF, Some("off")).as_deref(),
+            Some("medium")
+        );
+        assert_eq!(normalize_tier_effort(&[], Some("high")), None);
     }
 
     #[test]

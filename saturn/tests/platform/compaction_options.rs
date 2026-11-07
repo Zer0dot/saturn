@@ -452,6 +452,7 @@ fn executor_for(
             powerful_alias: model.into(),
             default_tier: "normal".into(),
             reasoning_effort: "high".into(),
+            efforts: Default::default(),
         }),
         workspace_dir: Some(archive.path().to_path_buf()),
         shared_dir: None,

@@ -33,7 +33,64 @@ pub const TIER_KEY_POWERFUL: &str = "tier_powerful";
 
 pub const TIER_KEY_DEFAULT: &str = "default_tier";
 
+/// Legacy global effort; now only the seed for absent per-tier effort keys.
 pub const REASONING_EFFORT_KEY: &str = "default_reasoning_effort";
+
+/// Per-tier effort keys; value is an effort keyword, `""` = not adjustable.
+pub const TIER_EFFORT_KEY_CHEAP: &str = "tier_effort_cheap";
+
+pub const TIER_EFFORT_KEY_NORMAL: &str = "tier_effort_normal";
+
+pub const TIER_EFFORT_KEY_POWERFUL: &str = "tier_effort_powerful";
+
+/// `(tier, model key, effort key)` in ladder order.
+pub const TIER_KEYS: [(&str, &str, &str); 3] = [
+    ("cheap", TIER_KEY_CHEAP, TIER_EFFORT_KEY_CHEAP),
+    ("normal", TIER_KEY_NORMAL, TIER_EFFORT_KEY_NORMAL),
+    ("powerful", TIER_KEY_POWERFUL, TIER_EFFORT_KEY_POWERFUL),
+];
+
+/// Write every `(key, value)` pair in one transaction: all or nothing.
+pub async fn set_settings_atomic(
+    pool: &SqlitePool,
+    pairs: &[(&str, &str)],
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    for (key, value) in pairs {
+        sqlx::query("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)")
+            .bind(key)
+            .bind(value)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await
+}
+
+/// Boot migration: materialize each absent per-tier effort key from the
+/// legacy global default, normalized against the tier's model (middle rule
+/// when unsupported). Present keys are never touched, so reruns are no-ops.
+pub async fn seed_tier_efforts(
+    pool: &SqlitePool,
+    config: &crate::config::Config,
+    discovered: &crate::model_discovery::DiscoveredModels,
+    custom: &crate::config::ModelOverridesMap,
+) -> Result<(), sqlx::Error> {
+    let tiers = get_tier_settings(pool, config, discovered, custom).await?;
+    let mut pairs = Vec::new();
+    for (tier, _, effort_key) in TIER_KEYS {
+        if get_setting(pool, effort_key).await?.is_none() {
+            let effort = tiers
+                .efforts
+                .get(tier)
+                .cloned()
+                .flatten()
+                .unwrap_or_default();
+            pairs.push((effort_key, effort));
+        }
+    }
+    let pairs: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    set_settings_atomic(pool, &pairs).await
+}
 
 /// Settings key for the user-selected web-search provider ("tavily"/"exa").
 pub const WEB_SEARCH_PROVIDER_KEY: &str = "web_search_provider";
@@ -216,13 +273,21 @@ pub async fn get_tier_settings(
         None => config.tiers.default_reasoning_effort.clone(),
     };
 
+    let mut stored_efforts: [Option<String>; 3] = Default::default();
+    for (slot, (_, _, key)) in stored_efforts.iter_mut().zip(TIER_KEYS) {
+        *slot = get_setting(pool, key).await?;
+    }
+    let [c, n, p] = &stored_efforts;
+
     crate::config::build_resolved_tiers(
         config,
         &cheap,
         &normal,
         &powerful,
         &default_tier,
+        [c.as_deref(), n.as_deref(), p.as_deref()],
         &reasoning_effort,
+        discovered,
     )
     .map_err(|msg| {
         // Only fails on invalid default_tier, validated above → logic error.

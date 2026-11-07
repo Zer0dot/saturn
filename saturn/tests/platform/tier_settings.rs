@@ -258,6 +258,7 @@ async fn post_tier_models_emits_per_tier_sse_event() {
             tier,
             model,
             set_by_user_id,
+            ..
         } = event
         {
             assert!(!set_by_user_id.is_empty());
@@ -516,4 +517,310 @@ fn tier_compile_defaults_resolve_to_three_distinct_models() {
         r_cheap, r_powerful,
         "cheap and powerful tiers must resolve to distinct models"
     );
+}
+
+const SETTINGS_EFFORT: &str = "/api/v1/settings/reasoning-effort";
+
+async fn tier_models(app: &axum::Router, cookie: &str) -> serde_json::Value {
+    crate::common::body_json(get_uri(app.clone(), SETTINGS_TIER_MODELS, cookie).await).await
+}
+
+#[tokio::test]
+async fn models_expose_reasoning_efforts_in_canonical_order() {
+    let (app, _pool, cookie) = crate::common::test_app_authed().await;
+    let body = crate::common::body_json(get_uri(app, "/api/v1/models", &cookie).await).await;
+    let efforts = |id: &str| {
+        body["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == id)
+            .unwrap_or_else(|| panic!("{id} listed"))["reasoning_efforts"]
+            .clone()
+    };
+    assert_eq!(
+        efforts("claude-opus-4-8"),
+        serde_json::json!(["off", "low", "medium", "high", "xhigh", "max"])
+    );
+    assert_eq!(
+        efforts("claude-haiku-4-5"),
+        serde_json::json!(["off", "low", "medium", "high"])
+    );
+    assert_eq!(
+        efforts("kimi-k3"),
+        serde_json::json!(["low", "medium", "high"])
+    );
+}
+
+#[tokio::test]
+async fn get_tier_models_returns_default_tier_and_efforts() {
+    let (app, _pool, cookie) = crate::common::test_app_authed().await;
+    let body = tier_models(&app, &cookie).await;
+    assert_eq!(body["default_tier"], "normal");
+    // Unmigrated DB: every tier inherits the legacy global default (medium).
+    assert_eq!(
+        body["efforts"],
+        serde_json::json!({"cheap": "medium", "normal": "medium", "powerful": "medium"})
+    );
+}
+
+#[tokio::test]
+async fn post_tier_models_sparse_effort_only_update() {
+    let (app, _pool, cookie) = crate::common::test_app_authed().await;
+    let resp = post_json(
+        app.clone(),
+        SETTINGS_TIER_MODELS,
+        &cookie,
+        serde_json::json!({"efforts": {"powerful": "max"}}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let body = tier_models(&app, &cookie).await;
+    assert_eq!(body["efforts"]["powerful"], "max");
+    assert_eq!(body["efforts"]["cheap"], "medium");
+    assert_eq!(body["powerful"], "claude-opus-4-8");
+}
+
+#[tokio::test]
+async fn post_tier_models_applies_models_efforts_and_default_together() {
+    let (app, _pool, cookie) = crate::common::test_app_authed().await;
+    let resp = post_json(
+        app.clone(),
+        SETTINGS_TIER_MODELS,
+        &cookie,
+        serde_json::json!({
+            "cheap": "claude-opus-4-8",
+            "default_tier": "cheap",
+            "efforts": {"cheap": "xhigh", "normal": "low"}
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let body = tier_models(&app, &cookie).await;
+    assert_eq!(body["cheap"], "claude-opus-4-8");
+    assert_eq!(body["default_tier"], "cheap");
+    assert_eq!(body["efforts"]["cheap"], "xhigh");
+    assert_eq!(body["efforts"]["normal"], "low");
+}
+
+#[tokio::test]
+async fn post_tier_models_validation_failure_persists_nothing() {
+    let (app, pool, cookie) = crate::common::test_app_authed().await;
+    // Valid model + default, but haiku can't take xhigh: whole request fails.
+    let resp = post_json(
+        app.clone(),
+        SETTINGS_TIER_MODELS,
+        &cookie,
+        serde_json::json!({
+            "normal": "claude-opus-4-8",
+            "default_tier": "powerful",
+            "efforts": {"normal": "max", "cheap": "xhigh"}
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let err = crate::common::body_json(resp).await;
+    assert_eq!(err["code"], "unsupported_effort", "{err}");
+    for key in [
+        saturn::db::TIER_KEY_NORMAL,
+        saturn::db::TIER_KEY_DEFAULT,
+        saturn::db::TIER_EFFORT_KEY_NORMAL,
+        saturn::db::TIER_EFFORT_KEY_CHEAP,
+    ] {
+        assert_eq!(saturn::db::get_setting(&pool, key).await.unwrap(), None);
+    }
+    let body = tier_models(&app, &cookie).await;
+    assert_eq!(body["normal"], "kimi-k2.6");
+    assert_eq!(body["default_tier"], "normal");
+}
+
+#[tokio::test]
+async fn post_tier_models_rejects_unsupported_and_invalid_efforts() {
+    let (app, _pool, cookie) = crate::common::test_app_authed().await;
+    for (body, code) in [
+        // kimi-k2.6 (normal) has no xhigh: no silent clamp.
+        (
+            serde_json::json!({"efforts": {"normal": "xhigh"}}),
+            "unsupported_effort",
+        ),
+        // Validated against the *resulting* model.
+        (
+            serde_json::json!({"powerful": "claude-haiku-4-5", "efforts": {"powerful": "max"}}),
+            "unsupported_effort",
+        ),
+        // null is only valid for a non-adjustable model.
+        (
+            serde_json::json!({"efforts": {"cheap": null}}),
+            "unsupported_effort",
+        ),
+        (
+            serde_json::json!({"efforts": {"cheap": "ultra"}}),
+            "invalid_reasoning_effort",
+        ),
+        (serde_json::json!({"default_tier": "spicy"}), "invalid_tier"),
+        (serde_json::json!({"efforts": {}}), "empty_body"),
+    ] {
+        let resp = post_json(app.clone(), SETTINGS_TIER_MODELS, &cookie, body.clone()).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{body}");
+        let err = crate::common::body_json(resp).await;
+        assert_eq!(err["code"], code, "{body}: {err}");
+    }
+}
+
+#[tokio::test]
+async fn post_tier_models_model_change_applies_middle_rule() {
+    let (app, _pool, cookie) = crate::common::test_app_authed().await;
+    let set = |body: serde_json::Value| post_json(app.clone(), SETTINGS_TIER_MODELS, &cookie, body);
+    assert_eq!(
+        set(serde_json::json!({"efforts": {"powerful": "max"}}))
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    // haiku has no max → middle level (medium).
+    assert_eq!(
+        set(serde_json::json!({"powerful": "claude-haiku-4-5"}))
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        tier_models(&app, &cookie).await["efforts"]["powerful"],
+        "medium"
+    );
+
+    // A supported stored effort survives the model change.
+    set(serde_json::json!({"efforts": {"cheap": "high"}})).await;
+    set(serde_json::json!({"cheap": "claude-opus-4-8"})).await;
+    assert_eq!(tier_models(&app, &cookie).await["efforts"]["cheap"], "high");
+}
+
+#[tokio::test]
+async fn post_tier_models_emits_effort_and_default_events() {
+    let (app, _pool, events_tx) = crate::common::test_app_with_events().await;
+    let mut rx = events_tx.subscribe();
+    let cookie = crate::common::make_test_cookie(&app, "sse-effort-tester")
+        .await
+        .unwrap();
+    let resp = post_json(
+        app,
+        SETTINGS_TIER_MODELS,
+        &cookie,
+        serde_json::json!({"default_tier": "powerful", "efforts": {"powerful": "max"}}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let mut tiers = Vec::new();
+    let mut default = None;
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            SystemEvent::SettingsTierModelsUpdated { tier, effort, .. } => {
+                tiers.push((tier, effort))
+            }
+            SystemEvent::SettingsDefaultTierUpdated { tier, .. } => default = Some(tier),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        tiers,
+        vec![("powerful".to_string(), Some("max".to_string()))]
+    );
+    assert_eq!(default.as_deref(), Some("powerful"));
+}
+
+#[tokio::test]
+async fn legacy_reasoning_effort_aliases_default_tier_effort() {
+    let (app, _pool, cookie) = crate::common::test_app_authed().await;
+    let resp = post_json(
+        app.clone(),
+        SETTINGS_EFFORT,
+        &cookie,
+        serde_json::json!({"value": "high"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let body = tier_models(&app, &cookie).await;
+    assert_eq!(body["efforts"]["normal"], "high");
+    assert_eq!(body["efforts"]["cheap"], "medium");
+    let got = crate::common::body_json(get_uri(app.clone(), SETTINGS_EFFORT, &cookie).await).await;
+    assert_eq!(got["value"], "high");
+
+    // Validated against the default tier's model (kimi-k2.6: no max).
+    let resp = post_json(
+        app.clone(),
+        SETTINGS_EFFORT,
+        &cookie,
+        serde_json::json!({"value": "max"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        crate::common::body_json(resp).await["code"],
+        "unsupported_effort"
+    );
+
+    // Follows the default tier.
+    post_json(
+        app.clone(),
+        SETTINGS_TIER_MODELS,
+        &cookie,
+        serde_json::json!({"default_tier": "powerful", "efforts": {"powerful": "xhigh"}}),
+    )
+    .await;
+    let got = crate::common::body_json(get_uri(app, SETTINGS_EFFORT, &cookie).await).await;
+    assert_eq!(got["value"], "xhigh");
+}
+
+#[tokio::test]
+async fn seed_tier_efforts_migrates_legacy_default_idempotently() {
+    let pool = crate::common::test_pool().await;
+    let config = saturn::config::Config::default();
+    saturn::db::set_setting(&pool, saturn::db::REASONING_EFFORT_KEY, "max")
+        .await
+        .unwrap();
+    let discovered = Vec::new();
+    let custom = Default::default();
+    let seed = || saturn::db::seed_tier_efforts(&pool, &config, &discovered, &custom);
+    seed().await.unwrap();
+    let get = |key| saturn::db::get_setting(&pool, key);
+    // opus supports max; haiku/kimi-k2.6 don't → middle rule.
+    assert_eq!(
+        get(saturn::db::TIER_EFFORT_KEY_POWERFUL)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("max")
+    );
+    assert_eq!(
+        get(saturn::db::TIER_EFFORT_KEY_CHEAP)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("medium")
+    );
+    assert_eq!(
+        get(saturn::db::TIER_EFFORT_KEY_NORMAL)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("medium")
+    );
+
+    // Rerun after the legacy value changes leaves seeded keys alone.
+    saturn::db::set_setting(&pool, saturn::db::REASONING_EFFORT_KEY, "low")
+        .await
+        .unwrap();
+    seed().await.unwrap();
+    assert_eq!(
+        get(saturn::db::TIER_EFFORT_KEY_POWERFUL)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("max")
+    );
+    let tiers = saturn::db::get_tier_settings(&pool, &config, &Vec::new(), &Default::default())
+        .await
+        .unwrap();
+    assert_eq!(tiers.efforts.powerful.as_deref(), Some("max"));
+    assert_eq!(tiers.reasoning_effort, "medium"); // default tier = normal
 }

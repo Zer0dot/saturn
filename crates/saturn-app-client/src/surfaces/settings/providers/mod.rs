@@ -1,5 +1,8 @@
+use super::split::{ListInspector, ListRow};
 use crate::ui::{ActionButton, ButtonTone};
 use dioxus::prelude::*;
+pub mod ladder;
+pub use ladder::{LadderData, LadderModel, LadderRow, TierLadder};
 
 #[derive(Clone, Default, PartialEq)]
 pub struct FormStatus {
@@ -40,12 +43,6 @@ pub fn Field(
 }
 
 #[derive(Clone, Default, PartialEq)]
-pub struct ModelChoice {
-    pub id: String,
-    pub label: String,
-    pub available: bool,
-}
-#[derive(Clone, Default, PartialEq)]
 pub struct ProviderRow {
     pub id: String,
     pub label: String,
@@ -84,12 +81,6 @@ pub struct CustomProviderDraft {
     pub protocol: String,
     pub key: String,
     pub discovered: Vec<(String, bool)>,
-    pub status: FormStatus,
-}
-#[derive(Clone, Default, PartialEq)]
-pub struct TierRow {
-    pub name: String,
-    pub model: String,
     pub status: FormStatus,
 }
 #[derive(Clone, Default, PartialEq)]
@@ -139,15 +130,10 @@ pub struct ModelsProvidersData {
     pub new_custom: CustomProviderDraft,
     pub codex: CodexView,
     pub claude: ClaudeView,
-    pub models: Vec<ModelChoice>,
-    pub tiers: Vec<TierRow>,
-    pub default_tier: String,
-    pub default_effort: String,
-    pub default_status: FormStatus,
-    pub effort_status: FormStatus,
-    pub prefill_status: FormStatus,
+    pub ladder: LadderData,
     pub contexts: Vec<ContextRow>,
-    pub can_prefill: bool,
+    /// Selected list row id (see [`provider_rows`]); empty/unknown → first.
+    pub selected: String,
 }
 #[derive(Clone, PartialEq)]
 pub enum ProviderIntent {
@@ -178,15 +164,110 @@ pub enum ProviderIntent {
     CodexComplete,
     CodexRefresh,
     CodexLogout,
-    Tier(String, String),
-    ResetTier(String),
+    SelectRow(String),
+    LadderModel(String, String),
+    LadderEffort(String, String),
+    LadderDefault(String),
+    ApplyLadder,
     Prefill,
-    DefaultTier(String),
-    Effort(String),
     ContextField(String, usize, String),
     SaveContext(String),
     ResetContext(String),
     Discard(String),
+}
+
+fn mark(label: &str) -> String {
+    label
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().collect())
+        .unwrap_or_default()
+}
+
+/// One list row per visible provider surface, in display order.
+pub fn provider_rows(data: &ModelsProvidersData) -> Vec<ListRow> {
+    let mut rows: Vec<ListRow> = data
+        .builtins
+        .iter()
+        .map(|row| ListRow {
+            id: row.id.clone(),
+            name: row.label.clone(),
+            status: if row.configured {
+                format!("Key set · {} models", row.model_count)
+            } else {
+                "Needs key".into()
+            },
+            mark: mark(&row.label),
+            checked: None,
+        })
+        .collect();
+    rows.extend(data.custom.iter().map(|row| ListRow {
+        id: format!("custom:{}", row.id),
+        name: row.label.clone(),
+        status: format!(
+            "Custom · {} models{}",
+            row.models.len(),
+            if row.configured { "" } else { " · keyless" }
+        ),
+        mark: mark(&row.label),
+        checked: None,
+    }));
+    if data.chosen == "custom" {
+        rows.push(ListRow {
+            id: "custom-new".into(),
+            name: "New custom provider".into(),
+            status: "Draft · not saved".into(),
+            mark: "+".into(),
+            checked: None,
+        });
+    }
+    let account = |connected: bool, expired: bool, models: usize| {
+        if expired {
+            "Sign-in expired".to_string()
+        } else if connected {
+            format!("Connected · {models} models")
+        } else {
+            "Not connected".into()
+        }
+    };
+    let codex = &data.codex;
+    if codex.available && (codex.connected || codex.pending_login || data.chosen == "codex") {
+        rows.push(ListRow {
+            id: "codex".into(),
+            name: "ChatGPT subscription".into(),
+            status: account(codex.connected, codex.needs_relogin, codex.models),
+            mark: "C".into(),
+            checked: None,
+        });
+    }
+    let claude = &data.claude;
+    if claude.available
+        && (claude.connected
+            || claude.needs_relogin
+            || claude.pending_login
+            || data.chosen == "claude")
+    {
+        rows.push(ListRow {
+            id: "claude".into(),
+            name: "Claude".into(),
+            status: account(claude.connected, claude.needs_relogin, claude.models),
+            mark: "C".into(),
+            checked: None,
+        });
+    }
+    let overrides = data.contexts.iter().filter(|row| row.has_override).count();
+    rows.push(ListRow {
+        id: "contexts".into(),
+        name: "Model context overrides".into(),
+        status: match overrides {
+            0 => "No overrides".into(),
+            1 => "1 override".into(),
+            n => format!("{n} overrides"),
+        },
+        mark: "⋯".into(),
+        checked: None,
+    });
+    rows
 }
 
 #[component]
@@ -194,220 +275,227 @@ pub fn ModelsProvidersView(
     data: ModelsProvidersData,
     on_intent: EventHandler<ProviderIntent>,
 ) -> Element {
+    let rows = provider_rows(&data);
+    let selected = rows
+        .iter()
+        .find(|row| row.id == data.selected)
+        .or(rows.first())
+        .map(|row| row.id.clone())
+        .unwrap_or_default();
+    let toolbar = rsx! {
+        input { id: "provider-search", class: "settings-input", r#type: "search", value: data.query.clone(),
+            placeholder: "Search providers & models…", aria_label: "Search providers and models", autocomplete: "off", spellcheck: "false",
+            oninput: move |event| on_intent.call(ProviderIntent::Query(event.value())) }
+        select { id: "provider-catalog", class: "settings-input provider-add", aria_label: "Add provider",
+            onchange: move |event| on_intent.call(ProviderIntent::Choose(event.value())),
+            option { value: "", selected: true, "+ Add provider" }
+            for (id, label) in data.catalog.clone() { option { value: id, "{label}" } }
+            option { value: "custom", "Custom compatible provider" }
+            if data.claude.available { option { value: "claude", "Claude" } }
+            if data.codex.available { option { value: "codex", "ChatGPT subscription (Codex)" } }
+        }
+    };
+    let inspector = inspector(&data, &selected, on_intent);
     rsx! {
         document::Stylesheet { href: asset!("/assets/ui-providers.css") }
         div { class: "providers-settings", "data-testid": "settings-providers",
             div { class: "provider-heading", h2 { "Models & providers" }
                 ActionButton { label: "Refresh providers", onclick: move |_| on_intent.call(ProviderIntent::Reload) }
             }
-            p { class: "settings-help", "Keys are write-only. Saved means configured, not verified. Provider changes apply to later model requests." }
             if let Some(error) = data.error.clone() { p { class: "ui-error", role: "alert", "{error}" } }
             if !data.loaded {
                 if data.error.is_none() { p { role: "status", "Loading providers and model settings…" } }
             }
             else {
-                Field { id: "provider-search", label: "Search providers and models", value: data.query,
-                    oninput: move |value| on_intent.call(ProviderIntent::Query(value)) }
-                div { class: "provider-catalog",
-                    label { r#for: "provider-catalog", "Add provider" }
-                    select { id: "provider-catalog", class: "settings-input", value: data.chosen,
-                        onchange: move |event| on_intent.call(ProviderIntent::Choose(event.value())),
-                        option { value: "", "Choose a provider…" }
-                        for (id, label) in data.catalog { option { value: id, "{label}" } }
-                        option { value: "custom", "Custom compatible provider" }
-                        if data.claude.available { option { value: "claude", "Claude" } }
-                        if data.codex.available { option { value: "codex", "ChatGPT subscription (Codex)" } }
+                TierLadder { data: data.ladder.clone(), on_intent }
+                ListInspector { id: "providers-split", label: "Providers", rows, selected: Some(selected.clone()),
+                    on_select: move |id| on_intent.call(ProviderIntent::SelectRow(id)),
+                    toolbar: Some(toolbar), inspector, empty: "No providers match this search".to_string() }
+            }
+        }
+    }
+}
+
+fn inspector(
+    data: &ModelsProvidersData,
+    selected: &str,
+    on_intent: EventHandler<ProviderIntent>,
+) -> Element {
+    if let Some(row) = data.builtins.iter().find(|row| row.id == selected).cloned() {
+        return rsx! {
+            section { class: "provider-card", key: "{row.id}", "data-provider": row.id.clone(),
+                h3 { "{row.label}" }
+                p { class: "settings-help", if row.configured { "Key configured · not connection-tested" } else { "No key configured" }
+                    " · {row.model_count} catalog models" }
+                p { class: "settings-help", "Keys are write-only. Saved means configured, not verified. Provider changes apply to later model requests." }
+                Field { id: format!("provider-key-{}", row.id), label: "New API key", value: row.key.clone(), secret: true,
+                    disabled: row.status.pending, oninput: { let id = row.id.clone(); move |value| on_intent.call(ProviderIntent::Key(id.clone(), value)) } }
+                div { class: "ui-actions",
+                    ActionButton { label: "Apply key", disabled: row.key.trim().is_empty(), busy: row.status.pending,
+                        onclick: { let id = row.id.clone(); move |_| on_intent.call(ProviderIntent::SaveKey(id.clone())) } }
+                    ActionButton { label: "Discard key draft", disabled: !row.status.dirty || row.status.pending,
+                        onclick: { let id = row.id.clone(); move |_| on_intent.call(ProviderIntent::Discard(format!("provider:{id}"))) } }
+                    if row.configured {
+                        if row.can_discover { ActionButton { label: "Refresh models", disabled: row.status.pending,
+                            onclick: { let id = row.id.clone(); move |_| on_intent.call(ProviderIntent::Discover(id.clone())) } } }
+                        ActionButton { label: "Remove stored key…", tone: ButtonTone::Danger, disabled: row.status.pending,
+                            onclick: { let id = row.id.clone(); move |_| on_intent.call(ProviderIntent::RemoveKey(id.clone())) } }
                     }
                 }
-                h3 { "Provider connections" }
-                for row in data.builtins {
-                    section { class: "provider-card", key: "{row.id}", "data-provider": row.id.clone(),
-                        h4 { "{row.label}" }
-                        p { class: "settings-help", if row.configured { "Key configured · not connection-tested" } else { "No key configured" }
-                            " · {row.model_count} catalog models" }
-                        Field { id: format!("provider-key-{}", row.id), label: "New API key", value: row.key.clone(), secret: true,
-                            disabled: row.status.pending, oninput: { let id = row.id.clone(); move |value| on_intent.call(ProviderIntent::Key(id.clone(), value)) } }
-                        div { class: "ui-actions",
-                            ActionButton { label: "Apply key", disabled: row.key.trim().is_empty(), busy: row.status.pending,
-                                onclick: { let id = row.id.clone(); move |_| on_intent.call(ProviderIntent::SaveKey(id.clone())) } }
-                            ActionButton { label: "Discard key draft", disabled: !row.status.dirty || row.status.pending,
-                                onclick: { let id = row.id.clone(); move |_| on_intent.call(ProviderIntent::Discard(format!("provider:{id}"))) } }
-                            if row.configured {
-                                if row.can_discover { ActionButton { label: "Refresh models", disabled: row.status.pending,
-                                    onclick: { let id = row.id.clone(); move |_| on_intent.call(ProviderIntent::Discover(id.clone())) } } }
-                                ActionButton { label: "Remove stored key…", tone: ButtonTone::Danger, disabled: row.status.pending,
-                                    onclick: { let id = row.id.clone(); move |_| on_intent.call(ProviderIntent::RemoveKey(id.clone())) } }
-                            }
-                        }
-                        details { summary { "View catalog models" }
-                            ul { class: "provider-model-list", for model in row.models { li { "{model}" } } }
-                        }
-                        FormFeedback { status: row.status.clone() }
-                    }
+                details { summary { "View catalog models" }
+                    ul { class: "provider-model-list", for model in row.models { li { "{model}" } } }
                 }
-                for row in data.custom {
-                    section { class: "provider-card", key: "{row.id}", "data-custom-provider": row.id.clone(),
-                        h4 { "{row.label}" }
-                        p { class: "settings-help", "{row.url} · {row.protocol} · " if row.configured { "Key configured" } else { "Keyless" } }
-                        Field { id: format!("custom-key-{}", row.id), label: "Replacement API key", value: row.key.clone(), secret: true,
-                            disabled: row.status.pending, oninput: { let id = row.id.clone(); move |value| on_intent.call(ProviderIntent::CustomKey(id.clone(), value)) } }
-                        div { class: "ui-actions",
-                            ActionButton { label: "Apply replacement key", busy: row.status.pending, disabled: row.key.trim().is_empty(),
-                                onclick: { let id = row.id.clone(); move |_| on_intent.call(ProviderIntent::SaveCustomKey(id.clone())) } }
-                            ActionButton { label: "Remove provider…", tone: ButtonTone::Danger, disabled: row.status.pending,
-                                onclick: { let id = row.id.clone(); move |_| on_intent.call(ProviderIntent::RemoveCustom(id.clone())) } }
-                        }
-                        FormFeedback { status: row.status.clone() }
-                        ul { class: "provider-model-list", for model in row.models {
-                            li { key: "{model.id}", span { "{model.label} · {model.model}" }
-                                ActionButton { label: "Remove model…", tone: ButtonTone::Danger, busy: model.status.pending,
-                                    onclick: { let id = model.id.clone(); move |_| on_intent.call(ProviderIntent::RemoveModel(id.clone())) } }
-                                FormFeedback { status: model.status.clone() }
-                            }
-                        } }
-                        Field { id: format!("custom-model-{}", row.id), label: "Model ID", value: row.model_id.clone(), disabled: row.model_status.pending,
-                            oninput: { let id = row.id.clone(); move |value| on_intent.call(ProviderIntent::ModelField(id.clone(), false, value)) } }
-                        Field { id: format!("custom-label-{}", row.id), label: "Display label (optional)", value: row.model_label, disabled: row.model_status.pending,
-                            oninput: { let id = row.id.clone(); move |value| on_intent.call(ProviderIntent::ModelField(id.clone(), true, value)) } }
-                        ActionButton { label: "Add model", disabled: row.model_id.trim().is_empty(), busy: row.model_status.pending,
-                            onclick: { let id = row.id.clone(); move |_| on_intent.call(ProviderIntent::AddModel(id.clone())) } }
-                        FormFeedback { status: row.model_status.clone() }
-                    }
+                FormFeedback { status: row.status.clone() }
+            }
+        };
+    }
+    if let Some(row) = selected
+        .strip_prefix("custom:")
+        .and_then(|id| data.custom.iter().find(|row| row.id == id))
+        .cloned()
+    {
+        return rsx! {
+            section { class: "provider-card", key: "{row.id}", "data-custom-provider": row.id.clone(),
+                h3 { "{row.label}" }
+                p { class: "settings-help", "{row.url} · {row.protocol} · " if row.configured { "Key configured" } else { "Keyless" } }
+                Field { id: format!("custom-key-{}", row.id), label: "Replacement API key", value: row.key.clone(), secret: true,
+                    disabled: row.status.pending, oninput: { let id = row.id.clone(); move |value| on_intent.call(ProviderIntent::CustomKey(id.clone(), value)) } }
+                div { class: "ui-actions",
+                    ActionButton { label: "Apply replacement key", busy: row.status.pending, disabled: row.key.trim().is_empty(),
+                        onclick: { let id = row.id.clone(); move |_| on_intent.call(ProviderIntent::SaveCustomKey(id.clone())) } }
+                    ActionButton { label: "Remove provider…", tone: ButtonTone::Danger, disabled: row.status.pending,
+                        onclick: { let id = row.id.clone(); move |_| on_intent.call(ProviderIntent::RemoveCustom(id.clone())) } }
                 }
-                if data.chosen == "custom" {
-                    section { class: "provider-card", h3 { "Add custom provider" }
-                        p { class: "settings-help", "Only public HTTPS endpoints are accepted here; private-host grants do not widen provider access. Saving does not test connectivity. Check connection requests the endpoint's model list; no inference is generated." }
-                        for (id, label, value, secret) in [
-                            ("name", "Display name", data.new_custom.name.clone(), false),
-                            ("url", "Base URL", data.new_custom.url.clone(), false),
-                            ("key", "API key (optional for keyless endpoints)", data.new_custom.key.clone(), true),
-                        ] {
-                            Field { id: format!("new-custom-{id}"), label, value, secret, disabled: data.new_custom.status.pending,
-                                oninput: move |value| on_intent.call(ProviderIntent::CustomField(id.into(), value)) }
-                        }
-                        label { class: "provider-field", "Protocol"
-                            select { class: "settings-input", value: data.new_custom.protocol, disabled: data.new_custom.status.pending,
-                                onchange: move |event| on_intent.call(ProviderIntent::CustomField("protocol".into(), event.value())),
-                                option { value: "openai", "OpenAI Chat Completions" }
-                                option { value: "openai_resp", "OpenAI Responses" }
-                                option { value: "anthropic", "Anthropic" }
-                                option { value: "gemini", "Gemini" }
-                            }
-                        }
-                        div { class: "ui-actions",
-                            ActionButton { label: "Check connection / discover models", busy: data.new_custom.status.pending,
-                                onclick: move |_| on_intent.call(ProviderIntent::TestCustom) }
-                            ActionButton { label: "Save custom provider", busy: data.new_custom.status.pending,
-                                disabled: data.new_custom.name.trim().is_empty() || data.new_custom.url.trim().is_empty(),
-                                onclick: move |_| on_intent.call(ProviderIntent::CreateCustom) }
-                            ActionButton { label: "Discard custom provider draft", disabled: data.new_custom.status.pending,
-                                onclick: move |_| on_intent.call(ProviderIntent::Discard("custom:new".into())) }
-                        }
-                        for (model, selected) in data.new_custom.discovered {
-                            label { class: "provider-discovered", input { r#type: "checkbox", checked: selected, disabled: data.new_custom.status.pending,
-                                onchange: { let model = model.clone(); move |event| on_intent.call(ProviderIntent::SelectDiscovered(model.clone(), event.checked())) } }
-                                "{model}"
-                            }
-                        }
-                        FormFeedback { status: data.new_custom.status.clone() }
+                FormFeedback { status: row.status.clone() }
+                ul { class: "provider-model-list", for model in row.models {
+                    li { key: "{model.id}", span { "{model.label} · {model.model}" }
+                        ActionButton { label: "Remove model…", tone: ButtonTone::Danger, busy: model.status.pending,
+                            onclick: { let id = model.id.clone(); move |_| on_intent.call(ProviderIntent::RemoveModel(id.clone())) } }
+                        FormFeedback { status: model.status.clone() }
                     }
+                } }
+                Field { id: format!("custom-model-{}", row.id), label: "Model ID", value: row.model_id.clone(), disabled: row.model_status.pending,
+                    oninput: { let id = row.id.clone(); move |value| on_intent.call(ProviderIntent::ModelField(id.clone(), false, value)) } }
+                Field { id: format!("custom-label-{}", row.id), label: "Display label (optional)", value: row.model_label, disabled: row.model_status.pending,
+                    oninput: { let id = row.id.clone(); move |value| on_intent.call(ProviderIntent::ModelField(id.clone(), true, value)) } }
+                ActionButton { label: "Add model", disabled: row.model_id.trim().is_empty(), busy: row.model_status.pending,
+                    onclick: { let id = row.id.clone(); move |_| on_intent.call(ProviderIntent::AddModel(id.clone())) } }
+                FormFeedback { status: row.model_status.clone() }
+            }
+        };
+    }
+    match selected {
+        "custom-new" => {
+            let draft = data.new_custom.clone();
+            rsx! {
+                section { class: "provider-card", h3 { "Add custom provider" }
+                    p { class: "settings-help", "Only public HTTPS endpoints are accepted here; private-host grants do not widen provider access. Saving does not test connectivity. Check connection requests the endpoint's model list; no inference is generated." }
+                    for (id, label, value, secret) in [
+                        ("name", "Display name", draft.name.clone(), false),
+                        ("url", "Base URL", draft.url.clone(), false),
+                        ("key", "API key (optional for keyless endpoints)", draft.key.clone(), true),
+                    ] {
+                        Field { id: format!("new-custom-{id}"), label, value, secret, disabled: draft.status.pending,
+                            oninput: move |value| on_intent.call(ProviderIntent::CustomField(id.into(), value)) }
+                    }
+                    label { class: "provider-field", "Protocol"
+                        select { class: "settings-input", value: draft.protocol.clone(), disabled: draft.status.pending,
+                            onchange: move |event| on_intent.call(ProviderIntent::CustomField("protocol".into(), event.value())),
+                            for (value, label) in [("openai", "OpenAI Chat Completions"), ("openai_resp", "OpenAI Responses"), ("anthropic", "Anthropic"), ("gemini", "Gemini")] {
+                                option { value, selected: draft.protocol == value, "{label}" }
+                            }
+                        }
+                    }
+                    div { class: "ui-actions",
+                        ActionButton { label: "Check connection / discover models", busy: draft.status.pending,
+                            onclick: move |_| on_intent.call(ProviderIntent::TestCustom) }
+                        ActionButton { label: "Save custom provider", busy: draft.status.pending,
+                            disabled: draft.name.trim().is_empty() || draft.url.trim().is_empty(),
+                            onclick: move |_| on_intent.call(ProviderIntent::CreateCustom) }
+                        ActionButton { label: "Discard custom provider draft", disabled: draft.status.pending,
+                            onclick: move |_| on_intent.call(ProviderIntent::Discard("custom:new".into())) }
+                    }
+                    for (model, selected) in draft.discovered.clone() {
+                        label { class: "provider-discovered", input { r#type: "checkbox", checked: selected, disabled: draft.status.pending,
+                            onchange: { let model = model.clone(); move |event| on_intent.call(ProviderIntent::SelectDiscovered(model.clone(), event.checked())) } }
+                            "{model}"
+                        }
+                    }
+                    FormFeedback { status: draft.status.clone() }
                 }
-                if data.codex.available && (data.codex.connected || data.codex.pending_login || data.chosen == "codex") {
-                    section { class: "provider-card", h3 { "ChatGPT subscription / Codex" }
-                        p { if data.codex.needs_relogin { "Sign-in expired; reconnect required." }
-                            else if data.codex.connected { "Connected · {data.codex.models} models" }
-                            else { "Not connected" } }
-                        if let Some(plan) = data.codex.plan { p { "Plan: {plan}" } }
-                        div { class: "ui-actions",
-                            ActionButton { label: "Start / reconnect sign-in", busy: data.codex.status.pending,
-                                onclick: move |_| on_intent.call(ProviderIntent::CodexStart) }
-                            if data.codex.connected {
-                                ActionButton { label: "Refresh Codex models", disabled: data.codex.status.pending,
-                                    onclick: move |_| on_intent.call(ProviderIntent::CodexRefresh) }
-                                ActionButton { label: "Disconnect ChatGPT…", tone: ButtonTone::Danger, disabled: data.codex.status.pending,
-                                    onclick: move |_| on_intent.call(ProviderIntent::CodexLogout) }
-                            }
+            }
+        }
+        "codex" => {
+            let codex = data.codex.clone();
+            rsx! {
+                section { class: "provider-card", h3 { "ChatGPT subscription / Codex" }
+                    p { if codex.needs_relogin { "Sign-in expired; reconnect required." }
+                        else if codex.connected { "Connected · {codex.models} models" }
+                        else { "Not connected" } }
+                    if let Some(plan) = codex.plan { p { "Plan: {plan}" } }
+                    div { class: "ui-actions",
+                        ActionButton { label: "Start / reconnect sign-in", busy: codex.status.pending,
+                            onclick: move |_| on_intent.call(ProviderIntent::CodexStart) }
+                        if codex.connected {
+                            ActionButton { label: "Refresh Codex models", disabled: codex.status.pending,
+                                onclick: move |_| on_intent.call(ProviderIntent::CodexRefresh) }
+                            ActionButton { label: "Disconnect ChatGPT…", tone: ButtonTone::Danger, disabled: codex.status.pending,
+                                onclick: move |_| on_intent.call(ProviderIntent::CodexLogout) }
                         }
-                        if let Some(url) = data.codex.authorize_url {
-                            a { class: "ui-button", href: url, target: "_blank", rel: "noopener noreferrer", "Continue sign-in at provider" }
-                            p { class: "settings-help", "Opening consent is not a completed sign-in. Return here and refresh status." }
-                        }
-                        if data.codex.pending_login {
-                            Field { id: "codex-redirect", label: "Complete redirect address", value: data.codex.redirect.clone(), secret: true,
-                                disabled: data.codex.status.pending, oninput: move |value| on_intent.call(ProviderIntent::CodexRedirect(value)) }
-                            ActionButton { label: "Complete sign-in", busy: data.codex.status.pending, disabled: data.codex.redirect.trim().is_empty(),
-                                onclick: move |_| on_intent.call(ProviderIntent::CodexComplete) }
-                        }
-                        FormFeedback { status: data.codex.status.clone() }
                     }
+                    if let Some(url) = codex.authorize_url {
+                        a { class: "ui-button", href: url, target: "_blank", rel: "noopener noreferrer", "Continue sign-in at provider" }
+                        p { class: "settings-help", "Opening consent is not a completed sign-in. Return here and refresh status." }
+                    }
+                    if codex.pending_login {
+                        Field { id: "codex-redirect", label: "Complete redirect address", value: codex.redirect.clone(), secret: true,
+                            disabled: codex.status.pending, oninput: move |value| on_intent.call(ProviderIntent::CodexRedirect(value)) }
+                        ActionButton { label: "Complete sign-in", busy: codex.status.pending, disabled: codex.redirect.trim().is_empty(),
+                            onclick: move |_| on_intent.call(ProviderIntent::CodexComplete) }
+                    }
+                    FormFeedback { status: codex.status.clone() }
                 }
-                if data.claude.available && (data.claude.connected || data.claude.needs_relogin || data.claude.pending_login || data.chosen == "claude") {
-                    section { class: "provider-card", h3 { "Claude" }
-                        p { if data.claude.needs_relogin { "Sign-in expired; reconnect required." }
-                            else if data.claude.connected { "Connected · {data.claude.models} models" }
-                            else { "Not connected" } }
-                        if let Some(plan) = data.claude.plan { p { "Plan: {plan}" } }
-                        div { class: "ui-actions",
-                            ActionButton { label: "Connect / reconnect Claude", busy: data.claude.status.pending,
-                                onclick: move |_| on_intent.call(ProviderIntent::ClaudeStart) }
-                            if data.claude.connected {
-                                ActionButton { label: "Refresh Claude models", disabled: data.claude.status.pending || data.claude.needs_relogin,
-                                    onclick: move |_| on_intent.call(ProviderIntent::ClaudeRefresh) }
-                                ActionButton { label: "Disconnect Claude…", tone: ButtonTone::Danger, disabled: data.claude.status.pending,
-                                    onclick: move |_| on_intent.call(ProviderIntent::ClaudeLogout) }
-                            }
+            }
+        }
+        "claude" => {
+            let claude = data.claude.clone();
+            rsx! {
+                section { class: "provider-card", h3 { "Claude" }
+                    p { if claude.needs_relogin { "Sign-in expired; reconnect required." }
+                        else if claude.connected { "Connected · {claude.models} models" }
+                        else { "Not connected" } }
+                    if let Some(plan) = claude.plan { p { "Plan: {plan}" } }
+                    div { class: "ui-actions",
+                        ActionButton { label: "Connect / reconnect Claude", busy: claude.status.pending,
+                            onclick: move |_| on_intent.call(ProviderIntent::ClaudeStart) }
+                        if claude.connected {
+                            ActionButton { label: "Refresh Claude models", disabled: claude.status.pending || claude.needs_relogin,
+                                onclick: move |_| on_intent.call(ProviderIntent::ClaudeRefresh) }
+                            ActionButton { label: "Disconnect Claude…", tone: ButtonTone::Danger, disabled: claude.status.pending,
+                                onclick: move |_| on_intent.call(ProviderIntent::ClaudeLogout) }
                         }
-                        if let Some(url) = data.claude.authorize_url {
-                            a { class: "ui-button", href: url, target: "_blank", rel: "noopener noreferrer", "Open Claude authorization" }
-                        }
-                        if data.claude.pending_login {
-                            p { class: "settings-help", "Copy the displayed code#state after authorization; do not paste a callback URL." }
-                            Field { id: "claude-code", label: "Authorization code#state", value: data.claude.code.clone(), secret: true,
-                                disabled: data.claude.status.pending, oninput: move |value| on_intent.call(ProviderIntent::ClaudeCode(value)) }
-                            ActionButton { label: "Complete Claude login", busy: data.claude.status.pending, disabled: data.claude.code.trim().is_empty(),
-                                onclick: move |_| on_intent.call(ProviderIntent::ClaudeComplete) }
-                        }
-                        FormFeedback { status: data.claude.status.clone() }
                     }
+                    if let Some(url) = claude.authorize_url {
+                        a { class: "ui-button", href: url, target: "_blank", rel: "noopener noreferrer", "Open Claude authorization" }
+                    }
+                    if claude.pending_login {
+                        p { class: "settings-help", "Copy the displayed code#state after authorization; do not paste a callback URL." }
+                        Field { id: "claude-code", label: "Authorization code#state", value: claude.code.clone(), secret: true,
+                            disabled: claude.status.pending, oninput: move |value| on_intent.call(ProviderIntent::ClaudeCode(value)) }
+                        ActionButton { label: "Complete Claude login", busy: claude.status.pending, disabled: claude.code.trim().is_empty(),
+                            onclick: move |_| on_intent.call(ProviderIntent::ClaudeComplete) }
+                    }
+                    FormFeedback { status: claude.status.clone() }
                 }
-                section { class: "provider-card", h3 { "Model tiers" }
-                    p { class: "settings-help", "Cheap, normal and powerful are the existing fixed tiers. Unavailable catalog entries cannot dispatch." }
-                    for tier in data.tiers {
-                        div { class: "provider-tier", key: "{tier.name}", label { "{tier.name}"
-                            select { class: "settings-input", value: tier.model.clone(), disabled: tier.status.pending,
-                                onchange: { let name = tier.name.clone(); move |event| on_intent.call(ProviderIntent::Tier(name.clone(), event.value())) },
-                                // `select.value` is applied before options mount on first render; `selected`
-                                // keeps a freshly loaded value from showing the first option instead.
-                                if !data.models.iter().any(|model| model.available && model.id == tier.model) { option { value: tier.model.clone(), selected: true, "{tier.model} (current / unavailable)" } }
-                                for model in data.models.iter().filter(|model| model.available) { option { value: model.id.clone(), selected: model.id == tier.model, "{model.label}" } }
-                            }
-                        }
-                        ActionButton { label: "Reset to compiled default", busy: tier.status.pending,
-                            onclick: { let name = tier.name.clone(); move |_| on_intent.call(ProviderIntent::ResetTier(name.clone())) } }
-                        FormFeedback { status: tier.status.clone() }
-                        }
-                    }
-                    ActionButton { label: "Auto-prefill from keys", disabled: !data.can_prefill, busy: data.prefill_status.pending,
-                        onclick: move |_| on_intent.call(ProviderIntent::Prefill) }
-                    FormFeedback { status: data.prefill_status.clone() }
-                    label { class: "provider-field", "Canvas default tier"
-                        select { id: "provider-default-tier", class: "settings-input", value: data.default_tier.clone(), disabled: data.default_status.pending,
-                            onchange: move |event| on_intent.call(ProviderIntent::DefaultTier(event.value())),
-                            for tier in ["cheap", "normal", "powerful"] { option { value: tier, selected: data.default_tier == tier, "{tier}" } }
-                        }
-                    }
-                    FormFeedback { status: data.default_status.clone() }
-                    label { class: "provider-field", "Canvas default reasoning effort"
-                        select { id: "provider-default-effort", class: "settings-input", value: data.default_effort.clone(), disabled: data.effort_status.pending,
-                            onchange: move |event| on_intent.call(ProviderIntent::Effort(event.value())),
-                            for effort in ["off", "low", "medium", "high", "xhigh", "max"] { option { value: effort, selected: data.default_effort == effort, "{effort}" } }
-                        }
-                    }
-                    FormFeedback { status: data.effort_status.clone() }
-                }
+            }
+        }
+        "contexts" => {
+            let contexts = data.contexts.clone();
+            rsx! {
                 section { class: "provider-card", h3 { "Model context overrides" }
                     p { class: "settings-help", "Blank fields inherit discovered/global values. Reset removes only this model's overrides, not history." }
-                    for row in data.contexts {
+                    if contexts.is_empty() { p { class: "settings-help", "No dispatchable models match." } }
+                    for row in contexts {
                         details { class: "provider-context", key: "{row.key}", summary { "{row.label}" }
                             p { class: "settings-help", "{row.key} · {row.defaults}" }
                             for (index, label, value) in [(0usize, "Context token limit", row.max_tokens.clone()), (1, "Compact threshold tokens", row.compact_threshold.clone()), (2, "Retained history %", row.retain_percent.clone())] {
@@ -428,6 +516,7 @@ pub fn ModelsProvidersView(
                 }
             }
         }
+        _ => rsx! { p { class: "settings-help", "Choose a provider." } },
     }
 }
 

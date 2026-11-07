@@ -37,9 +37,21 @@ pub struct ModelEntry {
     /// Max output tokens from provider discovery; same absence semantics.
     #[serde(default)]
     pub max_output_tokens: Option<u64>,
+    /// Supported reasoning-effort levels in canonical order; `[]` = not
+    /// adjustable. Older Saturn omits it (see [`ModelEntry::effort_levels`]).
+    #[serde(default)]
+    pub reasoning_efforts: Option<Vec<String>>,
 }
 
 impl ModelEntry {
+    /// Effort levels the model accepts; older servers (field absent) imply
+    /// `low, medium, high`.
+    #[cfg_attr(not(feature = "ui-production"), allow(dead_code))]
+    pub fn effort_levels(&self) -> Vec<String> {
+        self.reasoning_efforts
+            .clone()
+            .unwrap_or_else(|| ["low", "medium", "high"].map(String::from).to_vec())
+    }
     /// Picker label including an OpenAI model's effective relative endpoint.
     pub fn picker_label(&self) -> String {
         match model_transport_label(&self.genai_name) {
@@ -208,6 +220,7 @@ mod tests {
             supports_images: true,
             max_input_tokens: None,
             max_output_tokens: None,
+            reasoning_efforts: None,
         }
     }
 
@@ -223,6 +236,7 @@ mod tests {
             supports_images: true,
             max_input_tokens: None,
             max_output_tokens: None,
+            reasoning_efforts: None,
         }
     }
 

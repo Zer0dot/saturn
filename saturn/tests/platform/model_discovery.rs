@@ -74,6 +74,7 @@ fn discovered(id: &str, max_input: Option<usize>) -> DiscoveredModel {
         provider: ProviderName::Anthropic,
         max_input_tokens: max_input,
         max_output_tokens: Some(64_000),
+        supports_thinking: None,
     }
 }
 
@@ -690,6 +691,7 @@ async fn reordered_identical_set_is_not_a_change() {
             provider: ProviderName::Anthropic,
             max_input_tokens: Some(200_000),
             max_output_tokens: Some(64_000),
+            supports_thinking: None,
         },
         DiscoveredModel {
             id: "claude-nova-1".to_string(),
@@ -697,6 +699,7 @@ async fn reordered_identical_set_is_not_a_change() {
             provider: ProviderName::Anthropic,
             max_input_tokens: Some(500_000),
             max_output_tokens: Some(64_000),
+            supports_thinking: None,
         },
     ];
     saturn::db::set_discovered_models(&pool, &previous)
@@ -1476,6 +1479,7 @@ async fn empty_response_keeps_the_previous_slice_and_reports_failure() {
         provider: ProviderName::Gemini,
         max_input_tokens: Some(1_000_000),
         max_output_tokens: Some(64_000),
+        supports_thinking: None,
     };
     let store = Arc::new(std::sync::RwLock::new(vec![existing.clone()]));
     saturn::db::set_discovered_models(&pool, &vec![existing.clone()])
@@ -1851,6 +1855,7 @@ async fn openai_refresh_preserves_chat_pins_and_adds_responses_selection() {
             provider: ProviderName::OpenAI,
             max_input_tokens: None,
             max_output_tokens: None,
+            supports_thinking: None,
         });
     let cookie = crate::common::make_test_cookie(&app, "openai-pin-refresh")
         .await
@@ -1968,6 +1973,7 @@ async fn custom_responses_owner_suppresses_native_row_and_keeps_endpoint_and_aut
         provider: ProviderName::OpenAI,
         max_input_tokens: None,
         max_output_tokens: None,
+        supports_thinking: None,
     }];
     let cookie = crate::common::make_test_cookie(&app, "custom-responses-owner")
         .await
@@ -2070,6 +2076,7 @@ async fn disabled_managed_owner_suppresses_native_row_and_keeps_deny() {
         provider: ProviderName::OpenAI,
         max_input_tokens: None,
         max_output_tokens: None,
+        supports_thinking: None,
     }];
     let cookie = crate::common::make_test_cookie(&app, "managed-responses-owner")
         .await
@@ -2410,6 +2417,7 @@ async fn deepseek_failure_is_single_request_secret_safe_and_keeps_previous_catal
         provider: ProviderName::DeepSeek,
         max_input_tokens: None,
         max_output_tokens: None,
+        supports_thinking: None,
     }];
     saturn::db::set_discovered_models(&pool, &previous)
         .await
