@@ -42,8 +42,26 @@ struct State {
     pending: bool,
     error: Option<String>,
     notice: Option<String>,
+    notice_serial: u64,
 }
+const REWOUND_NOTICE: &str =
+    "Conversation rewound. Edit the composer and send when ready; nothing was rerun.";
+const REWOUND_NOTICE_MS: u32 = 5_000;
 impl State {
+    /// Shows `text`; transient notices return the serial to pass to `expire_notice`.
+    fn notify(&mut self, text: &str, transient: bool) -> Option<u64> {
+        self.notice_serial = self.notice_serial.wrapping_add(1);
+        self.notice = Some(text.to_owned());
+        transient.then_some(self.notice_serial)
+    }
+
+    /// Clears the notice only if no newer notice replaced it.
+    fn expire_notice(&mut self, serial: u64) {
+        if self.notice_serial == serial {
+            self.notice = None;
+        }
+    }
+
     fn release(&mut self, target: &Target, error: Option<&str>) {
         if self.revision == target.revision && self.target.as_ref() == Some(target) {
             self.pending = false;
@@ -296,6 +314,7 @@ pub(super) fn use_controls(history: History) -> Controls {
                     });
                 }
                 Ok(response) => {
+                    let mut expiry = None;
                     match target.action {
                         Action::Edit { text, .. } => {
                             let removed = history.actions.drafts.write().clear_chat(&target.agent);
@@ -311,7 +330,7 @@ pub(super) fn use_controls(history: History) -> Controls {
                                 .write()
                                 .set_chat_text(&target.agent, text);
                             history.actions.flow.write().waiting.remove(&target.agent);
-                            state.write().notice = Some("Conversation rewound. Edit the composer and send when ready; nothing was rerun.".into());
+                            expiry = state.write().notify(REWOUND_NOTICE, true);
                             super::focus_composer();
                         }
                         action @ (Action::Fork { .. } | Action::Continue { .. }) => {
@@ -347,12 +366,19 @@ pub(super) fn use_controls(history: History) -> Controls {
                             unreachable!("queued deletion uses its scoped remover")
                         }
                         Action::ClearQueue => {
-                            state.write().notice = Some(
-                                "Queue cleared. Already processing messages are unchanged.".into(),
-                            )
+                            state.write().notify(
+                                "Queue cleared. Already processing messages are unchanged.",
+                                false,
+                            );
                         }
                     }
                     state.write().target = None;
+                    if let Some(serial) = expiry {
+                        gloo_timers::future::TimeoutFuture::new(REWOUND_NOTICE_MS).await;
+                        if let Ok(mut state) = state.try_write() {
+                            state.expire_notice(serial);
+                        }
+                    }
                 }
             }
         });
@@ -539,6 +565,19 @@ mod tests {
         state.release(&target, Some("Old result"));
         assert!(state.pending);
         assert!(state.error.is_none());
+    }
+
+    #[test]
+    fn rewound_notice_expires_without_clearing_newer_or_persistent_notices() {
+        let mut state = State::default();
+        let serial = state.notify(REWOUND_NOTICE, true).unwrap();
+        state.expire_notice(serial);
+        assert!(state.notice.is_none());
+
+        let stale = state.notify(REWOUND_NOTICE, true).unwrap();
+        assert!(state.notify("Queue cleared.", false).is_none());
+        state.expire_notice(stale);
+        assert_eq!(state.notice.as_deref(), Some("Queue cleared."));
     }
 
     #[test]
