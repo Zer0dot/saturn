@@ -849,7 +849,14 @@ async fn compaction_commit_rechecks_revision_after_waiting_for_the_writer_lock()
             .await
         }
     });
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    // The commit has checked out its own connection (the writer holds the
+    // other) and must now be parked behind the writer's lock.
+    crate::common::wait_until(
+        "commit reaches the locked database",
+        crate::common::WAIT_DEADLINE,
+        || async { commit.is_finished() || crate::common::connections_in_use(&pool) >= 2 },
+    )
+    .await;
     assert!(
         !commit.is_finished(),
         "commit must wait behind the active writer"

@@ -1,10 +1,7 @@
-//! SSRF-guard coverage for the four paths that can fire agent-controlled
-//! outbound HTTP: `create_http_integration`/`update_http_integration` tools
-//! (source-level checks — exec is private, needs a full ToolContext to test
-//! behaviorally), `http_integration::exec` runtime (behavioral, below), and
-//! `POST /integrations/:id/test` (pre-existing guard, locked here). Also
-//! locks `Policy::none()` on the runtime client so a public→private redirect
-//! can't bypass it.
+//! SSRF-guard coverage for the paths that can fire agent-controlled outbound
+//! HTTP: the `create_http_integration`/`update_http_integration` tools, the
+//! `http_integration::exec` runtime, and `POST /integrations/:id/test`.
+//! Redirect non-following lives in `http_integration_redirect_policy.rs`.
 
 use crate::common::*;
 use saturn::tools::ToolResult;
@@ -234,73 +231,131 @@ async fn runtime_rejects_credential_substituted_to_private_host() {
     }
 }
 
-/// Source guard: `create_http_integration::exec` must call the SSRF validator.
-#[test]
-fn create_http_integration_invokes_ssrf_guard() {
-    let src = include_str!("../../src/tools/create_http_integration.rs");
-    assert!(
-        src.contains("validate_url_for_ssrf"),
-        "create_http_integration.rs no longer calls validate_url_for_ssrf — \
-         the SSRF gate at create time has been removed. Restore the call."
-    );
+const PUBLIC_URL: &str = "http://93.184.216.34/hook";
+
+fn create_args(url: &str, headers: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "name": "guarded",
+        "url": url,
+        "method": "POST",
+        "headers": headers,
+        "body_schema": { "type": "object" },
+        "auth_kind": "none",
+        "tool_name": "guarded_post",
+        "tool_description": "guarded"
+    })
 }
 
-/// Source guard: `update_http_integration::exec` must call the SSRF validator
-/// on URL update — closes the create-benign-then-edit-malicious attack.
-#[test]
-fn update_http_integration_invokes_ssrf_guard() {
-    let src = include_str!("../../src/tools/update_http_integration.rs");
-    assert!(
-        src.contains("validate_url_for_ssrf"),
-        "update_http_integration.rs no longer calls validate_url_for_ssrf — \
-         agent can now bypass the create-time gate by editing the URL post-create."
-    );
+async fn http_integration_count(pool: &sqlx::SqlitePool) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM integrations WHERE kind = 'http'")
+        .fetch_one(pool)
+        .await
+        .unwrap()
 }
 
-/// Source guard: the agent-tool create path must reject forbidden headers
-/// (Authorization/Cookie/Host/Proxy-*) before any DB write — REST is covered
-/// behaviorally in `tests/integrations.rs`; the tool path needs a ToolContext.
-#[test]
-fn create_http_integration_validates_header_names() {
-    let src = include_str!("../../src/tools/create_http_integration.rs");
-    assert!(
-        src.contains("ssrf_guard::validate_header_names(obj"),
-        "create_http_integration.rs no longer calls validate_header_names — \
-         agents can store Authorization/Cookie/Host headers in cleartext config."
-    );
+fn expect_error(result: ToolResult) -> String {
+    match result {
+        ToolResult::Error(e) => e,
+        ToolResult::Success(v) | ToolResult::SuccessWithBinary(v, _) => {
+            panic!("expected ToolResult::Error, got Success: {v}")
+        }
+    }
 }
 
-/// Source guard: same forbidden-header gate on update, closing the create-only loophole.
-#[test]
-fn update_http_integration_validates_header_names() {
-    let src = include_str!("../../src/tools/update_http_integration.rs");
-    assert!(
-        src.contains("ssrf_guard::validate_header_names(obj"),
-        "update_http_integration.rs no longer calls validate_header_names — \
-         agents can smuggle forbidden headers into stored config via update."
-    );
+async fn create_public_integration(pool: &sqlx::SqlitePool, agent_id: &str) -> String {
+    let result = exec_tool(
+        pool,
+        agent_id,
+        "create_http_integration",
+        create_args(PUBLIC_URL, serde_json::json!({})),
+    )
+    .await;
+    match result {
+        ToolResult::Success(v) => v["integration_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("integration_id missing: {v}"))
+            .to_string(),
+        ToolResult::Error(e) => panic!("public create failed: {e}"),
+        ToolResult::SuccessWithBinary(v, _) => panic!("unexpected binary: {v}"),
+    }
 }
 
-/// Source guard: `http_integration::exec` must use `Policy::none()` — the
-/// default follows up to 10 redirects, silently bypassing the SSRF check.
-#[test]
-fn http_integration_uses_no_redirect_policy() {
-    let src = include_str!("../../src/tools/http_integration.rs");
-    assert!(
-        src.contains("redirect::Policy::none()") || src.contains("Policy::none()"),
-        "http_integration.rs no longer uses Policy::none() — a 302 from a public URL \
-         to a private destination will silently bypass the SSRF gate."
+async fn stored_config(pool: &sqlx::SqlitePool, id: &str) -> serde_json::Value {
+    let int = saturn::db::get_integration(pool, id)
+        .await
+        .unwrap()
+        .unwrap();
+    int.config
+}
+
+#[tokio::test]
+async fn create_tool_rejects_private_url_before_any_write() {
+    let pool = test_pool().await;
+    let agent = create_test_agent(&pool, "creator", None).await;
+    for url in [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://127.0.0.1:3000/api/v1/agents",
+        "http://10.0.0.5/internal-admin",
+    ] {
+        let result = exec_tool(
+            &pool,
+            &agent.id,
+            "create_http_integration",
+            create_args(url, serde_json::json!({})),
+        )
+        .await;
+        let err = expect_error(result);
+        assert!(err.contains("URL rejected"), "{url}: {err}");
+    }
+    assert_eq!(http_integration_count(&pool).await, 0);
+}
+
+#[tokio::test]
+async fn create_tool_rejects_forbidden_headers_before_any_write() {
+    let pool = test_pool().await;
+    let agent = create_test_agent(&pool, "creator", None).await;
+    for header in ["Authorization", "cookie", "Host", "Proxy-Authorization"] {
+        let result = exec_tool(
+            &pool,
+            &agent.id,
+            "create_http_integration",
+            create_args(PUBLIC_URL, serde_json::json!({ header: "x" })),
+        )
+        .await;
+        expect_error(result);
+    }
+    assert_eq!(http_integration_count(&pool).await, 0);
+}
+
+/// Closes create-benign-then-edit-malicious: update re-runs both write gates.
+#[tokio::test]
+async fn update_tool_rejects_private_url_and_forbidden_headers() {
+    let pool = test_pool().await;
+    let agent = create_test_agent(&pool, "creator", None).await;
+    let id = create_public_integration(&pool, &agent.id).await;
+    let before = stored_config(&pool, &id).await;
+
+    let err = expect_error(
+        exec_tool(
+            &pool,
+            &agent.id,
+            "update_http_integration",
+            serde_json::json!({ "integration_id": id, "url": "http://169.254.169.254/" }),
+        )
+        .await,
     );
-    assert!(
-        src.contains("validate_url_resolving"),
-        "http_integration.rs no longer validates at runtime — pre-existing \
-         private-URL integrations (created before the create-time gate) would \
-         silently fire requests."
+    assert!(err.contains("URL rejected"), "{err}");
+    expect_error(
+        exec_tool(
+            &pool,
+            &agent.id,
+            "update_http_integration",
+            serde_json::json!({ "integration_id": id, "headers": { "Cookie": "session=x" } }),
+        )
+        .await,
     );
-    assert!(
-        src.contains("pin_resolution"),
-        "http_integration.rs no longer pins the connection to the addresses it \
-         validated — reqwest re-resolves, so a rebinding host could land the \
-         request on an address the guard never checked."
-    );
+
+    let after = stored_config(&pool, &id).await;
+    assert_eq!(after["url"], before["url"]);
+    assert_eq!(after["headers"], before["headers"]);
 }

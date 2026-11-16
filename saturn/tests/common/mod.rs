@@ -445,3 +445,110 @@ pub async fn make_test_cookie(app: &Router, display_name: &str) -> Result<String
         .unwrap();
     Ok(format!("{identity}; {operator}"))
 }
+
+/// Generous bound for `wait_until`/`wait_for`: only a failing test waits it out.
+pub const WAIT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Polls `probe` until it yields `Some`, panicking with `what` once `deadline`
+/// of wall-clock time passes. The deadline is wall-clock so a paused tokio
+/// clock cannot auto-advance past it while real IO is still in flight.
+pub async fn wait_for<T, F, Fut>(what: &str, deadline: std::time::Duration, mut probe: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Option<T>>,
+{
+    let give_up = std::time::Instant::now() + deadline;
+    loop {
+        if let Some(value) = probe().await {
+            return value;
+        }
+        assert!(
+            std::time::Instant::now() < give_up,
+            "condition not reached within {deadline:?}: {what}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// `wait_for` for a boolean condition.
+pub async fn wait_until<F, Fut>(what: &str, deadline: std::time::Duration, mut cond: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    wait_for(what, deadline, || {
+        let fut = cond();
+        async move { fut.await.then_some(()) }
+    })
+    .await
+}
+
+/// Advances a paused tokio clock (`#[tokio::test(start_paused = true)]`) and
+/// lets tasks woken by the jump run before returning.
+pub async fn advance_clock(by: std::time::Duration) {
+    tokio::time::advance(by).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Connections currently checked out of `pool` — a progress signal that a
+/// spawned task has reached the database (e.g. is queued behind a lock).
+pub fn connections_in_use(pool: &SqlitePool) -> u32 {
+    pool.size() - pool.num_idle() as u32
+}
+
+/// Runs one built-in tool through `execute_tool` as `agent_id`, with default
+/// config and no workspace — for tool-path behaviour without an executor.
+pub async fn exec_tool(
+    pool: &SqlitePool,
+    agent_id: &str,
+    name: &str,
+    args: serde_json::Value,
+) -> saturn::tools::ToolResult {
+    let (events, _) = broadcast::channel(32);
+    let config = test_config();
+    let tiers = config.resolve_tiers().unwrap();
+    let uploads = tempfile::tempdir().unwrap();
+    let sandbox = saturn::tools::sandbox::SandboxPolicy {
+        enabled: false,
+        allowed_roots: vec![],
+    };
+    let protected = saturn::tools::protected::ProtectedPaths::default();
+    let credential_key = CredentialKey::from_secret(TEST_CREDENTIAL_KEY);
+    let mcp = McpSupervisor::new(pool.clone(), saturn::mcp::McpSpawnConfig::default());
+    let watchers = saturn::watcher::WatcherRuntime::new();
+    let interrupts = empty_interrupt_map();
+    let parked = saturn::skills::sync_wait::new_parked();
+    let namespaces = std::collections::HashMap::new();
+    let ctx = saturn::tools::ToolContext {
+        pool,
+        agent_id,
+        config: &config.tools,
+        workspace: &config.workspace,
+        limits: &config.limits,
+        skills: &config.skills,
+        mcp_config: &config.mcp,
+        api: &config.api,
+        events: &events,
+        sandbox: &sandbox,
+        protected_paths: &protected,
+        uploads_dir: uploads.path().to_str().unwrap(),
+        injected_integrations: &[],
+        resolved_tiers: &tiers,
+        workspace_dir: None,
+        shared_dir: None,
+        github: None,
+        github_config: &config.github,
+        credential_key: &credential_key,
+        mcp: &mcp,
+        demos: Default::default(),
+        mcp_namespace_map: &namespaces,
+        ephemeral_parent_id: None,
+        is_skill_scout: false,
+        interrupt_map: &interrupts,
+        sync_parked: &parked,
+        watcher_runtime: &watchers,
+    };
+    saturn::tools::execute_tool(&ctx, name, &args).await
+}

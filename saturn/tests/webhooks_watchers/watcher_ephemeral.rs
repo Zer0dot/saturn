@@ -94,22 +94,17 @@ async fn tick_once(
 }
 
 /// Polls until `predicate` returns Some (the poll task runs detached).
-async fn wait_for<T, F, Fut>(mut predicate: F) -> T
+async fn wait_for<T, F, Fut>(predicate: F) -> T
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Option<T>>,
 {
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Some(v) = predicate().await {
-            return v;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "condition not reached within 10s"
-        );
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    crate::common::wait_for(
+        "watcher poll outcome",
+        crate::common::WAIT_DEADLINE,
+        predicate,
+    )
+    .await
 }
 
 async fn wait_for_fork(pool: &db::SqlitePool, target_id: &str) -> String {

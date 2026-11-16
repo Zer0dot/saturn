@@ -386,13 +386,12 @@ async fn idle_stop_during_reserved_blocked_claim_does_not_consume_future_work() 
     let claim = tokio::spawn(async move {
         saturn::dispatcher::claim_dispatch_turn(&claiming_pool, &map, &id).await
     });
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        while !state.interrupt_map.lock().unwrap().contains_key(&agent.id) {
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .unwrap();
+    crate::common::wait_until(
+        "claim reserves the turn slot",
+        crate::common::WAIT_DEADLINE,
+        || async { state.interrupt_map.lock().unwrap().contains_key(&agent.id) },
+    )
+    .await;
     let request = Request::builder()
         .method(Method::POST)
         .uri(format!("/api/v1/agents/{}/stop", agent.id))
@@ -402,7 +401,13 @@ async fn idle_stop_during_reserved_blocked_claim_does_not_consume_future_work() 
         .body(Body::empty())
         .unwrap();
     let stop = tokio::spawn(app.oneshot(request));
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    // Release the lock only once the stop holds a connection queued behind it.
+    crate::common::wait_until(
+        "stop reaches the locked database",
+        crate::common::WAIT_DEADLINE,
+        || async { stop.is_finished() || crate::common::connections_in_use(&pool) >= 2 },
+    )
+    .await;
     lock.commit().await.unwrap();
     let response = stop.await.unwrap().unwrap();
     assert_eq!(response.status(), StatusCode::OK);

@@ -319,30 +319,6 @@ async fn fork_inherits_target_integrations_for_outbound_work() {
     assert_eq!(inherited[0].kind, "http");
 }
 
-#[test]
-fn build_tool_artifacts_resolves_integrations_via_ephemeral_parent_id() {
-    // Source-grep lock catches a dropped ephemeral_parent_id branch pre-test-run.
-    let src = include_str!("../../src/executor/streaming.rs");
-    let fn_start = src
-        .find("async fn build_tool_artifacts(")
-        .expect("build_tool_artifacts must exist");
-    let window_end = (fn_start + 4096).min(src.len());
-    let window = &src[fn_start..window_end];
-    assert!(
-        window.contains("ephemeral_parent_id"),
-        "build_tool_artifacts must consult ephemeral_parent_id when resolving \
-         integrations — otherwise forks have empty tool surfaces and the \
-         schedule killer use case (daily report via attached bot APIs) breaks. \
-         Window inspected: {}",
-        window
-    );
-    assert!(
-        window.contains("get_integrations_for_agent"),
-        "build_tool_artifacts must still call get_integrations_for_agent — \
-         the fork inherits via lookup, not by copying agent_integrations rows."
-    );
-}
-
 #[tokio::test]
 async fn ephemeral_schedule_skips_terminated_targets() {
     let pool = crate::common::test_pool().await;

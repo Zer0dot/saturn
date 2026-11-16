@@ -212,7 +212,7 @@ async fn agent_stop_revokes_only_owned_registrations() {
 
 /// Real-browser local transport fixture only. Namespace/launch behavior has a separate isolated-host gate.
 #[tokio::test]
-#[ignore]
+#[ignore = "manual: needs a real browser driving the local transport fixture"]
 async fn browser_fixture() {
     let (port, _app_task) = fixture_app().await;
     let state = browser_state().await;

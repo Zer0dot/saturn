@@ -594,6 +594,70 @@ async fn urgent_ask_creates_urgent_callback_request_and_signals() {
     );
 }
 
+/// The priority signal must fire BEFORE the message is published (publishing
+/// first lets the dispatcher install the new turn's channel, which the late
+/// signal would abort). With the DB write-locked, `exec` must signal while
+/// its publication is still blocked.
+#[tokio::test]
+async fn priority_signal_fires_before_message_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(dir.path().join("order.db"))
+        .create_if_missing(true)
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+        .busy_timeout(std::time::Duration::from_secs(30));
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(2)
+        .connect_with(options)
+        .await
+        .unwrap();
+    db::run_migrations(&pool).await.unwrap();
+    let harness = Harness::new(&pool);
+    let sender = create_test_agent(&pool, "sender", None).await;
+    let receiver = create_test_agent(&pool, "receiver", None).await;
+
+    for args in [
+        json!({ "to_agent": "receiver", "payload": "p", "priority": true }),
+        json!({ "to_agent": "receiver", "payload": "p", "priority": true, "request_callback": true }),
+    ] {
+        let mut interrupt_rx = harness.install_channel(&receiver.id);
+        let mut lock = pool.acquire().await.unwrap();
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        let ctx = harness.ctx(&pool, &sender.id);
+        let send = execute_tool(&ctx, "send_message", &args);
+        let release = async {
+            crate::common::wait_until(
+                "signal while publication is blocked",
+                crate::common::WAIT_DEADLINE,
+                || async { interrupt_rx.has_changed().unwrap() },
+            )
+            .await;
+            sqlx::query("COMMIT").execute(&mut *lock).await.unwrap();
+        };
+        let (result, ()) = tokio::join!(send, release);
+        assert!(
+            matches!(result, ToolResult::Success(_)),
+            "send completes once unblocked: {args}"
+        );
+        assert_eq!(
+            *interrupt_rx.borrow_and_update(),
+            Some(InterruptCause::PriorityMessage)
+        );
+        drop(lock);
+        harness.interrupt_map.lock().unwrap().remove(&receiver.id);
+    }
+    assert_eq!(
+        db::get_agent_inbox(&pool, &receiver.id, true)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
 #[tokio::test]
 async fn agent_callback_answer_signals_asker_interrupt() {
     // Decision: answers always wake a mid-turn asker, matching the user-answer

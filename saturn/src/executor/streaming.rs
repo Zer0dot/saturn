@@ -49,7 +49,7 @@ impl ExecutorContext {
     /// namespaced MCP tools) and the namespaced → `(integration_id, name)`
     /// dispatch map `execute_tool` uses for `mcp_*` calls. Re-run mid-turn
     /// after integration-mutating tools so new integrations work same-turn.
-    async fn build_tool_artifacts(
+    pub(crate) async fn build_tool_artifacts(
         &self,
         agent: &Agent,
     ) -> (
@@ -1266,51 +1266,6 @@ mod tests {
             src.contains("mid_turn_compactions >= MAX_MID_TURN_COMPACTIONS"),
             "abort condition must remain `>=` — `>` would let one extra \
              compaction slip past the cap each turn"
-        );
-    }
-
-    /// Source-level regression guard: two integrations sharing a tool name
-    /// make the LLM client 400 "duplicated function name" every turn,
-    /// sticking the agent forever. `validate_http_integration_tool_name` is
-    /// the primary gate; this pins `build_tool_artifacts`'s HashSet-based
-    /// dedup as defense-in-depth against other paths (DB edits, races).
-    #[test]
-    fn build_tool_artifacts_dedupes_tool_names() {
-        let src = include_str!("streaming.rs");
-        let fn_start = src
-            .find("async fn build_tool_artifacts(")
-            .expect("build_tool_artifacts must exist");
-        let window_end = (fn_start + 4096).min(src.len());
-        let window = &src[fn_start..window_end];
-
-        // Dedup must use a set keyed on tool name and skip duplicates;
-        // exact identifier not pinned, but these pieces must be present.
-        assert!(
-            window.contains("seen_tool_names"),
-            "build_tool_artifacts must track tool names already seen so duplicate \
-             integrations don't poison the LLM call (cf. duplicate-tool-name 400 \
-             loop, 2026-05-04). Expected `seen_tool_names` HashSet missing."
-        );
-        assert!(
-            window.contains("HashSet"),
-            "build_tool_artifacts must use HashSet for the dedup tracker"
-        );
-        assert!(
-            window.contains(".insert("),
-            "build_tool_artifacts must use HashSet::insert's bool return to \
-             detect duplicates (false on collision)"
-        );
-        // Duplicate path must `continue` — otherwise it's added despite being flagged.
-        assert!(
-            window.contains("continue;"),
-            "build_tool_artifacts must skip duplicates with `continue;` after \
-             the warn log; otherwise the dedup is decorative"
-        );
-        // Must log too, so operators can diagnose without grepping every turn.
-        assert!(
-            window.contains("warn!"),
-            "build_tool_artifacts must `warn!` on duplicates so operators can \
-             see which integration was dropped and clean up the colliding pair"
         );
     }
 }

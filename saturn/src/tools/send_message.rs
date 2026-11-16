@@ -482,44 +482,6 @@ mod tests {
         }
     }
 
-    /// Source-level check mirroring `post_message_impl`'s: the race isn't
-    /// behaviorally exercisable (idle → no-op; executing → receives either
-    /// way), but `interrupt::signal` MUST precede `db::create_message` in
-    /// `exec` — creating first lets the dispatcher install the turn's channel
-    /// before the signal fires, aborting the turn dispatched for the message.
-    #[test]
-    fn priority_signal_precedes_message_create() {
-        let src = include_str!("send_message.rs");
-        let body = src
-            .split("pub async fn exec")
-            .nth(1)
-            .and_then(|s| s.split("\nasync fn ").next())
-            .expect("exec present in source");
-        // Uniqueness keeps first-match anchoring honest: a second signal or
-        // create call site in exec must consciously update this test.
-        assert_eq!(
-            body.matches("interrupt::signal(").count(),
-            1,
-            "exec must contain exactly one interrupt::signal call site"
-        );
-        assert_eq!(
-            body.matches("db::create_callback_request_message(").count(),
-            1,
-            "exec must contain exactly one atomic callback-request call site"
-        );
-        let signal_at = body
-            .find("interrupt::signal(")
-            .expect("exec must signal the priority interrupt");
-        let create_at = body
-            .find("let created = if")
-            .expect("exec must create the message");
-        assert!(
-            signal_at < create_at,
-            "interrupt::signal must precede message publication in exec \
-             (signal@{signal_at} vs create@{create_at})"
-        );
-    }
-
     /// A fork answering its OWN ask by tool would resolve it twice — the
     /// executor delivers its turn output too. The refusal states the rule.
     #[test]

@@ -269,34 +269,68 @@ mod tests {
         assert_eq!((t2.as_str(), u2.as_str()), ("standard", "normal"));
     }
 
-    /// 018's ALTER+backfill must be one transaction: the runner wraps files
-    /// in none, SQLite auto-commits the ALTER, and a crash before the UPDATE
-    /// would wedge every re-run on a duplicate-column ALTER.
-    #[test]
-    fn message_urgency_migration_is_transaction_wrapped() {
-        let sql = include_str!("../../migrations/018_message_urgency.sql");
-        let begin = sql.find("BEGIN;").expect("018 must open a transaction");
-        let alter = sql.find("ALTER TABLE").expect("018 alters messages");
-        let backfill = sql.rfind("UPDATE messages").expect("018 backfills");
-        let commit = sql.find("COMMIT;").expect("018 must commit");
+    /// Runs `sql` against a fresh file DB prepared by `setup` (which injects a
+    /// mid-migration failure), simulates a crash by dropping the connection,
+    /// and returns the columns `table` has after reopening.
+    async fn columns_after_crashed_migration(setup: &str, sql: &str, table: &str) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = SqliteConnectOptions::new()
+            .filename(dir.path().join("crash.db"))
+            .create_if_missing(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts.clone())
+            .await
+            .unwrap();
+        sqlx::raw_sql(setup).execute(&pool).await.unwrap();
         assert!(
-            begin < alter && alter < commit && backfill < commit,
-            "ALTER+backfill must sit inside BEGIN/COMMIT"
+            sqlx::raw_sql(sql).execute(&pool).await.is_err(),
+            "the injected failure must abort the migration"
         );
+        pool.close().await;
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .unwrap();
+        sqlx::query_scalar(&format!("SELECT name FROM pragma_table_info('{table}')"))
+            .fetch_all(&pool)
+            .await
+            .unwrap()
     }
 
-    /// 019's three ALTERs must be one transaction: a crash between them would
-    /// wedge every re-run on a duplicate-column ALTER.
-    #[test]
-    fn agent_avatars_migration_is_transaction_wrapped() {
-        let sql = include_str!("../../migrations/019_agent_avatars.sql");
-        let begin = sql.find("BEGIN;").expect("019 must open a transaction");
-        let first_alter = sql.find("ALTER TABLE").expect("019 alters agents");
-        let last_alter = sql.rfind("ALTER TABLE").unwrap();
-        let commit = sql.find("COMMIT;").expect("019 must commit");
-        assert!(
-            begin < first_alter && last_alter < commit,
-            "every ALTER must sit inside BEGIN/COMMIT"
+    /// 018's ALTER+backfill must be atomic: the runner wraps files in no
+    /// transaction, so a crash before the backfill finishes must leave no
+    /// `urgency` column behind (else re-runs wedge on a duplicate ALTER).
+    #[tokio::test]
+    async fn message_urgency_migration_crash_leaves_no_partial_schema() {
+        let columns = columns_after_crashed_migration(
+            "CREATE TABLE messages (id TEXT PRIMARY KEY, msg_type TEXT NOT NULL);
+             INSERT INTO messages VALUES ('m1', 'priority');
+             CREATE TRIGGER fail_backfill BEFORE UPDATE ON messages
+             BEGIN SELECT RAISE(ABORT, 'crash during backfill'); END;",
+            include_str!("../../migrations/018_message_urgency.sql"),
+            "messages",
+        )
+        .await;
+        assert_eq!(columns, ["id", "msg_type"], "the ALTER must roll back");
+    }
+
+    /// 019's three ALTERs must be atomic: a failure on the last must roll
+    /// back the earlier two so a re-run doesn't hit a duplicate column.
+    #[tokio::test]
+    async fn agent_avatars_migration_crash_leaves_no_partial_schema() {
+        let columns = columns_after_crashed_migration(
+            // The pre-existing last column makes the final ALTER fail.
+            "CREATE TABLE agents (id TEXT PRIMARY KEY, avatar_transform TEXT);",
+            include_str!("../../migrations/019_agent_avatars.sql"),
+            "agents",
+        )
+        .await;
+        assert_eq!(
+            columns,
+            ["id", "avatar_transform"],
+            "the earlier ALTERs must roll back"
         );
     }
 

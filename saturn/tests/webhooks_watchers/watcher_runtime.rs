@@ -13,21 +13,18 @@ use saturn::watcher::WatcherRuntime;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
-/// Wait a bounded time for the watcher's spawned task to drain. Tests
-/// poll a predicate; failing tests time out at 5s.
-pub(super) async fn wait_for_async<F, Fut>(mut predicate: F)
+/// Wait a bounded time for the watcher's spawned task to drain.
+pub(super) async fn wait_for_async<F, Fut>(predicate: F)
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while std::time::Instant::now() < deadline {
-        if predicate().await {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    panic!("async watcher predicate never became true within 5s");
+    crate::common::wait_until(
+        "async watcher predicate",
+        crate::common::WAIT_DEADLINE,
+        predicate,
+    )
+    .await
 }
 
 pub(super) fn disabled_sandbox() -> Arc<SandboxPolicy> {
@@ -413,27 +410,28 @@ async fn continuous_mode_reissues_across_ticks() {
     })
     .await;
 
-    // Tight-loop floor may hold the in_flight slot ≤100ms after completion;
-    // wait it out before re-ticking.
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-
-    // Must re-spawn: in_flight cleared, next_fire_at already due from the
-    // prior advance.
-    assert_eq!(
-        runtime
-            .tick(
-                &pool,
-                &events_tx,
-                &config,
-                &sandbox,
-                &crate::common::test_credential_key(),
-                &crate::common::empty_interrupt_map()
-            )
-            .await
-            .expect("tick 2"),
-        1,
-        "continuous-mode watcher must re-spawn on the second tick"
-    );
+    // Must re-spawn once the tight-loop floor releases the in_flight slot
+    // (next_fire_at is already due from the prior advance). A tick while the
+    // slot is held spawns nothing, so retrying it is side-effect free.
+    crate::common::wait_until(
+        "continuous-mode watcher must re-spawn on a later tick",
+        crate::common::WAIT_DEADLINE,
+        || async {
+            runtime
+                .tick(
+                    &pool,
+                    &events_tx,
+                    &config,
+                    &sandbox,
+                    &crate::common::test_credential_key(),
+                    &crate::common::empty_interrupt_map(),
+                )
+                .await
+                .expect("tick 2")
+                == 1
+        },
+    )
+    .await;
 
     let agent_id = agent.id.clone();
     let pool_clone = pool.clone();
@@ -1749,24 +1747,33 @@ async fn ring_buffer_appends_oldest_dropped_at_cap() {
     let (events_tx, _events_rx) = broadcast::channel(64);
 
     for i in 1..=6 {
-        // Re-arm so list_due_watchers picks it up again.
-        sqlx::query("UPDATE integrations SET next_fire_at = ? WHERE id = ?")
-            .bind(now)
-            .bind(&watcher_id)
-            .execute(&pool)
-            .await
-            .unwrap();
-        runtime
-            .tick(
-                &pool,
-                &events_tx,
-                &watcher_test_config(),
-                &disabled_sandbox(),
-                &crate::common::test_credential_key(),
-                &crate::common::empty_interrupt_map(),
-            )
-            .await
-            .expect("tick");
+        // Re-arm and tick until the previous poll's task has drained its
+        // in_flight slot; a tick while it is held spawns nothing.
+        crate::common::wait_until(
+            "watcher poll spawns",
+            crate::common::WAIT_DEADLINE,
+            || async {
+                sqlx::query("UPDATE integrations SET next_fire_at = ? WHERE id = ?")
+                    .bind(now)
+                    .bind(&watcher_id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                runtime
+                    .tick(
+                        &pool,
+                        &events_tx,
+                        &watcher_test_config(),
+                        &disabled_sandbox(),
+                        &crate::common::test_credential_key(),
+                        &crate::common::empty_interrupt_map(),
+                    )
+                    .await
+                    .expect("tick")
+                    == 1
+            },
+        )
+        .await;
         // consecutive_errors increments once per poll even after last_errors
         // saturates at the cap; waiting on last_errors.len() would race poll 6's write.
         let pool_clone = pool.clone();
@@ -1780,8 +1787,6 @@ async fn ring_buffer_appends_oldest_dropped_at_cap() {
             }
         })
         .await;
-        // Brief pause lets the spawned task drain before the next tick's in_flight check.
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 
     let post = fetch_config(&pool, &watcher_id).await;

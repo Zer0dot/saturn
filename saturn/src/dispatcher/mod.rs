@@ -1537,4 +1537,106 @@ mod tests {
         let out = canonicalize_uploads_dir(tmp.path().to_str().expect("utf-8 path"));
         assert_eq!(out, expected);
     }
+
+    async fn attach_http_tool(pool: &SqlitePool, agent_id: &str, name: &str, tool: &str) {
+        let config = serde_json::json!({
+            "url": "https://example.test/send",
+            "method": "POST",
+            "headers": {},
+            "body_schema": {"type": "object"},
+            "auth_kind": "none",
+            "credential_status": "none",
+            "tool_name": tool,
+            "tool_description": "send",
+        })
+        .to_string();
+        let integration = crate::db::create_integration(
+            pool,
+            "http",
+            "http",
+            name,
+            &config,
+            true,
+            "self_only",
+            "agent",
+            agent_id,
+        )
+        .await
+        .unwrap();
+        crate::db::create_agent_integration(pool, agent_id, &integration.id)
+            .await
+            .unwrap();
+    }
+
+    async fn turn_tool_names(pool: SqlitePool, agent: &Agent) -> Vec<String> {
+        let config = Arc::new(Config::default());
+        let tiers = crate::db::get_tier_settings(&pool, &config, &Vec::new(), &Default::default())
+            .await
+            .expect("tiers");
+        let model_context = Arc::new(std::sync::RwLock::new(
+            crate::config::ModelContextOverrides::new(),
+        ));
+        let deps = test_turn_deps(pool, config, model_context);
+        let sandbox = Arc::new(SandboxPolicy {
+            enabled: false,
+            allowed_roots: vec![],
+        });
+        let ctx = build_turn_context(&deps, agent, tiers, sandbox, None, None);
+        let (tools, _, _, _) = ctx.build_tool_artifacts(agent).await;
+        tools.iter().map(|t| t.name.to_string()).collect()
+    }
+
+    /// Forks own no `agent_integrations` rows; without the parent lookup a
+    /// scheduled fork would run with an empty integration tool surface.
+    #[tokio::test]
+    async fn ephemeral_fork_turn_offers_parent_integration_tools() {
+        let pool = memory_pool().await;
+        let parent =
+            crate::db::create_agent(&pool, "parent", None, None, None, None, None, None, false)
+                .await
+                .unwrap();
+        attach_http_tool(&pool, &parent.id, "telegram", "telegram_send_message").await;
+        let fork = crate::db::create_ephemeral_agent(
+            &pool,
+            &parent.title,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &parent.id,
+            Some(0),
+        )
+        .await
+        .unwrap();
+
+        let names = turn_tool_names(pool, &fork).await;
+        assert!(
+            names.iter().any(|n| n == "telegram_send_message"),
+            "{names:?}"
+        );
+    }
+
+    /// Duplicate tool names 400 the whole LLM call; the second is dropped.
+    #[tokio::test]
+    async fn turn_tool_catalog_drops_duplicate_integration_tool_names() {
+        let pool = memory_pool().await;
+        let agent =
+            crate::db::create_agent(&pool, "dup", None, None, None, None, None, None, false)
+                .await
+                .unwrap();
+        attach_http_tool(&pool, &agent.id, "first", "post_thing").await;
+        attach_http_tool(&pool, &agent.id, "second", "post_thing").await;
+        attach_http_tool(&pool, &agent.id, "shadow", "send_message").await;
+
+        let names = turn_tool_names(pool, &agent).await;
+        for tool in ["post_thing", "send_message"] {
+            assert_eq!(
+                names.iter().filter(|n| *n == tool).count(),
+                1,
+                "{tool}: {names:?}"
+            );
+        }
+    }
 }

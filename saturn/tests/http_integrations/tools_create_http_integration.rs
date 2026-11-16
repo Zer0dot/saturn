@@ -395,19 +395,76 @@ async fn http_integration_with_bot_credential_sends_bot_prefix() {
     }
 }
 
-/// `auth_kind` schema enum and validator allowlist must both list "bot" —
-/// keeps the LLM-visible schema and the runtime validator in sync.
-#[test]
-fn create_http_integration_schema_lists_bot_auth_kind() {
-    let src = include_str!("../../src/tools/create_http_integration.rs");
+/// "bot" must be both advertised in the LLM-visible schema and accepted by
+/// the validator, or agents cannot author Discord-style integrations.
+#[tokio::test]
+async fn create_http_integration_offers_and_accepts_bot_auth_kind() {
+    let defs = saturn::tools::get_tool_definitions();
+    let def = defs
+        .iter()
+        .find(|t| t.name.as_str() == "create_http_integration")
+        .expect("create_http_integration registered");
+    let schema = def.schema.clone().expect("create_http_integration schema");
+    let kinds = schema["properties"]["auth_kind"]["enum"]
+        .as_array()
+        .unwrap_or_else(|| panic!("auth_kind enum missing: {schema}"));
+    assert!(kinds.contains(&serde_json::json!("bot")), "{kinds:?}");
+
+    let pool = crate::common::test_pool().await;
+    let agent = crate::common::create_test_agent(&pool, "creator", None).await;
+    let mut accepted = Vec::new();
+    for kind in kinds {
+        let result = crate::common::exec_tool(
+            &pool,
+            &agent.id,
+            "create_http_integration",
+            serde_json::json!({
+                "name": format!("int-{}", kind.as_str().unwrap()),
+                "url": "http://93.184.216.34/api",
+                "method": "POST",
+                "headers": {},
+                "body_schema": { "type": "object" },
+                "auth_kind": kind,
+                "tool_name": format!("post_{}", kind.as_str().unwrap()),
+                "tool_description": "post"
+            }),
+        )
+        .await;
+        if let saturn::tools::ToolResult::Error(e) = result {
+            panic!("advertised auth_kind {kind} rejected: {e}");
+        }
+        accepted.push(kind.clone());
+    }
+    assert_eq!(&accepted, kinds);
+
+    let result = crate::common::exec_tool(
+        &pool,
+        &agent.id,
+        "create_http_integration",
+        serde_json::json!({
+            "name": "int-unknown",
+            "url": "http://93.184.216.34/api",
+            "method": "POST",
+            "headers": {},
+            "body_schema": { "type": "object" },
+            "auth_kind": "oauth_magic",
+            "tool_name": "post_unknown",
+            "tool_description": "post"
+        }),
+    )
+    .await;
     assert!(
-        src.contains(r#""enum": ["none", "bearer", "bot", "api_key", "basic"]"#),
-        "create_http_integration's auth_kind enum no longer lists \"bot\" — \
-         agents cannot author Discord-style integrations."
+        matches!(result, saturn::tools::ToolResult::Error(_)),
+        "an unadvertised auth_kind must be rejected"
     );
-    assert!(
-        src.contains(r#""none" | "bearer" | "bot" | "api_key" | "basic""#),
-        "create_http_integration's validator allowlist no longer accepts \"bot\"."
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM integrations WHERE kind = 'http'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        count as usize,
+        kinds.len(),
+        "the rejected kind must not be stored"
     );
 }
 
