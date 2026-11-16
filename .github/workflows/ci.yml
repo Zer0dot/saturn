@@ -92,6 +92,50 @@ jobs:
           PACKAGES: ${{ needs.plan.outputs.packages }}
         run: python3 scripts/check.py workspace '${{ matrix.config }}' --packages "$PACKAGES"
 
+  client-release:
+    name: client release wasm build
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.packages), 'saturn-app-client')
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Record the exact tested head
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          echo "TESTED_HEAD=$EXPECTED_HEAD"
+      - name: Free disposable runner build space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: client-release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install pinned Dioxus CLI
+        run: |
+          mkdir -p "$RUNNER_TEMP/ui-dx"
+          curl --fail --location --silent --show-error --retry 2 \
+            https://github.com/DioxusLabs/dioxus/releases/download/v0.7.9/dx-x86_64-unknown-linux-gnu.tar.gz \
+            -o "$RUNNER_TEMP/ui-dx/dx-x86_64-unknown-linux-gnu.tar.gz"
+          echo '3b132551b480bc96f938f9f0d37936ee1190f994977539dcc347eaf38540d005  dx-x86_64-unknown-linux-gnu.tar.gz' \
+            | (cd "$RUNNER_TEMP/ui-dx" && sha256sum --check)
+          tar -xzf "$RUNNER_TEMP/ui-dx/dx-x86_64-unknown-linux-gnu.tar.gz" -C "$RUNNER_TEMP/ui-dx"
+          DX=$(find "$RUNNER_TEMP/ui-dx" -type f -name dx -print -quit)
+          test -n "$DX"
+          echo "$(dirname "$DX")" >> "$GITHUB_PATH"
+      # Release-only macro expansion differs from debug/clippy (e.g. RSX keys).
+      - name: Build the production client in release
+        working-directory: crates/saturn-app-client
+        run: dx build --release --platform web --no-default-features --features web,ui-production
+
   # Keep auth configurations and the long platform/cap cases off one serial lane.
   runtime:
     name: runtime (${{ matrix.auth }}, ${{ matrix.mode }})
