@@ -1,5 +1,4 @@
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use saturn::skills::{self, models::Frontmatter, models::SaturnSidecar, storage};
 use tempfile::TempDir;

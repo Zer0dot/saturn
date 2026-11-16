@@ -39,7 +39,7 @@ fn header_is_stripped(name: &str) -> bool {
 
 /// Format the inbound POST as a System inbox message body. Headers sort
 /// alphabetically for deterministic output (prompt caching, snapshot tests).
-fn render_payload(
+pub(crate) fn render_payload(
     integration_id: &str,
     context_prefix: Option<&str>,
     headers: &HeaderMap,

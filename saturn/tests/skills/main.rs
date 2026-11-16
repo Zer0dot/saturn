@@ -3,6 +3,7 @@ mod common;
 
 mod attachments;
 mod scout_eval_export;
+mod skill_mutation_atomicity;
 mod skill_scout;
 mod skills_api;
 mod skills_authoring;

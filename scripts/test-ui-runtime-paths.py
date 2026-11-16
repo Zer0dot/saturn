@@ -6,6 +6,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 BROWSER_WORKFLOWS = ('ui-runtime-browser.yml', 'demo-browser.yml')
+# Advisory nightly: scheduled + manual, never on PR/push.
+SCHEDULED_BROWSER_WORKFLOWS = {'nightly.yml': {'schedule', 'workflow_dispatch'}}
 
 
 def events(source):
@@ -47,8 +49,9 @@ class ManualBrowserTests(unittest.TestCase):
             source = workflow.read_text()
             if launches.search(source):
                 found.add(workflow.name)
-                self.assertEqual(events(source), {'workflow_dispatch'}, workflow.name)
-        self.assertEqual(found, set(BROWSER_WORKFLOWS))
+                allowed = SCHEDULED_BROWSER_WORKFLOWS.get(workflow.name, {'workflow_dispatch'})
+                self.assertEqual(events(source), allowed, workflow.name)
+        self.assertEqual(found, set(BROWSER_WORKFLOWS) | set(SCHEDULED_BROWSER_WORKFLOWS))
 
 
 if __name__ == '__main__':

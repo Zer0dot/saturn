@@ -25,7 +25,7 @@ mod tier_heal;
 pub use tier_heal::heal_broken_tiers;
 mod uploads;
 mod web_search;
-mod webhooks;
+pub(crate) mod webhooks;
 mod workstreams;
 
 use crate::config::ResolvedTiers;

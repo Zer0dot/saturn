@@ -9,6 +9,8 @@ mod auth_hardening;
 #[cfg(feature = "hosted")]
 mod auto_create_user;
 mod callbacks_api;
+mod credential_answer_receipts;
+mod custom_provider_races;
 mod custom_providers;
 mod events;
 mod github_auth;

@@ -13,6 +13,8 @@ default = ["hosted"]
 # Signed `__Host-saturn_session` + sessions table + tenant binding/edge proof.
 # Off = open auth for the selfhost image: plain `saturn_user` id cookie.
 hosted = []
+# Exposes `saturn::fuzz_api` for the out-of-workspace `fuzz/` crate only.
+fuzzing = []
 
 [dependencies]
 # Async runtime

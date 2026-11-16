@@ -6,7 +6,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 fn credential_url(listener: &TcpListener) -> String {
-    // This binary contains only loopback-backed synthetic HTTP fixtures.
+    // Loopback fixtures; this binary already runs with the SSRF test bypass.
     unsafe { std::env::set_var("SATURN_TEST_ALLOW_LOOPBACK_SSRF", "1") };
     format!(
         "http://user:password-sentinel@{}/path-sentinel?token=query-sentinel",

@@ -24,7 +24,7 @@ mod delete_schedule;
 mod delete_skill;
 mod delete_watcher;
 mod detach_skill;
-mod dispatch;
+pub(crate) mod dispatch;
 mod edit_file;
 mod get_timezone;
 pub mod http_integration;

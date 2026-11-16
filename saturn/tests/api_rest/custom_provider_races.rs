@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use axum::http::{Method, StatusCode};
 use common::{body_json, get_req, json_req, make_test_cookie, test_credential_key};

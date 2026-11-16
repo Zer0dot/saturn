@@ -1,0 +1,214 @@
+# Nightly deep checks: fuzzing, scoped mutation testing, and production-UI
+# browser smokes. Advisory only — never a PR/push trigger or required gate.
+name: Nightly
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  gate:
+    name: skip if main is unchanged since the last green run
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" = workflow_dispatch ]; then
+            echo run=true >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          head=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          last=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/nightly.yml/runs?status=success&branch=main&per_page=1" \
+            --jq '.workflow_runs[0].head_sha // ""')
+          echo "main=$head last_green=$last"
+          if [ "$head" = "$last" ]; then echo run=false; else echo run=true; fi >> "$GITHUB_OUTPUT"
+
+  fuzz:
+    name: fuzz ${{ matrix.target }}
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      issues: write
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [ssrf_url, path_guard, webhook_payload, tool_args]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: saturn/fuzz -> target
+      - name: Fuzz for 5 minutes
+        working-directory: saturn
+        run: cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=300 -rss_limit_mb=4096
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: saturn/fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore
+          retention-days: 30
+      - name: Open or update the fuzz-crash issue
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TITLE: "Nightly: fuzz crash in ${{ matrix.target }}"
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          body="Fuzz target \`${{ matrix.target }}\` failed on \`$GITHUB_SHA\` ($RUN_URL). Reproducer: \`fuzz-crash-${{ matrix.target }}\` artifact; run \`cargo +nightly fuzz run ${{ matrix.target }} <file>\` from \`saturn/\`."
+          number=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "\"$TITLE\" in:title" \
+            --json number,title --jq "map(select(.title == \"$TITLE\"))[0].number // empty")
+          if [ -n "$number" ]; then
+            gh issue comment "$number" -R "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$TITLE" --body "$body"
+          fi
+
+  mutants:
+    name: scoped mutation testing
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    continue-on-error: true
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Free disposable runner build space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: saturn -> target
+          save-if: false
+      - name: Mutate security- and delivery-critical modules
+        working-directory: saturn
+        run: |
+          timeout 270m cargo mutants -j 2 \
+            --file 'src/dispatcher/**' \
+            --file src/tools/ssrf_guard.rs \
+            --file src/credentials.rs \
+            --file src/watcher/outcome.rs \
+            --minimum-test-timeout 120 \
+            --output "$RUNNER_TEMP"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mutants-report
+          path: ${{ runner.temp }}/mutants.out
+          if-no-files-found: ignore
+          retention-days: 30
+      - name: Open or update the surviving-mutants issue
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TITLE: "Nightly: surviving mutants"
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          missed="$RUNNER_TEMP/mutants.out/missed.txt"
+          [ -s "$missed" ] || { echo "no surviving mutants"; exit 0; }
+          {
+            echo "Surviving mutants on \`$GITHUB_SHA\` ($RUN_URL). Full report: \`mutants-report\` artifact."
+            echo
+            echo '```'
+            head -c 60000 "$missed"
+            echo '```'
+          } > "$RUNNER_TEMP/body.md"
+          number=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "\"$TITLE\" in:title" \
+            --json number,title --jq "map(select(.title == \"$TITLE\"))[0].number // empty")
+          if [ -n "$number" ]; then
+            gh issue edit "$number" -R "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/body.md"
+          else
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$TITLE" --body-file "$RUNNER_TEMP/body.md"
+          fi
+
+  browser:
+    name: production UI browser smokes
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Free disposable runner build space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+          save-if: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install pinned client and browser tools
+        run: |
+          mkdir -p "$RUNNER_TEMP/ui-dx"
+          curl --fail --location --silent --show-error --retry 2 \
+            https://github.com/DioxusLabs/dioxus/releases/download/v0.7.9/dx-x86_64-unknown-linux-gnu.tar.gz \
+            -o "$RUNNER_TEMP/ui-dx/dx-x86_64-unknown-linux-gnu.tar.gz"
+          echo '3b132551b480bc96f938f9f0d37936ee1190f994977539dcc347eaf38540d005  dx-x86_64-unknown-linux-gnu.tar.gz' \
+            | (cd "$RUNNER_TEMP/ui-dx" && sha256sum --check)
+          tar -xzf "$RUNNER_TEMP/ui-dx/dx-x86_64-unknown-linux-gnu.tar.gz" -C "$RUNNER_TEMP/ui-dx"
+          DX=$(find "$RUNNER_TEMP/ui-dx" -type f -name dx -print -quit)
+          test -n "$DX"
+          echo "$(dirname "$DX")" >> "$GITHUB_PATH"
+          npm install --prefix "$RUNNER_TEMP/ui-browser" --no-audit --no-fund playwright@1.64.0
+          "$RUNNER_TEMP/ui-browser/node_modules/.bin/playwright" install --with-deps chromium
+      - name: Build the open-auth production client
+        working-directory: crates/saturn-app-client
+        run: dx build --release --platform web --no-default-features --features web,ui-production
+      - name: Run smokes against the deterministic test transport
+        env:
+          NODE_PATH: ${{ runner.temp }}/ui-browser/node_modules
+          SITE: target/dx/saturn-app-client/release/web/public
+        run: |
+          status=0
+          for smoke in smoke conversation-smoke configuration-smoke; do
+            python3 scripts/serve-ui-production-test.py --directory "$SITE" --port 8140 &
+            server=$!
+            timeout 30 bash -c 'until curl -sf http://127.0.0.1:8140/ >/dev/null; do sleep 0.5; done'
+            echo "::group::ui-production-$smoke"
+            UI_PRODUCTION_URL=http://127.0.0.1:8140/ timeout 600 node "scripts/ui-production-$smoke.cjs" || status=1
+            echo "::endgroup::"
+            kill "$server"; wait "$server" || true
+          done
+          exit "$status"

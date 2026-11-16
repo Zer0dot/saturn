@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use saturn::db::{self, AgentStatus, CallbackStatus, MessageSender, MessageType, Urgency};
 

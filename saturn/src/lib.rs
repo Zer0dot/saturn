@@ -13,6 +13,9 @@ pub mod env_scrub;
 pub mod events;
 pub mod executor;
 pub mod fork_guidance;
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzz_api;
 pub mod github_app;
 pub mod github_reconcile;
 pub mod history_projection;
