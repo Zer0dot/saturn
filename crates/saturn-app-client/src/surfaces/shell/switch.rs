@@ -29,6 +29,7 @@ pub struct AgentSwitch {
     target: Signal<Option<String>>,
     hole: Signal<Option<GlassHole>>,
     refract: bool,
+    covered: CopyValue<bool>,
     wake: Coroutine<()>,
 }
 
@@ -48,6 +49,16 @@ impl AgentSwitch {
     }
     pub fn refract(&self) -> bool {
         self.refract
+    }
+
+    /// Run `f` so a selection it admits starts at full cover (only the reveal
+    /// runs). For picks whose layout jumps in the same frame.
+    pub fn covered<R>(&self, f: impl FnOnce() -> R) -> R {
+        let mut covered = self.covered;
+        covered.set(true);
+        let result = f();
+        covered.set(false);
+        result
     }
 
     /// Admit an already-guarded selection. Returns true when the switch owns it
@@ -73,9 +84,14 @@ impl AgentSwitch {
         dom::release_focus(&shell);
         let hole = current.and_then(|current| dom::map_hole(&shell, current, &id));
         let mut motion = self.motion;
-        motion
-            .write()
-            .begin(dom::now(), (id.clone(), user_selection));
+        let selection = (id.clone(), user_selection);
+        if *self.covered.peek() {
+            motion.write().begin_covered(dom::now(), selection);
+            let mut level = self.level;
+            level.set(1.);
+        } else {
+            motion.write().begin(dom::now(), selection);
+        }
         let mut target = self.target;
         target.set(Some(id));
         let mut glass_hole = self.hole;
@@ -126,6 +142,7 @@ pub fn use_agent_switch(shell_id: &str, on_swap: Callback<SwitchSelection>) -> A
         target,
         hole,
         refract,
+        covered: use_hook(|| CopyValue::new(false)),
         wake,
     };
     dom::use_input_shield(switch);

@@ -349,10 +349,11 @@
 .saturn-ui .ui-switch-glass[data-hole=true] { -webkit-mask: linear-gradient(#000 0 0), var(--ui-switch-hole); -webkit-mask-composite: source-out; mask: linear-gradient(#000 0 0), var(--ui-switch-hole); mask-composite: subtract; }
 .saturn-ui .ui-switch-sheen { position: absolute; inset: 0; opacity: var(--ui-switch-level,0); background: radial-gradient(140% 70% at 50% 0%, rgba(255,255,255,.07), rgba(255,255,255,.02) 45%, transparent 70%); }
 .saturn-ui .ui-switch-filters { position: absolute; }
-@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-    .saturn-ui .ui-switch-glass { background: rgba(10,11,12,calc(.92 * var(--ui-switch-level,0))); box-shadow: none; }
+/* No backdrop-filter at all: opaque veil at full cover. Nested, not `not (a or -webkit-a)`: lightningcss folds that to the unprefixed test, which would veil prefixed-only Safari ≤17. */
+@supports not (backdrop-filter: blur(1px)) { @supports not (-webkit-backdrop-filter: blur(1px)) {
+    .saturn-ui .ui-switch-glass { background: rgba(10,11,12,var(--ui-switch-level,0)); box-shadow: none; }
     .saturn-ui .ui-switch-sheen { display: none; }
-}
+} }
 @media (prefers-reduced-motion:reduce) { .saturn-ui .ui-switch-glass { display: none; } }
 .saturn-ui .ui-shell-reduced .ui-switch-glass { display: none; }
 

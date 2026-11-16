@@ -88,12 +88,19 @@ pub fn ShellFrame(
     let mut instant_close = use_signal(|| false);
     let on_intent = use_callback(move |intent: ShellIntent| {
         if compact && !sidebar.collapsed && intent.closes_compact_navigation() {
-            instant_close.set(intent.closes_compact_navigation_instantly());
+            let pick = intent.closes_compact_navigation_instantly();
+            instant_close.set(pick);
             on_intent.call(ShellIntent::SidebarChanged(SidebarState {
                 collapsed: true,
                 dragging: false,
                 ..sidebar
             }));
+            // The content jumps left with the rail this frame, so the glass
+            // starts fully covered and only reveals.
+            if let (true, Some(switch)) = (pick, switch) {
+                switch.covered(|| on_intent.call(intent));
+                return;
+            }
         } else if matches!(
             intent,
             ShellIntent::ToggleSidebar | ShellIntent::SidebarChanged(_)

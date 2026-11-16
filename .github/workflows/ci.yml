@@ -135,6 +135,12 @@ jobs:
       - name: Build the production client in release
         working-directory: crates/saturn-app-client
         run: dx build --release --platform web --no-default-features --features web,ui-production
+      - name: Built CSS keeps the prefixed backdrop-filter fallback test
+        run: |
+          css=$(find target/dx -path '*release/web/public/*' -name 'ui-shell*.css' | head -1)
+          test -n "$css" || { echo "built ui-shell css not found"; exit 1; }
+          grep -q '@supports not ((*-webkit-backdrop-filter:blur(1px)))*' "$css" \
+            || { echo "$css lost the -webkit- fallback condition"; exit 1; }
 
   # Keep auth configurations and the long platform/cap cases off one serial lane.
   runtime:

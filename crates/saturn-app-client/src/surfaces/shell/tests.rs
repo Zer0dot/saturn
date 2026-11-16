@@ -605,3 +605,18 @@ fn agent_pick_closes_compact_overlay_without_a_width_transition() {
     });
     assert!(html.contains("data-nav-close=\"animated\""));
 }
+
+#[test]
+fn switch_fallback_veil_is_opaque_at_full_cover_and_keeps_the_prefixed_test() {
+    let css = include_str!("../../../assets/ui-shell.css");
+    let start = css
+        .find("@supports not (backdrop-filter: blur(1px)) { @supports not (-webkit-backdrop-filter: blur(1px)) {")
+        .expect("nested fallback: prefixed-only browsers keep the glass");
+    let block = &css[start..start + css[start..].find("} }").expect("fallback end")];
+    assert!(
+        block.contains(".ui-switch-glass { background: rgba(10,11,12,var(--ui-switch-level,0));"),
+        "veil alpha = level, opaque at cover: {block}"
+    );
+    // lightningcss folds `not ((a) or (-webkit-a))` to `not (a)`; never use it.
+    assert!(!css.contains("or (-webkit-backdrop-filter"));
+}
