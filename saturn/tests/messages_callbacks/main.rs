@@ -10,6 +10,7 @@ mod callback_publication;
 mod credential_lifecycle;
 mod github_repo_grant_callback;
 mod message_batching;
+mod model;
 mod private_host_grant_callback;
 mod send_message_fulfill_reopen;
 mod send_message_priority;

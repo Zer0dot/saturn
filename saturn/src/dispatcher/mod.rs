@@ -299,7 +299,7 @@ pub fn available_dispatch_slots(max_concurrent: usize, executing: usize, parked:
 /// (a human is waiting; a saturated cap must not read as a dead send); the
 /// rest fill `available_slots` in ready order (urgent-first from the query).
 /// Over-cap dispatches self-heal: slot math saturates to zero on later ticks.
-fn select_dispatch_batch<T>(
+pub fn select_dispatch_batch<T>(
     ready: Vec<T>,
     available_slots: usize,
     user_priority: impl Fn(&T) -> bool,

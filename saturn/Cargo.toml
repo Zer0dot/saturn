@@ -132,6 +132,7 @@ anyhow = "1"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 wiremock = "0.6"
+proptest = "1"
 
 # Dev-image profile: unoptimized crate, O1 deps so the runtime stays usable.
 # Inherits dev, so debug-assertions and overflow checks are ON — unlike the
