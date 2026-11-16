@@ -24,8 +24,9 @@ pub(crate) fn scrub_entries_in_block(block: &mut [u8], prefixes: &[&str]) -> usi
             .position(|&b| b == b'=')
             .map(|p| cursor + p)
             .unwrap_or(entry_end);
-        let key = std::str::from_utf8(&block[cursor..key_end]).unwrap_or("");
-        if prefixes.iter().any(|p| key.starts_with(p)) {
+        // Byte-wise: a non-UTF-8 key must not dodge the scrub.
+        let key = &block[cursor..key_end];
+        if prefixes.iter().any(|p| key.starts_with(p.as_bytes())) {
             for b in &mut block[cursor..entry_end] {
                 *b = 0;
             }
@@ -175,6 +176,83 @@ mod tests {
         // Key + '=' + value all zeroed, separator NUL preserved.
         for &b in &block[..block.len() - 1] {
             assert_eq!(b, 0, "scrubbed entry should be all-zero bytes");
+        }
+    }
+
+    mod props {
+        use super::*;
+        use proptest::prelude::*;
+
+        const PREFIXES: &[&str] = &["SATURN_", "ANTHROPIC_", "S"];
+
+        /// Keys skewed toward prefix hits and near-misses; bytes may be
+        /// non-UTF-8 but never NUL (the entry separator).
+        fn key() -> impl Strategy<Value = Vec<u8>> {
+            let tail = proptest::collection::vec(1u8..=255, 0..6);
+            let head = prop_oneof![
+                Just(b"SATURN_".to_vec()),
+                Just(b"ANTHROPIC_".to_vec()),
+                Just(b"SATURN".to_vec()),
+                Just(b"saturn_".to_vec()),
+                Just(b"MY_SATURN_".to_vec()),
+                Just(Vec::new()),
+            ];
+            (head, tail).prop_map(|(mut h, t)| {
+                h.extend(t);
+                h
+            })
+        }
+
+        fn entry() -> impl Strategy<Value = (Vec<u8>, Option<Vec<u8>>)> {
+            (
+                key(),
+                proptest::option::of(proptest::collection::vec(1u8..=255, 0..8)),
+            )
+        }
+
+        proptest! {
+            /// Oracle: an entry's key is its bytes before the first `=`; it is
+            /// scrubbed iff that key starts with a prefix. Scrubbed entries
+            /// become all-zero; everything else is byte-identical.
+            #[test]
+            fn scrub_zeroes_exactly_the_prefixed_entries(
+                entries in proptest::collection::vec(entry(), 0..8),
+                prefix_mask in 0u8..8,
+                terminated in any::<bool>(),
+            ) {
+                let prefixes: Vec<&str> = PREFIXES
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| prefix_mask & (1 << i) != 0)
+                    .map(|(_, p)| *p)
+                    .collect();
+                let mut block = Vec::new();
+                let mut expected = Vec::new();
+                let mut hits = 0;
+                for (i, (k, v)) in entries.iter().enumerate() {
+                    let mut raw = k.clone();
+                    if let Some(v) = v {
+                        raw.push(b'=');
+                        raw.extend(v);
+                    }
+                    let key_end = raw.iter().position(|&b| b == b'=').unwrap_or(raw.len());
+                    let hit = prefixes.iter().any(|p| raw[..key_end].starts_with(p.as_bytes()));
+                    hits += usize::from(hit);
+                    expected.extend(if hit { vec![0; raw.len()] } else { raw.clone() });
+                    block.extend(raw);
+                    if terminated || i + 1 < entries.len() {
+                        block.push(0);
+                        expected.push(0);
+                    }
+                }
+                let scrubbed = scrub_entries_in_block(&mut block, &prefixes);
+                prop_assert_eq!(&block, &expected);
+                prop_assert_eq!(scrubbed, hits);
+                // Zeroed entries are empty keys: a rescrub finds nothing new.
+                let snapshot = block.clone();
+                prop_assert_eq!(scrub_entries_in_block(&mut block, &prefixes), 0);
+                prop_assert_eq!(block, snapshot);
+            }
         }
     }
 

@@ -2,6 +2,9 @@ pub mod models;
 pub mod ops;
 mod watcher_priority_upgrade;
 
+#[cfg(test)]
+mod migration_ladder;
+
 use crate::config::DatabaseConfig;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use std::time::Duration;
