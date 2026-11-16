@@ -81,8 +81,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             }
             ToolResult::Success(json!({
                 "id": id,
-                "viewer_path": format!("/api/v1/demos/{id}/view"),
-                "markdown": format!("[Open isolated app preview](/api/v1/demos/{id}/view)"),
+                "viewer_path": format!("{}/demos/{id}/view", ctx.api.api_base()),
+                "markdown": format!("[Open isolated app preview]({}/demos/{id}/view)", ctx.api.api_base()),
                 "limitations": "Private human-authenticated preview only; no public sharing toggle. App-relative HTTP/SSE/WS only; no cookies/storage/SW/navigation. Shared agent network domain, not strong per-agent listener isolation."
             }))
         }

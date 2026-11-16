@@ -60,12 +60,12 @@ pub(super) fn exchange_error(error: AskExchangeError) -> Response {
     }
 }
 
-fn accepted(round: CreatedAskRound) -> Response {
+fn accepted(api_base: &str, round: CreatedAskRound) -> Response {
     (
         StatusCode::ACCEPTED,
         [(
             axum::http::header::LOCATION,
-            format!("/api/v1/callbacks/{}", round.callback.id),
+            format!("{api_base}/callbacks/{}", round.callback.id),
         )],
         Json(serde_json::json!({
             "fork_id": round.fork.id, "callback_id": round.callback.id,
@@ -127,7 +127,7 @@ pub(super) async fn ask_agent_as_user(
                 &body.question,
                 &body.options,
             );
-            accepted(round)
+            accepted(&state.config.api.api_base(), round)
         }
         Err(error) => exchange_error(error),
     }
@@ -198,7 +198,7 @@ pub(super) async fn follow_up(
                 &body.ask.question,
                 &body.ask.options,
             );
-            accepted(round)
+            accepted(&state.config.api.api_base(), round)
         }
         Err(error) => exchange_error(error),
     }

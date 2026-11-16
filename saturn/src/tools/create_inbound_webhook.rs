@@ -75,7 +75,10 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     let mut token_bytes = [0u8; TOKEN_BYTES];
     rand::thread_rng().fill_bytes(&mut token_bytes);
     let token = hex::encode(token_bytes);
-    let url_path = format!("/webhooks/{}", token);
+    // Stored unprefixed so rows survive a `path_prefix` change; the public
+    // path (prefix applied) is what callers see.
+    let stored_path = format!("/webhooks/{}", token);
+    let url_path = format!("{}{}", ctx.api.path_prefix, stored_path);
     let absolute_url = format!("{}{}", base, url_path);
 
     // Path-only storage lets external_base_url rebrand without recreating webhooks;
@@ -83,7 +86,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     let config = json!({
         "kind": "webhook",
         "context_prefix": context_prefix,
-        "url": url_path,
+        "url": stored_path,
         "last_received_at": null,
     });
     let config_str = match serde_json::to_string(&config) {

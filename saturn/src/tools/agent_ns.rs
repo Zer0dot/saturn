@@ -499,7 +499,10 @@ pub fn try_from_bash_config(cfg: &crate::config::BashConfig) -> Result<Option<Ag
         cfg.namespace_root.as_deref(),
     ) {
         (Some(pid_file), Some(root)) => {
-            let home = cfg.user.as_deref().and_then(user_home);
+            let home = match cfg.home.as_deref() {
+                Some(home) => Some(PathBuf::from(home)),
+                None => cfg.user.as_deref().and_then(user_home),
+            };
             let namespace =
                 AgentNs::checked(Path::new(pid_file), Path::new(root), home.as_deref())?;
             #[cfg(target_os = "linux")]

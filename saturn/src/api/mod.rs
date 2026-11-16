@@ -356,11 +356,17 @@ pub fn router(state: AppState) -> Router {
     // can't carry cookies, so auth is the URL token; module caps body at 64KB.
     // `/health` is public too: deploy proxies gate readiness on it, so it must
     // answer without a cookie or edge proof.
-    Router::new()
-        .nest("/api/v1", api)
-        .merge(webhooks::routes())
-        .route("/health", axum::routing::get(health))
-        .with_state(state)
+    // `path_prefix` ("" by default) moves all three under one public prefix;
+    // bare `/health` stays so a supervisor can probe without knowing it.
+    let prefix = state.config.api.path_prefix.clone();
+    let mut public = Router::new()
+        .nest(&state.config.api.api_base(), api)
+        .merge(webhooks::routes(&prefix))
+        .route("/health", axum::routing::get(health));
+    if !prefix.is_empty() {
+        public = public.route(&format!("{prefix}/health"), axum::routing::get(health));
+    }
+    public.with_state(state)
 }
 
 /// Start the HTTP API server.

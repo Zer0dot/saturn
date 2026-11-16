@@ -338,12 +338,15 @@ fn reserved_port(port: u16) -> bool {
 #[derive(Clone)]
 pub struct DemoState {
     registry: DemoRegistry,
+    /// `{path_prefix}/api/v1`; the viewer's broker URLs hang off it.
+    api_base: String,
 }
 
 impl FromRef<AppState> for DemoState {
     fn from_ref(state: &AppState) -> Self {
         Self {
             registry: state.demos.clone(),
+            api_base: state.config.api.api_base(),
         }
     }
 }
@@ -395,6 +398,7 @@ async fn view(State(state): State<DemoState>, Path(id): Path<String>) -> Respons
     };
     let source = include_str!("demos/viewer.js")
         .replace("__DEMO_ID_JSON__", &script_json(&id))
+        .replace("__API_BASE_JSON__", &script_json(&state.api_base))
         .replace("__SHIM_JSON__", &script_json(include_str!("demos/shim.js")));
     let page = include_str!("demos/viewer.html").replace("__VIEWER_SOURCE__", &source);
     (

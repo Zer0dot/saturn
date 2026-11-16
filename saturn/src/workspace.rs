@@ -110,7 +110,7 @@ fn detach_worktrees(agent_dir: &Path) {
             .chain(["worktree", "remove", "--force"].map(std::ffi::OsString::from))
             .chain([path.as_os_str().into()])
             .collect();
-        let mut command = if let Some(config) = crate::tools::agent_ns::runtime_config() {
+        let (mut command, home) = if let Some(config) = crate::tools::agent_ns::runtime_config() {
             let Ok(namespace) = crate::tools::agent_ns::require_from_bash_config(config) else {
                 continue;
             };
@@ -125,16 +125,17 @@ fn detach_worktrees(agent_dir: &Path) {
             let mut command = std::process::Command::new(&argv[0]);
             command.args(&argv[1..]);
             namespace.inherit_std_handles(&mut command);
-            command
+            (command, namespace.home().map(Path::to_path_buf))
         } else {
             let mut command = std::process::Command::new("/usr/bin/git");
             command.args(args);
-            command
+            (command, None)
         };
+        let home = home.unwrap_or_else(|| "/data/workspace".into());
         command
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
-            .env("HOME", "/data/workspace");
+            .env("HOME", home);
         run_bounded(&mut command);
     }
 }

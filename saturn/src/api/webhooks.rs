@@ -92,9 +92,12 @@ pub(crate) fn render_payload(
     out
 }
 
-pub fn routes() -> Router<AppState> {
+pub fn routes(prefix: &str) -> Router<AppState> {
     Router::new()
-        .route("/webhooks/{token}", post(receive_webhook))
+        .route(
+            &format!("{prefix}/webhooks/{{token}}"),
+            post(receive_webhook),
+        )
         // Tighter cap than /api/v1 — unauthenticated, so attackers can fire up to it.
         .layer(DefaultBodyLimit::max(MAX_WEBHOOK_BODY_BYTES))
 }

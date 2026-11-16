@@ -100,6 +100,9 @@ pub struct Config {
     /// Optional durable log sink (rolling file next to the stdout logs).
     #[serde(default)]
     pub logging: LoggingConfig,
+    /// Per-canvas data root from which unset paths derive.
+    #[serde(default)]
+    pub paths: PathsConfig,
 }
 
 impl Config {
@@ -192,23 +195,138 @@ fn validate_user_path_addition(entry: &str) -> Result<(), &'static str> {
 impl Config {
     /// Loads defaults, then saturn.toml, then SATURN_* env vars (double
     /// underscore nests fields, e.g. SATURN_DATABASE__PATH -> database.path).
+    ///
+    /// `paths.data_root` (R) supplies lower-priority defaults for every
+    /// per-canvas path, so explicit settings still win; unset R leaves every
+    /// default untouched.
     pub fn load() -> Result<Self, config::ConfigError> {
-        config::Config::builder()
-            .add_source(config::File::with_name("saturn").required(false))
-            .add_source(
-                config::Environment::with_prefix("SATURN")
-                    .prefix_separator("_")
-                    .separator("__")
-                    .try_parsing(true),
-            )
-            .build()?
-            .try_deserialize()
+        Self::load_from(|| {
+            config::Config::builder()
+                .add_source(config::File::with_name("saturn").required(false))
+                .add_source(
+                    config::Environment::with_prefix("SATURN")
+                        .prefix_separator("_")
+                        .separator("__")
+                        .try_parsing(true),
+                )
+        })
     }
+
+    /// `load` over caller-supplied sources (built twice when a data root is set).
+    fn load_from(
+        sources: impl Fn() -> config::ConfigBuilder<config::builder::DefaultState>,
+    ) -> Result<Self, config::ConfigError> {
+        let first = sources().build()?;
+        let root = match first.get::<Option<String>>("paths.data_root") {
+            Ok(root) => root,
+            Err(config::ConfigError::NotFound(_)) => None,
+            Err(e) => return Err(e),
+        };
+        let Some(root) = root else {
+            return first.try_deserialize();
+        };
+        let mut builder = sources();
+        for (key, value) in
+            data_root_defaults(&root).map_err(|e| config::ConfigError::Message(e.to_string()))?
+        {
+            builder = builder.set_default(key, value)?;
+        }
+        builder.build()?.try_deserialize()
+    }
+}
+
+/// Per-canvas path defaults under data root `root`; mirrors the hosted and
+/// self-host guest layout (`/data` reproduces it exactly).
+pub fn data_root_defaults(root: &str) -> Result<[(&'static str, String); 8], &'static str> {
+    let root = root.trim_end_matches('/');
+    if !root.starts_with('/')
+        || root.split('/').any(|seg| seg == "." || seg == "..")
+        || root.contains("//")
+    {
+        return Err("[paths] data_root must be a normalized absolute path");
+    }
+    Ok([
+        ("database.path", format!("{root}/state/saturn.db")),
+        ("database.viz_path", format!("{root}/state/viz.db")),
+        ("uploads.dir", format!("{root}/uploads")),
+        ("skills.dir", format!("{root}/skills")),
+        ("workspace.root", format!("{root}/workspace")),
+        ("tools.bash.working_dir", format!("{root}/workspace")),
+        ("tools.bash.home", format!("{root}/workspace")),
+        ("logging.dir", format!("{root}/state/logs")),
+    ])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn load_toml(toml: &'static str) -> Result<Config, config::ConfigError> {
+        Config::load_from(|| {
+            config::Config::builder()
+                .add_source(config::File::from_str(toml, config::FileFormat::Toml))
+        })
+    }
+
+    #[test]
+    fn unset_data_root_keeps_every_path_default() {
+        let config = load_toml("").unwrap();
+        let default = Config::default();
+        assert_eq!(config.database.path, default.database.path);
+        assert_eq!(config.database.viz_path, default.database.viz_path);
+        assert_eq!(config.uploads.dir, default.uploads.dir);
+        assert_eq!(config.skills.dir, default.skills.dir);
+        assert_eq!(config.workspace.root, default.workspace.root);
+        assert_eq!(
+            config.tools.bash.working_dir,
+            default.tools.bash.working_dir
+        );
+        assert_eq!(config.tools.bash.home, None);
+        assert_eq!(config.logging.dir, None);
+        assert_eq!(config.api.path_prefix, "");
+        assert_eq!(config.api.api_base(), "/api/v1");
+    }
+
+    #[test]
+    fn data_root_derives_paths_and_explicit_settings_win() {
+        let config = load_toml(
+            "[paths]\ndata_root = \"/data/canvases/work/\"\n[skills]\ndir = \"/data/skills\"\n",
+        )
+        .unwrap();
+        let root = "/data/canvases/work";
+        assert_eq!(config.database.path, format!("{root}/state/saturn.db"));
+        assert_eq!(
+            config.database.viz_path.as_deref(),
+            Some(&*format!("{root}/state/viz.db"))
+        );
+        assert_eq!(config.uploads.dir, format!("{root}/uploads"));
+        assert_eq!(config.skills.dir, "/data/skills");
+        assert_eq!(config.workspace.root, format!("{root}/workspace"));
+        assert_eq!(
+            config.tools.bash.working_dir.as_deref(),
+            Some(&*format!("{root}/workspace"))
+        );
+        assert_eq!(
+            config.tools.bash.home.as_deref(),
+            Some(&*format!("{root}/workspace"))
+        );
+        assert_eq!(
+            config.logging.dir.as_deref(),
+            Some(&*format!("{root}/state/logs"))
+        );
+    }
+
+    #[test]
+    fn data_root_must_be_normalized_absolute() {
+        for bad in ["data", "/data/../etc", "/data//x", "/data/./x", ""] {
+            assert!(data_root_defaults(bad).is_err(), "{bad:?}");
+        }
+        assert!(load_toml("[paths]\ndata_root = \"rel\"\n").is_err());
+        assert_eq!(
+            data_root_defaults("/data").unwrap()[0].1,
+            "/data/state/saturn.db"
+        );
+    }
 
     #[test]
     fn env_var_populates_web_search_per_provider_key() {

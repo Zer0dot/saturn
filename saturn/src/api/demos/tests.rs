@@ -71,7 +71,10 @@ async fn http_strips_human_secrets_and_trusted_response_headers() {
     let (port, task) = fixture_app().await;
     let registry = DemoRegistry::default();
     let id = local_target(&registry, port);
-    let app = routes::<DemoState>().with_state(DemoState { registry });
+    let app = routes::<DemoState>().with_state(DemoState {
+        registry,
+        api_base: "/api/v1".into(),
+    });
     let response = app.clone().oneshot(http_request(&id, json!({
         "method": "POST", "path": "/echo", "body_base64": "dGVzdA==", "headers": {
             "cookie": "saturn_operator=SECRET", "authorization": "Bearer SECRET", "x-saturn-edge-proof": "SECRET", "x-forwarded-host": "evil", "host": "core:3000", "connection": "upgrade", "content-type": "text/plain"
@@ -110,6 +113,7 @@ async fn requests_cannot_choose_core_or_external_targets() {
     let id = local_target(&registry, port);
     let app = routes::<DemoState>().with_state(DemoState {
         registry: registry.clone(),
+        api_base: "/api/v1".into(),
     });
     for path in [
         "http://127.0.0.1:3000/api/v1/agents",
@@ -164,7 +168,10 @@ async fn sse_response_is_streamed_before_upstream_closes() {
     let registry = DemoRegistry::default();
     let id = local_target(&registry, port);
     let response = routes::<DemoState>()
-        .with_state(DemoState { registry })
+        .with_state(DemoState {
+            registry,
+            api_base: "/api/v1".into(),
+        })
         .oneshot(http_request(&id, json!({"method": "GET", "path": "/sse"})))
         .await
         .unwrap();

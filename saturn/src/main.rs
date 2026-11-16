@@ -228,6 +228,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Err(message) = config.validate_bash() {
         return Err(format!("Invalid bash configuration: {message}").into());
     }
+    config.api.validate_path_prefix()?;
 
     saturn::tools::agent_ns::initialize_runtime(&config)
         .await

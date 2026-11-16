@@ -214,7 +214,7 @@ async fn exchange(
         .http_only(true)
         .secure(secure)
         .same_site(SameSite::Lax)
-        .path("/api/v1")
+        .path(state.config.api.api_base())
         .max_age(cookie::time::Duration::seconds(MAX_AGE))
         .build();
     (jar.add(cookie), StatusCode::NO_CONTENT).into_response()

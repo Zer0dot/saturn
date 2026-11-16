@@ -184,6 +184,11 @@ pub struct BashConfig {
     #[serde(default)]
     pub namespace_root: Option<String>,
 
+    /// Agent HOME inside the namespace; unset uses `user`'s passwd home.
+    /// Set per canvas so each data root's agents get their own HOME.
+    #[serde(default)]
+    pub home: Option<String>,
+
     /// Home-relative directories prepended to the target user's inherited PATH.
     #[serde(default)]
     pub user_path_additions: Vec<String>,
@@ -511,6 +516,15 @@ fn default_mcp_command_allowlist() -> Vec<String> {
     vec!["/usr/bin/npx".to_string(), "/usr/local/bin/uvx".to_string()]
 }
 
+/// Per-canvas data root. When `data_root` is set, every per-canvas path
+/// not configured explicitly derives from it (see `Config::load`); unset
+/// keeps each path's own default.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PathsConfig {
+    #[serde(default)]
+    pub data_root: Option<String>,
+}
+
 /// Durable log sink: when `dir` is set, tracing also writes a daily-rolling
 /// `saturn.log` there, pinned to info level (debug tool-arg dumps stay
 /// stdout-only). Unset = stdout only.
@@ -676,9 +690,49 @@ pub struct ApiConfig {
     /// unset + loopback `host` falls back to `http://localhost:<port>`.
     #[serde(default)]
     pub external_base_url: Option<String>,
+
+    /// Public path prefix for this runtime (e.g. `/c/work`); `""` (default)
+    /// serves today's paths. Mounts `{prefix}/api/v1` (incl. SSE),
+    /// `{prefix}/webhooks/{token}` and `{prefix}/health`; unprefixed `/health`
+    /// always answers so a supervisor can probe without knowing the prefix.
+    #[serde(default)]
+    pub path_prefix: String,
 }
 
 impl ApiConfig {
+    /// `{path_prefix}/api/v1` — the API mount and base of every API URL the
+    /// runtime emits.
+    pub fn api_base(&self) -> String {
+        format!("{}/api/v1", self.path_prefix)
+    }
+
+    /// `""` or `/seg[/seg…]`, segments `[A-Za-z0-9._~-]`, no `.`/`..`.
+    pub fn validate_path_prefix(&self) -> Result<(), String> {
+        let prefix = self.path_prefix.as_str();
+        if prefix.is_empty() {
+            return Ok(());
+        }
+        let invalid = || {
+            format!(
+                "[api] path_prefix {prefix:?} must be empty or '/segment[/segment…]' \
+                 (letters, digits, '.', '_', '~', '-'; no trailing slash)"
+            )
+        };
+        let rest = prefix.strip_prefix('/').ok_or_else(invalid)?;
+        for segment in rest.split('/') {
+            if segment.is_empty()
+                || segment == "."
+                || segment == ".."
+                || !segment
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-'))
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
+
     /// Resolves the reachable base URL (operator-readable error if none exists).
     /// Validates scheme (http/https only, rejects e.g. `javascript:`) and
     /// rejects embedded paths so `/webhooks/<token>` always lands correctly
@@ -1122,6 +1176,7 @@ impl Default for BashConfig {
             user: None,
             namespace_pid_file: None,
             namespace_root: None,
+            home: None,
             user_path_additions: Vec::new(),
             rtk: BashRtkConfig::default(),
         }
@@ -1203,6 +1258,7 @@ impl Default for ApiConfig {
             port: default_api_port(),
             host: default_api_host(),
             external_base_url: None,
+            path_prefix: String::new(),
         }
     }
 }

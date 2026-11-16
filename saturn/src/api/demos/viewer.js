@@ -2,7 +2,7 @@
   'use strict';
   const appId = __DEMO_ID_JSON__;
   const shim = __SHIM_JSON__;
-  const broker = `/api/v1/demos/${encodeURIComponent(appId)}`;
+  const broker = `${__API_BASE_JSON__}/demos/${encodeURIComponent(appId)}`;
   const base = 'https://saturn-preview.invalid/';
   const status = document.getElementById('status');
   const active = new Map();

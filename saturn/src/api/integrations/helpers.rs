@@ -1,4 +1,4 @@
-use super::{parse_config, IntegrationEnvelope, UserRef};
+use super::{parse_config, IntegrationConfig, IntegrationEnvelope, UserRef};
 use crate::api::{db_error, error_response, AppState};
 use crate::db;
 use axum::http::StatusCode;
@@ -74,7 +74,11 @@ pub(super) async fn build_envelope(
     };
     let (created_by, created_by_agent) =
         resolve_creator_with_name(&row.created_by_kind, &row.created_by_id, display_name)?;
-    let config = parse_config(&row.id, &row.kind, &row.config);
+    let mut config = parse_config(&row.id, &row.kind, &row.config);
+    // Stored webhook paths are unprefixed; emit the routed public path.
+    if let IntegrationConfig::Webhook(webhook) = &mut config {
+        webhook.url = format!("{}{}", state.config.api.path_prefix, webhook.url);
+    }
     Ok(IntegrationEnvelope {
         id: row.id.clone(),
         agent_id: agent_id.to_string(),

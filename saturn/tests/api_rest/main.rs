@@ -22,6 +22,7 @@ mod models_discovery;
 mod name_admission;
 #[cfg(not(feature = "hosted"))]
 mod open_auth;
+mod path_prefix;
 
 mod rtk;
 mod stored_transcript;

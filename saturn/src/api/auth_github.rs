@@ -70,9 +70,13 @@ fn resolve_post_auth_redirect(
 /// Setup/install-callback URL for the App manifest: verified origin wins,
 /// config (`SATURN_GITHUB__CALLBACK_URL`) is the fallback. Pinned into the
 /// GitHub App at provision time only — origin moves need a re-provision.
-fn resolve_callback_url(configured: Option<&str>, verified_origin: Option<&str>) -> Option<String> {
+fn resolve_callback_url(
+    configured: Option<&str>,
+    verified_origin: Option<&str>,
+    api_base: &str,
+) -> Option<String> {
     verified_origin
-        .map(|o| format!("{}/api/v1/auth/github/callback", o.trim_end_matches('/')))
+        .map(|o| format!("{}{api_base}/auth/github/callback", o.trim_end_matches('/')))
         .or_else(|| configured.map(str::to_string))
 }
 
@@ -124,6 +128,7 @@ async fn app_new(
     cfg.callback_url = resolve_callback_url(
         cfg.callback_url.as_deref(),
         super::operator::request_origin(&state, &headers).as_deref(),
+        &state.config.api.api_base(),
     );
     let cfg = &cfg;
     match github_app::resolve_app_credentials(&state.pool, cfg, &state.credential_key).await {
@@ -319,11 +324,9 @@ async fn app_callback(
 
     // Create ≠ install: the App reaches no repos yet, so chain into the
     // install flow rather than dropping the user; relative path survives a reverse proxy.
-    (jar, Redirect::to(INSTALL_START_PATH)).into_response()
+    let install_start = format!("{}/auth/github/start", state.config.api.api_base());
+    (jar, Redirect::to(&install_start)).into_response()
 }
-
-/// Install-flow entry path (relative) — chains create → install in one hop.
-const INSTALL_START_PATH: &str = "/api/v1/auth/github/start";
 
 /// Redirect after manifest flow; uses `err` not `code` (the secret conversion code here).
 fn app_callback_redirect(
@@ -1470,7 +1473,8 @@ mod tests {
         assert_eq!(
             resolve_callback_url(
                 Some("http://localhost:9000/api/v1/auth/github/callback"),
-                origin.as_deref()
+                origin.as_deref(),
+                "/api/v1"
             )
             .as_deref(),
             Some("http://localhost:8080/api/v1/auth/github/callback")
@@ -1485,11 +1489,16 @@ mod tests {
         assert_eq!(
             resolve_callback_url(
                 Some("https://s.example/api/v1/auth/github/callback"),
-                none.as_deref()
+                none.as_deref(),
+                "/api/v1"
             )
             .as_deref(),
             Some("https://s.example/api/v1/auth/github/callback")
         );
-        assert_eq!(resolve_callback_url(None, none.as_deref()), None);
+        assert_eq!(resolve_callback_url(None, none.as_deref(), "/api/v1"), None);
+        assert_eq!(
+            resolve_callback_url(None, origin.as_deref(), "/c/work/api/v1").as_deref(),
+            Some("http://localhost:8080/c/work/api/v1/auth/github/callback")
+        );
     }
 }

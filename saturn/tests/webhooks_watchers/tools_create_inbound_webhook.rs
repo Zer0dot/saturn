@@ -46,6 +46,7 @@ fn cfg_with(host: &str, external: Option<&str>, port: u16) -> saturn::config::Ap
         host: host.into(),
         port,
         external_base_url: external.map(|s| s.into()),
+        ..Default::default()
     }
 }
 
