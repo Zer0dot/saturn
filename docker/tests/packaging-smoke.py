@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Boot the actual packaging supervisor and namespace anchor in disposable Docker."""
+import hashlib
 import json
 import os
 import re
@@ -13,6 +14,7 @@ import time
 import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
+SECOND_ROOT = '/data/canvases/second'
 
 
 def run(*args, **kwargs):
@@ -73,6 +75,20 @@ def start_core_fixture(container, image):
         '--security-opt', 'seccomp=unconfined', '--security-opt', 'apparmor=unconfined',
         '--tmpfs', '/run:mode=0755', '--tmpfs', '/tmp:mode=1777', '-e', 'ROLE=tenant', image)
 
+def second_canvas(container, root=SECOND_ROOT):
+    # A second runtime on the same data volume, beside the running default one.
+    run('exec', '-d', '-e', 'ROLE=tenant', '-e', f'SATURN_PATHS__DATA_ROOT={root}', container,
+        '/usr/local/bin/entrypoint.sh')
+    deadline = time.monotonic() + 180
+    while subprocess.run(['docker', 'exec', container, 'test', '-f', f'{root}/state/saturn-starts']).returncode:
+        assert time.monotonic() < deadline, 'second canvas runtime did not start'
+        time.sleep(1)
+    run('exec', container, '/usr/bin/python3', '/usr/local/bin/canvas-roots-probe.py', '/data', root)
+    manifest = f'/run/saturn-agent-ns-{hashlib.sha256(root.encode()).hexdigest()[:12]}.pid'
+    run('exec', '-e', f'SATURN_PATHS__DATA_ROOT={root}', '-e', f'SATURN_TOOLS__BASH__NAMESPACE_PID_FILE={manifest}',
+        container, '/usr/bin/python3', '/usr/local/bin/isolation-probe.py')
+
+
 def required_host_tun():
     path = "/dev/net/tun"
     try:
@@ -97,10 +113,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3 git cur
 RUN useradd --home-dir /data/workspace --shell /bin/bash agent && mkdir -p /app
 COPY docker/entrypoint.sh docker/agent-ns.py docker/sqlite-temp.py /usr/local/bin/
 COPY docker/tests/isolation_probe.py /usr/local/bin/isolation-probe.py
+COPY docker/tests/canvas_roots_probe.py /usr/local/bin/canvas-roots-probe.py
 COPY docker/Caddyfile /app/Caddyfile
-RUN printf '#!/bin/bash\necho $$ >> /data/state/saturn-starts\nwhile [[ ! -f /data/state/restart ]]; do sleep 0.1; done\nrm /data/state/restart\nexit 75\n' > /usr/local/bin/saturn \
- && printf '#!/bin/bash\necho $$ >> /data/state/viz-starts\nexec sleep infinity\n' > /usr/local/bin/saturn-app-server \
- && printf '#!/bin/bash\necho $$ >> /data/state/caddy-starts\nexec sleep infinity\n' > /usr/local/bin/caddy \
+RUN printf '#!/bin/bash\necho $$ >> ${SATURN_DATABASE__PATH%%/*}/saturn-starts\nwhile [[ ! -f ${SATURN_DATABASE__PATH%%/*}/restart ]]; do sleep 0.1; done\nrm ${SATURN_DATABASE__PATH%%/*}/restart\nexit 75\n' > /usr/local/bin/saturn \
+ && printf '#!/bin/bash\necho $$ >> ${SATURN_DATABASE__PATH%%/*}/viz-starts\nexec sleep infinity\n' > /usr/local/bin/saturn-app-server \
+ && printf '#!/bin/bash\necho $$ >> ${SATURN_DATABASE__PATH%%/*}/caddy-starts\nexec sleep infinity\n' > /usr/local/bin/caddy \
  && chmod +x /usr/local/bin/*
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 ''')
@@ -118,6 +135,7 @@ ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
                     raise RuntimeError('required isolation startup failed or timed out')
                 time.sleep(1)
             run('exec', container, '/usr/bin/python3', '/usr/local/bin/isolation-probe.py')
+            second_canvas(container)
             run_unit_test(container, unit_binary)
             run_domain_test(container, binary)
             baseline = run('exec', container, 'cat', '/data/state/caddy-starts', '/data/state/viz-starts', capture_output=True).stdout

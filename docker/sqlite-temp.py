@@ -9,6 +9,7 @@ import ctypes
 import os
 from pathlib import Path
 import stat
+import sys
 import uuid
 
 TEMP_NAME = "sqlite-tmp"
@@ -83,8 +84,9 @@ def prepare(data_root=Path("/data"), owner_uid=0):
 
 if __name__ == "__main__":
     try:
-        fs_type = prepare()
+        root = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("/data")
+        fs_type = prepare(root)
     except (OSError, RuntimeError) as error:
         raise SystemExit(f"[entrypoint] SQLite disk temp storage refused: {error}")
     label = "ext4" if fs_type == 0xEF53 else hex(fs_type)
-    print(f"[entrypoint] SQLite temp ready: /data/state/{TEMP_NAME} mode0700 fs={label}", flush=True)
+    print(f"[entrypoint] SQLite temp ready: {root}/state/{TEMP_NAME} mode0700 fs={label}", flush=True)

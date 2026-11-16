@@ -30,6 +30,125 @@ ns = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ns)
 
 
+def load_with_env(**env):
+    """A fresh copy of the script, as one canvas runtime would import it."""
+    clean = {k: v for k, v in os.environ.items()
+             if k not in ("SATURN_PATHS__DATA_ROOT", "SATURN_TOOLS__BASH__NAMESPACE_PID_FILE")}
+    with mock.patch.dict(os.environ, {**clean, **env}, clear=True):
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    return module
+
+
+class CanvasDataRoot(unittest.TestCase):
+    def test_unset_root_keeps_the_single_canvas_layout_exactly(self):
+        d = load_with_env()
+        self.assertEqual(
+            (d.DATA_ROOT, d.WORKSPACE, d.UPLOADS, d.SKILLS, d.ROOT, d.MERGED, d.PID_FILE, d.LOCK_FILE),
+            ("/data", "/data/workspace", "/data/uploads", "/data/skills", "/data/agentroot",
+             "/data/agentroot/merged", "/run/saturn-agent-ns.pid", "/run/saturn-agent-ns.lock"))
+        self.assertEqual(load_with_env(SATURN_PATHS__DATA_ROOT="/data").PID_FILE, d.PID_FILE)
+
+    def test_two_roots_share_no_path(self):
+        one, two = (load_with_env(SATURN_PATHS__DATA_ROOT=r) for r in ("/data/canvases/one", "/data/canvases/two"))
+        default = load_with_env()
+        seen = set()
+        for d in (default, one, two):
+            paths = {d.WORKSPACE, d.UPLOADS, d.SKILLS, d.ROOT, d.BASE, d.UPPER, d.WORK, d.MERGED,
+                     d.STAMP, d.PENDING, d.ATTEMPTS, d.PID_FILE, d.LOCK_FILE}
+            self.assertEqual(len(paths), 13)
+            self.assertFalse(paths & seen)
+            seen |= paths
+        self.assertEqual(one.MERGED, "/data/canvases/one/agentroot/merged")
+        self.assertRegex(one.PID_FILE, r"^/run/saturn-agent-ns-[0-9a-f]{12}\.pid$")
+        self.assertEqual(one.LOCK_FILE, one.PID_FILE[:-4] + ".lock")
+        # Each namespace is handed only its own root's shares, at host paths.
+        for d, other in ((one, two), (two, one), (default, one), (one, default)):
+            with mock.patch.object(d, "safe_target", side_effect=lambda p: p), \
+                    mock.patch.object(d, "mount") as mount, mock.patch.object(d, "restrict_mounts"), \
+                    mock.patch.object(d, "host_shares", return_value=[]), \
+                    mock.patch("builtins.open", mock.mock_open()), \
+                    mock.patch.object(d.os, "symlink"), mock.patch.object(d.os.path, "isdir", return_value=True):
+                try:
+                    d.worker_mounts(1000, 1000)
+                except Exception:
+                    pass  # later steps need a real namespace; the binds are already recorded
+            bound = [c.args[1] for c in mount.call_args_list if c.args[0] == "--rbind"]
+            self.assertEqual(bound, [d.WORKSPACE, d.UPLOADS, d.SKILLS])
+            self.assertFalse(set(bound) & {other.WORKSPACE, other.UPLOADS, other.SKILLS})
+
+    def test_root_must_be_a_plain_path_under_the_data_volume(self):
+        for good in ("/data", "/data/canvases/a", "/data/c-1/x_2.y"):
+            self.assertEqual(ns.data_root(good), good)
+        self.assertEqual(ns.data_root(None), "/data")
+        for bad in ("", "data/x", "/data/", "/data/x/", "/data//x", "/data/../etc", "/data/x/..", "/data/./x",
+                    "/data/.hidden", "/srv/x", "/database", "/data/x y", "/data/x\n", "/",
+                    # Nested in a layout directory: inside some canvas's agent-writable shares.
+                    "/data/workspace/x", "/data/uploads", "/data/c/state/d", "/data/agentroot", "/data/skills/x"):
+            with self.assertRaises(ValueError, msg=bad):
+                ns.data_root(bad)
+
+    def test_bad_root_or_pid_file_fails_closed_at_import(self):
+        for env in ({"SATURN_PATHS__DATA_ROOT": "/srv/other"}, {"SATURN_PATHS__DATA_ROOT": "/data/../x"},
+                    {"SATURN_TOOLS__BASH__NAMESPACE_PID_FILE": "/data/workspace/x.pid"},
+                    {"SATURN_TOOLS__BASH__NAMESPACE_PID_FILE": "/run/../etc/x.pid"},
+                    {"SATURN_TOOLS__BASH__NAMESPACE_PID_FILE": "/run/x"}):
+            with self.assertRaises(SystemExit) as raised:
+                load_with_env(**env)
+            self.assertIn("[agent-ns]", str(raised.exception.code))
+
+    def test_pid_file_env_is_honoured_and_names_the_lock(self):
+        d = load_with_env(SATURN_PATHS__DATA_ROOT="/data/c", SATURN_TOOLS__BASH__NAMESPACE_PID_FILE="/run/custom.pid")
+        self.assertEqual((d.PID_FILE, d.LOCK_FILE), ("/run/custom.pid", "/run/custom.lock"))
+
+    def test_root_reached_through_a_link_or_foreign_directory_is_refused(self):
+        with tempfile.TemporaryDirectory() as volume:
+            uid = os.getuid()
+            ns.prepare_data_root(f"{volume}/a/b", create=True, owner_uid=uid, volume=volume)
+            self.assertTrue(os.path.isdir(f"{volume}/a/b"))
+            ns.prepare_data_root(volume, owner_uid=uid, volume=volume)
+            os.symlink(f"{volume}/a", f"{volume}/link")
+            with self.assertRaisesRegex(RuntimeError, "unsafe data root"):
+                ns.prepare_data_root(f"{volume}/link/b", owner_uid=uid, volume=volume)
+            os.chmod(f"{volume}/a", 0o777)
+            with self.assertRaisesRegex(RuntimeError, "unsafe data root"):
+                ns.prepare_data_root(f"{volume}/a/b", owner_uid=uid, volume=volume)
+            os.chmod(f"{volume}/a", 0o755)
+            with self.assertRaisesRegex(RuntimeError, "unsafe data root"):
+                ns.prepare_data_root(f"{volume}/a/b", owner_uid=uid + 1, volume=volume)
+            with self.assertRaises(FileNotFoundError):
+                ns.prepare_data_root(f"{volume}/missing", owner_uid=uid, volume=volume)
+
+    def test_scrubbed_reexec_keeps_only_the_layout_variables(self):
+        src = {"PATH": "/bin", "SATURN_PATHS__DATA_ROOT": "/data/c",
+               "SATURN_TOOLS__BASH__NAMESPACE_PID_FILE": "/run/x.pid",
+               "SATURN_TOOLS__BASH__NAMESPACE_ROOT": "/x", "SATURN_DATABASE__PATH": "/x", "SECRET_KEY": "s"}
+        out = ns.clean_env(src)
+        self.assertEqual({k for k in out if k.startswith("SATURN_")} - {"SATURN_AGENT_USER", ns.SCRUBBED},
+                         {"SATURN_PATHS__DATA_ROOT", "SATURN_TOOLS__BASH__NAMESPACE_PID_FILE"})
+        self.assertNotIn("SECRET_KEY", out)
+        self.assertNotIn("SATURN_PATHS__DATA_ROOT", ns.clean_env({"PATH": "/bin"}))
+
+    def test_virtiofs_shares_are_matched_under_this_root_only(self):
+        d = load_with_env(SATURN_PATHS__DATA_ROOT="/data/c")
+        info = ("1 2 0:1 / /data/workspace/host rw - virtiofs a rw\n"
+                "1 2 0:1 / /data/c/workspace/host rw - virtiofs a rw\n"
+                "1 2 0:1 / /data/c/workspace-x/host rw - virtiofs a rw\n")
+        with mock.patch("builtins.open", mock.mock_open(read_data=info)):
+            self.assertEqual(d.host_shares(), ["/data/c/workspace/host"])
+            self.assertEqual(ns.host_shares(), ["/data/workspace/host"])
+
+    def test_layout_command_reports_root_and_default_manifest(self):
+        for root, expect in ((None, "/data\n/run/saturn-agent-ns.pid\n"),):
+            env = {k: v for k, v in os.environ.items() if k != "SATURN_PATHS__DATA_ROOT"}
+            out = subprocess.run([sys.executable, str(SCRIPT), "--layout"], env=env, capture_output=True, text=True)
+            self.assertEqual((out.returncode, out.stdout), (0, expect))
+        bad = subprocess.run([sys.executable, str(SCRIPT), "--layout"],
+                             env={**os.environ, "SATURN_PATHS__DATA_ROOT": "/srv/x"}, capture_output=True, text=True)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertEqual(bad.stdout, "")
+
+
 class PackageNames(unittest.TestCase):
     def test_accepts_real_debian_names(self):
         for name in ("sl", "libssl3", "g++", "python3.12", "libc6:amd64", "a"):

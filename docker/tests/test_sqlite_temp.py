@@ -98,7 +98,7 @@ class SqliteTemp(unittest.TestCase):
     def test_bootstrap_and_packaging_precede_all_sqlite_processes(self):
         entrypoint = (ROOT / 'docker/entrypoint.sh').read_text()
         probe = entrypoint.index('/usr/bin/python3 /usr/local/bin/sqlite-temp.py')
-        export = entrypoint.index('export SQLITE_TMPDIR=/data/state/sqlite-tmp')
+        export = entrypoint.index('export SQLITE_TMPDIR="$R/state/sqlite-tmp"')
         self.assertLess(probe, export)
         self.assertLess(export, entrypoint.index('/usr/local/bin/saturn-app-server &'))
         self.assertLess(export, entrypoint.index('/usr/local/bin/saturn &'))

@@ -58,7 +58,8 @@ AGENTS = [str(uuid.UUID(int=i + 1)) for i in range(32)]
 
 
 def bundle_content_manifest():
-    files = [Path(__file__).resolve(), REPO / 'docker/entrypoint.sh', REPO / 'docker/sqlite-temp.py',
+    files = [Path(__file__).resolve(), REPO / 'docker/entrypoint.sh', REPO / 'docker/agent-ns.py',
+             REPO / 'docker/sqlite-temp.py',
              *HERE.glob('*.py'), *MIGRATIONS.glob('*.sql')]
     result = {}
     for path in sorted(files):
@@ -190,11 +191,13 @@ def instrument_disposable(root, archive=None, manifest=None):
     if seal.exists():
         assert json.loads(seal.read_text()) == source_fingerprint(cache), 'original source seal mismatch'
     staged = {}
+    # The entrypoint takes its layout from the anchor script; they ship as a pair.
     for source, target in [(REPO / 'docker/entrypoint.sh', cache / 'usr/local/bin/entrypoint.sh'),
+                           (REPO / 'docker/agent-ns.py', cache / 'usr/local/bin/agent-ns.py'),
                            (REPO / 'docker/sqlite-temp.py', cache / 'usr/local/bin/sqlite-temp.py')]:
         assert not target.is_symlink() and root in target.parent.resolve().parents
         shutil.copyfile(source, target)
-        os.chmod(target, 0o755 if source.name.endswith('.sh') else 0o644)
+        os.chmod(target, 0o644 if source.name == 'sqlite-temp.py' else 0o755)
         staged[str(source.relative_to(REPO))] = hashlib.sha256(target.read_bytes()).hexdigest()
     diagnostic = cache / 'app/diag338'
     assert not diagnostic.exists() and root in diagnostic.parent.resolve().parents

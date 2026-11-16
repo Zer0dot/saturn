@@ -6,6 +6,7 @@ from contextlib import contextmanager
 import errno
 import json
 import fcntl
+import hashlib
 import mmap
 import select
 import signal
@@ -27,9 +28,71 @@ CLONE_NEWPID, CLONE_NEWNET = 0x20000000, 0x40000000
 WORKER_NS_FLAGS = CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET
 AT_FDCWD, AT_RECURSIVE = -100, 0x8000
 MOUNT_ATTR_RDONLY, MOUNT_ATTR_NOSUID, MOUNT_ATTR_NODEV = 1, 2, 4
-ROOT = "/data/agentroot"
+DATA_VOLUME = "/data"
+DATA_ROOT_ENV = "SATURN_PATHS__DATA_ROOT"
+PID_FILE_ENV = "SATURN_TOOLS__BASH__NAMESPACE_PID_FILE"
+# One canvas runtime's whole layout hangs off its data root.
+LAYOUT_NAMES = ("state", "uploads", "skills", "workspace", "agentroot")
+SAFE_PATH = re.compile(r"(/[A-Za-z0-9_-][A-Za-z0-9._-]*)+")
+
+
+def data_root(value):
+    """The validated canvas data root: /data, or a plain path beneath it.
+
+    Every root stays under /data so the base copy, which skips /data whole,
+    can never hand one canvas another canvas's files. A root nested in a
+    layout directory would sit inside some canvas's agent-writable shares.
+    """
+    if value is None:
+        return DATA_VOLUME
+    if value != DATA_VOLUME:
+        if (not value.startswith(DATA_VOLUME + "/") or not SAFE_PATH.fullmatch(value)
+                or set(value.split("/")[2:]) & set(LAYOUT_NAMES)):
+            raise ValueError(f"{DATA_ROOT_ENV} must be /data or a normalized path under it")
+    return value
+
+
+def default_pid_file(root):
+    if root == DATA_VOLUME:
+        return "/run/saturn-agent-ns.pid"
+    return f"/run/saturn-agent-ns-{hashlib.sha256(root.encode()).hexdigest()[:12]}.pid"
+
+
+def pid_file(value, root):
+    if value is None:
+        return default_pid_file(root)
+    if not re.fullmatch(r"/run/[A-Za-z0-9_-][A-Za-z0-9._-]*\.pid", value):
+        raise ValueError(f"{PID_FILE_ENV} must name a .pid file directly under /run")
+    return value
+
+
+def prepare_data_root(root, create=False, owner_uid=0, volume=DATA_VOLUME):
+    """Refuse a non-default root reached through a link or an untrusted directory."""
+    if root == volume:
+        return
+    current = volume
+    for part in ("", *root[len(volume) + 1:].split("/")):
+        if part:
+            current = f"{current}/{part}"
+            if create:
+                try:
+                    os.mkdir(current, 0o755)
+                except FileExistsError:
+                    pass
+        info = os.lstat(current)
+        if not stat.S_ISDIR(info.st_mode) or (part and (info.st_uid != owner_uid or info.st_mode & 0o022)):
+            raise RuntimeError(f"unsafe data root component: {current}")
+
+
+try:
+    DATA_ROOT = data_root(os.environ.get(DATA_ROOT_ENV))
+    PID_FILE = pid_file(os.environ.get(PID_FILE_ENV), DATA_ROOT)
+except ValueError as error:
+    sys.exit(f"[agent-ns] {error}")
+LOCK_FILE = PID_FILE[:-len(".pid")] + ".lock"
+WORKSPACE, UPLOADS, SKILLS = (f"{DATA_ROOT}/{d}" for d in ("workspace", "uploads", "skills"))
+ROOT = f"{DATA_ROOT}/agentroot"
 BASE, UPPER, WORK, MERGED = (f"{ROOT}/{d}" for d in ("base", "upper", "work", "merged"))
-PID_FILE = "/run/saturn-agent-ns.pid"
 STAMP = f"{ROOT}/base.imageid"
 PENDING = f"{ROOT}/pending-packages"
 ATTEMPTS = f"{ROOT}/pending-attempts"
@@ -53,7 +116,8 @@ PKG_NAME = re.compile(r"^[a-z0-9][a-z0-9+.-]*(:[a-z0-9-]+)?$")
 # is what denies the namespace any hold on the runtime.
 SUB_FIRST, SUB_COUNT = 100000, 65536
 # Excluded from the base copy: kernel/virtual filesystems, and /data itself
-# (the copy's destination -- including it would recurse).
+# (the copy's destination -- including it would recurse; it also holds every
+# canvas data root, none of which may leak into a base).
 SKIP = {"data", "proc", "sys", "dev", "run", "tmp", "mnt", "media", "lost+found", "workspace"}
 # Never copied: the base is chowned to the agent, so anything here would be
 # handed over readable. /app holds saturn.toml, which may carry the credential
@@ -69,6 +133,8 @@ SKIP_FILES = {"etc/shadow", "etc/shadow-", "etc/gshadow", "etc/gshadow-", "usr/l
 # children run as the agent -- whose own bash could then read their
 # /proc/<pid>/environ. Nothing here needs the runtime's secrets.
 KEEP_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TERM", "TZ", "DEBIAN_FRONTEND")
+# Paths, not secrets: the re-exec must find the same canvas layout.
+LAYOUT_ENV = (DATA_ROOT_ENV, PID_FILE_ENV)
 
 
 SCRUBBED = "SATURN_NS_SCRUBBED"
@@ -94,6 +160,7 @@ def clean_env(src):
     out["HOME"] = "/root"
     out["DEBIAN_FRONTEND"] = "noninteractive"
     out["SATURN_AGENT_USER"] = src.get("SATURN_AGENT_USER", "agent")
+    out.update({k: src[k] for k in LAYOUT_ENV if k in src})
     out[SCRUBBED] = "1"
     return out
 
@@ -597,9 +664,9 @@ def build_base(uid, gid):
             shutil.copy2(src, dst)
     # Mountpoints for what the anchor binds in; the base copy skipped them.
     for d in (
-        "data/workspace",
-        "data/uploads",
-        "data/skills",
+        WORKSPACE.lstrip("/"),
+        UPLOADS.lstrip("/"),
+        SKILLS.lstrip("/"),
         "proc",
         "sys",
         "dev",
@@ -662,7 +729,7 @@ def host_shares():
             left, _, right = line.partition(" - ")
             if right.startswith("virtiofs"):
                 point = left.split()[4]
-                if point.startswith("/data/workspace/"):
+                if point.startswith(WORKSPACE + "/"):
                     paths.append(point)
     return paths
 
@@ -911,7 +978,7 @@ def worker_mounts(uid, gid):
                          ("stdin", "/proc/self/fd/0"), ("stdout", "/proc/self/fd/1"),
                          ("stderr", "/proc/self/fd/2")):
         os.symlink(target, f"{MERGED}/dev/{name}")
-    for src in ("/data/workspace", "/data/uploads"):
+    for src in (WORKSPACE, UPLOADS):
         target = safe_target(src)
         mount("--rbind", src, target)
         restrict_mounts(target)
@@ -919,9 +986,9 @@ def worker_mounts(uid, gid):
         # Shares are already nested in the workspace rbind.
         if not os.path.ismount(f"{MERGED}{src}"):
             raise RuntimeError(f"missing workspace share: {src}")
-    if os.path.isdir("/data/skills"):
-        target = safe_target("/data/skills")
-        mount("--rbind", "/data/skills", target)
+    if os.path.isdir(SKILLS):
+        target = safe_target(SKILLS)
+        mount("--rbind", SKILLS, target)
         restrict_mounts(target, readonly=True)
     safe_target("etc")
     safe_target("proc")
@@ -1470,7 +1537,7 @@ def cleanup_worker_domain(go_w, ready_r, init_process, outer_anchor, slirp, read
 def main():
     reexec_scrubbed()
     log_core_credentials()
-    lock = os.open("/run/saturn-agent-ns.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    lock = os.open(LOCK_FILE, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     if anchor_alive():
         raise RuntimeError("an anchor is already running")
@@ -1479,6 +1546,7 @@ def main():
     if uid in (0, os.getuid()) or gid in (0, os.getgid()) or not shutil.which("slirp4netns"):
         raise RuntimeError("isolation requires a non-core agent UID/GID and slirp4netns")
     ensure_core_tun()
+    prepare_data_root(DATA_ROOT)
     os.makedirs(ROOT, exist_ok=True)
     if not os.path.isdir(ROOT) or os.path.islink(ROOT):
         raise RuntimeError("unsafe agentroot")
@@ -1611,6 +1679,14 @@ def drop_pid_file():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--layout"]:
+        # The entrypoint derives every exported path from these two lines.
+        try:
+            prepare_data_root(DATA_ROOT, create=True)
+        except (OSError, RuntimeError) as error:
+            sys.exit(f"[agent-ns] {error}")
+        print(DATA_ROOT, default_pid_file(DATA_ROOT), sep="\n")
+        sys.exit(0)
     try:
         sys.exit(main())
     except Exception as error:

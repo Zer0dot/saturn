@@ -11,13 +11,20 @@ if [[ "${SATURN_AGENT_NS:-1}" != 1 ]]; then
   echo "agent isolation is mandatory" >&2
   exit 1
 fi
+# R is this canvas runtime's data root (default /data). The anchor script owns
+# its validation and the per-root manifest name; a bad root never boots.
+if ! LAYOUT="$(env -u SATURN_TOOLS__BASH__NAMESPACE_PID_FILE /usr/bin/python3 /usr/local/bin/agent-ns.py --layout)"; then
+  echo "[entrypoint] unusable data root" >&2
+  exit 1
+fi
+{ read -r R; read -r NS_PID_FILE; } <<<"$LAYOUT"
 # /data/state stays root-only (0700) so the unprivileged `agent` user
 # (bash-tool cmds) can't read the DBs; workspace leaves are agent-owned.
 # SQLite probes /var/tmp before /tmp; the read-only virtiofs export can pass
 # access(2) yet fail open(2). Use private disk spill storage, not /tmp tmpfs.
 # Probe before either SQLite application starts, never set process env late.
-/usr/bin/python3 /usr/local/bin/sqlite-temp.py
-export SQLITE_TMPDIR=/data/state/sqlite-tmp
+/usr/bin/python3 /usr/local/bin/sqlite-temp.py "$R"
+export SQLITE_TMPDIR="$R/state/sqlite-tmp"
 # Gated on config targeting /data/state, else we'd orphan data still
 # read from /data. WAL-atomic: -wal/-shm move only with their own DB;
 # strays from a briefly-wrong env are deleted, never merged.
@@ -31,49 +38,60 @@ reconcile_db() {
     done
   fi
 }
-case "${SATURN_DATABASE__PATH:-}" in /data/state/*) reconcile_db saturn.db ;; esac
-case "${VIZ_DB_PATH:-}"           in /data/state/*) reconcile_db viz.db ;; esac
+# Only the default root ever held the legacy flat layout.
+if [ "$R" = /data ]; then
+  case "${SATURN_DATABASE__PATH:-}" in /data/state/*) reconcile_db saturn.db ;; esac
+  case "${VIZ_DB_PATH:-}"           in /data/state/*) reconcile_db viz.db ;; esac
+fi
 
 # Never chown through a preexisting symlink or operator mount on the volume.
-for dir in /data/workspace /data/workspace/shared /data/workspace/agents; do
+for dir in "$R/workspace" "$R/workspace/shared" "$R/workspace/agents"; do
   if [ -L "$dir" ] || mountpoint -q "$dir"; then
     echo "[entrypoint] unsafe workspace container: $dir" >&2
     exit 1
   fi
 done
-mkdir -p /data/uploads /data/workspace /data/workspace/shared /data/workspace/agents
-chown agent:agent /data/uploads /data/workspace/shared
-chown root:agent /data/workspace
-chown root:root /data/workspace/agents
+mkdir -p "$R/uploads" "$R/workspace" "$R/workspace/shared" "$R/workspace/agents"
+chown agent:agent "$R/uploads" "$R/workspace/shared"
+chown root:agent "$R/workspace"
+chown root:root "$R/workspace/agents"
 # The sticky root-owned HOME keeps existing dotdirs writable while the
 # agent cannot rename the root-owned agents container.
-chmod 1775 /data/workspace
-chmod 0755 /data/uploads /data/workspace/shared /data/workspace/agents
+chmod 1775 "$R/workspace"
+chmod 0755 "$R/uploads" "$R/workspace/shared" "$R/workspace/agents"
 # Created here, not by the runtime: the namespace anchor binds it and starts
 # before the runtime would have made it.
-mkdir -p /data/skills
+mkdir -p "$R/skills"
 
 # /data is a Fly volume, empty until boot — can't seed at build time.
-if [ -L /data/workspace/.gitconfig ] && [ ! -f /data/workspace/.gitconfig ]; then
+# The agent's HOME is this root's workspace, whatever its passwd entry says.
+agent_git() { runuser -u agent -- env HOME="$R/workspace" git config --global "$@"; }
+if [ -L "$R/workspace/.gitconfig" ] && [ ! -f "$R/workspace/.gitconfig" ]; then
   echo "[entrypoint] HOME gitconfig link has no file target; preserving without seeding" >&2
-elif [ ! -f /data/workspace/.gitconfig ]; then
-  echo "[entrypoint] seeding /data/workspace/.gitconfig"
-  runuser -u agent -- git config --global credential.https://github.com.helper '!gh auth git-credential'
-  runuser -u agent -- git config --global credential.https://gist.github.com.helper '!gh auth git-credential'
-  runuser -u agent -- git config --global init.defaultBranch main
+elif [ ! -f "$R/workspace/.gitconfig" ]; then
+  echo "[entrypoint] seeding $R/workspace/.gitconfig"
+  agent_git credential.https://github.com.helper '!gh auth git-credential'
+  agent_git credential.https://gist.github.com.helper '!gh auth git-credential'
+  agent_git init.defaultBranch main
 fi
 
-mkdir -p /data/state/core-home
-chmod 0700 /data/state/core-home
-export HOME=/data/state/core-home
-export SATURN_DATABASE__PATH=/data/state/saturn.db
-export VIZ_DB_PATH=/data/state/viz.db
-export SATURN_UPLOADS__DIR=/data/uploads
-export SATURN_SKILLS__DIR=/data/skills
-export SATURN_WORKSPACE__ROOT=/data/workspace
-export SATURN_TOOLS__BASH__WORKING_DIR=/data/workspace
-export SATURN_TOOLS__BASH__NAMESPACE_PID_FILE=/run/saturn-agent-ns.pid
-export SATURN_TOOLS__BASH__NAMESPACE_ROOT=/data/agentroot/merged
+mkdir -p "$R/state/core-home"
+chmod 0700 "$R/state/core-home"
+export HOME="$R/state/core-home"
+export SATURN_DATABASE__PATH="$R/state/saturn.db"
+export VIZ_DB_PATH="$R/state/viz.db"
+export SATURN_UPLOADS__DIR="$R/uploads"
+if [ "$R" = /data ]; then
+  export SATURN_SKILLS__DIR=/data/skills
+else
+  # A shared skills catalog may be supplied; the agent HOME cannot follow passwd.
+  export SATURN_SKILLS__DIR="${SATURN_SKILLS__DIR:-$R/skills}"
+  export SATURN_TOOLS__BASH__HOME="$R/workspace"
+fi
+export SATURN_WORKSPACE__ROOT="$R/workspace"
+export SATURN_TOOLS__BASH__WORKING_DIR="$R/workspace"
+export SATURN_TOOLS__BASH__NAMESPACE_PID_FILE="$NS_PID_FILE"
+export SATURN_TOOLS__BASH__NAMESPACE_ROOT="$R/agentroot/merged"
 
 anchor_supervisor() {
   CHILD_PID=""
@@ -106,12 +124,12 @@ READY=0
 for ((i=0; i<2000; i++)); do
   if python3 - <<'CHECK' 2>/dev/null
 import json, os, stat
-path = "/run/saturn-agent-ns.pid"
+path = os.environ["SATURN_TOOLS__BASH__NAMESPACE_PID_FILE"]
 st = os.lstat(path)
 assert stat.S_ISREG(st.st_mode) and st.st_uid == 0 and stat.S_IMODE(st.st_mode) == 0o600
 with open(path) as f:
     r = json.load(f)
-assert r["version"] == 1 and r["root"] == "/data/agentroot/merged"
+assert r["version"] == 1 and r["root"] == os.environ["SATURN_TOOLS__BASH__NAMESPACE_ROOT"]
 pid = r["pid"]
 with open(f"/proc/{pid}/stat") as f:
     assert int(f.read().rsplit(")", 1)[1].split()[19]) == r["start_time"]

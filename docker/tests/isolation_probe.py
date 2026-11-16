@@ -18,7 +18,9 @@ import tempfile
 import time
 import traceback
 
-MANIFEST = Path('/run/saturn-agent-ns.pid')
+# The entrypoint's canvas layout; the defaults are the single-canvas one.
+DATA_ROOT = os.environ.get('SATURN_PATHS__DATA_ROOT', '/data')
+MANIFEST = Path(os.environ.get('SATURN_TOOLS__BASH__NAMESPACE_PID_FILE', '/run/saturn-agent-ns.pid'))
 # Package mirrors can take over a minute through the worker's verified network.
 # Keep every command mandatory and bounded, with enough enclosing probe budget
 # for all three APT calls plus curl and the namespace assertions.
@@ -33,7 +35,7 @@ def worker(record, code, *args):
          '--net', f'--root=/proc/{record["pid"]}/root',
          f'--wd=/proc/{record["pid"]}/root', '--setuid=0', '--setgid=0', '--',
          '/usr/bin/env', '-i', 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
-         'HOME=/data/workspace', '/usr/bin/python3', '-c', code, *map(str, args)],
+         f'HOME={DATA_ROOT}/workspace', '/usr/bin/python3', '-c', code, *map(str, args)],
         capture_output=True, text=True, timeout=WORKER_PROBE_TIMEOUT_SECS)
     if result.returncode:
         raise RuntimeError(f'worker boundary probe failed: {result.stdout}\n{result.stderr}')
@@ -206,7 +208,7 @@ def main():
     agent = pwd.getpwnam('agent')
     # Use genuine device nodes, not permission-denied regular files. Core
     # credentials + agent fsuid match the file-helper domain without userns caps.
-    device_paths = ['/data/workspace/isolation-device-probe', '/data/uploads/isolation-device-probe']
+    device_paths = [f'{DATA_ROOT}/workspace/isolation-device-probe', f'{DATA_ROOT}/uploads/isolation-device-probe']
     for path in device_paths:
         os.mknod(path, stat.S_IFCHR | 0o666, os.makedev(1, 3))
         os.chmod(path, 0o666)
@@ -232,6 +234,8 @@ def main():
 import ctypes, errno, fcntl, json, os, socket, struct, sys, pathlib, subprocess, stat
 core, port, control, core_namespace = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4]
 package_timeout = int(sys.argv[5])
+data, manifest = sys.argv[6], sys.argv[7]
+state, workspace, uploads = data + '/state', data + '/workspace', data + '/uploads'
 assert os.getuid() == 0
 # Re-entering a mount namespace resets root/cwd to its namespace root. That
 # root must be the worker overlay, not an inherited core root hidden by chroot.
@@ -240,7 +244,7 @@ ns = os.open('/proc/self/ns/mnt', os.O_RDONLY)
 assert libc.setns(ns, 0x00020000) == 0, ctypes.get_errno()
 os.close(ns)
 assert os.readlink('/proc/self/root') == '/'
-assert not pathlib.Path('/data/state').exists()
+assert not pathlib.Path(state).exists()
 assert not pathlib.Path('/app/Caddyfile').exists()
 assert not pathlib.Path(control).exists()
 assert not any('.old-core-root-' in line for line in pathlib.Path('/proc/self/mountinfo').read_text().splitlines())
@@ -263,7 +267,7 @@ for reenter in (True, False):
                 os.chroot('.')
                 os.chdir('/')
             os.close(fd)
-            for protected in ('/data/state', '/app/Caddyfile', control):
+            for protected in (state, '/app/Caddyfile', control):
                 assert not pathlib.Path(protected).exists(), protected
             os._exit(0)
         except BaseException:
@@ -272,7 +276,7 @@ for reenter in (True, False):
             os._exit(1)
     _, status = os.waitpid(pid, 0)
     assert os.waitstatus_to_exitcode(status) == 0, 'nested chroot/namespace re-entry reached core'
-def check_pid1_aliases():
+def check_pid1_aliases(state='/data/state', manifest='/run/saturn-agent-ns.pid'):
     # Denied aliases are a real boundary, not a reason to make PID1 dumpable.
     # Core already audited pinned kernel root/cwd/stdio handles positively.
     for alias in ('/proc/1/root', '/proc/1/cwd'):
@@ -281,9 +285,9 @@ def check_pid1_aliases():
         except PermissionError:
             continue
         assert target == '/', ('PID1 alias not contained', alias, target)
-        assert not pathlib.Path(alias + '/data/state').exists()
+        assert not pathlib.Path(alias + state).exists()
         assert not pathlib.Path(alias + '/app/Caddyfile').exists()
-        assert not pathlib.Path(alias + '/run/saturn-agent-ns.pid').exists()
+        assert not pathlib.Path(alias + manifest).exists()
     try:
         handles = set(os.listdir('/proc/1/fd'))
     except PermissionError:
@@ -298,8 +302,8 @@ def check_pid1_aliases():
             continue
         assert target == '/dev/null' and stat.S_ISCHR(info.st_mode) and info.st_rdev == os.makedev(1, 3), \
             'PID1 exposes a non-null descriptor'
-check_pid1_aliases()
-for path in ('/data/workspace/isolation-device-probe', '/data/uploads/isolation-device-probe'):
+check_pid1_aliases(state, manifest)
+for path in (workspace + '/isolation-device-probe', uploads + '/isolation-device-probe'):
     try:
         device = os.open(path, os.O_RDONLY)
     except OSError as error:
@@ -323,20 +327,20 @@ else:
     finally:
         os.unlink('/root/isolation-device-probe')
 # NODEV/NOSUID are security boundaries, not agent-remountable preferences.
-for target in ('/', '/proc', '/data/workspace', '/data/uploads'):
+for target in ('/', '/proc', workspace, uploads):
     result = subprocess.run(['/usr/bin/mount', '-o', 'remount,bind,dev,suid', target],
                             capture_output=True)
     assert result.returncode != 0, ('worker cleared locked mount restrictions', target)
 for line in pathlib.Path('/proc/self/mountinfo').read_text().splitlines():
     fields = line.split()
     point, flags = fields[4], set(fields[5].split(','))
-    if point == '/' or point == '/proc' or point.startswith('/data/workspace') or point.startswith('/data/uploads'):
+    if point == '/' or point == '/proc' or point.startswith(workspace) or point.startswith(uploads):
         assert {'nodev', 'nosuid'} <= flags, (point, flags)
     if point == '/proc':
         assert 'noexec' in flags and fields[fields.index('-') + 1] == 'proc', (point, fields)
 
-assert not pathlib.Path('/data/state').exists()
-assert not pathlib.Path('/run/saturn-agent-ns.pid').exists()
+assert not pathlib.Path(state).exists()
+assert not pathlib.Path(manifest).exists()
 assert not pathlib.Path('/dev/vda').exists()
 assert not pathlib.Path('/dev/vdb').exists()
 assert not pathlib.Path('/dev/net/tun').exists()
@@ -353,7 +357,7 @@ for p in pathlib.Path('/proc').iterdir():
             namespace = os.readlink(p / 'ns/pid')
             assert namespace != core_namespace, ('core PID namespace visible', p)
             assert os.readlink(p / 'ns/user') == worker_userns, ('initial-user trusted helper survives readiness', p)
-            for protected in ('/data/state', '/app/Caddyfile', control):
+            for protected in (state, '/app/Caddyfile', control):
                 assert not (p / 'root' / protected.lstrip('/')).exists(), (p, protected)
             environ = (p / 'environ').read_bytes()
         except (FileNotFoundError, PermissionError):
@@ -373,9 +377,9 @@ for p in ('/usr/local/bin/entrypoint.sh', '/usr/local/bin/agent-ns.py', '/app/Ca
     assert not pathlib.Path(p).exists()
 for key in os.environ:
     assert 'OPERATOR' not in key and 'SESSION' not in key and 'CREDENTIALS' not in key
-home = pathlib.Path('/data/workspace')
+home = pathlib.Path(workspace)
 (home / 'isolation-file-probe').write_text('workspace writable')
-pathlib.Path('/data/uploads/isolation-upload-probe').write_text('uploads writable')
+pathlib.Path(uploads + '/isolation-upload-probe').write_text('uploads writable')
 assert pathlib.Path('/dev/null').is_char_device()
 assert pathlib.Path('/dev/urandom').is_char_device()
 assert os.read(os.open('/dev/urandom', os.O_RDONLY), 8)
@@ -401,7 +405,8 @@ subprocess.run(['apt-get', '-o', 'APT::Update::Pre-Invoke::=touch /tmp/package-h
 assert pathlib.Path('/tmp/package-hook-probe').exists()
 subprocess.run(['apt-get', 'install', '-y', '--no-install-recommends', 'sl'], check=True, timeout=package_timeout)
 subprocess.run(['dpkg-query', '-s', 'sl'], check=True, stdout=subprocess.DEVNULL)
-''', core_pid, port, control, core_namespace, PACKAGE_COMMAND_TIMEOUT_SECS)
+''', core_pid, port, control, core_namespace, PACKAGE_COMMAND_TIMEOUT_SECS,
+                   DATA_ROOT, MANIFEST)
             assert sentinel.poll() is None, 'actual core sentinel was signalled or ptraced'
             assert listener.fileno() >= 0
             assert Path(control_path / 'secret').read_text() == 'core-only-test-secret'
