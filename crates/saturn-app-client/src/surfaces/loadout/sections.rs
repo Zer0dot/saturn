@@ -95,7 +95,7 @@ impl Summary {
         }
     }
 
-    fn count(count: usize) -> Self {
+    pub fn count(count: usize) -> Self {
         Self {
             text: (count > 0).then(|| count.to_string()),
             dim: None,

@@ -2,7 +2,7 @@
 #[cfg(any(target_arch = "wasm32", test))]
 mod browser_history;
 mod favorites;
-mod projection;
+pub(super) mod projection;
 pub(super) mod routes;
 mod state;
 

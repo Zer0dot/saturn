@@ -16,6 +16,12 @@ pub fn LoadoutView(
     #[props(default)]
     footer: Option<Element>,
     #[props(default)] unapplied: bool,
+    /// Work wait map for the selected agent's wait group (`None` hides Work).
+    #[props(default)]
+    work: Option<Element>,
+    /// Wait group size shown while Work is collapsed.
+    #[props(default)]
+    work_size: usize,
 ) -> Element {
     let prefix = model.instance_id.clone();
     let blocked = model.readonly || model.loading;
@@ -35,6 +41,13 @@ pub fn LoadoutView(
                 header { class: "loadout-heading",
                     if show_heading { h2 { "Loadout" } }
                     if model.readonly { span { class: "loadout-badge", "Read only" } }
+                }
+            }
+            // Work renders outside the loading gate so the map stays mounted
+            // (and sharp under the switch glass) while the next draft loads.
+            if let Some(work) = work {
+                Section { prefix: prefix.clone(), id: SectionId::Work, summary: Some(Summary::count(work_size)), changed: false,
+                    {work}
                 }
             }
             if model.loading {

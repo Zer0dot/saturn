@@ -344,3 +344,30 @@
 
 /* #464 rail: Recent section + stuck agents under Needs you. Flat rows read like the tree: name only. */
 .saturn-ui :is(.ui-shell-recent-list,.ui-shell-needs-list) .ui-shell-agent-text > span { display: none; }
+
+/* Work wait map (#466 PR4): mini pan/zoom canvas in the Loadout drawer. */
+.saturn-ui .work-map { position: relative; overflow: hidden; margin: 4px 0 0; border: 1px solid var(--ui-divider); border-radius: 8px; background: var(--ui-bg); cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; }
+.saturn-ui .work-map[data-grabbing=true] { cursor: grabbing; }
+.saturn-ui .work-map:focus-visible { outline: 2px solid var(--ui-focus); outline-offset: 2px; }
+.saturn-ui .work-map-plane { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+.saturn-ui .work-map-plane[data-animate=true] { transition: transform 280ms cubic-bezier(.2,.75,.2,1); }
+.saturn-ui .work-map-edges { position: absolute; inset: 0; overflow: visible; }
+.saturn-ui .work-map-edge { fill: none; stroke: #777168; stroke-width: 1.2; }
+.saturn-ui .work-map-edge.is-hot { stroke: var(--ui-text); stroke-width: 1.5; }
+.saturn-ui .work-map-edge.is-stuck { stroke: var(--ui-danger); }
+.saturn-ui .work-map-node { position: absolute; width: 84px; display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 4px 2px; border: 0; border-radius: 7px; background: transparent; color: var(--ui-text); font: inherit; font-size: 11.5px; font-weight: 600; cursor: pointer; transition: background 160ms; }
+.saturn-ui .work-map-node:hover { background: var(--ui-raised); }
+.saturn-ui .work-map-node[data-current=true] { background: var(--ui-selected); }
+.saturn-ui .work-map-node:focus-visible { outline: 2px solid var(--ui-focus); outline-offset: 1px; }
+.saturn-ui .work-map-node .ui-shell-avatar { width: 24px; height: 24px; flex-basis: 24px; font-size: 10px; }
+.saturn-ui .work-map-name { max-width: 80px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.saturn-ui .work-map-node[data-status=idle] .work-map-name { color: var(--ui-muted); font-weight: 500; }
+.saturn-ui .work-map-fit { position: absolute; right: 6px; bottom: 6px; width: 26px; height: 26px; padding: 0; display: grid; place-items: center; border: 1px solid var(--ui-divider); border-radius: var(--ui-radius-control); background: var(--ui-raised); color: var(--ui-muted); cursor: pointer; }
+.saturn-ui .work-map-fit:hover { color: var(--ui-text); }
+.saturn-ui .work-map-fit svg { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.saturn-ui .work-map-hint { position: absolute; left: 6px; bottom: 6px; padding: 3px 7px; border: 1px solid var(--ui-divider); border-radius: 6px; background: var(--ui-raised); color: var(--ui-muted); font-size: 11px; line-height: 16px; opacity: 0; transition: opacity 180ms ease; pointer-events: none; white-space: nowrap; }
+.saturn-ui .work-map[data-hint=true] .work-map-hint { opacity: 1; }
+.saturn-ui .work-map-hint kbd { display: inline-block; margin-right: 5px; padding: 0 4px; border: 1px solid #4b453d; border-radius: 4px; color: #c4b7a4; font: 10px var(--ui-mono); }
+.saturn-ui [data-hotkey-hints="false"] .work-map-hint { display: none; }
+@media (hover: none) { .saturn-ui .work-map-hint { display: none; } }
+@media (prefers-reduced-motion: reduce) { .saturn-ui .work-map-plane[data-animate=true], .saturn-ui .work-map-hint, .saturn-ui .work-map-node { transition: none; } }
