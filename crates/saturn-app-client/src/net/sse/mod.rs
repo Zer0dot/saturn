@@ -82,6 +82,9 @@ pub struct SseSignals {
     pub drafts: Signal<DraftsState>,
     pub host_grants_rev: Signal<HostGrantsRevision>,
     pub skill_loadout_rev: Signal<SkillLoadoutRevision>,
+    /// Production rail: canvas wait graph and the user's send-ordered Recent.
+    pub work: Signal<WorkState>,
+    pub recent_sends: Signal<RecentSendsState>,
 }
 
 impl SseSignals {
@@ -196,6 +199,8 @@ pub fn connect_sse(ctx: SseSignals) {
     let codex_revision_reconnect = ctx.codex_status_revision;
     let claude_reconnect = ctx.claude_status;
     let claude_revision_reconnect = ctx.claude_status_revision;
+    let mut work_reconnect = ctx.work;
+    let mut recent_reconnect = ctx.recent_sends;
     let on_open = Closure::<dyn FnMut()>::new(move || {
         history_stream.write().set_connected(true);
         let mut c = conn.write();
@@ -204,6 +209,9 @@ pub fn connect_sse(ctx: SseSignals) {
         c.reconnecting = false;
         drop(c);
         clear_all_compacting(&mut graph_reconnect.write());
+        // Waits and sends that happened while disconnected aren't replayed.
+        work_reconnect.write().invalidate();
+        recent_reconnect.write().invalidate();
         // The invalidation event is not replayed. If it landed while SSE was
         // disconnected, this authoritative status read closes a mounted
         // Settings view before its next Refresh click.
@@ -324,7 +332,14 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
             ephemeral_parent_id,
             avatar_path,
         ),
-        SseEvent::AgentTerminated { id, reason } => handle_agent_terminated(ctx, id, reason),
+        SseEvent::AgentTerminated { id, reason } => {
+            let mut work = ctx.work;
+            let mut w = work.write();
+            w.graph.remove_agent(&id);
+            w.invalidate();
+            drop(w);
+            handle_agent_terminated(ctx, id, reason)
+        }
         SseEvent::AgentRestored {
             id,
             title,
@@ -347,25 +362,37 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
             created_at,
             workstream: _,
             attachments,
-        } => handle_message_sent(
-            ctx,
-            id,
-            sender,
-            to,
-            msg_type,
-            urgency,
-            payload,
-            created_at,
-            attachments,
-        ),
+        } => {
+            if sender.kind == "user" && msg_type == "standard" {
+                if let Some(user_id) = sender.id.as_deref() {
+                    ctx.recent_sends.clone().write().record_send(user_id, &to);
+                }
+            }
+            handle_message_sent(
+                ctx,
+                id,
+                sender,
+                to,
+                msg_type,
+                urgency,
+                payload,
+                created_at,
+                attachments,
+            )
+        }
         SseEvent::MessageProcessed { id, agent_id } => handle_message_processed(ctx, id, agent_id),
         SseEvent::MessageDeleted { id, agent_id, .. } => handle_message_deleted(ctx, id, agent_id),
-        SseEvent::CallbackCreated { id, from, to } => handle_callback_created(ctx, id, from, to),
+        SseEvent::CallbackCreated { id, from, to } => {
+            // Endpoints may be forks; `/work` normalizes them to parents.
+            ctx.work.clone().write().invalidate();
+            handle_callback_created(ctx, id, from, to)
+        }
         SseEvent::CallbackFulfilled {
             id,
             response,
             options,
         } => {
+            ctx.work.clone().write().graph.remove_callback(&id);
             let mut asked = ctx.asked_edges;
             asked.write().by_callback.remove(&id);
             let now = js_sys::Date::now();
@@ -380,6 +407,7 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
             handle_callback_cleanup(ctx, id);
         }
         SseEvent::CallbackFailed { id, reason } => {
+            ctx.work.clone().write().graph.remove_callback(&id);
             let mut asked = ctx.asked_edges;
             asked.write().by_callback.remove(&id);
             let now = js_sys::Date::now();
@@ -393,7 +421,15 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
             handle_history_updated(ctx, agent_id, entry)
         }
         SseEvent::AgentUpdated { id, title } => handle_agent_updated(ctx, id, title),
-        SseEvent::AgentStatusChanged { id, status } => handle_status_changed(ctx, id, status),
+        SseEvent::AgentStatusChanged { id, status } => {
+            if status == "terminated" {
+                let mut work = ctx.work;
+                let mut w = work.write();
+                w.graph.remove_agent(&id);
+                w.invalidate();
+            }
+            handle_status_changed(ctx, id, status)
+        }
         SseEvent::AgentErrored { id, error_message } => {
             handle_agent_errored(ctx, id, error_message)
         }
@@ -456,6 +492,7 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
             question,
             options,
         } => {
+            ctx.work.clone().write().invalidate();
             let mut asked = ctx.asked_edges;
             asked.write().by_callback.insert(
                 callback_id.clone(),

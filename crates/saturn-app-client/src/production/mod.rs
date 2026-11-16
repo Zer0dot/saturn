@@ -5,6 +5,7 @@ mod contract;
 mod conversation;
 mod management;
 mod navigation;
+mod rail;
 mod shortcuts;
 
 // Every real adapter is integrated. Still opt-in behind compile feature and
@@ -71,6 +72,9 @@ pub(crate) fn ProductionRoot() -> Element {
         slash_skills,
     );
     let mut nav = navigation::use_navigation(chat.needs_you.clone());
+    let rail = rail::use_rail();
+    nav.navigation.stuck_agents = rail.stuck;
+    nav.navigation.recent_sent = rail.recent;
     let on_management_committed =
         use_callback(move |completion: management::ManagementCommitted| {
             // The leaf has already rechecked its session. The sole selection owner

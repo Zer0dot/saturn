@@ -23,6 +23,7 @@ struct Presentation {
     sidebar: SidebarState,
     needs_open: bool,
     favorites_open: bool,
+    recent_open: bool,
     agents_open: bool,
     launcher_open: bool,
     query: String,
@@ -39,6 +40,7 @@ impl Default for Presentation {
             },
             needs_open: true,
             favorites_open: true,
+            recent_open: true,
             agents_open: true,
             launcher_open: false,
             query: String::new(),
@@ -236,6 +238,10 @@ pub(super) fn use_navigation(needs_you: Vec<NeedsYouRow>) -> NavigationAdapter {
                 let open = presentation.peek().favorites_open;
                 presentation.write().favorites_open = !open;
             }
+            ShellIntent::ToggleRecent => {
+                let open = presentation.peek().recent_open;
+                presentation.write().recent_open = !open;
+            }
             ShellIntent::ToggleSwarm => {
                 let open = presentation.peek().agents_open;
                 presentation.write().agents_open = !open;
@@ -399,13 +405,16 @@ pub(super) fn use_navigation(needs_you: Vec<NeedsYouRow>) -> NavigationAdapter {
             user_name,
             agents,
             needs_you,
+            stuck_agents: Vec::new(),
             selected_agent: selected,
             needs_open: p.needs_open,
             favorites_open: p.favorites_open,
+            recent_open: p.recent_open,
             swarm_open: p.agents_open,
             launcher_open: p.launcher_open,
             launcher_query: p.query,
             recent_agents: p.recent,
+            recent_sent: Vec::new(),
         },
         header,
         sidebar: p.sidebar,

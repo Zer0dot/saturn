@@ -21,6 +21,8 @@ mod rtk;
 mod settings;
 mod skills;
 mod web_search;
+#[cfg(feature = "ui-production")]
+mod work;
 
 // Glob re-exports avoid the bin-crate unused_imports lint per-name re-exports trip.
 pub use agents::*;
@@ -42,6 +44,8 @@ pub use rtk::*;
 pub use settings::*;
 pub use skills::*;
 pub use web_search::*;
+#[cfg(feature = "ui-production")]
+pub use work::*;
 
 pub const BASE_URL: &str = "/api/v1";
 

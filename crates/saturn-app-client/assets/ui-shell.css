@@ -341,3 +341,6 @@
 .saturn-ui .ui-shell-loadout .loadout-apply-footer { position: absolute; left: 0; right: 0; bottom: 0; padding: 12px 15px; background: #111213; }
 .saturn-ui .ui-shell-loadout-scroll:has(.loadout-apply-footer[data-open=true]) .ui-shell-scroll-content { padding-bottom: 64px; }
 .saturn-ui .ui-shell-loadout-edges:has(.loadout-apply-footer[data-open=true])::after { bottom: 57px; }
+
+/* #464 rail: Recent section + stuck agents under Needs you. Flat rows read like the tree: name only. */
+.saturn-ui :is(.ui-shell-recent-list,.ui-shell-needs-list) .ui-shell-agent-text > span { display: none; }

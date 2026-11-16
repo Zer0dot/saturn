@@ -122,6 +122,8 @@ pub struct NeedsYouRow {
 pub fn needs_you_total(rows: &[NeedsYouRow]) -> usize {
     rows.iter().map(|row| row.pending_requests).sum()
 }
+/// Rows the rail's Recent section shows.
+pub const RECENT_VISIBLE: usize = 5;
 #[derive(Clone, Debug, PartialEq)]
 pub struct NavigationModel {
     pub agent_menu: Option<AgentMenuModel>,
@@ -129,13 +131,41 @@ pub struct NavigationModel {
     pub user_name: String,
     pub agents: Vec<AgentRow>,
     pub needs_you: Vec<NeedsYouRow>,
+    /// Agents in a circular wait (`work_graph::WorkGraph::stuck_agents`), listed under Needs you.
+    pub stuck_agents: Vec<String>,
     pub selected_agent: Option<String>,
     pub needs_open: bool,
     pub favorites_open: bool,
+    pub recent_open: bool,
     pub swarm_open: bool,
     pub launcher_open: bool,
     pub launcher_query: String,
+    /// Launcher history (selection-ordered); unrelated to the rail's Recent.
     pub recent_agents: Vec<String>,
+    /// Agents by the user's last send, newest first. Selection never reorders it.
+    pub recent_sent: Vec<String>,
+}
+impl NavigationModel {
+    /// Stuck agents that resolve to a rail row, in the given order.
+    pub fn stuck_rows(&self) -> Vec<&AgentRow> {
+        resolve_rows(&self.agents, &self.stuck_agents, usize::MAX)
+    }
+    /// Pending requests plus stuck agents: the Needs you header count.
+    pub fn needs_you_count(&self) -> usize {
+        needs_you_total(&self.needs_you) + self.stuck_rows().len()
+    }
+    /// Up to [`RECENT_VISIBLE`] agents the user last sent to that are still on the rail.
+    pub fn recent_rows(&self) -> Vec<&AgentRow> {
+        resolve_rows(&self.agents, &self.recent_sent, RECENT_VISIBLE)
+    }
+}
+fn resolve_rows<'a>(agents: &'a [AgentRow], ids: &[String], limit: usize) -> Vec<&'a AgentRow> {
+    let mut seen = std::collections::HashSet::new();
+    ids.iter()
+        .filter(|id| seen.insert(id.as_str()))
+        .filter_map(|id| agents.iter().find(|agent| &agent.id == id))
+        .take(limit)
+        .collect()
 }
 impl Default for NavigationModel {
     fn default() -> Self {
@@ -145,13 +175,16 @@ impl Default for NavigationModel {
             user_name: String::new(),
             agents: Vec::new(),
             needs_you: Vec::new(),
+            stuck_agents: Vec::new(),
             selected_agent: None,
             needs_open: false,
             favorites_open: true,
+            recent_open: true,
             swarm_open: false,
             launcher_open: false,
             launcher_query: String::new(),
             recent_agents: Vec::new(),
+            recent_sent: Vec::new(),
         }
     }
 }
@@ -221,6 +254,7 @@ pub enum ShellIntent {
     SidebarChanged(SidebarState),
     ToggleNeeds,
     ToggleFavorites,
+    ToggleRecent,
     ToggleSwarm,
     ToggleLauncher,
     LauncherQuery(String),
@@ -302,7 +336,7 @@ mod tests {
     #[test]
     fn favorites_default_open_without_changing_other_navigation_defaults() {
         let model = NavigationModel::default();
-        assert!(model.favorites_open);
+        assert!(model.favorites_open && model.recent_open);
         assert!(
             model.user_name.is_empty() && model.agents.is_empty() && model.needs_you.is_empty()
         );
@@ -391,6 +425,51 @@ mod tests {
         assert!(ShellIntent::SelectAgent("atlas".into()).closes_compact_navigation());
         assert!(ShellIntent::NewChat.closes_compact_navigation());
         assert!(!ShellIntent::ToggleSidebar.closes_compact_navigation());
+    }
+    fn row(id: &str) -> AgentRow {
+        AgentRow {
+            id: id.into(),
+            name: id.to_uppercase(),
+            role: String::new(),
+            initial: id[..1].to_uppercase(),
+            avatar_src: None,
+            shape: AvatarShape::Circle,
+            depth: 0,
+            status: AgentStatus::Idle,
+            stale: false,
+            favorite: false,
+        }
+    }
+    #[test]
+    fn stuck_agents_join_the_needs_you_count_only_when_on_the_rail() {
+        let model = NavigationModel {
+            agents: vec![row("a"), row("b")],
+            needs_you: vec![NeedsYouRow {
+                agent_id: "a".into(),
+                agent_name: "A".into(),
+                pending_requests: 2,
+                oldest_request_id: "q".into(),
+                safe_preview: String::new(),
+            }],
+            stuck_agents: vec!["b".into(), "gone".into(), "a".into()],
+            ..NavigationModel::default()
+        };
+        let stuck: Vec<_> = model.stuck_rows().iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(stuck, ["b", "a"]);
+        assert_eq!(model.needs_you_count(), 4);
+    }
+    #[test]
+    fn recent_keeps_send_order_skips_unknown_and_caps_at_five() {
+        let model = NavigationModel {
+            agents: ["a", "b", "c", "d", "e", "f", "g"].map(row).to_vec(),
+            recent_sent: ["g", "x", "a", "g", "b", "c", "d", "e", "f"]
+                .map(String::from)
+                .to_vec(),
+            selected_agent: Some("f".into()),
+            ..NavigationModel::default()
+        };
+        let recent: Vec<_> = model.recent_rows().iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(recent, ["g", "a", "b", "c", "d"]);
     }
     #[test]
     fn needs_you_sums_requests_and_opens_agent_request_not_generic_dialog() {

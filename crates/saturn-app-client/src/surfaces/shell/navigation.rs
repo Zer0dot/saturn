@@ -2,13 +2,22 @@ use super::*;
 use dioxus::prelude::*;
 
 #[component]
-pub fn AgentAvatar(agent: AgentRow) -> Element {
-    let class = format!("ui-shell-avatar ui-shell-avatar-{}", agent.status.class());
+pub fn AgentAvatar(agent: AgentRow, #[props(default)] stuck: bool) -> Element {
+    // A stuck agent reuses the error outline; an errored one already has it.
+    let class = format!(
+        "ui-shell-avatar ui-shell-avatar-{}{}",
+        agent.status.class(),
+        if stuck && agent.status != AgentStatus::Error {
+            " ui-shell-avatar-error"
+        } else {
+            ""
+        }
+    );
     let mut failed_src = use_signal(|| None::<String>);
     let source = agent
         .avatar_src
         .filter(|src| failed_src.read().as_ref() != Some(src));
-    rsx! { span { class, aria_hidden: "true",
+    rsx! { span { class, aria_hidden: "true", title: if stuck { "Stuck" },
         AvatarOrbit { front: false }
         if let Some(src) = source {
             img { class:"ui-shell-avatar-image", src:src.clone(), alt:"", onerror:move |_| failed_src.set(Some(src.clone())) }
@@ -69,7 +78,10 @@ pub fn ShellNavigation(
     let needs_id = format!("{id}-needs");
     let tree_id = format!("{id}-agents");
     let favorites_id = format!("{id}-favorites");
-    let total = needs_you_total(&navigation.needs_you);
+    let total = navigation.needs_you_count();
+    let stuck_rows: Vec<AgentRow> = navigation.stuck_rows().into_iter().cloned().collect();
+    let recent_rows: Vec<AgentRow> = navigation.recent_rows().into_iter().cloned().collect();
+    let recent_id = format!("{id}-recent");
     let branches = branch_rows(&navigation.agents);
     let favorite_count = navigation
         .agents
@@ -124,6 +136,9 @@ pub fn ShellNavigation(
                                 span { class: "ui-shell-count", "{request.pending_requests}" }
                             }
                         }
+                        for agent in stuck_rows {
+                            AgentNavRow { key: "stuck-{agent.id}", prefix: id.clone(), section: "stuck", selected: navigation.selected_agent.as_ref() == Some(&agent.id), agent: AgentRow { depth: 0, ..agent }, stuck: true, on_intent }
+                        }
                     }
                 }
                 if favorite_count > 0 {
@@ -140,6 +155,20 @@ pub fn ShellNavigation(
                         scroll_edges::ScrollBoundary { id: favorites_id.clone(), class: "ui-shell-favorites-scroll-frame", viewport_class: "ui-shell-favorites-list", hidden: !navigation.favorites_open,
                             for agent in navigation.agents.iter().filter(|agent| agent.favorite) {
                                 FavoriteNavRow { key: "fav-{agent.id}", prefix: id.clone(), agent: agent.clone(), selected: navigation.selected_agent.as_ref() == Some(&agent.id), on_intent }
+                            }
+                        }
+                    }
+                }
+                if !recent_rows.is_empty() {
+                    section { class: "ui-shell-recent", aria_label: "Recent",
+                        button { class: "ui-shell-section-toggle", aria_expanded: navigation.recent_open.to_string(), aria_controls: recent_id.clone(),
+                            aria_label: "Recent", onclick: move |_| on_intent.call(ShellIntent::ToggleRecent),
+                            span { class: "ui-shell-disclosure", aria_hidden: "true", if navigation.recent_open { "⌄" } else { "›" } }
+                            span { class: "ui-shell-label", "Recent" }
+                        }
+                        div { id: recent_id, class: "ui-shell-recent-list", hidden: !navigation.recent_open,
+                            for agent in recent_rows {
+                                AgentNavRow { key: "recent-{agent.id}", prefix: id.clone(), section: "recent", selected: navigation.selected_agent.as_ref() == Some(&agent.id), agent: AgentRow { depth: 0, ..agent }, on_intent }
                             }
                         }
                     }
@@ -287,6 +316,10 @@ fn AgentNavRow(
     prefix: String,
     agent: AgentRow,
     selected: bool,
+    /// Id namespace so the same agent can appear in several sections.
+    #[props(default = "tree")]
+    section: &'static str,
+    #[props(default)] stuck: bool,
     on_intent: EventHandler<ShellIntent>,
 ) -> Element {
     let depth = agent.depth.min(2);
@@ -298,8 +331,9 @@ fn AgentNavRow(
     let context_id = agent.id.clone();
     let keyboard_id = agent.id.clone();
     let label = format!(
-        "{} · {}{}",
+        "{}{} · {}{}",
         agent.name,
+        if stuck { " · Stuck" } else { "" },
         agent.status.label(),
         if agent.stale { " · stale" } else { "" }
     );
@@ -318,8 +352,8 @@ fn AgentNavRow(
                     on_intent.call(ShellIntent::OpenAgentMenu { agent_id: keyboard_id.clone(), x, y });
                 }
             },
-            AgentAvatar { agent: agent.clone() }
-            span { class: "ui-shell-label ui-shell-agent-text", names::AgentName { id: format!("{prefix}-tree-name-{}", agent.id), name: agent.name.clone() } names::AgentName { id: format!("{prefix}-tree-role-{}", agent.id), name: agent.role.clone(), detail: true } }
+            AgentAvatar { agent: agent.clone(), stuck }
+            span { class: "ui-shell-label ui-shell-agent-text", names::AgentName { id: format!("{prefix}-{section}-name-{}", agent.id), name: agent.name.clone() } names::AgentName { id: format!("{prefix}-{section}-role-{}", agent.id), name: agent.role.clone(), detail: true } }
             span { class: "ui-shell-row-status ui-shell-status-{agent.status.class()}", "data-stale": agent.stale.to_string(), aria_hidden: "true" }
         }
     }
