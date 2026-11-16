@@ -112,12 +112,12 @@ impl Config {
     pub fn protected_paths_resolved(&self) -> Vec<String> {
         let mut out = Vec::with_capacity(self.tools.protected_paths.len() + 3);
         let db_path = &self.database.path;
-        // Anchored match only, so `/tmp/foo:memory:bar.db` isn't misdetected.
-        let is_in_memory = db_path == ":memory:"
-            || db_path.starts_with(":memory:?")
-            || db_path.starts_with("file::memory:")
-            || db_path.contains("?mode=memory")
-            || db_path.contains("&mode=memory");
+        let is_in_memory = self.database_is_in_memory();
+        if let Some(us) = self.user_store_path() {
+            for suffix in ["", "-wal", "-shm", "-journal", ".import"] {
+                out.push(format!("{us}{suffix}"));
+            }
+        }
         if !is_in_memory {
             out.push(db_path.clone());
             out.push(format!("{}-wal", db_path));
@@ -129,6 +129,30 @@ impl Config {
         }
         out.extend(self.tools.protected_paths.iter().cloned());
         out
+    }
+
+    fn database_is_in_memory(&self) -> bool {
+        let db_path = &self.database.path;
+        // Anchored match only, so `/tmp/foo:memory:bar.db` isn't misdetected.
+        db_path == ":memory:"
+            || db_path.starts_with(":memory:?")
+            || db_path.starts_with("file::memory:")
+            || db_path.contains("?mode=memory")
+            || db_path.contains("&mode=memory")
+    }
+
+    /// Resolved user-store file: `[paths] user_store`, else `user.db` beside
+    /// `database.path`. `None` only for an in-memory database with no explicit
+    /// store (tests) — that runtime keeps everything in its one database.
+    pub fn user_store_path(&self) -> Option<String> {
+        if let Some(path) = self.paths.user_store.as_deref().filter(|p| !p.is_empty()) {
+            return Some(path.to_string());
+        }
+        if self.database_is_in_memory() {
+            return None;
+        }
+        let db = std::path::Path::new(&self.database.path);
+        Some(db.with_file_name("user.db").to_string_lossy().into_owned())
     }
 
     /// Validates every `[models.*]` entry; built-ins are trusted, skipped.
@@ -222,16 +246,20 @@ impl Config {
             Err(config::ConfigError::NotFound(_)) => None,
             Err(e) => return Err(e),
         };
-        let Some(root) = root else {
-            return first.try_deserialize();
+        let mut loaded: Self = match root {
+            None => first.try_deserialize()?,
+            Some(root) => {
+                let mut builder = sources();
+                for (key, value) in data_root_defaults(&root)
+                    .map_err(|e| config::ConfigError::Message(e.to_string()))?
+                {
+                    builder = builder.set_default(key, value)?;
+                }
+                builder.build()?.try_deserialize()?
+            }
         };
-        let mut builder = sources();
-        for (key, value) in
-            data_root_defaults(&root).map_err(|e| config::ConfigError::Message(e.to_string()))?
-        {
-            builder = builder.set_default(key, value)?;
-        }
-        builder.build()?.try_deserialize()
+        loaded.skills.canvas_id = loaded.paths.canvas_id.clone();
+        Ok(loaded)
     }
 }
 

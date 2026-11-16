@@ -260,22 +260,10 @@ pub(super) async fn import_skill(
     }
 
     match db::get_skill(&state.pool, &prepared.name).await {
-        Ok(Some(_)) => {
-            return error_response(
-                StatusCode::CONFLICT,
-                "skill_exists",
-                "Skill with this name already exists; use PUT /skills/{name} to update",
-            )
-        }
+        Ok(Some(_)) => return super::crud::skill_name_taken(),
         Ok(None) => {}
         Err(error) => return db_error(error),
     }
-    if let Err(error) =
-        skills::storage::write_new_skill_files_atomically(&root, &prepared.name, &prepared.files)
-    {
-        return storage_error(error);
-    }
-
     let now = chrono::Utc::now().timestamp();
     let row = skills::index::skill_row_from_parts(
         &prepared.name,
@@ -284,9 +272,20 @@ pub(super) async fn import_skill(
         &prepared.name,
         now,
     );
-    if let Err(error) = db::insert_skill(&state.pool, &row).await {
-        let _ = skills::storage::remove_new_skill(&root, &prepared.name);
-        return db_error(error);
+    // Claim the catalog name before writing the (possibly shared) skills dir.
+    let canvas = &state.config.skills.canvas_id;
+    match db::claim_skill(&state.pool, &row, canvas).await {
+        Ok(true) => {}
+        Ok(false) => return super::crud::skill_name_taken(),
+        Err(error) => return db_error(error),
+    }
+    if let Err(error) =
+        skills::storage::write_new_skill_files_atomically(&root, &prepared.name, &prepared.files)
+    {
+        if let Err(release) = db::release_skill_claim(&state.pool, &row, canvas).await {
+            tracing::warn!(skill = %prepared.name, error = %release, "failed to release skill claim");
+        }
+        return storage_error(error);
     }
     events::emit(
         &state.events,

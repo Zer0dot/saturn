@@ -229,6 +229,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err(format!("Invalid bash configuration: {message}").into());
     }
     config.api.validate_path_prefix()?;
+    config.paths.validate_canvas_id()?;
 
     saturn::tools::agent_ns::initialize_runtime(&config)
         .await
@@ -266,8 +267,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!("Loaded staged canvas import into the runtime database");
     }
 
-    let pool = saturn::create_pool(&config.database).await?;
-    saturn::run_migrations(&pool).await?;
+    // Canvas ladder, then the host-level user store (identity, provider
+    // credentials, skills catalog) shared by every canvas runtime.
+    let user_store_path = config.user_store_path();
+    let pool = saturn::db::user_store::open(
+        &config.database,
+        user_store_path.as_deref(),
+        &config.paths.canvas_id,
+    )
+    .await?;
 
     // Seed sentinel system user: owns BYOK provider-key rows (owner_user_id
     // FK), filtered from GET /users so it's never an assignable participant.
@@ -276,9 +284,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Reindex skills from disk (reconciles operator edits outside the API);
     // errors are non-fatal so a malformed SKILL.md can't abort startup.
     if config.skills.enabled {
-        if let Err(e) =
-            saturn::skills::index::reindex_skills(&pool, std::path::Path::new(&config.skills.dir))
-                .await
+        if let Err(e) = saturn::skills::index::reindex_skills(
+            &pool,
+            std::path::Path::new(&config.skills.dir),
+            &config.skills.canvas_id,
+        )
+        .await
         {
             tracing::warn!(error = %e, "skill reindex failed at startup");
         }
@@ -595,6 +606,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let watcher = saturn::watcher::WatcherRuntime::new();
     let demos = saturn::api::demos::DemoRegistry::default();
     let _demo_lifecycle = demos.bind_lifecycle(pool.clone(), events_tx.subscribe());
+    let github_reconcile = saturn::github_reconcile::ReconcileCache::new();
+    let github_pat_reconcile = saturn::github_reconcile::PatReconcileCache::new();
+    let user_store = saturn::user_store_sync::UserStoreSync::for_pool(
+        &pool,
+        &credential_key,
+        &config,
+        &provider_keys,
+        &models_overrides,
+        &github_reconcile,
+        &github_pat_reconcile,
+    )
+    .await?;
     let dispatcher_deps = saturn::dispatcher::DispatcherDeps {
         pool: pool.clone(),
         config: config.clone(),
@@ -614,6 +637,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         models_overrides: models_overrides.clone(),
         model_context: model_context.clone(),
         discovered_models: discovered_models.clone(),
+        user_store: user_store.clone(),
     };
     tokio::spawn(async move {
         run_dispatcher(dispatcher_deps).await;
@@ -638,8 +662,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         model_context,
         model_context_write: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         discovered_models,
-        github_reconcile: saturn::github_reconcile::ReconcileCache::new(),
-        github_pat_reconcile: saturn::github_reconcile::PatReconcileCache::new(),
+        github_reconcile,
+        github_pat_reconcile,
+        user_store,
         codex_login: saturn::api::auth_codex::CodexLoginState::default(),
     };
     // Keys/models may have shifted while down — re-point any tier stuck on a

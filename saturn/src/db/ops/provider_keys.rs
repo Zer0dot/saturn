@@ -4,7 +4,7 @@ use tracing::warn;
 use super::users::SYSTEM_USER_ID;
 use super::{new_id, now};
 
-// BYOK keys live in `credentials` under sentinel SYSTEM_USER_ID; `name` =
+// BYOK keys live in `user_credentials` under sentinel SYSTEM_USER_ID; `name` =
 // `ProviderName::as_str()`; (owner_user_id, name) UNIQUE → one row/provider.
 
 use crate::credentials::{decrypt, encrypt, CredentialKey};
@@ -17,11 +17,12 @@ pub async fn get_system_provider_keys(
     pool: &SqlitePool,
     credential_key: &CredentialKey,
 ) -> Result<ProviderKeys, sqlx::Error> {
-    let rows: Vec<(String, Vec<u8>)> =
-        sqlx::query_as("SELECT name, encrypted_value FROM credentials WHERE owner_user_id = ?")
-            .bind(SYSTEM_USER_ID)
-            .fetch_all(pool)
-            .await?;
+    let rows: Vec<(String, Vec<u8>)> = sqlx::query_as(
+        "SELECT name, encrypted_value FROM user_credentials WHERE owner_user_id = ?",
+    )
+    .bind(SYSTEM_USER_ID)
+    .fetch_all(pool)
+    .await?;
 
     let mut keys = ProviderKeys::empty();
     for (name, blob) in rows {
@@ -62,7 +63,7 @@ pub async fn upsert_system_provider_key(
     // `created_at` deliberately keeps the original on update so the UI's
     // "set at <time>" doesn't bounce on re-POST.
     sqlx::query(
-        "INSERT INTO credentials (id, owner_user_id, name, encrypted_value, created_at)
+        "INSERT INTO user_credentials (id, owner_user_id, name, encrypted_value, created_at)
          VALUES (?, ?, ?, ?, ?)
          ON CONFLICT(owner_user_id, name) DO UPDATE SET encrypted_value = excluded.encrypted_value",
     )
@@ -84,7 +85,7 @@ pub async fn delete_system_provider_key(
     provider: ProviderName,
 ) -> Result<bool, sqlx::Error> {
     let name = provider.as_str();
-    let result = sqlx::query("DELETE FROM credentials WHERE owner_user_id = ? AND name = ?")
+    let result = sqlx::query("DELETE FROM user_credentials WHERE owner_user_id = ? AND name = ?")
         .bind(SYSTEM_USER_ID)
         .bind(name)
         .execute(pool)

@@ -853,6 +853,7 @@ async fn priority_handoff_status_tracks_actual_dispatcher_idle_and_next_claim() 
         models_overrides: ctx.models_overrides.clone(),
         model_context: state.model_context.clone(),
         discovered_models: state.discovered_models.clone(),
+        user_store: state.user_store.clone(),
     };
     let mut rx = state.events.subscribe();
     crate::common::create_test_message(&state.pool, &agent.id, "First delayed model request").await;

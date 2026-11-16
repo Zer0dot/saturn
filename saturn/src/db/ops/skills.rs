@@ -11,11 +11,21 @@ const SKILL_COLUMNS: &str =
 /// Upsert a skill row. Filesystem is the source of truth; this is a fast
 /// list/browse index, kept in sync by API handlers and startup reindex.
 pub async fn upsert_skill(pool: &SqlitePool, skill: &Skill) -> Result<(), sqlx::Error> {
+    upsert_skill_as(pool, skill, None).await
+}
+
+/// [`upsert_skill`], stamping a row this call creates with `canvas_id`; an existing row keeps
+/// its creating canvas.
+pub async fn upsert_skill_as(
+    pool: &SqlitePool,
+    skill: &Skill,
+    canvas_id: Option<&str>,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO skills (name, description, when_to_use, argument_hint, \
             allowed_tools_json, source_dir, disable_model_invocation, user_invocable, \
-            model, effort, created_by_agent_id, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+            model, effort, created_by_agent_id, created_at, updated_at, created_by_canvas) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
          ON CONFLICT(name) DO UPDATE SET \
             description = excluded.description, \
             when_to_use = excluded.when_to_use, \
@@ -41,19 +51,26 @@ pub async fn upsert_skill(pool: &SqlitePool, skill: &Skill) -> Result<(), sqlx::
     .bind(&skill.created_by_agent_id)
     .bind(skill.created_at)
     .bind(skill.updated_at)
+    .bind(canvas_id)
     .execute(pool)
     .await?;
     Ok(())
 }
 
-/// Insert a new skill index row without converting a concurrent create into an
-/// update. Create paths use this after atomically publishing the directory.
-pub async fn insert_skill(pool: &SqlitePool, skill: &Skill) -> Result<(), sqlx::Error> {
-    sqlx::query(
+/// Claim `skill.name` in the catalog for `canvas_id` before anything is
+/// written to disk. The name is unique across every canvas sharing the user
+/// store; `false` means another create (here or on another canvas) holds it.
+pub async fn claim_skill(
+    pool: &SqlitePool,
+    skill: &Skill,
+    canvas_id: &str,
+) -> Result<bool, sqlx::Error> {
+    let res = sqlx::query(
         "INSERT INTO skills (name, description, when_to_use, argument_hint, \
             allowed_tools_json, source_dir, disable_model_invocation, user_invocable, \
-            model, effort, created_by_agent_id, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            model, effort, created_by_agent_id, created_at, updated_at, created_by_canvas) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+         ON CONFLICT(name) DO NOTHING",
     )
     .bind(&skill.name)
     .bind(&skill.description)
@@ -68,9 +85,47 @@ pub async fn insert_skill(pool: &SqlitePool, skill: &Skill) -> Result<(), sqlx::
     .bind(&skill.created_by_agent_id)
     .bind(skill.created_at)
     .bind(skill.updated_at)
+    .bind(canvas_id)
     .execute(pool)
     .await?;
-    Ok(())
+    Ok(res.rows_affected() == 1)
+}
+
+/// Give back a claim whose disk write failed. Scoped to the claimant so it
+/// can never remove a row another canvas owns.
+pub async fn release_skill_claim(
+    pool: &SqlitePool,
+    skill: &Skill,
+    canvas_id: &str,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let released = sqlx::query(
+        "DELETE FROM skills WHERE name = ? AND created_by_canvas = ? AND created_at = ?",
+    )
+    .bind(&skill.name)
+    .bind(canvas_id)
+    .bind(skill.created_at)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if released == 1 {
+        sqlx::query("DELETE FROM agent_skills WHERE skill_name = ?")
+            .bind(&skill.name)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await
+}
+
+/// Canvas that created the skill. `None` for an unknown skill or a row with
+/// no recorded canvas (a single-database runtime), which is this canvas.
+pub async fn skill_canvas(pool: &SqlitePool, name: &str) -> Result<Option<String>, sqlx::Error> {
+    let row: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT created_by_canvas FROM skills WHERE name = ?")
+            .bind(name)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.and_then(|(canvas,)| canvas))
 }
 
 /// Fetch a single skill by name. `Ok(None)` when missing.
@@ -90,23 +145,36 @@ pub async fn list_skills(pool: &SqlitePool) -> Result<Vec<Skill>, sqlx::Error> {
     Ok(rows.into_iter().map(Into::into).collect())
 }
 
-/// Names-only list, for `reindex_skills` to find rows missing on disk.
-pub async fn list_skill_names(pool: &SqlitePool) -> Result<Vec<String>, sqlx::Error> {
-    let rows: Vec<(String,)> = sqlx::query_as("SELECT name FROM skills ORDER BY name ASC")
-        .fetch_all(pool)
-        .await?;
-    Ok(rows.into_iter().map(|(n,)| n).collect())
-}
-
 /// Hard-delete a skill row. Caller must move/delete the on-disk dir first,
-/// to preserve the "in DB implies exists on disk" invariant. Attachments
-/// cascade with the row.
+/// to preserve the "in DB implies exists on disk" invariant. This canvas's
+/// attachments go with it; another canvas's dangle and are ignored on read.
 pub async fn delete_skill(pool: &SqlitePool, name: &str) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
     sqlx::query("DELETE FROM skills WHERE name = ?")
         .bind(name)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
-    Ok(())
+    sqlx::query("DELETE FROM agent_skills WHERE skill_name = ?")
+        .bind(name)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
+}
+
+/// Names of skills created by `canvas_id` (or by no recorded canvas), for
+/// `reindex_skills`: a canvas only prunes catalog rows it owns.
+pub async fn list_own_skill_names(
+    pool: &SqlitePool,
+    canvas_id: &str,
+) -> Result<Vec<String>, sqlx::Error> {
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT name FROM skills WHERE created_by_canvas IS NULL OR created_by_canvas = ? \
+         ORDER BY name ASC",
+    )
+    .bind(canvas_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|(n,)| n).collect())
 }
 
 /// Attach a skill to an agent's prompt-visibility set. Returns `false` when

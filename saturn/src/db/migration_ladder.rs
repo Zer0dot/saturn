@@ -141,10 +141,9 @@ async fn every_migration_upgrades_to_head_preserving_fixture_data() {
                         .await
                         .unwrap();
                 }
-                // Code-only data migration: only reachable via run_migrations,
-                // which would also apply any later SQL migration.
+                // Code-only data migration: only reachable via the runner.
                 None => {
-                    run_migrations(&pool).await.unwrap();
+                    run_migrations_through(&pool, step).await.unwrap();
                     assert_eq!(
                         max_applied(&pool).await,
                         step,

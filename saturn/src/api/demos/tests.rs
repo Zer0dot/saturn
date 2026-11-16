@@ -333,6 +333,7 @@ async fn browser_state() -> AppState {
         discovered_models: Arc::new(RwLock::new(Vec::new())),
         github_reconcile: crate::github_reconcile::ReconcileCache::new(),
         github_pat_reconcile: crate::github_reconcile::PatReconcileCache::new(),
+        user_store: crate::user_store_sync::UserStoreSync::disabled(),
         codex_login: crate::api::auth_codex::CodexLoginState::default(),
     }
 }

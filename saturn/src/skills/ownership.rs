@@ -8,15 +8,26 @@
 use crate::db::{self, AgentStatus, Skill, SqlitePool};
 
 /// True iff caller may edit/delete `skill`; errors only on owner-lookup failure.
+///
+/// The owner lookup only means something on the canvas that created the
+/// skill: `own_canvas` cannot see another canvas's agents, so a skill
+/// attributed to an agent there stays locked (its owner is treated as live).
 pub async fn can_edit(
     pool: &SqlitePool,
     skill: &Skill,
     caller_id: &str,
+    own_canvas: &str,
 ) -> Result<bool, sqlx::Error> {
     let Some(owner) = skill.created_by_agent_id.as_deref() else {
         // Operator-imported skill, no attributed owner — open to all agents.
         return Ok(true);
     };
+    if db::skill_canvas(pool, &skill.name)
+        .await?
+        .is_some_and(|canvas| canvas != own_canvas)
+    {
+        return Ok(false);
+    }
     if owner == caller_id {
         return Ok(true);
     }

@@ -7,7 +7,7 @@ use super::{new_id, now};
 use crate::credentials::{decrypt, encrypt, CredentialKey};
 use crate::tools::web_search::types::SearchProvider;
 
-// Web-search keys share `credentials` with BYOK LLM keys; the prefix keeps
+// Web-search keys share `user_credentials` with BYOK LLM keys; the prefix keeps
 // the namespaces disjoint (LLM loader skips it, this loader requires it).
 pub const WEB_SEARCH_CRED_PREFIX: &str = "web_search.";
 
@@ -29,7 +29,7 @@ pub async fn get_system_web_search_keys(
     credential_key: &CredentialKey,
 ) -> Result<Vec<(SearchProvider, StoredWebSearchKey)>, sqlx::Error> {
     let rows: Vec<(String, Vec<u8>)> = sqlx::query_as(
-        "SELECT name, encrypted_value FROM credentials WHERE owner_user_id = ? AND name LIKE ?",
+        "SELECT name, encrypted_value FROM user_credentials WHERE owner_user_id = ? AND name LIKE ?",
     )
     .bind(SYSTEM_USER_ID)
     .bind(format!("{}%", WEB_SEARCH_CRED_PREFIX))
@@ -84,7 +84,7 @@ pub async fn upsert_system_web_search_key(
     let blob = encrypt(credential_key, plaintext);
     // `created_at` keeps the original on update so "set at" doesn't bounce.
     sqlx::query(
-        "INSERT INTO credentials (id, owner_user_id, name, encrypted_value, created_at)
+        "INSERT INTO user_credentials (id, owner_user_id, name, encrypted_value, created_at)
          VALUES (?, ?, ?, ?, ?)
          ON CONFLICT(owner_user_id, name) DO UPDATE SET encrypted_value = excluded.encrypted_value",
     )
@@ -105,7 +105,7 @@ pub async fn delete_system_web_search_key(
     pool: &SqlitePool,
     provider: SearchProvider,
 ) -> Result<bool, sqlx::Error> {
-    let result = sqlx::query("DELETE FROM credentials WHERE owner_user_id = ? AND name = ?")
+    let result = sqlx::query("DELETE FROM user_credentials WHERE owner_user_id = ? AND name = ?")
         .bind(SYSTEM_USER_ID)
         .bind(cred_name(provider))
         .execute(pool)

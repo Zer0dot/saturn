@@ -286,6 +286,9 @@ pub struct DispatcherDeps {
     pub model_context: Arc<std::sync::RwLock<crate::config::ModelContextOverrides>>,
     /// Discovered Anthropic models; refreshes propagate live, read per dispatch.
     pub discovered_models: Arc<std::sync::RwLock<crate::model_discovery::DiscoveredModels>>,
+    /// Reloads `provider_keys`/`models_overrides` when another canvas runtime
+    /// wrote the shared user store; checked every tick, before any dispatch.
+    pub user_store: crate::user_store_sync::UserStoreSync,
 }
 
 /// Dispatch slots this tick. Parked sync-`use_skill` callers are excluded
@@ -513,6 +516,7 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
         models_overrides,
         model_context,
         discovered_models,
+        user_store,
     } = deps;
     // Skill-scout fire tracker — process-lifetime, in-memory (resets on restart).
     let scout_tracker = crate::skills::scout::new_tracker();
@@ -567,6 +571,8 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
             sleep(poll_interval).await;
             continue;
         }
+
+        user_store.refresh().await;
 
         if workspace_retry_task
             .as_ref()

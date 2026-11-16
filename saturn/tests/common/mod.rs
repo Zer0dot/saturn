@@ -110,6 +110,21 @@ async fn build_app(
     saturn::watcher::WatcherRuntime,
     AppState,
 ) {
+    build_app_on(config, None).await
+}
+
+/// [`build_app`] over a caller-supplied pool; one with a user store attached
+/// gets the cross-runtime credential refresh, as in `main.rs`.
+async fn build_app_on(
+    config: Option<Config>,
+    pool: Option<SqlitePool>,
+) -> (
+    Router,
+    SqlitePool,
+    broadcast::Sender<SystemEvent>,
+    saturn::watcher::WatcherRuntime,
+    AppState,
+) {
     let mut cfg = config.unwrap_or_else(test_config);
     if cfg.session.secret.is_none() {
         cfg.session.secret = Some(TEST_SESSION_SECRET.to_string());
@@ -129,7 +144,10 @@ async fn build_app(
         cfg.discovery.openai_models_url = "http://127.0.0.1:1/unroutable".to_string();
         cfg.discovery.deepseek_models_url = "http://127.0.0.1:1/unroutable".to_string();
     }
-    let pool = test_pool().await;
+    let pool = match pool {
+        Some(pool) => pool,
+        None => test_pool().await,
+    };
     let (events_tx, _) = broadcast::channel::<SystemEvent>(1024);
     let cfg = Arc::new(cfg);
     let tiers = saturn::db::get_tier_settings(&pool, &cfg, &Vec::new(), &Default::default())
@@ -140,6 +158,25 @@ async fn build_app(
         .expect("get_dispatcher_cap must succeed on a fresh test DB");
     let test_merged_models = cfg.merged_models();
     let watcher = saturn::watcher::WatcherRuntime::new();
+    let provider_keys = Arc::new(std::sync::RwLock::new(
+        saturn::provider_keys::ProviderKeys::empty(),
+    ));
+    let models_overrides = Arc::new(std::sync::RwLock::new(
+        saturn::config::build_models_overrides(&test_merged_models),
+    ));
+    let github_reconcile = saturn::github_reconcile::ReconcileCache::new();
+    let github_pat_reconcile = saturn::github_reconcile::PatReconcileCache::new();
+    let user_store = saturn::user_store_sync::UserStoreSync::for_pool(
+        &pool,
+        &test_credential_key(),
+        &cfg,
+        &provider_keys,
+        &models_overrides,
+        &github_reconcile,
+        &github_pat_reconcile,
+    )
+    .await
+    .expect("user store probe must succeed");
     let state = AppState {
         pool: pool.clone(),
         config: cfg,
@@ -152,22 +189,19 @@ async fn build_app(
         watcher: watcher.clone(),
         dispatcher_control: Arc::new(std::sync::Mutex::new(Default::default())),
         dispatcher_cap: Arc::new(std::sync::atomic::AtomicUsize::new(dispatcher_cap)),
-        provider_keys: Arc::new(std::sync::RwLock::new(
-            saturn::provider_keys::ProviderKeys::empty(),
-        )),
+        provider_keys,
         tiers: Arc::new(std::sync::RwLock::new(tiers)),
         // Mirror main.rs: built-in overlays (e.g. kimi → Moonshot BYOK slot)
         // must be present or dispatchability checks route kimi to OpenAI.
-        models_overrides: Arc::new(std::sync::RwLock::new(
-            saturn::config::build_models_overrides(&test_merged_models),
-        )),
+        models_overrides,
         model_context: Arc::new(std::sync::RwLock::new(
             saturn::config::ModelContextOverrides::new(),
         )),
         model_context_write: Arc::new(tokio::sync::Mutex::new(())),
         discovered_models: Arc::new(std::sync::RwLock::new(Vec::new())),
-        github_reconcile: saturn::github_reconcile::ReconcileCache::new(),
-        github_pat_reconcile: saturn::github_reconcile::PatReconcileCache::new(),
+        github_reconcile,
+        github_pat_reconcile,
+        user_store,
         codex_login: saturn::api::auth_codex::CodexLoginState::default(),
     };
     let app = router(state.clone()).layer(axum::middleware::from_fn(synthetic_browser_metadata));
@@ -226,6 +260,28 @@ pub async fn test_app_with_config_and_events(
 /// (e.g. to seed or observe the discovered-models store).
 pub async fn test_app_with_config_and_state(config: Config) -> (Router, AppState) {
     let (router, _, _, _, state) = build_app(Some(config)).await;
+    (router, state)
+}
+
+/// One canvas runtime over the user store at `store`: its own canvas DB in
+/// `dir`, the same boot sequence as `main.rs`. Runtimes built over one store
+/// share login, credentials and the skills catalog.
+pub async fn test_app_on_user_store(
+    mut config: Config,
+    dir: &std::path::Path,
+    store: &std::path::Path,
+    canvas_id: &str,
+) -> (Router, AppState) {
+    let database = saturn::config::DatabaseConfig {
+        path: dir.join(format!("{canvas_id}.db")).display().to_string(),
+        ..Default::default()
+    };
+    let pool = db::user_store::open(&database, store.to_str(), canvas_id)
+        .await
+        .expect("user store boot");
+    db::ensure_system_user(&pool).await.unwrap();
+    config.skills.canvas_id = canvas_id.to_string();
+    let (router, _, _, _, state) = build_app_on(Some(config), Some(pool)).await;
     (router, state)
 }
 

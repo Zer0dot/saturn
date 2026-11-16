@@ -519,10 +519,51 @@ fn default_mcp_command_allowlist() -> Vec<String> {
 /// Per-canvas data root. When `data_root` is set, every per-canvas path
 /// not configured explicitly derives from it (see `Config::load`); unset
 /// keeps each path's own default.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct PathsConfig {
     #[serde(default)]
     pub data_root: Option<String>,
+    /// Host-level user store (login, provider keys, OAuth, GitHub, skills
+    /// catalog), shared by every canvas runtime on the host. Unset = `user.db`
+    /// beside `database.path`. Never derives from `data_root`: it must sit
+    /// outside every canvas root.
+    #[serde(default)]
+    pub user_store: Option<String>,
+    /// Permanent id of this canvas (never a display name); stamps skill
+    /// ownership in the shared catalog.
+    #[serde(default = "default_canvas_id")]
+    pub canvas_id: String,
+}
+
+fn default_canvas_id() -> String {
+    "default".to_string()
+}
+
+impl Default for PathsConfig {
+    fn default() -> Self {
+        Self {
+            data_root: None,
+            user_store: None,
+            canvas_id: default_canvas_id(),
+        }
+    }
+}
+
+impl PathsConfig {
+    /// Canvas ids are path- and SQL-inert: `[A-Za-z0-9_-]{1,64}`.
+    pub fn validate_canvas_id(&self) -> Result<(), String> {
+        let id = &self.canvas_id;
+        let ok = !id.is_empty()
+            && id.len() <= 64
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        if ok {
+            Ok(())
+        } else {
+            Err("[paths] canvas_id must match ^[A-Za-z0-9_-]{1,64}$".to_string())
+        }
+    }
 }
 
 /// Durable log sink: when `dir` is set, tracing also writes a daily-rolling
@@ -577,6 +618,10 @@ pub struct SkillsConfig {
     /// recent activity and proposes new skills. Stored under `[skills.scout]`.
     #[serde(default)]
     pub scout: SkillsScoutConfig,
+    /// This canvas's id in the shared skills catalog. Not a `[skills]` key:
+    /// `Config::load` copies `[paths] canvas_id` here.
+    #[serde(skip, default = "default_canvas_id")]
+    pub canvas_id: String,
 }
 
 /// Skill-scout configuration; the shape is locked ahead of implementation
@@ -1223,6 +1268,7 @@ impl Default for SkillsConfig {
             sync_timeout_secs: default_skills_sync_timeout_secs(),
             sync_poll_interval_ms: default_skills_sync_poll_interval_ms(),
             scout: SkillsScoutConfig::default(),
+            canvas_id: default_canvas_id(),
         }
     }
 }

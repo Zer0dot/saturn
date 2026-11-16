@@ -101,28 +101,29 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         ctx.agent_id,
         ctx.ephemeral_parent_id,
     );
-    let existing = match skills::load::load_owner_gated(ctx.pool, name, actor).await {
-        OwnerGate::Allowed(s) => *s,
-        OwnerGate::NotFound => {
-            return ToolResult::Error(format!(
-                "No skill named '{}'. Use `browse_skills` to see what's available.",
-                name
-            ));
-        }
-        OwnerGate::Denied => {
-            return ToolResult::Error(format!(
+    let existing =
+        match skills::load::load_owner_gated(ctx.pool, name, actor, &ctx.skills.canvas_id).await {
+            OwnerGate::Allowed(s) => *s,
+            OwnerGate::NotFound => {
+                return ToolResult::Error(format!(
+                    "No skill named '{}'. Use `browse_skills` to see what's available.",
+                    name
+                ));
+            }
+            OwnerGate::Denied => {
+                return ToolResult::Error(format!(
                 "You don't own skill '{}' and its owner is still active. To request a change, send \
                  the owner a message (see `browse_skills` for the owner).",
                 name
             ));
-        }
-        OwnerGate::LookupDb(e) => {
-            return ToolResult::Error(format!("DB error looking up skill: {}", e))
-        }
-        OwnerGate::OwnershipDb(e) => {
-            return ToolResult::Error(format!("DB error checking ownership: {}", e))
-        }
-    };
+            }
+            OwnerGate::LookupDb(e) => {
+                return ToolResult::Error(format!("DB error looking up skill: {}", e))
+            }
+            OwnerGate::OwnershipDb(e) => {
+                return ToolResult::Error(format!("DB error checking ownership: {}", e))
+            }
+        };
 
     let mut parsed = match skills::load::read_and_parse(root, name) {
         Ok(p) => p,

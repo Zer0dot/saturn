@@ -170,11 +170,14 @@ pub async fn scout_index_skill(
         return Ok(None);
     }
     if creating {
+        // The author already claimed the name (`claim_skill`); a direct call
+        // still creates the row.
         sqlx::query(
             "INSERT INTO skills (name, description, when_to_use, argument_hint,
              allowed_tools_json, source_dir, disable_model_invocation, user_invocable,
              model, effort, created_by_agent_id, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(name) DO NOTHING",
         )
         .bind(&skill.name)
         .bind(&skill.description)

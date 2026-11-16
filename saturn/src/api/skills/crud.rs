@@ -93,13 +93,7 @@ pub(super) async fn create_skill(
     let _guard = lock.lock().await;
 
     match db::get_skill(&state.pool, &req.name).await {
-        Ok(Some(_)) => {
-            return error_response(
-                StatusCode::CONFLICT,
-                "skill_exists",
-                "Skill with this name already exists; use PUT /skills/{name} to update",
-            )
-        }
+        Ok(Some(_)) => return skill_name_taken(),
         Ok(None) => {}
         Err(e) => return db_error(e),
     }
@@ -160,19 +154,20 @@ pub(super) async fn create_skill(
         return resp;
     }
     let files: Vec<_> = files.into_iter().collect();
-    if let Err(e) = skills::storage::write_new_skill_files_atomically(&root, &req.name, &files) {
-        return storage_error(e);
-    }
+    // Claim the catalog name first: it is unique across every canvas sharing
+    // the user store, so the loser must not touch the shared skills dir.
     let skill_row = skills::index::skill_row_from_parts(&req.name, &fm, &sidecar, &req.name, now);
-    if let Err(e) = db::insert_skill(&state.pool, &skill_row).await {
-        if let Err(rollback) = skills::storage::remove_new_skill(&root, &req.name) {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "rollback_failed",
-                &format!("Index insert failed: {e}; failed to remove skill: {rollback}"),
-            );
+    let canvas = &state.config.skills.canvas_id;
+    match db::claim_skill(&state.pool, &skill_row, canvas).await {
+        Ok(true) => {}
+        Ok(false) => return skill_name_taken(),
+        Err(e) => return db_error(e),
+    }
+    if let Err(e) = skills::storage::write_new_skill_files_atomically(&root, &req.name, &files) {
+        if let Err(release) = db::release_skill_claim(&state.pool, &skill_row, canvas).await {
+            tracing::warn!(skill = %req.name, error = %release, "failed to release skill claim");
         }
-        return db_error(e);
+        return storage_error(e);
     }
 
     events::emit(
@@ -185,6 +180,15 @@ pub(super) async fn create_skill(
 
     let summary = SkillSummary::from(&skill_row);
     (StatusCode::CREATED, Json(summary)).into_response()
+}
+
+/// 409 for a create whose name is already in the catalog (on any canvas).
+pub(super) fn skill_name_taken() -> Response {
+    error_response(
+        StatusCode::CONFLICT,
+        "skill_exists",
+        "skill name already exists; use PUT /skills/{name} to update",
+    )
 }
 
 #[derive(Deserialize)]

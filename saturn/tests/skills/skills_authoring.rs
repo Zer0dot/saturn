@@ -85,18 +85,24 @@ async fn ownership_acl_owner_nonowner_decay_and_imported() {
     let owned = skill_with_owner("owned", Some(&owner.id));
 
     // Owner may edit; a non-owner may NOT while the owner is alive.
-    assert!(ownership::can_edit(&pool, &owned, &owner.id).await.unwrap());
-    assert!(!ownership::can_edit(&pool, &owned, &other.id).await.unwrap());
+    assert!(ownership::can_edit(&pool, &owned, &owner.id, "default")
+        .await
+        .unwrap());
+    assert!(!ownership::can_edit(&pool, &owned, &other.id, "default")
+        .await
+        .unwrap());
 
     // Imported skill (no attributed owner) → any agent may edit.
     let imported = skill_with_owner("imported", None);
-    assert!(ownership::can_edit(&pool, &imported, &other.id)
+    assert!(ownership::can_edit(&pool, &imported, &other.id, "default")
         .await
         .unwrap());
 
     // Owner row vanished entirely → any agent may edit.
     let ghost = skill_with_owner("ghost", Some("no-such-agent"));
-    assert!(ownership::can_edit(&pool, &ghost, &other.id).await.unwrap());
+    assert!(ownership::can_edit(&pool, &ghost, &other.id, "default")
+        .await
+        .unwrap());
 
     // Only Terminated decays: an errored (halted-but-not-gone) owner still
     // holds the lock, so a non-owner stays blocked.
@@ -104,7 +110,9 @@ async fn ownership_acl_owner_nonowner_decay_and_imported() {
         .await
         .unwrap();
     assert!(
-        !ownership::can_edit(&pool, &owned, &other.id).await.unwrap(),
+        !ownership::can_edit(&pool, &owned, &other.id, "default")
+            .await
+            .unwrap(),
         "an errored (non-terminated) owner still holds the edit lock"
     );
 
@@ -118,7 +126,9 @@ async fn ownership_acl_owner_nonowner_decay_and_imported() {
     .await
     .unwrap();
     assert!(
-        ownership::can_edit(&pool, &owned, &other.id).await.unwrap(),
+        ownership::can_edit(&pool, &owned, &other.id, "default")
+            .await
+            .unwrap(),
         "a terminated owner releases the edit lock"
     );
 }
@@ -165,7 +175,9 @@ async fn authored_skill_attributes_creator_and_survives_reindex() {
     // Simulate a process restart: drop the index, rebuild it from disk. The
     // sidecar on disk carries attribution, so the reindexed row keeps it.
     db::delete_skill(&pool, "release-notes").await.unwrap();
-    skills::index::reindex_skills(&pool, root).await.unwrap();
+    skills::index::reindex_skills(&pool, root, "default")
+        .await
+        .unwrap();
     let reindexed = db::get_skill(&pool, "release-notes")
         .await
         .unwrap()
@@ -214,7 +226,9 @@ async fn reindex_keeps_index_rows_when_skills_dir_is_empty() {
         .await
         .unwrap();
 
-    skills::index::reindex_skills(&pool, root).await.unwrap();
+    skills::index::reindex_skills(&pool, root, "default")
+        .await
+        .unwrap();
     assert!(
         db::get_skill(&pool, "survivor").await.unwrap().is_some(),
         "an empty skills dir must not mass-purge the index"
@@ -235,7 +249,9 @@ async fn reindex_archived_only_dir_counts_as_empty_and_keeps_rows() {
         .await
         .unwrap();
 
-    skills::index::reindex_skills(&pool, root).await.unwrap();
+    skills::index::reindex_skills(&pool, root, "default")
+        .await
+        .unwrap();
     assert!(
         db::get_skill(&pool, "survivor").await.unwrap().is_some(),
         "_archived content is not live skills — the purge guard must hold"
@@ -265,7 +281,9 @@ async fn reindex_still_drops_orphan_rows_when_dir_is_nonempty() {
         .await
         .unwrap();
 
-    skills::index::reindex_skills(&pool, root).await.unwrap();
+    skills::index::reindex_skills(&pool, root, "default")
+        .await
+        .unwrap();
     assert!(db::get_skill(&pool, "on-disk").await.unwrap().is_some());
     assert!(
         db::get_skill(&pool, "ghost").await.unwrap().is_none(),

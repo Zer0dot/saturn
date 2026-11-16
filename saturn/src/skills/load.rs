@@ -54,13 +54,18 @@ pub enum OwnerGate {
 
 /// Fetch the skill and apply the edit/delete ACL ([`ownership::can_edit`]).
 /// Callers render the not-found / denied copy specific to their verb.
-pub async fn load_owner_gated(pool: &db::SqlitePool, name: &str, caller_id: &str) -> OwnerGate {
+pub async fn load_owner_gated(
+    pool: &db::SqlitePool,
+    name: &str,
+    caller_id: &str,
+    own_canvas: &str,
+) -> OwnerGate {
     let existing = match db::get_skill(pool, name).await {
         Ok(Some(s)) => s,
         Ok(None) => return OwnerGate::NotFound,
         Err(e) => return OwnerGate::LookupDb(e),
     };
-    match ownership::can_edit(pool, &existing, caller_id).await {
+    match ownership::can_edit(pool, &existing, caller_id, own_canvas).await {
         Ok(true) => OwnerGate::Allowed(Box::new(existing)),
         Ok(false) => OwnerGate::Denied,
         Err(e) => OwnerGate::OwnershipDb(e),

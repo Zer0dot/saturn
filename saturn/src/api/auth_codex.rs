@@ -803,6 +803,18 @@ async fn refresh_models(
             "a Codex model refresh is already in progress",
         );
     };
+    // Held to the end: this path may spend the refresh token too.
+    let _lease = match db::user_store::acquire_refresh_lease(&state.pool, "codex").await {
+        Ok(Some(lease)) => lease,
+        Ok(None) => {
+            return error_response(
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                "refresh_in_progress",
+                "a Codex model refresh is already in progress",
+            )
+        }
+        Err(e) => return db_error(e),
+    };
     let auth = match db::get_codex_auth(&state.pool).await {
         Ok(Some(auth)) if !auth.refresh_failed => auth,
         Ok(Some(_)) => {
@@ -974,6 +986,17 @@ pub async fn run_refresh_loop(state: AppState) {
 /// One refresh tick. `Ok(false)` covers every outcome but a reached issuer:
 /// nothing stored, nothing due, flagged, or the attempt failed.
 pub async fn refresh_if_due(state: &AppState) -> Result<bool, sqlx::Error> {
+    // Another runtime sharing the user store may be spending the same
+    // rotating refresh token; the stored token is re-read under the lease.
+    let Some(lease) = db::user_store::acquire_refresh_lease(&state.pool, "codex").await? else {
+        return Ok(false);
+    };
+    let refreshed = refresh_leased(state).await;
+    lease.release().await;
+    refreshed
+}
+
+async fn refresh_leased(state: &AppState) -> Result<bool, sqlx::Error> {
     let Some(auth) = db::get_codex_auth(&state.pool).await? else {
         return Ok(false);
     };

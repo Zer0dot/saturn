@@ -169,19 +169,30 @@ fn validate_base_url(raw: &str) -> Result<(), Response> {
 /// Rebuilds the model-override map and swaps it under the write lock;
 /// keyed built-in/operator entries win collisions — no hijacking `kimi-k3`.
 pub(super) async fn rebuild_and_swap(state: &AppState) -> Result<(), sqlx::Error> {
-    let merged = state.config.merged_models();
-    let mut map = crate::config::build_models_overrides(&merged);
-    let custom = db::list_custom_model_overrides(
+    rebuild_overrides(
         &state.pool,
         &state.credential_key,
-        state.config.selfhost.managed_providers(),
+        &state.config,
+        &state.models_overrides,
     )
-    .await?;
+    .await
+}
+
+/// [`rebuild_and_swap`] over the pieces it needs, for the user-store refresh
+/// (another runtime changed the custom-provider rows).
+pub(crate) async fn rebuild_overrides(
+    pool: &db::SqlitePool,
+    credential_key: &crate::credentials::CredentialKey,
+    config: &crate::config::Config,
+    models_overrides: &std::sync::RwLock<crate::config::ModelOverridesMap>,
+) -> Result<(), sqlx::Error> {
+    let merged = config.merged_models();
+    let mut map = crate::config::build_models_overrides(&merged);
+    let custom =
+        db::list_custom_model_overrides(pool, credential_key, config.selfhost.managed_providers())
+            .await?;
     crate::config::overlay_custom_models(&mut map, custom);
-    let mut guard = state
-        .models_overrides
-        .write()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut guard = models_overrides.write().unwrap_or_else(|e| e.into_inner());
     // Executing clients retain their resolved model through tool rounds and
     // compaction. Keep removed Claude names denied for this process lifetime:
     // dropping their ownership here would silently spend Anthropic's BYOK key.

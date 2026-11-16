@@ -80,13 +80,14 @@ async fn db_round_trip_and_delete() {
         Some("tvly-2"),
         "upsert must replace, not duplicate"
     );
-    let row_count: (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM credentials WHERE owner_user_id = ? AND name = ?")
-            .bind(SYSTEM_USER_ID)
-            .bind("web_search.tavily")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let row_count: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM user_credentials WHERE owner_user_id = ? AND name = ?",
+    )
+    .bind(SYSTEM_USER_ID)
+    .bind("web_search.tavily")
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert_eq!(row_count.0, 1);
 
     assert!(
@@ -156,7 +157,7 @@ async fn post_key_stores_encrypted_and_selected_defaults_to_it() {
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
 
     let (blob,): (Vec<u8>,) = sqlx::query_as(
-        "SELECT encrypted_value FROM credentials WHERE owner_user_id = ? AND name = ?",
+        "SELECT encrypted_value FROM user_credentials WHERE owner_user_id = ? AND name = ?",
     )
     .bind(SYSTEM_USER_ID)
     .bind("web_search.exa")
@@ -491,7 +492,7 @@ async fn undecryptable_row_reports_removable_and_deletes() {
     // stay removable so the operator can clear it, while `set` stays false.
     let (app, pool, cookie) = crate::common::test_app_authed().await;
     sqlx::query(
-        "INSERT INTO credentials (id, owner_user_id, name, encrypted_value, created_at)
+        "INSERT INTO user_credentials (id, owner_user_id, name, encrypted_value, created_at)
          VALUES (?, ?, ?, ?, ?)",
     )
     .bind("cred-stale")
@@ -548,13 +549,14 @@ async fn post_key_returns_204_even_when_post_write_resolve_fails() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
 
-    let row_count: (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM credentials WHERE owner_user_id = ? AND name = ?")
-            .bind(SYSTEM_USER_ID)
-            .bind("web_search.tavily")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let row_count: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM user_credentials WHERE owner_user_id = ? AND name = ?",
+    )
+    .bind(SYSTEM_USER_ID)
+    .bind("web_search.tavily")
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert_eq!(row_count.0, 1, "key write must have committed");
 
     while let Ok(event) = rx.try_recv() {

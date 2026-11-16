@@ -54,7 +54,11 @@ pub fn skill_row_from_parts(
 
 /// Walk `{root}/*/SKILL.md`, upsert into `skills`, drop orphan DB rows.
 /// Per-skill errors are logged but non-fatal so one bad file can't block startup.
-pub async fn reindex_skills(pool: &SqlitePool, root: &Path) -> Result<(), sqlx::Error> {
+pub async fn reindex_skills(
+    pool: &SqlitePool,
+    root: &Path,
+    canvas_id: &str,
+) -> Result<(), sqlx::Error> {
     storage::ensure_root(root)
         .map_err(|e| sqlx::Error::Protocol(format!("ensure_root failed: {}", e)))?;
 
@@ -106,12 +110,14 @@ pub async fn reindex_skills(pool: &SqlitePool, root: &Path) -> Result<(), sqlx::
             .flatten()
             .unwrap_or_default();
         let row = skill_row_from_parts(name, &parsed.frontmatter, &sidecar, name, now);
-        if let Err(e) = db::upsert_skill(pool, &row).await {
+        if let Err(e) = db::upsert_skill_as(pool, &row, Some(canvas_id)).await {
             warn!(skill = %name, error = %e, "reindex: upsert failed");
         }
     }
 
-    let db_skills = db::list_skill_names(pool).await?;
+    // Only rows this canvas owns: another canvas's skill may be mid-create,
+    // or live under a skills dir this runtime does not see.
+    let db_skills = db::list_own_skill_names(pool, canvas_id).await?;
     // An empty dir against a non-empty index means the skills dir is missing
     // or misconfigured, not that every skill was deleted — keep the rows.
     if fs_skills.is_empty() && !db_skills.is_empty() {

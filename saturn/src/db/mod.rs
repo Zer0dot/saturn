@@ -1,5 +1,6 @@
 pub mod models;
 pub mod ops;
+pub mod user_store;
 mod watcher_priority_upgrade;
 
 #[cfg(test)]
@@ -30,9 +31,21 @@ pub async fn create_pool(config: &DatabaseConfig) -> Result<SqlitePool, sqlx::Er
 /// Highest migration id this binary applies; canvas-import rejects DBs with
 /// a higher `schema_migrations` max (migrations are forward-only). Keep in
 /// sync with the SQL list and the final data migration in [`run_migrations`].
-pub const LATEST_MIGRATION_ID: i64 = 30;
+pub const LATEST_MIGRATION_ID: i64 = 31;
 
 pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    run_migrations_through(pool, LATEST_MIGRATION_ID).await
+}
+
+/// Id of the code-only data migration ([`watcher_priority_upgrade`]); runs in
+/// id order between the SQL migrations around it.
+const WATCHER_PRIORITY_MIGRATION_ID: i64 = 30;
+
+/// Applies every pending migration with id <= `through`, in id order.
+pub(crate) async fn run_migrations_through(
+    pool: &SqlitePool,
+    through: i64,
+) -> Result<(), sqlx::Error> {
     // Tracked so re-runs skip applied ALTERs (SQLite lacks IF-NOT-EXISTS).
     sqlx::query("CREATE TABLE IF NOT EXISTS schema_migrations (id INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)")
         .execute(pool)
@@ -107,9 +120,19 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         (27, include_str!("../../migrations/027_history_origin.sql")),
         (28, include_str!("../../migrations/028_claude_oauth.sql")),
         (29, include_str!("../../migrations/029_ask_exchanges.sql")),
+        (WATCHER_PRIORITY_MIGRATION_ID, ""),
+        (31, include_str!("../../migrations/031_user_store_prep.sql")),
     ];
 
     for (id, schema) in migrations {
+        if *id > through {
+            break;
+        }
+        if *id == WATCHER_PRIORITY_MIGRATION_ID {
+            // Self-recording and idempotent.
+            watcher_priority_upgrade::run(pool).await?;
+            continue;
+        }
         let already: Option<i64> =
             sqlx::query_scalar("SELECT id FROM schema_migrations WHERE id = ?")
                 .bind(id)
@@ -126,7 +149,6 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             .execute(pool)
             .await?;
     }
-    watcher_priority_upgrade::run(pool).await?;
     Ok(())
 }
 
@@ -191,6 +213,10 @@ mod tests {
              CREATE TABLE integrations (id TEXT PRIMARY KEY, kind TEXT, config TEXT,
                  created_by_id TEXT, created_by_kind TEXT, scope TEXT);
              CREATE TABLE agents (id TEXT PRIMARY KEY, model TEXT, skill_scout_model TEXT);
+             CREATE TABLE credentials (id TEXT PRIMARY KEY, owner_user_id TEXT, name TEXT,
+                 encrypted_value BLOB, created_at INTEGER);
+             CREATE TABLE agent_skills (agent_id TEXT, skill_name TEXT, attached_at INTEGER,
+                 attached_by TEXT, last_used_at INTEGER, use_count INTEGER);
              CREATE TABLE skills (id TEXT PRIMARY KEY, model TEXT);
              CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE messages (id TEXT PRIMARY KEY, msg_type TEXT NOT NULL);",
@@ -235,6 +261,10 @@ mod tests {
              CREATE TABLE integrations (id TEXT PRIMARY KEY, kind TEXT, config TEXT,
                  created_by_id TEXT, created_by_kind TEXT, scope TEXT);
              CREATE TABLE agents (id TEXT PRIMARY KEY);
+             CREATE TABLE credentials (id TEXT PRIMARY KEY, owner_user_id TEXT, name TEXT,
+                 encrypted_value BLOB, created_at INTEGER);
+             CREATE TABLE agent_skills (agent_id TEXT, skill_name TEXT, attached_at INTEGER,
+                 attached_by TEXT, last_used_at INTEGER, use_count INTEGER);
              CREATE TABLE skills (name TEXT PRIMARY KEY);
              CREATE TABLE messages (
                  id TEXT PRIMARY KEY, to_agent TEXT NOT NULL, msg_type TEXT NOT NULL,
@@ -418,6 +448,10 @@ mod tests {
         // run_migrations executes the rebuild (+ later data migrations).
         sqlx::raw_sql(
             "CREATE TABLE agents (id TEXT PRIMARY KEY, model TEXT, skill_scout_model TEXT);
+             CREATE TABLE credentials (id TEXT PRIMARY KEY, owner_user_id TEXT, name TEXT,
+                 encrypted_value BLOB, created_at INTEGER);
+             CREATE TABLE agent_skills (agent_id TEXT, skill_name TEXT, attached_at INTEGER,
+                 attached_by TEXT, last_used_at INTEGER, use_count INTEGER);
              CREATE TABLE skills (id TEXT PRIMARY KEY, model TEXT);
              CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE agent_history (

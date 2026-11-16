@@ -42,7 +42,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     let lock = skills::storage::skill_lock(root, name);
     let _guard = lock.lock().await;
 
-    match skills::load::load_owner_gated(ctx.pool, name, ctx.agent_id).await {
+    match skills::load::load_owner_gated(ctx.pool, name, ctx.agent_id, &ctx.skills.canvas_id).await
+    {
         OwnerGate::Allowed(_) => {}
         OwnerGate::NotFound => {
             return ToolResult::Error(format!("No skill named '{}'.", name));

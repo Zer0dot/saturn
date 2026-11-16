@@ -273,6 +273,20 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             Err(e) => return ToolResult::Error(format!("DB error checking scout: {e}")),
         }
     }
+    // Claim the catalog name first: it is unique across every canvas sharing
+    // the user store, so the loser must not touch the shared skills dir.
+    let row: Skill = skills::index::skill_row_from_parts(name, &fm, &sidecar, name, now);
+    let canvas = ctx.skills.canvas_id.as_str();
+    match db::claim_skill(ctx.pool, &row, canvas).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return ToolResult::Error(format!(
+                "A skill named '{name}' already exists (skill name already exists). Use \
+                 `update_skill` to change it (if you own it or its owner is gone)."
+            ));
+        }
+        Err(error) => return ToolResult::Error(format!("Failed to index skill: {error}")),
+    }
     if let Err(error) = skills::storage::write_new_skill_atomically(
         root,
         name,
@@ -280,27 +294,41 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         &sidecar_yaml,
         &file_replacements,
     ) {
-        return ToolResult::Error(format!("Failed to write skill: {error}"));
+        return ToolResult::Error(
+            release_claim(
+                ctx.pool,
+                &row,
+                canvas,
+                format!("Failed to write skill: {error}"),
+            )
+            .await,
+        );
     }
 
-    let row: Skill = skills::index::skill_row_from_parts(name, &fm, &sidecar, name, now);
     let indexed = if ctx.is_skill_scout {
         db::scout_index_skill(ctx.pool, ctx.agent_id, author, &row, true)
             .await
             .and_then(|result| result.ok_or(sqlx::Error::RowNotFound))
     } else {
-        db::insert_skill(ctx.pool, &row).await.map(|_| false)
+        Ok(false)
     };
     let attached_in_commit = match indexed {
         Ok(attached) => attached,
         Err(error) => {
             let rollback = skills::storage::remove_new_skill(root, name);
+            let message = release_claim(
+                ctx.pool,
+                &row,
+                canvas,
+                format!("Failed to index skill: {error}"),
+            )
+            .await;
             return ToolResult::Error(match rollback {
-            Ok(()) => format!("Failed to index skill: {error}"),
-            Err(rollback) => format!(
-                "Failed to index skill: {error}; additionally failed to remove unpublished skill: {rollback}"
-            ),
-        });
+                Ok(()) => message,
+                Err(rollback) => format!(
+                    "{message}; additionally failed to remove unpublished skill: {rollback}"
+                ),
+            });
         }
     };
 
@@ -348,6 +376,15 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         "name": name,
         "note": if attached { "Skill authored, indexed, and attached to your loadout." } else { "Skill authored and indexed; auto-attachment did not complete." }
     }))
+}
+
+/// Gives a claimed catalog name back after the create failed; returns the
+/// error to report, extended if the release itself failed.
+async fn release_claim(pool: &db::SqlitePool, row: &Skill, canvas: &str, error: String) -> String {
+    match db::release_skill_claim(pool, row, canvas).await {
+        Ok(()) => error,
+        Err(release) => format!("{error}; additionally failed to release its name: {release}"),
+    }
 }
 
 #[cfg(test)]

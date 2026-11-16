@@ -63,13 +63,14 @@ async fn upsert_replaces_existing_row_for_same_provider() {
     db::upsert_system_provider_key(&pool, &credential_key, ProviderName::Anthropic, "v2")
         .await
         .unwrap();
-    let row: (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM credentials WHERE owner_user_id = ? AND name = ?")
-            .bind(SYSTEM_USER_ID)
-            .bind("anthropic")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let row: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM user_credentials WHERE owner_user_id = ? AND name = ?",
+    )
+    .bind(SYSTEM_USER_ID)
+    .bind("anthropic")
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert_eq!(
         row.0, 1,
         "UPSERT must collapse to a single row per provider"
@@ -108,7 +109,7 @@ async fn get_system_provider_keys_skips_unknown_names() {
     let credential_key = crate::common::test_credential_key();
     let blob = saturn::credentials::encrypt(&credential_key, "stale-value");
     sqlx::query(
-        "INSERT INTO credentials (id, owner_user_id, name, encrypted_value, created_at)
+        "INSERT INTO user_credentials (id, owner_user_id, name, encrypted_value, created_at)
          VALUES (?, ?, ?, ?, ?)",
     )
     .bind("cred-bogus")
@@ -161,7 +162,7 @@ async fn post_provider_key_stores_encrypted_and_updates_summary() {
 
     // DB row exists, ciphertext != plaintext.
     let (blob,): (Vec<u8>,) = sqlx::query_as(
-        "SELECT encrypted_value FROM credentials WHERE owner_user_id = ? AND name = ?",
+        "SELECT encrypted_value FROM user_credentials WHERE owner_user_id = ? AND name = ?",
     )
     .bind(SYSTEM_USER_ID)
     .bind("anthropic")
@@ -213,13 +214,14 @@ async fn delete_provider_key_clears_db_and_returns_204() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
-    let count: (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM credentials WHERE owner_user_id = ? AND name = ?")
-            .bind(SYSTEM_USER_ID)
-            .bind("openai")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let count: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM user_credentials WHERE owner_user_id = ? AND name = ?",
+    )
+    .bind(SYSTEM_USER_ID)
+    .bind("openai")
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert_eq!(count.0, 0);
 }
 

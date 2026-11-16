@@ -4,7 +4,7 @@ pub mod auth_codex;
 mod auth_github;
 mod backup;
 mod callbacks;
-mod custom_providers;
+pub(crate) mod custom_providers;
 pub mod demos;
 mod dispatcher;
 mod events;
@@ -97,6 +97,9 @@ pub struct AppState {
     pub github_reconcile: crate::github_reconcile::ReconcileCache,
     /// 60s-cached PAT validity probe, invalidated the same way.
     pub github_pat_reconcile: crate::github_reconcile::PatReconcileCache,
+    /// Reloads the credential state above when another canvas runtime wrote
+    /// the shared user store; checked on every API request.
+    pub user_store: crate::user_store_sync::UserStoreSync,
     /// In-flight Codex sign-in; the callback listener answers on its own port
     /// and reads the pending PKCE verifier from here.
     pub codex_login: auth_codex::CodexLoginState,
@@ -342,6 +345,12 @@ pub fn router(state: AppState) -> Router {
             )),
         )
         .merge(authed)
+        // Pick up credential changes another canvas runtime made in the
+        // shared user store before any handler reads the in-memory copies.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            refresh_user_store,
+        ))
         // /api/v1 ceiling: 1MB
         .layer(DefaultBodyLimit::max(1_048_576));
     // Edge-transit proof gates ALL of /api/v1 (public routes included) when
@@ -377,4 +386,13 @@ pub async fn serve(state: AppState, host: &str, port: u16) {
         .expect("Failed to bind HTTP server");
     tracing::info!("HTTP API listening on http://{}", addr);
     axum::serve(listener, router(state)).await.unwrap();
+}
+
+async fn refresh_user_store(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    state.user_store.refresh().await;
+    next.run(request).await
 }

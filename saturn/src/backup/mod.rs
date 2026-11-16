@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 /// Archive member names (top-level, no directory).
 const RUNTIME_DB_MEMBER: &str = "saturn.db";
 const VIZ_DB_MEMBER: &str = "viz.db";
+/// Snapshot of the host-level user store (login, provider credentials, skills
+/// catalog) — the tables a single-file canvas database used to carry itself.
+const USER_DB_MEMBER: &str = "user.db";
 
 #[derive(Debug, thiserror::Error)]
 pub enum BackupError {
@@ -43,7 +46,18 @@ pub async fn export_bundle(
     // Snapshot to a copy, then scrub secrets there — never touch the live DB.
     let runtime_snapshot = work.path().join(RUNTIME_DB_MEMBER);
     vacuum_into(pool, &runtime_snapshot).await?;
-    scrub_plaintext_secrets(&runtime_snapshot).await?;
+    // With a user store attached, the tables that moved there are exported
+    // as their own member so the bundle carries what it always has.
+    let user_snapshot = work.path().join(USER_DB_MEMBER);
+    let user_snapshot = if crate::db::user_store::is_attached(pool).await? {
+        sqlx::query(&vacuum_into_sql("us", &user_snapshot))
+            .execute(pool)
+            .await?;
+        Some(user_snapshot)
+    } else {
+        None
+    };
+    scrub_plaintext_secrets(&runtime_snapshot, user_snapshot.as_deref()).await?;
 
     // Opaque snapshot if configured; read-only so we don't mutate viz's
     // journal mode or contend with its writes.
@@ -60,6 +74,9 @@ pub async fn export_bundle(
     if let Some(ref v) = viz_snapshot {
         members.push((v, VIZ_DB_MEMBER));
     }
+    if let Some(ref u) = user_snapshot {
+        members.push((u, USER_DB_MEMBER));
+    }
     pack_tar_gz(&members)
 }
 
@@ -73,10 +90,18 @@ pub async fn stage_import(
 ) -> Result<bool, BackupError> {
     let work = TempDir::new_beside(db_path)?;
 
-    let (runtime_tmp, viz_tmp) = unpack_members(archive_bytes, work.path(), max_total_bytes)?;
+    let Members {
+        runtime: runtime_tmp,
+        viz: viz_tmp,
+        user: user_tmp,
+    } = unpack_members(archive_bytes, work.path(), max_total_bytes)?;
     let runtime_tmp = runtime_tmp.ok_or(BackupError::MissingRuntimeDb)?;
 
     validate_runtime_db(&runtime_tmp).await?;
+    if let Some(ref user) = user_tmp {
+        validate_user_db(user).await?;
+        fold_user_tables(&runtime_tmp, user).await?;
+    }
     // Scrub on the way IN as well as out: a bundle from an older build, or a
     // hand-edited one, would otherwise pre-arm private-host reach on the
     // importer's network without the importer ever approving it.
@@ -207,7 +232,9 @@ fn import_path(path: &str) -> String {
 /// `VACUUM INTO` from the live pool: a consistent snapshot (WAL included) into
 /// a fresh file with no sidecars. The destination must not already exist.
 async fn vacuum_into(pool: &SqlitePool, dest: &Path) -> Result<(), BackupError> {
-    sqlx::query(&vacuum_into_sql(dest)).execute(pool).await?;
+    sqlx::query(&vacuum_into_sql("main", dest))
+        .execute(pool)
+        .await?;
     Ok(())
 }
 
@@ -222,17 +249,19 @@ async fn vacuum_into_readonly(src: &str, dest: &Path) -> Result<(), BackupError>
         .max_connections(1)
         .connect_with(opts)
         .await?;
-    let res = sqlx::query(&vacuum_into_sql(dest)).execute(&conn).await;
+    let res = sqlx::query(&vacuum_into_sql("main", dest))
+        .execute(&conn)
+        .await;
     conn.close().await;
     res?;
     Ok(())
 }
 
-/// `VACUUM INTO '<dest>'`. Path is server-controlled but quotes are doubled
+/// `VACUUM <schema> INTO '<dest>'`. Path is server-controlled but quotes are doubled
 /// defensively — `VACUUM INTO` takes a string literal, not a bind parameter.
-fn vacuum_into_sql(dest: &Path) -> String {
+fn vacuum_into_sql(schema: &str, dest: &Path) -> String {
     let escaped = dest.to_string_lossy().replace('\'', "''");
-    format!("VACUUM INTO '{escaped}'")
+    format!("VACUUM {schema} INTO '{escaped}'")
 }
 
 /// Scrubs plaintext secrets from the snapshot (rollback journal mode, so no
@@ -242,71 +271,186 @@ fn vacuum_into_sql(dest: &Path) -> String {
 /// `integrations.webhook_token` and the URL in `integrations.config` (`$.url`),
 /// so both must be cleared. Can't reach secrets hand-authored into free-form
 /// config; only encrypted `credentials` is safe for secrets.
-async fn scrub_plaintext_secrets(snapshot: &Path) -> Result<(), BackupError> {
-    let opts = SqliteConnectOptions::new()
+async fn scrub_plaintext_secrets(
+    snapshot: &Path,
+    user_snapshot: Option<&Path>,
+) -> Result<(), BackupError> {
+    use sqlx::{ConnectOptions, Connection};
+    let mut conn = SqliteConnectOptions::new()
         .filename(snapshot)
         .journal_mode(SqliteJournalMode::Delete)
-        .create_if_missing(false);
-    let conn = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(opts)
+        .create_if_missing(false)
+        .connect()
         .await?;
     let result = async {
+        let conn = &mut conn;
+        // Attached under the name the runtime uses, so the statements below
+        // reach each table wherever this install keeps it.
+        if let Some(user) = user_snapshot {
+            sqlx::query("ATTACH DATABASE ? AS us")
+                .bind(user.to_string_lossy().as_ref())
+                .execute(&mut *conn)
+                .await?;
+            sqlx::query("PRAGMA us.journal_mode = DELETE")
+                .execute(&mut *conn)
+                .await?;
+        }
+        // Pre-user-store copies of the moved tables hold the same secrets
+        // (encrypted keys, GitHub credentials) and are dead weight elsewhere.
+        let legacy: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM main.sqlite_master WHERE type = 'table' AND substr(name, 1, ?) = ?",
+        )
+        .bind(crate::db::user_store::LEGACY_PREFIX.len() as i64)
+        .bind(crate::db::user_store::LEGACY_PREFIX)
+        .fetch_all(&mut *conn)
+        .await?;
+        for table in &legacy {
+            sqlx::query(&format!(
+                "DROP TABLE main.\"{}\"",
+                table.replace('"', "\"\"")
+            ))
+            .execute(&mut *conn)
+            .await?;
+        }
         // Installation id ties the canvas to one GitHub App account —
         // meaningless elsewhere. Drop it (re-install is one click; no bearer
         // token lives here) along with the installation-scoped repo pool.
         sqlx::query("DELETE FROM github_installation")
-            .execute(&conn)
+            .execute(&mut *conn)
             .await?;
         sqlx::query("DELETE FROM github_repo_pool")
-            .execute(&conn)
+            .execute(&mut *conn)
             .await?;
         // Per-agent repo grants are likewise tied to the dropped installation.
         sqlx::query("DELETE FROM github_agent_repo")
-            .execute(&conn)
+            .execute(&mut *conn)
             .await?;
         // Private-host grants are approvals for one human's own network. On
         // another machine the same address is a different host entirely, and
         // importing must not re-arm them without that human approving.
         sqlx::query("DELETE FROM agent_host_grant")
-            .execute(&conn)
+            .execute(&mut *conn)
             .await?;
         // Encrypted App private key = full App control, tied to this
         // instance's credential key — drop; it re-provisions on next setup.
-        sqlx::query("DELETE FROM github_app").execute(&conn).await?;
+        sqlx::query("DELETE FROM github_app")
+            .execute(&mut *conn)
+            .await?;
         // Encrypted PAT = the token owner's account access — drop likewise.
-        sqlx::query("DELETE FROM github_pat").execute(&conn).await?;
+        sqlx::query("DELETE FROM github_pat")
+            .execute(&mut *conn)
+            .await?;
         // OAuth snapshots must not retain account credentials or orphaned pins.
-        sqlx::query("DELETE FROM codex_auth").execute(&conn).await?;
+        sqlx::query("DELETE FROM codex_auth")
+            .execute(&mut *conn)
+            .await?;
         sqlx::query("DELETE FROM claude_auth")
-            .execute(&conn)
+            .execute(&mut *conn)
             .await?;
         let orphaned: Vec<String> = sqlx::query_scalar(
             "SELECT p.wire_protocol || '::' || m.model_id FROM custom_models m \
              JOIN custom_providers p ON m.provider_id = p.id WHERE p.managed_by IS NOT NULL",
         )
-        .fetch_all(&conn)
+        .fetch_all(&mut *conn)
         .await?;
-        let mut unpin = conn.acquire().await?;
-        crate::db::unpin_models(&mut unpin, &orphaned).await?;
-        drop(unpin);
+        crate::db::unpin_models(&mut *conn, &orphaned).await?;
         sqlx::query("DELETE FROM custom_providers WHERE managed_by IS NOT NULL")
-            .execute(&conn)
+            .execute(&mut *conn)
             .await?;
         // Webhook tokens are URL-as-capability secrets: null the column AND
         // strip it from config.url, or the token leaks via config; row survives.
         sqlx::query("UPDATE integrations SET webhook_token = NULL WHERE webhook_token IS NOT NULL")
-            .execute(&conn)
+            .execute(&mut *conn)
             .await?;
         sqlx::query(
             "UPDATE integrations SET config = json_remove(config, '$.url') WHERE kind = 'webhook'",
         )
-        .execute(&conn)
+        .execute(&mut *conn)
         .await?;
+        // Dropped and deleted pages would otherwise ride along in each
+        // file's freelist.
+        if !legacy.is_empty() {
+            sqlx::query("VACUUM main").execute(&mut *conn).await?;
+        }
+        if user_snapshot.is_some() {
+            sqlx::query("VACUUM us").execute(&mut *conn).await?;
+        }
         Ok::<_, sqlx::Error>(())
     }
     .await;
+    let _ = conn.close().await;
+    result?;
+    Ok(())
+}
+
+/// Integrity + schema ceiling for a bundle's user-store snapshot.
+async fn validate_user_db(path: &Path) -> Result<(), BackupError> {
+    let conn = open_readonly(path).await?;
+    let result = async {
+        integrity_check(&conn).await?;
+        let found: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM schema_migrations")
+            .fetch_one(&conn)
+            .await
+            .unwrap_or(0);
+        let max = crate::db::user_store::LATEST_USER_STORE_MIGRATION_ID;
+        if found > max {
+            return Err(BackupError::SchemaTooNew { found, max });
+        }
+        Ok(())
+    }
+    .await;
     conn.close().await;
+    result
+}
+
+/// Puts a bundle's user-store tables back into its runtime DB, where a
+/// pre-user-store bundle already has them. Boot then adopts both kinds the
+/// same way: into the host's user store, never over identity or credentials
+/// that are already there. A table the runtime DB still carries wins.
+async fn fold_user_tables(runtime: &Path, user: &Path) -> Result<(), BackupError> {
+    use sqlx::{ConnectOptions, Connection};
+    let mut conn = SqliteConnectOptions::new()
+        .filename(runtime)
+        .journal_mode(SqliteJournalMode::Delete)
+        .create_if_missing(false)
+        .connect()
+        .await?;
+    let result = async {
+        let conn = &mut conn;
+        sqlx::query("ATTACH DATABASE ? AS bundle")
+            .bind(user.to_string_lossy().as_ref())
+            .execute(&mut *conn)
+            .await?;
+        for table in crate::db::user_store::moved_tables() {
+            let exists = |schema: &'static str| {
+                format!(
+                    "SELECT COUNT(*) FROM {schema}.sqlite_master WHERE type = 'table' AND name = ?"
+                )
+            };
+            let in_bundle: i64 = sqlx::query_scalar(&exists("bundle"))
+                .bind(table)
+                .fetch_one(&mut *conn)
+                .await?;
+            let in_runtime: i64 = sqlx::query_scalar(&exists("main"))
+                .bind(table)
+                .fetch_one(&mut *conn)
+                .await?;
+            if in_bundle == 0 || in_runtime > 0 {
+                continue;
+            }
+            sqlx::query(&format!(
+                "CREATE TABLE main.\"{table}\" AS SELECT * FROM bundle.\"{table}\""
+            ))
+            .execute(&mut *conn)
+            .await?;
+        }
+        sqlx::query("DETACH DATABASE bundle")
+            .execute(&mut *conn)
+            .await?;
+        Ok::<_, sqlx::Error>(())
+    }
+    .await;
+    let _ = conn.close().await;
     result?;
     Ok(())
 }
@@ -398,7 +542,7 @@ fn unpack_members(
     archive_bytes: &[u8],
     dest_dir: &Path,
     max_total_bytes: u64,
-) -> Result<(Option<PathBuf>, Option<PathBuf>), BackupError> {
+) -> Result<Members, BackupError> {
     use flate2::read::GzDecoder;
     use std::io::Read;
 
@@ -408,8 +552,7 @@ fn unpack_members(
         .entries()
         .map_err(|e| BackupError::Archive(e.to_string()))?;
 
-    let mut runtime_db = None;
-    let mut viz_db = None;
+    let mut members = Members::default();
     let mut total: u64 = 0;
 
     for entry in entries {
@@ -425,6 +568,7 @@ fn unpack_members(
         let name = match path.to_str() {
             Some(RUNTIME_DB_MEMBER) => RUNTIME_DB_MEMBER,
             Some(VIZ_DB_MEMBER) => VIZ_DB_MEMBER,
+            Some(USER_DB_MEMBER) => USER_DB_MEMBER,
             _ => continue,
         };
 
@@ -444,14 +588,22 @@ fn unpack_members(
 
         let dest = dest_dir.join(name);
         std::fs::write(&dest, &buf)?;
-        if name == RUNTIME_DB_MEMBER {
-            runtime_db = Some(dest);
-        } else {
-            viz_db = Some(dest);
+        match name {
+            RUNTIME_DB_MEMBER => members.runtime = Some(dest),
+            VIZ_DB_MEMBER => members.viz = Some(dest),
+            _ => members.user = Some(dest),
         }
     }
 
-    Ok((runtime_db, viz_db))
+    Ok(members)
+}
+
+/// Recognised archive members, unpacked to scratch files.
+#[derive(Default)]
+struct Members {
+    runtime: Option<PathBuf>,
+    viz: Option<PathBuf>,
+    user: Option<PathBuf>,
 }
 
 /// Scratch dir beside the runtime DB (same filesystem, so the stage rename is
@@ -628,7 +780,8 @@ mod tests {
         assert!(!bytes.is_empty());
 
         let out = tempfile::TempDir::new().unwrap();
-        let (runtime, viz) = unpack_members(&bytes, out.path(), 64 * 1024 * 1024).unwrap();
+        let Members { runtime, viz, .. } =
+            unpack_members(&bytes, out.path(), 64 * 1024 * 1024).unwrap();
         assert!(viz.is_none(), "no viz_path configured → no viz member");
         let snap = open_readonly(&runtime.unwrap()).await.unwrap();
 
@@ -762,7 +915,9 @@ mod tests {
 
         let bytes = export_bundle(&pool, db_str, Some(viz_str)).await.unwrap();
         let out = tempfile::TempDir::new().unwrap();
-        let (_runtime, viz_member) = unpack_members(&bytes, out.path(), 64 * 1024 * 1024).unwrap();
+        let viz_member = unpack_members(&bytes, out.path(), 64 * 1024 * 1024)
+            .unwrap()
+            .viz;
         let viz_snap = open_readonly(&viz_member.expect("viz member present"))
             .await
             .unwrap();
@@ -809,6 +964,116 @@ mod tests {
             .unwrap();
         assert_eq!(agents, 1);
         reopened.close().await;
+    }
+
+    async fn table_names(path: &Path) -> Vec<String> {
+        let conn = open_readonly(path).await.unwrap();
+        let names = sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table'")
+            .fetch_all(&conn)
+            .await
+            .unwrap();
+        conn.close().await;
+        names
+    }
+
+    /// A canvas that adopted a user store exports the moved tables as a
+    /// scrubbed `user.db`; the pre-adoption copies it keeps never leave.
+    #[tokio::test]
+    async fn export_with_user_store_strips_legacy_copies_and_round_trips() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_str = tmp.path().join("saturn.db").to_str().unwrap().to_string();
+        let store = tmp.path().join("user.db").to_str().unwrap().to_string();
+        seed_runtime_db(&db_str).await.close().await;
+        let cfg = DatabaseConfig {
+            path: db_str.clone(),
+            ..Default::default()
+        };
+        let pool = crate::db::user_store::open(&cfg, Some(&store), "default")
+            .await
+            .unwrap();
+        let kept: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM main.sqlite_master WHERE name = 'legacy_p2_github_pat'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(kept, 1, "adoption keeps the canvas copy on disk");
+
+        let bytes = export_bundle(&pool, &db_str, None).await.unwrap();
+        pool.close().await;
+
+        let out = tempfile::TempDir::new().unwrap();
+        let Members { runtime, user, .. } =
+            unpack_members(&bytes, out.path(), 64 * 1024 * 1024).unwrap();
+        let (runtime, user) = (runtime.unwrap(), user.expect("user.db member"));
+        let runtime_tables = table_names(&runtime).await;
+        assert!(runtime_tables.iter().any(|t| t == "agents"));
+        assert!(!runtime_tables
+            .iter()
+            .any(|t| t.starts_with(crate::db::user_store::LEGACY_PREFIX)
+                || crate::db::user_store::moved_tables().any(|m| m == t)));
+        for file in [&runtime, &user] {
+            let raw = std::fs::read(file).unwrap();
+            for secret in [&b"enc-pat-blob"[..], b"enc-private-key-blob"] {
+                assert!(!raw.windows(secret.len()).any(|w| w == secret));
+            }
+        }
+        let snap = open_readonly(&user).await.unwrap();
+        integrity_check(&snap).await.unwrap();
+        for (sql, expected) in [
+            ("SELECT COUNT(*) FROM github_pat", 0),
+            ("SELECT COUNT(*) FROM github_app", 0),
+            ("SELECT COUNT(*) FROM codex_auth", 0),
+            (
+                "SELECT COUNT(*) FROM custom_providers WHERE managed_by IS NOT NULL",
+                0,
+            ),
+            (
+                "SELECT COUNT(*) FROM custom_providers WHERE display_name = 'mine'",
+                1,
+            ),
+            ("SELECT COUNT(*) FROM users WHERE id = 'system'", 1),
+        ] {
+            let found: i64 = sqlx::query_scalar(sql).fetch_one(&snap).await.unwrap();
+            assert_eq!(found, expected, "{sql}");
+        }
+        snap.close().await;
+
+        // Restored onto a host with no user store yet: boot adopts the
+        // bundle's tables into a new one.
+        let dest_dir = tempfile::TempDir::new().unwrap();
+        let dest = dest_dir
+            .path()
+            .join("saturn.db")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let dest_store = dest_dir
+            .path()
+            .join("user.db")
+            .to_str()
+            .unwrap()
+            .to_string();
+        stage_import(&bytes, &dest, None, 64 * 1024 * 1024)
+            .await
+            .unwrap();
+        assert!(apply_staged(&dest).unwrap());
+        let cfg = DatabaseConfig {
+            path: dest,
+            ..Default::default()
+        };
+        let restored = crate::db::user_store::open(&cfg, Some(&dest_store), "default")
+            .await
+            .unwrap();
+        for sql in [
+            "SELECT COUNT(*) FROM agents",
+            "SELECT COUNT(*) FROM us.custom_providers WHERE display_name = 'mine'",
+            "SELECT COUNT(*) FROM us.users WHERE id = 'system'",
+        ] {
+            let found: i64 = sqlx::query_scalar(sql).fetch_one(&restored).await.unwrap();
+            assert_eq!(found, 1, "{sql}");
+        }
+        restored.close().await;
     }
 
     /// Export scrubbing alone is not enough: a bundle from an older build, or

@@ -850,6 +850,7 @@ fn start_dispatcher(state: &saturn::api::AppState, client: genai::Client) -> Dis
             models_overrides: state.models_overrides.clone(),
             model_context: state.model_context.clone(),
             discovered_models: state.discovered_models.clone(),
+            user_store: state.user_store.clone(),
         },
     )))
 }

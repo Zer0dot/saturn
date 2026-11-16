@@ -510,7 +510,7 @@ async fn receipt_insert_failure_rolls_back_attachment_and_guards_pins() {
         "pin",
         1,
     );
-    db::insert_skill(&h.pool, &row).await.unwrap();
+    db::upsert_skill(&h.pool, &row).await.unwrap();
     assert_eq!(
         result_status(
             h.call(true, "attach_skill", serde_json::json!({"name": "pin"}))
@@ -595,7 +595,7 @@ async fn standalone_attach_then_detach_keeps_both_receipts() {
         "existing",
         1,
     );
-    db::insert_skill(&h.pool, &row).await.unwrap();
+    db::upsert_skill(&h.pool, &row).await.unwrap();
     assert_eq!(
         result_status(
             h.call(true, "attach_skill", serde_json::json!({"name":"existing"}))
@@ -695,7 +695,7 @@ async fn stopped_or_terminated_scout_cannot_commit_new_receipts() {
         "existing",
         1,
     );
-    db::insert_skill(&h.pool, &row).await.unwrap();
+    db::upsert_skill(&h.pool, &row).await.unwrap();
     let (sender, _) = tokio::sync::watch::channel(None);
     h.interrupts.lock().unwrap().insert(
         h.scout.id.clone(),
@@ -788,7 +788,7 @@ async fn recent_use_and_residency_block_detach_but_old_use_is_not_immortal() {
         "used",
         1,
     );
-    db::insert_skill(&h.pool, &row).await.unwrap();
+    db::upsert_skill(&h.pool, &row).await.unwrap();
     db::attach_skill(
         &h.pool,
         &h.parent.id,

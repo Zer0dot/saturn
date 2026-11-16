@@ -123,7 +123,7 @@ async fn attachment_fixture() -> (saturn::db::SqlitePool, String) {
         "fixture",
         1,
     );
-    saturn::db::insert_skill(&pool, &skill).await.unwrap();
+    saturn::db::upsert_skill(&pool, &skill).await.unwrap();
     (pool, agent.id)
 }
 
@@ -284,7 +284,7 @@ impl RestFixture {
             "fixture",
             0,
         );
-        saturn::db::insert_skill(&pool, &row).await.unwrap();
+        saturn::db::upsert_skill(&pool, &row).await.unwrap();
         Self {
             root,
             app,

@@ -30,6 +30,7 @@ pub mod scheduler;
 pub mod skills;
 pub mod tools;
 pub mod trigger_fork;
+pub mod user_store_sync;
 pub mod util;
 pub mod watcher;
 pub mod workspace;

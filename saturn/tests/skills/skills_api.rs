@@ -1205,9 +1205,11 @@ async fn human_rewrites_scout_skill_and_subsequent_invocation_uses_saved_body() 
     let row =
         skills::index::skill_row_from_parts("scout-guidance", &fm, &sidecar, "scout-guidance", 1);
     db::upsert_skill(&pool, &row).await.unwrap();
-    assert!(!skills::ownership::can_edit(&pool, &row, &foreign.id)
-        .await
-        .unwrap());
+    assert!(
+        !skills::ownership::can_edit(&pool, &row, &foreign.id, "default")
+            .await
+            .unwrap()
+    );
 
     let revised = "# Replacement procedure\nUse the revised instructions for $subject.\n";
     let update = serde_json::json!({"description":"Human rewritten guidance", "body":revised});
@@ -1243,7 +1245,7 @@ async fn human_rewrites_scout_skill_and_subsequent_invocation_uses_saved_body() 
         Some(scout.id.as_str())
     );
     assert!(
-        !skills::ownership::can_edit(&pool, &attributed, &foreign.id)
+        !skills::ownership::can_edit(&pool, &attributed, &foreign.id, "default")
             .await
             .unwrap()
     );
