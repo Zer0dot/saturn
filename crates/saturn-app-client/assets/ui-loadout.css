@@ -65,3 +65,29 @@
 .saturn-ui .loadout-name-field { display: flex; align-items: center; gap: 8px; }
 .saturn-ui .loadout-name-field > .loadout-field { flex: 1; min-width: 0; }
 .saturn-ui .loadout-name-field > .ui-button { flex: none; align-self: flex-end; margin-bottom: 14px; }
+
+/* Collapsible Loadout sections (#466). Body motion reuses .ui-shell-branch-body. */
+.saturn-ui .loadout-disclosure { border-bottom: 1px solid var(--ui-divider); }
+.saturn-ui .loadout-panel h3.loadout-disclosure-heading { margin: 0; font: inherit; }
+.saturn-ui .loadout-disclosure-toggle { width: 100%; min-height: 45px; display: flex; align-items: center; gap: 8px; padding: 0 4px; border: 0; border-radius: 6px; background: transparent; color: var(--ui-text); font: 600 13px var(--ui-font); text-align: left; cursor: pointer; }
+.saturn-ui .loadout-disclosure-toggle:hover { background: var(--ui-raised); }
+.saturn-ui .loadout-disclosure-toggle:focus-visible { outline: 2px solid var(--ui-focus); outline-offset: -2px; }
+.saturn-ui .loadout-disclosure-chevron { flex: 0 0 12px; color: var(--ui-muted); font-weight: 400; text-align: center; transition: transform 280ms cubic-bezier(.2,.75,.2,1); }
+.saturn-ui .loadout-disclosure[data-open=true] .loadout-disclosure-chevron { transform: rotate(90deg); }
+.saturn-ui .loadout-disclosure-title { flex: none; }
+.saturn-ui .loadout-changed { flex: 0 0 5px; width: 5px; height: 5px; border-radius: 50%; background: var(--ui-accent); }
+.saturn-ui .loadout-disclosure-value { flex: 1 1 auto; min-width: 0; margin-left: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right; color: var(--ui-muted); font-weight: 400; }
+.saturn-ui .loadout-disclosure-value[hidden] { display: none; }
+.saturn-ui .loadout-dim { color: var(--ui-muted); opacity: .7; }
+.saturn-ui .loadout-disclosure-text { color: var(--ui-muted); }
+.saturn-ui .loadout-disclosure-content { padding: 2px 4px 18px 24px; }
+.saturn-ui .loadout-disclosure-content > .loadout-field:first-child, .saturn-ui .loadout-disclosure-content > .loadout-name-field:first-child .loadout-field { margin-top: 4px; }
+.saturn-ui .loadout-subheading { margin: 4px 0 0; font-size: 12px; font-weight: 600; color: var(--ui-muted); }
+.saturn-ui .loadout-add-row { padding-top: 12px; }
+.saturn-ui .loadout-disclosure-content > .loadout-item:last-of-type { border-bottom: 1px solid var(--ui-divider); padding-bottom: 14px; }
+.saturn-ui .loadout-apply-footer { position: sticky; bottom: 0; z-index: 3; padding: 12px 0; background: var(--ui-panel); border-top: 1px solid var(--ui-divider); }
+.saturn-ui .loadout-apply-footer[hidden] { display: none; }
+.saturn-ui .loadout-apply-footer .ui-actions { justify-content: flex-end; flex-wrap: wrap; margin: 0; }
+@media (prefers-reduced-motion: reduce) {
+    .saturn-ui .loadout-disclosure-chevron, .saturn-ui .loadout-disclosure .ui-shell-branch-body { transition: none; }
+}

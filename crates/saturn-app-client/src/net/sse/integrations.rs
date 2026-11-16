@@ -322,6 +322,8 @@ mod integration_detached_tests {
             created_by_agent: Some("creator".to_string()),
             created_at: 0,
             status: "ready".to_string(),
+            next_run_at: None,
+            enabled: None,
         }
     }
 

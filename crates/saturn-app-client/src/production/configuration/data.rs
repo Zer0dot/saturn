@@ -144,7 +144,49 @@ impl AgentDraft {
             loading: self.loading,
             feedback,
             picker: self.picker.clone(),
+            changed: ChangedSections {
+                agent: self.values.name != self.baseline.name,
+                model: self.values.model != self.baseline.model
+                    || self.values.effort != self.baseline.effort,
+                advanced: self.values.scout_model != self.baseline.scout_model
+                    || self.values.scout_effort != self.baseline.scout_effort,
+            },
         }
+    }
+}
+
+/// Attached-integration row. Schedules show the server-computed next run and
+/// `paused` when disabled; older runtimes without those fields keep the
+/// generic kind · status detail.
+pub fn attached_integration(
+    item: crate::models::IntegrationSummary,
+    format_time: impl Fn(&str) -> Option<String>,
+) -> AttachedItem {
+    use crate::models::IntegrationKind;
+    let kind = match item.kind {
+        IntegrationKind::Http => EditorKind::Http,
+        IntegrationKind::Mcp => EditorKind::Mcp,
+        IntegrationKind::Schedule => EditorKind::Schedule,
+        IntegrationKind::Watcher => EditorKind::Watcher,
+        IntegrationKind::Webhook => EditorKind::Webhook,
+    };
+    let paused = kind == EditorKind::Schedule && item.enabled == Some(false);
+    let next = (kind == EditorKind::Schedule)
+        .then(|| item.next_run_at.as_deref().and_then(&format_time))
+        .flatten();
+    let detail = match (next, paused) {
+        (Some(next), true) => format!("{next} · paused"),
+        (Some(next), false) => next,
+        (None, true) => "paused".into(),
+        (None, false) => format!("{:?} · {}", item.kind, item.status),
+    };
+    AttachedItem {
+        id: item.id,
+        name: item.name,
+        detail,
+        kind,
+        human_pinned: false,
+        paused,
     }
 }
 
@@ -307,6 +349,7 @@ impl ConfigurationState {
                         ),
                         kind: EditorKind::Skill,
                         human_pinned: skill.attached_by == "user",
+                        paused: false,
                     })
                     .collect()
             }
@@ -842,5 +885,26 @@ mod tests {
             state.agents["agent-a"].values.instructions,
             "Unapplied instruction draft"
         );
+    }
+
+    #[test]
+    fn schedule_rows_show_next_run_and_paused_and_tolerate_older_runtimes() {
+        let summary = |extra: &str| -> crate::models::IntegrationSummary {
+            serde_json::from_str(&format!(
+                r#"{{"id":"s","agent_id":"a","kind":"schedule","name":"Digest","scope":"shared","created_by":null,"created_by_agent":null,"created_at":0,"status":"active"{extra}}}"#
+            ))
+            .unwrap()
+        };
+        let fmt = |t: &str| Some(format!("at {t}"));
+        let row = attached_integration(summary(r#","next_run_at":"T","enabled":true"#), fmt);
+        assert_eq!((row.detail.as_str(), row.paused), ("at T", false));
+        let row = attached_integration(summary(r#","next_run_at":"T","enabled":false"#), fmt);
+        assert_eq!((row.detail.as_str(), row.paused), ("at T · paused", true));
+        let row = attached_integration(summary(r#","next_run_at":null,"enabled":false"#), fmt);
+        assert_eq!((row.detail.as_str(), row.paused), ("paused", true));
+        let row = attached_integration(summary(""), fmt);
+        assert!(!row.paused);
+        assert_eq!(row.kind, EditorKind::Schedule);
+        assert!(row.detail.contains("active"));
     }
 }

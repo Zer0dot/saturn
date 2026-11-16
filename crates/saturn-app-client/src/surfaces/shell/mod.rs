@@ -274,18 +274,11 @@ pub fn ShellFrame(
                 }
                 div { class: "ui-shell-loadout-inner",
                     div { class: "ui-shell-loadout-heading",
-                        if let Some(header) = drawer_header {
-                            AgentAvatar { agent: header.agent.clone() }
-                            div { class: "ui-shell-loadout-identity",
-                                div { class: "ui-shell-loadout-name", h2 { "{header.agent.name}" }
-                                    AgentStatusView { status: header.agent.status, stale: header.agent.stale }
-                                }
-                                span { class: "ui-shell-loadout-label", "Loadout" }
-                            }
-                        } else { h2 { "Loadout" } }
+                        if let Some(header) = drawer_header { AgentAvatar { agent: header.agent.clone() } }
+                        h2 { "Loadout" }
                         button { class: "ui-shell-loadout-close", r#type: "button", aria_label: "Close Loadout", onclick: move |_| on_intent.call(ShellIntent::CloseLoadout), "×" }
                     }
-                    div { class: "ui-shell-loadout-scroll", {loadout} }
+                    scroll_edges::ScrollBoundary { id: format!("{id}-loadout-scroll"), class: "ui-shell-loadout-edges", viewport_class: "ui-shell-loadout-scroll", {loadout} }
                 }
             }
             if navigation.launcher_open {

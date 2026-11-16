@@ -438,22 +438,7 @@ impl Context {
                 Ok(items) => {
                     draft.integrations = items
                         .into_iter()
-                        .map(|item| {
-                            let kind = match item.kind {
-                                crate::models::IntegrationKind::Http => EditorKind::Http,
-                                crate::models::IntegrationKind::Mcp => EditorKind::Mcp,
-                                crate::models::IntegrationKind::Schedule => EditorKind::Schedule,
-                                crate::models::IntegrationKind::Watcher => EditorKind::Watcher,
-                                crate::models::IntegrationKind::Webhook => EditorKind::Webhook,
-                            };
-                            AttachedItem {
-                                id: item.id,
-                                name: item.name,
-                                detail: format!("{:?} · {}", item.kind, item.status),
-                                kind,
-                                human_pinned: false,
-                            }
-                        })
+                        .map(|item| super::data::attached_integration(item, local_time))
                         .collect()
                 }
                 Err(_) => {
@@ -946,6 +931,13 @@ fn override_ref(value: &Override<String>) -> Option<Option<&str>> {
 }
 
 mod skills;
+
+/// Browser-local short date-time for an RFC3339 instant.
+fn local_time(rfc3339: &str) -> Option<String> {
+    let ms = js_sys::Date::parse(rfc3339);
+    ms.is_finite()
+        .then(|| crate::helpers::format::format_local_datetime(ms / 1000.))
+}
 
 #[cfg(test)]
 mod navigation_tests {

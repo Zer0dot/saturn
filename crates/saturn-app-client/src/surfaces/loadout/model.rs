@@ -1,3 +1,4 @@
+use super::sections::ChangedSections;
 use crate::surfaces::{EditorKind, EditorRequest};
 use crate::ui::{EditorState, FeedbackState};
 
@@ -46,6 +47,8 @@ pub struct AttachedItem {
     pub detail: String,
     pub kind: EditorKind,
     pub human_pinned: bool,
+    /// Schedules only: disabled server-side (`enabled == false`).
+    pub paused: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +94,9 @@ pub struct LoadoutModel {
     pub loading: bool,
     pub feedback: FeedbackState,
     pub picker: Option<AttachmentPicker>,
+    /// Sections whose staged fields differ from saved values (instructions
+    /// are derived from `saved_instructions`).
+    pub changed: ChangedSections,
 }
 
 #[derive(Clone, PartialEq)]

@@ -211,6 +211,12 @@ pub struct IntegrationSummary {
     pub created_by_agent: Option<String>,
     pub created_at: i64,
     pub status: String,
+    /// Schedules only (absent from older runtimes): next fire, RFC3339.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_run_at: Option<String>,
+    /// Schedules only (absent from older runtimes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
 }
 
 #[cfg(test)]

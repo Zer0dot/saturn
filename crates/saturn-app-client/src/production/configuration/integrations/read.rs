@@ -152,7 +152,7 @@ impl Context {
             picker.loading = false;
             match result {
                 Ok(rows) => picker.available = rows.into_iter().filter(|row| row.attach_supported && !row.agents.contains(&id) && row.artifact_owner_id.as_ref().is_none_or(|owner| owner == &id))
-                    .filter_map(|row| Some(AttachedItem { id: row.id, name: row.name, detail: format!("{} · {}", row.kind, row.status), kind: kind(&row.kind)?, human_pinned: false })).collect(),
+                    .filter_map(|row| Some(AttachedItem { id: row.id, name: row.name, detail: format!("{} · {}", row.kind, row.status), kind: kind(&row.kind)?, human_pinned: false, paused: false })).collect(),
                 Err(_) => picker.error = Some("Could not load attachable integrations. Close and retry. Watcher attachment is not supported by the existing attach operation.".into()),
             }
         });

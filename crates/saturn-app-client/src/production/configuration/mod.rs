@@ -329,9 +329,18 @@ pub(super) fn use_configuration_with_controls(
         let reset_id = id.clone();
         let save_id = id.clone();
         let refresh_id = id.clone();
+        let unapplied = draft.dirty() || busy;
         rsx! {
             LoadoutView { model, show_heading: false, on_intent: on_loadout, name_can_apply,
-                on_apply_name,
+                on_apply_name, unapplied,
+                footer: rsx! {
+                    div { class: "ui-actions",
+                        ActionButton { label: "Reset agent configuration", disabled: reset_disabled,
+                            onclick: move |_| { if context.in_session(session) { context.reset_agent(reset_id.clone()); } } }
+                        ActionButton { label: "Apply name, model and effort", disabled: apply_disabled, busy,
+                            onclick: move |_| { if context.in_session(session) { context.save_agent(save_id.clone(), SavePart::Configuration); } } }
+                    }
+                },
                 capabilities: LoadoutCapabilities {
                     role: false, fallback: false, keep_workspace: false,
                     integration_attach: true, integration_remove: true, integration_edit: true,
@@ -341,10 +350,6 @@ pub(super) fn use_configuration_with_controls(
             div { class: "ui-actions",
                 ActionButton { label: "Refresh Loadout", disabled: busy,
                     onclick: move |_| { if context.in_session(session) { context.load_agent(refresh_id.clone(), true); } } }
-                ActionButton { label: "Reset agent configuration", disabled: reset_disabled,
-                    onclick: move |_| { if context.in_session(session) { context.reset_agent(reset_id.clone()); } } }
-                ActionButton { label: "Apply name, model and effort", disabled: apply_disabled, busy,
-                    onclick: move |_| { if context.in_session(session) { context.save_agent(save_id.clone(), SavePart::Configuration); } } }
             }
             if !draft.hydrated && !draft.loading {
                 ActionButton { label: "Retry Loadout", onclick: {

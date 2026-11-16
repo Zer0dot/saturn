@@ -450,3 +450,176 @@ fn shared_skill_editor_can_keep_supporting_files_read_only() {
     assert!(!html.contains("Remove file 1"));
     assert!(!html.contains("File 1 content") && !html.contains("File 1 path"));
 }
+
+#[cfg(feature = "ui-gallery")]
+fn sectioned_loadout() -> LoadoutModel {
+    let mut model = super::preview::fixture_loadout("atlas-fixture");
+    model
+        .integrations
+        .retain(|item| item.kind != EditorKind::Schedule);
+    model.integrations.extend([
+        AttachedItem {
+            id: "s1".into(),
+            name: "Nightly digest".into(),
+            detail: "Tue 09:00".into(),
+            kind: EditorKind::Schedule,
+            human_pinned: false,
+            paused: false,
+        },
+        AttachedItem {
+            id: "s2".into(),
+            name: "Weekly audit".into(),
+            detail: "paused".into(),
+            kind: EditorKind::Schedule,
+            human_pinned: false,
+            paused: true,
+        },
+    ]);
+    model
+}
+
+#[cfg(feature = "ui-gallery")]
+#[test]
+fn collapsed_sections_summarise_values_and_split_schedules_from_integrations() {
+    let model = sectioned_loadout();
+    let value = |id| section_summary(&model, id);
+    assert_eq!(
+        value(SectionId::Agent).unwrap().text.as_deref(),
+        Some("Atlas")
+    );
+    assert_eq!(
+        value(SectionId::Instructions).unwrap().text.as_deref(),
+        Some("Be precise about evidence and uncertainty.")
+    );
+    assert_eq!(value(SectionId::Skills).unwrap().text.as_deref(), Some("1"));
+    let integrations = model
+        .integrations
+        .iter()
+        .filter(|i| !is_schedule(i))
+        .count();
+    assert_eq!(
+        value(SectionId::Integrations).unwrap().text,
+        Some(integrations.to_string())
+    );
+    // Paused schedules don't count as active.
+    assert_eq!(
+        value(SectionId::Schedules).unwrap().text.as_deref(),
+        Some("1")
+    );
+    assert!(value(SectionId::Advanced).is_none());
+    assert!(value(SectionId::Work).is_none());
+
+    let mut empty = model.clone();
+    empty.skills.clear();
+    empty.instructions = "  \n".into();
+    assert_eq!(
+        section_summary(&empty, SectionId::Skills).unwrap().text,
+        None
+    );
+    assert_eq!(
+        section_summary(&empty, SectionId::Instructions)
+            .unwrap()
+            .text,
+        None
+    );
+
+    let html = render(
+        || rsx! { LoadoutView { model: sectioned_loadout(), show_heading: false, on_intent: |_| {} } },
+    );
+    let section = |slug: &str| {
+        html.split(&format!("data-section=\"{slug}\""))
+            .nth(1)
+            .unwrap()
+            .split("</section>")
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    for slug in [
+        "agent",
+        "model",
+        "instructions",
+        "skills",
+        "integrations",
+        "schedules",
+        "advanced",
+    ] {
+        assert!(html.contains(&format!("data-section=\"{slug}\"")), "{slug}");
+    }
+    assert!(!html.contains("data-section=\"work\""));
+    let schedules = section("schedules");
+    assert!(
+        schedules.contains("Nightly digest")
+            && schedules.contains("Weekly audit")
+            && schedules.contains("paused")
+    );
+    assert!(!section("integrations").contains("Nightly digest"));
+    assert!(html.contains("Add schedule"));
+}
+
+#[cfg(feature = "ui-gallery")]
+#[test]
+fn open_state_is_shared_across_agents_and_collapsed_bodies_are_inert() {
+    let mut open = OpenSections::default();
+    assert!(open.is_open(SectionId::Model) && !open.is_open(SectionId::Agent));
+    open.toggle(SectionId::Agent);
+    open.toggle(SectionId::Model);
+    assert!(open.is_open(SectionId::Agent) && !open.is_open(SectionId::Model));
+
+    let html = render(
+        || rsx! { LoadoutView { model: sectioned_loadout(), show_heading: false, on_intent: |_| {} } },
+    );
+    let agent = html
+        .split("data-section=\"agent\"")
+        .nth(1)
+        .unwrap()
+        .split("</section>")
+        .next()
+        .unwrap();
+    assert!(agent.contains("aria-expanded=\"false\""));
+    assert!(agent.contains("inert=\"true\""));
+    assert!(agent.contains("ui-shell-branch-body"));
+    // Collapsed bodies stay mounted so staged drafts survive.
+    assert!(agent.contains("value=\"Atlas\""));
+    let model = html
+        .split("data-section=\"model\"")
+        .nth(1)
+        .unwrap()
+        .split("</section>")
+        .next()
+        .unwrap();
+    assert!(model.contains("aria-expanded=\"true\""));
+    assert!(!model.contains("inert="));
+}
+
+#[cfg(feature = "ui-gallery")]
+#[test]
+fn changed_dot_and_apply_footer_follow_unapplied_state() {
+    fn view(unapplied: bool) -> Element {
+        let mut model = sectioned_loadout();
+        model.changed.model = unapplied;
+        rsx! { LoadoutView { model, show_heading: false, on_intent: |_| {}, unapplied,
+        footer: rsx! { button { "Apply changes" } } } }
+    }
+    let clean = render(|| view(false));
+    assert!(!clean.contains("aria-label=\"Changed\""));
+    let footer = clean.split("loadout-apply-footer").nth(1).unwrap();
+    assert!(footer.contains("data-open=\"false\"") && footer.contains("inert=\"true\""));
+    let dirty = render(|| view(true));
+    let model = dirty
+        .split("data-section=\"model\"")
+        .nth(1)
+        .unwrap()
+        .split("</section>")
+        .next()
+        .unwrap();
+    assert!(model.contains("aria-label=\"Changed\""));
+    let footer = dirty
+        .split("loadout-apply-footer")
+        .nth(1)
+        .unwrap()
+        .split('>')
+        .next()
+        .unwrap();
+    assert!(footer.contains("data-open=\"true\"") && !footer.contains("inert"));
+}

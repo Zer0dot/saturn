@@ -75,6 +75,7 @@ fn catalogue() -> Vec<AttachedItem> {
         detail: detail.into(),
         kind,
         human_pinned,
+        paused: false,
     })
     .collect()
 }
@@ -104,6 +105,7 @@ pub fn fixture_loadout(agent: &str) -> LoadoutModel {
         loading: false,
         feedback: FeedbackState::Idle,
         picker: None,
+        changed: ChangedSections::default(),
     }
 }
 

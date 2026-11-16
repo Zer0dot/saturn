@@ -12,9 +12,22 @@ pub fn LoadoutView(
     #[props(default)] name_can_apply: bool,
     #[props(default = true)] show_heading: bool,
     #[props(default)] capabilities: LoadoutCapabilities,
+    /// Existing apply/discard controls, shown in a footer only while `unapplied`.
+    #[props(default)]
+    footer: Option<Element>,
+    #[props(default)] unapplied: bool,
 ) -> Element {
     let prefix = model.instance_id.clone();
     let blocked = model.readonly || model.loading;
+    let mut schedule_picker = use_signal(|| false);
+    let mut open_picker = move |kind: PickerKind, schedules: bool| {
+        schedule_picker.set(schedules);
+        on_intent.call(LoadoutIntent::OpenPicker(kind));
+    };
+    let summary = |id| section_summary(&model, id);
+    let changed = |id| section_changed(&model, id);
+    let (schedules, integrations): (Vec<_>, Vec<_>) =
+        model.integrations.iter().cloned().partition(is_schedule);
     rsx! {
         document::Stylesheet { href: asset!("/assets/ui-loadout.css") }
         aside { class: if show_heading { "loadout-panel" } else { "loadout-panel loadout-embedded" }, aria_label: "Loadout", aria_busy: model.loading.to_string(),
@@ -27,9 +40,9 @@ pub fn LoadoutView(
             if model.loading {
                 p { role: "status", "Loading Loadout…" }
             } else {
-                section { class: "loadout-section", aria_label: "Agent configuration",
+                Section { prefix: prefix.clone(), id: SectionId::Agent, summary: summary(SectionId::Agent), changed: changed(SectionId::Agent),
                     div { class: "loadout-name-field",
-                        TextField { id: format!("{prefix}-name"), label: "Name", value: model.name, disabled: blocked,
+                        TextField { id: format!("{prefix}-name"), label: "Name", value: model.name.clone(), disabled: blocked,
                             on_input: move |v| on_intent.call(LoadoutIntent::Name(v)),
                             on_confirm: on_apply_name.filter(|_| name_can_apply && !blocked), }
                         if let Some(apply) = on_apply_name {
@@ -37,51 +50,106 @@ pub fn LoadoutView(
                                 onclick: move |_| apply.call(()), }
                         }
                     }
-                    if capabilities.role { TextField { id: format!("{prefix}-role"), label: "Discovery role", value: model.role, disabled: blocked,
+                    if capabilities.role { TextField { id: format!("{prefix}-role"), label: "Discovery role", value: model.role.clone(), disabled: blocked,
                         on_input: move |v| on_intent.call(LoadoutIntent::Role(v)), } }
+                    if capabilities.keep_workspace {
+                        ToggleField { id: format!("{prefix}-keep"), label: "Keep workspace", checked: model.keep_workspace,
+                            disabled: blocked, onchange: move |v| on_intent.call(LoadoutIntent::KeepWorkspace(v)), }
+                        if !model.workspace_status.is_empty() { p { class: "ui-secondary", "{model.workspace_status}" } }
+                    }
                 }
-                section { class: "loadout-section", aria_label: "Model and effort",
-                    h3 { "Model & effort" }
-                    ModelFields { prefix: format!("{prefix}-model"), model: model.model, disabled: blocked, allow_fallback: capabilities.fallback,
+                Section { prefix: prefix.clone(), id: SectionId::Model, summary: summary(SectionId::Model), changed: changed(SectionId::Model),
+                    ModelFields { prefix: format!("{prefix}-model"), model: model.model.clone(), disabled: blocked, allow_fallback: capabilities.fallback,
                         on_model: move |v| on_intent.call(LoadoutIntent::Model(v)),
                         on_effort: move |v| on_intent.call(LoadoutIntent::Effort(v)),
                         on_fallback: move |v| on_intent.call(LoadoutIntent::Fallback(v)), }
                 }
-                section { class: "loadout-section",
+                Section { prefix: prefix.clone(), id: SectionId::Instructions, summary: summary(SectionId::Instructions), changed: changed(SectionId::Instructions),
                     StagedTextEditor { id: format!("{prefix}-instructions"), label: "Agent instructions",
                         description: "Adds guidance for this agent only.", value: model.instructions.clone(),
                         dirty: model.instructions != model.saved_instructions,
-                        state: model.instruction_state, readonly: model.readonly,
+                        state: model.instruction_state.clone(), readonly: model.readonly,
                         on_input: move |v| on_intent.call(LoadoutIntent::Instructions(v)),
                         on_apply: move |_| on_intent.call(LoadoutIntent::ApplyInstructions),
                         on_reset: move |_| on_intent.call(LoadoutIntent::ResetInstructions), }
                 }
-                AttachmentSection { title: "Skills", kind: PickerKind::Skills, items: model.skills,
-                    agent_id: model.agent_id.clone(), disabled: blocked, on_intent, allow_attach: capabilities.skill_attach, allow_remove: capabilities.skill_remove, allow_edit: capabilities.skill_edit, edit_kinds: capabilities.edit_kinds.clone(), }
-                AttachmentSection { title: "Integrations", kind: PickerKind::Integrations, items: model.integrations,
-                    agent_id: model.agent_id, disabled: blocked, on_intent, allow_attach: capabilities.integration_attach, allow_remove: capabilities.integration_remove, allow_edit: capabilities.integration_edit, edit_kinds: capabilities.edit_kinds.clone(), }
-                if capabilities.keep_workspace { section { class: "loadout-section",
-                    ToggleField { id: format!("{prefix}-keep"), label: "Keep workspace", checked: model.keep_workspace,
-                        disabled: blocked, onchange: move |v| on_intent.call(LoadoutIntent::KeepWorkspace(v)), }
-                    if !model.workspace_status.is_empty() { p { class: "ui-secondary", "{model.workspace_status}" } }
+                Section { prefix: prefix.clone(), id: SectionId::Skills, summary: summary(SectionId::Skills), changed: false,
+                    AttachmentList { add_label: "Add skills", items: model.skills.clone(),
+                        agent_id: model.agent_id.clone(), disabled: blocked, on_intent, allow_attach: capabilities.skill_attach, allow_remove: capabilities.skill_remove, allow_edit: capabilities.skill_edit, edit_kinds: capabilities.edit_kinds.clone(),
+                        on_add: move |_| open_picker(PickerKind::Skills, false), }
                 }
+                Section { prefix: prefix.clone(), id: SectionId::Integrations, summary: summary(SectionId::Integrations), changed: false,
+                    AttachmentList { add_label: "Add integrations", items: integrations,
+                        agent_id: model.agent_id.clone(), disabled: blocked, on_intent, allow_attach: capabilities.integration_attach, allow_remove: capabilities.integration_remove, allow_edit: capabilities.integration_edit, edit_kinds: capabilities.edit_kinds.clone(),
+                        on_add: move |_| open_picker(PickerKind::Integrations, false), }
                 }
-                details { class: "loadout-section loadout-advanced",
-                    summary { "Advanced" }
-                    h3 { "Skill Scout" }
-                    ModelFields { prefix: format!("{prefix}-scout"), model: model.scout, disabled: blocked, allow_fallback: capabilities.fallback,
+                Section { prefix: prefix.clone(), id: SectionId::Schedules, summary: summary(SectionId::Schedules), changed: false,
+                    AttachmentList { add_label: "Add schedule", items: schedules,
+                        agent_id: model.agent_id.clone(), disabled: blocked, on_intent, allow_attach: capabilities.integration_attach, allow_remove: capabilities.integration_remove, allow_edit: capabilities.integration_edit, edit_kinds: capabilities.edit_kinds.clone(),
+                        on_add: move |_| open_picker(PickerKind::Integrations, true), }
+                }
+                Section { prefix: prefix.clone(), id: SectionId::Advanced, summary: None, changed: changed(SectionId::Advanced),
+                    h4 { class: "loadout-subheading", "Skill Scout" }
+                    ModelFields { prefix: format!("{prefix}-scout"), model: model.scout.clone(), disabled: blocked, allow_fallback: capabilities.fallback,
                         on_model: move |v| on_intent.call(LoadoutIntent::ScoutModel(v)),
                         on_effort: move |v| on_intent.call(LoadoutIntent::ScoutEffort(v)),
                         on_fallback: move |v| on_intent.call(LoadoutIntent::ScoutFallback(v)), }
                 }
-                Feedback { state: model.feedback }
+                Feedback { state: model.feedback.clone() }
+            }
+            if let Some(footer) = footer {
+                div { class: "loadout-apply-footer", "data-open": unapplied.to_string(), hidden: !unapplied,
+                    aria_hidden: (!unapplied).to_string(), inert: (!unapplied).then_some("true"),
+                    {footer}
+                }
             }
         }
-        if let Some(picker) = model.picker.filter(|picker| match picker.kind {
+        if let Some(picker) = model.picker.clone().filter(|picker| match picker.kind {
             PickerKind::Skills => capabilities.skill_attach,
             PickerKind::Integrations => capabilities.integration_attach,
         }) {
-            Picker { prefix, picker, disabled: blocked, on_intent }
+            Picker { prefix, picker, schedules: schedule_picker(), disabled: blocked, on_intent }
+        }
+    }
+}
+
+/// Collapsible drawer section: a disclosure button header plus a body that
+/// stays mounted (so staged editors keep state) and animates via
+/// `.ui-shell-branch-body`.
+#[component]
+fn Section(
+    prefix: String,
+    id: SectionId,
+    summary: Option<Summary>,
+    changed: bool,
+    children: Element,
+) -> Element {
+    let open = OPEN_SECTIONS.read().is_open(id);
+    let body_id = format!("{prefix}-section-{}", id.slug());
+    rsx! {
+        section { class: "loadout-disclosure", "data-section": id.slug(), "data-open": open.to_string(),
+            h3 { class: "loadout-disclosure-heading",
+                button { class: "loadout-disclosure-toggle", r#type: "button",
+                    aria_expanded: open.to_string(), aria_controls: body_id.clone(),
+                    onclick: move |_| OPEN_SECTIONS.write().toggle(id),
+                    span { class: "loadout-disclosure-chevron", aria_hidden: "true", "›" }
+                    span { class: "loadout-disclosure-title", "{id.title()}" }
+                    if changed { span { class: "loadout-changed", role: "img", aria_label: "Changed" } }
+                    if let Some(summary) = summary {
+                        span { class: "loadout-disclosure-value", hidden: open,
+                            if let Some(text) = summary.text { span { class: "loadout-disclosure-text", "{text}" } }
+                            else { span { class: "loadout-dim", "None" } }
+                            if let Some(dim) = summary.dim { " " span { class: "loadout-dim", "{dim}" } }
+                        }
+                    }
+                }
+            }
+            div { id: body_id, class: "ui-shell-branch-body loadout-disclosure-body", "data-open": open.to_string(),
+                inert: (!open).then_some("true"),
+                div { class: "ui-shell-branch-inner",
+                    div { class: "loadout-disclosure-content", {children} }
+                }
+            }
         }
     }
 }
@@ -162,42 +230,41 @@ fn ModelFields(
 }
 
 #[component]
-fn AttachmentSection(
-    title: String,
-    kind: PickerKind,
+fn AttachmentList(
+    add_label: String,
     items: Vec<AttachedItem>,
     agent_id: String,
     disabled: bool,
     on_intent: EventHandler<LoadoutIntent>,
+    on_add: EventHandler<()>,
     allow_attach: bool,
     allow_remove: bool,
     allow_edit: bool,
     edit_kinds: Option<Vec<crate::surfaces::EditorKind>>,
 ) -> Element {
     rsx! {
-        section { class: "loadout-section", aria_label: title.clone(),
-            div { class: "loadout-section-heading", h3 { "{title}" }
-                if allow_attach { ActionButton { label: format!("Add {}", title.to_lowercase()), disabled,
-                    onclick: move |_| on_intent.call(LoadoutIntent::OpenPicker(kind)), } }
-            }
-            if items.is_empty() { p { class: "ui-secondary", "None attached" } }
-            for item in items {
-                div { class: "loadout-item", key: "{item.id}",
-                    div { class: "loadout-item-name", strong { "{item.name}" }
-                        if item.human_pinned { span { class: "loadout-badge", "Pinned" } }
-                        p { class: "ui-secondary", "{item.detail}" }
-                    }
-                    div { class: "loadout-item-actions",
-                        if allow_edit && edit_kinds.as_ref().is_none_or(|kinds| kinds.contains(&item.kind)) { ActionButton { label: format!("Edit {}", item.name),
-                            onclick: {
-                                let request = EditorRequest { kind: item.kind, item_id: item.id.clone(), agent_id: Some(agent_id.clone()) };
-                                move |_| on_intent.call(LoadoutIntent::Edit(request.clone()))
-                            }, }
-                        }
-                        if allow_remove { ActionButton { label: format!("Remove {}", item.name), disabled,
-                            onclick: move |_| on_intent.call(LoadoutIntent::Remove { kind: item.kind, item_id: item.id.clone() }), } }
-                    }
+        if items.is_empty() { p { class: "ui-secondary", "None attached" } }
+        for item in items {
+            div { class: "loadout-item", key: "{item.id}",
+                div { class: "loadout-item-name", strong { "{item.name}" }
+                    if item.human_pinned { span { class: "loadout-badge", "Pinned" } }
+                    p { class: "ui-secondary", "{item.detail}" }
                 }
+                div { class: "loadout-item-actions",
+                    if allow_edit && edit_kinds.as_ref().is_none_or(|kinds| kinds.contains(&item.kind)) { ActionButton { label: format!("Edit {}", item.name),
+                        onclick: {
+                            let request = EditorRequest { kind: item.kind, item_id: item.id.clone(), agent_id: Some(agent_id.clone()) };
+                            move |_| on_intent.call(LoadoutIntent::Edit(request.clone()))
+                        }, }
+                    }
+                    if allow_remove { ActionButton { label: format!("Remove {}", item.name), disabled,
+                        onclick: move |_| on_intent.call(LoadoutIntent::Remove { kind: item.kind, item_id: item.id.clone() }), } }
+                }
+            }
+        }
+        if allow_attach {
+            div { class: "loadout-add-row",
+                ActionButton { label: add_label, disabled, onclick: move |_| on_add.call(()), }
             }
         }
     }
@@ -207,19 +274,22 @@ fn AttachmentSection(
 fn Picker(
     prefix: String,
     picker: AttachmentPicker,
+    /// Integration picker opened from Schedules lists only schedules; from
+    /// Integrations, everything else.
+    schedules: bool,
     disabled: bool,
     on_intent: EventHandler<LoadoutIntent>,
 ) -> Element {
-    let title = if picker.kind == PickerKind::Skills {
-        "Add skills"
-    } else {
-        "Add integrations"
+    let title = match (picker.kind, schedules) {
+        (PickerKind::Skills, _) => "Add skills",
+        (PickerKind::Integrations, true) => "Add schedule",
+        (PickerKind::Integrations, false) => "Add integrations",
     };
-    let count = picker
-        .available
-        .iter()
-        .filter(|item| picker.matches(item))
-        .count();
+    let shown = |item: &AttachedItem| {
+        picker.matches(item)
+            && (picker.kind == PickerKind::Skills || is_schedule(item) == schedules)
+    };
+    let count = picker.available.iter().filter(|item| shown(item)).count();
     rsx! {
         DialogFrame { id: format!("{prefix}-picker"), title, class: "loadout-dialog",
             on_close: move |_| on_intent.call(LoadoutIntent::ClosePicker),
@@ -230,7 +300,7 @@ fn Picker(
                 else if let Some(error) = picker.error.clone() { p { role: "alert", class: "ui-error", "{error}" } }
                 else {
                     if count == 0 { p { role: "status", "No matching items" } }
-                    for item in picker.available.iter().filter(|item| picker.matches(item)) {
+                    for item in picker.available.iter().filter(|item| shown(item)) {
                         div { class: "loadout-item", key: "{item.id}",
                             div { class: "loadout-item-name", strong { "{item.name}" } p { class: "ui-secondary", "{item.detail}" } }
                             ActionButton { label: format!("Attach {}", item.name), disabled,

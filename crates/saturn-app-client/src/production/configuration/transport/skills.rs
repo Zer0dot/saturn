@@ -157,6 +157,7 @@ impl Context {
                             detail: skill.description,
                             kind: EditorKind::Skill,
                             human_pinned: false,
+                            paused: false,
                         })
                         .collect()
                 }
@@ -227,6 +228,7 @@ impl Context {
                             detail: skill.description,
                             kind: EditorKind::Skill,
                             human_pinned: skill.attached_by == "user",
+                            paused: false,
                         })
                         .collect();
                     draft.picker = None;
