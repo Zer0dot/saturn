@@ -17,6 +17,7 @@
     transition: --ui-shell-width 340ms cubic-bezier(.2,.75,.2,1), --ui-shell-reveal 340ms cubic-bezier(.2,.75,.2,1), --ui-shell-drawer-progress 220ms cubic-bezier(.2,.75,.2,1);
 }
 .saturn-ui .ui-shell[data-dragging=true]:not(.ui-shell-rail) { transition: none; }
+.saturn-ui .ui-shell[data-nav-close=instant] { transition: --ui-shell-drawer-progress 220ms cubic-bezier(.2,.75,.2,1); }
 .saturn-ui .ui-shell :is(.ui-shell-collapse,.ui-shell-brand,.ui-shell-nav-row,.ui-shell-section-toggle,.ui-shell-request-row,.ui-shell-agent-row,.ui-shell-favorite-row,.ui-shell-header-button,.ui-shell-drawer-backdrop,.ui-shell-user-gear) { color: var(--ui-text); border: 0; background: transparent; cursor: pointer; font: inherit; }
 .saturn-ui .ui-shell :is(.ui-shell-collapse,.ui-shell-brand,.ui-shell-nav-row,.ui-shell-section-toggle,.ui-shell-request-row,.ui-shell-agent-row,.ui-shell-favorite-row,.ui-shell-header-button,.ui-shell-drawer-backdrop,.ui-shell-user-gear):hover:not(:disabled), .saturn-ui .ui-shell-launcher-result:hover:not(:disabled) { background-color: var(--ui-raised); }
 .saturn-ui .ui-shell [hidden] { display: none !important; }

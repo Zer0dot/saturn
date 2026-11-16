@@ -83,13 +83,22 @@ pub fn ShellFrame(
     }));
     let narrow = platform::use_narrow();
     let compact = platform::use_compact();
+    // An agent pick closes the overlay instantly under the switch glass; the
+    // strip highlight is the feedback. Explicit closes keep the animated close.
+    let mut instant_close = use_signal(|| false);
     let on_intent = use_callback(move |intent: ShellIntent| {
         if compact && !sidebar.collapsed && intent.closes_compact_navigation() {
+            instant_close.set(intent.closes_compact_navigation_instantly());
             on_intent.call(ShellIntent::SidebarChanged(SidebarState {
                 collapsed: true,
                 dragging: false,
                 ..sidebar
             }));
+        } else if matches!(
+            intent,
+            ShellIntent::ToggleSidebar | ShellIntent::SidebarChanged(_)
+        ) {
+            instant_close.set(false);
         }
         on_intent.call(intent);
     });
@@ -141,6 +150,7 @@ pub fn ShellFrame(
         section {
             id: id.clone(), class, style,
             "data-dragging": sidebar.dragging.to_string(),
+            "data-nav-close": nav_close_mode(instant_close(), sidebar.collapsed),
             "data-drawer-dragging": drawer_pointer().is_some().to_string(),
             "data-phase": phase.class(),
             onkeydown: move |event: KeyboardEvent| {
@@ -298,5 +308,14 @@ pub fn ShellFrame(
 
             }
         }
+    }
+}
+
+/// `instant` only while the overlay is closed because an agent was picked.
+fn nav_close_mode(pick_closed: bool, collapsed: bool) -> &'static str {
+    if pick_closed && collapsed {
+        "instant"
+    } else {
+        "animated"
     }
 }

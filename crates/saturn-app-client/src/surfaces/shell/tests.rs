@@ -574,3 +574,34 @@ fn sidebar_management_moves_to_settings_while_per_agent_actions_keep_capabilitie
     assert!(html.contains("Edit avatar"));
     assert!(html.contains("Terminate"));
 }
+#[test]
+fn agent_pick_closes_compact_overlay_without_a_width_transition() {
+    // Only an agent pick snaps shut; explicit and other navigation closes animate.
+    assert!(ShellIntent::SelectAgent("atlas".into()).closes_compact_navigation_instantly());
+    for animated in [
+        ShellIntent::ToggleSidebar,
+        ShellIntent::NewChat,
+        ShellIntent::Settings,
+        ShellIntent::ManageAgents,
+    ] {
+        assert!(!animated.closes_compact_navigation_instantly());
+    }
+    assert_eq!(nav_close_mode(true, true), "instant");
+    assert_eq!(nav_close_mode(true, false), "animated");
+    assert_eq!(nav_close_mode(false, true), "animated");
+    // The instant mode drops the width/reveal transitions but keeps the drawer's.
+    let css = include_str!("../../../assets/ui-shell.css");
+    let rule = css
+        .lines()
+        .find(|line| line.contains(".ui-shell[data-nav-close=instant]"))
+        .expect("instant nav close rule");
+    assert!(!rule.contains("--ui-shell-width") && !rule.contains("--ui-shell-reveal"));
+    assert!(rule.contains("--ui-shell-drawer-progress"));
+    let html = render(|| {
+        rsx! { ShellFrame {
+            id: "frame", navigation: NavigationModel::default(), sidebar: SidebarState::default(), phase: StartPhase::Start,
+            conversation: rsx! { "c" }, composer: rsx! { "x" }, loadout: rsx! { "l" }, on_intent: |_| {},
+        } }
+    });
+    assert!(html.contains("data-nav-close=\"animated\""));
+}
