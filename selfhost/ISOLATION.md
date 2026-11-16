@@ -12,7 +12,7 @@ Agents share an **untrusted execution domain** separate from that core. This is
 not isolation between individual agents.
 
 - Shells, watchers, MCP servers and repository hooks execute in the worker's
-  user/mount/PID/network namespaces. Worker root maps to the outer agent UID,
+  user/mount/PID/network/IPC namespaces. Worker root maps to the outer agent UID,
   never core root. Package hooks operate only on the worker package overlay.
 - The worker has a private procfs, minimal devices, its own loopback/listeners,
   and userspace outbound networking. It receives neither core control sockets

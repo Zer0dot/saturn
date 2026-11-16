@@ -212,6 +212,37 @@ def cross_read(mine, other):
     return agent
 
 
+MQ_OPEN = "import ctypes; print('{label}', ctypes.CDLL(None).mq_open(b'/probe-{name}', 0) >= 0)"
+
+
+def make_core_ipc():
+    """IPC objects in the trusted core's namespace; no sandbox may see them."""
+    subprocess.run(['ipcmk', '-M', '4096'], check=True, stdout=subprocess.DEVNULL)
+    for directory in ('/dev/shm', '/dev/mqueue'):
+        Path(directory, 'probe-core').touch()
+
+
+def ipc_isolation(a, b):
+    """SysV and POSIX IPC made in one sandbox is usable there and absent from the other."""
+    for mine in (a, b):
+        mine.bash(mine.agent(f'ipc-make-{mine.name}'),
+                  f'ipcmk -M 4096 && ipcmk -S 1 && ipcmk -Q && touch /dev/mqueue/probe-{mine.name} '
+                  f'&& echo {mine.secret} > /dev/shm/probe-{mine.name}; echo MADE=$?', 'MADE=0')
+    for mine, other in ((a, b), (b, a)):
+        checks = ''.join(f'test -e /dev/{kind}/probe-{name}; echo {label}_{kind.upper()}=$?; '
+                         for label, name in (('PEER', other.name), ('CORE', 'core')) for kind in ('shm', 'mqueue'))
+        opens = ''.join(f'python3 -c "{MQ_OPEN.format(label=label, name=name)}"; '
+                        for label, name in (('OWN_OPEN', mine.name), ('PEER_OPEN', other.name), ('CORE_OPEN', 'core')))
+        seen = mine.bash(mine.agent(f'ipc-view-{mine.name}'),
+                         f"echo SYSV=$(ipcs -m -s -q | grep -c '^0x'); cat /dev/shm/probe-{mine.name}; "
+                         f'{checks}{opens}echo VIEWED=$?', 'VIEWED=0')
+        assert 'SYSV=3' in seen, f'{mine.name} sandbox does not see exactly its own SysV objects'
+        assert mine.secret in seen and 'OWN_OPEN True' in seen, f'{mine.name} sandbox lost its own POSIX IPC'
+        for label in ('PEER', 'CORE'):
+            for expected in (f'{label}_SHM=1', f'{label}_MQUEUE=1', f'{label}_OPEN False'):
+                assert expected in seen, f'{mine.name} sandbox shares IPC ({expected} missing)'
+
+
 def main():
     a, b = Runtime('a', 3901), Runtime('b', 3902)
     CONFIG.write_text(TOML)
@@ -237,6 +268,8 @@ def main():
     a.listen()
     b.listen()
     ids = {a: cross_read(a, b), b: cross_read(b, a)}
+    make_core_ipc()
+    ipc_isolation(a, b)
     for mine, other in ((a, b), (b, a)):
         wait(lambda: ids[mine] in ''.join(mine.events), f'{mine.name} stream shows its own agent')
     time.sleep(2)

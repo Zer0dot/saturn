@@ -70,6 +70,7 @@ struct NamespaceHandles {
     mount: File,
     pid: File,
     net: File,
+    ipc: File,
     root: File,
 }
 
@@ -159,6 +160,7 @@ impl AgentNs {
                 mount,
                 pid: open_namespace("pid")?,
                 net: open_namespace("net")?,
+                ipc: open_namespace("ipc")?,
                 root: pinned_root,
             };
             if process_start_time(pid)? != manifest.start_time {
@@ -198,6 +200,7 @@ impl AgentNs {
                 "mount" => handles.mount.as_raw_fd(),
                 "pid" => handles.pid.as_raw_fd(),
                 "net" => handles.net.as_raw_fd(),
+                "ipc" => handles.ipc.as_raw_fd(),
                 _ => unreachable!(),
             };
             return format!("--{kind}=/proc/self/fd/{fd}").into();
@@ -258,6 +261,7 @@ impl AgentNs {
             self.namespace_arg("mount"),
             self.namespace_arg("pid"),
             self.namespace_arg("net"),
+            self.namespace_arg("ipc"),
             self.root_option("--root="),
             self.root_option("--wd="),
             "--setuid".into(),
@@ -293,6 +297,7 @@ impl AgentNs {
                         &handles.mount,
                         &handles.pid,
                         &handles.net,
+                        &handles.ipc,
                         &handles.root,
                     ] {
                         let fd = file.as_raw_fd();
@@ -322,6 +327,7 @@ impl AgentNs {
                         &handles.mount,
                         &handles.pid,
                         &handles.net,
+                        &handles.ipc,
                         &handles.root,
                     ] {
                         let fd = file.as_raw_fd();
@@ -693,6 +699,8 @@ mod tests {
         let mount = argv.iter().position(|a| a == "--mount=/proc/42/ns/mnt");
         assert!(user.is_some_and(|i| i < sep), "--user must precede --");
         assert!(mount.is_some_and(|i| i < sep), "--mount must precede --");
+        let ipc = argv.iter().position(|a| a == "--ipc=/proc/42/ns/ipc");
+        assert!(ipc.is_some_and(|i| i < sep), "--ipc must precede --");
         let setuid = argv.iter().position(|a| a == "--setuid").unwrap();
         assert_eq!(argv[setuid + 1], "0");
         let setgid = argv.iter().position(|a| a == "--setgid").unwrap();

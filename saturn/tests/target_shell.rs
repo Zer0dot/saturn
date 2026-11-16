@@ -29,7 +29,7 @@ if pid == 0:
     os.close(ready_r); os.close(go_w)
     os.setgroups([]); os.setgid(gid); os.setuid(uid)
     libc = ctypes.CDLL(None, use_errno=True)
-    if libc.unshare(0x10000000 | 0x00020000 | 0x20000000 | 0x40000000) != 0:
+    if libc.unshare(0x10000000 | 0x00020000 | 0x20000000 | 0x40000000 | 0x08000000) != 0:
         os.write(ready_w, ("E%d" % ctypes.get_errno()).encode()); os._exit(2)
     os.write(ready_w, b"1")
     if not os.read(go_r, 1): os._exit(3)

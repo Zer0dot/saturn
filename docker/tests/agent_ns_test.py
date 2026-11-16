@@ -587,6 +587,7 @@ class WorkerBoundary(unittest.TestCase):
             stack.enter_context(mock.patch.object(ns.os, "fork", return_value=0))
             stack.enter_context(mock.patch.object(ns.os, "close"))
             stack.enter_context(mock.patch.object(ns, "isolate_worker_mounts", side_effect=record("worker-mounts")))
+            stack.enter_context(mock.patch.object(ns, "mount_private_ipc", side_effect=record("worker-ipc")))
             stack.enter_context(mock.patch.object(ns.os, "chdir"))
             stack.enter_context(mock.patch.object(ns.subprocess, "run", side_effect=lambda *args: events.append("exec") or SimpleNamespace(returncode=0)))
             stack.enter_context(mock.patch.object(ns, "prepare_worker_apt", side_effect=apt_prepare))
@@ -594,8 +595,8 @@ class WorkerBoundary(unittest.TestCase):
             with self.assertRaises(StopBeforePackage):
                 ns.anchor(1000, 1000, 7, 8, status)
         self.assertEqual(events, ["setsid", "stdio", "close-fds", "pivot", "groups", "gid", "uid",
-                                  ("unshare", ns.CLONE_NEWUSER | ns.CLONE_NEWPID | ns.CLONE_NEWNET),
-                                  "go", "go", "worker-mounts", "close-fds", "exec", "apt-prepare"])
+                                  ("unshare", ns.CLONE_NEWUSER | ns.CLONE_NEWPID | ns.CLONE_NEWNET | ns.CLONE_NEWIPC),
+                                  "go", "go", "worker-mounts", "worker-ipc", "close-fds", "exec", "apt-prepare"])
         self.assertEqual(ns.WORKER_NS_FLAGS & ns.CLONE_NEWNS, 0)
         source = inspect.getsource(ns.main)
         sequence = source[source.index('init_pid = struct.unpack'):]
@@ -766,6 +767,19 @@ class WorkerBoundary(unittest.TestCase):
                 mock.patch.object(ns.os, "readlink", side_effect=["pid:[1]", "pid:[1]", "user:[2]", "user:[2]"]):
             with self.assertRaises(OSError):
                 ns.isolate_worker_mounts()
+
+    def test_worker_mqueue_mount_is_mandatory(self):
+        libc = SimpleNamespace(mount=mock.Mock(return_value=0))
+        with mock.patch.object(ns.ctypes, "CDLL", return_value=libc), \
+                mock.patch.object(ns.os, "makedirs") as makedirs, mock.patch.object(ns.os, "chmod") as chmod:
+            ns.mount_private_ipc()
+            self.assertEqual([call.args[0] for call in makedirs.call_args_list], ["/dev/shm", "/dev/mqueue"])
+            chmod.assert_called_once_with("/dev/shm", 0o1777)
+            libc.mount.assert_called_once_with(b"mqueue", b"/dev/mqueue", b"mqueue", 2 | 4 | 8, None)
+            libc.mount.return_value = -1
+            with mock.patch.object(ns.ctypes, "get_errno", return_value=errno.EPERM):
+                with self.assertRaises(OSError):
+                    ns.mount_private_ipc()
 
     def test_recursive_restrictions_set_nodev_nosuid_without_clearing_ro(self):
         calls = []

@@ -22,10 +22,11 @@ import time
 
 CLONE_NEWUSER, CLONE_NEWNS = 0x10000000, 0x00020000
 CLONE_NEWPID, CLONE_NEWNET = 0x20000000, 0x40000000
+CLONE_NEWIPC = 0x08000000
 # PID/USER/NET are created before private proc, but the pivoted mount namespace
 # remains core-owned until trusted proc setup completes. PID1 then clones it
 # into a worker-owned namespace, inheriting locked mount restrictions.
-WORKER_NS_FLAGS = CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET
+WORKER_NS_FLAGS = CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET | CLONE_NEWIPC
 AT_FDCWD, AT_RECURSIVE = -100, 0x8000
 MOUNT_ATTR_RDONLY, MOUNT_ATTR_NOSUID, MOUNT_ATTR_NODEV = 1, 2, 4
 DATA_VOLUME = "/data"
@@ -553,7 +554,7 @@ def userns_available(uid, gid):
     os.kill(pid, 9)
     os.waitpid(pid, 0)
     if not mapped:
-        log("required user/mount/PID/network isolation is unavailable")
+        log("required user/mount/PID/network/IPC isolation is unavailable")
     return mapped
 
 
@@ -797,7 +798,7 @@ WORKER_STAGES = ("not-started", "detach-session", "private-stdio", "close-inheri
                  "read-pending", "pivot-root", "drop-groups", "drop-gid", "drop-uid",
                  "create-namespaces", "wait-id-map", "fork-pid1", "wait-network",
                  "private-proc", "close-worker-fds", "executable-sanity", "package-reinstall", "ready",
-                 "trusted-private-proc", "private-mounts")
+                 "trusted-private-proc", "private-mounts", "private-ipc")
 STATUS_SIZE = 12
 
 
@@ -1391,6 +1392,21 @@ def isolate_worker_mounts():
         raise OSError(ctypes.get_errno(), "required worker-owned mount namespace unavailable")
 
 
+def mount_private_ipc():
+    # mqueue binds to the mounter's IPC namespace, so only worker PID1 may
+    # mount it. /dev is already a per-root tmpfs, which keeps POSIX shm private.
+    os.makedirs("/dev/shm", exist_ok=True)
+    os.chmod("/dev/shm", 0o1777)
+    os.makedirs("/dev/mqueue", exist_ok=True)
+    libc = ctypes.CDLL(None, use_errno=True)
+    call = libc.mount
+    call.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+                     ctypes.c_ulong, ctypes.c_void_p]
+    call.restype = ctypes.c_int
+    if call(b"mqueue", b"/dev/mqueue", b"mqueue", 2 | 4 | 8, None):  # NOSUID | NODEV | NOEXEC
+        raise OSError(ctypes.get_errno(), "required private worker mqueue mount failed")
+
+
 def read_exact(fd, count, timeout=120):
     data = b""
     deadline = time.monotonic() + timeout
@@ -1451,6 +1467,8 @@ def anchor(uid, gid, ready_w, go_r, status):
     # helper. Only now clone core-owned mounts into the worker userns.
     worker_stage(status, "private-mounts")
     isolate_worker_mounts()
+    worker_stage(status, "private-ipc")
+    mount_private_ipc()
     os.chdir("/")
     # No package hook may inherit a ready/control pipe, terminal or outer root
     # handle. Readiness uses anonymous shared memory, not /proc/1/fd entries.

@@ -296,6 +296,24 @@ async fn real_managed_tools_use_worker_not_core() {
     })).await);
     assert_eq!(run["exit_code"], 0, "{run}");
     assert!(run["stdout"].as_str().unwrap().contains("isolated"));
+    let ipc = value(
+        tool(
+            &config,
+            &pool,
+            &agent.id,
+            "bash",
+            json!({"command":"readlink /proc/self/ns/ipc", "bypass_rtk":true}),
+        )
+        .await,
+    );
+    let worker_ipc = ipc["stdout"].as_str().unwrap().trim();
+    let core_ipc = std::fs::read_link("/proc/self/ns/ipc").unwrap();
+    assert!(worker_ipc.starts_with("ipc:["), "{ipc}");
+    assert_ne!(
+        worker_ipc,
+        core_ipc.to_str().unwrap(),
+        "bash shares core IPC"
+    );
     let written = value(
         tool(
             &config,
