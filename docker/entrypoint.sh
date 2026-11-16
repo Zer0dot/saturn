@@ -17,7 +17,7 @@ if ! LAYOUT="$(env -u SATURN_TOOLS__BASH__NAMESPACE_PID_FILE /usr/bin/python3 /u
   echo "[entrypoint] unusable data root" >&2
   exit 1
 fi
-{ read -r R; read -r NS_PID_FILE; } <<<"$LAYOUT"
+{ read -r R; read -r NS_PID_FILE; read -r SKILLS_DIR; } <<<"$LAYOUT"
 # /data/state stays root-only (0700) so the unprivileged `agent` user
 # (bash-tool cmds) can't read the DBs; workspace leaves are agent-owned.
 # SQLite probes /var/tmp before /tmp; the read-only virtiofs export can pass
@@ -61,7 +61,7 @@ chmod 1775 "$R/workspace"
 chmod 0755 "$R/uploads" "$R/workspace/shared" "$R/workspace/agents"
 # Created here, not by the runtime: the namespace anchor binds it and starts
 # before the runtime would have made it.
-mkdir -p "$R/skills"
+mkdir -p "$SKILLS_DIR"
 
 # /data is a Fly volume, empty until boot — can't seed at build time.
 # The agent's HOME is this root's workspace, whatever its passwd entry says.
@@ -84,8 +84,8 @@ export SATURN_UPLOADS__DIR="$R/uploads"
 if [ "$R" = /data ]; then
   export SATURN_SKILLS__DIR=/data/skills
 else
-  # A shared skills catalog may be supplied; the agent HOME cannot follow passwd.
-  export SATURN_SKILLS__DIR="${SATURN_SKILLS__DIR:-$R/skills}"
+  # A validated shared skills catalog may be supplied; the agent HOME cannot follow passwd.
+  export SATURN_SKILLS__DIR="$SKILLS_DIR"
   export SATURN_TOOLS__BASH__HOME="$R/workspace"
 fi
 export SATURN_WORKSPACE__ROOT="$R/workspace"

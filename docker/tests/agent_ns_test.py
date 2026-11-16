@@ -33,7 +33,8 @@ spec.loader.exec_module(ns)
 def load_with_env(**env):
     """A fresh copy of the script, as one canvas runtime would import it."""
     clean = {k: v for k, v in os.environ.items()
-             if k not in ("SATURN_PATHS__DATA_ROOT", "SATURN_TOOLS__BASH__NAMESPACE_PID_FILE")}
+             if k not in ("SATURN_PATHS__DATA_ROOT", "SATURN_TOOLS__BASH__NAMESPACE_PID_FILE",
+                          "SATURN_SKILLS__DIR", "SATURN_PATHS__USER_STORE")}
     with mock.patch.dict(os.environ, {**clean, **env}, clear=True):
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
@@ -88,6 +89,80 @@ class CanvasDataRoot(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad):
                 ns.data_root(bad)
 
+    def test_shared_skills_catalog_is_bound_only_from_a_plain_path_outside_every_layout(self):
+        root = "/data/canvases/a"
+        self.assertEqual(ns.skills_dir(None, root), f"{root}/skills")
+        self.assertEqual(ns.skills_dir(f"{root}/skills", root), f"{root}/skills")
+        # The single-canvas layout never follows the variable.
+        self.assertEqual(ns.skills_dir("/data/user/skills", "/data"), "/data/skills")
+        for good in ("/data/user/skills", "/data/catalog", "/data/skills"):
+            self.assertEqual(ns.skills_dir(good, root), good)
+        for bad in ("", "/srv/skills", "/data", "/data/", "/data/user/../skills", "/data/user/skills/",
+                    "/data/canvases/a/other", "/data/canvases/a/state/skills", "/data/canvases", "/data/x/workspace/skills",
+                    "/data/x/uploads/s", "/data/x/state/s", "/data/x/agentroot/s", "/data/x/skills/s"):
+            with self.assertRaises(ValueError, msg=bad):
+                ns.skills_dir(bad, root)
+        one, two = (load_with_env(SATURN_PATHS__DATA_ROOT=r, SATURN_SKILLS__DIR="/data/user/skills")
+                    for r in ("/data/canvases/a", "/data/canvases/b"))
+        self.assertEqual((one.SKILLS, two.SKILLS, one.SHARED_SKILLS), ("/data/user/skills",) * 2 + (True,))
+        self.assertFalse(load_with_env(SATURN_SKILLS__DIR="/data/user/skills").SHARED_SKILLS)
+        self.assertEqual(one.clean_env({"SATURN_SKILLS__DIR": "/data/user/skills", "SATURN_PATHS__USER_STORE": "x",
+                                        "SECRET": "y"}).get("SATURN_SKILLS__DIR"), "/data/user/skills")
+        self.assertNotIn("SATURN_PATHS__USER_STORE", one.clean_env({"SATURN_PATHS__USER_STORE": "x"}))
+        with self.assertRaises(SystemExit):
+            load_with_env(SATURN_PATHS__DATA_ROOT="/data/canvases/a", SATURN_SKILLS__DIR="/data/x/workspace/s")
+
+    def test_user_store_is_refused_wherever_a_sandbox_could_mount_it(self):
+        skills = "/data/user/skills"
+        self.assertIsNone(ns.user_store(None, skills))
+        for good in ("/data/state/user.db", "/data/user/user.db", "/data/canvases/a/state/user.db"):
+            self.assertEqual(ns.user_store(good, skills), good)
+        for bad in ("", "user.db", "/srv/user.db", "/data/user.db", "/data/user/../user.db", "/data/user/",
+                    "/data/workspace/user.db", "/data/c/a/workspace/shared/user.db", "/data/c/a/uploads/user.db",
+                    "/data/c/a/skills/user.db", "/data/c/a/agentroot/upper/user.db", "/data/user/skills/user.db",
+                    "/data/user/skills/x/user.db"):
+            with self.assertRaises(ValueError, msg=bad):
+                ns.user_store(bad, skills)
+        with self.assertRaises(ValueError):
+            ns.user_store("/data/catalog/user.db", "/data/catalog")
+
+    def test_user_store_directory_is_made_core_only_or_refused(self):
+        with tempfile.TemporaryDirectory() as volume:
+            uid = os.getuid()
+            os.chmod(volume, 0o755)
+            store = f"{volume}/user/user.db"
+            ns.prepare_user_store(store, owner_uid=uid, volume=volume)
+            self.assertEqual(stat.S_IMODE(os.lstat(f"{volume}/user").st_mode), 0o700)
+            ns.prepare_user_store(store, owner_uid=uid, volume=volume)
+            os.chmod(f"{volume}/user", 0o750)
+            with self.assertRaises(RuntimeError):
+                ns.prepare_user_store(store, owner_uid=uid, volume=volume)
+            os.mkdir(f"{volume}/canvas", 0o755)
+            with self.assertRaises(RuntimeError):
+                ns.prepare_user_store(f"{volume}/canvas/user.db", owner_uid=uid, volume=volume)
+            os.symlink(f"{volume}/user", f"{volume}/link")
+            with self.assertRaises(RuntimeError):
+                ns.prepare_user_store(f"{volume}/link/user.db", owner_uid=uid, volume=volume)
+            self.assertFalse(os.path.exists(f"{volume}/canvas/user.db"))
+
+    def test_skills_catalog_that_is_a_canvas_root_is_refused(self):
+        with tempfile.TemporaryDirectory() as volume:
+            uid = os.getuid()
+            catalog = f"{volume}/catalog"
+            ns.prepare_catalog(catalog, create=True, owner_uid=uid, volume=volume)
+            # A skill may share a layout directory's name.
+            os.makedirs(f"{catalog}/workspace")
+            Path(f"{catalog}/workspace/SKILL.md").write_text("skill")
+            ns.prepare_catalog(catalog, owner_uid=uid, volume=volume)
+            for name in ("state", "uploads", "skills", "agentroot"):
+                os.mkdir(f"{catalog}/{name}")
+                with self.assertRaises(RuntimeError, msg=name):
+                    ns.prepare_catalog(catalog, owner_uid=uid, volume=volume)
+                os.rmdir(f"{catalog}/{name}")
+            os.remove(f"{catalog}/workspace/SKILL.md")
+            with self.assertRaises(RuntimeError):
+                ns.prepare_catalog(catalog, owner_uid=uid, volume=volume)
+
     def test_bad_root_or_pid_file_fails_closed_at_import(self):
         for env in ({"SATURN_PATHS__DATA_ROOT": "/srv/other"}, {"SATURN_PATHS__DATA_ROOT": "/data/../x"},
                     {"SATURN_TOOLS__BASH__NAMESPACE_PID_FILE": "/data/workspace/x.pid"},
@@ -139,7 +214,7 @@ class CanvasDataRoot(unittest.TestCase):
             self.assertEqual(ns.host_shares(), ["/data/workspace/host"])
 
     def test_layout_command_reports_root_and_default_manifest(self):
-        for root, expect in ((None, "/data\n/run/saturn-agent-ns.pid\n"),):
+        for root, expect in ((None, "/data\n/run/saturn-agent-ns.pid\n/data/skills\n"),):
             env = {k: v for k, v in os.environ.items() if k != "SATURN_PATHS__DATA_ROOT"}
             out = subprocess.run([sys.executable, str(SCRIPT), "--layout"], env=env, capture_output=True, text=True)
             self.assertEqual((out.returncode, out.stdout), (0, expect))

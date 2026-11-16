@@ -32,6 +32,8 @@ MOUNT_ATTR_RDONLY, MOUNT_ATTR_NOSUID, MOUNT_ATTR_NODEV = 1, 2, 4
 DATA_VOLUME = "/data"
 DATA_ROOT_ENV = "SATURN_PATHS__DATA_ROOT"
 PID_FILE_ENV = "SATURN_TOOLS__BASH__NAMESPACE_PID_FILE"
+SKILLS_DIR_ENV = "SATURN_SKILLS__DIR"
+USER_STORE_ENV = "SATURN_PATHS__USER_STORE"
 # One canvas runtime's whole layout hangs off its data root.
 LAYOUT_NAMES = ("state", "uploads", "skills", "workspace", "agentroot")
 SAFE_PATH = re.compile(r"(/[A-Za-z0-9_-][A-Za-z0-9._-]*)+")
@@ -67,6 +69,62 @@ def pid_file(value, root):
     return value
 
 
+def skills_dir(value, root):
+    """This root's skills, or a catalog several canvas roots share.
+
+    The catalog is bound read-only into the sandbox at its own path, so it
+    must be a plain path on the volume outside every canvas's layout.
+    """
+    own = f"{root}/skills"
+    if value is None or value == own or root == DATA_VOLUME:
+        return own
+    if (not value.startswith(DATA_VOLUME + "/") or not SAFE_PATH.fullmatch(value)
+            or set(value.split("/")[2:-1]) & set(LAYOUT_NAMES) or (value + "/").startswith(root + "/")
+            or (root + "/").startswith(value + "/")):
+        raise ValueError(f"{SKILLS_DIR_ENV} must be a normalized path under /data outside every canvas layout")
+    return value
+
+
+def prepare_catalog(path, create=False, owner_uid=0, volume=DATA_VOLUME):
+    """Refuse a catalog that is itself a canvas root: binding it would expose that canvas.
+
+    A skill may be named like a layout directory; a canvas's own directory has no SKILL.md.
+    """
+    prepare_data_root(path, create=create, owner_uid=owner_uid, volume=volume)
+    for name in LAYOUT_NAMES:
+        if os.path.lexists(f"{path}/{name}") and not os.path.isfile(f"{path}/{name}/SKILL.md"):
+            raise RuntimeError(f"skills catalog holds a canvas layout directory: {path}/{name}")
+
+
+def user_store(value, skills):
+    """The user-level database path, which no sandbox may ever reach.
+
+    Workers are handed only workspace, uploads and skills directories, so a
+    store beneath any directory of those names, or in the catalog, is refused.
+    """
+    if value is None:
+        return None
+    parent = value.rsplit("/", 1)[0]
+    if (not value.startswith(DATA_VOLUME + "/") or not SAFE_PATH.fullmatch(value) or parent == DATA_VOLUME
+            or set(value.split("/")[2:-1]) & (set(LAYOUT_NAMES) - {"state"})
+            or (value + "/").startswith(skills + "/")):
+        raise ValueError(f"{USER_STORE_ENV} must be a normalized path under /data that no sandbox mounts")
+    return value
+
+
+def prepare_user_store(path, owner_uid=0, volume=DATA_VOLUME):
+    """A core-only directory for the store: made 0700, or already that strict."""
+    parent = path.rsplit("/", 1)[0]
+    prepare_data_root(parent.rsplit("/", 1)[0], create=True, owner_uid=owner_uid, volume=volume)
+    try:
+        os.mkdir(parent, 0o700)
+    except FileExistsError:
+        pass
+    info = os.lstat(parent)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != owner_uid or info.st_mode & 0o077:
+        raise RuntimeError(f"user store directory must be core-owned mode 0700: {parent}")
+
+
 def prepare_data_root(root, create=False, owner_uid=0, volume=DATA_VOLUME):
     """Refuse a non-default root reached through a link or an untrusted directory."""
     if root == volume:
@@ -88,10 +146,12 @@ def prepare_data_root(root, create=False, owner_uid=0, volume=DATA_VOLUME):
 try:
     DATA_ROOT = data_root(os.environ.get(DATA_ROOT_ENV))
     PID_FILE = pid_file(os.environ.get(PID_FILE_ENV), DATA_ROOT)
+    SKILLS = skills_dir(os.environ.get(SKILLS_DIR_ENV), DATA_ROOT)
 except ValueError as error:
     sys.exit(f"[agent-ns] {error}")
 LOCK_FILE = PID_FILE[:-len(".pid")] + ".lock"
-WORKSPACE, UPLOADS, SKILLS = (f"{DATA_ROOT}/{d}" for d in ("workspace", "uploads", "skills"))
+WORKSPACE, UPLOADS = (f"{DATA_ROOT}/{d}" for d in ("workspace", "uploads"))
+SHARED_SKILLS = SKILLS != f"{DATA_ROOT}/skills"
 ROOT = f"{DATA_ROOT}/agentroot"
 BASE, UPPER, WORK, MERGED = (f"{ROOT}/{d}" for d in ("base", "upper", "work", "merged"))
 STAMP = f"{ROOT}/base.imageid"
@@ -135,7 +195,7 @@ SKIP_FILES = {"etc/shadow", "etc/shadow-", "etc/gshadow", "etc/gshadow-", "usr/l
 # /proc/<pid>/environ. Nothing here needs the runtime's secrets.
 KEEP_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TERM", "TZ", "DEBIAN_FRONTEND")
 # Paths, not secrets: the re-exec must find the same canvas layout.
-LAYOUT_ENV = (DATA_ROOT_ENV, PID_FILE_ENV)
+LAYOUT_ENV = (DATA_ROOT_ENV, PID_FILE_ENV, SKILLS_DIR_ENV)
 
 
 SCRUBBED = "SATURN_NS_SCRUBBED"
@@ -1565,6 +1625,8 @@ def main():
         raise RuntimeError("isolation requires a non-core agent UID/GID and slirp4netns")
     ensure_core_tun()
     prepare_data_root(DATA_ROOT)
+    if SHARED_SKILLS:
+        prepare_catalog(SKILLS)
     os.makedirs(ROOT, exist_ok=True)
     if not os.path.isdir(ROOT) or os.path.islink(ROOT):
         raise RuntimeError("unsafe agentroot")
@@ -1698,12 +1760,17 @@ def drop_pid_file():
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--layout"]:
-        # The entrypoint derives every exported path from these two lines.
+        # The entrypoint derives every exported path from these lines.
         try:
+            store = user_store(os.environ.get(USER_STORE_ENV), SKILLS)
             prepare_data_root(DATA_ROOT, create=True)
-        except (OSError, RuntimeError) as error:
+            if SHARED_SKILLS:
+                prepare_catalog(SKILLS, create=True)
+            if store:
+                prepare_user_store(store)
+        except (OSError, RuntimeError, ValueError) as error:
             sys.exit(f"[agent-ns] {error}")
-        print(DATA_ROOT, default_pid_file(DATA_ROOT), sep="\n")
+        print(DATA_ROOT, default_pid_file(DATA_ROOT), SKILLS, sep="\n")
         sys.exit(0)
     try:
         sys.exit(main())

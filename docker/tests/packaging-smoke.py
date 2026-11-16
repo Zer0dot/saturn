@@ -130,6 +130,7 @@ COPY docker/entrypoint.sh docker/agent-ns.py docker/sqlite-temp.py /usr/local/bi
 COPY docker/tests/isolation_probe.py /usr/local/bin/isolation-probe.py
 COPY docker/tests/canvas_roots_probe.py /usr/local/bin/canvas-roots-probe.py
 COPY docker/tests/two_runtime_probe.py /usr/local/bin/two-runtime-probe.py
+COPY docker/tests/fixtures/pre-user-store /opt/probe/pre-user-store
 COPY docker/Caddyfile /app/Caddyfile
 RUN printf '#!/bin/bash\necho $$ >> ${SATURN_DATABASE__PATH%%/*}/saturn-starts\nwhile [[ ! -f ${SATURN_DATABASE__PATH%%/*}/restart ]]; do sleep 0.1; done\nrm ${SATURN_DATABASE__PATH%%/*}/restart\nexit 75\n' > /usr/local/bin/saturn \
  && printf '#!/bin/bash\necho $$ >> ${SATURN_DATABASE__PATH%%/*}/viz-starts\nexec sleep infinity\n' > /usr/local/bin/saturn-app-server \
