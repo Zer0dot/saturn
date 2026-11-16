@@ -120,7 +120,7 @@ impl Context {
     }
 
     pub fn request_navigation(
-        mut self,
+        self,
         intent: saturn_app_client::surfaces::shell::ShellIntent,
     ) -> bool {
         use saturn_app_client::surfaces::shell::{AgentAction, ShellIntent};
@@ -141,14 +141,28 @@ impl Context {
         {
             return true;
         }
+        let switch_target = switch_target(&intent);
         if !self.admit_navigation(Destination::ExternalNavigation(intent)) {
             return false;
         }
-        let mut state = self.state.write();
-        state.editor = None;
-        state.settings.open = false;
-        state.loadout = false;
+        self.leave_for(switch_target);
         true
+    }
+
+    /// Close the editor and Settings for an admitted navigation. A plain agent
+    /// switch keeps the Loadout drawer open (#464: the switch preserves the
+    /// drawer) and loads the new agent's Loadout; anything else closes it.
+    fn leave_for(mut self, switch_target: Option<String>) {
+        let keep = {
+            let mut state = self.state.write();
+            state.editor = None;
+            state.settings.open = false;
+            state.loadout &= switch_target.is_some();
+            state.loadout
+        };
+        if let Some(id) = switch_target.filter(|_| keep) {
+            self.load_agent(id, false);
+        }
     }
 
     fn admit_navigation(mut self, destination: Destination) -> bool {
@@ -194,13 +208,8 @@ impl Context {
     fn perform(mut self, destination: Destination) {
         match destination {
             Destination::ExternalNavigation(intent) => {
-                {
-                    let mut state = self.state.write();
-                    state.deferred = None;
-                    state.editor = None;
-                    state.loadout = false;
-                    state.settings.open = false;
-                }
+                self.state.write().deferred = None;
+                self.leave_for(switch_target(&intent));
                 if self.session_ready() {
                     self.on_navigate.call(intent);
                 }
@@ -939,6 +948,13 @@ fn local_time(rfc3339: &str) -> Option<String> {
         .then(|| crate::helpers::format::format_local_datetime(ms / 1000.))
 }
 
+fn switch_target(intent: &saturn_app_client::surfaces::shell::ShellIntent) -> Option<String> {
+    match intent {
+        saturn_app_client::surfaces::shell::ShellIntent::SelectAgent(id) => Some(id.clone()),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod navigation_tests {
     use super::super::sections::{SectionCoordinator, SectionGuardCommand, SectionTarget};
@@ -1012,7 +1028,7 @@ mod navigation_tests {
             let mut dirty = use_signal(|| true);
             let mut pending = use_signal(|| false);
             let mut resumes = use_signal(Vec::<ShellIntent>::new);
-            let state = use_signal(|| ConfigurationState {
+            let mut state = use_signal(|| ConfigurationState {
                 user: Some("u".into()),
                 ..Default::default()
             });
@@ -1074,6 +1090,11 @@ mod navigation_tests {
                 resumes.peek().last(),
                 Some(&ShellIntent::SelectAgent("other".into()))
             );
+            state.write().loadout = true;
+            assert!(context.request_navigation(ShellIntent::SelectAgent("third".into())));
+            assert!(state.peek().loadout, "agent switch keeps the drawer open");
+            assert!(context.request_navigation(ShellIntent::NewChat));
+            assert!(!state.peek().loadout, "other navigation closes the drawer");
             rsx! {}
         }
         VirtualDom::new(root).rebuild_in_place();

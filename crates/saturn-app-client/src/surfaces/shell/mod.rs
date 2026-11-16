@@ -9,11 +9,14 @@ mod navigation;
 mod platform;
 mod scene;
 mod scroll_edges;
+mod switch;
+mod switch_motion;
 
 pub use confirmation::DelayedConfirmButton;
 pub use model::*;
 pub use navigation::{AgentAvatar, AgentStatusView, ShellHeader, ShellNavigation};
 pub use scene::{StartQuote, StartScene};
+pub use switch::{use_agent_switch, AgentSwitch, GlassHole, SwitchGlass, SwitchSelection};
 
 /// Byte-exact approved v39 art; motion and reduced-motion fallback are separate.
 ///
@@ -53,7 +56,13 @@ pub fn ShellFrame(
     #[props(default = "Ctrl+E".to_owned())] launcher_hint: String,
     #[props(default = true)] show_hotkey_hints: bool,
     #[props(default)] on_unhandled_escape: Option<EventHandler<()>>,
+    #[props(default)] switch: Option<AgentSwitch>,
 ) -> Element {
+    let mut navigation = navigation;
+    // Frame 0: the rail highlight moves before the content swaps under the glass.
+    if let Some(target) = switch.as_ref().and_then(|switch| switch.target()) {
+        navigation.selected_agent = Some(target);
+    }
     let resize_id = format!("{id}-resize");
     let drawer_id = format!("{id}-loadout");
     let drawer_resize_id = format!("{id}-loadout-resize");
@@ -280,6 +289,9 @@ pub fn ShellFrame(
                     }
                     scroll_edges::ScrollBoundary { id: format!("{id}-loadout-scroll"), class: "ui-shell-loadout-edges", viewport_class: "ui-shell-loadout-scroll", {loadout} }
                 }
+            }
+            if let Some(switch) = switch {
+                SwitchGlass { switch }
             }
             if navigation.launcher_open {
                 launcher::AgentLauncher { id: launcher_id, navigation: navigation.clone(), on_intent }

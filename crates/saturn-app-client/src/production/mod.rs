@@ -14,7 +14,8 @@ pub(crate) const ADAPTERS_READY: bool = true;
 
 use dioxus::prelude::*;
 use saturn_app_client::surfaces::shell::{
-    AgentAction, ShellFrame, ShellIntent, APPROVED_PLANET_MOTION, APPROVED_PLANET_STILL,
+    use_agent_switch, AgentAction, ShellFrame, ShellIntent, SwitchSelection,
+    APPROVED_PLANET_MOTION, APPROVED_PLANET_STILL,
 };
 use saturn_app_client::ui::UiTheme;
 
@@ -113,6 +114,17 @@ pub(crate) fn ProductionRoot() -> Element {
     let on_config = config.on_shell_intent;
     let on_management = config.on_management;
     let request_composer_focus = chat.request_composer_focus;
+    let select = use_callback(move |(id, user_selection): SwitchSelection| {
+        on_nav.call(ShellIntent::SelectAgent(id.clone()));
+        on_chat.call(ShellIntent::SelectAgent(id.clone()));
+        if user_selection {
+            request_composer_focus.call(id);
+        }
+    });
+    // Guarded selections reach dispatch only after the Loadout guard admits them,
+    // so the glass starts only once the user has continued.
+    let switch = use_agent_switch("production-shell", select);
+    let reduced_motion = config.reduced_motion;
     let dispatch = use_callback(move |(intent, user_selection): (ShellIntent, bool)| {
         if let ShellIntent::AgentAction { agent_id, .. } = &intent {
             if preferences.peek().selected_node.as_ref() != Some(agent_id) {
@@ -122,10 +134,14 @@ pub(crate) fn ProductionRoot() -> Element {
         }
         match intent {
             ShellIntent::SelectAgent(id) => {
-                on_nav.call(ShellIntent::SelectAgent(id.clone()));
-                on_chat.call(ShellIntent::SelectAgent(id.clone()));
-                if user_selection {
-                    request_composer_focus.call(id);
+                let current = preferences.peek().selected_node.clone();
+                if !switch.request(
+                    id.clone(),
+                    user_selection,
+                    current.as_deref(),
+                    reduced_motion,
+                ) {
+                    select.call((id, user_selection));
                 }
             }
             ShellIntent::CreateAgent => {
@@ -245,7 +261,7 @@ pub(crate) fn ProductionRoot() -> Element {
                 planet_still_src: APPROVED_PLANET_STILL.to_string(),
                 reduced_motion: config.reduced_motion, loadout_open: config.loadout_open,
                 conversation: chat.history, composer: chat.composer, loadout: config.loadout,
-                on_intent: route,
+                on_intent: route, switch,
                 keyboard_shortcuts: false, launcher_hint, show_hotkey_hints: show_hints, on_unhandled_escape,
             }
             {chat.overlays}

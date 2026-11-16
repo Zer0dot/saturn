@@ -4,7 +4,7 @@
 use crate::models::{GraphState, WorkState};
 use crate::production::navigation::projection;
 use dioxus::prelude::*;
-use saturn_app_client::surfaces::shell::{AgentRow, AgentStatus, AvatarShape};
+use saturn_app_client::surfaces::shell::{AgentRow, AgentStatus, AgentSwitch, AvatarShape};
 use saturn_app_client::surfaces::work::{WorkMap, WorkMapModel};
 use saturn_app_client::ui::markdown::AgentChatLinks;
 use std::collections::{HashMap, HashSet};
@@ -49,12 +49,14 @@ pub(super) fn project(
     })
 }
 
-/// Node clicks take the guarded SelectAgent route, like rail rows.
+/// Node clicks take the guarded SelectAgent route, like rail rows. While an
+/// agent switch covers, the map highlights its target from frame 0.
 #[component]
 pub(super) fn WorkSection(model: WorkMapModel) -> Element {
     let links = try_use_context::<AgentChatLinks>();
+    let highlight = try_use_context::<AgentSwitch>().and_then(|switch| switch.target());
     rsx! {
-        WorkMap { model, on_select: move |id: String| {
+        WorkMap { model, highlight, on_select: move |id: String| {
             if let Some(links) = links { links.navigate.call(id); }
         } }
     }
