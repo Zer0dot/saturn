@@ -103,8 +103,10 @@
 .saturn-ui .ui-shell-start .ui-shell-main { grid-template-rows: 0px minmax(0,1fr) minmax(0,max-content) minmax(24px,1fr); }
 .saturn-ui .ui-shell-composer, .saturn-ui .ui-shell-intro, .saturn-ui .ui-shell-start-operation { left: var(--ui-shell-left); width: var(--ui-shell-column); }
 .saturn-ui .ui-shell-header { position: absolute; top: 0; right: var(--ui-shell-drawer); left: var(--ui-shell-width); width: auto; height: 65px; display: flex; align-items: center; justify-content: flex-end; padding: 0 15px; z-index: 2; pointer-events: none; transition: opacity 280ms; }
-.saturn-ui .ui-shell-header-actions { display: flex; align-items: center; gap: 4px; }
-.saturn-ui .ui-shell-header-avatar { position: relative; display: grid; place-items: center; flex: 0 0 32px; width: 32px; height: 32px; margin-right: auto; pointer-events: auto; }
+.saturn-ui .ui-shell-header-actions { display: flex; flex: 0 0 auto; align-items: center; gap: 4px; }
+.saturn-ui .ui-shell-header-identity { display: flex; align-items: center; gap: 10px; flex: 1 1 auto; min-width: 0; margin-right: 12px; }
+.saturn-ui .ui-shell-header-avatar { position: relative; display: grid; place-items: center; flex: 0 0 32px; width: 32px; height: 32px; pointer-events: auto; }
+.saturn-ui .ui-shell-header-name { min-width: 0; margin: 0; overflow: hidden; color: var(--ui-text); font-size: 14px; font-weight: 600; line-height: 1.3; text-overflow: ellipsis; white-space: nowrap; pointer-events: auto; }
 .saturn-ui .ui-shell-header-avatar-edit { box-sizing: border-box; position: absolute; z-index: 3; inset: 0; display: grid; place-items: center; width: 100%; height: 100%; padding: 7px; border: 0; border-radius: 50%; background: rgb(0 0 0 / .18); color: #fff; cursor: pointer; opacity: 0; }
 .saturn-ui .ui-shell-header-avatar:hover .ui-shell-header-avatar-edit:not(:disabled), .saturn-ui .ui-shell-header-avatar-edit:focus-visible { opacity: 1; }
 .saturn-ui .ui-shell-header-avatar-edit svg { width: 18px; height: 18px; filter: drop-shadow(0 1px 1px #000); pointer-events: none; }

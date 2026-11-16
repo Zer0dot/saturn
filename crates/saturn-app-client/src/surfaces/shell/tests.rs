@@ -128,6 +128,26 @@ fn chat_avatar_keeps_its_identity_and_capability_gated_edit_button() {
 }
 
 #[test]
+fn chat_header_names_the_agent_beside_its_avatar() {
+    let html = render(|| {
+        rsx! { ShellHeader {
+            id: "named", model: HeaderModel { agent: agent(), menu_open: false, busy: false, error: None,
+                capabilities: AgentCapabilities { avatar: true, ..Default::default() } }, on_intent: |_| {},
+        } }
+    });
+    let identity = html
+        .split("class=\"ui-shell-header-identity\"")
+        .nth(1)
+        .and_then(|rest| rest.split("ui-shell-header-actions").next())
+        .expect("header identity group");
+    let avatar = identity.find("ui-shell-header-avatar\"").expect("avatar");
+    let name = identity
+        .find("<h2 class=\"ui-shell-header-name\" title=\"Atlas\">Atlas</h2>")
+        .expect("name");
+    assert!(avatar < name);
+}
+
+#[test]
 fn inactive_info_is_not_inert_and_is_in_the_tab_order() {
     let html = render(|| {
         rsx! { ShellHeader {
