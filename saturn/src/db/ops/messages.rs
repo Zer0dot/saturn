@@ -445,3 +445,27 @@ pub async fn get_message(pool: &SqlitePool, id: &str) -> Result<Option<Message>,
     .await
     .map(|opt| opt.map(row_to_message))
 }
+
+/// Per non-terminated persistent agent, the latest `standard` message
+/// `user_id` sent it, newest first: `(agent_id, created_at)`. Answers to
+/// asks, agent/system senders and forks are excluded, so only the user's
+/// own sends can reorder the list.
+pub async fn list_recent_user_sends(
+    pool: &SqlitePool,
+    user_id: &str,
+    limit: i64,
+) -> Result<Vec<(String, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT m.to_agent, MAX(m.created_at) AS last_sent
+         FROM messages m JOIN agents a ON a.id = m.to_agent
+         WHERE m.sender_kind = 'user' AND m.sender_id = ? AND m.msg_type = 'standard'
+           AND a.status != 'terminated' AND a.ephemeral_parent_id IS NULL
+         GROUP BY m.to_agent
+         ORDER BY last_sent DESC, MAX(m.rowid) DESC
+         LIMIT ?",
+    )
+    .bind(user_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}

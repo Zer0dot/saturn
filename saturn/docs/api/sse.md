@@ -40,7 +40,7 @@ The JSON payload always includes a `type` field (snake_case version of the event
 | `agent.workstream_exited` | id, workstream | Agent leaves workstream (tool or auto-dissolve) |
 | `message.sent` | id, sender, to, msg_type, payload, created_at, workstream, attachments | Message created (any source) |
 | `message.processed` | id, agent_id | Executor finished processing message |
-| `callback.created` | id, from, to | Callback obligation created |
+| `callback.created` | id, from, to | Callback obligation created (`id` = callback id) |
 | `callback.fulfilled` | id | Callback response received |
 | `callback.failed` | id, reason | Responder terminated or message deleted |
 | `agent.history_updated` | agent_id, entry | New entry appended to agent's conversation history |
@@ -289,6 +289,12 @@ while the sibling event cancels the obligation.
   "to": "uuid"
 }
 ```
+
+`id` is the callback id. `from` is the asking agent's id and `to` the responder's id or `"user"` for
+`ask_user`-style asks. Both are raw ids: a fork endpoint is the fork, not its parent (`GET /work`
+normalizes). Ephemeral `ask_agent` forks announce themselves via `agent.ask_agent` instead, and
+schedule/watcher forks via `*.fire_forked`. `callback.fulfilled` / `callback.failed` identify the callback only by
+`id`; resolve endpoints from the matching `callback.created` or `GET /work`.
 
 ### callback.fulfilled
 

@@ -64,6 +64,35 @@ pub struct IntegrationSummary {
     /// schedule=enabled/disabled, webhook=active/awaiting_first,
     /// watcher=enabled/idle/errors/disabled.
     pub status: String,
+    /// Present only for `kind = "schedule"`.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<ScheduleSummary>,
+}
+
+/// Server-computed schedule timing so clients never parse cron.
+#[derive(Debug, Serialize)]
+pub struct ScheduleSummary {
+    /// RFC 3339; null while disabled or when nothing is due.
+    pub next_run_at: Option<String>,
+    pub enabled: bool,
+}
+
+impl ScheduleSummary {
+    pub(crate) fn from_row(row: &crate::db::Integration) -> Option<Self> {
+        if row.kind != "schedule" {
+            return None;
+        }
+        let enabled = crate::scheduler::ScheduleView::from_config(&row.config)
+            .map(|v| v.enabled)
+            .unwrap_or(false);
+        Some(Self {
+            next_run_at: row
+                .next_fire_at
+                .filter(|_| enabled)
+                .map(crate::api::work::rfc3339),
+            enabled,
+        })
+    }
 }
 
 /// Tagged enum matching the five integration variants.

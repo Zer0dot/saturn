@@ -118,6 +118,21 @@ Set, change, or clear the current user's IANA timezone. The `get_timezone` agent
 
 ---
 
+### GET /me/recent
+
+The current user's Recent list: one row per non-terminated persistent agent, holding the latest `standard` message this user sent it (`POST /agents/{id}/inbox` or `/priority`), newest first. Agent, system and schedule traffic, ask answers, and other users' sends never add or reorder rows; agents the user never messaged are absent.
+
+**Query:** `limit` (default 20, 1–100).
+
+**Response:** 200
+```json
+[{ "agent_id": "uuid", "last_sent_at": "2026-11-16T17:41:52Z" }]
+```
+
+**Status:** 200, 400 (`invalid_query_param`), 401, 500
+
+---
+
 ### GET /users
 
 Returns all users that have ever logged in to this Saturn instance, ordered by `created_at` ascending. Used by the visualizer to resolve sender display names in message history.
@@ -1287,6 +1302,29 @@ For user-asker callbacks, `asker = {kind: "user", id: current_user.id}`. `to_age
 
 ---
 
+## Work
+
+### GET /work
+
+Open agent→agent waits across the canvas, for the wait map and stuck-agent detection.
+
+**Response:** 200
+```json
+{
+  "agents": [{ "id": "uuid", "name": "string", "status": "AgentStatus" }],
+  "edges": [{ "callback_id": "uuid", "from": "uuid", "to": "uuid", "created_at": "RFC3339" }]
+}
+```
+
+- `edges`: pending callbacks whose asker and responder are both agents. `from` waits on `to` (`to` owes the response). An ephemeral fork is reported as its persistent parent (`ephemeral_parent_id`), on either end.
+- Dropped: user/system askers, `ask_user` (no responder agent), self-edges (an agent awaiting its own fork), and edges touching a terminated agent. Several callbacks between the same pair stay separate edges.
+- `agents`: every endpoint of an edge, once each.
+- Live updates: `callback.created`, `callback.fulfilled`, `callback.failed`, `agent.ask_agent`, `agent.status_changed` (see sse.md).
+
+**Status:** 200, 401, 500
+
+---
+
 ## History
 
 ### GET /agents/{id}/history
@@ -1642,6 +1680,8 @@ The `/agents/{id}/integrations` family is the kind-discriminated home for HTTP, 
 ### Summary shape (list endpoint)
 
 Same envelope minus `config`, plus a one-word `status` (e.g., `"set"` / `"missing"` / `"n_a"` for HTTP).
+
+Schedule rows (`kind: "schedule"`) also carry `enabled` (bool) and `next_run_at` (RFC 3339 UTC, or `null` while disabled or with nothing due), computed server-side so clients never parse cron.
 
 ### POST `/agents/{id}/integrations`
 

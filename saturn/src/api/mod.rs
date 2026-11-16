@@ -26,6 +26,7 @@ pub use tier_heal::heal_broken_tiers;
 mod uploads;
 mod web_search;
 pub(crate) mod webhooks;
+mod work;
 mod workstreams;
 
 use crate::config::ResolvedTiers;
@@ -292,6 +293,7 @@ pub fn router(state: AppState) -> Router {
         .merge(history::routes())
         .merge(workstreams::routes())
         .merge(graph::routes())
+        .merge(work::routes())
         .merge(events::routes())
         .merge(settings::routes())
         .merge(rtk::routes())

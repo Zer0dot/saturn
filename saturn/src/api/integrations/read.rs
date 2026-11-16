@@ -1,5 +1,5 @@
 use super::helpers::{build_envelope, ensure_agent_exists, resolve_creator_with_name};
-use super::{derive_status, IntegrationSummary};
+use super::{derive_status, IntegrationSummary, ScheduleSummary};
 use crate::api::{db_error, error_response, AppState};
 use crate::db;
 use axum::extract::{Path, State};
@@ -41,6 +41,7 @@ pub(super) async fn list_integrations(
             created_by_agent,
             created_at: row.created_at,
             status,
+            schedule: ScheduleSummary::from_row(&row),
         });
     }
     Json(out).into_response()

@@ -1238,6 +1238,63 @@ pub async fn list_callbacks_for_user(
         .map(|rows| rows.into_iter().map(row_to_callback).collect())
 }
 
+/// A pending agent→agent callback with both endpoints attributed to their
+/// persistent agent (a fork counts as its `ephemeral_parent_id`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentWaitEdge {
+    pub callback_id: String,
+    /// The waiting agent (asker).
+    pub from: AgentWaitEndpoint,
+    /// The awaited agent (owes the response).
+    pub to: AgentWaitEndpoint,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentWaitEndpoint {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+}
+
+/// Every open agent→agent wait, oldest first. Drops self-edges (an agent
+/// awaiting its own fork) and edges touching a terminated agent.
+pub async fn list_open_agent_waits(pool: &SqlitePool) -> Result<Vec<AgentWaitEdge>, sqlx::Error> {
+    let rows: Vec<(String, String, String, String, String, String, String, i64)> = sqlx::query_as(
+        "SELECT c.id, fa.id, fa.title, fa.status, ta.id, ta.title, ta.status, c.created_at
+             FROM callbacks c
+             JOIN agents s ON s.id = c.sender_id
+             JOIN agents t ON t.id = c.to_agent
+             JOIN agents fa ON fa.id = COALESCE(s.ephemeral_parent_id, s.id)
+             JOIN agents ta ON ta.id = COALESCE(t.ephemeral_parent_id, t.id)
+             WHERE c.status = 'pending' AND c.sender_kind = 'agent'
+               AND fa.status != 'terminated' AND ta.status != 'terminated'
+               AND fa.id != ta.id
+             ORDER BY c.created_at, c.id",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(id, fid, ftitle, fstatus, tid, ttitle, tstatus, created_at)| AgentWaitEdge {
+                callback_id: id,
+                from: AgentWaitEndpoint {
+                    id: fid,
+                    title: ftitle,
+                    status: fstatus,
+                },
+                to: AgentWaitEndpoint {
+                    id: tid,
+                    title: ttitle,
+                    status: tstatus,
+                },
+                created_at,
+            },
+        )
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
