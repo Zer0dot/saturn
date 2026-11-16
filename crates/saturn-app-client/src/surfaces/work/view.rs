@@ -204,9 +204,15 @@ pub fn WorkMap(
     let mut edges: Vec<_> = lay
         .edges
         .iter()
-        .map(|e| (edge_rank(&e.from, &e.to, &highlight, &model.stuck), e))
+        .map(|e| {
+            let edge_key = format!("{}>{}", e.from, e.to);
+            (
+                (edge_rank(&e.from, &e.to, &highlight, &model.stuck), e),
+                edge_key,
+            )
+        })
         .collect();
-    edges.sort_by_key(|((rank, _), _)| *rank);
+    edges.sort_by_key(|(((rank, _), _), _)| *rank);
     let marker = |class: &str| {
         let suffix = if class.ends_with("is-stuck") {
             "stuck"
@@ -354,8 +360,8 @@ pub fn WorkMap(
                             }
                         }
                     }
-                    for ((_, class), e) in edges {
-                        path { key: "{e.from}>{e.to}", class, d: e.path.clone(), marker_end: marker(class),
+                    for (((_, class), e), edge_key) in edges {
+                        path { key: "{edge_key}", class, d: e.path.clone(), marker_end: marker(class),
                             "data-edge": format!("{}>{}", e.from, e.to) }
                     }
                 }
