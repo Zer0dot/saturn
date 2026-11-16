@@ -1,0 +1,131 @@
+# Weekly mutation testing, bounded: only code in the scoped security- and
+# delivery-critical modules that changed since the last green run, capped at
+# 2 hours. Advisory only — never a PR/push trigger or required gate.
+name: Mutation testing
+
+on:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: mutants
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  mutants:
+    name: mutation testing (changed scoped code)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    env:
+      # Same test prerequisites as ci.yml's runtime test jobs.
+      SATURN_RTK_TEST_BIN: /usr/local/bin/rtk
+      SATURN_REQUIRE_RTK_TEST: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Diff scoped modules since the last green run
+        id: diff
+        working-directory: saturn
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          base=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/mutants.yml/runs?status=success&branch=main&per_page=1" \
+            --jq '.workflow_runs[0].head_sha // ""')
+          # First run (or base no longer reachable): the last week of main.
+          if [ -z "$base" ] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            base=$(git rev-list -1 --before="7 days ago" HEAD)
+          fi
+          git diff --relative "$base" HEAD -- \
+            src/dispatcher src/tools/ssrf_guard.rs src/credentials.rs src/watcher/outcome.rs \
+            > "$RUNNER_TEMP/scoped.diff"
+          echo "base=$base head=$GITHUB_SHA diff_lines=$(wc -l < "$RUNNER_TEMP/scoped.diff")"
+          if [ -s "$RUNNER_TEMP/scoped.diff" ]; then echo run=true; else echo run=false; fi >> "$GITHUB_OUTPUT"
+      - name: Free disposable runner build space
+        if: steps.diff.outputs.run == 'true'
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: dtolnay/rust-toolchain@1.96.0
+        if: steps.diff.outputs.run == 'true'
+      - uses: taiki-e/install-action@v2
+        if: steps.diff.outputs.run == 'true'
+        with:
+          tool: cargo-mutants
+      - name: Install pinned Caddy and RTK test prerequisites
+        if: steps.diff.outputs.run == 'true'
+        run: |
+          bash .github/scripts/install-test-caddy.sh
+          sudo bash docker/rtk/install.sh
+      - uses: Swatinem/rust-cache@v2
+        if: steps.diff.outputs.run == 'true'
+        with:
+          workspaces: saturn -> target
+          save-if: false
+      - name: Mutate changed code (2 hour cap)
+        if: steps.diff.outputs.run == 'true'
+        working-directory: saturn
+        run: |
+          # --in-place: the crate include_str!s files outside saturn/, which a
+          # copied scratch tree lacks. The CI checkout is disposable.
+          # The skipped test is load-sensitive; ci.yml runs it alone (cap lane).
+          set +e
+          timeout 120m cargo mutants --in-place \
+            --in-diff "$RUNNER_TEMP/scoped.diff" \
+            --file 'src/dispatcher/**' \
+            --file src/tools/ssrf_guard.rs \
+            --file src/credentials.rs \
+            --file src/watcher/outcome.rs \
+            --minimum-test-timeout 120 \
+            --output "$RUNNER_TEMP" \
+            -- -- --skip conversation_activity::cap_counts_one_hundred_rounds_not_parallel_calls_and_is_never_agent_speech
+          rc=$?
+          set -e
+          # 0 all caught, 2 survivors, 3 mutant timeouts: a completed run.
+          # Anything else (124 = cap hit, 4 = baseline failed) fails, so the
+          # next run re-diffs from the older green base.
+          case $rc in 0|2|3) exit 0 ;; *) echo "cargo mutants exit $rc"; exit "$rc" ;; esac
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.diff.outputs.run == 'true'
+        with:
+          name: mutants-report
+          path: ${{ runner.temp }}/mutants.out
+          if-no-files-found: ignore
+          retention-days: 30
+      - name: Open or comment on the surviving-mutants issue
+        if: always() && steps.diff.outputs.run == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TITLE: "Mutation testing: surviving mutants"
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          missed="$RUNNER_TEMP/mutants.out/missed.txt"
+          [ -s "$missed" ] || { echo "no surviving mutants"; exit 0; }
+          {
+            echo "Surviving mutants on \`$GITHUB_SHA\` ($RUN_URL). Full report: \`mutants-report\` artifact."
+            echo
+            echo '```'
+            head -c 60000 "$missed"
+            echo '```'
+          } > "$RUNNER_TEMP/body.md"
+          number=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "\"$TITLE\" in:title" \
+            --json number,title --jq "map(select(.title == \"$TITLE\"))[0].number // empty")
+          if [ -n "$number" ]; then
+            # Append, never overwrite: diff-bounded runs advance the base past
+            # earlier survivors, so older reports must stay on the issue.
+            gh issue comment "$number" -R "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/body.md"
+          else
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$TITLE" --body-file "$RUNNER_TEMP/body.md"
+          fi

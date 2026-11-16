@@ -36,9 +36,11 @@ Every new migration joins the migration ladder test (build DB at N with
 fixture rows, migrate to head, check data + schema). Multi-statement
 migrations are atomic (`BEGIN;`…`COMMIT;`) and get a crash witness.
 
-## Nightly (non-gating)
-`.github/workflows/nightly.yml` runs cargo-fuzz targets and scoped
-cargo-mutants; it skips when `main` is unchanged since the last green run.
+## Nightly and weekly (non-gating)
+`.github/workflows/nightly.yml` runs cargo-fuzz targets and browser smokes;
+it skips when `main` is unchanged since the last green run.
+`.github/workflows/mutants.yml` runs weekly: cargo-mutants on scoped modules,
+only code changed since its last green run, capped at 2 hours.
 Surviving mutants and fuzz crashes become issues, not PR gates.
 
 ## Flakes
