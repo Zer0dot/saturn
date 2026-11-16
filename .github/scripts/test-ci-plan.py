@@ -244,7 +244,7 @@ import json, os, sys
 from pathlib import Path
 name = Path(sys.argv[0]).name
 with open(os.environ['TRACE'], 'a') as stream:
-    stream.write(json.dumps([name, sys.argv[1:], os.environ.get('SATURN_DOMAIN_TEST_BINARY'), os.environ.get('SATURN_DOMAIN_UNIT_BINARY')]) + '\\n')
+    stream.write(json.dumps([name, sys.argv[1:], os.environ.get('SATURN_DOMAIN_TEST_BINARY'), os.environ.get('SATURN_DOMAIN_UNIT_BINARY'), os.environ.get('SATURN_RUNTIME_BINARY')]) + '\\n')
 if name == 'sudo' and sys.argv[1] == 'env':
     os.execvp('env', ['env', *sys.argv[2:]])
 if name == 'bash' and 'workspace-bootstrap-smoke.sh' in sys.argv[1] and os.environ.get('FAIL_PROBE') == 'workspace':
@@ -254,6 +254,9 @@ if name == 'cargo':
         sys.exit(8)
     if os.environ.get('FAIL_CARGO') == '1':
         sys.exit(7)
+    if sys.argv[1] == 'build':
+        print(json.dumps({'reason': 'compiler-artifact', 'target': {'name': 'saturn', 'kind': ['bin']}, 'profile': {'test': False}, 'executable': '/fixture/runtime'}))
+        sys.exit(0)
     unit = '--lib' in sys.argv
     print(json.dumps({'reason': 'compiler-artifact', 'target': {'name': 'saturn' if unit else 'managed_domain', 'kind': ['lib'] if unit else ['test']}, 'profile': {'test': True}, 'executable': '/fixture/unit' if unit else '/fixture/domain'}))
 ''')
@@ -273,29 +276,30 @@ if name == 'cargo':
     def test_hosted_executes_actual_userns_and_packaged_unit_entrypoints(self):
         result, calls = self.exercise('hosted')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(any(name == 'cargo' and '--test' in args and 'target_shell' in args for name, args, _, _ in calls))
-        self.assertTrue(any(name == 'sudo' and args[0] == 'env' and 'SATURN_REQUIRE_USERNS_TEST=1' in args for name, args, _, _ in calls))
+        self.assertTrue(any(name == 'cargo' and '--test' in args and 'target_shell' in args for name, args, *_ in calls))
+        self.assertTrue(any(name == 'sudo' and args[0] == 'env' and 'SATURN_REQUIRE_USERNS_TEST=1' in args for name, args, *_ in calls))
         packaged = [call for call in calls if call[0] == 'python3']
-        self.assertEqual(packaged, [['python3', ['docker/tests/packaging-smoke.py'], '/fixture/domain', '/fixture/unit']])
+        self.assertEqual(packaged, [['python3', ['docker/tests/packaging-smoke.py'], '/fixture/domain', '/fixture/unit', '/fixture/runtime']])
 
     def test_open_keeps_network_prerequisites_and_no_default_features(self):
         result, calls = self.exercise('open')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(any(name == 'sudo' and args == ['modprobe', 'tun'] for name, args, _, _ in calls))
-        cargo = [args for name, args, _, _ in calls if name == 'cargo']
-        self.assertEqual(len(cargo), 1)
-        self.assertIn('--no-default-features', cargo[0])
+        self.assertTrue(any(name == 'sudo' and args == ['modprobe', 'tun'] for name, args, *_ in calls))
+        cargo = [args for name, args, *_ in calls if name == 'cargo']
+        self.assertEqual([args[0] for args in cargo], ['test', 'build'])
+        for args in cargo:
+            self.assertIn('--no-default-features', args)
         self.assertEqual([call for call in calls if call[0] == 'python3'],
-                         [['python3', ['docker/tests/packaging-smoke.py'], '/fixture/domain', None]])
+                         [['python3', ['docker/tests/packaging-smoke.py'], '/fixture/domain', None, '/fixture/runtime']])
 
     def test_hosted_packaged_proof_survives_earlier_probe_failure(self):
         for probe in ('workspace', 'userns'):
             with self.subTest(probe=probe):
                 result, calls = self.exercise('hosted', probe=probe)
                 self.assertNotEqual(result.returncode, 0)
-                self.assertTrue(any(name == 'cargo' and 'target_shell' in args for name, args, _, _ in calls))
+                self.assertTrue(any(name == 'cargo' and 'target_shell' in args for name, args, *_ in calls))
                 self.assertEqual([call for call in calls if call[0] == 'python3'],
-                                 [['python3', ['docker/tests/packaging-smoke.py'], '/fixture/domain', '/fixture/unit']])
+                                 [['python3', ['docker/tests/packaging-smoke.py'], '/fixture/domain', '/fixture/unit', '/fixture/runtime']])
 
     def test_compiler_pipeline_failure_cannot_be_reported_as_boundary_success(self):
         for auth in ('hosted', 'open'):

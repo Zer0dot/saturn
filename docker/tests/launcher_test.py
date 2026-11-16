@@ -314,7 +314,20 @@ class DataVolumeFixture(unittest.TestCase):
         self.assertIn('SYS_ADMIN', args)
         self.assertIn('/dev/net/tun:/dev/net/tun:rwm', args)
         source = (ROOT / 'docker/tests/packaging-smoke.py').read_text()
-        self.assertIn("['docker', 'rm', '-fv', container]", source)
+        self.assertIn("['docker', 'rm', '-fv', container, f'{container}-pair']", source)
+
+    def test_two_runtime_fixture_gets_its_own_volume_and_the_real_binary(self):
+        with mock.patch.object(smoke, 'run') as run:
+            smoke.two_runtimes('pair', 'image', None)
+            run.assert_not_called()
+            smoke.two_runtimes('pair', 'image', Path('/candidate/saturn'))
+        start = run.call_args_list[0].args
+        self.assertEqual(start[start.index('--mount') + 1], 'type=volume,destination=/data')
+        self.assertNotIn('--privileged', start)
+        self.assertEqual(start[-4:], ('--entrypoint', '/usr/bin/sleep', 'image', 'infinity'))
+        self.assertEqual(run.call_args_list[1], mock.call('cp', '/candidate/saturn', 'pair:/usr/local/bin/saturn'))
+        self.assertEqual(run.call_args_list[-1],
+                         mock.call('exec', 'pair', '/usr/bin/python3', '/usr/local/bin/two-runtime-probe.py'))
 
 
 class CandidateMetadata(unittest.TestCase):

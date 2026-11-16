@@ -32,6 +32,9 @@ sudo chmod 0666 /dev/net/tun
 
 BINARY=$(cargo test --manifest-path saturn/Cargo.toml "${flags[@]}" --test managed_domain --no-run --message-format=json | jq -r 'select(.reason == "compiler-artifact" and .target.name == "managed_domain") | .executable // empty')
 test -n "$BINARY"
+RUNTIME=$(cargo build --manifest-path saturn/Cargo.toml "${flags[@]}" --bin saturn --message-format=json | jq -r 'select(.reason == "compiler-artifact" and .target.name == "saturn" and .target.kind == ["bin"]) | .executable // empty')
+test -n "$RUNTIME"
+export SATURN_RUNTIME_BINARY="$RUNTIME"
 if [ "$AUTH" = hosted ]; then
   UNIT=$(cargo test --manifest-path saturn/Cargo.toml --lib --no-run --message-format=json | jq -r 'select(.reason == "compiler-artifact" and .target.kind == ["lib"] and .profile.test) | .executable // empty')
   test -n "$UNIT"
