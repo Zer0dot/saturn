@@ -279,3 +279,7 @@
 @media(max-width:800px) { .saturn-ui .cv-ask-result-actions { gap:5px 10px; } .saturn-ui .cv-ask-result-actions .cv-ask-new { margin-left:0; } }
 @media(prefers-reduced-motion:reduce) { .saturn-ui .cv-ask-collapse span { transition:none; } }
 .saturn-ui .ui-shell-transcript .cv-jump { left:var(--ui-shell-transcript-inset); width:var(--ui-shell-column); right:auto; }
+.saturn-ui .ui-conversation.cv-agent-error { display: flex; align-items: flex-start; gap: 12px; max-width: 740px; margin: 0 auto 8px; padding: 10px 12px; border-left: 2px solid var(--ui-danger); background: var(--ui-surface); }
+.saturn-ui .ui-conversation .cv-agent-error-body { flex: 1; min-width: 0; }
+.saturn-ui .ui-conversation .cv-agent-error-title { margin: 0 0 2px; font-size: 11px; font-weight: 600; color: var(--ui-danger); }
+.saturn-ui .ui-conversation .cv-agent-error-message { margin: 0; max-height: 30vh; overflow-y: auto; font: 12px/1.45 var(--ui-mono); white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ui-text); }

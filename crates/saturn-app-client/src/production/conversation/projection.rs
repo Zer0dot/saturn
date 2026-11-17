@@ -6,6 +6,20 @@ use serde_json::Value;
 use crate::helpers::files::{parse_file_refs, upload_url};
 use crate::models::{HistoryEntry, HistoryOrigin, PendingQuestion};
 
+/// Legacy parity: shown only while the agent is errored; leaving errored clears it.
+pub(super) fn agent_error(node: &crate::models::AgentNode) -> Option<AgentErrorDisplay> {
+    (node.status == crate::models::AgentStatus::Errored).then(|| AgentErrorDisplay {
+        message: node
+            .error_message
+            .clone()
+            .filter(|message| !message.trim().is_empty()),
+        drops_history: crate::components::agent_panel::retry_drops_history(
+            node.error_message.as_deref(),
+        ),
+        can_retry: crate::production::navigation::projection::capabilities(node).retry,
+    })
+}
+
 pub(super) fn protected(question: &PendingQuestion) -> bool {
     question
         .purpose
@@ -530,6 +544,54 @@ pub(super) fn uploaded_attachment(path: &str, mime: &str) -> AttachmentDisplay {
 mod tests {
     use super::*;
     use crate::models::HistoryEntry;
+
+    fn errored(id: &str, message: Option<&str>) -> crate::models::AgentNode {
+        let mut node = crate::models::AgentNode::new(id.into(), "A".into(), None, None, None);
+        node.status = crate::models::AgentStatus::Errored;
+        node.error_message = message.map(str::to_owned);
+        node
+    }
+
+    #[test]
+    fn agent_error_shows_only_while_errored() {
+        let mut node = errored("a", Some("provider 529: overloaded"));
+        assert_eq!(
+            agent_error(&node),
+            Some(AgentErrorDisplay {
+                message: Some("provider 529: overloaded".into()),
+                drops_history: false,
+                can_retry: true,
+            })
+        );
+        // Legacy rule: leaving errored (retry accepted, new turn, idle) clears it.
+        for status in [
+            crate::models::AgentStatus::Executing,
+            crate::models::AgentStatus::Idle,
+            crate::models::AgentStatus::Reconnecting,
+        ] {
+            node.status = status;
+            assert_eq!(agent_error(&node), None);
+        }
+    }
+
+    #[test]
+    fn agent_error_falls_back_flags_lossy_and_gates_retry() {
+        assert_eq!(agent_error(&errored("a", None)).unwrap().message, None);
+        assert_eq!(
+            agent_error(&errored("a", Some("  "))).unwrap().message,
+            None
+        );
+        let halt = errored(
+            "a",
+            Some("history compaction failed and cannot self-recover: too long"),
+        );
+        assert!(agent_error(&halt).unwrap().drops_history);
+        assert!(
+            !agent_error(&errored("local-1", Some("x")))
+                .unwrap()
+                .can_retry
+        );
+    }
 
     #[test]
     fn persisted_assistant_from_self_is_visible_and_wire_identity_is_optional() {

@@ -229,6 +229,19 @@ pub fn slash_matches(
     commands
 }
 
+/// Shown while the selected agent's status is errored (legacy `ErroredBanner` parity).
+#[derive(Clone, PartialEq, Debug)]
+pub struct AgentErrorDisplay {
+    /// Server-captured cause; `None` renders [`AGENT_ERROR_UNCAPTURED`].
+    pub message: Option<String>,
+    /// Compaction halt: retrying discards the oldest history.
+    pub drops_history: bool,
+    pub can_retry: bool,
+}
+
+pub const AGENT_ERROR_TITLE: &str = "LLM error — agent halted";
+pub const AGENT_ERROR_UNCAPTURED: &str = "Cause not captured. Retry re-runs the queued message; if it fails again, check the agent's last inbox entry and the LLM provider's status.";
+
 #[derive(Clone, PartialEq)]
 pub struct ComposerDisplay {
     pub height_owner: String,

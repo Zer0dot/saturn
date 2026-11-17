@@ -504,7 +504,7 @@ pub fn AgentPanel(agent_id: String) -> Element {
 /// history, so the button has to say so before the rows are gone.
 const COMPACTION_HALT_MARKER: &str = "history compaction failed and cannot self-recover";
 
-fn retry_drops_history(error_message: Option<&str>) -> bool {
+pub(crate) fn retry_drops_history(error_message: Option<&str>) -> bool {
     error_message.is_some_and(|m| m.contains(COMPACTION_HALT_MARKER))
 }
 

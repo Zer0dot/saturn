@@ -556,6 +556,32 @@ fn DraftStatus(sync: DraftSync) -> Element {
     rsx! { Feedback { state } }
 }
 
+/// Selected agent's halt cause, rendered directly above the composer.
+#[component]
+pub fn AgentErrorNotice(error: AgentErrorDisplay, on_retry: EventHandler<()>) -> Element {
+    let message = error
+        .message
+        .clone()
+        .unwrap_or_else(|| AGENT_ERROR_UNCAPTURED.to_owned());
+    let label = if error.drops_history {
+        "Retry (drops old history)"
+    } else {
+        "Retry"
+    };
+    rsx! {
+        Styles {}
+        section { class: "ui-conversation cv-agent-error", role: "alert", aria_label: "Agent error",
+            div { class: "cv-agent-error-body",
+                p { class: "cv-agent-error-title", {AGENT_ERROR_TITLE} }
+                p { class: "cv-agent-error-message", {message} }
+            }
+            if error.can_retry {
+                ActionButton { label, onclick: move |_| on_retry.call(()) }
+            }
+        }
+    }
+}
+
 #[component]
 pub fn Composer(
     display: ComposerDisplay,

@@ -456,6 +456,10 @@ pub(super) fn use_conversation(
     let ask_error = selected
         .as_ref()
         .and_then(|id| asks.state.read().errors.get(id).cloned());
+    let agent_error = selected
+        .as_ref()
+        .and_then(|id| graph.read().nodes.get(id).and_then(projection::agent_error));
+    let retry_target = selected.clone();
     let ask_available = selected.as_ref().is_some_and(|id| {
         graph
             .read()
@@ -512,6 +516,14 @@ pub(super) fn use_conversation(
                 ActionButton { label: "Refresh queue", onclick: move |_| { retry_history.retry += 1; } }
             }
             if let Some(error) = ask_error { p { role: "alert", class: "cv-muted", "{error}" } }
+            if let Some(error) = agent_error {
+                AgentErrorNotice { error, on_retry: move |_| {
+                    // The shared route owns the Loadout guard, confirmation and pending state.
+                    if let Some(agent_id) = retry_target.clone() {
+                        file_navigation.peek().call(ShellIntent::AgentAction { agent_id, action: AgentAction::Retry });
+                    }
+                } }
+            }
             Composer { display, commands, ask_available, command_target, placeholder: if selected.is_none() { "What will you build next?" } else { "Message…" }, on_intent: on_composer, on_attachments }
         },
         overlays: rsx! {

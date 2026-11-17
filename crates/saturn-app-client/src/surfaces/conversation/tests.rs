@@ -1475,3 +1475,44 @@ fn inline_ask_answer_renders_safe_markdown_and_keeps_question_literal() {
     assert!(!html.contains("href=\"javascript:"));
     assert!(!html.contains("<script>"));
 }
+
+#[test]
+fn agent_error_notice_shows_cause_and_retry() {
+    fn root() -> Element {
+        rsx! {
+            AgentErrorNotice {
+                error: AgentErrorDisplay { message: Some("provider 529: overloaded".into()), drops_history: false, can_retry: true },
+                on_retry: |_| {},
+            }
+        }
+    }
+    let html = render(root);
+    assert!(html.contains("role=\"alert\""));
+    assert!(html.contains(AGENT_ERROR_TITLE));
+    assert!(html.contains("provider 529: overloaded"));
+    assert!(html.contains(">Retry</button>"));
+}
+
+#[test]
+fn agent_error_notice_falls_back_and_flags_lossy_retry() {
+    fn uncaptured() -> Element {
+        rsx! {
+            AgentErrorNotice {
+                error: AgentErrorDisplay { message: None, drops_history: false, can_retry: false },
+                on_retry: |_| {},
+            }
+        }
+    }
+    fn lossy() -> Element {
+        rsx! {
+            AgentErrorNotice {
+                error: AgentErrorDisplay { message: Some("halt".into()), drops_history: true, can_retry: true },
+                on_retry: |_| {},
+            }
+        }
+    }
+    let html = render(uncaptured);
+    assert!(html.contains("Cause not captured."));
+    assert!(!html.contains("<button"));
+    assert!(render(lossy).contains(">Retry (drops old history)</button>"));
+}
