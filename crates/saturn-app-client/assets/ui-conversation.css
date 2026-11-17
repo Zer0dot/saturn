@@ -230,6 +230,10 @@
 .saturn-ui .ui-conversation .cv-composer-input { position:relative; flex:0 1 auto; min-width:0; min-height:0; }
 .saturn-ui .ui-conversation .cv-command-mirror { position:absolute; z-index:0; inset:0; height:100%; min-height:0; max-height:none; width:calc(100% - var(--cv-scrollbar,0px)); margin:0; border:0; overflow:hidden; white-space:pre-wrap; overflow-wrap:break-word; pointer-events:none; }
 .saturn-ui .ui-conversation .cv-composer-input > textarea { position:relative; z-index:1; }
+/* The footer row overlaps the textarea's last line. Stack it above the raised
+   textarea so Priority, attach and send get the pointer; the footer itself
+   ignores pointer events, so its empty space still reaches the textarea. */
+.saturn-ui .ui-conversation .cv-composer-footer { z-index:2; }
 .saturn-ui .ui-conversation .cv-command-mode > textarea { color:transparent; caret-color:#eee9e0; }
 .saturn-ui .ui-conversation .cv-command-mode > textarea::selection { color:HighlightText; background:Highlight; }
 .saturn-ui .cv-command-token { color:#b8b1a7; }

@@ -74,6 +74,26 @@ async function until(read,predicate,label){const end=Date.now()+12000;do{const v
   assert.equal((await state()).inbox['created-1'].length,1,'one confirmed synthetic message');
   assert.equal(await page.locator('.cv-composer-text').count(),1);
   await select('Atlas');assert.equal(await input.inputValue(),'Unrelated Atlas draft');
+  // Composer footer controls sit over the textarea's last line and must take the pointer there.
+  const hits=await page.evaluate(()=>['.cv-priority input','.cv-priority','.cv-send','.cv-file-picker'].map(selector=>{
+    const node=document.querySelector(selector),r=node.getBoundingClientRect(),top=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
+    return Boolean(top)&&(top===node||node.contains(top));
+  }));
+  assert.deepEqual(hits,[true,true,true,true],'Priority, its label, send and attach are pointer targets');
+  assert.equal(await page.locator('.cv-priority').evaluate(node=>getComputedStyle(node).cursor),'pointer');
+  const priority=page.locator('.cv-priority input');
+  assert.equal(await priority.isChecked(),true,'priority defaults on');
+  await priority.click();assert.equal(await priority.isChecked(),false,'mouse turns priority off');
+  await priority.press('Space');assert.equal(await priority.isChecked(),true,'keyboard turns priority on');
+  await priority.press('Space');assert.equal(await priority.isChecked(),false,'keyboard turns priority off');
+  const prioritySends=await count('POST','/agents/atlas/priority');
+  await input.fill('Synthetic normal message');await page.locator('.cv-send').click();
+  await until(()=>count('POST','/agents/atlas/inbox'),n=>n===1,'priority off sends a normal message');
+  assert.equal(await count('POST','/agents/atlas/priority'),prioritySends,'priority off never uses the priority route');
+  await until(()=>input.inputValue(),v=>v==='','normal send clears the draft');
+  assert.equal(await priority.isChecked(),false,'priority stays off after sending');
+  await page.locator('.cv-priority').click({position:{x:(await page.locator('.cv-priority').boundingBox()).width-4,y:6}});
+  assert.equal(await priority.isChecked(),true,'label text turns priority back on');
   // The real request projection retains the approved short-height scroll boundary.
   await control({callbacks});await page.setViewportSize({width:320,height:480});await page.reload();
   await page.locator('[data-production-ui="opt-in"]').waitFor();await select('Atlas');
@@ -115,6 +135,6 @@ async function until(read,predicate,label){const end=Date.now()+12000;do{const v
   await wheelToControl(page.locator('.cv-request').filter({hasText:'Provide this value in the protected form.'}).getByRole('button',{name:'Provide securely',exact:true}));
   assert.equal(await page.locator('.ui-shell-conversation').evaluate(node=>node.scrollTop),0,'no parent scroll rescue');
   assert.deepEqual((await state()).unexpected,[]);assert.deepEqual(errors,[]);
-  console.log('PASS production conversation transport: callback failure/retry, protected field isolation, create-once/send-only retry, unrelated drafts, one composer and compact request wheel containment');
+  console.log('PASS production conversation transport: callback failure/retry, protected field isolation, create-once/send-only retry, unrelated drafts, clickable Priority toggle, one composer and compact request wheel containment');
  }finally{await context.close();await browser.close();}
 })().catch(e=>{console.error(e);process.exit(1);});
