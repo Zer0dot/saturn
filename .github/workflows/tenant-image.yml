@@ -16,8 +16,9 @@
 #
 # amd64 and arm64 legs each push a digest-only image (no shared tag), then the
 # merge job stitches them into one multi-arch manifest under the caller's tags
-# (:sha, optional dispatch tag, conditional :latest) — callers see identical
-# tag semantics to the old single-arch push.
+# (:sha, optional dispatch tag). It never moves :latest — that is what
+# `saturn update` pulls, so only selfhost-promote.yml moves it, to the
+# published self-host release's image.
 #
 # Caveats:
 #   - The ghcr package is PUBLIC (self-host installs pull it anonymously) even
@@ -36,28 +37,18 @@ on:
         type: string
         required: false
         default: ""
-      push_latest:
-        description: "Also move the :latest pointer"
-        type: boolean
-        required: false
-        default: true
       version:
         description: "Version baked in as the org.opencontainers.image.version label"
         type: string
         required: false
         default: ""
-  # Callable from selfhost-release.yml, which pins the release tag and
-  # promotes :latest itself only after the smoke boot passes.
+  # Callable from selfhost-release.yml, which pins the release tag.
   workflow_call:
     inputs:
       tag:
         type: string
         required: false
         default: ""
-      push_latest:
-        type: boolean
-        required: false
-        default: true
       version:
         type: string
         required: false
@@ -133,9 +124,8 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Stitch the per-arch digests into one multi-arch manifest, tagged exactly as
-  # the pre-matrix single-arch push was: :sha always, :latest unless disabled,
-  # plus the optional dispatch/release tag.
+  # Stitch the per-arch digests into one multi-arch manifest tagged :sha plus
+  # the optional dispatch/release tag.
   merge:
     needs: build
     runs-on: ubuntu-24.04
@@ -163,9 +153,9 @@ jobs:
           pattern: tenant-digest-*
           merge-multiple: true
 
-      # SHA tag is the immutable handle a pinned self-host install pulls;
-      # :latest is the moving pointer; the optional dispatch input adds a
-      # human-friendly alias (e.g. a release name) when given.
+      # SHA tag is the immutable handle a pinned self-host install pulls; the
+      # optional dispatch input adds a human-friendly alias (e.g. a release
+      # name) when given.
       - name: Compute tags
         id: tags
         # EXTRA_TAG goes through env, never interpolated into the script body:
@@ -173,14 +163,14 @@ jobs:
         # (a dispatcher-supplied tag could execute on the runner).
         env:
           EXTRA_TAG: ${{ inputs.tag }}
-          PUSH_LATEST: ${{ inputs.push_latest }}
         run: |
+          if [ "$EXTRA_TAG" = latest ]; then
+            echo "::error::tag latest moves only via selfhost-promote.yml"
+            exit 1
+          fi
           {
             echo "list<<EOF"
             echo "-t ${IMAGE}:$(git rev-parse --short HEAD)"
-            if [ "$PUSH_LATEST" != "false" ]; then
-              echo "-t ${IMAGE}:latest"
-            fi
             if [ -n "$EXTRA_TAG" ]; then
               echo "-t ${IMAGE}:${EXTRA_TAG}"
             fi

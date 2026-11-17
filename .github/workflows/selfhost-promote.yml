@@ -1,0 +1,75 @@
+# Moves ghcr.io/zer0dot/saturn-tenant:latest (what `saturn update` pulls) to
+# the image of the release Zer0dot/saturn-selfhost marks Latest. selfhost-release
+# only builds :selfhost-v<version> and drafts the release; nothing reaches
+# installs until that draft is published. Dispatch after publishing, or let the
+# hourly run pick it up. Idempotent: a matching :latest is left alone.
+#
+# Never rolls :latest back to an older version label (e.g. while a newer
+# release is still unpublished) unless dispatched with allow_downgrade=true —
+# the explicit rollback after marking an older release Latest.
+
+name: selfhost-promote
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Expected release version (X.Y.Z); fails unless it is the published Latest"
+        required: false
+        default: ""
+      dry_run:
+        description: "Report the plan without moving :latest"
+        type: boolean
+        default: false
+      allow_downgrade:
+        description: "Allow moving :latest to an older version (rollback)"
+        type: boolean
+        default: false
+  schedule:
+    - cron: "23 * * * *"
+
+concurrency:
+  group: selfhost-promote
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Plan
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          ALLOW_DOWNGRADE: ${{ inputs.allow_downgrade }}
+          # A held downgrade only warns on the schedule and dry runs.
+          STRICT: ${{ github.event_name == 'workflow_dispatch' && !inputs.dry_run }}
+        run: python3 .github/scripts/selfhost-promote.py
+      - name: Log in to ghcr.io
+        if: steps.plan.outputs.promote == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Retag :latest
+        # Manifest-only, by digest: :latest gets exactly the bytes smoke booted.
+        if: steps.plan.outputs.promote == 'true'
+        env:
+          SOURCE: ${{ steps.plan.outputs.source }}
+        run: docker buildx imagetools create -t ghcr.io/zer0dot/saturn-tenant:latest "${SOURCE}"
+      - name: Verify :latest
+        if: steps.plan.outputs.promote == 'true'
+        env:
+          DIGEST: ${{ steps.plan.outputs.digest }}
+        run: python3 .github/scripts/selfhost-promote.py verify "${DIGEST}"

@@ -172,13 +172,18 @@ and must be absolute; HOST must exist and be a directory. Paths containing `:`
 
 1. Prereqs (once): public repo `Zer0dot/saturn-selfhost` exists; monorepo secret
    `SELFHOST_RELEASE_PAT` (fine-grained PAT, Contents rw on that repo only).
-2. Per release: dispatch `tenant-image.yml` with tag `selfhost-vX.Y.Z` (the
-   image ref the release notes pin), make sure the ghcr package is public, then
-   dispatch `selfhost-release.yml` with `version=X.Y.Z`. Use `dry_run=true` to
-   exercise test→build→smoke without publishing.
-3. The workflow creates GitHub Release `selfhost-vX.Y.Z` on the public repo
-   (AppImage + tarball + SHA256SUMS + GPL corresponding-source notes) and syncs
-   `install.sh` there.
+2. Per release: dispatch `selfhost-release.yml` with `version=X.Y.Z`
+   (`dry_run=true` exercises test→build→smoke without pushing or publishing).
+   It builds and smoke-boots image `:selfhost-vX.Y.Z`, creates a DRAFT GitHub
+   Release `selfhost-vX.Y.Z` on the public repo (AppImage + tarballs +
+   SHA256SUMS + GPL corresponding-source notes) and syncs `install.sh` there.
+   Keep the ghcr package public.
+3. Review the notes and publish the draft as Latest. Then dispatch
+   `selfhost-promote.yml` (or wait for its hourly run) to move `:latest` — what
+   `saturn update` pulls — to that release's image, and confirm `:latest` and
+   `:selfhost-vX.Y.Z` have the same digest. It never moves `:latest` to an
+   older version; to roll back, mark the older release Latest and dispatch with
+   `allow_downgrade=true`.
 
 ## Packaged release (macOS, Apple Silicon)
 
