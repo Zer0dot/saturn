@@ -17,13 +17,15 @@ pub use auth::{
     resolve_dispatch_provider, resolve_missing_byok_provider, resolve_required_byok_provider,
 };
 pub use model_context::{
-    discovered_threshold, effective_context_config, ModelContextOverride, ModelContextOverrides,
-    MIN_CONTEXT_TOKENS, RETAIN_PERCENT_RANGE,
+    alternate_model_spelling, both_spellings, context_override_for, discovered_threshold,
+    effective_context_config, ModelContextOverride, ModelContextOverrides, MIN_CONTEXT_TOKENS,
+    RETAIN_PERCENT_RANGE,
 };
 pub use models::{
-    build_models_overrides, builtin_max_output_tokens, model_supports_thinking_disable,
-    model_wants_deepseek_reasoning_echo, overlay_custom_models, validate_model_config,
-    BuiltinModel, ModelOverride, ModelOverridesMap, BUILTIN_MODELS, UNKNOWN_MODEL_VALUE_DETAIL,
+    build_models_overrides, builtin_context_window, builtin_max_output_tokens,
+    model_supports_thinking_disable, model_wants_deepseek_reasoning_echo, overlay_custom_models,
+    validate_model_config, BuiltinModel, ModelLimits, ModelOverride, ModelOverridesMap,
+    BUILTIN_MODELS, UNKNOWN_MODEL_VALUE_DETAIL,
 };
 pub use sections::*;
 pub use tiers::{

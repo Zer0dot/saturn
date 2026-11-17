@@ -234,7 +234,7 @@ async fn post_rejects_threshold_only_gte_global_max() {
         app.clone(),
         MODEL_CONTEXT,
         &cookie,
-        serde_json::json!({"model": "claude-opus-4-8", "compact_threshold": 250_000}),
+        serde_json::json!({"model": "claude-sonnet-4-6", "compact_threshold": 250_000}),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -245,7 +245,7 @@ async fn post_rejects_threshold_only_gte_global_max() {
         app.clone(),
         MODEL_CONTEXT,
         &cookie,
-        serde_json::json!({"model": "claude-opus-4-8", "compact_threshold": 150_000}),
+        serde_json::json!({"model": "claude-sonnet-4-6", "compact_threshold": 150_000}),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);

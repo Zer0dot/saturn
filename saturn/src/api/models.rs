@@ -184,6 +184,11 @@ async fn get_models(State(state): State<AppState>) -> Response {
                 let supports_images = crate::media_capabilities::supports_images(&row.genai_name);
                 let reasoning_efforts =
                     model_reasoning_efforts(&row.genai_name, &discovered_snapshot);
+                let limits = overrides
+                    .get(&row.genai_name)
+                    .filter(|_| owns_name)
+                    .map(|o| o.limits)
+                    .unwrap_or_default();
                 models.push(ModelEntry {
                     id: row.genai_name.clone(),
                     genai_name: row.genai_name,
@@ -196,8 +201,8 @@ async fn get_models(State(state): State<AppState>) -> Response {
                     recommended: false,
                     dispatchable: owns_name && row.has_key && usable && !reserved,
                     supports_images,
-                    max_input_tokens: None,
-                    max_output_tokens: None,
+                    max_input_tokens: limits.max_input_tokens,
+                    max_output_tokens: limits.max_output_tokens,
                     reasoning_efforts,
                 });
             }

@@ -185,7 +185,7 @@ fn model_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
 }
 
-fn pattern_matches(pattern: &str, id: &str) -> bool {
+pub(crate) fn pattern_matches(pattern: &str, id: &str) -> bool {
     let id = id.as_bytes();
     if id.is_empty() || id.len() > MAX_MEDIA_MODEL_ID_BYTES || !id.iter().copied().all(model_char) {
         return false;

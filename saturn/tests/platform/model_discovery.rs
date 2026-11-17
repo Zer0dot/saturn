@@ -1079,6 +1079,7 @@ async fn dated_snapshot_seeds_context_for_builtin_genai_name() {
         "claude-opus-4-8",
         &std::collections::HashMap::new(),
         &state.discovered_models.read().unwrap().clone(),
+        &Default::default(),
         &global,
     );
     assert_eq!(eff.max_tokens, 900_000);

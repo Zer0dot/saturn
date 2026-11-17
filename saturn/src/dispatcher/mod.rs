@@ -81,20 +81,22 @@ pub fn resolve_agent_model(stored: Option<&str>, config: &Config, tier_default: 
     }
 }
 
-/// Effective per-turn context config: the agent's *resolved* model looked up
-/// in the per-model overrides and discovered provider metadata, per-field
-/// precedence override > discovered > global `[context]`.
+/// Effective per-turn context config for the agent's *resolved* model, per
+/// field: override (exact key, else the other spelling) > API-key discovery
+/// > managed catalog > built-in family default > global `[context]`.
 pub fn resolve_agent_context_config(
     resolved_model: &str,
     overrides: &crate::config::ModelContextOverrides,
     discovered: &crate::model_discovery::DiscoveredModels,
+    models: &crate::config::ModelOverridesMap,
     global: &crate::config::ContextConfig,
 ) -> crate::config::ContextConfig {
-    // Dated-snapshot fallback: live ids may date-suffix the resolved name.
-    let discovered_max =
-        crate::model_discovery::find_discovered_for_model(discovered, resolved_model)
-            .and_then(|m| m.max_input_tokens);
-    crate::config::effective_context_config(global, overrides.get(resolved_model), discovered_max)
+    let seeded = crate::model_discovery::seeded_context_window(discovered, models, resolved_model);
+    crate::config::effective_context_config(
+        global,
+        crate::config::context_override_for(overrides, resolved_model).as_ref(),
+        seeded,
+    )
 }
 
 /// Per-agent reasoning-effort override wins (incl. explicit `"off"`);
@@ -379,17 +381,20 @@ fn build_turn_context(
             .discovered_models
             .read()
             .unwrap_or_else(|p| p.into_inner());
-        // Discovery first (authoritative, may know a newer model), then the
-        // registry so the reservation doesn't depend on a network fetch.
-        let cap = crate::model_discovery::find_discovered_for_model(&discovered, &agent_model)
-            .and_then(|m| m.max_output_tokens)
-            .and_then(|v| u32::try_from(v).ok())
-            .or_else(|| crate::config::builtin_max_output_tokens(&agent_model));
+        let models = turn
+            .models_overrides
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        // Reported limits first (authoritative, may know a newer model), then
+        // the registry so the reservation doesn't depend on a network fetch.
+        let cap =
+            crate::model_discovery::seeded_max_output_tokens(&discovered, &models, &agent_model);
         (
             resolve_agent_context_config(
                 &agent_model,
                 &overrides,
                 &discovered,
+                &models,
                 &turn.config.context,
             ),
             cap,
@@ -1381,19 +1386,181 @@ mod tests {
         );
 
         let agent_model = resolve_agent_model(Some("kimi-k2.6"), &cfg, "default-fallback");
-        let eff = resolve_agent_context_config(&agent_model, &overrides, &Vec::new(), &cfg.context);
+        let eff = resolve_agent_context_config(
+            &agent_model,
+            &overrides,
+            &Vec::new(),
+            &Default::default(),
+            &cfg.context,
+        );
         assert_eq!(eff.max_tokens, 131_072);
         assert_eq!(eff.compact_threshold, 100_000);
         assert_eq!(eff.compact_tail_tokens, 20_000);
     }
 
     #[test]
-    fn unoverridden_model_gets_global_context_config() {
+    fn unoverridden_model_outside_a_known_family_gets_global_context_config() {
         let cfg = Config::default();
         let overrides = crate::config::ModelContextOverrides::new();
-        let agent_model = resolve_agent_model(Some("claude-opus-4-8"), &cfg, "default-fallback");
-        let eff = resolve_agent_context_config(&agent_model, &overrides, &Vec::new(), &cfg.context);
+        let agent_model = resolve_agent_model(Some("claude-sonnet-4-6"), &cfg, "default-fallback");
+        let eff = resolve_agent_context_config(
+            &agent_model,
+            &overrides,
+            &Vec::new(),
+            &Default::default(),
+            &cfg.context,
+        );
         assert_eq!(eff, cfg.context);
+    }
+
+    fn reported(id: &str, window: usize, output: usize) -> crate::model_discovery::DiscoveredModel {
+        crate::model_discovery::DiscoveredModel {
+            id: id.to_string(),
+            display_name: id.to_string(),
+            provider: crate::provider_keys::ProviderName::Anthropic,
+            max_input_tokens: Some(window),
+            max_output_tokens: Some(output),
+            supports_thinking: None,
+        }
+    }
+
+    #[test]
+    fn context_window_precedence_runs_override_key_discovery_login_family_global() {
+        let cfg = Config::default();
+        let model = "anthropic::claude-opus-5-5";
+        let none = crate::config::ModelContextOverrides::new();
+        let resolve = |overrides: &crate::config::ModelContextOverrides,
+                       discovered: &crate::model_discovery::DiscoveredModels,
+                       login: &crate::config::ModelOverridesMap| {
+            resolve_agent_context_config(model, overrides, discovered, login, &cfg.context)
+        };
+
+        // Nothing reported: the claude-opus-* family default.
+        let eff = resolve(&none, &Vec::new(), &Default::default());
+        assert_eq!(eff.max_tokens, 1_000_000);
+        assert_eq!(
+            eff.compact_threshold,
+            crate::config::discovered_threshold(1_000_000)
+        );
+
+        // A managed window beats the family default, even when smaller.
+        let eff = resolve(&none, &Vec::new(), &login);
+        assert_eq!(eff.max_tokens, 200_000);
+        assert_eq!(
+            eff.compact_threshold,
+            crate::config::discovered_threshold(200_000)
+        );
+
+        // A login entry that reported no window keeps the family default.
+        assert_eq!(eff.max_tokens, 1_000_000);
+
+        // API-key discovery beats the login window.
+        let discovered = vec![reported("claude-opus-5-5", 300_000, 64_000)];
+        let eff = resolve(&none, &discovered, &login);
+        assert_eq!(eff.max_tokens, 300_000);
+
+        // An override beats every reported window.
+        let overrides = crate::config::ModelContextOverrides::from([(
+            model.to_string(),
+            crate::config::ModelContextOverride {
+                max_tokens: Some(150_000),
+                ..Default::default()
+            },
+        )]);
+        let eff = resolve(&overrides, &discovered, &login);
+        assert_eq!(eff.max_tokens, 150_000);
+        assert_eq!(
+            eff.compact_threshold,
+            crate::config::discovered_threshold(150_000)
+        );
+    }
+
+    #[test]
+    fn context_override_matches_either_spelling_and_exact_key_wins() {
+        let cfg = Config::default();
+        let window = |max| crate::config::ModelContextOverride {
+            max_tokens: Some(max),
+            ..Default::default()
+        };
+        let resolve = |overrides: &crate::config::ModelContextOverrides, model: &str| {
+            resolve_agent_context_config(
+                model,
+                overrides,
+                &Vec::new(),
+                &Default::default(),
+                &cfg.context,
+            )
+            .max_tokens
+        };
+        let bare = crate::config::ModelContextOverrides::from([(
+            "claude-opus-5-5".to_string(),
+            window(300_000),
+        )]);
+        assert_eq!(resolve(&bare, "anthropic::claude-opus-5-5"), 300_000);
+        let namespaced = crate::config::ModelContextOverrides::from([(
+            "anthropic::claude-sonnet-4-6".to_string(),
+            window(400_000),
+        )]);
+        assert_eq!(resolve(&namespaced, "claude-sonnet-4-6"), 400_000);
+        let both = crate::config::ModelContextOverrides::from([
+            ("claude-opus-5-5".to_string(), window(300_000)),
+            ("anthropic::claude-opus-5-5".to_string(), window(500_000)),
+        ]);
+        assert_eq!(resolve(&both, "anthropic::claude-opus-5-5"), 500_000);
+        assert_eq!(resolve(&both, "claude-opus-5-5"), 300_000);
+        // Only the same adapter's spelling: genai routes the bare id to
+        // Anthropic, so `openai::claude-…` is a different model.
+        assert_eq!(resolve(&bare, "openai::claude-opus-5-5"), 1_000_000);
+    }
+
+    #[test]
+    fn context_override_resolves_per_field_across_spellings() {
+        let cfg = Config::default();
+        // Bare max 300k, then a retain-only override on the managed key: the
+        // blank max inherits the bare 300k, not the 1M family default.
+        let overrides = crate::config::ModelContextOverrides::from([
+            (
+                "claude-opus-5-5".to_string(),
+                crate::config::ModelContextOverride {
+                    max_tokens: Some(300_000),
+                    compact_threshold: Some(250_000),
+                    ..Default::default()
+                },
+            ),
+            (
+                "anthropic::claude-opus-5-5".to_string(),
+                crate::config::ModelContextOverride {
+                    compact_threshold: Some(200_000),
+                    retain_percent: Some(20),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let eff = resolve_agent_context_config(
+            "anthropic::claude-opus-5-5",
+            &overrides,
+            &Vec::new(),
+            &Default::default(),
+            &cfg.context,
+        );
+        assert_eq!(eff.max_tokens, 300_000);
+        assert_eq!(eff.compact_threshold, 200_000, "exact field wins");
+        assert_eq!(eff.compact_tail_tokens, 40_000);
+        let eff = resolve_agent_context_config(
+            "claude-opus-5-5",
+            &overrides,
+            &Vec::new(),
+            &Default::default(),
+            &cfg.context,
+        );
+        assert_eq!(
+            (
+                eff.max_tokens,
+                eff.compact_threshold,
+                eff.compact_tail_tokens
+            ),
+            (300_000, 250_000, 50_000)
+        );
     }
 
     #[test]
@@ -1411,7 +1578,13 @@ mod tests {
             supports_thinking: None,
         }];
         let agent_model = resolve_agent_model(Some("claude-opus-4-8"), &cfg, "default-fallback");
-        let eff = resolve_agent_context_config(&agent_model, &overrides, &discovered, &cfg.context);
+        let eff = resolve_agent_context_config(
+            &agent_model,
+            &overrides,
+            &discovered,
+            &Default::default(),
+            &cfg.context,
+        );
         assert_eq!(eff.max_tokens, 500_000);
         assert_eq!(eff.compact_threshold, 400_000);
         assert_eq!(eff.compact_tail_tokens, cfg.context.compact_tail_tokens);

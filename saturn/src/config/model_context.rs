@@ -32,10 +32,54 @@ impl ModelContextOverride {
             && self.compact_threshold.is_none()
             && self.retain_percent.is_none()
     }
+
+    /// Per field: this override's value, else `fallback`'s.
+    pub fn or(&self, fallback: &Self) -> Self {
+        Self {
+            max_tokens: self.max_tokens.or(fallback.max_tokens),
+            compact_threshold: self.compact_threshold.or(fallback.compact_threshold),
+            retain_percent: self.retain_percent.or(fallback.retain_percent),
+        }
+    }
 }
 
 /// Resolved genai model string → override; whole map lives under one settings key.
 pub type ModelContextOverrides = HashMap<String, ModelContextOverride>;
+
+/// The same model's other spelling: `adapter::id` ↔ bare `id`, only where
+/// genai routes the bare id to that same adapter.
+pub fn alternate_model_spelling(model: &str) -> Option<String> {
+    let inferred = |bare: &str| {
+        genai::adapter::AdapterKind::from_model(bare)
+            .ok()
+            .map(|adapter| adapter.as_lower_str())
+    };
+    match model.split_once("::") {
+        Some((adapter, bare)) => (inferred(bare)? == adapter).then(|| bare.to_string()),
+        None => Some(format!("{}::{model}", inferred(model)?)),
+    }
+}
+
+/// `(exact, other spelling)` entries for a model.
+pub fn both_spellings<'a, V>(
+    map: &'a HashMap<String, V>,
+    model: &str,
+) -> (Option<&'a V>, Option<&'a V>) {
+    let alternate = alternate_model_spelling(model).and_then(|key| map.get(&key));
+    (map.get(model), alternate)
+}
+
+/// A model's effective override, per field: the exact key's value, else the
+/// other spelling's (`claude-opus-5-5` ↔ `anthropic::claude-opus-5-5`).
+pub fn context_override_for(
+    overrides: &ModelContextOverrides,
+    model: &str,
+) -> Option<ModelContextOverride> {
+    match both_spellings(overrides, model) {
+        (Some(exact), Some(alternate)) => Some(exact.or(alternate)),
+        (exact, alternate) => exact.or(alternate).cloned(),
+    }
+}
 
 /// Default compact threshold seeded from a discovered context window: 80% of
 /// the effective max, widened where that gap wouldn't fund a full-length

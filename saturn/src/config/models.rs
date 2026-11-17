@@ -76,6 +76,19 @@ pub fn builtin_max_output_tokens(genai_name: &str) -> Option<u32> {
         .and_then(|m| m.max_output_tokens)
 }
 
+/// Context windows for model families, matched on the bare id (`adapter::`
+/// stripped). Applies only when no provider reported a window.
+const FAMILY_CONTEXT_WINDOWS: &[(&str, usize)] = &[("claude-opus-*", 1_000_000)];
+
+/// Built-in family default window for a resolved model, `None` if unknown.
+pub fn builtin_context_window(genai_name: &str) -> Option<usize> {
+    let bare = genai_name.rsplit("::").next().unwrap_or(genai_name);
+    FAMILY_CONTEXT_WINDOWS
+        .iter()
+        .find(|(pattern, _)| crate::media_capabilities::pattern_matches(pattern, bare))
+        .map(|&(_, window)| window)
+}
+
 /// Whether a resolved model honors thinking-disable; looks up `genai_name` in
 /// `BUILTIN_MODELS`, defaults `true` if unknown. Only used on Moonshot's off-path.
 pub fn model_supports_thinking_disable(genai_name: &str) -> bool {
@@ -98,6 +111,17 @@ pub struct ModelOverride {
     pub resolved_key: Option<String>,
     /// Registered but unusable: never fall through to the native BYOK slot.
     pub deny: bool,
+    /// Limits the managed catalog reported for this model.
+    pub limits: ModelLimits,
+}
+
+/// Provider-reported token limits for one model.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ModelLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_input_tokens: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<usize>,
 }
 
 impl std::fmt::Debug for ModelOverride {
@@ -393,6 +417,7 @@ pub fn build_models_overrides(models: &HashMap<String, ModelConfig>) -> ModelOve
                     byok_provider: mc.byok_provider,
                     resolved_key: None,
                     deny: false,
+                    limits: ModelLimits::default(),
                 },
             )
         })
@@ -884,6 +909,25 @@ mod tests {
 #[cfg(test)]
 mod output_cap_tests {
     use super::*;
+
+    #[test]
+    fn family_window_matches_the_bare_id_of_any_opus_spelling() {
+        for model in [
+            "claude-opus-4-8",
+            "anthropic::claude-opus-5-5",
+            "claude-opus-9-20300101",
+        ] {
+            assert_eq!(builtin_context_window(model), Some(1_000_000), "{model}");
+        }
+        for model in [
+            "claude-sonnet-4-6",
+            "anthropic::claude-opusx-5",
+            "claude-opus-",
+            "openai::gpt-6.1-sol",
+        ] {
+            assert_eq!(builtin_context_window(model), None, "{model}");
+        }
+    }
 
     #[test]
     fn cap_lookup_accepts_every_spelling_of_a_model() {

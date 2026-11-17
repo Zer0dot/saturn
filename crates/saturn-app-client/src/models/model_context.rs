@@ -33,12 +33,16 @@ impl Default for GlobalContextConfig {
     }
 }
 
-/// Per-model defaults seeded from provider discovery — what the server
-/// applies when the model has no override; shown as placeholders.
+/// Per-model blank-field defaults (seeded window, other-spelling override) —
+/// what the server applies to a field left blank; shown as placeholders.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct DiscoveredContextDefaults {
     pub max_tokens: u64,
     pub compact_threshold: u64,
+    /// Present when the server computed every field against the key's saved
+    /// override; absent on older Saturn, whose threshold ignores a saved max.
+    #[serde(default)]
+    pub compact_tail_tokens: Option<u64>,
 }
 
 /// Wire shape of `GET /settings/model-context`.
@@ -66,32 +70,60 @@ pub struct ModelContextState {
 }
 
 /// Effective blank-field defaults for one model's editor row. The max
-/// placeholder is the blank-max default (discovered window, else global); the
-/// threshold placeholder mirrors the server — seeded/clamped to 80% of the
-/// *effective* max with the server's `MIN_CONTEXT_TOKENS` clamp floor, so a
-/// saved max override keeps it accurate. The tail is not discovery-seeded and
-/// always stays global.
+/// placeholder is the blank-max default (the server's entry, else global).
+/// Current Saturn computes the threshold and tail against the saved override,
+/// so they are used as sent; otherwise the threshold mirrors the server —
+/// the sent value without a saved max, else seeded off the saved max with
+/// [`discovered_threshold`], clamped below the effective max — and the tail
+/// is the global one, capped at 90% of that threshold like dispatch.
 pub fn placeholder_defaults_for(
     global: &GlobalContextConfig,
     discovered: Option<&DiscoveredContextDefaults>,
     override_max: Option<u64>,
 ) -> GlobalContextConfig {
+    if let Some(d) = discovered {
+        if let Some(compact_tail_tokens) = d.compact_tail_tokens {
+            return GlobalContextConfig {
+                max_tokens: d.max_tokens,
+                compact_threshold: d.compact_threshold,
+                compact_tail_tokens,
+            };
+        }
+    }
     let blank_max = discovered
         .map(|d| d.max_tokens)
         .unwrap_or(global.max_tokens);
     let effective_max = override_max.unwrap_or(blank_max);
-    let mut compact_threshold = match discovered {
-        Some(_) => (effective_max as u128 * 4 / 5) as u64,
-        None => global.compact_threshold,
+    let mut compact_threshold = match (discovered, override_max) {
+        (Some(d), None) => d.compact_threshold,
+        (Some(_), Some(max)) => discovered_threshold(max),
+        (None, _) => global.compact_threshold,
     };
     if compact_threshold >= effective_max {
-        compact_threshold = ((effective_max as u128 * 4 / 5) as u64)
+        compact_threshold = discovered_threshold(effective_max)
             .max(MIN_CONTEXT_TOKENS.min(effective_max.saturating_sub(1)));
     }
     GlobalContextConfig {
         max_tokens: blank_max,
         compact_threshold,
-        compact_tail_tokens: global.compact_tail_tokens,
+        compact_tail_tokens: global
+            .compact_tail_tokens
+            .min((compact_threshold as u128 * 9 / 10) as u64),
+    }
+}
+
+/// Server's per-turn output reservation (`TURN_MAX_OUTPUT_TOKENS`).
+const TURN_MAX_OUTPUT_TOKENS: u64 = 64_000;
+
+/// Mirrors the server's `discovered_threshold`: 80% of the max, widened to
+/// leave exactly the output reservation once that costs under half the window.
+pub fn discovered_threshold(max_tokens: u64) -> u64 {
+    let four_fifths = (max_tokens as u128 * 4 / 5) as u64;
+    let widened = max_tokens.saturating_sub(TURN_MAX_OUTPUT_TOKENS);
+    if widened > max_tokens / 2 {
+        four_fifths.min(widened)
+    } else {
+        four_fifths
     }
 }
 
@@ -383,6 +415,7 @@ mod tests {
         let d = DiscoveredContextDefaults {
             max_tokens: 500_000,
             compact_threshold: 400_000,
+            compact_tail_tokens: None,
         };
         let seeded = placeholder_defaults_for(&global, Some(&d), None);
         assert_eq!(seeded.max_tokens, 500_000);
@@ -393,16 +426,62 @@ mod tests {
     }
 
     #[test]
+    fn placeholder_uses_the_servers_seeded_threshold_not_four_fifths() {
+        // A seeded 200k window: dispatch widens to leave the 64k reservation.
+        let global = GlobalContextConfig::default();
+        let d = DiscoveredContextDefaults {
+            max_tokens: 200_000,
+            compact_threshold: 136_000,
+            compact_tail_tokens: Some(30_000),
+        };
+        let shown = placeholder_defaults_for(&global, Some(&d), None);
+        assert_eq!(shown.max_tokens, 200_000);
+        assert_eq!(shown.compact_threshold, 136_000);
+        assert_eq!(shown.compact_tail_tokens, 30_000);
+        // Current Saturn already applied any saved max to the threshold and
+        // any inherited retain to the tail.
+        let d = DiscoveredContextDefaults {
+            compact_threshold: 236_000,
+            compact_tail_tokens: Some(47_200),
+            ..d
+        };
+        let shown = placeholder_defaults_for(&global, Some(&d), Some(300_000));
+        assert_eq!(shown.compact_threshold, 236_000);
+        assert_eq!(shown.compact_tail_tokens, 47_200);
+        // Older Saturn (no tail): the sent threshold applies only to a blank
+        // max; a saved max reseeds it like dispatch.
+        let old = DiscoveredContextDefaults {
+            max_tokens: 200_000,
+            compact_threshold: 136_000,
+            compact_tail_tokens: None,
+        };
+        let shown = placeholder_defaults_for(&global, Some(&old), None);
+        assert_eq!(shown.compact_threshold, 136_000);
+        let shown = placeholder_defaults_for(&global, Some(&old), Some(300_000));
+        assert_eq!(shown.compact_threshold, 236_000);
+    }
+
+    #[test]
+    fn discovered_threshold_matches_the_server() {
+        assert_eq!(discovered_threshold(200_000), 136_000);
+        assert_eq!(discovered_threshold(128_000), 102_400);
+        assert_eq!(discovered_threshold(1_000_000), 800_000);
+        assert_eq!(discovered_threshold(300_000), 236_000);
+    }
+
+    #[test]
     fn placeholder_threshold_tracks_saved_max_override() {
         let global = GlobalContextConfig::default();
         let d = DiscoveredContextDefaults {
             max_tokens: 500_000,
             compact_threshold: 400_000,
+            compact_tail_tokens: None,
         };
-        // Server seeds the threshold off the *effective* max (the override).
+        // Older Saturn: seed the threshold off the *effective* max (the
+        // override) the way the server does.
         let seeded = placeholder_defaults_for(&global, Some(&d), Some(300_000));
         assert_eq!(seeded.max_tokens, 500_000, "blank-max default unchanged");
-        assert_eq!(seeded.compact_threshold, 240_000);
+        assert_eq!(seeded.compact_threshold, 236_000);
 
         // No discovery: an override max below the global threshold clamps the
         // effective threshold to 80% of it, matching the server.
@@ -431,6 +510,7 @@ mod tests {
                 DiscoveredContextDefaults {
                     max_tokens: 500_000,
                     compact_threshold: 400_000,
+                    compact_tail_tokens: None,
                 },
             )]),
         };

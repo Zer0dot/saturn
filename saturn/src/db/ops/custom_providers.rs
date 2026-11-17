@@ -279,6 +279,7 @@ pub async fn list_custom_model_overrides(
     .fetch_all(pool)
     .await?;
 
+    let claude_limits = super::get_claude_login_limits(pool).await?;
     let mut out = Vec::with_capacity(rows.len());
     for (wire_protocol, base_url, encrypted_key, model_id, managed_by) in rows {
         if managed_by
@@ -302,6 +303,14 @@ pub async fn list_custom_model_overrides(
             }
         });
         let deny = resolved_key.is_none();
+        let limits = match claude_oauth {
+            true => claude_limits
+                .limits
+                .get(&model_id)
+                .copied()
+                .unwrap_or_default(),
+            false => Default::default(),
+        };
         out.push((
             format!("{}::{}", wire_protocol, model_id),
             crate::config::ModelOverride {
@@ -310,6 +319,7 @@ pub async fn list_custom_model_overrides(
                 byok_provider: None,
                 resolved_key,
                 deny,
+                limits,
             },
         ));
     }

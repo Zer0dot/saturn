@@ -581,6 +581,10 @@ pub(super) async fn retry_agent_handler(
             .discovered_models
             .read()
             .unwrap_or_else(|p| p.into_inner());
+        let models = state
+            .models_overrides
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
         let tiers = state.tiers.read().unwrap_or_else(|p| p.into_inner());
         let model = crate::dispatcher::resolve_agent_model(
             agent.model.as_deref(),
@@ -591,6 +595,7 @@ pub(super) async fn retry_agent_handler(
             &model,
             &overrides,
             &discovered,
+            &models,
             &state.config.context,
         )
     };

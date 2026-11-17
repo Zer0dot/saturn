@@ -89,6 +89,54 @@ pub fn find_discovered_for_model<'a>(
     })
 }
 
+/// Limits the managed catalog reported for a model, per field under
+/// either spelling, exact first (the window belongs to the model, not the
+/// account).
+fn login_limits(
+    models: &crate::config::ModelOverridesMap,
+    resolved_model: &str,
+) -> crate::config::ModelLimits {
+    let (exact, alternate) = crate::config::both_spellings(models, resolved_model);
+    let [exact, alternate] =
+        [exact, alternate].map(|entry| entry.map(|e| e.limits).unwrap_or_default());
+    crate::config::ModelLimits {
+        max_input_tokens: exact.max_input_tokens.or(alternate.max_input_tokens),
+        max_output_tokens: exact.max_output_tokens.or(alternate.max_output_tokens),
+    }
+}
+
+/// Window seeding a model's context config when no override sets one:
+/// API-key discovery > managed catalog > built-in family default.
+pub fn seeded_context_window(
+    discovered: &[DiscoveredModel],
+    models: &crate::config::ModelOverridesMap,
+    resolved_model: &str,
+) -> Option<usize> {
+    find_discovered_for_model(discovered, resolved_model)
+        .and_then(|m| m.max_input_tokens)
+        .or_else(|| login_limits(models, resolved_model).max_input_tokens)
+        .or_else(|| crate::config::builtin_context_window(resolved_model))
+}
+
+/// Output-reservation cap: API-key discovery > managed catalog >
+/// built-in registry row.
+pub fn seeded_max_output_tokens(
+    discovered: &[DiscoveredModel],
+    models: &crate::config::ModelOverridesMap,
+    resolved_model: &str,
+) -> Option<u32> {
+    let cap = |tokens: usize| u32::try_from(tokens).ok();
+    find_discovered_for_model(discovered, resolved_model)
+        .and_then(|m| m.max_output_tokens)
+        .and_then(cap)
+        .or_else(|| {
+            login_limits(models, resolved_model)
+                .max_output_tokens
+                .and_then(cap)
+        })
+        .or_else(|| crate::config::builtin_max_output_tokens(resolved_model))
+}
+
 #[cfg(test)]
 mod namespace_tests {
     use super::*;

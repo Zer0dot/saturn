@@ -356,6 +356,7 @@ fn resolve_byok_auth_uses_custom_resolved_key_over_adapter_slot() {
             byok_provider: None,
             resolved_key: Some("sk-custom-wins".to_string()),
             deny: false,
+            limits: Default::default(),
         },
     );
     let mut store = ProviderKeys::empty();
@@ -562,6 +563,7 @@ fn pre_llm_gate_passes_for_custom_provider_resolved_key() {
             byok_provider: None,
             resolved_key: Some("sk-go".to_string()),
             deny: false,
+            limits: Default::default(),
         },
     );
     // OpenAI BYOK slot intentionally EMPTY — the gate must still pass.

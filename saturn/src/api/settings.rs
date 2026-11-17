@@ -691,35 +691,54 @@ async fn get_model_context(State(state): State<AppState>) -> Response {
         .read()
         .expect("model_context RwLock poisoned")
         .clone();
-    // Per-model defaults seeded from provider discovery — what applies when a
-    // model has no override; the UI shows these as placeholders.
+    // Per-model blank-field defaults: what dispatch applies to each field left
+    // blank, given the key's other saved fields — its own override, per field
+    // over the other spelling's, over the seeded window. UI placeholders.
     let discovered: serde_json::Map<String, serde_json::Value> = {
         let guard = state
             .discovered_models
             .read()
             .unwrap_or_else(|p| p.into_inner());
-        let seeded = |max: usize| {
-            serde_json::json!({
-                "max_tokens": max,
-                "compact_threshold": crate::config::discovered_threshold(max),
-            })
-        };
-        let mut map: serde_json::Map<String, serde_json::Value> = guard
-            .iter()
-            .filter_map(|m| m.max_input_tokens.map(|max| (m.id.clone(), seeded(max))))
-            .collect();
-        // Builtins seed under their undated genai name even when the live id
+        let models = state
+            .models_overrides
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        // Builtins key under their undated genai name even when the live id
         // is a dated snapshot — clients look defaults up by the canonical key.
-        for b in crate::config::BUILTIN_MODELS {
-            if map.contains_key(b.genai_name) {
+        let names = guard
+            .iter()
+            .map(|m| m.id.as_str())
+            .chain(crate::config::BUILTIN_MODELS.iter().map(|b| b.genai_name))
+            .chain(models.keys().map(String::as_str));
+        let mut map = serde_json::Map::new();
+        for name in names {
+            if map.contains_key(name) {
                 continue;
             }
-            if let Some(max) =
-                crate::model_discovery::find_discovered_for_model(&guard, b.genai_name)
-                    .and_then(|m| m.max_input_tokens)
-            {
-                map.insert(b.genai_name.to_string(), seeded(max));
+            let (own, inherited) = crate::config::both_spellings(&overrides, name);
+            let seeded = crate::model_discovery::seeded_context_window(&guard, &models, name);
+            if inherited.is_none() && seeded.is_none() {
+                continue;
             }
+            let own = own.cloned().unwrap_or_default();
+            let inherited = inherited.cloned().unwrap_or_default();
+            let blank = |clear: fn(&mut crate::config::ModelContextOverride)| {
+                let mut ovr = own.clone();
+                clear(&mut ovr);
+                crate::config::effective_context_config(
+                    &state.config.context,
+                    Some(&ovr.or(&inherited)),
+                    seeded,
+                )
+            };
+            map.insert(
+                name.to_string(),
+                serde_json::json!({
+                    "max_tokens": blank(|o| o.max_tokens = None).max_tokens,
+                    "compact_threshold": blank(|o| o.compact_threshold = None).compact_threshold,
+                    "compact_tail_tokens": blank(|o| o.retain_percent = None).compact_tail_tokens,
+                }),
+            );
         }
         map
     };
@@ -808,37 +827,45 @@ async fn post_model_context(
     // Canonical key: an alias and its concrete target share one override.
     let canonical = state.config.resolve_model(&body.model);
 
-    // POST replaces the override, so a threshold-only body must pair with the
-    // same max dispatch resolves: override, else the model's discovered
-    // window, else global — or the stored value is silently clamped at
-    // dispatch while GET reports it verbatim.
-    if let Some(threshold) = ovr.compact_threshold {
-        let discovered_max = {
-            let guard = state
-                .discovered_models
-                .read()
-                .unwrap_or_else(|p| p.into_inner());
-            crate::model_discovery::find_discovered_for_model(&guard, &canonical)
-                .and_then(|m| m.max_input_tokens)
-        };
-        let effective_max = ovr
-            .max_tokens
-            .or(discovered_max)
-            .unwrap_or(state.config.context.max_tokens);
-        if threshold >= effective_max {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "contradictory_override",
-                "`compact_threshold` must be less than `max_tokens` (the override's, else the discovered window, else the global default).",
-            );
-        }
-    }
-
     let _write_guard = state.model_context_write.lock().await;
     let mut overrides = match db::get_model_context_overrides_strict(&state.pool).await {
         Ok(map) => map,
         Err(e) => return db_error(e),
     };
+
+    // POST replaces the override, so a threshold-only body must pair with the
+    // same max dispatch resolves: the body's, else the other spelling's
+    // override, else the model's seeded window, else global — or the stored
+    // value is silently clamped at dispatch while GET reports it verbatim.
+    if let Some(threshold) = ovr.compact_threshold {
+        let seeded_max = {
+            let guard = state
+                .discovered_models
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            let models = state
+                .models_overrides
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            crate::model_discovery::seeded_context_window(&guard, &models, &canonical)
+        };
+        let inherited_max = crate::config::both_spellings(&overrides, &canonical)
+            .1
+            .and_then(|o| o.max_tokens);
+        let effective_max = ovr
+            .max_tokens
+            .or(inherited_max)
+            .or(seeded_max)
+            .unwrap_or(state.config.context.max_tokens);
+        if threshold >= effective_max {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "contradictory_override",
+                "`compact_threshold` must be less than `max_tokens` (the override's, else the model's other spelling's, else the discovered window, else the global default).",
+            );
+        }
+    }
+
     overrides.insert(canonical.clone(), ovr.clone());
     if let Err(e) = db::set_model_context_overrides(&state.pool, &overrides).await {
         return db_error(e);
