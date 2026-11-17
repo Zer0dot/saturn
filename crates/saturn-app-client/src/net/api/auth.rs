@@ -53,6 +53,8 @@ pub async fn login(
         resp.json::<User>()
             .await
             .map_err(|e| AuthError::Network(format!("login parse failed: {e}")))?;
+        // An invite opened while signed out is redeemed before the member-gated `/me`.
+        let _ = super::accept_pending_invite().await;
         return fetch_me().await;
     }
     if status == 400 || status == 409 {
@@ -175,6 +177,14 @@ pub async fn logout() -> Result<(), AuthError> {
 /// a one-sided edit would silently stop `fetch_me_bootstrap` from retrying.
 const FETCH_ME_STATUS_PREFIX: &str = "fetch_me returned status ";
 
+fn forbidden_me_message(body: Option<ApiErrorBody>) -> &'static str {
+    if body.is_some_and(|body| body.error == "not_canvas_member") {
+        "You are not a member of this canvas; ask a member for an invite link"
+    } else {
+        "Browser authorization required; reopen Saturn from the trusted launcher"
+    }
+}
+
 /// `GET /me` — current user, or `Unauthorized`; used for the bootstrap probe.
 pub async fn fetch_me() -> Result<User, AuthError> {
     let resp = get(&format!("{BASE_URL}/me"))
@@ -192,9 +202,8 @@ pub async fn fetch_me() -> Result<User, AuthError> {
         return Err(AuthError::Unauthorized);
     }
     if status == 403 {
-        return Err(AuthError::Network(
-            "Browser authorization required; reopen Saturn from the trusted launcher".into(),
-        ));
+        let body = resp.json::<ApiErrorBody>().await.ok();
+        return Err(AuthError::Network(forbidden_me_message(body).into()));
     }
     Err(AuthError::Network(format!(
         "{FETCH_ME_STATUS_PREFIX}{status}"

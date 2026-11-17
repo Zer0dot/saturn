@@ -28,7 +28,7 @@ fn viz_ws_url() -> String {
     let host = location.host().unwrap_or_default();
     let protocol = location.protocol().unwrap_or_default();
     let ws_scheme = if protocol == "https:" { "wss:" } else { "ws:" };
-    format!("{ws_scheme}//{host}/ws")
+    saturn_app_client::canvas::ws_url(ws_scheme, &host)
 }
 
 const BASE_DELAY_MS: u32 = 1_000;

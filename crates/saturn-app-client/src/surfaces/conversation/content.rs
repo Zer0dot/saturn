@@ -26,7 +26,7 @@ pub(super) fn parts(
                     detail: mime.clone(),
                     state: AttachmentState::Ready,
                     image_src: (mime.starts_with("image/") && !mime.starts_with("image/svg+xml"))
-                        .then(|| format!("/api/v1/files/{name}")),
+                        .then(|| format!("{}/files/{name}", crate::canvas::ApiBase)),
                 });
                 used.insert(attachment.id.clone());
                 output.push(Part::File(attachment));

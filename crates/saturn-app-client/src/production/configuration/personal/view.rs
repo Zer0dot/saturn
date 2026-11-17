@@ -54,6 +54,7 @@ pub(super) fn runtime(mut controller: Controller) -> Element {
     let import = controller.clone();
     let import_confirm = controller.clone();
     let cap_pending = state.pending.contains(CAP);
+    let api_base = crate::net::api::BASE_URL;
     rsx! {
         section { class: "settings-section", id: "settings-execution",
             h3 { "Execution" }
@@ -79,7 +80,7 @@ pub(super) fn runtime(mut controller: Controller) -> Element {
             p { class: "ui-secondary", "Exports contain agents, history, integrations and saved API keys. Keep them private. GitHub and webhook tokens are stripped; reconnect after import." }
             p { class: "ui-error", "Import replaces the whole canvas and restarts Saturn. This cannot be undone." }
             div { class: "ui-actions",
-                a { class: "ui-button", href: "/api/v1/canvas/export", download: "saturn-canvas.tar.gz", "Export canvas" }
+                a { class: "ui-button", href: "{api_base}/canvas/export", download: "saturn-canvas.tar.gz", "Export canvas" }
                 ActionButton { label: "Import canvas", tone: ButtonTone::Danger, busy: state.pending.contains(IMPORT), onclick: move |_| {
                     if !import.live() { return; }
                     if let Some(input) = backup_input() { input.click(); }

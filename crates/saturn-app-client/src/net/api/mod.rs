@@ -15,6 +15,7 @@ mod graph;
 mod history;
 mod host_grants;
 mod integrations;
+mod invites;
 mod messages;
 mod provider_keys;
 mod rtk;
@@ -38,6 +39,7 @@ pub use graph::*;
 pub use history::*;
 pub use host_grants::*;
 pub use integrations::*;
+pub use invites::*;
 pub use messages::*;
 pub use provider_keys::*;
 pub use rtk::*;
@@ -47,7 +49,8 @@ pub use web_search::*;
 #[cfg(feature = "ui-production")]
 pub use work::*;
 
-pub const BASE_URL: &str = "/api/v1";
+/// Displays as `{prefix}/api/v1`, so every request stays inside this canvas.
+pub const BASE_URL: saturn_app_client::canvas::ApiBase = saturn_app_client::canvas::ApiBase;
 
 // All API calls must go through these, not gloo_net::http::Request::* directly,
 // so the session cookie is sent (Saturn gates all non-/login endpoints on it).

@@ -1,0 +1,118 @@
+//! Canvas path prefix. A non-default canvas is served under `/c/{id}/`;
+//! the default canvas lives at the root and has an empty prefix.
+
+use std::cell::Cell;
+use std::fmt;
+
+const API_PATH: &str = "/api/v1";
+
+/// `/c/{id}` when `pathname` is inside a canvas, else `""`.
+pub fn prefix_of(pathname: &str) -> &str {
+    let Some(rest) = pathname.strip_prefix("/c/") else {
+        return "";
+    };
+    let id = rest.split('/').next().unwrap_or_default();
+    let valid = (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+    if valid {
+        &pathname[..3 + id.len()]
+    } else {
+        ""
+    }
+}
+
+thread_local! {
+    static PREFIX: Cell<&'static str> = Cell::new(detect());
+}
+
+#[cfg(target_arch = "wasm32")]
+fn detect() -> &'static str {
+    let pathname = web_sys::window()
+        .and_then(|window| window.location().pathname().ok())
+        .unwrap_or_default();
+    match prefix_of(&pathname) {
+        "" => "",
+        prefix => Box::leak(prefix.to_owned().into_boxed_str()),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn detect() -> &'static str {
+    ""
+}
+
+/// This page's canvas prefix, read once from `location.pathname`.
+pub fn prefix() -> &'static str {
+    PREFIX.with(Cell::get)
+}
+
+/// Whether this page is the default canvas at the root.
+pub fn is_default() -> bool {
+    prefix().is_empty()
+}
+
+/// Runs `f` as if the page were served under `prefix` (native tests only).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn with_prefix<T>(prefix: &'static str, f: impl FnOnce() -> T) -> T {
+    let previous = PREFIX.with(|cell| cell.replace(prefix));
+    let out = f();
+    PREFIX.with(|cell| cell.set(previous));
+    out
+}
+
+/// Displays as `{prefix}/api/v1`.
+#[derive(Clone, Copy, Debug)]
+pub struct ApiBase;
+
+impl fmt::Display for ApiBase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}{API_PATH}", prefix())
+    }
+}
+
+/// `{scheme}//{host}{prefix}/ws`.
+pub fn ws_url(ws_scheme: &str, host: &str) -> String {
+    format!("{ws_scheme}//{host}{}/ws", prefix())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefix_is_parsed_only_from_a_canvas_path() {
+        for (pathname, expected) in [
+            ("/", ""),
+            ("", ""),
+            ("/c/abc/", "/c/abc"),
+            ("/c/abc", "/c/abc"),
+            ("/c/a_b-9/x/y", "/c/a_b-9"),
+            ("/c/", ""),
+            ("/c", ""),
+            ("/cx/abc", ""),
+            ("/c/a.b/", ""),
+            ("/c/é/", ""),
+            ("/x/c/abc/", ""),
+        ] {
+            assert_eq!(prefix_of(pathname), expected, "{pathname}");
+        }
+        assert_eq!(prefix_of(&format!("/c/{}/", "a".repeat(64))).len(), 67);
+        assert_eq!(prefix_of(&format!("/c/{}/", "a".repeat(65))), "");
+    }
+
+    #[test]
+    fn api_base_and_ws_follow_the_prefix() {
+        assert_eq!(ApiBase.to_string(), "/api/v1");
+        assert_eq!(ws_url("wss:", "saturn.test"), "wss://saturn.test/ws");
+        with_prefix("/c/abc", || {
+            assert_eq!(ApiBase.to_string(), "/c/abc/api/v1");
+            assert_eq!(
+                ws_url("ws:", "localhost:3100"),
+                "ws://localhost:3100/c/abc/ws"
+            );
+        });
+        assert!(is_default());
+    }
+}

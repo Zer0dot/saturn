@@ -505,6 +505,11 @@ fn App() -> Element {
                 return;
             }
             authorization_ready.set(true);
+            match net::api::accept_pending_invite().await {
+                Some(Ok(())) => toasts.write().push(ToastKind::Success, "Joined canvas"),
+                Some(Err(message)) => toasts.write().push(ToastKind::Error, message),
+                None => {}
+            }
             match net::api::fetch_me_bootstrap().await {
                 Ok(user) => {
                     // Sync stored timezone to browser's; failures are silent.

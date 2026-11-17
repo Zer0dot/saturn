@@ -182,10 +182,13 @@ pub fn ConnectionsView(
             .org
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-');
+    let api = crate::canvas::ApiBase;
+    // GitHub's callbacks are registered for the default canvas only.
+    let github_connect = crate::canvas::is_default();
     let setup_href: String = if data.github.org.is_empty() {
-        "/api/v1/auth/github/app/new".into()
+        format!("{api}/auth/github/app/new")
     } else {
-        format!("/api/v1/auth/github/app/new?owner={}", data.github.org)
+        format!("{api}/auth/github/app/new?owner={}", data.github.org)
     };
     rsx! {
         document::Stylesheet { href: asset!("/assets/ui-providers.css") }
@@ -249,13 +252,14 @@ pub fn ConnectionsView(
                         onclick: move |_| on_intent.call(ConnectionIntent::GithubRefresh) }
                     p { class: "connection-state", "{data.github.app_status}" }
                     FormFeedback { status: data.github.status.clone() }
-                    if data.github.can_setup {
+                    if !github_connect { p { class: "settings-help", "Connect GitHub from the default canvas; the connection applies to every canvas." } }
+                    if github_connect && data.github.can_setup {
                         Field { id: "github-organization", label: "Organization login (blank for personal account)", value: data.github.org,
                             oninput: move |value| on_intent.call(ConnectionIntent::Organization(value)) }
                         if org_valid { a { class: "ui-button", href: setup_href, target: "_blank", rel: "noopener noreferrer", "Set up GitHub App (opens GitHub)" } }
                         else { p { class: "ui-error", "Use letters, numbers and hyphens for an organization login." } }
                     }
-                    if data.github.can_install { a { class: "ui-button", href: "/api/v1/auth/github/start", target: "_blank", rel: "noopener noreferrer", "Install / reconnect GitHub App" } }
+                    if github_connect && data.github.can_install { a { class: "ui-button", href: "{api}/auth/github/start", target: "_blank", rel: "noopener noreferrer", "Install / reconnect GitHub App" } }
                     for installation in data.github.installations {
                         div { class: "connection-installation", key: "{installation.id}", span { "{installation.label}" }
                             if installation.suspended { span { "Suspended on GitHub" } }

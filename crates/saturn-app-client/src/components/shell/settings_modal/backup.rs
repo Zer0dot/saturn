@@ -2,7 +2,7 @@ use dioxus::prelude::*;
 use wasm_bindgen::JsCast;
 
 use crate::models::{ToastKind, ToastState};
-use crate::net::api;
+use crate::net::api::{self, BASE_URL};
 
 const IMPORT_INPUT_ID: &str = "canvas-import-input";
 
@@ -82,7 +82,7 @@ pub fn BackupSection() -> Element {
                 class: "flex items-center gap-2",
                 a {
                     class: "text-xs px-3 py-1.5 bg-gray-800 hover:bg-gray-700 text-white rounded border border-gray-700 no-underline",
-                    href: "/api/v1/canvas/export",
+                    href: "{BASE_URL}/canvas/export",
                     download: "saturn-canvas.tar.gz",
                     "Export canvas"
                 }

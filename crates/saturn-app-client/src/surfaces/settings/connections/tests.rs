@@ -108,3 +108,13 @@ fn github_inspector_keeps_every_github_control() {
         "empty hosts still listed"
     );
 }
+#[test]
+fn github_connect_links_are_offered_only_on_the_default_canvas() {
+    let html = crate::canvas::with_prefix("/c/abc", || {
+        render(
+            || rsx! { ConnectionsView { data: ConnectionsData { loaded: true, github: GithubView { can_setup: true, can_install: true, org: "synthetic-org".into(), ..Default::default() }, ..Default::default() }, on_intent: |_| {} } },
+        )
+    });
+    assert!(!html.contains("/auth/github/"));
+    assert!(html.contains("Connect GitHub from the default canvas"));
+}

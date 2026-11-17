@@ -71,4 +71,14 @@ mod tests {
         );
         assert_eq!(upload_url("abc123.png"), "/api/v1/files/abc123.png");
     }
+
+    #[test]
+    fn upload_url_stays_inside_the_canvas_prefix() {
+        saturn_app_client::canvas::with_prefix("/c/abc", || {
+            assert_eq!(
+                upload_url("data/uploads/abc123.png"),
+                "/c/abc/api/v1/files/abc123.png"
+            );
+        });
+    }
 }

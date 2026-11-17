@@ -6,7 +6,8 @@ use dioxus::prelude::*;
 use crate::models::{
     GithubAuthMode, GithubAuthState, GithubCandidate, GithubPatState, ToastKind, ToastState,
 };
-use crate::net::api;
+use crate::net::api::{self, BASE_URL};
+use saturn_app_client::canvas;
 
 /// Refetch status into both context signals (the App + PAT halves).
 async fn refresh_github(
@@ -355,11 +356,14 @@ fn GithubSetupView() -> Element {
             .all(|c| c.is_ascii_alphanumeric() || c == '-');
     let ready = !use_org() || org_valid;
     let href = if use_org() && org_valid {
-        format!("/api/v1/auth/github/app/new?owner={org_trimmed}")
+        format!("{BASE_URL}/auth/github/app/new?owner={org_trimmed}")
     } else {
-        "/api/v1/auth/github/app/new".to_string()
+        format!("{BASE_URL}/auth/github/app/new")
     };
     let show_org_error = use_org() && !org_trimmed.is_empty() && !org_valid;
+    if !canvas::is_default() {
+        return rsx! { GithubDefaultCanvasNote {} };
+    }
 
     rsx! {
         p {
@@ -416,6 +420,17 @@ fn GithubSetupView() -> Element {
                 GithubLogo { size: 14 }
                 "Set up GitHub"
             }
+        }
+    }
+}
+
+/// GitHub's callbacks are registered for the default canvas only.
+#[component]
+fn GithubDefaultCanvasNote() -> Element {
+    rsx! {
+        p {
+            class: "text-[11px] text-gray-500",
+            "Connect GitHub from the default canvas; the connection applies to every canvas."
         }
     }
 }
@@ -559,11 +574,15 @@ fn GithubProvisionedView(source: Option<String>, owner_login: Option<String>) ->
             } else {
                 span {}
             }
-            a {
-                class: "text-xs px-3 py-1.5 bg-gray-800 hover:bg-gray-700 text-white rounded border border-gray-700 no-underline inline-flex items-center gap-1.5",
-                href: "/api/v1/auth/github/start",
-                GithubLogo { size: 14 }
-                "Install on repos"
+            if canvas::is_default() {
+                a {
+                    class: "text-xs px-3 py-1.5 bg-gray-800 hover:bg-gray-700 text-white rounded border border-gray-700 no-underline inline-flex items-center gap-1.5",
+                    href: "{BASE_URL}/auth/github/start",
+                    GithubLogo { size: 14 }
+                    "Install on repos"
+                }
+            } else {
+                GithubDefaultCanvasNote {}
             }
         }
     }
@@ -798,11 +817,13 @@ fn GithubConnectedView(
         div {
             class: "flex gap-2",
             // Reuses install flow; GitHub routes an installed App to its configure page.
-            a {
-                class: "flex-1 text-center text-xs px-3 py-1.5 bg-gray-800 hover:bg-gray-700 text-white rounded border border-gray-700 no-underline",
-                href: "/api/v1/auth/github/start",
-                title: "Add or remove repositories on GitHub",
-                "Manage repositories"
+            if canvas::is_default() {
+                a {
+                    class: "flex-1 text-center text-xs px-3 py-1.5 bg-gray-800 hover:bg-gray-700 text-white rounded border border-gray-700 no-underline",
+                    href: "{BASE_URL}/auth/github/start",
+                    title: "Add or remove repositories on GitHub",
+                    "Manage repositories"
+                }
             }
             button {
                 class: "flex-1 text-xs px-3 py-1.5 bg-rose-900/60 hover:bg-rose-900 text-rose-200 rounded border border-rose-800/60 disabled:opacity-40 disabled:cursor-not-allowed",
