@@ -113,7 +113,7 @@ impl ExecutorContext {
         self.normalize_history_for_provider(&agent.id, &mut history);
         self.bound_context(&mut history)?;
         let token_count = context::count_history_tokens(&history);
-        if token_count >= self.context_config.compact_threshold {
+        if token_count >= self.compaction_trigger() {
             info!(agent_id = %agent.id, tokens = token_count, "Post-turn compaction triggered");
             match self
                 .compact_with_retry(&agent.id, token_count, Some(interrupt_rx), retry)

@@ -228,9 +228,11 @@ impl ExecutorContext {
         // trips the identical-failure breaker for any tool.
         let failed_call_cap = self.tools_config.failed_call_repeat_cap;
         let mut failed_call_counter: HashMap<u64, u32> = HashMap::new();
-        // Caps mid-turn compactions per turn so a still-over-threshold
-        // history (e.g. system_prompt + tools_def alone exceed it) doesn't
-        // spin forever; past this many, use a bounded model-request projection.
+        // Caps consecutive mid-turn compactions that still leave the request
+        // over the trigger (e.g. system_prompt + tools_def alone exceed it),
+        // so an irreducible request doesn't spin forever; past this many, use
+        // a bounded model-request projection. A round that fits resets it:
+        // long tool loops legitimately compact more often within one turn.
         let mut mid_turn_compactions: u32 = 0;
         const MAX_MID_TURN_COMPACTIONS: u32 = 2;
         // SSE stream batching: flush chunks when either threshold below is hit first.
@@ -290,11 +292,14 @@ impl ExecutorContext {
             } else {
                 self.input_budget().saturating_add(1)
             };
-            if standing_overflow
+            let compaction_trigger = self.compaction_trigger();
+            if !(standing_overflow
                 || aggregate_projected
                 || !bytes_fit
-                || prompt_tokens >= self.context_config.compact_threshold
+                || prompt_tokens >= compaction_trigger)
             {
+                mid_turn_compactions = 0;
+            } else {
                 if mid_turn_compactions >= MAX_MID_TURN_COMPACTIONS {
                     if context::ingress::check_request(messages, &tools_def, self.input_budget())
                         .is_err()
@@ -312,7 +317,7 @@ impl ExecutorContext {
                         agent_id = %agent.id,
                         tool_round,
                         prompt_tokens,
-                        threshold = self.context_config.compact_threshold,
+                        threshold = compaction_trigger,
                         "Mid-turn compaction guard tripped; compacting in-line"
                     );
                     match self
@@ -433,7 +438,7 @@ impl ExecutorContext {
             let accounting = context::ingress::check_request_accounting(
                 &chat_req.messages,
                 &tools_def,
-                self.input_budget(),
+                self.provider_input_budget(),
             )?;
             info!(
                 agent_id = %agent.id,

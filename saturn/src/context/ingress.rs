@@ -397,15 +397,14 @@ pub(crate) fn recover_request(
     input_budget: usize,
     archive: Archive<'_>,
 ) -> std::io::Result<()> {
-    match check_request(messages, tools, input_budget) {
-        Ok(()) => return Ok(()),
-        Err(error) if messages.iter().any(crate::reasoning::has_private_state) => {
-            return Err(error)
-        }
-        Err(_) => {}
+    if check_request(messages, tools, input_budget).is_ok() {
+        return Ok(());
     }
     // Media bodies keep their existing provider/authorization path. Only
     // textual history becomes a bounded historical record, never live calls.
+    // Signed or opaque reasoning is never flattened: `compaction_source`
+    // drops it, and the projection carries no assistant turn that a provider
+    // would require it for. The authoritative history keeps it unchanged.
     let media = messages[1..]
         .iter()
         .flat_map(|message| message.content.parts())
@@ -580,7 +579,7 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_projection_and_recovery_fail_closed_for_signed_continuations() {
+    fn aggregate_projection_fails_closed_but_recovery_omits_signed_continuations() {
         let archive = tempfile::tempdir().unwrap();
         let mut messages = vec![
             ChatMessage::system("policy"),
@@ -602,11 +601,26 @@ mod tests {
         )
         .is_err());
         assert_eq!(serde_json::to_value(&messages).unwrap(), original);
-        assert!(
-            recover_request(&mut messages, &[], 1024, Archive::Workspace(archive.path())).is_err()
-        );
-        assert_eq!(serde_json::to_value(&messages).unwrap(), original);
         assert!(archived_files(archive.path()).is_empty());
+        // The last resort must not halt the agent: it projects a bounded
+        // record that never carries the opaque state, readable or replayed.
+        recover_request(&mut messages, &[], 4096, Archive::Workspace(archive.path())).unwrap();
+        assert_eq!(messages.len(), 2);
+        assert!(!messages.iter().any(crate::reasoning::has_private_state));
+        let request = serde_json::to_string(&messages).unwrap();
+        assert!(request.contains("latest"), "{request}");
+        assert!(check_request(&messages, &[], 4096).is_ok());
+        let archived = archived_files(archive.path());
+        assert!(!archived.is_empty());
+        for text in archived
+            .iter()
+            .map(|bytes| String::from_utf8_lossy(bytes))
+            .chain([request.into()])
+        {
+            for hidden in ["signature-sentinel", "opaque-sentinel"] {
+                assert!(!text.contains(hidden));
+            }
+        }
     }
 
     #[test]

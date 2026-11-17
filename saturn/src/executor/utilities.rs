@@ -330,12 +330,39 @@ impl ExecutorContext {
         }
     }
 
+    /// Budget for the history, standing context and tools a turn sends. The
+    /// outgoing request may add the managed system prefix and a
+    /// synthetic continue turn, so this leaves room for both. Otherwise a
+    /// history just under the provider budget skips compaction and is then
+    /// rejected once framed.
     pub(super) fn input_budget(&self) -> usize {
+        self.provider_input_budget()
+            .saturating_sub(self.request_framing_tokens())
+    }
+
+    /// What the provider accepts: the window minus the turn's output
+    /// reservation. Only the final, framed request is checked against it.
+    pub(super) fn provider_input_budget(&self) -> usize {
         self.context_config.max_tokens.saturating_sub(
             self.chat_options(TURN_MAX_OUTPUT_TOKENS)
                 .max_tokens
                 .unwrap_or(0) as usize,
         )
+    }
+
+    /// Upper bound on the tokens the outgoing request adds to the history.
+    fn request_framing_tokens(&self) -> usize {
+        let mut framing = vec![ChatMessage::user(CONTINUE_PROMPT)];
+        crate::context::count_history_tokens(&framing)
+    }
+
+    /// Token count at which compaction runs. A configured threshold above the
+    /// input budget would leave a band where requests are rejected before
+    /// compaction is ever tried, so the budget caps it.
+    pub(super) fn compaction_trigger(&self) -> usize {
+        self.context_config
+            .compact_threshold
+            .min(self.input_budget())
     }
 
     pub(super) fn bound_context(&self, messages: &mut Vec<ChatMessage>) -> std::io::Result<bool> {
@@ -906,6 +933,10 @@ pub(super) fn normalize_tool_rounds(messages: &mut Vec<ChatMessage>) -> ToolRoun
     repairs
 }
 
+/// Synthetic user turn `ensure_trailing_user` appends to the outgoing request.
+const CONTINUE_PROMPT: &str =
+    "[The previous turn ended without a reply. Continue where you left off, or wrap up.]";
+
 /// Anthropic 400s when the final message is assistant-role ("prefill") — a
 /// mid-turn WholeReplace compaction leaves exactly [system, summary]. Appends
 /// a synthetic continuation turn to the outgoing request only, never history.
@@ -914,9 +945,7 @@ pub(super) fn ensure_trailing_user(mut messages: Vec<ChatMessage>) -> Vec<ChatMe
         messages.last().map(|m| &m.role),
         Some(ChatRole::Assistant) | Some(ChatRole::System)
     ) {
-        messages.push(ChatMessage::user(
-            "[The previous turn ended without a reply. Continue where you left off, or wrap up.]",
-        ));
+        messages.push(ChatMessage::user(CONTINUE_PROMPT));
     }
     messages
 }

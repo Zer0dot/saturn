@@ -1939,3 +1939,133 @@ async fn compaction_noncapacity_failures_never_trigger_destructive_retry_or_ack(
             .any(|row| row.contains("Acknowledged.")));
     }
 }
+
+/// Anthropic stand-in for long signed-thinking tool loops: scripted streamed
+/// rounds, then a plain answer; non-streamed requests are summaries.
+#[derive(Clone, Default)]
+struct SignedLoop {
+    rounds: Arc<Mutex<VecDeque<String>>>,
+    summaries: Arc<Mutex<usize>>,
+}
+
+impl Respond for SignedLoop {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        if body["stream"] != true {
+            *self.summaries.lock().unwrap() += 1;
+            return ResponseTemplate::new(200).set_body_json(json!({
+                "id":"summary", "type":"message", "role":"assistant", "model":body["model"],
+                "content":[{"type":"text", "text":"Summary retained."}],
+                "stop_reason":"end_turn", "stop_sequence":null,
+                "usage":{"input_tokens":1, "output_tokens":2}
+            }));
+        }
+        let round = self.rounds.lock().unwrap().pop_front().unwrap_or_else(|| {
+            super::reasoning_continuity::anthropic(&[json!({"type":"text", "text":"LOOP_DONE"})])
+        });
+        ResponseTemplate::new(200)
+            .insert_header("content-type", "text/event-stream")
+            .set_body_string(round)
+    }
+}
+
+/// Runs one Claude turn of `rounds` signed-thinking tool calls and asserts it
+/// completes through real compactions (never the last-resort projection).
+/// Returns the number of summaries the turn needed.
+async fn signed_loop_completes(
+    max_tokens: usize,
+    compact_threshold: usize,
+    rounds: usize,
+    thinking_repeat: usize,
+    text_blocks: usize,
+) -> usize {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::create_dir(directory.path().join("uploads")).unwrap();
+    std::fs::create_dir(directory.path().join("owner")).unwrap();
+    let pool = test_pool().await;
+    let agent = create_test_agent(&pool, "Owner", None).await;
+    let server = MockServer::start().await;
+    let provider = SignedLoop::default();
+    let thinking = "weigh the next orchestration step carefully. ".repeat(thinking_repeat);
+    // Each visible text part stays under the per-part ingress bound.
+    let text = "record the orchestration outcome for the owner. ".repeat(100);
+    for round in 0..rounds {
+        let mut blocks = vec![
+            json!({"type":"thinking", "thinking":format!("{round}: {thinking}"), "signature":format!("signature-{round}")}),
+        ];
+        blocks.extend(
+            (0..text_blocks)
+                .map(|part| json!({"type":"text", "text":format!("{round}.{part}: {text}")})),
+        );
+        blocks.push(json!({"type":"tool_use", "id":format!("toolu_{round}"), "name":"search_agents", "input":{"query":"continuity"}}));
+        provider
+            .rounds
+            .lock()
+            .unwrap()
+            .push_back(super::reasoning_continuity::anthropic(&blocks));
+    }
+    Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(provider.clone())
+        .mount(&server)
+        .await;
+    let mut context =
+        super::redispatch_skip::executor_for(pool, format!("{}/", server.uri()), "claude-opus-4-8");
+    context.reasoning_effort = Arc::new("high".into());
+    context.provider_keys.write().unwrap().set(
+        saturn::provider_keys::ProviderName::Anthropic,
+        "hermetic-key".into(),
+    );
+    context.uploads_dir = directory.path().join("uploads").to_str().unwrap().into();
+    context.workspace_dir = Some(directory.path().join("owner"));
+    context.skills_config.enabled = false;
+    context.context_config.max_tokens = max_tokens;
+    context.context_config.compact_threshold = compact_threshold;
+    context.context_config.compact_tail_tokens = 2_000;
+    let queued = create_test_message(&context.pool, &agent.id, "LONG_SIGNED_LOOP").await;
+    let (_sender, receiver) = tokio::sync::watch::channel(None);
+    context
+        .execute(agent.clone(), receiver)
+        .await
+        .expect("an over-budget signed-thinking turn must compact, not halt");
+    assert!(provider.rounds.lock().unwrap().is_empty());
+    assert!(!bodies(&server)
+        .await
+        .iter()
+        .any(|body| body.contains("Bounded historical context")));
+    let history = db::get_history_messages(&context.pool, &agent.id)
+        .await
+        .unwrap();
+    assert!(serde_json::to_string(&history)
+        .unwrap()
+        .contains("LOOP_DONE"));
+    assert!(
+        db::get_message(&context.pool, &queued.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .processed
+    );
+    let summaries = *provider.summaries.lock().unwrap();
+    summaries
+}
+
+#[tokio::test]
+async fn long_signed_thinking_turn_compacts_repeatedly_instead_of_halting() {
+    // Reported halt: a Claude turn with signed thinking crossed the threshold
+    // a third time; the per-turn compaction cap skipped compaction and the
+    // last-resort projection refused signed history, halting the agent with
+    // "request exceeds selected model input budget". Production default
+    // shape: threshold == input budget (40k window - 20k reservation).
+    assert!(signed_loop_completes(40_000, 20_000, 24, 500, 0).await >= 3);
+}
+
+#[tokio::test]
+async fn compaction_runs_before_a_threshold_above_the_input_budget() {
+    // A threshold above the input budget (window minus output reservation)
+    // left a band where every request was rejected before compaction was
+    // tried. The budget caps the trigger instead.
+    // 26k window, 30k threshold: the reservation floors at 1,024, leaving a
+    // 24,976-token budget the old trigger could never reach.
+    // Growth is replayed visible text, so the request itself crosses it.
+    assert!(signed_loop_completes(26_000, 30_000, 16, 1, 3).await >= 1);
+}

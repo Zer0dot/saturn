@@ -505,7 +505,7 @@ impl ExecutorContext {
         self.normalize_history_for_provider(&agent.id, &mut history);
         let aggregate_projected = self.bound_context(&mut history)?;
         let token_count = context::count_history_tokens(&history).max(if aggregate_projected {
-            self.context_config.compact_threshold
+            self.compaction_trigger()
         } else {
             0
         });

@@ -168,7 +168,7 @@ impl ExecutorContext {
         >,
         retry: &mut super::llm_retry::RetryState,
     ) -> Result<Vec<ChatMessage>, ExecutorError> {
-        if token_count < self.context_config.compact_threshold {
+        if token_count < self.compaction_trigger() {
             return Ok(history);
         }
 
