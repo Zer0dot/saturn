@@ -49,15 +49,21 @@ pub(super) fn project(
     })
 }
 
-/// Node clicks take the guarded SelectAgent route, like rail rows. While an
-/// agent switch covers, the map highlights its target from frame 0.
+/// Node clicks take the guarded SelectAgent route, like rail rows, but are the
+/// only picks that play the agent-switch glass. While it covers, the map
+/// highlights its target from frame 0.
 #[component]
 pub(super) fn WorkSection(model: WorkMapModel) -> Element {
     let links = try_use_context::<AgentChatLinks>();
-    let highlight = try_use_context::<AgentSwitch>().and_then(|switch| switch.target());
+    let switch = try_use_context::<AgentSwitch>();
+    let highlight = switch.and_then(|switch| switch.target());
     rsx! {
         WorkMap { model, highlight, on_select: move |id: String| {
-            if let Some(links) = links { links.navigate.call(id); }
+            let Some(links) = links else { return };
+            match switch {
+                Some(switch) => switch.from_work_map(|| links.navigate.call(id)),
+                None => links.navigate.call(id),
+            };
         } }
     }
 }

@@ -79,6 +79,7 @@ def seed():
                 {"role": "assistant", "content": "A real adapter renders this history.\n\nSecond paragraph.",
                  "created_at": 2, "seq": 2, "from": "atlas"}], "juniper": []},
             "inbox": {}, "callbacks": [], "requests": [], "unexpected": [],
+            "work": {"agents": [], "edges": []},
             "skills": {"review-brief": {"name":"review-brief", "description":"Review synthetic briefs",
                 "when_to_use":None, "argument_hint":None, "disable_model_invocation":False,
                 "user_invocable":True, "created_by_agent_id":None, "created_at":1, "updated_at":1,
@@ -178,7 +179,8 @@ class Handler(SimpleHTTPRequestHandler):
                 if body.get("reset"):
                     state.data = seed()
                 for key in ("authenticated", "user", "agents", "history", "inbox", "callbacks",
-                            "responses", "fail_next", "delays", "skills", "attached_skills"):
+                            "responses", "fail_next", "delays", "skills", "attached_skills",
+                            "work"):
                     if key in body:
                         state.data[key] = copy.deepcopy(body[key])
             for event in body.get("events", []):
@@ -264,6 +266,8 @@ class Handler(SimpleHTTPRequestHandler):
                                      200 if name in data["skills"] else 404)
                 if route == "/graph":
                     return self.json({"nodes": list(data["agents"].values()), "edges": []})
+                if route == "/work": return self.json(data["work"])
+                if route == "/me/recent": return self.json([])
                 if route == "/users": return self.json([data["user"]])
                 if route in ("/workstreams", "/files"): return self.json([])
                 if route == "/callbacks/pending": return self.json(data["callbacks"])

@@ -1,4 +1,6 @@
 //! Liquid-glass agent switch: frame-0 highlight, cover, swap at full cover, reveal.
+//! Only Work map navigation plays it; every other pick (rail, launcher, chat
+//! links, routes) swaps instantly.
 //!
 //! Hook contract for content that must stay live and sharp (the Work map):
 //! an element inside the drawer with `data-switch-members="<id> <id> …"`
@@ -29,7 +31,7 @@ pub struct AgentSwitch {
     target: Signal<Option<String>>,
     hole: Signal<Option<GlassHole>>,
     refract: bool,
-    covered: CopyValue<bool>,
+    work_map: CopyValue<bool>,
     wake: Coroutine<()>,
 }
 
@@ -51,13 +53,17 @@ impl AgentSwitch {
         self.refract
     }
 
-    /// Run `f` so a selection it admits starts at full cover (only the reveal
-    /// runs). For picks whose layout jumps in the same frame.
-    pub fn covered<R>(&self, f: impl FnOnce() -> R) -> R {
-        let mut covered = self.covered;
-        covered.set(true);
+    /// Is a Work map pick being requested right now (inside `from_work_map`)?
+    pub fn on_work_map(&self) -> bool {
+        *self.work_map.peek()
+    }
+
+    /// Run `f` as Work map navigation: a selection it admits plays the glass.
+    pub fn from_work_map<R>(&self, f: impl FnOnce() -> R) -> R {
+        let mut work_map = self.work_map;
+        work_map.set(true);
         let result = f();
-        covered.set(false);
+        work_map.set(false);
         result
     }
 
@@ -75,8 +81,13 @@ impl AgentSwitch {
             return true;
         }
         if !cfg!(target_arch = "wasm32")
-            || reduced_motion
-            || (pending.is_none() && current.is_none_or(|current| current == id))
+            || !glides(
+                *self.work_map.peek(),
+                pending.is_some(),
+                current,
+                &id,
+                reduced_motion,
+            )
         {
             return false;
         }
@@ -84,14 +95,9 @@ impl AgentSwitch {
         dom::release_focus(&shell);
         let hole = current.and_then(|current| dom::map_hole(&shell, current, &id));
         let mut motion = self.motion;
-        let selection = (id.clone(), user_selection);
-        if *self.covered.peek() {
-            motion.write().begin_covered(dom::now(), selection);
-            let mut level = self.level;
-            level.set(1.);
-        } else {
-            motion.write().begin(dom::now(), selection);
-        }
+        motion
+            .write()
+            .begin(dom::now(), (id.clone(), user_selection));
         let mut target = self.target;
         target.set(Some(id));
         let mut glass_hole = self.hole;
@@ -99,6 +105,18 @@ impl AgentSwitch {
         self.wake.send(());
         true
     }
+}
+
+/// Does a selection play the glass? Only a Work map pick to another agent, or
+/// any pick that retargets a cover already running (the last pick wins).
+pub(super) fn glides(
+    work_map: bool,
+    covering: bool,
+    current: Option<&str>,
+    next: &str,
+    reduced_motion: bool,
+) -> bool {
+    !reduced_motion && (covering || (work_map && current.is_some_and(|current| current != next)))
 }
 
 fn glass_id(shell: &str) -> String {
@@ -142,7 +160,7 @@ pub fn use_agent_switch(shell_id: &str, on_swap: Callback<SwitchSelection>) -> A
         target,
         hole,
         refract,
-        covered: use_hook(|| CopyValue::new(false)),
+        work_map: use_hook(|| CopyValue::new(false)),
         wake,
     };
     dom::use_input_shield(switch);
@@ -484,6 +502,19 @@ pub(super) fn clip_hole(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_work_map_navigation_plays_the_glass() {
+        // Rail, launcher, chat-link and route picks swap instantly.
+        assert!(!glides(false, false, Some("atlas"), "lyra", false));
+        assert!(glides(true, false, Some("atlas"), "lyra", false));
+        // Nothing to swap from, or the same agent: instant.
+        assert!(!glides(true, false, None, "lyra", false));
+        assert!(!glides(true, false, Some("lyra"), "lyra", false));
+        // Any pick during a running cover retargets it rather than racing it.
+        assert!(glides(false, true, Some("atlas"), "scout", false));
+        assert!(!glides(true, false, Some("atlas"), "lyra", true));
+    }
 
     #[test]
     fn cover_drops_input_to_old_agent_but_keeps_rail_and_map_live() {

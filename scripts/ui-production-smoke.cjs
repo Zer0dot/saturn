@@ -25,12 +25,30 @@ async function until(read, check, label) {
   const requests=async(method,path)=>(await state()).requests.filter(r=>r.method===method&&r.path===path);
   const page=await context.newPage(), errors=[];
   page.on('pageerror',error=>errors.push(error.message));
+  // Did the agent-switch glass cover the content at all while `act` ran? It
+  // arms in the same render that moves the rail highlight, so an `act` that
+  // waits for the highlight has already been observed.
+  const glassPlays=async act=>{
+    await page.evaluate(()=>{
+      const glass=document.querySelector('.ui-switch-glass');window.glassSeen=false;
+      window.glassWatch?.disconnect();
+      window.glassWatch=new MutationObserver(()=>{if(glass.dataset.active==='true')window.glassSeen=true;});
+      window.glassWatch.observe(glass,{attributes:true,attributeFilter:['data-active']});
+    });
+    await act();
+    const seen=await page.evaluate(()=>window.glassSeen||document.querySelector('.ui-switch-glass').dataset.active==='true');
+    await page.waitForFunction(()=>document.querySelector('.ui-switch-glass').dataset.active==='false');
+    return seen;
+  };
   const select=async name=>{
     await page.locator('.ui-shell-agent-row').filter({hasText:name}).first().click();
     await page.locator('.ui-shell-agent-row[aria-current="page"]').filter({hasText:name}).first().waitFor();
   };
   try {
-    await control({reset:true});
+    // Atlas waits on Juniper, so the Loadout's Work section maps both agents.
+    await control({reset:true,work:{agents:[{id:'atlas',name:'Atlas',status:'idle'},
+      {id:'juniper',name:'Juniper',status:'idle'}],edges:[{callback_id:'test-wait',from:'atlas',
+      to:'juniper',created_at:'2026-01-01T00:00:00Z'}]}});
     const url=new URL(base);url.searchParams.set('ui-production','1');
     await page.goto(url.href);
     await page.locator('[data-production-ui="opt-in"]').waitFor();
@@ -96,7 +114,8 @@ async function until(read, check, label) {
     assert.equal((await requests('DELETE','/agents/atlas/inbox/test-queued')).length,1);
     assert.equal((await requests('POST','/agents/atlas/priority')).length,0);
 
-    await page.locator('.ui-shell-agent-row[data-agent-id="atlas"]').click({button:'right'});
+    // The queued send also lists Atlas under Recent; use its Agents row.
+    await page.getByRole('region',{name:'Agents',exact:true}).locator('.ui-shell-agent-row[data-agent-id="atlas"]').click({button:'right'});
     const agentMenu=page.getByRole('menu',{name:'Atlas actions',exact:true});await agentMenu.waitFor();
     assert.equal(await page.getByRole('button',{name:'Delete',exact:true}).count(),0,'unverified delete semantics hidden');
     await agentMenu.getByRole('menuitem',{name:'Favorite',exact:true}).click();
@@ -109,16 +128,27 @@ async function until(read, check, label) {
 
     // Test the real runtime status subscription and verified retry wrapper.
     await control({events:[{name:'agent.status_changed',data:{type:'agent_status_changed',id:'atlas',status:'errored'}}]});
+    // Retry runs without a dialog; only Stop confirms.
     await page.locator('.ui-shell-header').getByRole('button',{name:'Retry',exact:true}).click();
-    const retryDialog=page.getByRole('dialog');
-    await retryDialog.getByRole('button',{name:/Retry/,exact:false}).last().click();
     await until(()=>requests('POST','/agents/atlas/retry'),r=>r.length===1,'one retry POST');
-    await retryDialog.waitFor({state:'hidden'});
+    assert.equal(await page.getByRole('dialog').count(),0,'retry needs no confirmation');
     assert.equal(await page.getByRole('button',{name:'Resume',exact:true}).count(),0,'no invented pause/resume semantics');
+
+    // The agent-switch glass plays only for Work map navigation, never for
+    // left-sidebar picks (with or without the drawer open).
+    assert.equal(await glassPlays(()=>select('Juniper')),false,'rail pick swaps without the glass');
+    await page.getByRole('button',{name:'Open Loadout',exact:true}).click();
+    const mapNode=name=>page.locator('.ui-shell-loadout .work-map-node').filter({hasText:name});
+    await mapNode('Atlas').waitFor();
+    assert.equal(await glassPlays(async()=>{
+      await mapNode('Atlas').click();
+      await page.locator('.ui-shell-agent-row[aria-current="page"]').filter({hasText:'Atlas'}).first().waitFor();
+    }),true,'Work map navigation plays the glass');
+    assert.equal(await glassPlays(()=>select('Juniper')),false,'rail pick with the drawer open swaps without the glass');
 
     snapshot=await state();
     assert.deepEqual(snapshot.unexpected,[],'all API operations use explicit existing transport contracts');
     assert.deepEqual(errors,[]);
-    console.log('PASS real opt-in adapters: authenticated bootstrap, one composer/per-agent drafts, stale history isolation, canonical queue delete, graph/status, Favorites and lifecycle transport');
+    console.log('PASS real opt-in adapters: authenticated bootstrap, one composer/per-agent drafts, stale history isolation, canonical queue delete, graph/status, Favorites and lifecycle transport, Work-map-only switch glass');
   } finally {await context.close();await browser.close();}
 })().catch(error=>{console.error(error);process.exit(1);});

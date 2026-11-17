@@ -83,24 +83,17 @@ pub fn ShellFrame(
     }));
     let narrow = platform::use_narrow();
     let compact = platform::use_compact();
-    // An agent pick closes the overlay instantly under the switch glass; the
-    // strip highlight is the feedback. Explicit closes keep the animated close.
+    // An agent pick closes the overlay instantly; the strip highlight is the
+    // feedback. Explicit closes keep the animated close.
     let mut instant_close = use_signal(|| false);
     let on_intent = use_callback(move |intent: ShellIntent| {
         if compact && !sidebar.collapsed && intent.closes_compact_navigation() {
-            let pick = intent.closes_compact_navigation_instantly();
-            instant_close.set(pick);
+            instant_close.set(intent.closes_compact_navigation_instantly());
             on_intent.call(ShellIntent::SidebarChanged(SidebarState {
                 collapsed: true,
                 dragging: false,
                 ..sidebar
             }));
-            // The content jumps left with the rail this frame, so the glass
-            // starts fully covered and only reveals.
-            if let (true, Some(switch)) = (pick, switch) {
-                switch.covered(|| on_intent.call(intent));
-                return;
-            }
         } else if matches!(
             intent,
             ShellIntent::ToggleSidebar | ShellIntent::SidebarChanged(_)

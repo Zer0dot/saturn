@@ -88,18 +88,6 @@ impl<P: Clone> GlassMotion<P> {
         self.tween = Some(Tween::Cover);
     }
 
-    /// Start already fully covered: the swap lands on the next frame and only
-    /// the reveal runs. Used when the content jumps in the same frame (a pick
-    /// that closes the compact rail overlay), so no partial cover can show it.
-    pub fn begin_covered(&mut self, now: f64, pending: P) {
-        self.pending = Some(pending);
-        self.level = 1.;
-        self.from = 1.;
-        self.start = now;
-        self.duration = 0.;
-        self.tween = Some(Tween::Cover);
-    }
-
     pub fn advance(&mut self, now: f64) -> GlassFrame<P> {
         let mut swap = None;
         if let Some(tween) = self.tween {
@@ -206,24 +194,6 @@ mod tests {
             last = frame.level;
         }
         panic!("never swapped to atlas");
-    }
-
-    #[test]
-    fn covered_start_is_opaque_immediately_swaps_next_frame_then_only_reveals() {
-        let mut m = GlassMotion::default();
-        m.begin_covered(500., "lyra");
-        assert_eq!(m.level(), 1., "full cover before any frame runs");
-        assert!(m.active());
-        let first = m.advance(516.);
-        assert_eq!((first.level, first.swap), (1., Some("lyra")));
-        let mut last = 1.;
-        for t in 517..1000 {
-            let frame = m.advance(t as f64);
-            assert!(frame.swap.is_none() && frame.level <= last, "reveal only");
-            last = frame.level;
-        }
-        assert_eq!((last, m.active()), (0., false));
-        assert_eq!(m.advance(516. + REVEAL_MS).level, 0.);
     }
 
     #[test]

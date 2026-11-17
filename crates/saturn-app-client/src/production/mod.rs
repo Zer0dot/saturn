@@ -122,8 +122,11 @@ pub(crate) fn ProductionRoot() -> Element {
         }
     });
     // Guarded selections reach dispatch only after the Loadout guard admits them,
-    // so the glass starts only once the user has continued.
+    // so the glass (Work map picks only) starts once the user has continued. A
+    // Work map pick the guard holds is remembered so its resume still glides;
+    // any newer request drops it.
     let switch = use_agent_switch("production-shell", select);
+    let mut held_work_map_pick = use_hook(|| CopyValue::new(None::<String>));
     let reduced_motion = config.reduced_motion;
     let dispatch = use_callback(move |(intent, user_selection): (ShellIntent, bool)| {
         if let ShellIntent::AgentAction { agent_id, .. } = &intent {
@@ -177,19 +180,30 @@ pub(crate) fn ProductionRoot() -> Element {
     });
     // A resumed guard action was already admitted after explicit discard. Do not
     // send it through the guard a second time or select behind the user's dialog.
-    resume_route.set(use_callback(move |intent| dispatch.call((intent, true))));
+    resume_route.set(use_callback(move |intent: ShellIntent| {
+        let held = held_work_map_pick.write().take();
+        if resumes_held_pick(&intent, held.as_deref()) {
+            switch.from_work_map(|| dispatch.call((intent, true)));
+        } else {
+            dispatch.call((intent, true));
+        }
+    }));
     let request_navigation = config.request_navigation;
     let route = use_callback(move |intent: ShellIntent| {
+        held_work_map_pick.write().take();
         if request_navigation.call(intent.clone()) {
             dispatch.call((intent, true));
         }
     });
     file_navigation.set(route);
     let request = use_callback(move |(intent, user_selection): (ShellIntent, bool)| {
+        let work_map = switch.on_work_map();
+        held_work_map_pick.write().take();
         if request_navigation.call(intent.clone()) {
             dispatch.call((intent, user_selection));
             true
         } else {
+            held_work_map_pick.set(held_pick(work_map, &intent));
             false
         }
     });
@@ -272,9 +286,38 @@ pub(crate) fn ProductionRoot() -> Element {
     }
 }
 
+/// The selection a guard-held request should resume with the glass: Work map
+/// agent picks only.
+fn held_pick(work_map: bool, intent: &ShellIntent) -> Option<String> {
+    match intent {
+        ShellIntent::SelectAgent(id) if work_map => Some(id.clone()),
+        _ => None,
+    }
+}
+
+/// Does an admitted guard resume continue the held Work map pick?
+fn resumes_held_pick(intent: &ShellIntent, held: Option<&str>) -> bool {
+    matches!((intent, held), (ShellIntent::SelectAgent(id), Some(held)) if id == held)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::query_requested;
+    use super::{held_pick, query_requested, resumes_held_pick, ShellIntent};
+
+    #[test]
+    fn guarded_work_map_pick_resumes_with_the_glass_and_rail_pick_does_not() {
+        let pick = |id: &str| ShellIntent::SelectAgent(id.to_owned());
+        assert_eq!(
+            held_pick(true, &pick("juniper")).as_deref(),
+            Some("juniper")
+        );
+        assert_eq!(held_pick(false, &pick("juniper")), None);
+        assert_eq!(held_pick(true, &ShellIntent::NewChat), None);
+        assert!(resumes_held_pick(&pick("juniper"), Some("juniper")));
+        assert!(!resumes_held_pick(&pick("juniper"), None));
+        assert!(!resumes_held_pick(&pick("atlas"), Some("juniper")));
+        assert!(!resumes_held_pick(&ShellIntent::NewChat, Some("juniper")));
+    }
     #[test]
     fn production_is_explicit_query_opt_in_not_default_or_fixture_route() {
         for value in [

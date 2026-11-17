@@ -280,8 +280,8 @@ impl ShellIntent {
                 | Self::Settings
         )
     }
-    /// An agent pick swaps under the switch glass, so the overlay snaps shut
-    /// instead of wiping sideways across the frost.
+    /// An agent pick swaps the content at once, so the overlay snaps shut
+    /// with it instead of wiping sideways across the new agent.
     pub fn closes_compact_navigation_instantly(&self) -> bool {
         matches!(self, Self::SelectAgent(_))
     }
