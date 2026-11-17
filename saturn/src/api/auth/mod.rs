@@ -28,7 +28,7 @@ pub use hosted::{authed_routes, public_routes, require_auth, require_edge_proof,
 #[cfg(not(feature = "hosted"))]
 pub use open::{authed_routes, public_routes, require_auth, session_user, OPEN_COOKIE_NAME};
 
-const MAX_DISPLAY_NAME_LEN: usize = 64;
+pub(crate) const MAX_DISPLAY_NAME_LEN: usize = 64;
 
 fn login_name_error(error: sqlx::Error) -> Response {
     match error {

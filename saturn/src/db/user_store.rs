@@ -405,8 +405,16 @@ async fn copy_into_store(
                 })
                 .collect();
             let insert_cols: Vec<String> = shared.iter().map(|c| format!("\"{c}\"")).collect();
+            // A user whose name another host user already has is added
+            // afterwards under a free name; see `adopt_renamed_users`.
+            let filter = if name == "users" {
+                " AS src WHERE NOT EXISTS (SELECT 1 FROM us.users u \
+                 WHERE u.display_name = src.display_name COLLATE NOCASE AND u.id != src.id)"
+            } else {
+                ""
+            };
             let sql = format!(
-                "INSERT OR IGNORE INTO us.\"{name}\" ({}) SELECT {} FROM main.\"{source}\"",
+                "INSERT OR IGNORE INTO us.\"{name}\" ({}) SELECT {} FROM main.\"{source}\"{filter}",
                 insert_cols.join(", "),
                 select.join(", "),
             );
@@ -415,6 +423,9 @@ async fn copy_into_store(
                 query = query.bind(canvas_id);
             }
             query.execute(&mut *tx).await?;
+            if name == "users" {
+                adopt_renamed_users(&mut tx, &source, &insert_cols).await?;
+            }
             if name == "sessions" {
                 // A nonce both sides know: revoked on either stays revoked,
                 // and the earlier issue time keeps the absolute expiry.
@@ -455,6 +466,72 @@ async fn copy_into_store(
     }
     tx.commit().await?;
     Ok(copied)
+}
+
+/// Adds the canvas users the plain copy held back: a different person (a
+/// different id) whose name a host user already has. Each keeps its id, so
+/// every canvas row that references it still resolves, and takes the first
+/// free `name-2`, `name-3`, ... The host's user is left as it is.
+async fn adopt_renamed_users(
+    conn: &mut SqliteConnection,
+    source: &str,
+    insert_cols: &[String],
+) -> Result<(), sqlx::Error> {
+    let held_back: Vec<(String, String)> = sqlx::query_as(&format!(
+        "SELECT id, display_name FROM main.\"{source}\" AS src \
+         WHERE NOT EXISTS (SELECT 1 FROM us.users u WHERE u.id = src.id) ORDER BY rowid"
+    ))
+    .fetch_all(&mut *conn)
+    .await?;
+    let select: Vec<&str> = insert_cols
+        .iter()
+        .map(|c| {
+            if c == "\"display_name\"" {
+                "?"
+            } else {
+                c.as_str()
+            }
+        })
+        .collect();
+    let insert = format!(
+        "INSERT INTO us.users ({}) SELECT {} FROM main.\"{source}\" WHERE id = ?",
+        insert_cols.join(", "),
+        select.join(", "),
+    );
+    for (id, display_name) in held_back {
+        let mut suffix = 2u32;
+        let free = loop {
+            // Shorten the base, not the suffix, to stay within the name limit.
+            let tail = format!("-{suffix}");
+            let keep = crate::api::auth::MAX_DISPLAY_NAME_LEN.saturating_sub(tail.len());
+            let base: String = display_name.chars().take(keep).collect();
+            let candidate = format!("{base}{tail}");
+            // Also clear of the canvas's own names, so a later row of this
+            // loop is never pushed off the name it already had, and of its
+            // agent titles, which share the namespace with user names.
+            let taken: bool = sqlx::query_scalar(&format!(
+                "SELECT EXISTS (SELECT 1 FROM us.users WHERE display_name = ?1 COLLATE NOCASE) \
+                     OR EXISTS (SELECT 1 FROM main.\"{source}\" \
+                                WHERE display_name = ?1 COLLATE NOCASE) \
+                     OR EXISTS (SELECT 1 FROM main.agents \
+                                WHERE title = ?1 COLLATE NOCASE AND status != 'terminated' \
+                                  AND ephemeral_parent_id IS NULL)"
+            ))
+            .bind(&candidate)
+            .fetch_one(&mut *conn)
+            .await?;
+            if !taken {
+                break candidate;
+            }
+            suffix += 1;
+        };
+        sqlx::query(&insert)
+            .bind(&free)
+            .bind(&id)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
 }
 
 /// Step 2: verify, then rename each live canvas table to its legacy name so

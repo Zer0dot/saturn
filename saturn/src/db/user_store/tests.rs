@@ -613,3 +613,163 @@ async fn refresh_lease_is_exclusive_across_canvases() {
         .unwrap()
         .is_some());
 }
+
+/// Every canvas column that can hold a user id, as `(id, where)` rows.
+const USER_REFS: &str = "\
+    SELECT owner_user_id AS id, 'credentials' AS place FROM credentials \
+    UNION ALL SELECT created_by_id, 'integrations' FROM integrations \
+        WHERE created_by_kind = 'user' \
+    UNION ALL SELECT target_user_id, 'callbacks.target' FROM callbacks \
+        WHERE target_user_id IS NOT NULL \
+    UNION ALL SELECT sender_id, 'callbacks.sender' FROM callbacks WHERE sender_kind = 'user' \
+    UNION ALL SELECT sender_id, 'messages' FROM messages WHERE sender_kind = 'user'";
+
+#[tokio::test]
+async fn a_different_user_with_a_taken_name_is_adopted_under_a_suffixed_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(dir.path());
+    let host = open(&database(dir.path(), "host.db"), Some(&store), "host")
+        .await
+        .unwrap();
+    db::ensure_system_user(&host).await.unwrap();
+    let host_alice = db::create_user(&host, "alice").await.unwrap();
+    let shared = db::create_user(&host, "carol").await.unwrap();
+    // The first suffix is taken too.
+    db::create_user(&host, "Alice-2").await.unwrap();
+    // A name already at the length limit, in multi-byte characters.
+    let long = "é".repeat(crate::api::auth::MAX_DISPLAY_NAME_LEN);
+    db::create_user(&host, &long).await.unwrap();
+
+    // The imported canvas: a different alice who owns rows of every kind.
+    let b = database(dir.path(), "b.db");
+    seed_single_file_canvas(&b, "alice", "triage").await;
+    let seeded = db::create_pool(&b).await.unwrap();
+    let alice: String = sqlx::query_scalar("SELECT id FROM users WHERE display_name = 'alice'")
+        .fetch_one(&seeded)
+        .await
+        .unwrap();
+    assert_ne!(alice, host_alice.id);
+    // The same identity under another name still merges into the host's row.
+    sqlx::query("INSERT INTO users (id, display_name, created_at) VALUES (?, 'caroline', 1)")
+        .bind(&shared.id)
+        .execute(&seeded)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO agents (id, title, status, last_activity, created_at) \
+         VALUES ('agent-1', 'worker', 'idle', 1, 1)",
+    )
+    .execute(&seeded)
+    .await
+    .unwrap();
+    // An agent of the canvas already uses the next suffix as its title.
+    sqlx::query(
+        "INSERT INTO agents (id, title, status, last_activity, created_at) \
+         VALUES ('agent-2', 'ALICE-3', 'idle', 1, 1)",
+    )
+    .execute(&seeded)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO users (id, display_name, created_at) VALUES ('long-user', ?, 1)")
+        .bind(&long)
+        .execute(&seeded)
+        .await
+        .unwrap();
+    for owner in [&alice, &shared.id] {
+        db::create_credential(&seeded, owner, "token", vec![1])
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO integrations (id, node_type, title, created_by_kind, created_by_id, \
+                 created_at, updated_at) VALUES (?, 'http', 't', 'user', ?, 1, 1)",
+        )
+        .bind(format!("int-{owner}"))
+        .bind(owner)
+        .execute(&seeded)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO callbacks (id, sender_kind, sender_id, to_agent, created_at, \
+                 target_user_id) VALUES (?, 'user', ?, 'agent-1', 1, ?)",
+        )
+        .bind(format!("cb-{owner}"))
+        .bind(owner)
+        .bind(owner)
+        .execute(&seeded)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO messages (id, to_agent, msg_type, payload, created_at, sender_kind, \
+                 sender_id) VALUES (?, 'agent-1', 'standard', 'hi', 1, 'user', ?)",
+        )
+        .bind(format!("msg-{owner}"))
+        .bind(owner)
+        .execute(&seeded)
+        .await
+        .unwrap();
+    }
+    seeded.close().await;
+
+    let pool_b = open(&b, Some(&store), "b").await.unwrap();
+
+    let shortened = format!(
+        "{}-2",
+        "é".repeat(crate::api::auth::MAX_DISPLAY_NAME_LEN - 2)
+    );
+    assert_eq!(
+        shortened.chars().count(),
+        crate::api::auth::MAX_DISPLAY_NAME_LEN
+    );
+    let expected = [
+        "Alice-2",
+        "alice",
+        "alice-4",
+        "carol",
+        "system",
+        shortened.as_str(),
+        long.as_str(),
+    ];
+    assert_eq!(
+        user_names(&pool_b).await,
+        [
+            "Alice-2",
+            "alice",
+            "alice-4",
+            "carol",
+            "system",
+            shortened.as_str(),
+            long.as_str()
+        ]
+    );
+    let name_of = |id: String| {
+        let pool = pool_b.clone();
+        async move {
+            sqlx::query_scalar::<_, String>("SELECT display_name FROM users WHERE id = ?")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(name_of(host_alice.id.clone()).await, "alice");
+    assert_eq!(name_of(alice.clone()).await, "alice-4");
+    assert_eq!(name_of("long-user".to_string()).await, shortened);
+    assert_eq!(name_of(shared.id.clone()).await, "carol");
+
+    let refs: Vec<(String, String)> = sqlx::query_as(USER_REFS).fetch_all(&pool_b).await.unwrap();
+    assert_eq!(refs.len(), 10);
+    let dangling: Vec<(String, String)> = sqlx::query_as(&format!(
+        "SELECT id, place FROM ({USER_REFS}) WHERE id NOT IN (SELECT id FROM users)"
+    ))
+    .fetch_all(&pool_b)
+    .await
+    .unwrap();
+    assert_eq!(dangling, []);
+    assert!(refs.iter().all(|(id, _)| *id != host_alice.id));
+    assert_eq!(refs.iter().filter(|(id, _)| *id == alice).count(), 5);
+
+    // A reboot adopts nothing twice.
+    pool_b.close().await;
+    let pool_b = open(&b, Some(&store), "b").await.unwrap();
+    assert_eq!(user_names(&pool_b).await, expected);
+}
