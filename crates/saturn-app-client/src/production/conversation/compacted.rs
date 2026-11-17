@@ -5,6 +5,8 @@
 //! with the User role, but they are not prose, so the transcript renders them
 //! as ordinary tool activity instead of "Agent message" cards.
 
+use std::borrow::Cow;
+
 use serde_json::Value;
 
 use crate::models::{HistoryEntry, HistoryOrigin};
@@ -13,6 +15,8 @@ const BOUNDARY: &str = "\n[BOUNDARY EXCERPT - remainder omitted; ";
 const BOUNDARY_END: &str = " tokens in full entry]";
 const UNCONFIRMED: &str = " [execution unconfirmed]";
 const PLACEHOLDER: &str = "[Historical tool ";
+/// Ends agent prose the boundary excerpt cut short; the rest is gone.
+const CUT: &str = "…";
 const OMITTED: &str = " [omitted; ";
 const OMITTED_END: &str = " bytes total]";
 
@@ -58,6 +62,12 @@ pub(super) fn items(entry: &HistoryEntry) -> Option<Vec<Item>> {
                 }
             }
             flush(&mut prose, &mut items);
+            let last = body.trim_end().rsplit('\n').next().unwrap_or_default();
+            if record(last).is_none() && !fragment(last) {
+                if let Some(Item::Prose(text)) = items.last_mut() {
+                    mark_cut(text);
+                }
+            }
         } else if let Some(item) = (!text.contains('\n')).then(|| record(text)).flatten() {
             projected = true;
             items.push(item);
@@ -70,9 +80,23 @@ pub(super) fn items(entry: &HistoryEntry) -> Option<Vec<Item>> {
     projected.then_some(items)
 }
 
-/// Agent prose excerpted at the compaction boundary keeps its text only.
-pub(super) fn without_boundary_marker(text: &str) -> &str {
-    excerpt_body(text).unwrap_or(text)
+/// Agent prose excerpted at the compaction boundary keeps its text, without
+/// the model-facing marker, and ends in "…" so it does not read as complete.
+pub(super) fn boundary_prose(text: &str) -> Cow<'_, str> {
+    match excerpt_body(text) {
+        Some(body) if !body.trim().is_empty() => {
+            let mut body = body.to_owned();
+            mark_cut(&mut body);
+            Cow::Owned(body)
+        }
+        Some(_) => Cow::Borrowed(""),
+        None => Cow::Borrowed(text),
+    }
+}
+
+fn mark_cut(text: &mut String) {
+    text.truncate(text.trim_end().len());
+    text.push_str(CUT);
 }
 
 fn excerpt_body(text: &str) -> Option<&str> {
@@ -316,12 +340,70 @@ mod tests {
             json!([{"Text":"tool#\n[BOUNDARY EXCERPT - remainder omitted; 72 tokens in full entry]"}]),
         );
         assert_eq!(items(&empty).unwrap(), []);
-        assert_eq!(
-            without_boundary_marker(
-                "Long answer\n[BOUNDARY EXCERPT - remainder omitted; 9 tokens in full entry]"
-            ),
-            "Long answer"
+        let cut_prose = entry(
+            Some("agent"),
+            "self",
+            json!([{"Text":"Plan:\ntool#4 bash {\"command\":\"ls\"}\nThen I will rea \n[BOUNDARY EXCERPT - remainder omitted; 88 tokens in full entry]"}]),
         );
+        assert_eq!(
+            items(&cut_prose).unwrap(),
+            [
+                Item::Prose("Plan:".into()),
+                Item::Call {
+                    key: "compacted:4:bash".into(),
+                    name: "bash".into(),
+                    arguments: r#"{"command":"ls"}"#.into()
+                },
+                Item::Prose("Then I will rea…".into()),
+            ]
+        );
+        for (text, shown) in [
+            (
+                "Long answer\n[BOUNDARY EXCERPT - remainder omitted; 9 tokens in full entry]",
+                "Long answer…",
+            ),
+            (
+                "Long answer \n\n[BOUNDARY EXCERPT - remainder omitted; 9 tokens in full entry]",
+                "Long answer…",
+            ),
+            (
+                " \n[BOUNDARY EXCERPT - remainder omitted; 9 tokens in full entry]",
+                "",
+            ),
+            ("A complete answer.", "A complete answer."),
+        ] {
+            assert_eq!(boundary_prose(text), shown, "{text}");
+        }
+    }
+
+    #[test]
+    fn compaction_notice_stays_first_and_cut_prose_is_marked() {
+        let mut rows = rows();
+        let mut excerpt = rows[1].clone();
+        excerpt.role = "Assistant".into();
+        excerpt.seq = Some(1_000);
+        excerpt.content = json!([{"Text":"Here is my long plan. lorem ipsum dolor\n[BOUNDARY EXCERPT - remainder omitted; 2007 tokens in full entry]"}]);
+        rows.insert(1, excerpt);
+        let entries = project(&rows);
+        let TranscriptEntry::Activity(first) = &entries[0] else {
+            panic!("compaction notice is not first: {:#?}", texts(&entries));
+        };
+        assert_eq!(first.events[0].arrival_label, "Context compacted");
+        assert!(matches!(
+            &first.events[0].detail,
+            ActivityDetail::System { detail, .. }
+                if detail == "Earlier context was compacted. The internal summary is not shown."
+        ));
+        assert_eq!(
+            prose(&entries)[..2],
+            [
+                "Here is my long plan. lorem ipsum dolor…",
+                "Reading the build log first."
+            ]
+        );
+        assert!(texts(&entries)
+            .iter()
+            .all(|text| !text.contains("BOUNDARY EXCERPT")));
     }
 
     #[test]

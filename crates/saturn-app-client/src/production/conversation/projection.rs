@@ -383,11 +383,11 @@ pub(super) fn history_entries_named(
                     },
                 );
             }
-            let body = super::compacted::without_boundary_marker(&body);
+            let body = super::compacted::boundary_prose(&body);
             if !body.is_empty() {
                 output.push(TranscriptEntry::Assistant {
                     id: id.clone(),
-                    text: body.to_owned(),
+                    text: body.into_owned(),
                     streaming: false,
                     attachments: parse_file_refs(entry, agent)
                         .iter()
