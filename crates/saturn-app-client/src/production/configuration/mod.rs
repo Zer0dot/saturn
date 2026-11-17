@@ -64,6 +64,7 @@ pub(super) fn use_configuration_with_controls(
         graph: use_context::<Signal<GraphState>>(),
         user: use_context::<Signal<CurrentUserState>>(),
         ui: use_context::<Signal<UiState>>(),
+        toasts: use_context::<Signal<crate::models::ToastState>>(),
     };
     let models = use_context::<Signal<ModelsState>>();
     let tiers = use_context::<Signal<TierModelsState>>();

@@ -51,7 +51,6 @@ pub struct Requests {
     serial: u64,
     pub pending: HashMap<String, Ticket>,
     pub favorites: HashSet<String>,
-    pub notice: Option<String>,
     pub error: Option<(String, String)>,
 }
 impl Requests {
@@ -88,14 +87,6 @@ impl Requests {
         };
         self.pending.insert(agent.into(), ticket.clone());
         self.error = None;
-        self.notice = Some(
-            match action {
-                Action::Stop => "Stopping current turn…",
-                Action::Retry => "Retrying agent…",
-                Action::Duplicate => "Duplicating agent…",
-            }
-            .into(),
-        );
         Some(ticket)
     }
     pub fn can_dispatch(&self, ticket: &Ticket, context: DispatchContext<'_>) -> bool {

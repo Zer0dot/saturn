@@ -8,7 +8,7 @@ use super::{
     lifecycle::{Override, Target, Ticket},
 };
 use crate::{
-    models::{AgentNode, AgentStatus, CurrentUserState, GraphState, UiState},
+    models::{AgentNode, AgentStatus, CurrentUserState, GraphState, ToastState, UiState},
     net::api,
 };
 
@@ -19,6 +19,8 @@ pub struct Context {
     pub graph: Signal<GraphState>,
     pub user: Signal<CurrentUserState>,
     pub ui: Signal<UiState>,
+    /// The shared expiring notification stack (#512).
+    pub toasts: Signal<ToastState>,
     pub sections: Signal<super::sections::SectionCoordinator>,
     pub on_navigate: EventHandler<saturn_app_client::surfaces::shell::ShellIntent>,
 }
@@ -992,6 +994,7 @@ mod navigation_tests {
                     ..Default::default()
                 }),
                 ui: use_signal(UiState::default),
+                toasts: use_signal(ToastState::default),
                 on_navigate: EventHandler::new(|_| {}),
             };
             let (_, _, held) = context.begin_agent_read("a".into(), true).unwrap();
@@ -1062,6 +1065,7 @@ mod navigation_tests {
                     ..Default::default()
                 }),
                 ui: use_signal(UiState::default),
+                toasts: use_signal(ToastState::default),
                 on_navigate: EventHandler::new(move |intent| resumes.write().push(intent)),
             };
             assert!(!context.request_navigation(ShellIntent::SelectAgent("a".into())));
@@ -1144,6 +1148,7 @@ mod navigation_tests {
                     selected_node: Some("current".into()),
                     ..Default::default()
                 }),
+                toasts: use_signal(ToastState::default),
                 on_navigate: EventHandler::new(move |intent| resumes.write().push(intent)),
             };
             let intent = ShellIntent::FilesGoToMessage {
@@ -1185,6 +1190,7 @@ mod navigation_tests {
                 graph: use_signal(GraphState::default),
                 user: use_signal(CurrentUserState::default),
                 ui: use_signal(UiState::default),
+                toasts: use_signal(ToastState::default),
                 on_navigate: EventHandler::new(|_| {}),
             };
             for category in super::super::data::LIVE_SETTINGS_CATEGORIES {
@@ -1253,6 +1259,7 @@ mod navigation_tests {
                     selected_node: Some("current".into()),
                     ..Default::default()
                 }),
+                toasts: use_signal(ToastState::default),
                 on_navigate: EventHandler::new(move |intent| resumed.write().push(intent)),
             };
             assert!(context.request_navigation(ShellIntent::OpenAgentMenu {

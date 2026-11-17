@@ -327,8 +327,6 @@
 .saturn-ui .ui-inline-confirm[data-confirm-armed="true"]{font-weight:600}
 .saturn-ui .ui-inline-confirm[data-confirm-armed="true"][data-confirm-ready="false"]{cursor:wait}
 
-.saturn-ui .production-management-feedback{padding:.75rem;border:1px solid var(--border,#393735);border-radius:8px;background:var(--panel,#242321);max-height:35vh;overflow:auto}
-.saturn-ui .production-management-feedback[data-inline="false"]{position:fixed;right:1rem;bottom:1rem;z-index:70;max-width:min(36rem,calc(100vw - 2rem))}
 
 .saturn-ui .ui-inline-confirm-label{display:inline-grid;text-align:center}
 .saturn-ui .ui-inline-confirm-label>span{grid-area:1/1;transition:opacity .16s ease}

@@ -7,7 +7,9 @@ pub(super) mod routes;
 mod state;
 
 use super::contract::NavigationAdapter;
-use crate::models::{ConnectionState, CurrentUserState, GraphState, UiState, UsersState};
+use crate::models::{
+    ConnectionState, CurrentUserState, GraphState, ToastKind, ToastState, UiState, UsersState,
+};
 use crate::net::api;
 use dioxus::prelude::*;
 use saturn_app_client::surfaces::shell::{
@@ -67,6 +69,7 @@ pub(super) fn use_navigation(needs_you: Vec<NeedsYouRow>) -> NavigationAdapter {
     let users = use_context::<Signal<UsersState>>();
     let mut presentation = use_signal(Presentation::default);
     let mut requests = use_signal(Requests::default);
+    let mut toasts = use_context::<Signal<ToastState>>();
     let mut confirmation = use_signal(|| None::<Confirmation>);
     let alive = use_hook(|| Rc::new(Cell::new(true)));
     let drop_alive = alive.clone();
@@ -131,6 +134,15 @@ pub(super) fn use_navigation(needs_you: Vec<NeedsYouRow>) -> NavigationAdapter {
         else {
             return;
         };
+        // Only true while this job is in flight: every exit below retires it.
+        let progress = toasts.write().push_with_id(
+            ToastKind::Info,
+            match confirm.action {
+                Action::Stop => "Stopping current turn…",
+                Action::Retry => "Retrying agent…",
+                Action::Duplicate => "Duplicating agent…",
+            },
+        );
         confirmation.set(None);
         presentation.write().menu_open = false;
         let task_alive = alive.clone();
@@ -169,42 +181,43 @@ pub(super) fn use_navigation(needs_you: Vec<NeedsYouRow>) -> NavigationAdapter {
                 || perform(&ticket),
             )
             .await;
-            if !task_alive.get() {
-                return;
-            }
-            let (Ok(auth), Ok(selection)) = (current_user.try_peek(), ui.try_peek()) else {
-                return;
-            };
-            let now_user = authenticated_user(&auth);
-            let now_selected = selection.selected_node.clone();
-            drop((auth, selection));
-            let Ok(mut local) = requests.try_write() else {
-                return;
-            };
-            // A stale task must not even resynchronize a new session's state.
-            // finish only releases this exact still-current ticket, never a
-            // replacement job; feedback additionally requires unchanged selection.
-            if !local.finish(&ticket, now_user.as_deref()) {
-                return;
-            }
-            let Some(result) = result else {
-                // This still-current job was withdrawn before dispatch; release
-                // its lock without sending or claiming server-side cancellation.
-                local.notice = None;
-                return;
-            };
-            if !local.may_navigate(&ticket, now_user.as_deref(), now_selected.as_deref()) {
-                return;
-            }
-            match result {
-                Ok(message) => {
-                    local.notice = Some(message);
+            let success = (|| {
+                if !task_alive.get() {
+                    return None;
                 }
-                Err(message) => {
-                    local.notice = None;
-                    // Never attach A's failure to B's header after navigation.
-                    local.error = Some((ticket.agent_id.clone(), message));
+                let (Ok(auth), Ok(selection)) = (current_user.try_peek(), ui.try_peek()) else {
+                    return None;
+                };
+                let now_user = authenticated_user(&auth);
+                let now_selected = selection.selected_node.clone();
+                drop((auth, selection));
+                let Ok(mut local) = requests.try_write() else {
+                    return None;
+                };
+                // A stale task must not even resynchronize a new session's state.
+                // finish only releases this exact still-current ticket, never a
+                // replacement job; feedback additionally requires unchanged selection.
+                if !local.finish(&ticket, now_user.as_deref()) {
+                    return None;
                 }
+                // None: this still-current job was withdrawn before dispatch;
+                // release its lock without sending or claiming server-side
+                // cancellation.
+                let result = result?;
+                if !local.may_navigate(&ticket, now_user.as_deref(), now_selected.as_deref()) {
+                    return None;
+                }
+                match result {
+                    Ok(message) => Some(message),
+                    Err(message) => {
+                        // Never attach A's failure to B's header after navigation.
+                        local.error = Some((ticket.agent_id.clone(), message));
+                        None
+                    }
+                }
+            })();
+            if let Ok(mut toasts) = toasts.try_write() {
+                settle_progress(&mut toasts, progress, success);
             }
         });
     });
@@ -396,7 +409,6 @@ pub(super) fn use_navigation(needs_you: Vec<NeedsYouRow>) -> NavigationAdapter {
             y: *y,
         })
     });
-    let notice = local.notice.clone();
     let confirmation_value = confirmation();
     NavigationAdapter {
         navigation: NavigationModel {
@@ -420,12 +432,6 @@ pub(super) fn use_navigation(needs_you: Vec<NeedsYouRow>) -> NavigationAdapter {
         sidebar: p.sidebar,
         on_shell_intent,
         overlays: rsx! {
-            if let Some(message)=notice {
-                div { class:"saturn-ui fixed bottom-4 right-4 z-50 max-w-sm border border-gray-700 bg-gray-950 p-3 text-sm", role:"status", aria_live:"polite",
-                    "{message}"
-                    button { r#type:"button", class:"ui-icon-button", aria_label:"Dismiss agent action notice", onclick:move |_| requests.write().notice=None, "×" }
-                }
-            }
             if let Some(confirm)=confirmation_value {
                 DialogFrame { id:"production-agent-action", title:if confirm.action==Action::Stop {"Stop current turn?"} else {"Retry agent?"},
                     on_close:move |_| confirmation.set(None),
@@ -485,6 +491,17 @@ fn action_supported(node: &crate::models::AgentNode, action: Action) -> bool {
         Action::Duplicate => cap.duplicate,
     }
 }
+/// Settles an agent action's progress notice. The notice only describes an
+/// in-flight job, so it is retired on every exit (stale, withdrawn, failed or
+/// succeeded); only a current success leaves a result notice. Removal is by id,
+/// so a newer job's identical progress notice (fresh id) is never touched.
+fn settle_progress(toasts: &mut ToastState, progress: u64, success: Option<String>) {
+    toasts.remove(progress);
+    if let Some(message) = success {
+        toasts.push(ToastKind::Success, message);
+    }
+}
+
 async fn perform(ticket: &Ticket) -> Result<String, String> {
     match ticket.action {
         Action::Stop => api::stop_agent(&ticket.agent_id)
@@ -629,7 +646,8 @@ mod projection_tests {
                 INPUTS.with(|slot| slot.borrow().unwrap());
             draft.set("typing".into());
             connection.write().last_event_at = Some(123.0);
-            requests.write().notice = Some("complete".into());
+            // A requests write that changes no rendered row field.
+            requests.write().observed_selection = None;
             graph.write().nodes.get_mut("a").unwrap().inbox_count = 4;
         });
         dom.render_immediate(&mut NoOpMutations);
@@ -652,5 +670,55 @@ mod projection_tests {
         });
         dom.render_immediate(&mut NoOpMutations);
         assert_eq!(PROJECTS.with(Cell::get), 4);
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+
+    fn messages(toasts: &ToastState) -> Vec<(ToastKind, String)> {
+        toasts
+            .toasts
+            .iter()
+            .map(|toast| (toast.kind.clone(), toast.message.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn withdrawn_stale_or_failed_action_retires_its_progress_notice() {
+        // None covers withdrawn-before-dispatch, stale/unmounted tasks and Err
+        // (whose failure is shown in the header, not as a contradicting notice).
+        let mut toasts = ToastState::default();
+        toasts.push(ToastKind::Info, "unrelated");
+        let progress = toasts.push_with_id(ToastKind::Info, "Stopping current turn…");
+        settle_progress(&mut toasts, progress, None);
+        assert_eq!(messages(&toasts), [(ToastKind::Info, "unrelated".into())]);
+    }
+
+    #[test]
+    fn success_replaces_progress_instead_of_stacking() {
+        let mut toasts = ToastState::default();
+        let progress = toasts.push_with_id(ToastKind::Info, "Retrying agent…");
+        settle_progress(&mut toasts, progress, Some("Agent retried".into()));
+        assert_eq!(
+            messages(&toasts),
+            [(ToastKind::Success, "Agent retried".into())]
+        );
+    }
+
+    #[test]
+    fn older_job_never_retires_a_newer_jobs_identical_progress() {
+        let mut toasts = ToastState::default();
+        let older = toasts.push_with_id(ToastKind::Info, "Stopping current turn…");
+        let newer = toasts.push_with_id(ToastKind::Info, "Stopping current turn…");
+        assert_ne!(older, newer);
+        settle_progress(&mut toasts, older, None);
+        assert_eq!(
+            messages(&toasts),
+            [(ToastKind::Info, "Stopping current turn…".into())]
+        );
+        settle_progress(&mut toasts, newer, None);
+        assert!(toasts.toasts.is_empty());
     }
 }

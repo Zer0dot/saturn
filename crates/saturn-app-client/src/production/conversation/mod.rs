@@ -24,7 +24,7 @@ use super::contract::{
 };
 use crate::models::{
     AgentStatus, AskUserState, CurrentUserState, DraftsState, GraphState, ModelsState,
-    ProviderKeysState, StreamingState, UiState, UploadStatus,
+    ProviderKeysState, StreamingState, ToastKind, ToastState, UiState, UploadStatus,
 };
 use actions::{Actions, UploadFiles};
 use answers::{AnswerState, Answers, AnswersProps, SecureForm};
@@ -33,6 +33,8 @@ use flow::{Flow, Operation};
 use saturn_app_client::surfaces::conversation::*;
 use saturn_app_client::surfaces::shell::{AgentAction, ShellIntent, StartOperation, StartPhase};
 use saturn_app_client::ui::ActionButton;
+
+const PLACEMENT_NOTICE: &str = "Canvas agent placement is not available in this opt-in shell yet. No agent was created. Use the legacy canvas to place an agent; New chat is separate.";
 
 pub(super) fn use_conversation(
     create_resolver: Signal<Callback<CreateTarget, Option<CreateOptions>>>,
@@ -50,7 +52,7 @@ pub(super) fn use_conversation(
     let models = use_context::<Signal<ModelsState>>();
     let mut pending_questions = use_context::<Signal<AskUserState>>();
     let mut answer_state = use_signal(AnswerState::default);
-    let mut placement_notice = use_signal(|| false);
+    let mut toasts = use_context::<Signal<ToastState>>();
     let mut preview = use_signal(|| None::<AttachmentDisplay>);
     let streaming = use_context::<Signal<StreamingState>>();
     let mut clipboard = use_signal(clipboard::Clipboard::default);
@@ -61,7 +63,6 @@ pub(super) fn use_conversation(
         flow.write().sync_user(identity);
         answer_state.set(AnswerState::default());
         preview.set(None);
-        placement_notice.set(false);
         clipboard.write().reset();
         if previous.is_some() {
             let removed: Vec<_> = drafts
@@ -100,14 +101,13 @@ pub(super) fn use_conversation(
     let shell_answers = answers;
     let on_shell_intent = use_callback(move |intent: ShellIntent| match intent {
         ShellIntent::NewChat => {
-            placement_notice.set(false);
             ui.write().selected_node = None;
             focus_composer();
         }
         ShellIntent::CreateAgent => {
             // C/+ is deferred canvas placement, NOT the New chat orchestration.
             // Preserve selection/draft and truthfully expose the absent root seam.
-            placement_notice.set(true);
+            toasts.write().push(ToastKind::Info, PLACEMENT_NOTICE);
         }
         ShellIntent::SelectAgent(id) => {
             if graph.peek().nodes.contains_key(&id) {
@@ -503,12 +503,6 @@ pub(super) fn use_conversation(
         files: files.content,
         history: rsx! { Conversation { display: conversation, older_asks, fill_parent: true, can_fork: !readonly, can_clear_queue: !readonly, on_intent: on_conversation, copy_feedback, on_copy } },
         composer: rsx! {
-            {files.feedback}
-            {controls.feedback}
-            if placement_notice() {
-                p { role: "status", "Canvas agent placement is not available in this opt-in shell yet. No agent was created. Use the legacy canvas to place an agent; New chat is separate." }
-                ActionButton { label: "Dismiss placement notice", onclick: move |_| placement_notice.set(false) }
-            }
             if let Some(error) = error { p { class: "cv-muted", role: "alert", "{error}" } }
             if removing { p { role: "status", "Removing queued message…" } }
             if let Some(error) = inbox_error {

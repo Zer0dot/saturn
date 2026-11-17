@@ -1,5 +1,6 @@
 use super::super::lifecycle::Target;
 use super::*;
+use crate::models::ToastKind;
 use crate::net::api;
 use dioxus::prelude::*;
 
@@ -92,19 +93,23 @@ impl Context {
                 if success {
                     state.integration_confirmation = None;
                     state.integration_error = None;
-                    state.settings.notice = Some(
-                        if result.as_deref() == Ok("deleted") {
-                            "Integration definition deleted."
-                        } else {
-                            "Attachment removed. Other agents keep the definition."
-                        }
-                        .into(),
-                    );
                 } else {
                     state.integration_error = Some("Operation or canonical refresh failed. No success assumed. Cancel, refresh and verify before retrying.".into());
                 }
             }
             if success {
+                // Announced on the shared expiring stack (#512), never as a
+                // persistent Settings status line.
+                if let Ok(mut toasts) = self.toasts.try_write() {
+                    toasts.push(
+                        ToastKind::Success,
+                        if result.as_deref() == Ok("deleted") {
+                            "Integration definition deleted."
+                        } else {
+                            "Attachment removed. Other agents keep the definition."
+                        },
+                    );
+                }
                 self.load_integration_inventory();
                 let ids = self.state.peek().agents.keys().cloned().collect::<Vec<_>>();
                 for id in ids {

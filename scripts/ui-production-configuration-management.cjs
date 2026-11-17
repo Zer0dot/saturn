@@ -9,7 +9,11 @@ const {withResponse, withResponses, withEvent} = require('./ui-observe-response.
 module.exports.runManagementConfiguration = async ({page, api, check, until, settings, open, category, close, output}) => {
   const precreate = () => page.locator('#production-precreate-dialog');
   const management = () => settings().locator('#settings-agent-management');
-  const results = () => page.locator('.production-management-feedback');
+  // #512: management results are expiring notices in the shared stack; the old
+  // dismiss-only status panel must never reappear.
+  const results = () => page.locator('[data-toast-host] [data-toast-id]');
+  const resultText = async () => (await results().allInnerTexts()).join('\n');
+  const legacyPanel = () => page.locator('.production-management-feedback');
   const created = [];
   const avatarHit = async (avatar, buttonName='SAVE') => avatar.getByRole('button',{name:buttonName,exact:true}).evaluate(button=>{
     const rect=button.getBoundingClientRect();
@@ -27,9 +31,10 @@ module.exports.runManagementConfiguration = async ({page, api, check, until, set
   };
   const row = id => management().locator(`[data-management-agent="${id}"]`);
   const closeResults = async () => {
-    const dismiss=results().getByRole('button',{name:'Dismiss management status',exact:true});
-    await until(()=>dismiss.isEnabled(),Boolean,'management settled');
-    await dismiss.click();await results().waitFor({state:'detached'});
+    for(const notice of await results().all())
+      await notice.getByRole('button',{name:'Dismiss notification',exact:true}).click({timeout:4000}).catch(()=>{});
+    await until(()=>results().count(),count=>count===0,'notifications dismissed or expired');
+    assert.equal(await legacyPanel().count(),0,'no permanent management status panel');
   };
   const manage = async () => {
     await open(); await category('Manage agents');
@@ -277,12 +282,12 @@ module.exports.runManagementConfiguration = async ({page, api, check, until, set
       await notice.waitFor({state:'visible'});
       const message=await notice.locator('span.flex-1').textContent();
       assert.deepEqual(message.split('\n').sort(),[...outcomes].sort(),'the aggregate standard toast contains every exact UUID and workspace outcome once');
-      const dismiss=notice.getByRole('button',{name:'×',exact:true});
+      const dismiss=notice.getByRole('button',{name:'Dismiss notification',exact:true});
       assert.equal(await dismiss.count(),1,'the aggregate outcome has one shared dismiss control');
       await dismiss.click();
       await notice.waitFor({state:'detached'});
       assert(await settings().isVisible(),'dismissing the aggregate notice leaves Settings open');
-      assert.equal(await results().count(),0,'completed termination leaves no permanent management status');
+      assert.equal(await legacyPanel().count(),0,'completed termination leaves no permanent management status');
       for(let i=0;i<originals.length;i++)assert.deepEqual(await historyRows(originals[i]),histories[i],'termination retains canonical history');
       await management().getByRole('button',{name:'Refresh agents',exact:true}).click();
       for(const id of originals)await until(()=>row(id).innerText(),text=>text.includes('Terminated'),'terminated management row');
@@ -291,7 +296,7 @@ module.exports.runManagementConfiguration = async ({page, api, check, until, set
       const revived=originals.slice(0,2);
       for(const id of revived)await row(id).getByRole('checkbox').check();
       await confirmAction('Restore selected',revived.map(id=>`/api/v1/agents/${id}/restore`));
-      await until(()=>results().innerText(),text=>revived.every(id=>text.includes(`${id}: Restored with an empty workspace`)),'each restored identity reports an empty workspace');
+      await until(resultText,text=>revived.every(id=>text.includes(`${id}: Restored with an empty workspace`)),'each restored identity reports an empty workspace');
       const restored=await Promise.all(revived.map(id=>api('GET',`agents/${id}`)));
       assert(restored.every(agent=>agent.status==='idle'),'both retained identities restore despite the reused title');
       assert.equal(restored[0].title,'UI configured agent (1)');
@@ -314,8 +319,8 @@ module.exports.runManagementConfiguration = async ({page, api, check, until, set
           : `Cleared ${counters.messages_deleted_total} queued messages from ${counters.agents_cleared} agents; ${counters.outbound_callbacks_failed} outbound, ${counters.awaiting_user_callbacks_failed} user and ${counters.inbound_callbacks_failed} inbound callbacks failed; ${counters.auto_terminated_forks} forks auto-terminated`;
         for(const value of Object.values(counters).filter(value=>typeof value==='number'))assert(Number.isInteger(value)&&value>=0);
         assert(!expected.includes('undefined'),'all displayed counters come from the actual response');
-        await until(()=>results().innerText(),text=>text.includes(expected),'inline feedback renders the actual response counters');
-        assert.equal(await page.locator('dialog.production-management-feedback').count(),0,'management feedback is non-modal');
+        await until(resultText,text=>text.includes(expected),'the expiring notice renders the actual response counters');
+        assert.equal(await legacyPanel().count(),0,'no permanent management status panel');
         await closeResults();
       }
     });

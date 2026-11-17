@@ -72,7 +72,6 @@
 .saturn-ui.settings-lane .production-preferences > label { display: block; margin: 16px 0 8px; }
 .saturn-ui.settings-lane .production-preferences input[type="range"] { width: 100%; accent-color: var(--ui-accent); }
 
-.production-management-results { max-height: 12rem; overflow: auto; padding: .5rem; background: var(--ui-panel); }
 
 .saturn-ui.ui-dialog.production-avatar-dialog { width: fit-content; max-width: calc(100vw - 24px); }
 .production-avatar-dialog > [id^="avatar-editor-"] { max-height: calc(100dvh - 120px); overflow: auto; }

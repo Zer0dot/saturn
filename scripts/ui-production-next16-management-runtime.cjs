@@ -255,25 +255,8 @@ async function runNext16Management(input = {}) {
           .catch(error => record(`restore host agent: ${error.message}`));
       }
     }
-    // A management batch leaves a pointer-interactive status region. Once Settings
-    // closes it renders as the fixed bottom-right overlay that intercepted the apply
-    // control in CI, so clear it here through the product control —
-    // bounded, and recorded if it will not settle, rather than skipped silently and
-    // blamed on whichever case runs next.
-    {
-      const status = managementStatus(page);
-      if (await status.count()) {
-        const dismiss = status.getByRole('button', {name: 'Dismiss management status', exact: true}).first();
-        if (!await dismiss.isEnabled({timeout: 4000}).catch(() => false)) {
-          record('management status region is not settled; it cannot be dismissed in teardown');
-        } else {
-          await dismiss.click({timeout: 4000})
-            .catch(error => record(`dismiss management status: ${error.message}`));
-          await status.first().waitFor({state: 'detached', timeout: 4000})
-            .catch(error => record(`dismiss management status: ${error.message}`));
-        }
-      }
-    }
+    // #512: management results expire in the shared stack; a lingering panel is a regression.
+    if (await managementStatus(page).count()) record('a permanent management status panel remains in teardown');
     if (await settingsDialog(page).count()) record('settings dialog still open after teardown');
     if (await drawer(page).getAttribute('data-open') === 'true') record('loadout drawer still open after teardown');
     } finally {
@@ -338,36 +321,14 @@ async function runNext16Management(input = {}) {
     .filter(entry => ['POST', 'PUT', 'PATCH', 'DELETE'].includes(entry.method) && entry.path === path);
 
   // ---- management status overlay -----------------------------------------
-  // Outside the embedded view the status region is pointer-interactive:
-  // assets/ui-shell.css ships `.production-management-feedback[data-inline=false]`
-  // as position:fixed;bottom:1rem;right:1rem;z-index:70. A batch left by an earlier
-  // case therefore covers the bottom-right corner, and an editor whose action list
-  // grows can slide its primary control into that corner. The overlay is cleared
-  // through the product's own Dismiss control: suppressing or hiding it any other
-  // way would mask a genuine regression instead of proving one absent.
+  // #512 removed the dismiss-only `.production-management-feedback` panel (it was
+  // a fixed bottom-right overlay that intercepted clicks). Every
+  // management result is now an expiring notice in the shared top-right stack, so
+  // this guard only proves the old panel never comes back.
   const managementStatus = target => target.locator('.production-management-feedback');
   async function clearManagementStatus(target, label) {
-    const status = managementStatus(target);
-    if (!(await status.count())) return;
-    const dismiss = status.getByRole('button', {name: 'Dismiss management status', exact: true});
-    // Every wait here is bounded per wait: the settlement poll is capped at 4 s and the
-    // probe, click and detached waits each carry `timeout: 4000`. The helper as a whole is
-    // not an end-to-end 4 s guarantee, and the local deadline is used because this poll
-    // must not depend on the injected `until` budget (15-25 s) to hold its own bound.
-    const settleBy = Date.now() + 4000;
-    let settled = false;
-    while (Date.now() < settleBy) {
-      if (await dismiss.first().isEnabled({timeout: 4000}).catch(() => false)) {
-        settled = true;
-        break;
-      }
-      await sleep(100);
-    }
-    assert(settled, `management status is settled before dismissal (${label})`);
-    await dismiss.first().click({timeout: 4000});
-    await status.first().waitFor({state: 'detached', timeout: 4000});
-    assert.equal(await status.count(), 0,
-      `management status is detached after dismissal (${label})`);
+    assert.equal(await managementStatus(target).count(), 0,
+      `no permanent management status panel (${label})`);
   }
   // The control must receive the pointer at its own centre: the failure mode this
   // rules out is an overlay in front of a click that a Locator would silently retry.
@@ -824,7 +785,7 @@ async function runNext16Management(input = {}) {
         assert(contained(probe.rect), `${label}: whole notice is viewport-contained: ${JSON.stringify(probe)}`);
         assert(probe.text.length > 0 && probe.text.every(box => contained(box) && box.hits.every(hit => hit.inside)),
           `${label}: every message line is readable and hit-unobscured: ${JSON.stringify(probe)}`);
-        await assertUnobstructed(message.locator('..').getByRole('button', {name: '×', exact: true}), `${label}: dismiss`);
+        await assertUnobstructed(message.locator('..').getByRole('button', {name: 'Dismiss notification', exact: true}), `${label}: dismiss`);
         return probe.id;
       };
       const lifetime = (start, end, label) => {
@@ -895,7 +856,7 @@ async function runNext16Management(input = {}) {
         await frontmost(notice(manual), 'older success remains beside error', 'settings-lane-dialog');
         assert.equal(await managementStatus(page).count(), 0, 'failed completion leaves no permanent result');
         await shot('425-narrow-success-and-error');
-        await notice(manual).locator('..').getByRole('button', {name: '×', exact: true}).click({timeout: 4000});
+        await notice(manual).locator('..').getByRole('button', {name: 'Dismiss notification', exact: true}).click({timeout: 4000});
         await notice(manual).waitFor({state: 'detached', timeout: 2000});
         evidence.times.manualRemoved = Date.now();
         save();

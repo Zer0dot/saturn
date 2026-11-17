@@ -1,13 +1,17 @@
 use super::{actions::Actions, history::History, projection};
-use crate::models::{FileRef, HistoryEntry};
+use crate::models::{FileRef, HistoryEntry, ToastKind, ToastState};
 use dioxus::prelude::*;
 use saturn_app_client::{surfaces::conversation::*, ui::ActionButton};
 
 pub(super) struct Files {
     pub on_jump: EventHandler<FileRef>,
     pub content: Element,
-    pub feedback: Element,
 }
+
+const SOURCE_AGENT_GONE: &str =
+    "The source agent is no longer available. You can still download the file.";
+const SOURCE_MESSAGE_GONE: &str =
+    "The file's source message is no longer in the available history.";
 
 pub(super) fn use_files(
     actions: Actions,
@@ -16,11 +20,10 @@ pub(super) fn use_files(
     on_navigate: Signal<EventHandler<saturn_app_client::surfaces::shell::ShellIntent>>,
 ) -> Files {
     let mut session = use_signal(|| actions.flow.peek().session.clone());
-    let mut notice = use_signal(|| None::<String>);
+    let mut toasts = use_context::<Signal<ToastState>>();
     let mut jump = use_signal(|| None::<FileRef>);
     let current = actions.flow.read().session.clone();
     if *session.peek() != current {
-        notice.set(None);
         jump.set(None);
         session.set(current);
     }
@@ -31,9 +34,7 @@ pub(super) fn use_files(
             return;
         }
         if !actions.graph.peek().nodes.contains_key(&file.agent_id) {
-            notice.set(Some(
-                "The source agent is no longer available. You can still download the file.".into(),
-            ));
+            toasts.write().push(ToastKind::Info, SOURCE_AGENT_GONE);
             return;
         }
         generation += 1;
@@ -97,19 +98,15 @@ pub(super) fn use_files(
             jump_history.clone().older();
         } else {
             jump.set(None);
-            notice.set(Some(
-                "The file's source message is no longer in the available history.".into(),
-            ));
+            toasts.write().push(ToastKind::Info, SOURCE_MESSAGE_GONE);
         }
     });
     let expected_session = actions.flow.peek().session.clone();
     Files {
         on_jump,
-        feedback: rsx! { if let Some(message) = notice() { p { role:"status", "{message}" } } },
         content: rsx! {
             section { id:"settings-files", class:"settings-section production-files",
                 p { "Files seen in loaded conversations. Load older messages to discover earlier files." }
-                if let Some(message) = notice() { p { role:"status", "{message}" } }
                 if files.is_empty() { p { "No files received yet." } }
                 for file in files {
                     FileRow { key:"{file.agent_id}:{file.filename}", file, actions,
@@ -119,7 +116,7 @@ pub(super) fn use_files(
                             move |file: FileRef| {
                                 if !actions.session_current(&expected_session) { return; }
                                 if !actions.graph.peek().nodes.contains_key(&file.agent_id) {
-                                    notice.set(Some("The source agent is no longer available. You can still download the file.".into()));
+                                    toasts.write().push(ToastKind::Info, SOURCE_AGENT_GONE);
                                     return;
                                 }
                                 on_navigate.peek().call(saturn_app_client::surfaces::shell::ShellIntent::FilesGoToMessage {

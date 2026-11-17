@@ -153,40 +153,7 @@ pub(super) fn ManagementBody(mut controller: Controller) -> Element {
                         }
                     },
                 }
-                ManagementDialogs { controller, embedded: true }
             }
-    }
-}
-
-#[component]
-pub(super) fn ManagementDialogs(
-    mut controller: Controller,
-    #[props(default)] embedded: bool,
-) -> Element {
-    if !embedded
-        && controller.input.read().active
-            == Some(saturn_app_client::surfaces::settings::Category::Agents)
-    {
-        return rsx! {};
-    }
-    let state = controller.state.read();
-    let pending = state.pending.is_some() || state.avatar_pending;
-    let results = state.results.clone();
-    drop(state);
-    rsx! {
-        if !results.is_empty() {
-            // Non-modal feedback: no acknowledgement/result dialog follows a
-            // successful operation, and partial failures remain inspectable.
-            aside {class:"production-management-feedback", "data-inline": embedded.to_string(),aria_label:"Agent management status",
-                if pending {p {role:"status","Operation in progress…"}}
-                div {class:"production-management-results",role:"status",
-                    for (id,result) in results {
-                        match result {Ok(message)=>rsx!{p {"{id}: {message}"}},Err(error)=>rsx!{p {class:"ui-error",role:"alert","{id}: {error}"}}}
-                    }
-                }
-                ActionButton {label:"Dismiss management status",disabled:pending,onclick:move |_|controller.state.write().results.clear()}
-            }
-        }
     }
 }
 

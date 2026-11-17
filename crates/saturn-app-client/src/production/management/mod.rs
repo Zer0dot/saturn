@@ -330,7 +330,7 @@ pub(super) fn use_management(
     });
     ManagementOutput {
         content: rsx! {view::ManagementBody{controller}},
-        overlays: rsx! {view::ManagementDialogs{controller}},
+        overlays: rsx! {},
         on_intent,
         targets,
         read_targets,

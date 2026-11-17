@@ -1,5 +1,7 @@
 use super::{actions, history::History, projection};
-use crate::models::{AgentNode, AskedQuestionStatus, AskedQuestionsState, HistoryEntry};
+use crate::models::{
+    AgentNode, AskedQuestionStatus, AskedQuestionsState, HistoryEntry, ToastKind, ToastState,
+};
 use crate::net::api;
 use dioxus::prelude::*;
 use saturn_app_client::surfaces::conversation::ConversationIntent;
@@ -41,27 +43,11 @@ struct State {
     target: Option<Target>,
     pending: bool,
     error: Option<String>,
-    notice: Option<String>,
-    notice_serial: u64,
 }
 const REWOUND_NOTICE: &str =
     "Conversation rewound. Edit the composer and send when ready; nothing was rerun.";
-const REWOUND_NOTICE_MS: u32 = 5_000;
+const QUEUE_CLEARED_NOTICE: &str = "Queue cleared. Already processing messages are unchanged.";
 impl State {
-    /// Shows `text`; transient notices return the serial to pass to `expire_notice`.
-    fn notify(&mut self, text: &str, transient: bool) -> Option<u64> {
-        self.notice_serial = self.notice_serial.wrapping_add(1);
-        self.notice = Some(text.to_owned());
-        transient.then_some(self.notice_serial)
-    }
-
-    /// Clears the notice only if no newer notice replaced it.
-    fn expire_notice(&mut self, serial: u64) {
-        if self.notice_serial == serial {
-            self.notice = None;
-        }
-    }
-
     fn release(&mut self, target: &Target, error: Option<&str>) {
         if self.revision == target.revision && self.target.as_ref() == Some(target) {
             self.pending = false;
@@ -77,14 +63,12 @@ impl State {
             self.target = None;
             self.pending = false;
             self.error = None;
-            self.notice = None;
         }
     }
 }
 
 pub(super) struct Controls {
     pub overlays: Element,
-    pub feedback: Element,
     pub on_intent: EventHandler<ConversationIntent>,
 }
 
@@ -175,6 +159,7 @@ fn continuation_fork(asked: &AskedQuestionsState, agent: &str, callback: &str) -
 pub(super) fn use_controls(history: History) -> Controls {
     let asked = use_context::<Signal<AskedQuestionsState>>();
     let mut state = use_signal(State::default);
+    let mut toasts = use_context::<Signal<ToastState>>();
     let session = history.actions.flow.read().session.clone();
     let selected = history.actions.ui.read().selected_node.clone();
     if state.peek().owner.as_ref() != Some(&(session.clone(), selected.clone())) {
@@ -245,7 +230,6 @@ pub(super) fn use_controls(history: History) -> Controls {
         let mut state = state.write();
         state.target = Some(target);
         state.error = None;
-        state.notice = None;
     });
     let request_history = history.clone();
     let execute = use_callback(move |_| {
@@ -314,7 +298,6 @@ pub(super) fn use_controls(history: History) -> Controls {
                     });
                 }
                 Ok(response) => {
-                    let mut expiry = None;
                     match target.action {
                         Action::Edit { text, .. } => {
                             let removed = history.actions.drafts.write().clear_chat(&target.agent);
@@ -330,7 +313,7 @@ pub(super) fn use_controls(history: History) -> Controls {
                                 .write()
                                 .set_chat_text(&target.agent, text);
                             history.actions.flow.write().waiting.remove(&target.agent);
-                            expiry = state.write().notify(REWOUND_NOTICE, true);
+                            toasts.write().push(ToastKind::Info, REWOUND_NOTICE);
                             super::focus_composer();
                         }
                         action @ (Action::Fork { .. } | Action::Continue { .. }) => {
@@ -366,19 +349,12 @@ pub(super) fn use_controls(history: History) -> Controls {
                             unreachable!("queued deletion uses its scoped remover")
                         }
                         Action::ClearQueue => {
-                            state.write().notify(
-                                "Queue cleared. Already processing messages are unchanged.",
-                                false,
-                            );
+                            toasts
+                                .write()
+                                .push(ToastKind::Success, QUEUE_CLEARED_NOTICE);
                         }
                     }
                     state.write().target = None;
-                    if let Some(serial) = expiry {
-                        gloo_timers::future::TimeoutFuture::new(REWOUND_NOTICE_MS).await;
-                        if let Ok(mut state) = state.try_write() {
-                            state.expire_notice(serial);
-                        }
-                    }
                 }
             }
         });
@@ -386,10 +362,8 @@ pub(super) fn use_controls(history: History) -> Controls {
     let target = state.read().target.clone();
     let pending = state.read().pending;
     let error = state.read().error.clone();
-    let notice = state.read().notice.clone();
     Controls {
         on_intent,
-        feedback: rsx! { if let Some(notice) = notice { p { role: "status", "{notice}" } } },
         overlays: rsx! {
             if let Some(target) = target {
                 DialogFrame { id: "production-history-action", title: match &target.action {
@@ -568,16 +542,20 @@ mod tests {
     }
 
     #[test]
-    fn rewound_notice_expires_without_clearing_newer_or_persistent_notices() {
-        let mut state = State::default();
-        let serial = state.notify(REWOUND_NOTICE, true).unwrap();
-        state.expire_notice(serial);
-        assert!(state.notice.is_none());
-
-        let stale = state.notify(REWOUND_NOTICE, true).unwrap();
-        assert!(state.notify("Queue cleared.", false).is_none());
-        state.expire_notice(stale);
-        assert_eq!(state.notice.as_deref(), Some("Queue cleared."));
+    fn rewound_notice_expires_without_clearing_newer_or_other_notices() {
+        // Controls notices use the shared expiring stack: deadlines are per id,
+        // so a stale copy's expiry cannot clear its replacement or other notices.
+        let mut toasts = ToastState::default();
+        let stale = toasts.push_with_id(ToastKind::Info, REWOUND_NOTICE);
+        let cleared = toasts.push_with_id(ToastKind::Success, QUEUE_CLEARED_NOTICE);
+        let newer = toasts.push_with_id(ToastKind::Info, REWOUND_NOTICE);
+        assert!(
+            !toasts.begin_exit(stale),
+            "the repeat replaced the stale copy"
+        );
+        toasts.remove(stale);
+        let ids: Vec<u64> = toasts.toasts.iter().map(|toast| toast.id).collect();
+        assert_eq!(ids, [cleared, newer]);
     }
 
     #[test]

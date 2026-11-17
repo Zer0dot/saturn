@@ -127,11 +127,9 @@ impl Controller {
                 for id in &affected {
                     state.selected.remove(id);
                 }
-                if plan.action == Action::Terminate {
-                    std::mem::take(&mut state.results)
-                } else {
-                    Vec::new()
-                }
+                // Every completed operation reports through the shared expiring
+                // notification stack; nothing remains as a permanent panel.
+                std::mem::take(&mut state.results)
             };
             if !results.is_empty() {
                 let kind = if results.iter().any(|(_, result)| result.is_err()) {

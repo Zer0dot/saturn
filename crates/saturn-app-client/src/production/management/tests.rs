@@ -13,8 +13,19 @@ use std::{
 // checks, task ownership and completion code inside a real Dioxus VirtualDom.
 pub(super) mod request_api {
     pub use crate::net::api::{
-        clear_all, restore_agent, restore_error_message, retry_agent, stop_all, TerminatedAgent,
+        clear_all, restore_agent, restore_error_message, retry_agent, StopAllResponse,
+        TerminatedAgent,
     };
+
+    pub async fn stop_all() -> Result<StopAllResponse, String> {
+        let request = super::held();
+        request.calls.borrow_mut().push("stop-all".into());
+        super::HeldResponse(request).await;
+        Ok(StopAllResponse {
+            stopped: 2,
+            obligations_failed_total: 1,
+        })
+    }
 
     pub async fn terminate_agent(id: &str) -> Result<(), String> {
         let request = super::held();
@@ -45,6 +56,7 @@ struct HeldRequest {
     polled: Cell<bool>,
     dropped: Cell<bool>,
     hold_reads: Cell<bool>,
+    stop_all: Cell<bool>,
     failure: RefCell<Option<String>>,
     calls: RefCell<Vec<String>>,
     waker: RefCell<Option<Waker>>,
@@ -155,6 +167,8 @@ fn LifetimeBody(controller: Controller) -> Element {
     let start = EventHandler::new(move |_| {
         controller.request_confirmed(if held().hold_reads.get() {
             ManagementIntent::Open
+        } else if held().stop_all.get() {
+            ManagementIntent::StopAll
         } else {
             ManagementIntent::Terminate(vec!["a".into()])
         })
@@ -165,6 +179,9 @@ fn LifetimeBody(controller: Controller) -> Element {
 fn start_held_operation(hold_reads: bool) -> VirtualDom {
     let request = Rc::new(HeldRequest::default());
     request.hold_reads.set(hold_reads);
+    start_held_request(request)
+}
+fn start_held_request(request: Rc<HeldRequest>) -> VirtualDom {
     HELD.with(|held| *held.borrow_mut() = request);
     let mut dom = VirtualDom::new(lifetime_root);
     dom.rebuild_in_place();
@@ -249,6 +266,28 @@ fn failed_termination_is_an_error_notice_not_a_permanent_management_result() {
     assert_eq!(
         &*host.notices.peek(),
         &[(ToastKind::Error, "a: Terminate failed: unavailable".into())]
+    );
+}
+
+#[test]
+fn canvas_wide_results_are_expiring_notices_not_a_permanent_management_panel() {
+    let request = Rc::new(HeldRequest::default());
+    request.stop_all.set(true);
+    let mut dom = start_held_request(request);
+    assert_eq!(&*held().calls.borrow(), &["stop-all"]);
+    release_response(&mut dom);
+    let host = lifetime_host();
+    assert!(host.controller.state.peek().pending.is_none());
+    assert!(
+        host.controller.state.peek().results.is_empty(),
+        "non-terminate operations must not leave a dismiss-only status panel"
+    );
+    assert_eq!(
+        &*host.notices.peek(),
+        &[(
+            ToastKind::Success,
+            "Canvas stop: Stopped 2 agents; 1 pending callbacks failed".into()
+        )]
     );
 }
 

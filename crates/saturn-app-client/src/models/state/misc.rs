@@ -592,7 +592,6 @@ pub struct Toast {
     pub id: u64,
     pub kind: ToastKind,
     pub message: String,
-    pub created_at: f64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -603,15 +602,34 @@ pub struct ToastState {
     dialog_hosts: Vec<String>,
 }
 
+/// The one notification path: every notice is pushed here, rendered by the
+/// shared top-right stack, and expires on its own per-id deadline.
 impl ToastState {
     pub fn push(&mut self, kind: ToastKind, message: impl Into<String>) {
+        self.push_with_id(kind, message);
+    }
+
+    /// Adds a notice and returns its id. An identical visible notice is
+    /// replaced (fresh id, fresh deadline) rather than stacked; the replaced
+    /// id's pending deadlines then find nothing to act on.
+    pub fn push_with_id(&mut self, kind: ToastKind, message: impl Into<String>) -> u64 {
+        let message = message.into();
+        let duplicates: Vec<u64> = self
+            .toasts
+            .iter()
+            .filter(|toast| toast.kind == kind && toast.message == message)
+            .map(|toast| toast.id)
+            .collect();
+        for id in duplicates {
+            self.remove(id);
+        }
         self.next_id += 1;
         self.toasts.push(Toast {
             id: self.next_id,
             kind,
-            message: message.into(),
-            created_at: js_sys::Date::now(),
+            message,
         });
+        self.next_id
     }
 
     pub fn remove(&mut self, id: u64) {
@@ -662,13 +680,12 @@ mod toast_state_tests {
     }
 
     #[test]
-    fn closing_the_top_host_falls_back_without_changing_notice_identity_or_age() {
+    fn closing_the_top_host_falls_back_without_changing_notice_identity() {
         let mut state = ToastState::default();
         state.toasts.push(Toast {
             id: 1,
             kind: ToastKind::Success,
             message: "retained".into(),
-            created_at: 123.0,
         });
         let original = state.toasts.clone();
         state.open_dialog_host("settings".into());
@@ -688,7 +705,6 @@ mod toast_state_tests {
                 id,
                 kind: ToastKind::Info,
                 message: id.to_string(),
-                created_at: id as f64,
             });
         }
         assert!(state.begin_exit(1));
@@ -711,6 +727,29 @@ mod toast_state_tests {
             !state.begin_exit(1),
             "an expired callback cannot resurrect a removed notice"
         );
+    }
+
+    #[test]
+    fn repeated_notice_replaces_its_copy_and_stale_deadlines_cannot_touch_it() {
+        let mut state = ToastState::default();
+        let first = state.push_with_id(ToastKind::Info, "Queue cleared.");
+        let other = state.push_with_id(ToastKind::Error, "Queue cleared.");
+        assert!(state.begin_exit(first));
+        let second = state.push_with_id(ToastKind::Info, "Queue cleared.");
+        assert_ne!(first, second);
+        assert_eq!(
+            state
+                .toasts
+                .iter()
+                .map(|toast| toast.id)
+                .collect::<Vec<_>>(),
+            [other, second],
+            "only the identical kind+message is replaced"
+        );
+        assert!(!state.is_exiting(second), "the replacement starts fresh");
+        assert!(!state.begin_exit(first), "the old deadline is inert");
+        state.remove(first);
+        assert_eq!(state.toasts.len(), 2);
     }
 }
 
