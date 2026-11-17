@@ -298,6 +298,98 @@ mod tests {
         message_to_text(message)
     }
 
+    /// Rows retained by one compaction, in source order. The production UI
+    /// renders the projected tail from a checked-in copy of this output.
+    fn ui_fixture_tail() -> Vec<ChatMessage> {
+        let tool_call = |id: &str, name: &str, args: Value| {
+            ContentPart::ToolCall(ToolCall {
+                call_id: id.into(),
+                fn_name: name.into(),
+                fn_arguments: args,
+                thought_signatures: None,
+            })
+        };
+        let tool_row = |parts: Vec<ContentPart>| ChatMessage {
+            role: ChatRole::Tool,
+            content: MessageContent::from_parts(parts),
+            options: None,
+        };
+        let history = vec![
+            ChatMessage::assistant(MessageContent::from_parts(vec![
+                ContentPart::Text("Reading the build log first.".into()),
+                tool_call("c0", "bash", json!({"command":"tail -400 build.log"})),
+                tool_call(
+                    "c1",
+                    "read_file",
+                    json!({"path":"src/main.rs", "offset": 1, "limit": 400}),
+                ),
+            ])),
+            tool_row(vec![
+                ContentPart::ToolResponse(ToolResponse::new(
+                    "c0",
+                    r#"{"exit_code":0,"stdout":"Finished release build"}"#,
+                )),
+                ContentPart::ToolResponse(ToolResponse::new(
+                    "c1",
+                    r#"{"file_hash":"abc123","content":"fn main() {}"}"#,
+                )),
+            ]),
+            ChatMessage::assistant(MessageContent::from_parts(vec![
+                ContentPart::Text("Build is green; running the flaky test.".into()),
+                tool_call("c2", "bash", json!({"command":"cargo test flaky"})),
+            ])),
+            response("c2", r#"{"error":"exit status 101","exit_code":101}"#),
+            call(
+                "c3",
+                json!({"path":"notes.md", "content":"flaky test tracked"}),
+            ),
+            tool_row(vec![
+                ContentPart::ToolResponse(ToolResponse::new("gone", r#"{"status":"done"}"#)),
+                ContentPart::Text("raw tool output".into()),
+                ContentPart::from_binary_base64("image/png", "AAAA", Some("chart.png".into())),
+                ContentPart::from_custom(json!({"content":"raw custom output"}), None),
+            ]),
+            // Providers can leave arguments double-encoded or absent.
+            ChatMessage::assistant(MessageContent::from_parts(vec![tool_call(
+                "c4",
+                "bash",
+                Value::String(r#"{"command":"ls"}"#.into()),
+            )])),
+            response("c4", r#"{"exit_code":0}"#),
+            ChatMessage::assistant(MessageContent::from_parts(vec![
+                ContentPart::Text("Checking watchers.".into()),
+                tool_call("c5", "list_watchers", Value::Null),
+            ])),
+            response("c5", r#"{"status":"ok"}"#),
+            ChatMessage::assistant("Done; the flaky test is tracked in notes.md."),
+        ];
+        let mut tail = compact_tools(&history);
+        tail[0] = boundary_excerpt(&tail[0], 45).expect("boundary excerpt");
+        tail
+    }
+
+    #[test]
+    fn projected_tail_matches_the_production_ui_fixture() {
+        // The client parses these records back into tool activity; a format
+        // change here must update the fixture and that parser together.
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../crates/saturn-app-client/src/production/conversation/fixtures/compacted_history.json"
+        ))
+        .unwrap();
+        let rows = fixture["rows"].as_array().unwrap();
+        assert_eq!(rows[0]["origin"], "compaction");
+        let tail = ui_fixture_tail();
+        assert_eq!(rows.len(), tail.len() + 1);
+        for (row, message) in rows[1..].iter().zip(&tail) {
+            let actual = serde_json::to_value(message).unwrap();
+            assert_eq!(
+                (&row["role"], &row["content"]),
+                (&actual["role"], &actual["content"]),
+                "regenerate the fixture row from {actual}"
+            );
+        }
+    }
+
     #[test]
     fn reported_marker_shape_retains_sixty_k_of_projected_history() {
         let mut history = vec![

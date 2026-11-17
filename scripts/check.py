@@ -56,6 +56,9 @@ def workspace_graph(root=ROOT):
     return members, dependencies
 
 
+RUNTIME_PINNED_FIXTURE = 'crates/saturn-app-client/src/production/conversation/fixtures/compacted_history.json'
+
+
 def affected(paths, root=ROOT):
     members, dependencies = workspace_graph(root)
     selected = set()
@@ -83,6 +86,9 @@ def affected(paths, root=ROOT):
                 selected.update(owning)
                 if path == 'crates/saturn-selfhost/src/tailnet.rs':
                     runtime = macos = isolation = True
+                if path == RUNTIME_PINNED_FIXTURE:
+                    # The runtime's compaction tests pin this client fixture.
+                    runtime = True
                 if 'saturn-supervisor' in owning:
                     # Proven only against real runtimes in the packaged boundary.
                     runtime = isolation = True

@@ -3,6 +3,7 @@ mod actions;
 mod answers;
 mod asks;
 mod clipboard;
+mod compacted;
 mod controls;
 mod detail;
 mod dispatch;

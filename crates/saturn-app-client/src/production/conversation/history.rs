@@ -913,7 +913,7 @@ fn display(
 }
 
 #[cfg(test)]
-fn entries_with_stream(
+pub(super) fn entries_with_stream(
     rows: &[crate::models::HistoryEntry],
     asks: Vec<Timed<TranscriptEntry>>,
     agent: &str,

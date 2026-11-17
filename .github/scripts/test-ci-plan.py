@@ -45,6 +45,12 @@ class Selection(unittest.TestCase):
         self.assertEqual(plan['packages'], ['saturn-app-client'])
         self.assertTrue(plan['runtime'] and plan['harness'])
 
+    def test_runtime_pinned_client_fixture_runs_the_runtime_pin(self):
+        plan = checks.affected([checks.RUNTIME_PINNED_FIXTURE])
+        self.assertIn('saturn-app-client', plan['packages'])
+        self.assertTrue(plan['runtime'])
+        self.assertTrue((ROOT / checks.RUNTIME_PINNED_FIXTURE).is_file())
+
     def test_harness_is_a_separate_cargo_root(self):
         plan = checks.affected(['harness/src/lib.rs'])
         self.assertTrue(plan['harness'])

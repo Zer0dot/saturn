@@ -383,10 +383,11 @@ pub(super) fn history_entries_named(
                     },
                 );
             }
+            let body = super::compacted::without_boundary_marker(&body);
             if !body.is_empty() {
                 output.push(TranscriptEntry::Assistant {
                     id: id.clone(),
-                    text: body,
+                    text: body.to_owned(),
                     streaming: false,
                     attachments: parse_file_refs(entry, agent)
                         .iter()
@@ -397,6 +398,8 @@ pub(super) fn history_entries_named(
             tool_events(&mut output, &entry.content, &id, names);
         } else if role == "tool" {
             tool_events(&mut output, &entry.content, &id, names);
+        } else if let Some(items) = super::compacted::items(entry) {
+            compacted_events(&mut output, entry, agent, &id, items);
         } else if !body.is_empty() {
             let sender = from.unwrap_or("Agent");
             activity(&mut output, agent_event(&id, sender, &body));
@@ -404,6 +407,68 @@ pub(super) fn history_entries_named(
     }
     let _ = name;
     output
+}
+
+/// Compaction-projected tool rows, shown like the tool rows they replaced.
+fn compacted_events(
+    output: &mut Vec<TranscriptEntry>,
+    entry: &HistoryEntry,
+    agent: &str,
+    row: &str,
+    items: Vec<super::compacted::Item>,
+) {
+    use super::compacted::Item;
+    for (index, item) in items.into_iter().enumerate() {
+        let (key, name, status, payload) = match item {
+            Item::Prose(text) => {
+                let prose = HistoryEntry {
+                    content: Value::String(text.clone()),
+                    ..entry.clone()
+                };
+                output.push(TranscriptEntry::Assistant {
+                    id: format!("{row}-text-{index}"),
+                    text,
+                    streaming: false,
+                    attachments: parse_file_refs(&prose, agent)
+                        .iter()
+                        .map(|file| uploaded_attachment(&file.filename, &file.mime_type))
+                        .collect(),
+                });
+                continue;
+            }
+            Item::Call {
+                key,
+                name,
+                arguments,
+            } => (Some(key), name, "Called", Value::String(arguments)),
+            Item::Result {
+                key,
+                name,
+                metadata,
+            } => {
+                let payload = Value::String(metadata);
+                let status = if super::detail::failed(&payload) {
+                    "Failed"
+                } else {
+                    "Completed"
+                };
+                (key, name, status, payload)
+            }
+        };
+        activity(
+            output,
+            ActivityEvent {
+                tool_call_id: key,
+                id: format!("{row}-tool-{index}"),
+                arrival_label: format!("{status} {name}"),
+                detail: ActivityDetail::Tool {
+                    name,
+                    status: status.to_owned(),
+                    detail: super::detail::display(&payload),
+                },
+            },
+        );
+    }
 }
 
 fn activity(output: &mut Vec<TranscriptEntry>, event: ActivityEvent) {
