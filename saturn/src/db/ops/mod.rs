@@ -10,6 +10,7 @@
 mod agents;
 mod ask_exchanges;
 mod callbacks;
+mod canvases;
 mod codex_auth;
 mod credentials;
 mod custom_providers;
@@ -38,6 +39,7 @@ mod workstreams;
 pub use agents::*;
 pub use ask_exchanges::*;
 pub use callbacks::*;
+pub use canvases::*;
 pub use codex_auth::*;
 pub use credentials::*;
 pub use custom_providers::*;

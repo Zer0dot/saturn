@@ -1562,6 +1562,7 @@ mod tests {
             post_auth_redirect: Some("http://localhost/".into()),
             github_base: "https://github.com".into(),
             api_base: "https://api.github.com".into(),
+            ..Default::default()
         }
     }
 
@@ -1574,6 +1575,7 @@ mod tests {
             post_auth_redirect: None,
             github_base: "https://github.com".into(),
             api_base: "https://api.github.com".into(),
+            ..Default::default()
         }
     }
 

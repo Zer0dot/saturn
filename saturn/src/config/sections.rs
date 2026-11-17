@@ -481,6 +481,9 @@ pub struct GithubConfig {
     /// Base URL for REST API endpoints. Defaults to GitHub; overridable for tests.
     #[serde(default = "default_github_api_base")]
     pub api_base: String,
+    /// `Config::load` copies `[paths] canvas_id` here.
+    #[serde(skip, default = "default_canvas_id")]
+    pub canvas_id: String,
 }
 
 impl std::fmt::Debug for GithubConfig {
@@ -1294,6 +1297,7 @@ impl Default for GithubConfig {
             post_auth_redirect: None,
             github_base: default_github_base(),
             api_base: default_github_api_base(),
+            canvas_id: default_canvas_id(),
         }
     }
 }

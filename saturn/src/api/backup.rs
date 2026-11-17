@@ -34,7 +34,14 @@ pub fn routes(import_max_bytes: usize) -> Router<AppState> {
 async fn export_canvas(State(state): State<AppState>) -> Response {
     let db_path = state.config.database.path.clone();
     let viz_path = state.config.database.viz_path.clone();
-    let bytes = match backup::export_bundle(&state.pool, &db_path, viz_path.as_deref()).await {
+    let bytes = match backup::export_bundle(
+        &state.pool,
+        &db_path,
+        viz_path.as_deref(),
+        &state.config.paths.canvas_id,
+    )
+    .await
+    {
         Ok(b) => b,
         Err(e) => {
             tracing::error!(error = %e, "canvas export failed");

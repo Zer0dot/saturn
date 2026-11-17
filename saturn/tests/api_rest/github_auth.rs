@@ -43,6 +43,7 @@ X008IIZD51/mmlfr6+6FKQeB\n\
 
 pub(crate) fn github_config_for_mock(mock_uri: &str) -> GithubConfig {
     GithubConfig {
+        canvas_id: "default".into(),
         app_id: Some("123456".into()),
         app_slug: Some("saturn-app".into()),
         private_key: Some(TEST_KEY.into()),
@@ -1313,6 +1314,7 @@ fn extract_form_value(html: &str, field: &str) -> Option<String> {
 /// NotProvisioned, so the manifest `/app/new` flow is available.
 fn github_url_only_config(github_base: &str, api_base: &str) -> GithubConfig {
     GithubConfig {
+        canvas_id: "default".into(),
         app_id: None,
         app_slug: None,
         private_key: None,

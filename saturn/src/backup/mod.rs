@@ -40,6 +40,7 @@ pub async fn export_bundle(
     pool: &SqlitePool,
     db_path: &str,
     viz_path: Option<&str>,
+    canvas_id: &str,
 ) -> Result<Vec<u8>, BackupError> {
     let work = TempDir::new_beside(db_path)?;
 
@@ -57,7 +58,7 @@ pub async fn export_bundle(
     } else {
         None
     };
-    scrub_plaintext_secrets(&runtime_snapshot, user_snapshot.as_deref()).await?;
+    scrub_plaintext_secrets(&runtime_snapshot, user_snapshot.as_deref(), canvas_id).await?;
 
     // Opaque snapshot if configured; read-only so we don't mutate viz's
     // journal mode or contend with its writes.
@@ -274,6 +275,7 @@ fn vacuum_into_sql(schema: &str, dest: &Path) -> String {
 async fn scrub_plaintext_secrets(
     snapshot: &Path,
     user_snapshot: Option<&Path>,
+    canvas_id: &str,
 ) -> Result<(), BackupError> {
     use sqlx::{ConnectOptions, Connection};
     let mut conn = SqliteConnectOptions::new()
@@ -367,6 +369,25 @@ async fn scrub_plaintext_secrets(
         )
         .execute(&mut *conn)
         .await?;
+        if user_snapshot.is_some() {
+            // The bundle is one canvas: other canvases' registry rows and
+            // members, pending invites and this host's key fingerprints
+            // have no business leaving with it.
+            sqlx::query("DELETE FROM us.canvas_invites")
+                .execute(&mut *conn)
+                .await?;
+            sqlx::query("DELETE FROM us.key_verifier")
+                .execute(&mut *conn)
+                .await?;
+            sqlx::query("DELETE FROM us.canvas_members WHERE canvas_id != ?")
+                .bind(canvas_id)
+                .execute(&mut *conn)
+                .await?;
+            sqlx::query("DELETE FROM us.canvases WHERE id != ?")
+                .bind(canvas_id)
+                .execute(&mut *conn)
+                .await?;
+        }
         // Dropped and deleted pages would otherwise ride along in each
         // file's freelist.
         if !legacy.is_empty() {
@@ -776,7 +797,7 @@ mod tests {
         let db_str = db.to_str().unwrap();
         let pool = seed_runtime_db(db_str).await;
 
-        let bytes = export_bundle(&pool, db_str, None).await.unwrap();
+        let bytes = export_bundle(&pool, db_str, None, "default").await.unwrap();
         assert!(!bytes.is_empty());
 
         let out = tempfile::TempDir::new().unwrap();
@@ -913,7 +934,9 @@ mod tests {
             .unwrap();
         viz_pool.close().await;
 
-        let bytes = export_bundle(&pool, db_str, Some(viz_str)).await.unwrap();
+        let bytes = export_bundle(&pool, db_str, Some(viz_str), "default")
+            .await
+            .unwrap();
         let out = tempfile::TempDir::new().unwrap();
         let viz_member = unpack_members(&bytes, out.path(), 64 * 1024 * 1024)
             .unwrap()
@@ -935,7 +958,7 @@ mod tests {
         let db = tmp.path().join("saturn.db");
         let db_str = db.to_str().unwrap();
         let pool = seed_runtime_db(db_str).await;
-        let bytes = export_bundle(&pool, db_str, None).await.unwrap();
+        let bytes = export_bundle(&pool, db_str, None, "default").await.unwrap();
         pool.close().await;
 
         let dest_dir = tempfile::TempDir::new().unwrap();
@@ -999,7 +1022,9 @@ mod tests {
         .unwrap();
         assert_eq!(kept, 1, "adoption keeps the canvas copy on disk");
 
-        let bytes = export_bundle(&pool, &db_str, None).await.unwrap();
+        let bytes = export_bundle(&pool, &db_str, None, "default")
+            .await
+            .unwrap();
         pool.close().await;
 
         let out = tempfile::TempDir::new().unwrap();
@@ -1221,7 +1246,7 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let bytes = export_bundle(&pool, db_str, None).await.unwrap();
+        let bytes = export_bundle(&pool, db_str, None, "default").await.unwrap();
         pool.close().await;
 
         let dest = tempfile::TempDir::new().unwrap();
@@ -1345,7 +1370,9 @@ mod tests {
             .unwrap();
         viz_pool.close().await;
 
-        let bytes = export_bundle(&pool, db_str, Some(viz_str)).await.unwrap();
+        let bytes = export_bundle(&pool, db_str, Some(viz_str), "default")
+            .await
+            .unwrap();
         pool.close().await;
 
         let dest = tempfile::TempDir::new().unwrap();
@@ -1582,5 +1609,75 @@ mod tests {
         assert_eq!(std::fs::read(runtime).unwrap(), b"live runtime");
         assert!(!apply_staged(viz.to_str().unwrap()).unwrap());
         assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 1);
+    }
+
+    /// The bundle is one canvas: invites, the host's key fingerprints and
+    /// other canvases' registry and member rows stay behind.
+    #[tokio::test]
+    async fn export_keeps_only_the_exporting_canvas_in_the_registry() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_str = tmp.path().join("saturn.db").to_str().unwrap().to_string();
+        let store = tmp.path().join("user.db").to_str().unwrap().to_string();
+        let cfg = DatabaseConfig {
+            path: db_str.clone(),
+            ..Default::default()
+        };
+        let pool = crate::db::user_store::open(&cfg, Some(&store), "default")
+            .await
+            .unwrap();
+        let mine = crate::db::create_canvas(&pool, "Mine", "ada")
+            .await
+            .unwrap();
+        let other = crate::db::create_canvas(&pool, "Other", "bob")
+            .await
+            .unwrap();
+        for canvas in [&mine, &other] {
+            sqlx::query(
+                "INSERT INTO us.canvas_invites (token_hash, canvas_id, created_by, created_at, expires_at) \
+                 VALUES (?, ?, 'ada', 0, 1)",
+            )
+            .bind(format!("hash-{}", canvas.id))
+            .bind(&canvas.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let tags = crate::db::user_store::KeyTags::new("credentials-key", "session-secret");
+        crate::db::user_store::verify_keys(&pool, &tags, true)
+            .await
+            .unwrap();
+
+        let bytes = export_bundle(&pool, &db_str, None, &mine.id).await.unwrap();
+
+        let out = tempfile::TempDir::new().unwrap();
+        let Members { user, .. } = unpack_members(&bytes, out.path(), 64 * 1024 * 1024).unwrap();
+        let snap = open_readonly(&user.expect("user.db member")).await.unwrap();
+        for (sql, expected) in [
+            ("SELECT COUNT(*) FROM canvas_invites", 0),
+            ("SELECT COUNT(*) FROM key_verifier", 0),
+            ("SELECT COUNT(*) FROM canvases", 1),
+            ("SELECT COUNT(*) FROM canvas_members", 1),
+        ] {
+            let found: i64 = sqlx::query_scalar(sql).fetch_one(&snap).await.unwrap();
+            assert_eq!(found, expected, "{sql}");
+        }
+        let kept: (String, String) = sqlx::query_as(
+            "SELECT c.id, m.user_id FROM canvases c JOIN canvas_members m ON m.canvas_id = c.id",
+        )
+        .fetch_one(&snap)
+        .await
+        .unwrap();
+        assert_eq!(kept, (mine.id.clone(), "ada".to_string()));
+        snap.close().await;
+
+        // The live store is untouched by the export.
+        let live: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM us.canvases), (SELECT COUNT(*) FROM us.canvas_invites), \
+             (SELECT COUNT(*) FROM us.key_verifier)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(live, (3, 2, 1));
     }
 }

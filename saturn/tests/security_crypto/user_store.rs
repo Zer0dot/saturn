@@ -152,3 +152,98 @@ async fn skill_name_taken_on_another_canvas_is_a_conflict_and_writes_nothing() {
             .unwrap();
     assert_eq!(owner.as_deref(), Some("a"));
 }
+
+#[tokio::test]
+async fn canvases_are_created_and_listed_through_any_runtime() {
+    let host = host().await;
+    let ada = crate::common::make_test_cookie(&host.a.0, "ada")
+        .await
+        .unwrap();
+    let bob = crate::common::make_test_cookie(&host.b.0, "bob")
+        .await
+        .unwrap();
+    let create = |app: &Router, cookie: &str, name: &str| {
+        app.clone().oneshot(crate::common::json_req(
+            Method::POST,
+            "/api/v1/canvases",
+            cookie,
+            &json!({ "name": name }),
+        ))
+    };
+    let list = |app: Router, cookie: String| async move {
+        let response = app
+            .oneshot(crate::common::get_req("/api/v1/canvases", &cookie))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        crate::common::body_json(response).await
+    };
+
+    let response = create(&host.a.0, &ada, "  Research ").await.unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = crate::common::body_json(response).await;
+    let id = created["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        created,
+        json!({ "id": id, "name": "Research", "path": format!("/c/{id}") })
+    );
+
+    // The other runtime serves the same registry, filtered per caller.
+    let seen = list(host.b.0.clone(), ada.clone()).await;
+    assert_eq!(seen.as_array().unwrap().len(), 2);
+    assert_eq!(seen[0]["id"], "default");
+    assert_eq!(seen[0]["path"], "");
+    assert_eq!(seen[0]["role"], serde_json::Value::Null);
+    assert_eq!(seen[1]["id"], id.as_str());
+    assert_eq!(seen[1]["path"], format!("/c/{id}"));
+    assert_eq!(seen[1]["role"], "owner");
+    assert!(seen[1]["created_at"].is_i64());
+    let seen = list(host.a.0.clone(), bob.clone()).await;
+    assert_eq!(seen.as_array().unwrap().len(), 1);
+    assert_eq!(seen[0]["id"], "default");
+
+    for name in ["", "   ", &"x".repeat(65)] {
+        let response = create(&host.a.0, &ada, name).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // Creating needs a canvas the caller may enter. Bob has the open
+    // default canvas; with that closed he has none, while Ada still owns one.
+    for (access, expected) in [
+        ("members", StatusCode::FORBIDDEN),
+        ("open", StatusCode::CREATED),
+    ] {
+        sqlx::query("UPDATE us.canvases SET access = ? WHERE id = 'default'")
+            .bind(access)
+            .execute(&host.b.1.pool)
+            .await
+            .unwrap();
+        let response = create(&host.b.0, &bob, "Mine").await.unwrap();
+        assert_eq!(response.status(), expected);
+        if expected == StatusCode::FORBIDDEN {
+            assert_eq!(
+                crate::common::body_json(response).await["code"],
+                "not_canvas_member"
+            );
+        }
+    }
+
+    // Fill the host: the next create is refused and registers nothing.
+    let count = || async {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM us.canvases")
+            .fetch_one(&host.a.1.pool)
+            .await
+            .unwrap()
+    };
+    while count().await < saturn::db::MAX_CANVASES {
+        let response = create(&host.a.0, &ada, "Filler").await.unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+    }
+    let response = create(&host.a.0, &ada, "One too many").await.unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        crate::common::body_json(response).await["code"],
+        "canvas_limit"
+    );
+    assert_eq!(count().await, saturn::db::MAX_CANVASES);
+}

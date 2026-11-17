@@ -259,6 +259,7 @@ impl Config {
             }
         };
         loaded.skills.canvas_id = loaded.paths.canvas_id.clone();
+        loaded.github.canvas_id = loaded.paths.canvas_id.clone();
         Ok(loaded)
     }
 }

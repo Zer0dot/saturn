@@ -2870,6 +2870,7 @@ dependencies = [
  "futures-core",
  "genai",
  "hex",
+ "hmac",
  "http-body-util",
  "hyper",
  "hyper-util",

@@ -281,6 +281,8 @@ pub async fn test_app_on_user_store(
         .expect("user store boot");
     db::ensure_system_user(&pool).await.unwrap();
     config.skills.canvas_id = canvas_id.to_string();
+    config.paths.canvas_id = canvas_id.to_string();
+    config.github.canvas_id = canvas_id.to_string();
     let (router, _, _, _, state) = build_app_on(Some(config), Some(pool)).await;
     (router, state)
 }

@@ -173,6 +173,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
+    let key_tags = saturn::db::user_store::KeyTags::new(
+        config.credentials.key.as_deref().unwrap_or_default(),
+        &session_secret,
+    );
+
     // Scrub SATURN_* from /proc/self/environ so a root-escalated agent can't
     // recover secrets from environ. MUST run before any thread spawns —
     // mutates memory shared with libc's `environ` array.
@@ -270,12 +275,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Canvas ladder, then the host-level user store (identity, provider
     // credentials, skills catalog) shared by every canvas runtime.
     let user_store_path = config.user_store_path();
-    let pool = saturn::db::user_store::open(
+    // A store given explicitly is one shared between canvases: refuse to
+    // touch it with secrets other than the ones it was shared under.
+    let store_is_explicit = config
+        .paths
+        .user_store
+        .as_deref()
+        .is_some_and(|p| !p.is_empty());
+    let pool = match saturn::db::user_store::open_with_keys(
         &config.database,
         user_store_path.as_deref(),
         &config.paths.canvas_id,
+        Some((&key_tags, store_is_explicit)),
     )
-    .await?;
+    .await
+    {
+        Ok(pool) => pool,
+        Err(saturn::db::user_store::UserStoreError::KeyMismatch) => {
+            eprintln!(
+                "FATAL: SATURN_CREDENTIALS__KEY/SESSION__SECRET does not match the shared user store"
+            );
+            std::process::exit(1);
+        }
+        Err(e) => return Err(e.into()),
+    };
 
     // Seed sentinel system user: owns BYOK provider-key rows (owner_user_id
     // FK), filtered from GET /users so it's never an assignable participant.

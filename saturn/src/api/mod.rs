@@ -4,6 +4,7 @@ pub mod auth_codex;
 mod auth_github;
 mod backup;
 mod callbacks;
+mod canvases;
 pub(crate) mod custom_providers;
 pub mod demos;
 mod dispatcher;
@@ -293,6 +294,7 @@ pub fn router(state: AppState) -> Router {
         .merge(demos::routes())
         .merge(messages::routes())
         .merge(callbacks::routes())
+        .merge(canvases::routes())
         .merge(history::routes())
         .merge(workstreams::routes())
         .merge(graph::routes())

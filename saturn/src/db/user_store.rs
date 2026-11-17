@@ -22,7 +22,7 @@ pub const SCHEMA: &str = "us";
 
 /// Highest user-store migration this binary applies. A store recording a
 /// higher id was written by a newer binary and refuses to open.
-pub const LATEST_USER_STORE_MIGRATION_ID: i64 = 1;
+pub const LATEST_USER_STORE_MIGRATION_ID: i64 = 2;
 
 /// Prefix of a canvas table kept (renamed) after its rows were adopted.
 pub const LEGACY_PREFIX: &str = "legacy_p2_";
@@ -89,6 +89,84 @@ pub enum UserStoreError {
         expected: i64,
         found: i64,
     },
+    #[error("SATURN_CREDENTIALS__KEY/SESSION__SECRET does not match the shared user store")]
+    KeyMismatch,
+}
+
+/// Fingerprints of the two secrets every runtime on one store must share.
+/// Without this check a canvas started with other secrets would boot and
+/// then fail to decrypt credentials or to accept the other canvases' logins.
+#[derive(Clone)]
+pub struct KeyTags {
+    credentials: String,
+    session: String,
+}
+
+impl KeyTags {
+    pub fn new(credentials_key: &str, session_secret: &str) -> Self {
+        fn tag(key: &str) -> String {
+            use hmac::{Hmac, Mac};
+            let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key.as_bytes())
+                .expect("HMAC accepts a key of any length");
+            mac.update(b"saturn-user-store-key-verifier-v1");
+            hex::encode(mac.finalize().into_bytes())
+        }
+        Self {
+            credentials: tag(credentials_key),
+            session: tag(session_secret),
+        }
+    }
+}
+
+/// Checks this runtime's secrets against the ones the store was first shared
+/// under. The fingerprints are recorded only when the store path was given
+/// explicitly (`record`), which is how a store comes to be shared; an install
+/// that never did so has no row and is never checked.
+pub async fn verify_keys(
+    pool: &SqlitePool,
+    tags: &KeyTags,
+    record: bool,
+) -> Result<(), UserStoreError> {
+    if !is_attached(pool).await? {
+        return Ok(());
+    }
+    let mut conn = pool.acquire().await?;
+    verify_keys_on(&mut conn, "us.key_verifier", tags, record).await
+}
+
+async fn verify_keys_on(
+    conn: &mut SqliteConnection,
+    table: &str,
+    tags: &KeyTags,
+    record: bool,
+) -> Result<(), UserStoreError> {
+    use subtle::ConstantTimeEq;
+    if record {
+        sqlx::query(&format!(
+            "INSERT OR IGNORE INTO {table} (id, credentials_tag, session_tag, created_at) \
+             VALUES (1, ?, ?, ?)"
+        ))
+        .bind(&tags.credentials)
+        .bind(&tags.session)
+        .bind(chrono::Utc::now().timestamp())
+        .execute(&mut *conn)
+        .await?;
+    }
+    let stored: Option<(String, String)> = sqlx::query_as(&format!(
+        "SELECT credentials_tag, session_tag FROM {table} WHERE id = 1"
+    ))
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((credentials, session)) = stored else {
+        return Ok(());
+    };
+    let same = credentials.as_bytes().ct_eq(tags.credentials.as_bytes())
+        & session.as_bytes().ct_eq(tags.session.as_bytes());
+    if bool::from(same) {
+        Ok(())
+    } else {
+        Err(UserStoreError::KeyMismatch)
+    }
 }
 
 /// Schema of a fresh user store. Mirrors the canvas head schema of each
@@ -246,6 +324,47 @@ CREATE TABLE store_generation (
 INSERT INTO store_generation (id, gen) VALUES (1, 0);
 "#;
 
+/// Canvas registry, membership and the shared-key check. These exist only in
+/// the store, so nothing is adopted from a canvas database.
+const MIGRATION_2: &str = r#"
+CREATE TABLE canvases (
+    id         TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    -- Port slot handed to the canvas's processes; the default canvas is 0.
+    ordinal    INTEGER NOT NULL UNIQUE,
+    access     TEXT NOT NULL CHECK (access IN ('open','members')),
+    created_by TEXT,
+    created_at INTEGER NOT NULL
+);
+INSERT INTO canvases VALUES ('default', 'Default', 0, 'open', NULL, strftime('%s','now'));
+CREATE TABLE canvas_members (
+    canvas_id TEXT NOT NULL,
+    user_id   TEXT NOT NULL,
+    role      TEXT NOT NULL CHECK (role IN ('owner','member')),
+    added_by  TEXT,
+    added_at  INTEGER NOT NULL,
+    PRIMARY KEY (canvas_id, user_id)
+);
+CREATE INDEX idx_canvas_members_user ON canvas_members(user_id);
+CREATE TABLE canvas_invites (
+    -- sha256 hex of the token; the token itself is never stored.
+    token_hash TEXT PRIMARY KEY,
+    canvas_id  TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    used_by    TEXT,
+    used_at    INTEGER,
+    revoked_at INTEGER
+);
+CREATE TABLE key_verifier (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    credentials_tag TEXT NOT NULL,
+    session_tag     TEXT NOT NULL,
+    created_at      INTEGER NOT NULL
+);
+"#;
+
 fn generation_triggers() -> String {
     let mut sql = String::new();
     for table in MOVED.iter().filter(|t| t.cached) {
@@ -306,6 +425,13 @@ async fn migrate_store_on(conn: &mut SqliteConnection) -> Result<(), UserStoreEr
             .execute(&mut *tx)
             .await?;
         sqlx::query("INSERT INTO schema_migrations (id, applied_at) VALUES (1, ?)")
+            .bind(chrono::Utc::now().timestamp())
+            .execute(&mut *tx)
+            .await?;
+    }
+    if found < 2 {
+        sqlx::raw_sql(MIGRATION_2).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO schema_migrations (id, applied_at) VALUES (2, ?)")
             .bind(chrono::Utc::now().timestamp())
             .execute(&mut *tx)
             .await?;
@@ -653,13 +779,33 @@ pub async fn open(
     store: Option<&str>,
     canvas_id: &str,
 ) -> Result<SqlitePool, UserStoreError> {
+    open_with_keys(database, store, canvas_id, None).await
+}
+
+/// [`open`], checking this runtime's secrets against the store (see
+/// [`verify_keys`]; the flag is its `record`) before anything of this
+/// canvas is adopted, so a runtime with the wrong secrets leaves the
+/// store as it found it.
+pub async fn open_with_keys(
+    database: &DatabaseConfig,
+    store: Option<&str>,
+    canvas_id: &str,
+    keys: Option<(&KeyTags, bool)>,
+) -> Result<SqlitePool, UserStoreError> {
     let pool = super::create_pool(database).await?;
     super::run_migrations(&pool).await?;
     let Some(store) = store else {
         return Ok(pool);
     };
     pool.close().await;
-    migrate_store(store, Duration::from_secs(database.busy_timeout_secs)).await?;
+    let timeout = Duration::from_secs(database.busy_timeout_secs);
+    migrate_store(store, timeout).await?;
+    if let Some((tags, record)) = keys {
+        let mut conn = store_options(store, timeout).connect().await?;
+        let result = verify_keys_on(&mut conn, "key_verifier", tags, record).await;
+        let _ = conn.close().await;
+        result?;
+    }
     adopt(database, store, canvas_id).await?;
     Ok(create_attached_pool(database, store).await?)
 }

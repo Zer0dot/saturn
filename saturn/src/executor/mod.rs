@@ -206,6 +206,20 @@ pub(crate) async fn resolve_github_auth(
         }
     }
 
+    // The App installation is shared by every canvas, but the repo pool is
+    // not: a canvas other than the default gets App tokens only for the
+    // repos added to its own pool, and none while that pool is empty.
+    if github_config.canvas_id != crate::db::DEFAULT_CANVAS_ID {
+        match db::get_repo_pool(pool).await {
+            Ok(repos) if !repos.is_empty() => {}
+            Ok(_) => return None,
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to read GitHub repo pool; skipping GitHub auth");
+                return None;
+            }
+        }
+    }
+
     // No App = feature off; unreadable stored key degrades rather than mis-mints.
     let creds =
         match crate::github_app::resolve_app_credentials(pool, github_config, credential_key).await
@@ -783,5 +797,61 @@ mod github_auth_tests {
         )
         .await;
         assert!(auth.is_none(), "repo-pool read error must fail closed");
+    }
+
+    /// The App installation is host-wide but a new canvas must not inherit
+    /// its repos: with nothing in its own pool it gets no App token. A PAT
+    /// cannot be scoped and stays available on every canvas.
+    #[tokio::test]
+    async fn non_default_canvas_with_an_empty_pool_gets_no_app_token() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path_regex(
+                r"^/app/installations/\d+/access_tokens$",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(201))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let cfg = crate::config::GithubConfig {
+            app_id: Some("123456".into()),
+            app_slug: Some("saturn-app".into()),
+            private_key: Some(crate::github_app::test_support::TEST_KEY.into()),
+            api_base: server.uri(),
+            canvas_id: "c-other".into(),
+            ..Default::default()
+        };
+        let k = key();
+
+        // App branch.
+        let (_d, pool) = test_pool().await;
+        db::save_github_installation(
+            &pool,
+            42,
+            "acme-org",
+            Some("Organization"),
+            "saturn-app",
+            "saturn-app[bot]",
+            Some(1),
+            Some("all"),
+            None,
+        )
+        .await
+        .unwrap();
+        let cache = crate::github_app::GithubTokenCache::new();
+        assert!(resolve_github_auth(&pool, &k, &cfg, &cache, "agent-1")
+            .await
+            .is_none());
+
+        // An active PAT is used as on the default canvas.
+        let enc = crate::credentials::encrypt(&k, "ghp_test_token");
+        db::save_github_pat(&pool, &enc, "octocat", Some(7), None)
+            .await
+            .unwrap();
+        let auth = resolve_github_auth(&pool, &k, &cfg, &cache, "agent-1")
+            .await
+            .expect("PAT is available on every canvas");
+        assert!(auth.pat);
+        assert_eq!(auth.token, "ghp_test_token");
     }
 }

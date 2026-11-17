@@ -773,3 +773,281 @@ async fn a_different_user_with_a_taken_name_is_adopted_under_a_suffixed_name() {
     let pool_b = open(&b, Some(&store), "b").await.unwrap();
     assert_eq!(user_names(&pool_b).await, expected);
 }
+
+#[tokio::test]
+async fn a_fresh_store_has_the_canvas_registry_and_the_default_canvas() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = open(
+        &database(dir.path(), "saturn.db"),
+        Some(&store(dir.path())),
+        "default",
+    )
+    .await
+    .unwrap();
+    for table in [
+        "canvases",
+        "canvas_members",
+        "canvas_invites",
+        "key_verifier",
+    ] {
+        let found: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM us.sqlite_master WHERE type = 'table' AND name = ?",
+        )
+        .bind(table)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(found, 1, "{table}");
+    }
+    let rows: Vec<(String, i64, String)> =
+        sqlx::query_as("SELECT id, ordinal, access FROM us.canvases")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(rows, [("default".to_string(), 0, "open".to_string())]);
+    pool.close().await;
+
+    // The registry lives only in the store, so a second boot (which runs
+    // the shadow guard again) finds nothing to refuse or to redo.
+    let pool = open(
+        &database(dir.path(), "saturn.db"),
+        Some(&store(dir.path())),
+        "default",
+    )
+    .await
+    .unwrap();
+    let canvases: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM us.canvases")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(canvases, 1);
+}
+
+async fn verifier_rows(pool: &SqlitePool) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM us.key_verifier")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_shared_store_refuses_a_runtime_with_other_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = open(
+        &database(dir.path(), "saturn.db"),
+        Some(&store(dir.path())),
+        "default",
+    )
+    .await
+    .unwrap();
+    let keys = KeyTags::new("credentials-key", "session-secret");
+
+    // A store nobody asked to share is neither recorded nor checked.
+    verify_keys(&pool, &keys, false).await.unwrap();
+    assert_eq!(verifier_rows(&pool).await, 0);
+    verify_keys(&pool, &KeyTags::new("other", "other"), false)
+        .await
+        .unwrap();
+
+    // The first runtime given the store explicitly records its secrets.
+    verify_keys(&pool, &keys, true).await.unwrap();
+    assert_eq!(verifier_rows(&pool).await, 1);
+    let stored: String = sqlx::query_scalar("SELECT credentials_tag FROM us.key_verifier")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(!stored.contains("credentials-key"));
+
+    // From then on every runtime is checked, however it found the store.
+    for record in [true, false] {
+        verify_keys(&pool, &keys, record).await.unwrap();
+        for other in [
+            KeyTags::new("another-credentials-key", "session-secret"),
+            KeyTags::new("credentials-key", "another-session-secret"),
+        ] {
+            assert!(matches!(
+                verify_keys(&pool, &other, record).await,
+                Err(UserStoreError::KeyMismatch)
+            ));
+        }
+    }
+    assert_eq!(verifier_rows(&pool).await, 1);
+}
+
+#[tokio::test]
+async fn creating_a_canvas_registers_it_with_its_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = open(
+        &database(dir.path(), "saturn.db"),
+        Some(&store(dir.path())),
+        "default",
+    )
+    .await
+    .unwrap();
+
+    let first = db::create_canvas(&pool, "Research", "ada").await.unwrap();
+    let second = db::create_canvas(&pool, "Research", "ada").await.unwrap();
+    assert_ne!(first.id, second.id);
+    assert_eq!(first.path(), format!("/c/{}", first.id));
+    assert_eq!(first.id.len(), 13);
+    assert!(first.id.starts_with('c'));
+    assert!(first
+        .id
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || ('2'..='7').contains(&c)));
+
+    let rows: Vec<(String, i64, String, String, String)> = sqlx::query_as(
+        "SELECT c.id, c.ordinal, c.access, m.user_id, m.role FROM us.canvases c \
+         JOIN us.canvas_members m ON m.canvas_id = c.id ORDER BY c.ordinal",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let row = |c: &db::Canvas, ordinal| {
+        (
+            c.id.clone(),
+            ordinal,
+            "members".to_string(),
+            "ada".to_string(),
+            "owner".to_string(),
+        )
+    };
+    assert_eq!(rows, [row(&first, 1), row(&second, 2)]);
+
+    // Ada sees the open default canvas and her own; Bob only the default.
+    let seen = |canvases: Vec<db::Canvas>| {
+        canvases
+            .into_iter()
+            .map(|c| (c.id, c.role))
+            .collect::<Vec<_>>()
+    };
+    let owner = Some("owner".to_string());
+    assert_eq!(
+        seen(db::list_canvases_for(&pool, "ada").await.unwrap()),
+        [
+            ("default".to_string(), None),
+            (first.id.clone(), owner.clone()),
+            (second.id.clone(), owner),
+        ]
+    );
+    assert_eq!(
+        seen(db::list_canvases_for(&pool, "bob").await.unwrap()),
+        [("default".to_string(), None)]
+    );
+    assert!(db::may_use_canvas(&pool, &first.id, "ada").await.unwrap());
+    assert!(!db::may_use_canvas(&pool, &first.id, "bob").await.unwrap());
+    // A canvas the registry has never heard of behaves as before it existed.
+    assert!(db::may_use_canvas(&pool, "unregistered", "bob")
+        .await
+        .unwrap());
+
+    // Anyone who may enter some canvas may create one: Bob through the
+    // open default canvas, and no longer once nothing admits him.
+    assert!(db::may_create_canvas(&pool, "bob").await.unwrap());
+    sqlx::query("UPDATE us.canvases SET access = 'members' WHERE id = 'default'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(!db::may_create_canvas(&pool, "bob").await.unwrap());
+    assert!(db::may_create_canvas(&pool, "ada").await.unwrap());
+}
+
+#[tokio::test]
+async fn a_host_holds_at_most_the_canvas_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = open(
+        &database(dir.path(), "saturn.db"),
+        Some(&store(dir.path())),
+        "default",
+    )
+    .await
+    .unwrap();
+    for n in 1..db::MAX_CANVASES {
+        db::create_canvas(&pool, &format!("canvas {n}"), "ada")
+            .await
+            .unwrap();
+    }
+    assert!(matches!(
+        db::create_canvas(&pool, "one too many", "ada").await,
+        Err(db::CreateCanvasError::Limit)
+    ));
+    let (canvases, members): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM us.canvases), (SELECT COUNT(*) FROM us.canvas_members)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (canvases, members),
+        (db::MAX_CANVASES, db::MAX_CANVASES - 1)
+    );
+}
+
+/// Every row of every store table, as text.
+async fn store_contents(pool: &SqlitePool) -> Vec<String> {
+    let tables: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM us.sqlite_master WHERE type = 'table' ORDER BY name")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    let mut out = Vec::new();
+    for table in tables {
+        let columns: Vec<String> =
+            sqlx::query_scalar(&format!("SELECT name FROM us.pragma_table_info('{table}')"))
+                .fetch_all(pool)
+                .await
+                .unwrap();
+        let cells = columns
+            .iter()
+            .map(|c| format!("quote(\"{c}\")"))
+            .collect::<Vec<_>>()
+            .join(" || '|' || ");
+        let rows: Vec<String> =
+            sqlx::query_scalar(&format!("SELECT {cells} FROM us.\"{table}\" ORDER BY 1"))
+                .fetch_all(pool)
+                .await
+                .unwrap();
+        out.push(format!("{table}: {rows:?}"));
+    }
+    out
+}
+
+#[tokio::test]
+async fn a_canvas_with_other_secrets_is_refused_before_anything_is_adopted() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(dir.path());
+    let keys = KeyTags::new("credentials-key", "session-secret");
+    let host = open_with_keys(
+        &database(dir.path(), "host.db"),
+        Some(&store),
+        "default",
+        Some((&keys, true)),
+    )
+    .await
+    .unwrap();
+    let before = store_contents(&host).await;
+    assert!(before.iter().any(|t| t.starts_with("key_verifier: [\"")));
+
+    // A canvas with its own users, credentials and skills, booted against
+    // the host's store with different secrets.
+    let canvas = database(dir.path(), "canvas.db");
+    seed_single_file_canvas(&canvas, "mallory", "canvas-skill").await;
+    for record in [true, false] {
+        let refused = open_with_keys(
+            &canvas,
+            Some(&store),
+            "other",
+            Some((&KeyTags::new("another-key", "session-secret"), record)),
+        )
+        .await;
+        assert!(matches!(refused, Err(UserStoreError::KeyMismatch)));
+    }
+    assert_eq!(store_contents(&host).await, before);
+
+    // Nothing was retired on the canvas side either, so the right secrets
+    // still adopt it.
+    let pool = open_with_keys(&canvas, Some(&store), "other", Some((&keys, false)))
+        .await
+        .unwrap();
+    assert!(user_names(&pool).await.contains(&"mallory".to_string()));
+}

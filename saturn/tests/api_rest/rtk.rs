@@ -137,7 +137,7 @@ async fn canvas_savings_survive_export_import_and_restart() {
         .await
         .unwrap();
     let before = db::get_canvas_rtk_savings(&pool).await.unwrap();
-    let bundle = saturn::backup::export_bundle(&pool, &config.path, None)
+    let bundle = saturn::backup::export_bundle(&pool, &config.path, None, "default")
         .await
         .unwrap();
     pool.close().await;
@@ -168,7 +168,7 @@ async fn old_canvas_bundle_migrates_to_a_new_zero_estimate() {
     let pool = db::create_pool(&config).await.unwrap();
     db::run_migrations(&pool).await.unwrap();
     sqlx::raw_sql("DROP TABLE rtk_observations; DROP TABLE rtk_canvas; DELETE FROM schema_migrations WHERE id = 24;").execute(&pool).await.unwrap();
-    let archive = saturn::backup::export_bundle(&pool, &config.path, None)
+    let archive = saturn::backup::export_bundle(&pool, &config.path, None, "default")
         .await
         .unwrap();
     pool.close().await;
