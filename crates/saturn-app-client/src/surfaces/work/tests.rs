@@ -307,3 +307,23 @@ fn map_renders_members_hook_aria_and_no_fit_button_when_fitted() {
     );
     assert_eq!(html.matches("work-map-node").count(), 2);
 }
+
+#[test]
+fn zoom_hint_starts_off_and_names_why_it_is_up() {
+    use super::view::Hint;
+    assert_eq!(
+        [Hint::Off, Hint::Hover, Hint::Wheel].map(Hint::attr),
+        ["false", "hover", "wheel"]
+    );
+    use dioxus::prelude::*;
+    fn root() -> Element {
+        let g = graph(&[("a", "b")]);
+        let model = WorkMapModel::project(&g, "a", "m", row).unwrap();
+        rsx! { WorkMap { model, on_select: move |_: String| {} } }
+    }
+    let mut dom = VirtualDom::new(root);
+    dom.rebuild_in_place();
+    let html = dioxus_ssr::render(&dom);
+    assert!(html.contains(r#"data-hint="false""#), "{html}");
+    assert!(html.contains("+ scroll to zoom"), "{html}");
+}

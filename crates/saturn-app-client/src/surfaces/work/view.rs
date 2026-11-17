@@ -112,6 +112,25 @@ const VIEWFINDER: &str = "M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4";
 const HOVER_HINT_MS: u32 = 450;
 const FLASH_HINT_MS: u32 = 1600;
 
+/// Why the zoom hint is up. A plain wheel answers the user's attempt to scroll the
+/// map, so it shows even with shortcut hints off; hover follows that setting (CSS).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Hint {
+    Off,
+    Hover,
+    Wheel,
+}
+
+impl Hint {
+    pub(super) fn attr(self) -> &'static str {
+        match self {
+            Hint::Off => "false",
+            Hint::Hover => "hover",
+            Hint::Wheel => "wheel",
+        }
+    }
+}
+
 #[component]
 pub fn WorkMap(
     model: WorkMapModel,
@@ -148,7 +167,7 @@ pub fn WorkMap(
     let mut swallow = use_signal(|| false);
     let mut pressing = use_signal(|| false);
     let mut from_map = use_signal(|| false);
-    let mut hint = use_signal(|| false);
+    let mut hint = use_signal(|| Hint::Off);
     let mut hint_gen = use_signal(|| 0u64);
 
     let set_camera = {
@@ -158,7 +177,7 @@ pub fn WorkMap(
             CAMERAS.write().insert(key.clone(), next);
         }
     };
-    let mut show_hint = move |delay: u32, hold: Option<u32>| {
+    let mut show_hint = move |kind: Hint, delay: u32, hold: Option<u32>| {
         let generation = hint_gen() + 1;
         hint_gen.set(generation);
         spawn(async move {
@@ -166,18 +185,18 @@ pub fn WorkMap(
             if hint_gen() != generation {
                 return;
             }
-            hint.set(true);
+            hint.set(kind);
             if let Some(hold) = hold {
                 sleep(hold).await;
                 if hint_gen() == generation {
-                    hint.set(false);
+                    hint.set(Hint::Off);
                 }
             }
         });
     };
     let mut hide_hint = move || {
         hint_gen += 1;
-        hint.set(false);
+        hint.set(Hint::Off);
     };
 
     // Reveal the selected agent when selection arrives from outside the map.
@@ -241,12 +260,12 @@ pub fn WorkMap(
     rsx! {
         div { id: canvas_id.clone(), class: "work-map", tabindex: "0", role: "group",
             aria_label: "Wait map. Drag to move, Control or Command plus scroll to zoom, 0 to fit.",
-            "data-switch-members": members, "data-hint": hint().to_string(),
+            "data-switch-members": members, "data-hint": hint().attr(),
             "data-grabbing": drag().is_some_and(|d| d.moved).to_string(),
             style: format!("height:{}px", view.height),
             onpointerenter: move |e| {
                 if e.data().pointer_type() == "mouse" && !ZOOM_KNOWN() {
-                    show_hint(HOVER_HINT_MS, None);
+                    show_hint(Hint::Hover, HOVER_HINT_MS, None);
                 }
             },
             onpointerleave: move |_| hide_hint(),
@@ -308,7 +327,7 @@ pub fn WorkMap(
                 move |e: WheelEvent| {
                     let m = e.modifiers();
                     if !(m.ctrl() || m.meta()) {
-                        show_hint(0, Some(FLASH_HINT_MS));
+                        show_hint(Hint::Wheel, 0, Some(FLASH_HINT_MS));
                         return;
                     }
                     e.prevent_default();

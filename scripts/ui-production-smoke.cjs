@@ -146,9 +146,21 @@ async function until(read, check, label) {
     }),true,'Work map navigation plays the glass');
     assert.equal(await glassPlays(()=>select('Juniper')),false,'rail pick with the drawer open swaps without the glass');
 
+    // Shortcut hints are off by default: hovering the Work map keeps the zoom
+    // hint hidden, but a plain wheel (trying to scroll the map) flashes it.
+    const workMap=page.locator('.ui-shell-loadout .work-map').first();
+    const hintShown=()=>workMap.locator('.work-map-hint').evaluate(h=>{const c=getComputedStyle(h);return c.display!=='none'&&c.opacity!=='0';});
+    const mapBox=await workMap.boundingBox();
+    await page.mouse.move(mapBox.x+mapBox.width/2,mapBox.y+mapBox.height/2);
+    await page.waitForTimeout(800);
+    assert.equal(await hintShown(),false,'hover hint follows the shortcut-hints setting');
+    await page.mouse.wheel(0,40);
+    await workMap.locator('.work-map-hint').evaluate(h=>new Promise((ok,no)=>{const t0=performance.now();
+      (function poll(){const c=getComputedStyle(h);c.display!=='none'&&c.opacity==='1'?ok():performance.now()-t0>1200?no(new Error('plain wheel did not show the zoom hint')):requestAnimationFrame(poll);})();}));
+
     snapshot=await state();
     assert.deepEqual(snapshot.unexpected,[],'all API operations use explicit existing transport contracts');
     assert.deepEqual(errors,[]);
-    console.log('PASS real opt-in adapters: authenticated bootstrap, one composer/per-agent drafts, stale history isolation, canonical queue delete, graph/status, Favorites and lifecycle transport, Work-map-only switch glass');
+    console.log('PASS real opt-in adapters: authenticated bootstrap, one composer/per-agent drafts, stale history isolation, canonical queue delete, graph/status, Favorites and lifecycle transport, Work-map-only switch glass, plain-wheel zoom hint');
   } finally {await context.close();await browser.close();}
 })().catch(error=>{console.error(error);process.exit(1);});
