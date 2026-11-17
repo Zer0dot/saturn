@@ -1,7 +1,8 @@
 //! Pure timing for the agent-switch glass: cover, swap at full cover, reveal.
 
-pub const COVER_MS: f64 = 140.;
-pub const REVEAL_MS: f64 = 280.;
+/// Work map navigation plays cover + reveal in 210ms (was 140 + 280).
+pub const COVER_MS: f64 = 70.;
+pub const REVEAL_MS: f64 = 140.;
 
 /// Cover easing, `1-(1-p)²`.
 pub fn ease_out_quad(p: f64) -> f64 {
@@ -138,36 +139,46 @@ mod tests {
     }
 
     #[test]
-    fn switch_covers_in_140ms_swaps_once_at_full_cover_and_clears_by_420ms() {
+    fn glass_plays_in_210ms_twice_as_fast_as_before() {
+        assert_eq!((COVER_MS, REVEAL_MS), (70., 140.));
+    }
+
+    #[test]
+    fn switch_covers_swaps_once_at_full_cover_and_clears_after_reveal() {
         let mut m = GlassMotion::default();
         m.begin(1000., "lyra");
         assert_eq!(m.advance(1000.).level, 0.);
-        let mid = m.advance(1070.);
+        let mid = m.advance(1000. + COVER_MS / 2.);
         assert!(
             mid.swap.is_none() && mid.level > 0.7 && mid.level < 0.8,
             "{mid:?}"
         );
-        assert!(m.advance(1139.).swap.is_none());
-        let full = m.advance(1140.);
+        assert!(m.advance(1000. + COVER_MS - 1.).swap.is_none());
+        let full = m.advance(1000. + COVER_MS);
         assert_eq!((full.level, full.swap), (1., Some("lyra")));
-        assert!(m.advance(1141.).swap.is_none(), "one swap per cover");
-        let revealing = m.advance(1280.);
+        assert!(
+            m.advance(1000. + COVER_MS + 1.).swap.is_none(),
+            "one swap per cover"
+        );
+        let revealing = m.advance(1000. + COVER_MS + REVEAL_MS / 2.);
         assert!(revealing.level > 0. && revealing.level < 0.2 && revealing.active);
-        let done = m.advance(1420.);
+        assert!(m.advance(1000. + COVER_MS + REVEAL_MS - 1.).active);
+        let done = m.advance(1000. + COVER_MS + REVEAL_MS);
         assert_eq!((done.level, done.active), (0., false));
     }
 
     #[test]
     fn rapid_switches_keep_one_pane_and_last_target_wins() {
         let mut m = GlassMotion::default();
+        let (second, third) = (COVER_MS * 2. / 7., COVER_MS * 3. / 7.);
         m.begin(0., "lyra");
-        m.advance(40.);
-        m.begin(40., "scout");
-        m.advance(60.);
-        m.begin(60., "reviewer");
-        let swaps = run(&mut m, 600.);
+        m.advance(second);
+        m.begin(second, "scout");
+        m.advance(third);
+        m.begin(third, "reviewer");
+        let swaps = run(&mut m, 4. * (COVER_MS + REVEAL_MS));
         assert!(
-            matches!(swaps[..], [(t, "reviewer")] if t > 60. && t <= 60. + COVER_MS),
+            matches!(swaps[..], [(t, "reviewer")] if t > third && t <= third + COVER_MS),
             "{swaps:?}"
         );
         assert!(!m.active());
@@ -176,18 +187,20 @@ mod tests {
     #[test]
     fn retarget_during_reveal_rises_from_current_level_without_jump() {
         let mut m = GlassMotion::default();
+        let retarget = (COVER_MS + 0.4 * REVEAL_MS).round();
         m.begin(0., "dave");
-        assert_eq!(run(&mut m, 250.), vec![(140., "dave")]);
+        assert_eq!(run(&mut m, retarget), vec![(COVER_MS, "dave")]);
         let before = m.level();
         assert!(before > 0. && before < 1.);
-        m.begin(250., "atlas");
-        let after = m.advance(250.).level;
+        m.begin(retarget, "atlas");
+        let after = m.advance(retarget).level;
         assert!((after - before).abs() < 1e-9, "{before} → {after}");
         let mut last = after;
-        for t in 251..400 {
-            let frame = m.advance(t as f64);
+        for step in 1..=(2. * COVER_MS) as u32 {
+            let t = retarget + f64::from(step);
+            let frame = m.advance(t);
             if frame.swap == Some("atlas") {
-                assert!(frame.level == 1. && (t as f64) <= 250. + COVER_MS);
+                assert!(frame.level == 1. && t <= retarget + COVER_MS);
                 return;
             }
             assert!(frame.level >= last, "monotonic cover");
