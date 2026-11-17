@@ -98,7 +98,8 @@ pub async fn release_skill_claim(
     skill: &Skill,
     canvas_id: &str,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    // IMMEDIATE: see `delete_skill`.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let released = sqlx::query(
         "DELETE FROM skills WHERE name = ? AND created_by_canvas = ? AND created_at = ?",
     )
@@ -149,7 +150,12 @@ pub async fn list_skills(pool: &SqlitePool) -> Result<Vec<Skill>, sqlx::Error> {
 /// to preserve the "in DB implies exists on disk" invariant. This canvas's
 /// attachments go with it; another canvas's dangle and are ignored on read.
 pub async fn delete_skill(pool: &SqlitePool, name: &str) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    // IMMEDIATE locks this canvas's database before the user store, the
+    // order every other writer takes them in. A deferred transaction would
+    // lock the store first (`skills`), then wait for the canvas database
+    // (`agent_skills`) while a canvas writer holding it waits for the store:
+    // both stall for the busy timeout and one fails.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query("DELETE FROM skills WHERE name = ?")
         .bind(name)
         .execute(&mut *tx)

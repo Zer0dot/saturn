@@ -356,6 +356,65 @@ async fn store_write_completes_while_another_canvas_holds_its_write_lock() {
     assert_eq!(keys.get(ProviderName::Groq), Some("gsk-b"));
 }
 
+/// A canvas writer holds this canvas's database and then reaches for the
+/// store, as every `BEGIN IMMEDIATE` (dispatcher claims, callbacks) does. A
+/// skill delete running meanwhile must not already hold the store while it
+/// waits for the canvas database: that cycle stalls both for the busy
+/// timeout and fails one. One runtime and one pool are enough to hit it.
+#[tokio::test]
+async fn skill_deletes_do_not_deadlock_with_a_canvas_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut database = database(dir.path(), "saturn.db");
+    database.busy_timeout_secs = 2;
+    let pool = open(&database, Some(&store(dir.path())), "default")
+        .await
+        .unwrap();
+
+    for release in [false, true] {
+        let name = if release { "released" } else { "deleted" };
+        assert!(db::claim_skill(&pool, &skill(name), "default")
+            .await
+            .unwrap());
+
+        let mut held = pool.begin().await.unwrap();
+        sqlx::query("INSERT OR REPLACE INTO settings (key, value) VALUES ('held', ?)")
+            .bind(name)
+            .execute(&mut *held)
+            .await
+            .unwrap();
+
+        let deleter = tokio::spawn({
+            let pool = pool.clone();
+            async move {
+                if release {
+                    db::release_skill_claim(&pool, &skill(name), "default").await
+                } else {
+                    db::delete_skill(&pool, name).await
+                }
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !deleter.is_finished(),
+            "{name}: waits for the canvas writer"
+        );
+
+        let started = std::time::Instant::now();
+        sqlx::query("DELETE FROM us.skills WHERE name = 'absent'")
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{name}: the store was locked by the waiting delete"
+        );
+        held.commit().await.unwrap();
+
+        deleter.await.unwrap().unwrap();
+        assert!(db::get_skill(&pool, name).await.unwrap().is_none());
+    }
+}
+
 #[cfg(feature = "hosted")]
 #[tokio::test]
 async fn sessions_and_skill_names_are_shared_between_canvases() {
