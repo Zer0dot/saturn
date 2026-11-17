@@ -13,6 +13,7 @@ mod files;
 mod graph;
 mod history;
 mod host_grants;
+mod members;
 // Public so test crates can construct the typed configs; already the wire shape.
 pub mod integrations;
 mod messages;
@@ -295,6 +296,7 @@ pub fn router(state: AppState) -> Router {
         .merge(messages::routes())
         .merge(callbacks::routes())
         .merge(canvases::routes())
+        .merge(members::routes())
         .merge(history::routes())
         .merge(workstreams::routes())
         .merge(graph::routes())
@@ -325,6 +327,29 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             operator::require_authority,
         ))
+        .route_layer(middleware::from_fn_with_state(
+            auth::MemberGate::new(state.clone()),
+            auth::require_member,
+        ))
+        .merge(
+            members::access_routes()
+                .route_layer(middleware::from_fn_with_state(
+                    auth::MemberGate::new(state.clone()),
+                    auth::require_member,
+                ))
+                .route_layer(middleware::from_fn_with_state(
+                    state.clone(),
+                    operator::reject_foreign_origin,
+                )),
+        )
+        // Accepting an invite is open to any logged-in user: it is how a
+        // non-member becomes one.
+        .merge(
+            members::accept_routes().route_layer(middleware::from_fn_with_state(
+                state.clone(),
+                operator::require_authority,
+            )),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_auth,

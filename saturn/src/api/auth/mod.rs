@@ -17,6 +17,7 @@ use std::str::FromStr;
 
 #[cfg(feature = "hosted")]
 mod hosted;
+mod member;
 #[cfg(not(feature = "hosted"))]
 mod open;
 
@@ -27,6 +28,8 @@ pub(crate) use hosted::has_edge_proof;
 pub use hosted::{authed_routes, public_routes, require_auth, require_edge_proof, session_user};
 #[cfg(not(feature = "hosted"))]
 pub use open::{authed_routes, public_routes, require_auth, session_user, OPEN_COOKIE_NAME};
+
+pub use member::{not_canvas_member, require_member, MemberGate};
 
 pub(crate) const MAX_DISPLAY_NAME_LEN: usize = 64;
 
@@ -216,8 +219,20 @@ async fn me(CurrentUser(user): CurrentUser) -> Json<User> {
 }
 
 async fn list_users_handler(State(state): State<AppState>) -> Response {
-    match db::list_users(&state.pool).await {
-        Ok(users) => Json(users).into_response(),
-        Err(e) => db_error(e),
+    let mut users = match db::list_users(&state.pool).await {
+        Ok(users) => users,
+        Err(e) => return db_error(e),
+    };
+    // A members-only canvas shows only its members, which also keeps
+    // ask-user targeting inside the canvas.
+    match db::user_store::is_attached(&state.pool).await {
+        Ok(true) => match db::canvas_member_ids(&state.pool, &state.config.paths.canvas_id).await {
+            Ok(Some(members)) => users.retain(|user| members.contains(&user.id)),
+            Ok(None) => {}
+            Err(e) => return db_error(e),
+        },
+        Ok(false) => {}
+        Err(e) => return db_error(e),
     }
+    Json(users).into_response()
 }

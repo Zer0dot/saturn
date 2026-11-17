@@ -139,3 +139,248 @@ pub async fn create_canvas(
         created_at: now,
     })
 }
+
+/// How long an invite stays usable.
+pub const INVITE_TTL_SECS: i64 = 7 * 24 * 60 * 60;
+
+/// Whether everyone on the host may use `canvas_id`: it is open, or the
+/// registry does not know it.
+pub async fn canvas_is_open(pool: &SqlitePool, canvas_id: &str) -> Result<bool, sqlx::Error> {
+    let access: Option<String> = sqlx::query_scalar("SELECT access FROM canvases WHERE id = ?")
+        .bind(canvas_id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(access.is_none_or(|access| access == "open"))
+}
+
+/// The role `user_id` holds on `canvas_id`, if they are a member.
+pub async fn canvas_role(
+    pool: &SqlitePool,
+    canvas_id: &str,
+    user_id: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT role FROM canvas_members WHERE canvas_id = ? AND user_id = ?")
+        .bind(canvas_id)
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// Who may invite to a canvas: anyone who may use it.
+pub async fn may_invite(
+    pool: &SqlitePool,
+    canvas_id: &str,
+    user_id: &str,
+) -> Result<bool, sqlx::Error> {
+    may_use_canvas(pool, canvas_id, user_id).await
+}
+
+/// Who may remove members and revoke invites: the canvas's owners.
+pub async fn may_remove_members(
+    pool: &SqlitePool,
+    canvas_id: &str,
+    user_id: &str,
+) -> Result<bool, sqlx::Error> {
+    Ok(canvas_role(pool, canvas_id, user_id).await?.as_deref() == Some("owner"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow, serde::Serialize)]
+pub struct CanvasMember {
+    pub user_id: String,
+    /// `None` when the user row is gone.
+    pub display_name: Option<String>,
+    pub role: String,
+    pub added_at: i64,
+}
+
+/// Owners first, then in the order they joined.
+pub async fn list_canvas_members(
+    pool: &SqlitePool,
+    canvas_id: &str,
+) -> Result<Vec<CanvasMember>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT m.user_id, u.display_name, m.role, m.added_at FROM canvas_members m \
+         LEFT JOIN users u ON u.id = m.user_id WHERE m.canvas_id = ? \
+         ORDER BY m.role = 'owner' DESC, m.added_at, m.rowid",
+    )
+    .bind(canvas_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Ids of the users a members-only canvas is limited to; `None` when the
+/// canvas is open to everyone on the host.
+pub async fn canvas_member_ids(
+    pool: &SqlitePool,
+    canvas_id: &str,
+) -> Result<Option<std::collections::HashSet<String>>, sqlx::Error> {
+    if canvas_is_open(pool, canvas_id).await? {
+        return Ok(None);
+    }
+    let ids: Vec<String> =
+        sqlx::query_scalar("SELECT user_id FROM canvas_members WHERE canvas_id = ?")
+            .bind(canvas_id)
+            .fetch_all(pool)
+            .await?;
+    Ok(Some(ids.into_iter().collect()))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RemoveMember {
+    Removed,
+    NotMember,
+    /// A canvas always keeps an owner.
+    LastOwner,
+}
+
+pub async fn remove_canvas_member(
+    pool: &SqlitePool,
+    canvas_id: &str,
+    user_id: &str,
+) -> Result<RemoveMember, sqlx::Error> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let role: Option<String> =
+        sqlx::query_scalar("SELECT role FROM canvas_members WHERE canvas_id = ? AND user_id = ?")
+            .bind(canvas_id)
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(role) = role else {
+        return Ok(RemoveMember::NotMember);
+    };
+    if role == "owner" {
+        let owners: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM canvas_members WHERE canvas_id = ? AND role = 'owner'",
+        )
+        .bind(canvas_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if owners <= 1 {
+            return Ok(RemoveMember::LastOwner);
+        }
+    }
+    sqlx::query("DELETE FROM canvas_members WHERE canvas_id = ? AND user_id = ?")
+        .bind(canvas_id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    // Their pending invites go with them, or they could walk back in.
+    sqlx::query(
+        "UPDATE canvas_invites SET revoked_at = ? WHERE canvas_id = ? AND created_by = ? \
+         AND used_by IS NULL AND revoked_at IS NULL",
+    )
+    .bind(chrono::Utc::now().timestamp())
+    .bind(canvas_id)
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(RemoveMember::Removed)
+}
+
+/// What the store keeps of an invite token.
+pub fn invite_token_hash(token: &str) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(token.as_bytes()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanvasInvite {
+    /// Shown once; only its hash is stored.
+    pub token: String,
+    pub token_hash: String,
+    pub expires_at: i64,
+}
+
+/// Issues a single-use invite to `canvas_id`.
+pub async fn create_canvas_invite(
+    pool: &SqlitePool,
+    canvas_id: &str,
+    created_by: &str,
+) -> Result<CanvasInvite, sqlx::Error> {
+    let token = hex::encode(rand::thread_rng().gen::<[u8; 32]>());
+    let token_hash = invite_token_hash(&token);
+    let now = chrono::Utc::now().timestamp();
+    let expires_at = now + INVITE_TTL_SECS;
+    sqlx::query(
+        "INSERT INTO canvas_invites (token_hash, canvas_id, created_by, created_at, expires_at) \
+         VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(&token_hash)
+    .bind(canvas_id)
+    .bind(created_by)
+    .bind(now)
+    .bind(expires_at)
+    .execute(pool)
+    .await?;
+    Ok(CanvasInvite {
+        token,
+        token_hash,
+        expires_at,
+    })
+}
+
+/// Revokes an unused invite of `canvas_id`; false when there is none.
+pub async fn revoke_canvas_invite(
+    pool: &SqlitePool,
+    canvas_id: &str,
+    token_hash: &str,
+) -> Result<bool, sqlx::Error> {
+    let done = sqlx::query(
+        "UPDATE canvas_invites SET revoked_at = ? WHERE token_hash = ? AND canvas_id = ? \
+         AND used_by IS NULL AND revoked_at IS NULL",
+    )
+    .bind(chrono::Utc::now().timestamp())
+    .bind(token_hash)
+    .bind(canvas_id)
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
+/// Spends `token` to make `user_id` a member of `canvas_id`. False, with
+/// nothing written, unless the invite is for this canvas, unexpired, unused
+/// and unrevoked, and whoever issued it may still use the canvas.
+pub async fn accept_canvas_invite(
+    pool: &SqlitePool,
+    canvas_id: &str,
+    token: &str,
+    user_id: &str,
+) -> Result<bool, sqlx::Error> {
+    let now = chrono::Utc::now().timestamp();
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let spent = sqlx::query(
+        "UPDATE canvas_invites SET used_by = ?, used_at = ? WHERE token_hash = ? \
+         AND canvas_id = ? AND used_by IS NULL AND revoked_at IS NULL AND expires_at > ? \
+         AND (canvas_id = ? OR EXISTS (SELECT 1 FROM canvas_members m \
+         WHERE m.canvas_id = canvas_invites.canvas_id AND m.user_id = canvas_invites.created_by))",
+    )
+    .bind(user_id)
+    .bind(now)
+    .bind(invite_token_hash(token))
+    .bind(canvas_id)
+    .bind(now)
+    .bind(crate::db::DEFAULT_CANVAS_ID)
+    .execute(&mut *tx)
+    .await?;
+    if spent.rows_affected() != 1 {
+        return Ok(false);
+    }
+    let invited_by: Option<String> =
+        sqlx::query_scalar("SELECT created_by FROM canvas_invites WHERE token_hash = ?")
+            .bind(invite_token_hash(token))
+            .fetch_optional(&mut *tx)
+            .await?;
+    sqlx::query(
+        "INSERT OR IGNORE INTO canvas_members (canvas_id, user_id, role, added_by, added_at) \
+         VALUES (?, ?, 'member', ?, ?)",
+    )
+    .bind(canvas_id)
+    .bind(user_id)
+    .bind(invited_by)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}
