@@ -45,9 +45,11 @@ class Upstream(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def do_GET(self):
-        if self.path == "/ws":
+        self.server.seen.append(self.path)
+        self.server.headers = self.headers
+        if self.path in ("/ws", "/c/x/ws"):
             self.websocket()
-        elif self.path == "/api/events":
+        elif self.path in ("/api/events", "/c/x/api/events"):
             self.events()
         else:
             body = self.path.encode()
@@ -107,10 +109,10 @@ class Upstream(http.server.BaseHTTPRequestHandler):
 
 
 class CaddyBoundary(unittest.TestCase):
-    def websocket_roundtrip(self, port, payload, upstream):
+    def websocket_roundtrip(self, port, payload, upstream, path="/ws"):
         key = base64.b64encode(os.urandom(16)).decode()
         with socket.create_connection(("127.0.0.1", port), timeout=2) as connection:
-            connection.sendall((f"GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+            connection.sendall((f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
                                 f"Connection: Upgrade\r\nUpgrade: websocket\r\n"
                                 f"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n").encode())
             with connection.makefile("rb") as stream:
@@ -138,11 +140,11 @@ class CaddyBoundary(unittest.TestCase):
                 self.assertEqual(upstream.ws_received, payload)
         self.assertEqual(upstream.protocol_errors, [])
 
-    def streaming_event_before_eof(self, port, upstream):
+    def streaming_event_before_eof(self, port, upstream, path="/api/events"):
         connection = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
         response = None
         try:
-            connection.request("GET", "/api/events")
+            connection.request("GET", path)
             response = connection.getresponse()
             self.assertEqual(response.status, 200)
             self.assertIn("text/event-stream", response.getheader("Content-Type"))
@@ -172,14 +174,16 @@ class CaddyBoundary(unittest.TestCase):
                     [caddy, "adapt", "--adapter", "caddyfile", "--config", str(ROOT / name)],
                     stderr=subprocess.PIPE))
                 self.assertIs(adapted.get("admin", {}).get("disabled"), True)
-                api, viz, frontend = [http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream) for _ in range(3)]
-                servers = (api, viz, frontend)
+                api, viz, frontend, supervisor = [
+                    http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream) for _ in range(4)]
+                servers = (api, viz, frontend, supervisor)
                 for server in servers:
-                    server.protocol_errors, server.ws_received = [], None
+                    server.protocol_errors, server.ws_received, server.seen = [], None, []
                     server.sse_started, server.sse_release, server.sse_eof = (threading.Event() for _ in range(3))
                     threading.Thread(target=server.serve_forever, daemon=True).start()
                 port, admin = free_port(), free_port()
-                ports = {3000: api.server_port, 3100: viz.server_port, 8080: frontend.server_port}
+                ports = {3000: api.server_port, 3100: viz.server_port, 8080: frontend.server_port,
+                         3200: supervisor.server_port}
                 public = Path(temp) / "public"
                 public.mkdir()
                 (public / "index.html").write_text("trusted static")
@@ -230,6 +234,35 @@ class CaddyBoundary(unittest.TestCase):
                     if name != "Caddyfile":
                         with urllib.request.urlopen(base + "/sample.wasm", timeout=2) as response:
                             self.assertEqual(response.headers["Content-Type"], "application/wasm")
+                    # Another canvas's API, webhooks, socket and health go to the
+                    # supervisor with the path intact; its pages are the same SPA.
+                    before = [list(server.seen) for server in (api, viz)]
+                    canvas_routes = ("/c/x/api/probe", "/c/x/webhooks/hook", "/c/x/health")
+                    for route in canvas_routes:
+                        with urllib.request.urlopen(base + route, timeout=2) as response:
+                            self.assertEqual(response.read(), route.encode())
+                    self.websocket_roundtrip(port, ("canvas-" + name).encode(), supervisor, "/c/x/ws")
+                    self.streaming_event_before_eof(port, supervisor, "/c/x/api/events")
+                    self.assertEqual(supervisor.seen, [*canvas_routes, "/c/x/ws", "/c/x/api/events"])
+                    self.assertEqual([server.seen for server in (api, viz)], before)
+                    # A caller's forwarding claims are replaced on the canvas
+                    # route exactly as on the default one.
+                    spoof = {"X-Forwarded-For": "203.0.113.7", "X-Forwarded-Proto": "https",
+                             "X-Forwarded-Host": "evil.example", "X-Saturn-External-Proto": "https"}
+                    arrived = []
+                    for route, server in (("/api/probe", api), ("/c/x/api/probe", supervisor)):
+                        with urllib.request.urlopen(urllib.request.Request(base + route, headers=spoof), timeout=2):
+                            pass
+                        arrived.append({key: server.headers.get_all(key) for key in spoof})
+                        server.seen.pop()
+                    self.assertEqual(arrived[1], arrived[0])
+                    self.assertEqual(arrived[1], {"X-Forwarded-For": ["127.0.0.1"], "X-Forwarded-Proto": ["http"],
+                                                  "X-Forwarded-Host": [f"127.0.0.1:{port}"],
+                                                  "X-Saturn-External-Proto": ["http"]})
+                    for route in ("/c/x/", "/c/x/health/more", "/c/x/wsx", "/c/api/probe"):
+                        with urllib.request.urlopen(base + route, timeout=2) as response:
+                            self.assertEqual(response.read(), route.encode() if name == "Caddyfile" else b"trusted static")
+                    self.assertEqual(len(supervisor.seen), 5)
                     for method, route in (("GET", "/config/"), ("POST", "/load"), ("POST", "/stop")):
                         with self.assertRaises(urllib.error.URLError):
                             urllib.request.urlopen(urllib.request.Request(
@@ -238,7 +271,7 @@ class CaddyBoundary(unittest.TestCase):
                                              "--address", f"127.0.0.1:{admin}"], capture_output=True)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIsNone(process.poll())
-                    print(f"CADDY_BOUNDARY=PASS config={name} websocket=101-frame SSE=before-EOF admin=disabled", flush=True)
+                    print(f"CADDY_BOUNDARY=PASS config={name} websocket=101-frame SSE=before-EOF canvas=supervisor admin=disabled", flush=True)
                 finally:
                     process.terminate()
                     process.wait(timeout=10)

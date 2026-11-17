@@ -103,6 +103,21 @@ def two_runtimes(container, image, binary):
     run('exec', container, '/usr/bin/python3', '/usr/local/bin/two-runtime-probe.py')
 
 
+def supervised_canvases(container, image, runtime, supervisor):
+    # The tenant stack as shipped, with the real runtime and canvas supervisor.
+    if runtime is None or supervisor is None:
+        return
+    run('run', '-d', '--name', container, '--mount', 'type=volume,destination=/data',
+        '--device', '/dev/net/tun:/dev/net/tun:rwm', '--cap-add', 'SYS_ADMIN', '--cap-add', 'SYS_PTRACE',
+        '--security-opt', 'seccomp=unconfined', '--security-opt', 'apparmor=unconfined',
+        '--tmpfs', '/run:mode=0755', '--tmpfs', '/tmp:mode=1777', '--entrypoint', '/usr/bin/sleep', image, 'infinity')
+    for binary, name in ((runtime, 'saturn'), (supervisor, 'saturn-supervisor')):
+        run('cp', str(binary), f'{container}:/usr/local/bin/{name}')
+        run('exec', container, '/bin/chown', 'root:root', f'/usr/local/bin/{name}')
+        run('exec', container, '/bin/chmod', '0755', f'/usr/local/bin/{name}')
+    run('exec', container, '/usr/bin/python3', '/usr/local/bin/supervisor-probe.py')
+
+
 def required_host_tun():
     path = "/dev/net/tun"
     try:
@@ -117,6 +132,7 @@ def main():
     binary = configured_domain_binary()
     unit_binary = configured_domain_binary('SATURN_DOMAIN_UNIT_BINARY')
     runtime_binary = configured_domain_binary('SATURN_RUNTIME_BINARY')
+    supervisor_binary = configured_domain_binary('SATURN_SUPERVISOR_BINARY')
     assert shutil.which('docker'), 'Docker is mandatory; this gate must not skip unsupported hosts'
     required_host_tun()
     suffix = uuid.uuid4().hex[:12]
@@ -130,11 +146,13 @@ COPY docker/entrypoint.sh docker/agent-ns.py docker/sqlite-temp.py /usr/local/bi
 COPY docker/tests/isolation_probe.py /usr/local/bin/isolation-probe.py
 COPY docker/tests/canvas_roots_probe.py /usr/local/bin/canvas-roots-probe.py
 COPY docker/tests/two_runtime_probe.py /usr/local/bin/two-runtime-probe.py
+COPY docker/tests/supervisor_probe.py /usr/local/bin/supervisor-probe.py
 COPY docker/tests/fixtures/pre-user-store /opt/probe/pre-user-store
 COPY docker/Caddyfile /app/Caddyfile
 RUN printf '#!/bin/bash\necho $$ >> ${SATURN_DATABASE__PATH%%/*}/saturn-starts\nwhile [[ ! -f ${SATURN_DATABASE__PATH%%/*}/restart ]]; do sleep 0.1; done\nrm ${SATURN_DATABASE__PATH%%/*}/restart\nexit 75\n' > /usr/local/bin/saturn \
  && printf '#!/bin/bash\necho $$ >> ${SATURN_DATABASE__PATH%%/*}/viz-starts\nexec sleep infinity\n' > /usr/local/bin/saturn-app-server \
  && printf '#!/bin/bash\necho $$ >> ${SATURN_DATABASE__PATH%%/*}/caddy-starts\nexec sleep infinity\n' > /usr/local/bin/caddy \
+ && printf '#!/bin/bash\necho $$ >> ${SATURN_DATABASE__PATH%%/*}/supervisor-starts\nexec sleep infinity\n' > /usr/local/bin/saturn-supervisor \
  && chmod +x /usr/local/bin/*
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 ''')
@@ -153,6 +171,9 @@ ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
                 time.sleep(1)
             run('exec', container, '/usr/bin/python3', '/usr/local/bin/isolation-probe.py')
             second_canvas(container)
+            # One supervisor per container: the default root's stack owns it.
+            run('exec', container, 'bash', '-ec',
+                f'test $(wc -l < /data/state/supervisor-starts) = 1 && ! test -e {SECOND_ROOT}/state/supervisor-starts')
             run_unit_test(container, unit_binary)
             run_domain_test(container, binary)
             baseline = run('exec', container, 'cat', '/data/state/caddy-starts', '/data/state/viz-starts', capture_output=True).stdout
@@ -168,11 +189,13 @@ ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
             assert baseline == after, 'worker exit killed trusted listeners'
             run('exec', container, 'bash', '-ec', 'kill -0 $(tail -1 /data/state/saturn-starts)')
             two_runtimes(f'{container}-pair', image, runtime_binary)
+            supervised_canvases(f'{container}-supervised', image, runtime_binary, supervisor_binary)
             denied = subprocess.run(['docker', 'run', '--rm', '-e', 'SATURN_AGENT_NS=0', image])
             assert denied.returncode != 0, 'disabled isolation started an unsafe stack'
             print('SATURN_PACKAGING_SMOKE=PASS')
         finally:
             subprocess.run(['docker', 'rm', '-fv', container, f'{container}-pair'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(['docker', 'rm', '-fv', f'{container}-supervised'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             subprocess.run(['docker', 'image', 'rm', image], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 

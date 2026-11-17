@@ -26,6 +26,7 @@
 # Builds all artifacts:
 #   /usr/local/bin/saturn               (from saturn/ in this repo)
 #   /usr/local/bin/saturn-app-server    (this workspace)
+#   /usr/local/bin/saturn-supervisor    (this workspace)
 #   /usr/local/bin/saturn-app-edge      (this workspace; edge stage only)
 #   /usr/local/bin/provision            (edge crate bin; edge stage only)
 #   /app/static/web/public/             (dx WASM bundle for the client)
@@ -71,8 +72,9 @@ COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry \
     --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git \
     --mount=type=cache,target=/build/visualizer/target,id=viz-target \
-    cargo build --release -p saturn-app-server ${SATURN_CARGO_FLAGS} \
-    && cp target/release/saturn-app-server /usr/local/bin/saturn-app-server
+    cargo build --release -p saturn-app-server -p saturn-supervisor ${SATURN_CARGO_FLAGS} \
+    && cp target/release/saturn-app-server /usr/local/bin/saturn-app-server \
+    && cp target/release/saturn-supervisor /usr/local/bin/saturn-supervisor
 
 # --- Visualizer WASM bundle ---
 # Shares the viz-target cache with the cargo build above so dx warm-loads.
@@ -161,6 +163,7 @@ WORKDIR /app
 # Binaries from the builder stage — edge binaries live in the edge stage only.
 COPY --from=builder /usr/local/bin/saturn            /usr/local/bin/saturn
 COPY --from=builder /usr/local/bin/saturn-app-server /usr/local/bin/saturn-app-server
+COPY --from=builder /usr/local/bin/saturn-supervisor /usr/local/bin/saturn-supervisor
 
 # Static WASM bundle (served by Caddy in tenant role).
 COPY --from=builder /app/static /app/static

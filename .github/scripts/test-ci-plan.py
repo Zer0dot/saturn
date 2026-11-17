@@ -51,16 +51,22 @@ class Selection(unittest.TestCase):
         self.assertFalse(plan['runtime'])
         self.assertEqual(plan['packages'], [])
 
+    def test_supervisor_changes_run_the_packaged_runtime_boundary(self):
+        plan = checks.affected(['crates/saturn-supervisor/src/router.rs'])
+        self.assertEqual(plan['packages'], ['saturn-supervisor'])
+        self.assertTrue(plan['runtime'] and plan['isolation'])
+        self.assertFalse(plan['harness'])
+
     def test_unknown_workflow_shared_or_empty_diff_fails_wide(self):
         for paths in ([], ['.github/workflows/ci.yml'], ['Dockerfile'], ['new-component/source.rs']):
             with self.subTest(paths=paths):
                 plan = checks.affected(paths)
-                self.assertEqual(len(plan['packages']), 5)
+                self.assertEqual(len(plan['packages']), 6)
                 self.assertTrue(all(plan[key] for key in ('runtime', 'macos', 'isolation', 'harness')))
 
     def test_cargo_lock_changes_reach_the_entire_containing_workspace(self):
         plan = checks.affected(['Cargo.lock'])
-        self.assertEqual(len(plan['packages']), 5)
+        self.assertEqual(len(plan['packages']), 6)
         self.assertFalse(plan['runtime'])
         self.assertFalse(plan['harness'])
 
@@ -244,7 +250,7 @@ import json, os, sys
 from pathlib import Path
 name = Path(sys.argv[0]).name
 with open(os.environ['TRACE'], 'a') as stream:
-    stream.write(json.dumps([name, sys.argv[1:], os.environ.get('SATURN_DOMAIN_TEST_BINARY'), os.environ.get('SATURN_DOMAIN_UNIT_BINARY'), os.environ.get('SATURN_RUNTIME_BINARY')]) + '\\n')
+    stream.write(json.dumps([name, sys.argv[1:], os.environ.get('SATURN_DOMAIN_TEST_BINARY'), os.environ.get('SATURN_DOMAIN_UNIT_BINARY'), os.environ.get('SATURN_RUNTIME_BINARY'), os.environ.get('SATURN_SUPERVISOR_BINARY')]) + '\\n')
 if name == 'sudo' and sys.argv[1] == 'env':
     os.execvp('env', ['env', *sys.argv[2:]])
 if name == 'bash' and 'workspace-bootstrap-smoke.sh' in sys.argv[1] and os.environ.get('FAIL_PROBE') == 'workspace':
@@ -255,7 +261,8 @@ if name == 'cargo':
     if os.environ.get('FAIL_CARGO') == '1':
         sys.exit(7)
     if sys.argv[1] == 'build':
-        print(json.dumps({'reason': 'compiler-artifact', 'target': {'name': 'saturn', 'kind': ['bin']}, 'profile': {'test': False}, 'executable': '/fixture/runtime'}))
+        supervisor = 'saturn-supervisor' in sys.argv
+        print(json.dumps({'reason': 'compiler-artifact', 'target': {'name': 'saturn-supervisor' if supervisor else 'saturn', 'kind': ['bin']}, 'profile': {'test': False}, 'executable': '/fixture/supervisor' if supervisor else '/fixture/runtime'}))
         sys.exit(0)
     unit = '--lib' in sys.argv
     print(json.dumps({'reason': 'compiler-artifact', 'target': {'name': 'saturn' if unit else 'managed_domain', 'kind': ['lib'] if unit else ['test']}, 'profile': {'test': True}, 'executable': '/fixture/unit' if unit else '/fixture/domain'}))
@@ -279,18 +286,19 @@ if name == 'cargo':
         self.assertTrue(any(name == 'cargo' and '--test' in args and 'target_shell' in args for name, args, *_ in calls))
         self.assertTrue(any(name == 'sudo' and args[0] == 'env' and 'SATURN_REQUIRE_USERNS_TEST=1' in args for name, args, *_ in calls))
         packaged = [call for call in calls if call[0] == 'python3']
-        self.assertEqual(packaged, [['python3', ['docker/tests/packaging-smoke.py'], '/fixture/domain', '/fixture/unit', '/fixture/runtime']])
+        self.assertEqual(packaged, [['python3', ['docker/tests/packaging-smoke.py'], '/fixture/domain', '/fixture/unit', '/fixture/runtime', '/fixture/supervisor']])
 
     def test_open_keeps_network_prerequisites_and_no_default_features(self):
         result, calls = self.exercise('open')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(any(name == 'sudo' and args == ['modprobe', 'tun'] for name, args, *_ in calls))
         cargo = [args for name, args, *_ in calls if name == 'cargo']
-        self.assertEqual([args[0] for args in cargo], ['test', 'build'])
-        for args in cargo:
+        self.assertEqual([args[0] for args in cargo], ['test', 'build', 'build'])
+        for args in cargo[:2]:
             self.assertIn('--no-default-features', args)
+        self.assertEqual(cargo[2][:3], ['build', '-p', 'saturn-supervisor'])
         self.assertEqual([call for call in calls if call[0] == 'python3'],
-                         [['python3', ['docker/tests/packaging-smoke.py'], '/fixture/domain', None, '/fixture/runtime']])
+                         [['python3', ['docker/tests/packaging-smoke.py'], '/fixture/domain', None, '/fixture/runtime', '/fixture/supervisor']])
 
     def test_hosted_packaged_proof_survives_earlier_probe_failure(self):
         for probe in ('workspace', 'userns'):
@@ -299,7 +307,7 @@ if name == 'cargo':
                 self.assertNotEqual(result.returncode, 0)
                 self.assertTrue(any(name == 'cargo' and 'target_shell' in args for name, args, *_ in calls))
                 self.assertEqual([call for call in calls if call[0] == 'python3'],
-                                 [['python3', ['docker/tests/packaging-smoke.py'], '/fixture/domain', '/fixture/unit', '/fixture/runtime']])
+                                 [['python3', ['docker/tests/packaging-smoke.py'], '/fixture/domain', '/fixture/unit', '/fixture/runtime', '/fixture/supervisor']])
 
     def test_compiler_pipeline_failure_cannot_be_reported_as_boundary_success(self):
         for auth in ('hosted', 'open'):

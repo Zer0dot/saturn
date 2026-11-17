@@ -1,0 +1,402 @@
+//! The router against stub upstreams: what reaches a canvas, and how.
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::extract::ws::{Message, WebSocketUpgrade};
+use axum::extract::Request;
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::Response;
+use axum::routing::{any, get};
+use axum::Router;
+use futures::{SinkExt, StreamExt};
+use http_body_util::BodyExt;
+use hyper_util::client::legacy::Client as HyperClient;
+use hyper_util::rt::TokioExecutor;
+use saturn_supervisor::canvas::{Canvas, State, Table};
+use saturn_supervisor::router::{router, Client, Routes};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+async fn serve(app: Router) -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    port
+}
+
+/// Runtime stub: echoes what it was sent, streams one SSE event and then
+/// stays open, and knows one session cookie.
+fn api() -> Router {
+    Router::new()
+        .route(
+            "/c/one/api/v1/canvas/access",
+            get(|headers: HeaderMap| async move {
+                let cookie = headers.get("cookie").and_then(|c| c.to_str().ok());
+                let seen =
+                    headers.get("origin").is_some() && headers.get("x-saturn-edge-proof").is_some();
+                match (cookie, seen) {
+                    (Some("session=member"), true) => StatusCode::NO_CONTENT,
+                    (Some("session=member"), false) => StatusCode::BAD_REQUEST,
+                    (Some(_), _) => StatusCode::FORBIDDEN,
+                    (None, _) => StatusCode::UNAUTHORIZED,
+                }
+            }),
+        )
+        // What the runtime's /me would say to an operator: the gate must not ask it.
+        .route("/c/one/api/v1/me", get(|| async { StatusCode::OK }))
+        .route(
+            "/c/one/api/v1/events",
+            get(|| async {
+                let events =
+                    futures::stream::once(async { Ok::<_, std::io::Error>("data: first\n\n") })
+                        .chain(futures::stream::pending());
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    Body::from_stream(events),
+                )
+            }),
+        )
+        .route(
+            "/c/one/api/v1/headers",
+            get(|headers: HeaderMap| async move {
+                let mut seen: Vec<String> = headers
+                    .iter()
+                    .map(|(name, value)| format!("{name}={}", value.to_str().unwrap()))
+                    .collect();
+                seen.sort();
+                (
+                    [
+                        ("connection", "x-reply-hop"),
+                        ("x-reply-hop", "1"),
+                        ("keep-alive", "timeout=5"),
+                        ("x-reply-kept", "1"),
+                    ],
+                    seen.join("\n"),
+                )
+            }),
+        )
+        .fallback(any(|request: Request| async move {
+            let host = request
+                .headers()
+                .get("host")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+            let uri = request.uri().to_string();
+            let method = request.method().to_string();
+            let body = request.into_body().collect().await.unwrap().to_bytes();
+            format!(
+                "{method} {uri} host={host} body={}",
+                String::from_utf8_lossy(&body)
+            )
+        }))
+}
+
+fn viz() -> Router {
+    Router::new().route(
+        "/ws",
+        get(|upgrade: WebSocketUpgrade| async move {
+            upgrade.on_upgrade(|mut socket| async move {
+                while let Some(Ok(Message::Text(text))) = socket.recv().await {
+                    let _ = socket
+                        .send(Message::Text(format!("viz:{text}").into()))
+                        .await;
+                }
+            })
+        }),
+    )
+}
+
+async fn stack() -> (u16, Table) {
+    let (api_port, viz_port) = (serve(api()).await, serve(viz()).await);
+    let table: Table = Arc::new(RwLock::new(BTreeMap::new()));
+    let canvas = |state| Canvas {
+        api_port,
+        viz_port,
+        state,
+        restarts: 0,
+    };
+    table
+        .write()
+        .unwrap()
+        .insert("one".into(), canvas(State::Ready));
+    table
+        .write()
+        .unwrap()
+        .insert("slow".into(), canvas(State::Starting));
+    table.write().unwrap().insert(
+        "dead".into(),
+        Canvas {
+            api_port: 1,
+            viz_port: 1,
+            state: State::Ready,
+            restarts: 0,
+        },
+    );
+    (
+        serve(router(Routes {
+            table: table.clone(),
+            client: Client::default(),
+        }))
+        .await,
+        table,
+    )
+}
+
+async fn call(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: &'static str,
+) -> Response<hyper::body::Incoming> {
+    call_with(port, method, path, body, &[]).await
+}
+
+async fn call_with(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: &'static str,
+    headers: &[(&str, &str)],
+) -> Response<hyper::body::Incoming> {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(format!("http://127.0.0.1:{port}{path}"))
+        .header("host", "canvas.example:8443");
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let request = request.body(Body::from(body)).unwrap();
+    HyperClient::builder(TokioExecutor::new())
+        .set_host(false)
+        .build_http()
+        .request(request)
+        .await
+        .unwrap()
+}
+
+async fn text(response: Response<hyper::body::Incoming>) -> String {
+    String::from_utf8(
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn canvas_requests_keep_their_path_host_and_body() {
+    let (port, _) = stack().await;
+    let response = call(port, "POST", "/c/one/api/v1/agents?x=1&y=%2F", "payload").await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        text(response).await,
+        "POST /c/one/api/v1/agents?x=1&y=%2F host=canvas.example:8443 body=payload"
+    );
+    let response = call(port, "GET", "/c/one/webhooks/token", "").await;
+    assert_eq!(
+        text(response).await,
+        "GET /c/one/webhooks/token host=canvas.example:8443 body="
+    );
+}
+
+/// The supervisor is a loopback hop behind Caddy, which has already replaced
+/// or dropped whatever forwarding headers the caller sent. It forwards those
+/// end-to-end headers exactly as Caddy set them and adds none of its own, so a
+/// canvas runtime sees what the default runtime sees; only per-hop headers
+/// stop here, in both directions.
+#[tokio::test]
+async fn hop_headers_stop_and_forwarding_headers_pass_unchanged() {
+    let (port, _) = stack().await;
+    let response = call_with(
+        port,
+        "GET",
+        "/c/one/api/v1/headers",
+        "",
+        &[
+            ("connection", "keep-alive, x-request-hop"),
+            ("x-request-hop", "1"),
+            ("keep-alive", "timeout=5"),
+            ("te", "trailers"),
+            ("upgrade", "h2c"),
+            ("proxy-authorization", "Basic c2VjcmV0"),
+            ("x-forwarded-for", "203.0.113.7"),
+            ("x-forwarded-proto", "https"),
+            ("x-saturn-external-proto", "https"),
+            ("cookie", "session=member"),
+        ],
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let headers = response.headers().clone();
+    assert_eq!(
+        text(response).await,
+        "cookie=session=member\n\
+         host=canvas.example:8443\n\
+         x-forwarded-for=203.0.113.7\n\
+         x-forwarded-proto=https\n\
+         x-saturn-external-proto=https"
+    );
+    assert_eq!(headers["x-reply-kept"], "1");
+    for name in ["x-reply-hop", "keep-alive", "upgrade"] {
+        assert!(!headers.contains_key(name), "{name}");
+    }
+    assert!(headers
+        .get("connection")
+        .is_none_or(|value| value != "x-reply-hop"));
+}
+
+#[tokio::test]
+async fn a_canvas_whose_runtime_is_gone_answers_at_once() {
+    let (port, _) = stack().await;
+    for path in ["/c/dead/api/v1/me", "/c/dead/health", "/c/dead/ws"] {
+        let response = tokio::time::timeout(Duration::from_secs(5), call(port, "GET", path, ""))
+            .await
+            .unwrap_or_else(|_| panic!("{path} hung"));
+        assert_eq!(response.status(), 503, "{path}");
+        assert_eq!(response.headers()["retry-after"], "1");
+        assert_eq!(text(response).await, r#"{"error":"canvas_not_ready"}"#);
+    }
+}
+
+#[tokio::test]
+async fn unknown_unready_and_default_never_reach_a_runtime() {
+    let (port, table) = stack().await;
+    for path in ["/c/nope/api/v1/me", "/c/nope/ws", "/c/nope"] {
+        let response = call(port, "GET", path, "").await;
+        assert_eq!(response.status(), 404, "{path}");
+        assert_eq!(text(response).await, r#"{"error":"unknown_canvas"}"#);
+    }
+    for path in ["/", "/api/v1/me", "/c/", "/c/a.b/health", "/cx/one/health"] {
+        assert_eq!(call(port, "GET", path, "").await.status(), 404, "{path}");
+    }
+    for path in ["/c/slow/health", "/c/slow/ws", "/c/dead/health"] {
+        let response = call(port, "GET", path, "").await;
+        assert_eq!(response.status(), 503, "{path}");
+        assert_eq!(response.headers()["retry-after"], "1");
+    }
+    for (path, location) in [
+        ("/c/default/api/v1/me?a=b", "/api/v1/me?a=b"),
+        ("/c/default", "/"),
+        ("/c/default/", "/"),
+        ("/c/default//evil.example/x", "/evil.example/x"),
+    ] {
+        let response = call(port, "POST", path, "").await;
+        assert_eq!(response.status(), 308, "{path}");
+        assert_eq!(response.headers()["location"], location);
+    }
+    table.write().unwrap().remove("one");
+    assert_eq!(call(port, "GET", "/c/one/health", "").await.status(), 404);
+}
+
+#[tokio::test]
+async fn sse_event_arrives_while_the_stream_stays_open() {
+    let (port, _) = stack().await;
+    let response = call(port, "GET", "/c/one/api/v1/events", "").await;
+    assert_eq!(response.headers()["content-type"], "text/event-stream");
+    let mut body = response.into_body();
+    let frame = tokio::time::timeout(Duration::from_secs(5), body.frame())
+        .await
+        .expect("first event is not buffered");
+    assert_eq!(
+        frame.unwrap().unwrap().into_data().unwrap(),
+        "data: first\n\n"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), body.frame())
+            .await
+            .is_err(),
+        "stream ended"
+    );
+}
+
+fn socket(
+    port: u16,
+    canvas: &str,
+    cookie: &str,
+) -> tokio_tungstenite::tungstenite::handshake::client::Request {
+    let mut request = format!("ws://127.0.0.1:{port}/c/{canvas}/ws")
+        .into_client_request()
+        .unwrap();
+    let headers = request.headers_mut();
+    if !cookie.is_empty() {
+        headers.insert("cookie", cookie.parse().unwrap());
+    }
+    headers.insert("origin", "http://canvas.example".parse().unwrap());
+    headers.insert("x-saturn-edge-proof", "proof".parse().unwrap());
+    request
+}
+
+#[tokio::test]
+async fn viz_socket_opens_only_for_a_caller_the_runtime_accepts() {
+    let (port, _) = stack().await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(socket(port, "one", "session=member"))
+        .await
+        .unwrap();
+    ws.send("hello".into()).await.unwrap();
+    assert_eq!(
+        ws.next().await.unwrap().unwrap().into_text().unwrap(),
+        "viz:hello"
+    );
+    ws.send("again".into()).await.unwrap();
+    assert_eq!(
+        ws.next().await.unwrap().unwrap().into_text().unwrap(),
+        "viz:again"
+    );
+
+    // The runtime's refusal is the router's answer: 403 for a non-member, 401 without a login.
+    for (cookie, status) in [("session=stranger", 403), ("", 401)] {
+        match tokio_tungstenite::connect_async(socket(port, "one", cookie)).await {
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                assert_eq!(response.status(), status)
+            }
+            other => panic!("non-member upgrade was not refused: {other:?}"),
+        }
+    }
+    // The gate forwards the caller's own headers, nothing invented.
+    let mut bare = socket(port, "one", "session=member");
+    bare.headers_mut().remove("x-saturn-edge-proof");
+    match tokio_tungstenite::connect_async(bare).await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            assert_eq!(response.status(), 400)
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn status_lists_canvases_for_loopback() {
+    let (port, _) = stack().await;
+    let status: serde_json::Value =
+        serde_json::from_str(&text(call(port, "GET", "/internal/status", "").await).await).unwrap();
+    let ids: Vec<_> = status
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["id"].as_str().unwrap(), c["state"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        ids,
+        [("dead", "ready"), ("one", "ready"), ("slow", "starting")]
+    );
+    assert!(
+        status[1]["api_port"].is_u64()
+            && status[1]["viz_port"].is_u64()
+            && status[1]["restarts"] == 0
+    );
+}

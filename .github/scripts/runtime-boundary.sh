@@ -35,6 +35,11 @@ test -n "$BINARY"
 RUNTIME=$(cargo build --manifest-path saturn/Cargo.toml "${flags[@]}" --bin saturn --message-format=json | jq -r 'select(.reason == "compiler-artifact" and .target.name == "saturn" and .target.kind == ["bin"]) | .executable // empty')
 test -n "$RUNTIME"
 export SATURN_RUNTIME_BINARY="$RUNTIME"
+# The root-run test above may have unpacked crates the runner cannot read.
+sudo chown -R "$(id -u):$(id -g)" "${CARGO_HOME:-$HOME/.cargo}/registry"
+SUPERVISOR=$(cargo build -p saturn-supervisor --message-format=json-render-diagnostics | jq -r 'select(.reason == "compiler-artifact" and .target.name == "saturn-supervisor" and .target.kind == ["bin"]) | .executable // empty')
+test -n "$SUPERVISOR"
+export SATURN_SUPERVISOR_BINARY="$SUPERVISOR"
 if [ "$AUTH" = hosted ]; then
   UNIT=$(cargo test --manifest-path saturn/Cargo.toml --lib --no-run --message-format=json | jq -r 'select(.reason == "compiler-artifact" and .target.kind == ["lib"] and .profile.test) | .executable // empty')
   test -n "$UNIT"

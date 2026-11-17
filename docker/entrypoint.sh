@@ -110,9 +110,10 @@ ANCHOR_PID=$!
 SATURN_PID=""
 VIZ_PID=""
 CADDY_PID=""
+SUPERVISOR_PID=""
 shutdown() {
   trap - INT TERM
-  for pid in "$SATURN_PID" "$VIZ_PID" "$CADDY_PID" "$ANCHOR_PID"; do
+  for pid in "$SUPERVISOR_PID" "$SATURN_PID" "$VIZ_PID" "$CADDY_PID" "$ANCHOR_PID"; do
     [[ -z "$pid" ]] || kill -TERM "$pid" 2>/dev/null || true
   done
   wait 2>/dev/null || true
@@ -157,12 +158,24 @@ if [[ "$ROLE" == tenant ]]; then
   VIZ_PID=$!
   /usr/local/bin/caddy run --config /app/Caddyfile --adapter caddyfile &
   CADDY_PID=$!
+  # The other canvases of this container: one supervisor, owned by the default
+  # root's stack. It starts nothing until the registry lists a canvas. An
+  # image from before the supervisor still serves its default canvas.
+  if [[ "$R" != /data ]]; then
+    :
+  elif [[ -x /usr/local/bin/saturn-supervisor ]]; then
+    /usr/local/bin/saturn-supervisor &
+    SUPERVISOR_PID=$!
+  else
+    echo "[entrypoint] no saturn-supervisor in this image; only the default canvas is served" >&2
+  fi
 fi
 while true; do
   /usr/local/bin/saturn &
   SATURN_PID=$!
   CORE_PIDS=("$SATURN_PID")
   [[ -z "$VIZ_PID" ]] || CORE_PIDS+=("$VIZ_PID" "$CADDY_PID")
+  [[ -z "$SUPERVISOR_PID" ]] || CORE_PIDS+=("$SUPERVISOR_PID")
   EXITED_PID=""
   if wait -n -p EXITED_PID "${CORE_PIDS[@]}"; then STATUS=0; else STATUS=$?; fi
   if [[ "$EXITED_PID" == "$SATURN_PID" && "$STATUS" == "$IMPORT_RESTART_CODE" ]]; then
