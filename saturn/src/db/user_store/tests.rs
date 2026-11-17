@@ -356,6 +356,40 @@ async fn store_write_completes_while_another_canvas_holds_its_write_lock() {
     assert_eq!(keys.get(ProviderName::Groq), Some("gsk-b"));
 }
 
+/// Wakes the test when a connection first waits on a lock.
+type LockWait = std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>;
+
+/// SQLite busy handler: signals the armed [`LockWait`], then keeps retrying
+/// like a busy timeout of about a minute.
+extern "C" fn report_lock_wait(
+    wait: *mut std::ffi::c_void,
+    retries: std::ffi::c_int,
+) -> std::ffi::c_int {
+    // SAFETY: `wait` is the leaked `LockWait` given to `sqlite3_busy_handler`.
+    let wait = unsafe { &*(wait as *const LockWait) };
+    if let Some(armed) = wait.lock().ok().and_then(|mut slot| slot.take()) {
+        let _ = armed.send(());
+    }
+    std::thread::sleep(Duration::from_millis(5));
+    std::ffi::c_int::from(retries < 12_000)
+}
+
+/// Replaces `conn`'s busy timeout with [`report_lock_wait`].
+async fn report_lock_waits(conn: &mut SqliteConnection) -> &'static LockWait {
+    let wait: &'static LockWait = Box::leak(Box::default());
+    let mut handle = conn.lock_handle().await.unwrap();
+    // SAFETY: live handle, locked for the call; `wait` is never freed.
+    let rc = unsafe {
+        libsqlite3_sys::sqlite3_busy_handler(
+            handle.as_raw_handle().as_ptr(),
+            Some(report_lock_wait),
+            wait as *const LockWait as *mut std::ffi::c_void,
+        )
+    };
+    assert_eq!(rc, libsqlite3_sys::SQLITE_OK);
+    wait
+}
+
 /// A canvas writer holds this canvas's database and then reaches for the
 /// store, as every `BEGIN IMMEDIATE` (dispatcher claims, callbacks) does. A
 /// skill delete running meanwhile must not already hold the store while it
@@ -366,9 +400,14 @@ async fn skill_deletes_do_not_deadlock_with_a_canvas_writer() {
     let dir = tempfile::tempdir().unwrap();
     let mut database = database(dir.path(), "saturn.db");
     database.busy_timeout_secs = 2;
+    database.max_connections = 2;
     let pool = open(&database, Some(&store(dir.path())), "default")
         .await
         .unwrap();
+    // One connection is the canvas writer; every pool call below gets the
+    // other, which reports when it starts waiting on a lock.
+    let mut canvas_writer = pool.acquire().await.unwrap();
+    let lock_wait = report_lock_waits(&mut pool.acquire().await.unwrap()).await;
 
     for release in [false, true] {
         let name = if release { "released" } else { "deleted" };
@@ -376,13 +415,15 @@ async fn skill_deletes_do_not_deadlock_with_a_canvas_writer() {
             .await
             .unwrap());
 
-        let mut held = pool.begin().await.unwrap();
+        let mut held = canvas_writer.begin().await.unwrap();
         sqlx::query("INSERT OR REPLACE INTO settings (key, value) VALUES ('held', ?)")
             .bind(name)
             .execute(&mut *held)
             .await
             .unwrap();
 
+        let (armed, waiting) = tokio::sync::oneshot::channel();
+        *lock_wait.lock().unwrap() = Some(armed);
         let deleter = tokio::spawn({
             let pool = pool.clone();
             async move {
@@ -393,20 +434,19 @@ async fn skill_deletes_do_not_deadlock_with_a_canvas_writer() {
                 }
             }
         });
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert!(
-            !deleter.is_finished(),
-            "{name}: waits for the canvas writer"
-        );
-
-        let started = std::time::Instant::now();
-        sqlx::query("DELETE FROM us.skills WHERE name = 'absent'")
-            .execute(&mut *held)
+        tokio::time::timeout(Duration::from_secs(60), waiting)
             .await
+            .unwrap_or_else(|_| panic!("{name}: never waited for the canvas writer"))
             .unwrap();
+
+        // Fails after the 2 s busy timeout if the waiting delete holds the
+        // store; its own wait outlasts that.
+        let reached = sqlx::query("DELETE FROM us.skills WHERE name = 'absent'")
+            .execute(&mut *held)
+            .await;
         assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "{name}: the store was locked by the waiting delete"
+            reached.is_ok(),
+            "{name}: the store was locked by the waiting delete: {reached:?}"
         );
         held.commit().await.unwrap();
 

@@ -2877,6 +2877,7 @@ dependencies = [
  "jsonwebtoken",
  "landlock",
  "libc",
+ "libsqlite3-sys",
  "mime_guess",
  "proptest",
  "rand 0.8.5",
