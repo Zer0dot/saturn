@@ -88,6 +88,7 @@ pub(super) fn executor_for(
         watcher_runtime: saturn::watcher::WatcherRuntime::new(),
         github_config: config.github.clone(),
         github_token_cache: saturn::github_app::GithubTokenCache::new(),
+        token_ratio: Default::default(),
     }
 }
 

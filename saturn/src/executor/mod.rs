@@ -144,6 +144,9 @@ pub struct ExecutorContext {
     pub github_config: crate::config::GithubConfig,
     /// Process-lifetime cache for the canvas installation token, shared across turns.
     pub github_token_cache: crate::github_app::GithubTokenCache,
+    /// Provider tokens per counted token for this agent's model; scales every
+    /// window, threshold and tail into counted tokens.
+    pub token_ratio: crate::context::calibration::TokenRatio,
 }
 
 impl ExecutorContext {
@@ -390,6 +393,13 @@ impl ExecutorContext {
         accepted: Option<Vec<db::Message>>,
     ) -> Result<(), ExecutorError> {
         crate::interrupt::register_turn_model(&self.interrupt_map, &agent.id, self.model.as_str());
+        self.token_ratio
+            .restore(
+                &self.pool,
+                crate::context::calibration::reading_agent(&agent),
+                self.model.as_str(),
+            )
+            .await;
         let ids = accepted
             .as_ref()
             .map(|messages| messages.iter().map(|m| m.id.clone()).collect::<Vec<_>>());

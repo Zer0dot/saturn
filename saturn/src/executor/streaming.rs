@@ -435,6 +435,11 @@ impl ExecutorContext {
             )))
             .with_tools(tools_def.clone());
             let mut options = self.chat_options(TURN_MAX_OUTPUT_TOKENS);
+            // Anthropic reports usage without a request change; its prompt
+            // size calibrates the counted budgets (context::calibration).
+            if context::calibration::is_anthropic_model(self.model.as_str()) {
+                options = options.with_capture_usage(true);
+            }
             let accounting = context::ingress::check_request_accounting(
                 &chat_req.messages,
                 &tools_def,
@@ -443,6 +448,8 @@ impl ExecutorContext {
             info!(
                 agent_id = %agent.id,
                 assembled_request_tokens = accounting.total_tokens(),
+                token_ratio = self.token_ratio.get(),
+                estimated_provider_tokens = self.token_ratio.real(accounting.total_tokens()),
                 history_and_system_tokens = accounting.history_tokens,
                 tool_schema_tokens = accounting.tool_schema_tokens,
                 native_tool_tokens = accounting.native_tool_tokens,
@@ -628,6 +635,42 @@ impl ExecutorContext {
                                 &mut chunk_buffer,
                                 &mut reasoning_buffer,
                             );
+                            if let Some(real) = end
+                                .captured_usage
+                                .as_ref()
+                                .and_then(|usage| usage.prompt_tokens)
+                            {
+                                let counted = accounting.total_tokens();
+                                let real = usize::try_from(real).unwrap_or(0);
+                                match self
+                                    .token_ratio
+                                    .record(
+                                        &self.pool,
+                                        agent
+                                            .ephemeral_parent_id
+                                            .is_none()
+                                            .then_some(agent.id.as_str()),
+                                        self.model.as_str(),
+                                        real,
+                                        counted,
+                                    )
+                                    .await
+                                {
+                                    Some(ratio) => info!(
+                                        agent_id = %agent.id,
+                                        provider_prompt_tokens = real,
+                                        counted_prompt_tokens = counted,
+                                        token_ratio = ratio,
+                                        "Calibrated token ratio from provider usage"
+                                    ),
+                                    None => warn!(
+                                        agent_id = %agent.id,
+                                        provider_prompt_tokens = real,
+                                        counted_prompt_tokens = counted,
+                                        "Ignored implausible provider prompt usage"
+                                    ),
+                                }
+                            }
                             if is_refusal_stop(end.captured_stop_reason.as_ref()) {
                                 match super::llm_retry::failure_backoff(
                                     &self.pool,

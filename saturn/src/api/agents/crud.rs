@@ -572,7 +572,7 @@ pub(super) async fn retry_agent_handler(
         .as_deref()
         .is_some_and(|m| m.contains(crate::dispatcher::COMPACTION_HALT_MESSAGE));
 
-    let context_config = {
+    let (model, context_config) = {
         let overrides = state
             .model_context
             .read()
@@ -591,22 +591,27 @@ pub(super) async fn retry_agent_handler(
             &state.config,
             &tiers.default_model,
         );
-        crate::dispatcher::resolve_agent_context_config(
+        let context_config = crate::dispatcher::resolve_agent_context_config(
             &model,
             &overrides,
             &discovered,
             &models,
             &state.config.context,
-        )
+        );
+        (model, context_config)
     };
     // The guard measures history + system prompt + tool schemas, so budgeting
     // history at the whole threshold leaves the retried turn tripping it
     // again; halving what the schemas leave covers the rest, which isn't
     // measurable here. The floor keeps a threshold under the fixed overhead
     // from wiping a history that truncation could never have rescued anyway.
+    let reading_agent = crate::context::calibration::reading_agent(&agent);
+    let ratio = crate::context::calibration::TokenRatio::for_agent(reading_agent, &model);
+    ratio.restore(&state.pool, reading_agent, &model).await;
     let history_budget = {
         let schemas = crate::context::count_tools_def_tokens(&crate::tools::get_tool_definitions());
-        let threshold = context_config.compact_threshold;
+        // Thresholds are provider tokens; the history is counted in cl100k.
+        let threshold = ratio.counted(context_config.compact_threshold);
         (threshold.saturating_sub(schemas) / 2).max(threshold / 4)
     };
     let dropped = if !halted_on_compaction {

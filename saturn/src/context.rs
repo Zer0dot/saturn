@@ -1,5 +1,6 @@
 //! Auto-compacts agent history once it exceeds a configured token threshold.
 
+pub mod calibration;
 pub(crate) mod ingress;
 mod working_history;
 

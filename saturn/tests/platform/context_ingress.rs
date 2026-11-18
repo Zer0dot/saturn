@@ -1088,6 +1088,19 @@ async fn dispatcher_preserves_full_custom_policy_across_opus_and_sol_model_switc
         .execute(&state.pool)
         .await
         .unwrap();
+    // The fake provider reports no usable usage, so seed the Opus reading a
+    // real first response would leave (cl100k-sized here). Uncalibrated, the
+    // 2.0 default would put this ~220k standing policy over the 400k trigger.
+    saturn::context::calibration::TokenRatio::default()
+        .record(
+            &state.pool,
+            Some(&agent.id),
+            "anthropic::claude-opus-5-5",
+            1_000,
+            1_000,
+        )
+        .await;
+    let mut events = state.events.subscribe();
     let _dispatcher = start_dispatcher(&state, client);
     // Reported names are routed through their real protocol adapters into the
     // fake provider; this makes no claim about those models' live availability.
@@ -1109,6 +1122,13 @@ async fn dispatcher_preserves_full_custom_policy_across_opus_and_sol_model_switc
         2,
         "normal policy must not require compaction or retry"
     );
+    // Calibrated, the standing policy fits the 400k trigger: no compaction.
+    while let Ok(event) = events.try_recv() {
+        assert!(
+            !matches!(event, saturn::events::SystemEvent::CompactionStarted { .. }),
+            "unshrinkable standing context must not compact"
+        );
+    }
     for body in requests {
         let body: Value = serde_json::from_str(&body).unwrap();
         let policy = if let Some(text) = body["system"].as_str() {
@@ -2068,4 +2088,120 @@ async fn compaction_runs_before_a_threshold_above_the_input_budget() {
     // 24,976-token budget the old trigger could never reach.
     // Growth is replayed visible text, so the request itself crosses it.
     assert!(signed_loop_completes(26_000, 30_000, 16, 1, 3).await >= 1);
+}
+
+/// Anthropic stand-in for a growing tool loop whose streamed responses report
+/// prompt usage as `numerator / denominator` of the request body's bytes;
+/// `None` keeps the fixture's implausible 3 tokens (no reading).
+#[derive(Clone)]
+struct UsageLoop {
+    rounds: Arc<Mutex<VecDeque<String>>>,
+    summaries: Arc<Mutex<usize>>,
+    usage: Option<(usize, usize)>,
+}
+
+impl Respond for UsageLoop {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        if body["stream"] != true {
+            *self.summaries.lock().unwrap() += 1;
+            return ResponseTemplate::new(200).set_body_json(json!({
+                "id":"summary", "type":"message", "role":"assistant", "model":body["model"],
+                "content":[{"type":"text", "text":"Summary retained."}],
+                "stop_reason":"end_turn", "stop_sequence":null,
+                "usage":{"input_tokens":1, "output_tokens":2}
+            }));
+        }
+        let mut round = self.rounds.lock().unwrap().pop_front().unwrap_or_else(|| {
+            super::reasoning_continuity::anthropic(&[json!({"type":"text", "text":"LOOP_DONE"})])
+        });
+        if let Some((numerator, denominator)) = self.usage {
+            let reported = request.body.len() * numerator / denominator;
+            round = round.replacen(
+                "\"input_tokens\":3",
+                &format!("\"input_tokens\":{reported}"),
+                1,
+            );
+        }
+        ResponseTemplate::new(200)
+            .insert_header("content-type", "text/event-stream")
+            .set_body_string(round)
+    }
+}
+
+/// One Claude turn of ten growing tool rounds on a 400k window with
+/// `threshold`, starting from `start_ratio`; returns the summaries it needed
+/// and the ratio it ended with.
+async fn usage_loop(
+    threshold: usize,
+    usage: Option<(usize, usize)>,
+    start_ratio: f64,
+) -> (usize, f64) {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::create_dir(directory.path().join("uploads")).unwrap();
+    std::fs::create_dir(directory.path().join("owner")).unwrap();
+    let pool = test_pool().await;
+    let agent = create_test_agent(&pool, "Owner", None).await;
+    let server = MockServer::start().await;
+    let provider = UsageLoop {
+        rounds: Default::default(),
+        summaries: Default::default(),
+        usage,
+    };
+    let text = "record the orchestration outcome for the owner. ".repeat(100);
+    for round in 0..10 {
+        provider.rounds.lock().unwrap().push_back(super::reasoning_continuity::anthropic(&[
+            json!({"type":"text", "text":format!("{round}.0: {text}")}),
+            json!({"type":"text", "text":format!("{round}.1: {text}")}),
+            json!({"type":"tool_use", "id":format!("toolu_{round}"), "name":"search_agents", "input":{"query":"continuity"}}),
+        ]));
+    }
+    Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(provider.clone())
+        .mount(&server)
+        .await;
+    let mut context =
+        super::redispatch_skip::executor_for(pool, format!("{}/", server.uri()), "claude-opus-4-8");
+    context.provider_keys.write().unwrap().set(
+        saturn::provider_keys::ProviderName::Anthropic,
+        "hermetic-key".into(),
+    );
+    context.uploads_dir = directory.path().join("uploads").to_str().unwrap().into();
+    context.workspace_dir = Some(directory.path().join("owner"));
+    context.skills_config.enabled = false;
+    context.context_config.max_tokens = 400_000;
+    context.context_config.compact_threshold = threshold;
+    context.context_config.compact_tail_tokens = 2_000;
+    context.token_ratio = saturn::context::calibration::TokenRatio::new(start_ratio);
+    create_test_message(&context.pool, &agent.id, "USAGE_LOOP").await;
+    let ratio = context.token_ratio.clone();
+    let (_sender, receiver) = tokio::sync::watch::channel(None);
+    context
+        .execute(agent, receiver)
+        .await
+        .expect("the usage loop completes");
+    let bodies = bodies(&server).await;
+    assert!(bodies.iter().any(|body| body.contains("toolu_9")));
+    let summaries = *provider.summaries.lock().unwrap();
+    (summaries, ratio.get())
+}
+
+#[tokio::test]
+async fn real_prompt_usage_triggers_compaction_cl100k_alone_misses() {
+    // Usage reports ~2.3-2.5x the counted request: the history never reaches
+    // a 60k threshold in cl100k, but the provider's own count does.
+    assert_eq!(usage_loop(60_000, None, 1.0, false).await, (0, 1.0));
+    let (summaries, ratio) = usage_loop(60_000, Some((1, 2)), 1.0, false).await;
+    assert!(summaries >= 1);
+    assert!(ratio > 2.0, "{ratio}");
+}
+
+#[tokio::test]
+async fn real_prompt_usage_below_cl100k_defers_compaction() {
+    // Usage reports ~0.6x the counted request: cl100k alone crosses a 25k
+    // threshold, but the provider's own count stays under it.
+    assert!(usage_loop(25_000, None, 1.0, false).await.0 >= 1);
+    let (summaries, ratio) = usage_loop(25_000, Some((1, 8)), 1.0, false).await;
+    assert_eq!(summaries, 0);
+    assert!(ratio < 1.0, "{ratio}");
 }

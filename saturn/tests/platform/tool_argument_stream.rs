@@ -205,6 +205,7 @@ pub(super) fn executor(
         watcher_runtime: state.watcher.clone(),
         github_config: state.config.github.clone(),
         github_token_cache: saturn::github_app::GithubTokenCache::new(),
+        token_ratio: Default::default(),
     }
 }
 

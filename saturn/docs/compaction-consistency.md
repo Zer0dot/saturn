@@ -27,10 +27,22 @@ captured rows, reorders, fork-bound changes, and termination remain incompatible
 never commit a stale summary. After commit, the caller reloads the actual resulting
 history before any normal provider request.
 
+## Provider-token calibration
+
+Windows, thresholds and tails are provider tokens; Saturn counts `cl100k_base`
+(no Claude tokenizer is public). Each streamed Anthropic response captures usage,
+and `prompt_tokens` (input + cache creation + cache read) ÷ Saturn's count of that
+same request becomes the agent's ratio for that model (`context::calibration`):
+readings below 0.5 are ignored, readings above 3.0 are capped. The compaction
+trigger, input budget, final ingress check, retained tail, summarizer budget and
+retry truncation divide by it, so `ratio × counted` = last real count + the scaled
+cl100k estimate of what was added since. Before a reading (new agent, new model,
+restart), Anthropic models assume 2.0; other providers keep 1.0 (plain cl100k).
+
 ## Recent-history budget
 
 - Reduce historical tools to bounded identity/inputs and outcome metadata; omit output bodies. Unconfirmed execution stays unknown, never replayed automatically.
-- Retain recent projected rows in `cl100k_base` tokens: override `retain_percent` × effective threshold, or global `compact_tail_tokens`. Existing summaries count; the new summary/prompt/schemas are separate overhead.
+- Retain recent projected rows in `cl100k_base` tokens (the tail ÷ the calibration ratio): override `retain_percent` × effective threshold, or global `compact_tail_tokens`. Existing summaries count; the new summary/prompt/schemas are separate overhead.
 - A crossing row becomes a counted UTF-8 boundary excerpt; summarize its full projected content with the older prefix. If even its marker cannot fit, summarize that row without an excerpt.
 - Projection fitting the budget retains every row with a non-answer marker, without a provider summary. Zero budget or inherited fork history uses whole replacement.
 - Refuse summarizer dispatch above the model window minus explicit output reservation, with token-only diagnostics and history unchanged.

@@ -99,13 +99,9 @@ pub fn discovered_threshold(max_tokens: usize) -> usize {
     }
 }
 
-/// Claude's tokenizer yields up to ~2x the cl100k tokens Saturn counts.
-const CLAUDE_TOKEN_UNDERCOUNT: usize = 2;
-
-/// Claude windows up to this size keep [`discovered_threshold`]: the
-/// undercount rule would cut a 200k window's default from 136k to 68k, which
-/// is pending a decision.
-const CLAUDE_UNDERCOUNTED_ABOVE: usize = 200_000;
+/// Seeded Claude thresholds never exceed this many provider tokens (zer0dot:
+/// "a compact thresh under 500k"), so a 1M window compacts at 400k.
+const CLAUDE_SEEDED_THRESHOLD_CAP: usize = 400_000;
 
 /// Whether `model` names a Claude model, in any `adapter::` or `vendor/`
 /// spelling.
@@ -117,15 +113,13 @@ pub fn is_claude_model(model: &str) -> bool {
         .starts_with("claude-")
 }
 
-/// Default compact threshold for `model` on a seeded (not user-set) window.
-/// A Claude window above 200k seeds half the usual threshold, so a full
-/// history counted 2x low still leaves the turn's output reservation inside
-/// the real window: 1M seeds 400k. Every other window uses
-/// [`discovered_threshold`].
+/// Default compact threshold for `model` on a seeded (not user-set) window:
+/// [`discovered_threshold`], capped at 400k provider tokens for Claude (only
+/// windows above 500k reach the cap, e.g. the 1M window).
 pub fn seeded_threshold(model: &str, max_tokens: usize) -> usize {
     let threshold = discovered_threshold(max_tokens);
-    if is_claude_model(model) && max_tokens > CLAUDE_UNDERCOUNTED_ABOVE {
-        threshold / CLAUDE_TOKEN_UNDERCOUNT
+    if is_claude_model(model) {
+        threshold.min(CLAUDE_SEEDED_THRESHOLD_CAP)
     } else {
         threshold
     }
@@ -191,7 +185,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_windows_above_200k_seed_half_the_threshold() {
+    fn claude_seeded_thresholds_cap_at_400k() {
         for model in [
             "claude-opus-5-5",
             "anthropic::claude-opus-5-5",
@@ -199,24 +193,16 @@ mod tests {
         ] {
             assert!(is_claude_model(model), "{model}");
             assert_eq!(seeded_threshold(model, 1_000_000), 400_000, "{model}");
-            // 200k keeps the plain seeding pending a decision.
+            assert_eq!(seeded_threshold(model, 2_000_000), 400_000, "{model}");
+            // Smaller windows keep the standard seeding.
+            assert_eq!(seeded_threshold(model, 500_000), 400_000, "{model}");
+            assert_eq!(seeded_threshold(model, 300_000), 236_000, "{model}");
             assert_eq!(seeded_threshold(model, 200_000), 136_000, "{model}");
         }
         for model in ["gpt-test", "gemini::gemini-3.7-pro", "kimi-claude-k2"] {
             assert!(!is_claude_model(model), "{model}");
             assert_eq!(seeded_threshold(model, 1_000_000), 800_000, "{model}");
         }
-        // At a 2x undercount a full history plus the output reservation
-        // stays inside the real window.
-        let output = crate::executor::TURN_MAX_OUTPUT_TOKENS as usize;
-        for window in [200_001, 250_000, 300_000, 500_000, 1_000_000, 2_000_000] {
-            let threshold = seeded_threshold("claude-opus-5-5", window);
-            assert!(
-                threshold * CLAUDE_TOKEN_UNDERCOUNT + output <= window,
-                "{window}"
-            );
-        }
-        assert_eq!(seeded_threshold("claude-sonnet-5", 300_000), 118_000);
     }
 
     #[test]

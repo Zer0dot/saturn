@@ -401,6 +401,10 @@ fn build_turn_context(
             cap,
         )
     };
+    let token_ratio = crate::context::calibration::TokenRatio::for_agent(
+        crate::context::calibration::reading_agent(agent),
+        &agent_model,
+    );
     ExecutorContext {
         pool: turn.pool.clone(),
         model: Arc::new(agent_model),
@@ -433,6 +437,7 @@ fn build_turn_context(
         watcher_runtime: turn.watcher.clone(),
         github_config: turn.config.github.clone(),
         github_token_cache: turn.github_token_cache.clone(),
+        token_ratio,
     }
 }
 
@@ -1437,7 +1442,7 @@ mod tests {
         };
 
         // Nothing reported: the claude-opus-* family default, compacting at
-        // 400k counted tokens (Claude counts up to 2x cl100k).
+        // the 400k Claude cap.
         let eff = resolve(&none, &Vec::new(), &Default::default());
         assert_eq!(eff.max_tokens, 1_000_000);
         assert_eq!(eff.compact_threshold, 400_000);
@@ -1450,7 +1455,7 @@ mod tests {
         assert_eq!(eff.compact_threshold, 400_000);
 
         // A managed window beats the family default, even when smaller;
-        // 200k windows keep the plain seeding (136k).
+        // 200k windows keep the standard seeding (136k).
         let eff = resolve(&none, &Vec::new(), &login);
         assert_eq!(eff.max_tokens, 200_000);
         assert_eq!(eff.compact_threshold, 136_000);
@@ -1590,8 +1595,7 @@ mod tests {
             &cfg.context,
         );
         assert_eq!(eff.max_tokens, 500_000);
-        // Claude windows above 200k seed half the usual 400k.
-        assert_eq!(eff.compact_threshold, 200_000);
+        assert_eq!(eff.compact_threshold, 400_000);
         assert_eq!(eff.compact_tail_tokens, cfg.context.compact_tail_tokens);
     }
 

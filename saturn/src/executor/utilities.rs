@@ -340,13 +340,16 @@ impl ExecutorContext {
             .saturating_sub(self.request_framing_tokens())
     }
 
-    /// What the provider accepts: the window minus the turn's output
-    /// reservation. Only the final, framed request is checked against it.
+    /// What the provider accepts, in counted tokens: the window minus the
+    /// turn's output reservation. Only the final, framed request is checked
+    /// against it.
     pub(super) fn provider_input_budget(&self) -> usize {
-        self.context_config.max_tokens.saturating_sub(
-            self.chat_options(TURN_MAX_OUTPUT_TOKENS)
-                .max_tokens
-                .unwrap_or(0) as usize,
+        self.token_ratio.counted(
+            self.context_config.max_tokens.saturating_sub(
+                self.chat_options(TURN_MAX_OUTPUT_TOKENS)
+                    .max_tokens
+                    .unwrap_or(0) as usize,
+            ),
         )
     }
 
@@ -356,13 +359,19 @@ impl ExecutorContext {
         crate::context::count_history_tokens(&framing)
     }
 
-    /// Token count at which compaction runs. A configured threshold above the
-    /// input budget would leave a band where requests are rejected before
-    /// compaction is ever tried, so the budget caps it.
+    /// Counted token count at which compaction runs. A configured threshold
+    /// above the input budget would leave a band where requests are rejected
+    /// before compaction is ever tried, so the budget caps it.
     pub(super) fn compaction_trigger(&self) -> usize {
-        self.context_config
-            .compact_threshold
+        self.token_ratio
+            .counted(self.context_config.compact_threshold)
             .min(self.input_budget())
+    }
+
+    /// Recent history kept through compaction, in counted tokens.
+    pub(super) fn compaction_tail(&self) -> usize {
+        self.token_ratio
+            .counted(self.context_config.compact_tail_tokens)
     }
 
     pub(super) fn bound_context(&self, messages: &mut Vec<ChatMessage>) -> std::io::Result<bool> {
@@ -492,10 +501,13 @@ impl ExecutorContext {
                 self.model.as_str(),
                 &self.client,
                 &self.events,
-                self.context_config.compact_tail_tokens,
-                Some(self.context_config.max_tokens.saturating_sub(
-                    self.compaction_chat_options().max_tokens.unwrap_or(0) as usize,
-                )),
+                self.compaction_tail(),
+                Some(
+                    self.token_ratio
+                        .counted(self.context_config.max_tokens.saturating_sub(
+                            self.compaction_chat_options().max_tokens.unwrap_or(0) as usize,
+                        )),
+                ),
                 Some(self.archive()),
                 &self.compaction_chat_options(),
                 Some(&mut *interrupt_rx),
