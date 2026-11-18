@@ -30,14 +30,19 @@ history before any normal provider request.
 ## Provider-token calibration
 
 Windows, thresholds and tails are provider tokens; Saturn counts `cl100k_base`
-(no Claude tokenizer is public). Each streamed Anthropic response captures usage,
-and `prompt_tokens` (input + cache creation + cache read) ÷ Saturn's count of that
-same request becomes the agent's ratio for that model (`context::calibration`):
+(no Claude tokenizer is public). Each streamed response captures usage on adapters
+whose usage covers the whole prompt (Anthropic, Gemini, OpenAI Responses, the
+OpenAI chat protocol incl. OpenRouter and custom `openai::` providers, Cohere; not
+Bedrock or Ollama, whose counts can omit cached tokens), and `prompt_tokens`
+(cached tokens included; for Anthropic input + cache creation + cache read) ÷
+Saturn's count of that same request becomes the agent's ratio for that model
+(`context::calibration::calibrates_from_usage` lists each adapter's field):
 readings below 0.5 are ignored, readings above 3.0 are capped. The compaction
 trigger, input budget, final ingress check, retained tail, summarizer budget and
 retry truncation divide by it, so `ratio × counted` = last real count + the scaled
 cl100k estimate of what was added since. Before a reading (new agent, new model,
-restart), Anthropic models assume 2.0; other providers keep 1.0 (plain cl100k).
+restart), Claude models (`claude-*` in any adapter/vendor spelling) assume 2.0;
+other models keep 1.0 (plain cl100k).
 
 ## Recent-history budget
 

@@ -3,9 +3,10 @@
 //! Windows, thresholds and tails are provider tokens, but no Claude tokenizer
 //! is available, so Saturn counts cl100k and scales by the ratio the provider
 //! reported for the last request it sent for the same agent and model
-//! (`usage.prompt_tokens` ÷ Saturn's count of that request). Before any
-//! reading, Anthropic models assume a conservative ratio; every other provider
-//! keeps the plain cl100k count. Readings persist per agent in `settings`
+//! (`usage.prompt_tokens` ÷ Saturn's count of that request), on every adapter
+//! whose usage covers the whole prompt ([`calibrates_from_usage`]). Before any
+//! reading, Claude models assume a conservative ratio on any adapter; every
+//! other model keeps the plain cl100k count. Readings persist per agent in `settings`
 //! (`token_ratio:<agent id>`), so a restart doesn't fall back to the default.
 //! Ephemeral forks share their parent's history, so they start from the
 //! parent's reading and never store their own.
@@ -14,8 +15,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
-/// Ratio assumed for Anthropic models before the provider reports usage.
-pub const ANTHROPIC_DEFAULT_RATIO: f64 = 2.0;
+/// Ratio assumed for Claude models before the provider reports usage.
+pub const CLAUDE_DEFAULT_RATIO: f64 = 2.0;
 
 /// Readings below this are treated as misreported (e.g. a gateway omitting
 /// cached tokens) and ignored rather than shrinking the counted budget.
@@ -36,10 +37,77 @@ pub fn reading_agent(agent: &crate::db::Agent) -> &str {
     agent.ephemeral_parent_id.as_deref().unwrap_or(&agent.id)
 }
 
-/// Whether genai routes `model` to the Anthropic adapter.
-pub fn is_anthropic_model(model: &str) -> bool {
-    genai::adapter::AdapterKind::from_model(model)
-        .is_ok_and(|kind| kind == genai::adapter::AdapterKind::Anthropic)
+/// The ratio `model` starts from before its first reading: Claude's tokenizer
+/// yields up to ~2x cl100k whichever adapter or vendor spelling reaches it.
+pub fn default_ratio(model: &str) -> f64 {
+    if crate::config::is_claude_model(model) {
+        CLAUDE_DEFAULT_RATIO
+    } else {
+        1.0
+    }
+}
+
+/// Whether `model`'s adapter reports the whole prompt, cached tokens
+/// included, as genai's streamed `usage.prompt_tokens`, so its readings can
+/// calibrate. Capturing usage adds `stream_options.include_usage` to
+/// OpenAI-protocol requests; the other adapters report it unasked.
+///
+/// - Anthropic and MiniMax (Anthropic protocol), and Vertex's Anthropic
+///   publisher: `input_tokens + cache_creation_input_tokens +
+///   cache_read_input_tokens`.
+/// - Gemini and Vertex's Google publisher: `promptTokenCount` (includes
+///   `cachedContentTokenCount`) + `toolUsePromptTokenCount`; Gemini
+///   Interactions: `total_input_tokens` + tool-use tokens.
+/// - OpenAI Responses (incl. Codex login): `input_tokens` (includes cached).
+/// - OpenAI chat protocol (OpenAI, OpenRouter, Groq via `x_groq.usage`,
+///   DeepSeek, xAI, Mistral, Together, Fireworks, Kimi/Moonshot, Z.ai/BigModel,
+///   GitHub Copilot and the other OpenAI-compatible gateways, incl. custom
+///   `openai::` providers): `prompt_tokens` (includes `cached_tokens`).
+/// - Cohere: `tokens.input_tokens`.
+///
+/// Excluded (no readings; the model keeps its default ratio):
+/// - Bedrock: genai maps `prompt_tokens` to `inputTokens`, which omits
+///   `cacheReadInputTokens`/`cacheWriteInputTokens`.
+/// - Ollama and Ollama Cloud: `prompt_eval_count` depends on the server
+///   version and KV-cache reuse, so a cached prefix can go uncounted.
+/// - Any adapter not listed.
+pub fn calibrates_from_usage(model: &str) -> bool {
+    use genai::adapter::AdapterKind as Kind;
+    matches!(
+        Kind::from_model(model),
+        Ok(Kind::Anthropic
+            | Kind::MiniMax
+            | Kind::Vertex
+            | Kind::Gemini
+            | Kind::GeminiIx
+            | Kind::OpenAIResp
+            | Kind::OpenAI
+            | Kind::OpenRouter
+            | Kind::Groq
+            | Kind::DeepSeek
+            | Kind::Xai
+            | Kind::Mistral
+            | Kind::Together
+            | Kind::Fireworks
+            | Kind::Kimi
+            | Kind::Moonshot
+            | Kind::Zai
+            | Kind::BigModel
+            | Kind::GithubCopilot
+            | Kind::Aihubmix
+            | Kind::Aliyun
+            | Kind::QwenCloud
+            | Kind::Baidu
+            | Kind::Nebius
+            | Kind::Mimo
+            | Kind::Omlx
+            | Kind::OpenCodeGo
+            | Kind::AtlasCloud
+            | Kind::Requesty
+            | Kind::ApiRoute
+            | Kind::Heabsy
+            | Kind::Cohere)
+    )
 }
 
 /// A turn's ratio, shared by its budget checks and updated after every
@@ -61,13 +129,7 @@ impl TokenRatio {
 
     /// The agent's last reading for `model`, else the model's default.
     pub fn for_agent(agent_id: &str, model: &str) -> Self {
-        Self::new(
-            reading(agent_id, model).unwrap_or(if is_anthropic_model(model) {
-                ANTHROPIC_DEFAULT_RATIO
-            } else {
-                1.0
-            }),
-        )
+        Self::new(reading(agent_id, model).unwrap_or_else(|| default_ratio(model)))
     }
 
     /// Adopt the agent's persisted reading for `model` when this process has
@@ -184,7 +246,7 @@ mod tests {
         let agent = "calibration-unit-agent";
         let opus = "anthropic::claude-opus-5-5";
         let ratio = TokenRatio::for_agent(agent, opus);
-        assert_eq!(ratio.get(), ANTHROPIC_DEFAULT_RATIO);
+        assert_eq!(ratio.get(), CLAUDE_DEFAULT_RATIO);
         assert_eq!(TokenRatio::for_agent(agent, "gpt-5.5").get(), 1.0);
 
         assert_eq!(
@@ -197,18 +259,18 @@ mod tests {
         assert_eq!(TokenRatio::for_agent(agent, opus).get(), 1.3);
         assert_eq!(
             TokenRatio::for_agent(agent, "claude-sonnet-4-6").get(),
-            ANTHROPIC_DEFAULT_RATIO
+            CLAUDE_DEFAULT_RATIO
         );
 
         // A restart (empty process cache) restores the persisted reading.
         READINGS.lock().unwrap().remove(agent);
         let restarted = TokenRatio::for_agent(agent, opus);
-        assert_eq!(restarted.get(), ANTHROPIC_DEFAULT_RATIO);
+        assert_eq!(restarted.get(), CLAUDE_DEFAULT_RATIO);
         restarted.restore(&pool, agent, opus).await;
         assert_eq!(restarted.get(), 1.3);
         let other = TokenRatio::for_agent(agent, "claude-sonnet-4-6");
         other.restore(&pool, agent, "claude-sonnet-4-6").await;
-        assert_eq!(other.get(), ANTHROPIC_DEFAULT_RATIO);
+        assert_eq!(other.get(), CLAUDE_DEFAULT_RATIO);
 
         // A fork's reading only lasts its turn.
         let fork = TokenRatio::for_agent(agent, opus);
@@ -229,5 +291,62 @@ mod tests {
             Some(MAX_RATIO)
         );
         assert_eq!(ratio.record(&pool, Some(agent), opus, 9_000, 0).await, None);
+    }
+
+    #[test]
+    fn claude_starts_at_the_conservative_ratio_on_any_adapter() {
+        for model in [
+            "claude-opus-5-5",
+            "anthropic::claude-opus-5-5",
+            "open_router::anthropic/claude-sonnet-4.5",
+            "openai::anthropic/claude-sonnet-4.5",
+            "github_copilot::anthropic/claude-sonnet-4-6",
+            "vertex::claude-sonnet-4-6",
+            "bedrock_api::us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        ] {
+            assert_eq!(default_ratio(model), CLAUDE_DEFAULT_RATIO, "{model}");
+            assert_eq!(
+                TokenRatio::for_agent("calibration-default-agent", model).get(),
+                CLAUDE_DEFAULT_RATIO,
+                "{model}"
+            );
+        }
+        for model in [
+            "gpt-5.5",
+            "open_router::openai/gpt-5.5",
+            "gemini::gemini-3.7-pro",
+            "anthropic::glm-4.6",
+            "kimi-claude-k2",
+        ] {
+            assert_eq!(default_ratio(model), 1.0, "{model}");
+        }
+    }
+
+    #[test]
+    fn only_adapters_reporting_the_whole_prompt_calibrate() {
+        for model in [
+            "claude-opus-5-5",
+            "open_router::anthropic/claude-sonnet-4.5",
+            "openai::anthropic/claude-sonnet-4.5",
+            "gpt-4o",
+            "openai_resp::gpt-5.5",
+            "gemini-2.5-pro",
+            "vertex::claude-sonnet-4-6",
+            "groq::llama-3.3-70b-versatile",
+            "deepseek::deepseek-chat",
+            "xai::grok-4",
+            "cohere::command-a",
+            "github_copilot::anthropic/claude-sonnet-4-6",
+        ] {
+            assert!(calibrates_from_usage(model), "{model}");
+        }
+        for model in [
+            "bedrock_api::anthropic.claude-sonnet-4-5-20250929-v1:0",
+            "ollama::llama3.3",
+            "ollama_cloud::gpt-oss:120b",
+            "llama3.3",
+        ] {
+            assert!(!calibrates_from_usage(model), "{model}");
+        }
     }
 }

@@ -435,9 +435,9 @@ impl ExecutorContext {
             )))
             .with_tools(tools_def.clone());
             let mut options = self.chat_options(TURN_MAX_OUTPUT_TOKENS);
-            // Anthropic reports usage without a request change; its prompt
-            // size calibrates the counted budgets (context::calibration).
-            if context::calibration::is_anthropic_model(self.model.as_str()) {
+            // The provider's own prompt size calibrates the counted budgets
+            // on adapters that report all of it (context::calibration).
+            if context::calibration::calibrates_from_usage(self.model.as_str()) {
                 options = options.with_capture_usage(true);
             }
             let accounting = context::ingress::check_request_accounting(

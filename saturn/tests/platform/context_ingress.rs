@@ -2205,3 +2205,169 @@ async fn real_prompt_usage_below_cl100k_defers_compaction() {
     assert_eq!(summaries, 0);
     assert!(ratio < 1.0, "{ratio}");
 }
+
+/// OpenAI-protocol twin of [`UsageLoop`] (OpenRouter and other
+/// OpenAI-compatible gateways): ten growing tool rounds whose trailing
+/// `choices: []` chunk reports `prompt_tokens` as `numerator / denominator` of
+/// the request body's bytes, only when the request asked for usage.
+#[derive(Clone, Default)]
+struct OpenAiUsageLoop {
+    rounds: Arc<Mutex<VecDeque<usize>>>,
+    summaries: Arc<Mutex<usize>>,
+    usage_requests: Arc<Mutex<usize>>,
+    usage: Option<(usize, usize)>,
+}
+
+impl Respond for OpenAiUsageLoop {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        let model = body["model"].clone();
+        if body["stream"] != true {
+            *self.summaries.lock().unwrap() += 1;
+            return ResponseTemplate::new(200).set_body_json(json!({
+                "id":"summary", "object":"chat.completion", "created":0, "model":model,
+                "choices":[{"index":0, "message":{"role":"assistant", "content":"Summary retained."}, "finish_reason":"stop"}],
+                "usage":{"prompt_tokens":1, "completion_tokens":1, "total_tokens":2}
+            }));
+        }
+        let asked = body["stream_options"]["include_usage"] == true;
+        if asked {
+            *self.usage_requests.lock().unwrap() += 1;
+        }
+        let chunk = |choices: Value| json!({"id":"usage-loop", "object":"chat.completion.chunk", "created":0, "model":model, "choices":choices});
+        let frame = |delta: Value, reason: Option<&str>| {
+            chunk(json!([{"index":0, "delta":delta, "finish_reason":reason}]))
+        };
+        let text = "record the orchestration outcome for the owner. ".repeat(100);
+        let mut frames = match self.rounds.lock().unwrap().pop_front() {
+            Some(round) => vec![
+                frame(
+                    json!({"role":"assistant", "content":format!("{round}.0: {text}\n{round}.1: {text}")}),
+                    None,
+                ),
+                frame(
+                    json!({"tool_calls":[{"index":0, "id":format!("call_{round}"), "type":"function", "function":{"name":"search_agents", "arguments":"{\"query\":\"continuity\"}"}}]}),
+                    None,
+                ),
+                frame(json!({}), Some("tool_calls")),
+            ],
+            None => vec![
+                frame(json!({"role":"assistant", "content":"LOOP_DONE"}), None),
+                frame(json!({}), Some("stop")),
+            ],
+        };
+        if let (true, Some((numerator, denominator))) = (asked, self.usage) {
+            let reported = request.body.len() * numerator / denominator;
+            let mut usage = chunk(json!([]));
+            usage["usage"] = json!({"prompt_tokens":reported, "completion_tokens":1, "total_tokens":reported + 1});
+            frames.push(usage);
+        }
+        let stream = frames
+            .iter()
+            .map(|frame| format!("data: {frame}\n\n"))
+            .collect::<String>();
+        ResponseTemplate::new(200)
+            .insert_header("content-type", "text/event-stream")
+            .set_body_string(format!("{stream}data: [DONE]\n\n"))
+    }
+}
+
+/// One OpenAI-protocol turn of ten growing tool rounds on a 400k window with
+/// `threshold`, starting from `start_ratio` (`None`: the agent's default for
+/// `model`); returns the summaries it needed, the ratio it ended with, and how
+/// many streamed requests asked for usage.
+async fn openai_usage_loop(
+    model: &str,
+    key: Option<saturn::provider_keys::ProviderName>,
+    threshold: usize,
+    usage: Option<(usize, usize)>,
+    start_ratio: Option<f64>,
+) -> (usize, f64, usize) {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::create_dir(directory.path().join("uploads")).unwrap();
+    std::fs::create_dir(directory.path().join("owner")).unwrap();
+    let pool = test_pool().await;
+    let agent = create_test_agent(&pool, "Owner", None).await;
+    let server = MockServer::start().await;
+    let provider = OpenAiUsageLoop {
+        usage,
+        ..Default::default()
+    };
+    provider.rounds.lock().unwrap().extend(0..10);
+    Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(provider.clone())
+        .mount(&server)
+        .await;
+    let mut context =
+        super::redispatch_skip::executor_for(pool, format!("{}/", server.uri()), model);
+    if let Some(key) = key {
+        context
+            .provider_keys
+            .write()
+            .unwrap()
+            .set(key, "hermetic-key".into());
+    }
+    context.uploads_dir = directory.path().join("uploads").to_str().unwrap().into();
+    context.workspace_dir = Some(directory.path().join("owner"));
+    context.skills_config.enabled = false;
+    context.context_config.max_tokens = 400_000;
+    context.context_config.compact_threshold = threshold;
+    context.context_config.compact_tail_tokens = 2_000;
+    context.token_ratio = match start_ratio {
+        Some(ratio) => saturn::context::calibration::TokenRatio::new(ratio),
+        None => saturn::context::calibration::TokenRatio::for_agent(&agent.id, model),
+    };
+    create_test_message(&context.pool, &agent.id, "USAGE_LOOP").await;
+    let ratio = context.token_ratio.clone();
+    let (_sender, receiver) = tokio::sync::watch::channel(None);
+    context
+        .execute(agent, receiver)
+        .await
+        .expect("the usage loop completes");
+    let bodies = bodies(&server).await;
+    assert!(bodies.iter().any(|body| body.contains("call_9")));
+    let summaries = *provider.summaries.lock().unwrap();
+    let usage_requests = *provider.usage_requests.lock().unwrap();
+    (summaries, ratio.get(), usage_requests)
+}
+
+const OPENROUTER_CLAUDE: &str = "open_router::anthropic/claude-sonnet-4.5";
+
+#[tokio::test]
+async fn openrouter_claude_usage_triggers_compaction_cl100k_alone_misses() {
+    // cl100k alone never reaches a 60k threshold; OpenRouter's native Claude
+    // count (~2.3-2.5x) does, once the stream asks for usage.
+    let (summaries, ratio, asked) =
+        openai_usage_loop(OPENROUTER_CLAUDE, None, 60_000, None, Some(1.0)).await;
+    assert_eq!((summaries, ratio), (0, 1.0));
+    assert!(asked > 0, "usage must be requested");
+    let (summaries, ratio, _) =
+        openai_usage_loop(OPENROUTER_CLAUDE, None, 60_000, Some((1, 2)), Some(1.0)).await;
+    assert!(summaries >= 1);
+    assert!(ratio > 2.0, "{ratio}");
+}
+
+#[tokio::test]
+async fn openrouter_claude_starts_at_the_claude_default_ratio() {
+    // Before any reading, Claude via OpenRouter budgets at 2.0 like native
+    // Anthropic, so the same history crosses 60k without usage.
+    let (summaries, ratio, _) =
+        openai_usage_loop(OPENROUTER_CLAUDE, None, 60_000, None, None).await;
+    assert_eq!(ratio, saturn::context::calibration::CLAUDE_DEFAULT_RATIO);
+    assert!(summaries >= 1);
+}
+
+#[tokio::test]
+async fn non_claude_provider_usage_calibrates_and_defers_compaction() {
+    // A non-Claude OpenAI model reporting ~0.6x the counted request: cl100k
+    // alone crosses a 25k threshold, its own count stays under it.
+    let key = Some(saturn::provider_keys::ProviderName::OpenAI);
+    let (summaries, ratio, _) = openai_usage_loop("openai::gpt-4o", key, 25_000, None, None).await;
+    assert_eq!(ratio, 1.0);
+    assert!(summaries >= 1);
+    let (summaries, ratio, asked) =
+        openai_usage_loop("openai::gpt-4o", key, 25_000, Some((1, 8)), None).await;
+    assert!(asked > 0, "usage must be requested");
+    assert_eq!(summaries, 0);
+    assert!(ratio < 1.0, "{ratio}");
+}

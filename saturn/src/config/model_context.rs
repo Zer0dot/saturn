@@ -103,14 +103,12 @@ pub fn discovered_threshold(max_tokens: usize) -> usize {
 /// "a compact thresh under 500k"), so a 1M window compacts at 400k.
 const CLAUDE_SEEDED_THRESHOLD_CAP: usize = 400_000;
 
-/// Whether `model` names a Claude model, in any `adapter::` or `vendor/`
-/// spelling.
+/// Whether `model` names a Claude model, in any `adapter::`, `vendor/` or
+/// Bedrock `[region.]anthropic.` spelling.
 pub fn is_claude_model(model: &str) -> bool {
     let bare = model.rsplit("::").next().unwrap_or(model);
-    bare.rsplit('/')
-        .next()
-        .unwrap_or(bare)
-        .starts_with("claude-")
+    let name = bare.rsplit('/').next().unwrap_or(bare);
+    name.starts_with("claude-") || name.contains(".claude-")
 }
 
 /// Default compact threshold for `model` on a seeded (not user-set) window:
@@ -190,6 +188,10 @@ mod tests {
             "claude-opus-5-5",
             "anthropic::claude-opus-5-5",
             "openrouter::anthropic/claude-opus-5-5",
+            "open_router::anthropic/claude-opus-5-5",
+            "openai::anthropic/claude-opus-5.5",
+            "vertex::claude-opus-5-5",
+            "bedrock_api::us.anthropic.claude-opus-5-5-v1:0",
         ] {
             assert!(is_claude_model(model), "{model}");
             assert_eq!(seeded_threshold(model, 1_000_000), 400_000, "{model}");
