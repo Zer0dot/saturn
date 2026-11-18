@@ -8,6 +8,7 @@ use super::{ToolContext, ToolResult};
 use crate::db;
 use crate::events::{self, SystemEvent};
 use crate::skills::load::OwnerGate;
+use crate::skills::ownership::Denial;
 use crate::skills::{self};
 use genai::chat::Tool;
 use serde_json::{json, Value};
@@ -48,11 +49,16 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         OwnerGate::NotFound => {
             return ToolResult::Error(format!("No skill named '{}'.", name));
         }
-        OwnerGate::Denied => {
+        OwnerGate::Denied(Denial::OwnerActive) => {
             return ToolResult::Error(format!(
                 "You don't own skill '{}' and its owner is still active. Only the owner can delete \
                  it while they're alive.",
                 name
+            ));
+        }
+        OwnerGate::Denied(Denial::OtherCanvas) => {
+            return ToolResult::Error(format!(
+                "Skill '{name}' belongs to another canvas and can't be deleted here."
             ));
         }
         OwnerGate::LookupDb(e) => {

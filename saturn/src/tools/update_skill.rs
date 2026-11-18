@@ -10,6 +10,7 @@ use super::{ToolContext, ToolResult};
 use crate::db;
 use crate::events::{self, SystemEvent};
 use crate::skills::load::{LoadError, OwnerGate, SupportingFileError};
+use crate::skills::ownership::Denial;
 use crate::skills::storage::SkillSnapshot;
 use crate::skills::{self};
 use genai::chat::Tool;
@@ -110,12 +111,18 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                     name
                 ));
             }
-            OwnerGate::Denied => {
+            OwnerGate::Denied(Denial::OwnerActive) => {
                 return ToolResult::Error(format!(
-                "You don't own skill '{}' and its owner is still active. To request a change, send \
-                 the owner a message (see `browse_skills` for the owner).",
-                name
-            ));
+                    "You don't own skill '{name}' and its owner is still active. To request a \
+                     change, send the owner a message (see `browse_skills` for the owner), or \
+                     copy it with `fork_skill` and change the copy."
+                ));
+            }
+            OwnerGate::Denied(Denial::OtherCanvas) => {
+                return ToolResult::Error(format!(
+                    "Skill '{name}' belongs to another canvas and can't be changed here. Copy it \
+                     with `fork_skill` and change the copy."
+                ));
             }
             OwnerGate::LookupDb(e) => {
                 return ToolResult::Error(format!("DB error looking up skill: {}", e))

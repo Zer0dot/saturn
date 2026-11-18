@@ -62,7 +62,7 @@ pub(super) fn build_skills_section(attached: &[AttachedSkill]) -> String {
         "\nUse `create_skill` or `update_skill` when a reusable, non-trivial procedure would save future work \
          or the user requests it, not as ceremony for routine work. Use `update_skill` for your \
          own skills; propose changes to another owner's skill with `send_message` \
-         (see `browse_skills` for owners).",
+         (see `browse_skills` for owners), or `fork_skill` it into a copy you own.",
     );
     s
 }

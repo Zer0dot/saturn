@@ -1515,7 +1515,7 @@ The canonical synchronization check for the host-mounted `parallel-audit` source
 `last_used_at` is the canvas-wide last-invocation timestamp (any agent, any
 mode, including REST user invocation); `null` = never used.
 
-`created_by_agent_id` is `null` for operator-imported skills (REST `POST /skills` / `POST /skills/import` / `POST /skills/{name}/fork`); it carries the authoring agent's id when a skill is created by an agent via `create_skill` or `fork_skill`. It survives the owner's termination (audit trail) — and once the owner is terminated (or absent), any agent may edit/delete the skill via `update_skill`/`delete_skill`.
+`created_by_agent_id` is `null` for operator-imported skills (REST `POST /skills` / `POST /skills/import` / `POST /skills/{name}/fork`); it carries the authoring agent's id when a skill is created by an agent via `create_skill` or `fork_skill`. It survives the owner's termination (audit trail) — and once the owner is terminated (or absent), any agent may edit/delete the skill via `update_skill`/`delete_skill`. A skill an agent created on another canvas stays locked to this canvas's agents (they can `fork_skill` it) until that canvas is deleted, which counts as its owner terminating.
 
 ### GET /skills
 

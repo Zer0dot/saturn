@@ -153,6 +153,18 @@ pub async fn canvas_is_open(pool: &SqlitePool, canvas_id: &str) -> Result<bool, 
     Ok(access.is_none_or(|access| access == "open"))
 }
 
+/// Whether the registry holds `canvas_id`; `false` means it was deleted.
+/// Without a user store there is no registry, and every canvas counts.
+pub async fn canvas_registered(pool: &SqlitePool, canvas_id: &str) -> Result<bool, sqlx::Error> {
+    if !crate::db::user_store::is_attached(pool).await? {
+        return Ok(true);
+    }
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM canvases WHERE id = ?)")
+        .bind(canvas_id)
+        .fetch_one(pool)
+        .await
+}
+
 /// The role `user_id` holds on `canvas_id`, if they are a member.
 pub async fn canvas_role(
     pool: &SqlitePool,

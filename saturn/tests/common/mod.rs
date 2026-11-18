@@ -565,8 +565,18 @@ pub async fn exec_tool(
     name: &str,
     args: serde_json::Value,
 ) -> saturn::tools::ToolResult {
+    exec_tool_with(pool, agent_id, &test_config(), name, args).await
+}
+
+/// [`exec_tool`] under `config` (e.g. a canvas id and skills dir).
+pub async fn exec_tool_with(
+    pool: &SqlitePool,
+    agent_id: &str,
+    config: &Config,
+    name: &str,
+    args: serde_json::Value,
+) -> saturn::tools::ToolResult {
     let (events, _) = broadcast::channel(32);
-    let config = test_config();
     let tiers = config.resolve_tiers().unwrap();
     let uploads = tempfile::tempdir().unwrap();
     let sandbox = saturn::tools::sandbox::SandboxPolicy {

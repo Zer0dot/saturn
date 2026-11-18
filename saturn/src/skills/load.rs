@@ -48,7 +48,7 @@ pub enum OwnerGate {
     NotFound,
     LookupDb(sqlx::Error),
     OwnershipDb(sqlx::Error),
-    Denied,
+    Denied(ownership::Denial),
     Allowed(Box<Skill>),
 }
 
@@ -65,9 +65,9 @@ pub async fn load_owner_gated(
         Ok(None) => return OwnerGate::NotFound,
         Err(e) => return OwnerGate::LookupDb(e),
     };
-    match ownership::can_edit(pool, &existing, caller_id, own_canvas).await {
-        Ok(true) => OwnerGate::Allowed(Box::new(existing)),
-        Ok(false) => OwnerGate::Denied,
+    match ownership::edit_denial(pool, &existing, caller_id, own_canvas).await {
+        Ok(None) => OwnerGate::Allowed(Box::new(existing)),
+        Ok(Some(denial)) => OwnerGate::Denied(denial),
         Err(e) => OwnerGate::OwnershipDb(e),
     }
 }

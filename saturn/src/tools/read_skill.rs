@@ -61,8 +61,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         .collect();
 
     let frontmatter = serde_json::to_value(&parsed.frontmatter).unwrap_or(Value::Null);
-    let owner =
-        super::browse_skills::resolve_owner(ctx, skill.created_by_agent_id.as_deref()).await;
+    let owner = super::browse_skills::resolve_owner(ctx, &skill).await;
 
     ToolResult::Success(json!({
         "name": skill.name,

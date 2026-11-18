@@ -7,7 +7,7 @@
 
 use super::skill_search::{self, MatchKind, SearchFields};
 use super::{ToolContext, ToolResult};
-use crate::db;
+use crate::db::{self, Skill};
 use genai::chat::Tool;
 use serde_json::{json, Value};
 
@@ -92,19 +92,29 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             "agent_invocable": !s.disable_model_invocation,
             "attached": attached_names.contains(&s.name),
             "last_used_at": s.last_used_at,
-            "owner": resolve_owner(ctx, s.created_by_agent_id.as_deref()).await,
+            "owner": resolve_owner(ctx, s).await,
         }));
     }
 
     ToolResult::Success(json!({ "skills": out, "count": out.len() }))
 }
 
-/// Resolve a skill owner's id → {id, title, status}; Null when unowned.
+/// Resolve a skill's owner → {id, title, status}; Null when unowned. An
+/// owner on another canvas can't be reached from here, so its id is withheld.
 /// N+1 over a browse result is acceptable at current skill counts.
-pub(super) async fn resolve_owner(ctx: &ToolContext<'_>, owner_id: Option<&str>) -> Value {
-    let Some(id) = owner_id else {
+pub(super) async fn resolve_owner(ctx: &ToolContext<'_>, skill: &Skill) -> Value {
+    let Some(id) = skill.created_by_agent_id.as_deref() else {
         return Value::Null;
     };
+    if let Ok(Some(canvas)) = db::skill_canvas(ctx.pool, &skill.name).await {
+        if canvas != ctx.skills.canvas_id {
+            let status = match db::canvas_registered(ctx.pool, &canvas).await {
+                Ok(false) => "terminated",
+                _ => "other_canvas",
+            };
+            return json!({ "id": Value::Null, "title": Value::Null, "status": status });
+        }
+    }
     match db::get_agent(ctx.pool, id).await {
         Ok(Some(a)) => json!({
             "id": a.id,
