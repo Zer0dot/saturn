@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 #[cfg(any(target_arch = "wasm32", test))]
 fn key(user: &str) -> String {
-    format!("saturn_ui_favorites:{user}")
+    saturn_app_client::canvas::scoped_key(&format!("saturn_ui_favorites:{user}")).into_owned()
 }
 
 fn decode(raw: Option<&str>) -> HashSet<String> {
@@ -105,6 +105,10 @@ mod tests {
     #[test]
     fn storage_is_user_scoped_and_malformed_data_never_changes_identity() {
         assert_ne!(key("alice"), key("bob"));
+        assert_eq!(key("alice"), "saturn_ui_favorites:alice");
+        saturn_app_client::canvas::with_prefix("/c/x", || {
+            assert_eq!(key("alice"), "saturn_ui_favorites:alice@x");
+        });
         for raw in [None, Some(""), Some("{}"), Some("null"), Some("[1]")] {
             assert!(decode(raw).is_empty());
         }

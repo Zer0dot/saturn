@@ -100,6 +100,18 @@ mod tests {
     }
 
     #[test]
+    fn built_invite_links_parse_back_on_any_canvas() {
+        use saturn_app_client::canvas::{invite_url, prefix_of, with_prefix};
+        for prefix in ["", "/c/x"] {
+            let url = with_prefix(prefix, || invite_url("https://saturn.test", "Ab3_-x"));
+            let rest = url.strip_prefix("https://saturn.test").unwrap();
+            let (path, fragment) = rest.split_at(rest.find('#').unwrap());
+            assert_eq!(prefix_of(path), prefix, "{url}");
+            assert_eq!(fragment_token(fragment), Some("Ab3_-x"), "{url}");
+        }
+    }
+
+    #[test]
     fn only_sign_in_keeps_the_invite_link_for_a_retry() {
         assert_eq!(classify(200), Outcome::Joined);
         assert_eq!(classify(401), Outcome::SignInFirst);

@@ -1,6 +1,7 @@
 //! Canvas path prefix. A non-default canvas is served under `/c/{id}/`;
 //! the default canvas lives at the root and has an empty prefix.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::fmt;
 
@@ -62,6 +63,21 @@ pub fn with_prefix<T>(prefix: &'static str, f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// Storage key for state that names canvas-local entities (agent ids,
+/// routes, selections): `base` on the default canvas, `{base}@{id}` under
+/// `/c/{id}`. User-wide preferences keep their bare key.
+pub fn scoped_key(base: &str) -> Cow<'_, str> {
+    match prefix().strip_prefix("/c/") {
+        Some(id) => Cow::Owned(format!("{base}@{id}")),
+        None => Cow::Borrowed(base),
+    }
+}
+
+/// Invite link into this page's canvas: `{origin}{prefix}/#/invite/{token}`.
+pub fn invite_url(origin: &str, token: &str) -> String {
+    format!("{origin}{}/#/invite/{token}", prefix())
+}
+
 /// Displays as `{prefix}/api/v1`.
 #[derive(Clone, Copy, Debug)]
 pub struct ApiBase;
@@ -114,5 +130,24 @@ mod tests {
             );
         });
         assert!(is_default());
+    }
+
+    #[test]
+    fn scoped_keys_and_invite_links_follow_the_prefix() {
+        assert!(matches!(
+            scoped_key("saturn_drafts_v1"),
+            Cow::Borrowed("saturn_drafts_v1")
+        ));
+        assert_eq!(
+            invite_url("https://saturn.test", "tok_1"),
+            "https://saturn.test/#/invite/tok_1"
+        );
+        with_prefix("/c/x", || {
+            assert_eq!(scoped_key("saturn_drafts_v1"), "saturn_drafts_v1@x");
+            assert_eq!(
+                invite_url("https://saturn.test", "tok_1"),
+                "https://saturn.test/c/x/#/invite/tok_1"
+            );
+        });
     }
 }

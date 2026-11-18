@@ -9,7 +9,12 @@ pub const KEYMAP_SETTINGS_KEY: &str = "saturn_settings_keymap";
 /// Bare f64 (px), not part of `UiSettings`: written on resize drag-end, so it
 /// must not ride the UiState save effect (60Hz drag writes would hit storage).
 pub const PANEL_WIDTH_KEY: &str = "saturn_settings_panel_width";
-pub const DRAFTS_KEY: &str = "saturn_drafts_v1";
+const DRAFTS_KEY: &str = "saturn_drafts_v1";
+
+/// Drafts are keyed by agent id, so each canvas keeps its own.
+pub fn drafts_key() -> std::borrow::Cow<'static, str> {
+    saturn_app_client::canvas::scoped_key(DRAFTS_KEY)
+}
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 pub struct DevSettings {
@@ -108,5 +113,14 @@ mod tests {
         let json = r#"{"font_scale":1.0,"sidebar_open":true,"agent_panel_open":true,"terminated_linger_secs":45.0}"#;
         let parsed: UiSettings = serde_json::from_str(json).unwrap();
         assert_eq!(parsed.terminated_linger_secs, Some(45.0));
+    }
+
+    #[test]
+    fn drafts_are_canvas_scoped_but_ui_settings_are_not() {
+        assert_eq!(drafts_key(), "saturn_drafts_v1");
+        saturn_app_client::canvas::with_prefix("/c/x", || {
+            assert_eq!(drafts_key(), "saturn_drafts_v1@x");
+        });
+        assert_eq!(UI_SETTINGS_KEY, "saturn_settings_ui");
     }
 }

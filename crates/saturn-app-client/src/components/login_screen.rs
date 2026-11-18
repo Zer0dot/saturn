@@ -182,6 +182,7 @@ pub fn LoginScreen(visible: bool) -> Element {
 fn google_sign_in() -> Element {
     let go = move |_evt: Event<MouseData>| {
         if let Some(window) = web_sys::window() {
+            // Root on purpose: the hosted edge is not canvas-aware yet (P7–P8).
             let _ = window.location().set_href("/auth/google/start");
         }
     };

@@ -42,8 +42,8 @@ use models::{
 };
 use net::api::AuthError;
 use settings::{
-    DevSettings, DraftSettings, SimSettings, UiSettings, DEV_SETTINGS_KEY, DRAFTS_KEY,
-    SIM_SETTINGS_KEY, UI_SETTINGS_KEY,
+    DevSettings, DraftSettings, SimSettings, UiSettings, DEV_SETTINGS_KEY, SIM_SETTINGS_KEY,
+    UI_SETTINGS_KEY,
 };
 
 /// Retry cadence/cap for auto-fit while `#canvas` has no laid-out area yet
@@ -131,7 +131,8 @@ fn App() -> Element {
     let presence = use_context_provider(|| Signal::new(PresenceState::default()));
     // Seeded from localStorage: draft text survives reloads (files/priority don't).
     let drafts = use_context_provider(|| {
-        let stored = helpers::storage::get_json::<DraftSettings>(DRAFTS_KEY).unwrap_or_default();
+        let stored = helpers::storage::get_json::<DraftSettings>(&settings::drafts_key())
+            .unwrap_or_default();
         Signal::new(DraftsState::from_texts(stored.chat, stored.ask))
     });
     let host_grants_rev = use_context_provider(|| Signal::new(HostGrantsRevision::default()));
@@ -225,7 +226,7 @@ fn App() -> Element {
     let draft_texts = use_memo(move || drafts.read().persisted_texts());
     use_effect(move || {
         let (chat, ask) = draft_texts();
-        helpers::storage::set_json(DRAFTS_KEY, &DraftSettings { chat, ask });
+        helpers::storage::set_json(&settings::drafts_key(), &DraftSettings { chat, ask });
     });
 
     // The opt-in root uses these same providers/bootstrap, never a second App.
