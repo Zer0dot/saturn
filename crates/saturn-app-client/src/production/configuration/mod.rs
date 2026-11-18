@@ -11,6 +11,7 @@ mod precreate;
 mod providers;
 #[allow(dead_code)]
 pub(super) mod sections;
+mod skills;
 mod transport;
 mod work;
 
@@ -374,6 +375,9 @@ pub(super) fn use_configuration_with_controls(
     let category_content = match settings_data.category {
         Category::Models => Some(provider_sections.models),
         Category::Connections => Some(provider_sections.connections),
+        Category::Skills => Some(
+            rsx! { skills::InventoryActions { context, data: settings_data.clone(), session, on_intent: on_settings, on_editor_request: request_editor } },
+        ),
         Category::Integrations => Some(
             rsx! { integrations::InventoryActions { context, data: settings_data.clone(), session, on_intent: on_settings, on_editor_request: request_editor } },
         ),
@@ -417,6 +421,7 @@ pub(super) fn use_configuration_with_controls(
         {precreate.overlays}
         {management.overlays}
         integrations::Confirmation { context, session }
+        skills::ForkDialog { context, session }
         if let Some(target) = section_guard {
             DialogFrame { id: "production-settings-close", title: "Unapplied changes", class: "loadout-dialog",
                 on_close: move |_| { if context.in_session(session) { context.keep_editing(); } },

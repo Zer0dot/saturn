@@ -784,6 +784,18 @@ pub fn InventoryView(
     /// Extra inspector controls for the shown item id (e.g. delete).
     #[props(default)]
     item_actions: Option<Callback<String, Element>>,
+    /// Controls beside the shown item's kind badge, at the top of the inspector.
+    #[props(default)]
+    header_actions: Option<Callback<String, Element>>,
+    /// Show the editor action as "Edit" in the heading instead of at the end.
+    #[props(default)]
+    editor_in_header: bool,
+    /// Omit the kind badge where the category already says it (one kind).
+    #[props(default)]
+    hide_kind_badge: bool,
+    /// Search and filters on one line; each filter names itself in its select.
+    #[props(default)]
+    compact_toolbar: bool,
 ) -> Element {
     let Some(mut inventory) = data.inventory().cloned() else {
         return rsx! { p { "Not available on this backend" } };
@@ -859,6 +871,20 @@ pub fn InventoryView(
             },
         })
     });
+    let editor_label = |request: &EditorRequest| {
+        if request.kind == EditorKind::Skill {
+            "Open shared skill editor"
+        } else {
+            "Open shared editor"
+        }
+    };
+    let header_editor = request.clone().filter(|_| editor_in_header);
+    let footer_editor = request.filter(|_| !editor_in_header);
+    let controls = if compact_toolbar {
+        "settings-inventory-controls settings-inventory-oneline"
+    } else {
+        "settings-inventory-controls"
+    };
     let empty = if inventory.items.is_empty() {
         "No saved definitions"
     } else {
@@ -872,19 +898,32 @@ pub fn InventoryView(
                 input { id: "settings-inventory-search", class: "settings-input", r#type: "search", placeholder: "Search", value: inventory.query,
                     oninput: move |event| on_intent.call(SettingsIntent::InventorySearch(event.value())) }
                 {toolbar_extra}
-                div { class: "settings-inventory-controls",
-                    InventoryFilter { name: "kind", label: "Kind", value: inventory.kind, options: unique(|item| item.kind.clone()), on_intent }
+                div { class: controls,
+                    InventoryFilter { name: "kind", label: "Kind", compact: compact_toolbar, value: inventory.kind, options: unique(|item| item.kind.clone()), on_intent }
                     if show_associations {
-                        InventoryFilter { name: "association", label: "Agent", value: inventory.association, options: associations, on_intent }
+                        InventoryFilter { name: "association", label: "Agent", compact: compact_toolbar, value: inventory.association, options: associations, on_intent }
                     }
-                    InventoryFilter { name: "origin", label: "Origin", value: inventory.origin, options: unique(|item| item.origin.clone()), on_intent }
-                    InventoryFilter { name: "status", label: "Status", value: inventory.status, options: unique(|item| item.status.clone()), on_intent }
+                    InventoryFilter { name: "origin", label: "Origin", compact: compact_toolbar, value: inventory.origin, options: unique(|item| item.origin.clone()), on_intent }
+                    InventoryFilter { name: "status", label: "Status", compact: compact_toolbar, value: inventory.status, options: unique(|item| item.status.clone()), on_intent }
                 }
             },
             inspector: rsx! {
                 if let Some(item) = item {
                     section { class: "settings-inventory-detail",
-                        div { class: "settings-card-heading", h3 { "{item.name}" } span { class: "settings-badge", "{item.kind}" } }
+                        div { class: "settings-card-heading", h3 { "{item.name}" }
+                            if header_editor.is_some() || header_actions.is_some() {
+                                div { class: "settings-card-actions",
+                                    if !hide_kind_badge { span { class: "settings-badge", "{item.kind}" } }
+                                    if let Some(request) = header_editor {
+                                        ActionButton { label: "Edit", aria_label: editor_label(&request).to_string(),
+                                            onclick: move |_| on_editor_request.call(request.clone()) }
+                                    }
+                                    if let Some(actions) = header_actions { {actions.call(item.id.clone())} }
+                                }
+                            } else if !hide_kind_badge {
+                                span { class: "settings-badge", "{item.kind}" }
+                            }
+                        }
                         p { "{item.description}" }
                         dl { class: "settings-facts",
                             dt { "Status" } dd { "{item.status}" }
@@ -900,10 +939,12 @@ pub fn InventoryView(
                         for (name, content) in item.files {
                             details { class: "ui-base", summary { "{name}" } pre { "{content}" } }
                         }
-                        h3 { "How to modify" }
-                        p { class: "ui-secondary", "{item.modification_route}" }
-                        if let Some(request) = request {
-                            ActionButton { label: if request.kind == EditorKind::Skill { "Open shared skill editor" } else { "Open shared editor" },
+                        if !item.modification_route.is_empty() {
+                            h3 { "How to modify" }
+                            p { class: "ui-secondary", "{item.modification_route}" }
+                        }
+                        if let Some(request) = footer_editor {
+                            ActionButton { label: editor_label(&request),
                                 onclick: move |_| on_editor_request.call(request.clone()) }
                         }
                         if let Some(actions) = item_actions { {actions.call(item.id.clone())} }
@@ -918,14 +959,17 @@ pub fn InventoryView(
 fn InventoryFilter(
     name: String,
     label: String,
+    compact: bool,
     value: String,
     options: Vec<(String, String)>,
     on_intent: EventHandler<SettingsIntent>,
 ) -> Element {
+    let all = if compact { label.clone() } else { "All".into() };
     rsx! {
-        label { class: "settings-filter", "{label}"
+        label { class: "settings-filter",
+            if compact { span { class: "settings-sr-only", "{label}" } } else { "{label}" }
             select { class: "ui-select", value, onchange: move |event| on_intent.call(SettingsIntent::InventoryFilter(name.clone(), event.value())),
-                option { value: "", "All" }
+                option { value: "", "{all}" }
                 for (value, label) in options { option { value, "{label}" } }
             }
         }

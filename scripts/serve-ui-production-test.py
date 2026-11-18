@@ -333,6 +333,19 @@ class Handler(SimpleHTTPRequestHandler):
                 if set(body) != {"body"}: return self.json({"error":"unsupported_test_fields"},400)
                 data["skills"][name]["body"] = body["body"]
                 return self.json(data["skills"][name])
+            match = re.fullmatch(r"/skills/([^/]+)/fork", route)
+            if method == "POST" and match:
+                source, name = unquote(match[1]), body.get("name")
+                if source not in data["skills"]: return self.json({"error":"not_found"},404)
+                if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", name) or len(name) > 64:
+                    return self.json({"error":"invalid_name"},400)
+                if name in data["skills"]: return self.json({"error":"skill_exists"},409)
+                data["skills"][name] = {**copy.deepcopy(data["skills"][source]), "name": name,
+                                        "created_by_agent_id": None, "associations": []}
+                for path, content in list(data["skill_files"].items()):
+                    if path.startswith(source + "/"):
+                        data["skill_files"][name + path[len(source):]] = content
+                return self.json(data["skills"][name], 201)
             match = re.fullmatch(r"/agents/([^/]+)/skills/([^/]+)", route)
             if method in ("POST", "DELETE") and match:
                 agent_id, name = (unquote(v) for v in match.groups())

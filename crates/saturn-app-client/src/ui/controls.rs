@@ -32,6 +32,9 @@ pub fn ActionButton(
     #[props(default)] tone: ButtonTone,
     #[props(default)] disabled: bool,
     #[props(default)] busy: bool,
+    /// Accessible name when it differs from the short visible label.
+    #[props(default)]
+    aria_label: Option<String>,
     onclick: EventHandler<MouseEvent>,
 ) -> Element {
     rsx! {
@@ -40,6 +43,7 @@ pub fn ActionButton(
             class: tone.class(),
             disabled: disabled || busy,
             aria_busy: busy.to_string(),
+            aria_label,
             onclick,
             "{label}"
         }

@@ -32,21 +32,78 @@ impl Context {
                         .into_iter()
                         .map(|skill| {
                             let graph = self.graph.peek();
-                            let agents = skill.associations.iter().map(|a| (a.agent_id.clone(), graph.nodes.get(&a.agent_id).map(|node| node.title.clone()).unwrap_or_else(|| a.agent_id.clone()))).collect();
+                            let agents = skill
+                                .associations
+                                .iter()
+                                .map(|a| {
+                                    (
+                                        a.agent_id.clone(),
+                                        graph
+                                            .nodes
+                                            .get(&a.agent_id)
+                                            .map(|node| node.title.clone())
+                                            .unwrap_or_else(|| a.agent_id.clone()),
+                                    )
+                                })
+                                .collect();
                             let details = vec![
-                                ("Scope".into(), "Shared definition; changes affect all uses".into()),
-                                ("Created".into(), skill.created_at.to_string()), ("Updated".into(), skill.updated_at.to_string()),
-                                ("Last used".into(), skill.last_used_at.map(|v|v.to_string()).unwrap_or_else(||"Never".into())),
-                                ("Agent invocable".into(), (!skill.disable_model_invocation).to_string()),
+                                (
+                                    "Scope".into(),
+                                    "Shared definition; changes affect all uses".into(),
+                                ),
+                                ("Created".into(), skill.created_at.to_string()),
+                                ("Updated".into(), skill.updated_at.to_string()),
+                                (
+                                    "Last used".into(),
+                                    skill
+                                        .last_used_at
+                                        .map(|v| v.to_string())
+                                        .unwrap_or_else(|| "Never".into()),
+                                ),
+                                (
+                                    "Agent invocable".into(),
+                                    (!skill.disable_model_invocation).to_string(),
+                                ),
                                 ("User invocable".into(), skill.user_invocable.to_string()),
                                 ("When to use".into(), skill.when_to_use.unwrap_or_default()),
                                 ("Arguments".into(), skill.argument_hint.unwrap_or_default()),
-                                ("Attachment provenance and usage".into(), skill.associations.iter().map(|a| format!("{}: by {} at {}, uses {}, last {}", a.agent_id, a.attached_by, a.attached_at, a.use_count, a.last_used_at.map(|v|v.to_string()).unwrap_or_else(||"never".into()))).collect::<Vec<_>>().join("; ")),
+                                (
+                                    "Attachment provenance and usage".into(),
+                                    skill
+                                        .associations
+                                        .iter()
+                                        .map(|a| {
+                                            format!(
+                                                "{}: by {} at {}, uses {}, last {}",
+                                                a.agent_id,
+                                                a.attached_by,
+                                                a.attached_at,
+                                                a.use_count,
+                                                a.last_used_at
+                                                    .map(|v| v.to_string())
+                                                    .unwrap_or_else(|| "never".into())
+                                            )
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join("; "),
+                                ),
                             ];
-                            InventoryItem { id:skill.name.clone(), name:skill.name, description:skill.description, kind:"Skill".into(), status:"Available".into(),
-                                origin:skill.created_by_agent_id.map(|id|format!("Agent {id}")).unwrap_or_else(||"Operator / imported".into()),
-                                agents, details, instructions:None, files:Vec::new(), editor:Some(EditorKind::Skill),
-                                modification_route:"Shared body editor. Supporting text files are read only and remain unchanged.".into(),
+                            InventoryItem {
+                                id: skill.name.clone(),
+                                name: skill.name,
+                                description: skill.description,
+                                kind: "Skill".into(),
+                                status: "Available".into(),
+                                origin: skill
+                                    .created_by_agent_id
+                                    .map(|id| format!("Agent {id}"))
+                                    .unwrap_or_else(|| "Operator / imported".into()),
+                                agents,
+                                details,
+                                instructions: None,
+                                files: Vec::new(),
+                                editor: Some(EditorKind::Skill),
+                                modification_route: String::new(),
                             }
                         })
                         .collect();
@@ -107,6 +164,93 @@ impl Context {
             match result {
                 Ok(detail) => { item.instructions = Some(detail.body); item.files = files.into_iter().map(|f| (f.path, f.content)).collect(); }
                 Err(_) => item.instructions = Some("Could not read current skill instructions/supporting files. Return to all items and retry.".into()),
+            }
+        });
+    }
+
+    pub(in crate::production::configuration) fn open_skill_fork(mut self, source: String) {
+        if !self.session_ready() || self.state.peek().life.any_pending() {
+            return;
+        }
+        self.state.write().skill_fork = Some(SkillFork {
+            name: format!("{source}-fork"),
+            source,
+            error: None,
+        });
+    }
+
+    pub(in crate::production::configuration) fn edit_skill_fork(mut self, name: String) {
+        if let Some(fork) = self.state.write().skill_fork.as_mut() {
+            fork.rename(name);
+        }
+    }
+
+    pub(in crate::production::configuration) fn close_skill_fork(mut self) {
+        let mut state = self.state.write();
+        if let Some(fork) = &state.skill_fork {
+            if !state.life.busy(&fork_target(&fork.source)) {
+                state.skill_fork = None;
+            }
+        }
+    }
+
+    /// Copy the dialog's source under its name, then select the copy.
+    pub(in crate::production::configuration) fn fork_skill(mut self) {
+        if !self.session_ready() {
+            return;
+        }
+        let (fork, ticket) = {
+            let mut state = self.state.write();
+            let Some(fork) = state.skill_fork.clone() else {
+                return;
+            };
+            if !fork.submittable() {
+                return;
+            }
+            let Some(ticket) = state.life.begin_write(fork_target(&fork.source)) else {
+                return;
+            };
+            if let Some(open) = state.skill_fork.as_mut() {
+                open.error = None;
+            }
+            (fork, ticket)
+        };
+        spawn(async move {
+            if !self.before_write(&ticket) {
+                return;
+            }
+            let result = api::fork_skill(&fork.source, &fork.name).await;
+            if !self.valid(&ticket, true) {
+                return;
+            }
+            let mut state = self.state.write();
+            state.life.finish_write(&ticket, result.is_ok());
+            let error = match result {
+                Ok(skill) => {
+                    state.skill_fork = None;
+                    if let Some(inventory) = state
+                        .settings
+                        .inventories
+                        .iter_mut()
+                        .find(|inventory| inventory.category == Category::Skills)
+                    {
+                        inventory.query.clear();
+                        inventory.kind.clear();
+                        inventory.association.clear();
+                        inventory.origin.clear();
+                        inventory.status.clear();
+                        inventory.selected = Some(skill.name);
+                    }
+                    drop(state);
+                    self.load_skills();
+                    return;
+                }
+                Err(error) => error,
+            };
+            if let Some(open) = state.skill_fork.as_mut() {
+                if open.source == fork.source {
+                    open.fail(&fork.name, error);
+                }
             }
         });
     }
@@ -614,4 +758,8 @@ async fn read_support_files(name: &str, files: &[api::SupportingFileEntry]) -> V
         });
     }
     entries
+}
+
+fn fork_target(source: &str) -> Target {
+    Target::Skill(format!("fork:{source}"))
 }

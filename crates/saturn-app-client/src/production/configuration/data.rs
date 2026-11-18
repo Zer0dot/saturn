@@ -281,6 +281,36 @@ pub struct ConfigurationState {
     pub integration_confirmation: Option<super::integrations::Mutation>,
     pub integration_error: Option<String>,
     pub integration_confirm_loading: bool,
+    pub skill_fork: Option<SkillFork>,
+}
+
+/// The open Fork dialog: copy `source` as `name`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkillFork {
+    pub source: String,
+    pub name: String,
+    /// Why the last fork of `name` failed; cleared when the name changes.
+    pub error: Option<crate::net::api::ForkSkillError>,
+}
+
+impl SkillFork {
+    /// A taken name stays refused until it is edited; other failures retry.
+    pub fn submittable(&self) -> bool {
+        crate::net::api::valid_skill_name(&self.name)
+            && self.error != Some(crate::net::api::ForkSkillError::NameTaken)
+    }
+
+    pub fn rename(&mut self, name: String) {
+        self.name = name;
+        self.error = None;
+    }
+
+    /// Record a failed fork of `name`, unless the name changed meanwhile.
+    pub fn fail(&mut self, name: &str, error: crate::net::api::ForkSkillError) {
+        if self.name == name {
+            self.error = Some(error);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -312,6 +342,7 @@ impl Default for ConfigurationState {
             integration_confirmation: None,
             integration_error: None,
             integration_confirm_loading: false,
+            skill_fork: None,
         }
     }
 }
@@ -916,5 +947,37 @@ mod tests {
         assert!(!row.paused);
         assert_eq!(row.kind, EditorKind::Schedule);
         assert!(row.detail.contains("active"));
+    }
+
+    #[test]
+    fn fork_refuses_only_a_known_taken_name() {
+        use crate::net::api::ForkSkillError::{Failed, NameTaken};
+        let mut fork = SkillFork {
+            source: "review-brief".into(),
+            name: "review-brief-fork".into(),
+            error: None,
+        };
+        assert!(fork.submittable());
+
+        fork.fail("review-brief-fork", Failed);
+        assert_eq!(fork.error, Some(Failed));
+        assert!(fork.submittable(), "other failures stay retryable");
+
+        fork.fail("review-brief-fork", NameTaken);
+        assert!(!fork.submittable(), "a known-taken name is not resubmitted");
+
+        fork.rename("review-brief-v2".into());
+        assert_eq!(fork.error, None);
+        assert!(fork.submittable());
+
+        fork.fail("review-brief-fork", NameTaken);
+        assert_eq!(
+            fork.error, None,
+            "a stale answer for an old name is ignored"
+        );
+        assert!(fork.submittable());
+
+        fork.rename("Not A Name".into());
+        assert!(!fork.submittable());
     }
 }

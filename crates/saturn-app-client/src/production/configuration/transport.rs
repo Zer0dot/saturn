@@ -3,7 +3,7 @@ use saturn_app_client::surfaces::{loadout::*, settings::*, EditorKind, EditorReq
 use saturn_app_client::ui::EditorState;
 
 use super::{
-    data::{AgentDraft, AgentValues, ConfigurationState, Destination},
+    data::{AgentDraft, AgentValues, ConfigurationState, Destination, SkillFork},
     draft::SavePart,
     lifecycle::{Override, Target, Ticket},
 };

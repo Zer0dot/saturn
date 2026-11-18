@@ -713,6 +713,33 @@ fn unknown_inventory_membership_is_not_rendered_as_unattached_or_filtered() {
     }
 }
 
+#[cfg(feature = "ui-gallery")]
+#[test]
+fn inspector_heading_without_actions_keeps_the_bare_badge() {
+    use super::preview::SettingsFixture;
+    use dioxus::prelude::*;
+    fn root() -> Element {
+        let mut data = SettingsFixture::default().data;
+        data.open = true;
+        data.category = Category::Skills;
+        let inventory = data
+            .inventories
+            .iter_mut()
+            .find(|i| i.category == Category::Skills)
+            .unwrap();
+        inventory.selected = Some(inventory.items[0].id.clone());
+        rsx! { SettingsView {data, capabilities: SettingsCapabilities::default(), on_intent:move |_|{}, on_editor_request:move |_|{}} }
+    }
+    let mut dom = VirtualDom::new(root);
+    dom.rebuild_in_place();
+    let html = dioxus_ssr::render(&dom);
+    assert!(
+        html.contains("</h3><span class=\"settings-badge\">"),
+        "{html}"
+    );
+    assert!(!html.contains("settings-card-actions"));
+}
+
 #[test]
 fn production_search_only_exposes_supplied_live_controls() {
     let capabilities = SettingsCapabilities {

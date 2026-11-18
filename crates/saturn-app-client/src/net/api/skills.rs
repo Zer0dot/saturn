@@ -142,6 +142,38 @@ mod shared {
         .map(|_| ())
     }
 
+    /// Why a fork was refused.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum ForkSkillError {
+        NameTaken,
+        Failed,
+    }
+
+    /// Copy `source` as `name`; the copy is operator-owned and unattached.
+    pub async fn fork_skill(source: &str, name: &str) -> Result<SkillSummary, ForkSkillError> {
+        let url = format!(
+            "{}/fork",
+            skill_url(source).map_err(|_| ForkSkillError::Failed)?
+        );
+        checked_skill_name(name).map_err(|_| ForkSkillError::Failed)?;
+        let response = super::super::post(&url)
+            .json(&serde_json::json!({ "name": name }))
+            .map_err(|_| ForkSkillError::Failed)?
+            .send()
+            .await
+            .map_err(|_| ForkSkillError::Failed)?;
+        match response.status() {
+            201 => response.json().await.map_err(|_| ForkSkillError::Failed),
+            409 => Err(ForkSkillError::NameTaken),
+            _ => Err(ForkSkillError::Failed),
+        }
+    }
+
+    /// A name the runtime accepts for a skill.
+    pub fn valid_skill_name(name: &str) -> bool {
+        checked_skill_name(name).is_ok()
+    }
+
     pub async fn attach_agent_skill(agent_id: &str, name: &str) -> Result<(), String> {
         let url = format!(
             "{BASE_URL}/agents/{}/skills/{}",

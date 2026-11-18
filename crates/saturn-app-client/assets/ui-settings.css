@@ -78,4 +78,22 @@
 .saturn-ui.settings-lane .settings-split-toolbar .settings-inventory-controls { display: contents; }
 .saturn-ui.settings-lane .settings-split-toolbar .settings-filter { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ui-muted); flex: none; min-width: 0; flex-direction: row; }
 .saturn-ui.settings-lane .settings-split-toolbar .ui-select { width: auto; max-width: 100%; }
+/* Inventory toolbar with only search and filters: one line, shrinking
+   together. A long chosen value ends in an ellipsis. Toolbars with extra
+   controls (Integrations) keep wrapping. */
+.saturn-ui.settings-lane .settings-split-toolbar:has(.settings-inventory-oneline) { flex-wrap: nowrap; }
+.saturn-ui.settings-lane .settings-split-toolbar:has(.settings-inventory-oneline) input[type=search] { flex: 1 1 140px; min-width: 90px; max-width: 280px; }
+.saturn-ui.settings-lane .settings-split-toolbar .settings-inventory-oneline .settings-filter { flex: 1 1 92px; min-width: 92px; max-width: 150px; }
+.saturn-ui.settings-lane .settings-split-toolbar .settings-inventory-oneline .settings-filter .ui-select { width: 100%; max-width: none; padding-right: 4px; padding-left: 8px; text-overflow: ellipsis; }
+.saturn-ui.settings-lane .settings-card-actions { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+/* An inspector whose heading carries actions starts at the top: the heading
+   row is its own spacing. Badge-only headings (Integrations) keep theirs. */
+.saturn-ui.settings-lane .settings-inventory-detail:has(.settings-card-actions button) { margin-top: 0; }
+.saturn-ui.settings-lane .settings-inventory-detail:has(.settings-card-actions button) .settings-card-heading h3 { margin: 0; }
 .saturn-ui.settings-lane .production-agent-inspector { display: grid; gap: 12px; }
+/* Too narrow for one line: search takes its own row; filters go two per row. */
+@media (max-width: 600px) {
+    .saturn-ui.settings-lane .settings-split-toolbar:has(.settings-inventory-oneline) { flex-wrap: wrap; }
+    .saturn-ui.settings-lane .settings-split-toolbar:has(.settings-inventory-oneline) input[type=search] { flex: 1 1 100%; max-width: none; }
+    .saturn-ui.settings-lane .settings-split-toolbar .settings-inventory-oneline .settings-filter { flex: 1 1 calc(50% - 4px); max-width: none; }
+}
