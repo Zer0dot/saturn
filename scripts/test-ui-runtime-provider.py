@@ -1068,8 +1068,13 @@ class ToolWireTest(unittest.TestCase):
         messages = fixture['messages']
         marker = messages[0]['content'].splitlines()[-1]
         self.assertEqual(provider.daily_retry_continuation_body(messages), marker)
+        # The fixture's last turn is the runtime's request-only continuation:
+        # executor/utilities.rs::ensure_trailing_user appends CONTINUE_PROMPT.
+        import re
         source = Path(__file__).parents[1].joinpath('saturn/src/executor/utilities.rs').read_text()
-        self.assertIn(messages[-1]['content'], source.split('fn ensure_trailing_user', 1)[1])
+        prompt = re.search(r'const CONTINUE_PROMPT: &str =\s*"((?:[^"\\]|\\.)*)";', source)
+        self.assertIsNotNone(prompt, 'the runtime no longer defines CONTINUE_PROMPT')
+        self.assertEqual(messages[-1]['content'], prompt[1])
         for role in ['assistant', 'system']:
             altered = copy.deepcopy(messages)
             altered[0]['role'] = role
