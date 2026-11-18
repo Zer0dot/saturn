@@ -19,9 +19,10 @@ SOURCE = '74f686316d5fb07a53bb4c71bc6f6bfbf3c29a1d'
 ROOT = Path(__file__).resolve().parents[1]
 # Aggregate browser cap only; individual check deadlines remain unchanged.
 BROWSER_TIMEOUT_SECONDS = 1500
-# The canvas profile serves extra canvases through this head's supervisor, so the
-# pinned image also takes this head's stack wiring: (source, destination, mode).
-CANVAS_OVERLAY = (
+# This head's runtime needs this head's stack wiring (agent sandbox, entrypoint,
+# Caddy routes); the pinned image predates it. Every profile gets it:
+# (source, destination, mode). The canvas profile also adds the supervisor.
+STACK_OVERLAY = (
     ('docker/entrypoint.sh', '/usr/local/bin/entrypoint.sh', 0o755),
     ('docker/agent-ns.py', '/usr/local/bin/agent-ns.py', 0o755),
     ('docker/sqlite-temp.py', '/usr/local/bin/sqlite-temp.py', 0o755),
@@ -239,20 +240,22 @@ def main():
             assert build_receipt['source_head'] == head, 'same-head runtime build receipt'
             assert build_receipt['runtime_binary_sha256'] == identity['runtime_binary_sha256'], 'same built runtime bytes'
             identity['runtime_build_receipt'] = build_receipt
+        overlay = [(ROOT / source, destination, mode) for source, destination, mode in STACK_OVERLAY]
         if args.supervisor_binary:
             supervisor = args.supervisor_binary.resolve(strict=True)
             assert supervisor.is_file() and os.access(supervisor, os.X_OK)
             identity['supervisor_binary_sha256'] = hashlib.sha256(supervisor.read_bytes()).hexdigest()
-            identity['canvas_overlay'] = {}
-            with tempfile.TemporaryDirectory() as staging:
-                for source, destination, mode in ((None, '/usr/local/bin/saturn-supervisor', 0o755), *CANVAS_OVERLAY):
-                    data = (supervisor if source is None else ROOT / source).read_bytes()
-                    staged = Path(staging, Path(destination).name)
-                    staged.write_bytes(data)
-                    staged.chmod(mode)
-                    docker('cp', staged, container + ':' + destination)
-                    if source:
-                        identity['canvas_overlay'][destination] = hashlib.sha256(data).hexdigest()
+            overlay.insert(0, (supervisor, '/usr/local/bin/saturn-supervisor', 0o755))
+        identity['stack_overlay'] = {}
+        with tempfile.TemporaryDirectory() as staging:
+            for source, destination, mode in overlay:
+                data = source.read_bytes()
+                staged = Path(staging, Path(destination).name)
+                staged.write_bytes(data)
+                staged.chmod(mode)
+                docker('cp', staged, container + ':' + destination)
+                if destination != '/usr/local/bin/saturn-supervisor':
+                    identity['stack_overlay'][destination] = hashlib.sha256(data).hexdigest()
         review_manifest = output / 'compiled-site-manifest.json'
         if review_manifest.is_file():
             exported = json.loads(review_manifest.read_text())
@@ -303,7 +306,8 @@ def main():
             # Health implies migrations completed; seed only the fresh managed disposable DB.
             docker('cp', ROOT / 'scripts/seed-ui-configuration-fixtures.py', container + ':/app/ui-configuration-fixtures.py')
             fixture_receipt = docker('exec', container, '/usr/bin/python3', '/app/ui-configuration-fixtures.py',
-                                     '--disposable-ui-fixture', '--skills-root', '/data/skills', '/data/state/saturn.db')
+                                     '--disposable-ui-fixture', '--skills-root', '/data/skills',
+                                     '--user-store', '/data/state/user.db', '/data/state/saturn.db')
             (output / 'configuration-seed.json').write_text(fixture_receipt + '\n')
         child_env = os.environ.copy()
         child_env.update({'UI_RUNTIME_URL': url, 'UI_RUNTIME_EVIDENCE': str(output),

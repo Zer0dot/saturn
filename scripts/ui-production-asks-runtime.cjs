@@ -75,7 +75,7 @@ async function until(read, predicate, label, timeout = 15000) {
     await page.goto(url.href);
     await page.locator('[data-production-ui="opt-in"]').waitFor();
     await page.locator(`[data-conversation-id="production-history-${id}"]`).waitFor();
-    await page.locator('.cv-composer-text').waitFor();
+    await page.locator('textarea.cv-composer-text').waitFor();
     assert.equal(new URL(page.url()).hash, '#saturn/chat/' + id, 'requested target is selected');
   };
   const card = text => page.locator('.cv-transcript [data-exchange-id]').filter({hasText:text}).first();
@@ -110,7 +110,7 @@ async function until(read, predicate, label, timeout = 15000) {
         await until(() => page.locator('.cv-transcript').innerText(), value => value.includes(publicText), 'active public receiver text');
         const heldStatus = (await api('GET', `agents/${receiver.id}`)).status;
         assert(!['idle','terminated','errored'].includes(heldStatus), 'receiver must still be active');
-        const input = page.locator('.cv-composer-text');
+        const input = page.locator('textarea.cv-composer-text');
         await input.fill('/ask ' + question);
         const response = await withResponse(page, submitted(question), () => input.press('Enter'));
         assert(response.ok(), 'Ask admission'); initial = await response.json();
@@ -129,7 +129,7 @@ async function until(read, predicate, label, timeout = 15000) {
       assert(!(await history(receiver.id)).some(row => textOf(row).includes(question)), 'side question is absent from receiver history');
     });
     await check('Continue here retains the frozen side history without listing a fork', async () => {
-      const route = page.url(), input = page.locator('.cv-composer-text');
+      const route = page.url(), input = page.locator('textarea.cv-composer-text');
       await input.fill('Unrelated receiver draft');
       await card(question).getByRole('button', {name:'Continue here', exact:true}).click();
       const editor = card(question).getByRole('textbox', {name:'Follow-up side question', exact:true});

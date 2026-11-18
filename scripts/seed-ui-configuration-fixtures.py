@@ -16,6 +16,7 @@ SCOUT_SKILL = 'ui-next16-generated'
 SCOUT_PARENT = 'ui-fixture-active'
 SCOUT_OWNER = 'ui-next16-scout'
 SCOUT_BODY = 'Original generated instructions. Replace this entire body in the UI.\n'
+CANVAS = 'default'
 
 
 def seed_scout_skill(db, skills_dir, now):
@@ -27,7 +28,11 @@ def seed_scout_skill(db, skills_dir, now):
     create_skill attributes new Scout output to its parent; this fixture covers
     the legacy Scout-owned artifact that must remain human-editable too.
     """
-    row = db.execute('SELECT source_dir,created_by_agent_id,created_at,updated_at FROM skills WHERE name=?',
+    # The skills catalog lives in the host user store (attached as `us`); the
+    # attachment stays in this canvas's database.
+    assert db.execute("SELECT 1 FROM us.sqlite_master WHERE type='table' AND name='skills'").fetchone(), \
+        'the user store has no skills catalog'
+    row = db.execute('SELECT source_dir,created_by_agent_id,created_at,updated_at FROM us.skills WHERE name=?',
                      (SCOUT_SKILL,)).fetchone()
     if row:
         assert row[:2] == (SCOUT_SKILL, SCOUT_OWNER), 'refuse a nonfixture skill collision'
@@ -55,8 +60,8 @@ def seed_scout_skill(db, skills_dir, now):
         if not target.exists():
             with target.open('x') as stream:
                 stream.write(text)
-    db.execute('INSERT OR IGNORE INTO skills(name,description,source_dir,created_by_agent_id,created_at,updated_at) VALUES(?,?,?,?,?,?)',
-               (SCOUT_SKILL, 'UI314 generated rewrite fixture', SCOUT_SKILL, SCOUT_OWNER, created, updated))
+    db.execute('INSERT OR IGNORE INTO us.skills(name,description,source_dir,created_by_agent_id,created_at,updated_at,created_by_canvas) VALUES(?,?,?,?,?,?,?)',
+               (SCOUT_SKILL, 'UI314 generated rewrite fixture', SCOUT_SKILL, SCOUT_OWNER, created, updated, CANVAS))
     db.execute('INSERT OR IGNORE INTO agent_skills(agent_id,skill_name,attached_at,attached_by,use_count) VALUES(?,?,?,?,0)',
                (SCOUT_PARENT, SCOUT_SKILL, created, 'scout'))
     return {'name': SCOUT_SKILL, 'created_by_agent_id': SCOUT_OWNER, 'attached_by': 'scout',
@@ -64,10 +69,13 @@ def seed_scout_skill(db, skills_dir, now):
             'files': {name: hashlib.sha256((directory / name).read_bytes()).hexdigest() for name in files}}
 
 
-def seed(db_path, skills_dir=None):
+def seed(db_path, skills_dir=None, user_store=None):
+    user_store = user_store or db_path.parent / 'user.db'
     assert db_path.is_file(), 'migrated disposable DB required'
+    assert user_store.is_file(), 'the runtime\'s user store required'
     with sqlite3.connect(db_path) as db:
         db.execute('PRAGMA foreign_keys=ON')
+        db.execute('ATTACH DATABASE ? AS us', (str(user_store),))
         db.execute('BEGIN IMMEDIATE')
         agents = {row[0] for row in db.execute('SELECT id FROM agents')}
         integrations = {row[0] for row in db.execute('SELECT id FROM integrations')}
@@ -117,6 +125,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--disposable-ui-fixture', action='store_true', required=True)
     parser.add_argument('--skills-root', '--skills-dir', dest='skills_root', type=Path, help='isolated runtime skills directory; defaults to DB sibling ../skills')
+    parser.add_argument('--user-store', type=Path, help='host user store holding the skills catalog; defaults to DB sibling user.db')
     parser.add_argument('database', type=Path)
     args = parser.parse_args()
-    seed(args.database, args.skills_root)
+    seed(args.database, args.skills_root, args.user_store)

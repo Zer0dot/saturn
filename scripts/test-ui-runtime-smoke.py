@@ -263,15 +263,18 @@ class LauncherProgressTest(unittest.TestCase):
                 self.assertEqual(receipt[key],manifest[key])
             self.assertEqual(json.loads((output/'profile-summary.json').read_text())['executed'],count)
             identity=json.loads((output/'identity.json').read_text())
-            overlay={destination for _, destination, _ in launcher.CANVAS_OVERLAY}
+            # Every profile runs this head's runtime on this head's stack wiring.
+            overlay={destination for _, destination, _ in launcher.STACK_OVERLAY}
+            self.assertTrue({'/usr/local/bin/agent-ns.py', '/usr/local/bin/entrypoint.sh', '/app/Caddyfile'} <= overlay)
+            self.assertEqual(set(identity['stack_overlay']), overlay)
+            for source, destination, _ in launcher.STACK_OVERLAY:
+                self.assertEqual(copied[destination], (launcher.ROOT/source).read_bytes())
+                self.assertEqual(identity['stack_overlay'][destination], hashlib.sha256(copied[destination]).hexdigest())
             if profile == 'canvas':
                 self.assertEqual(copied['/usr/local/bin/saturn-supervisor'], b'synthetic supervisor')
                 self.assertEqual(identity['supervisor_binary_sha256'], hashlib.sha256(b'synthetic supervisor').hexdigest())
-                for source, destination, _ in launcher.CANVAS_OVERLAY:
-                    self.assertEqual(copied[destination], (launcher.ROOT/source).read_bytes())
-                    self.assertEqual(identity['canvas_overlay'][destination], hashlib.sha256(copied[destination]).hexdigest())
             else:
-                self.assertFalse(overlay & set(copied) or '/usr/local/bin/saturn-supervisor' in copied)
+                self.assertNotIn('/usr/local/bin/saturn-supervisor', copied)
                 self.assertNotIn('supervisor_binary_sha256', identity)
 
 
