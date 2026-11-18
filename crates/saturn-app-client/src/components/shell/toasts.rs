@@ -18,6 +18,48 @@ const FADE_MS: f64 = 300.0;
 const STACK_CLASS: &str =
     "fixed right-4 z-[10001] flex flex-col gap-2 items-end pointer-events-none";
 const STACK_STYLE: &str = "top: 4.5rem; right: 1rem;";
+/// `STACK_STYLE`'s top, in rem.
+#[cfg(target_arch = "wasm32")]
+const STACK_TOP_REM: f64 = 4.5;
+/// Space kept between a dialog's header and a stack moved clear of it.
+#[cfg(any(target_arch = "wasm32", test))]
+const HEADER_GAP: f64 = 8.0;
+
+/// A rectangle in viewport pixels.
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Area {
+    top: f64,
+    bottom: f64,
+    left: f64,
+    right: f64,
+}
+
+/// Where a dialog-hosted stack starts. It keeps the root offset unless that
+/// would cover the dialog's header; then it sits just above the header when
+/// the whole stack fits there (outside the dialog, covering none of it), else
+/// just under it.
+#[cfg(any(target_arch = "wasm32", test))]
+fn dialog_stack_top(root_top: f64, stack: Area, header: Option<Area>) -> f64 {
+    let height = stack.bottom - stack.top;
+    let header = header.filter(|h| h.bottom > h.top && h.right > h.left);
+    let Some(header) = header.filter(|_| height > 0.0) else {
+        return root_top;
+    };
+    let covers = root_top < header.bottom
+        && root_top + height > header.top
+        && stack.left < header.right
+        && stack.right > header.left;
+    if !covers {
+        return root_top;
+    }
+    let above = header.top - HEADER_GAP - height;
+    if above >= 0.0 {
+        above
+    } else {
+        header.bottom + HEADER_GAP
+    }
+}
 
 pub fn use_dialog_notification_host() {
     let mut toasts = use_context::<Signal<ToastState>>();
@@ -94,24 +136,123 @@ fn ToastLifecycle(id: u64) -> Element {
 #[component]
 fn ToastViewport(#[props(default)] host: Option<String>) -> Element {
     let toasts = use_context::<Signal<ToastState>>();
+    #[cfg(target_arch = "wasm32")]
+    let placement = use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(None::<DialogPlacement>)));
     let state = toasts.read();
     if state.active_dialog_host() != host.as_deref() {
+        #[cfg(target_arch = "wasm32")]
+        placement.borrow_mut().take();
         return rsx! {};
     }
     let list = state.toasts.clone();
     drop(state);
+    let in_dialog = host.is_some();
     rsx! {
         div {
             class: STACK_CLASS,
             style: STACK_STYLE,
             aria_live: "polite",
             "data-toast-host": host.as_deref().unwrap_or("root"),
+            onmounted: move |event: MountedEvent| {
+                #[cfg(target_arch = "wasm32")]
+                if in_dialog {
+                    *placement.borrow_mut() = event
+                        .downcast::<web_sys::Element>()
+                        .cloned()
+                        .and_then(DialogPlacement::new);
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                let _ = (event, in_dialog);
+            },
             // A fixed child can lie outside the dialog's rectangle without being a backdrop click.
             onpointerdown: move |event| event.stop_propagation(),
             onpointerup: move |event| event.stop_propagation(),
             for toast in list { ToastItem { key: "{toast.id}", toast } }
         }
     }
+}
+
+/// Keeps a dialog-hosted stack clear of its dialog's header as the stack,
+/// the dialog or the window changes size.
+#[cfg(target_arch = "wasm32")]
+struct DialogPlacement {
+    observer: web_sys::ResizeObserver,
+    _resized: wasm_bindgen::closure::Closure<dyn FnMut(js_sys::Array, web_sys::ResizeObserver)>,
+    window_resized: wasm_bindgen::closure::Closure<dyn FnMut()>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl DialogPlacement {
+    fn new(stack: web_sys::Element) -> Option<Self> {
+        let window = web_sys::window()?;
+        let dialog = stack.closest("dialog").ok()??;
+        let header = dialog.query_selector(":scope > .ui-dialog-header").ok()?;
+        let place = {
+            let (window, stack) = (window.clone(), stack.clone());
+            move || place_in_dialog(&window, &stack, header.as_ref())
+        };
+        place();
+        let resized = wasm_bindgen::closure::Closure::new({
+            let place = place.clone();
+            move |_: js_sys::Array, _: web_sys::ResizeObserver| place()
+        });
+        let observer = web_sys::ResizeObserver::new(resized.as_ref().unchecked_ref()).ok()?;
+        observer.observe(&dialog);
+        observer.observe(&stack);
+        let window_resized = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(place);
+        let _ = window
+            .add_event_listener_with_callback("resize", window_resized.as_ref().unchecked_ref());
+        Some(Self {
+            observer,
+            _resized: resized,
+            window_resized,
+        })
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for DialogPlacement {
+    fn drop(&mut self) {
+        self.observer.disconnect();
+        if let Some(window) = web_sys::window() {
+            let _ = window.remove_event_listener_with_callback(
+                "resize",
+                self.window_resized.as_ref().unchecked_ref(),
+            );
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn place_in_dialog(
+    window: &web_sys::Window,
+    stack: &web_sys::Element,
+    header: Option<&web_sys::Element>,
+) {
+    let Some(style) = stack
+        .dyn_ref::<web_sys::HtmlElement>()
+        .map(|stack| stack.style())
+    else {
+        return;
+    };
+    let rem = window
+        .document()
+        .and_then(|document| document.document_element())
+        .and_then(|root| window.get_computed_style(&root).ok().flatten())
+        .and_then(|computed| computed.get_property_value("font-size").ok())
+        .and_then(|size| size.trim_end_matches("px").parse::<f64>().ok())
+        .unwrap_or(16.0);
+    let area = |element: &web_sys::Element| {
+        let rect = element.get_bounding_client_rect();
+        Area {
+            top: rect.top(),
+            bottom: rect.bottom(),
+            left: rect.left(),
+            right: rect.right(),
+        }
+    };
+    let top = dialog_stack_top(STACK_TOP_REM * rem, area(stack), header.map(area));
+    let _ = style.set_property("top", &format!("{top}px"));
 }
 
 #[component]
@@ -193,6 +334,80 @@ mod tests {
         let state = use_context_provider(|| Signal::new(ToastState::default()));
         STATE.with(|slot| slot.set(Some(state)));
         rsx! { Toasts {} }
+    }
+
+    fn area(top: f64, bottom: f64, left: f64, right: f64) -> Area {
+        Area {
+            top,
+            bottom,
+            left,
+            right,
+        }
+    }
+
+    #[test]
+    fn a_dialog_stack_keeps_the_root_offset_unless_it_would_cover_the_header() {
+        let one = area(72., 118., 1074., 1424.);
+        let three = area(72., 226., 1074., 1424.);
+        // Headerless (the launcher) or not yet laid out.
+        assert_eq!(dialog_stack_top(72., three, None), 72.);
+        assert_eq!(
+            dialog_stack_top(72., three, Some(area(0., 0., 0., 0.))),
+            72.
+        );
+        // A short centred confirm whose header lies below the stack.
+        let confirm = area(418., 484., 301., 1139.);
+        assert_eq!(dialog_stack_top(72., three, Some(confirm)), 72.);
+        // A header beside the stack.
+        assert_eq!(
+            dialog_stack_top(72., three, Some(area(209., 275., 509., 931.))),
+            72.
+        );
+        // A header that starts below the root offset's band.
+        assert_eq!(
+            dialog_stack_top(72., one, Some(area(13., 71., 17., 373.))),
+            72.
+        );
+    }
+
+    #[test]
+    fn a_stack_reaching_a_short_dialogs_header_moves_above_it_else_under_it() {
+        // Three notices reach a centred header with room above: outside the dialog.
+        let narrow = area(72., 226., 24., 374.);
+        assert_eq!(
+            dialog_stack_top(72., narrow, Some(area(170., 228., 17., 373.))),
+            8.
+        );
+        assert_eq!(
+            dialog_stack_top(72., narrow, Some(area(164., 230., 17., 373.))),
+            2.
+        );
+        // No room above a tall dialog's header: just under it.
+        let settings = area(51., 117., 241., 1199.);
+        assert_eq!(
+            dialog_stack_top(72., area(72., 118., 1074., 1424.), Some(settings)),
+            125.
+        );
+        assert_eq!(
+            dialog_stack_top(72., narrow, Some(area(135., 193., 13., 377.))),
+            201.
+        );
+    }
+
+    #[test]
+    fn a_moved_stack_never_meets_the_header() {
+        for header_top in (0..600).step_by(7).map(f64::from) {
+            for height in [46., 100., 154., 260.] {
+                let header = area(header_top, header_top + 66., 300., 1140.);
+                let top =
+                    dialog_stack_top(72., area(72., 72. + height, 1074., 1424.), Some(header));
+                assert!(
+                    top + height <= header.top || top >= header.bottom,
+                    "header {header_top}, stack {height}: top {top}"
+                );
+                assert!(top >= 0.);
+            }
+        }
     }
 
     #[test]
