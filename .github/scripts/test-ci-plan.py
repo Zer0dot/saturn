@@ -64,7 +64,8 @@ class Selection(unittest.TestCase):
         self.assertFalse(plan['harness'])
 
     def test_unknown_workflow_shared_or_empty_diff_fails_wide(self):
-        for paths in ([], ['.github/workflows/ci.yml'], ['Dockerfile'], ['new-component/source.rs']):
+        for paths in ([], ['.github/workflows/ci.yml'], ['rust-toolchain.toml'], ['new-component/source.rs'],
+                      ['scripts/new-tool.py'], ['.github/scripts/new-step.sh'], ['docs/diagram.svg']):
             with self.subTest(paths=paths):
                 plan = checks.affected(paths)
                 self.assertEqual(len(plan['packages']), 6)
@@ -106,6 +107,107 @@ class Selection(unittest.TestCase):
     def test_missing_diff_reference_cannot_skip_native_jobs(self):
         with patch.object(checks, 'changed_paths', side_effect=subprocess.CalledProcessError(128, 'git')):
             self.assertEqual(checks.selection('missing'), checks.affected([]))
+
+
+ALL = ['saturn-app-auth', 'saturn-app-client', 'saturn-app-edge', 'saturn-app-server',
+       'saturn-selfhost', 'saturn-supervisor']
+EVERY = (ALL, True, True, True, True)
+PLAN_ONLY = ([], False, False, False, False)
+SELFHOST = (['saturn-selfhost'], False, False, False, False)
+# path -> (packages, runtime, macos, harness, isolation). One row per CONSUMERS
+# entry (checked below), plus unknown paths, which select everything.
+PATH_MAP = {
+    'scripts/check.py': EVERY,
+    '.github/workflows/ci.yml': EVERY,
+    'rust-toolchain.toml': EVERY,
+    '.github/scripts/install-test-caddy.sh': (ALL, True, False, False, False),
+    '.github/scripts/runtime-boundary.sh': ([], True, False, False, False),
+    '.github/scripts/prepare-isolation-runner.sh': ([], True, False, False, True),
+    'docker/rtk/install.sh': (['saturn-selfhost'], True, False, False, True),
+    'docker/tests/fixtures/pre-user-store/skills/fixture-skill/SKILL.md': (['saturn-selfhost'], True, False, False, True),
+    '.dockerignore': ([], True, False, False, True),
+    'Caddyfile': (['saturn-selfhost'], True, False, False, False),
+    'Caddyfile.prod': (['saturn-selfhost'], True, False, False, False),
+    'docs/production-ui/navigation.md': PLAN_ONLY,
+    'README.md': PLAN_ONLY,
+    'AGENTS.md': PLAN_ONLY,
+    'selfhost/README.md': PLAN_ONLY,
+    'claude-memory/SUMMARY.md': PLAN_ONLY,
+    'selfhost/package/verify-stack.py': SELFHOST,
+    'selfhost/package/homebrew/Formula/saturn.rb': SELFHOST,
+    'dev.sh': SELFHOST,
+    'run.sh': SELFHOST,
+    'scripts/lib/tenant-env.sh': SELFHOST,
+    'scripts/fly/update-machines.sh': SELFHOST,
+    'scripts/desloppify_i_update_machines_test.py': SELFHOST,
+    'LICENSE': PLAN_ONLY,
+    '.gitignore': PLAN_ONLY,
+    'Dockerfile': PLAN_ONLY,
+    'fly.edge.toml': PLAN_ONLY,
+    'fly.tenant.toml': PLAN_ONLY,
+    '.github/workflows/nightly.yml': PLAN_ONLY,
+    '.github/scripts/candidate-source-gate.py': PLAN_ONLY,
+    '.github/scripts/ci-image-contract.py': PLAN_ONLY,
+    '.github/scripts/ci-image-contract-test.py': PLAN_ONLY,
+    '.github/scripts/ci-workflow-concurrency-test.py': PLAN_ONLY,
+    '.github/scripts/selfhost-promote.py': PLAN_ONLY,
+    '.github/scripts/test-ci-plan.py': PLAN_ONLY,
+    '.github/scripts/test-prepare-isolation-runner.py': PLAN_ONLY,
+    '.github/scripts/test-selfhost-promote.py': PLAN_ONLY,
+    '.github/scripts/test-tenant-ui-features.py': PLAN_ONLY,
+    'scripts/ui-production-smoke.cjs': PLAN_ONLY,
+    'scripts/test-ui-runtime-paths.py': PLAN_ONLY,
+    'scripts/test_ui_production_server.py': PLAN_ONLY,
+    'scripts/serve-ui-production-test.py': PLAN_ONLY,
+    'scripts/run-ui-runtime-smoke.py': PLAN_ONLY,
+    'scripts/export-ui-runtime-site.py': PLAN_ONLY,
+    'scripts/seed-ui-configuration-fixtures.py': PLAN_ONLY,
+    'scripts/fixtures/ui-runtime-daily-retry.json': PLAN_ONLY,
+    'scripts/merge-legacy-identity.sh': PLAN_ONLY,
+    'scripts/migrate.sh': PLAN_ONLY,
+    'scripts/provision-tenant.sh': PLAN_ONLY,
+    'scripts/recover-tenant-dbs.sh': PLAN_ONLY,
+    'scripts/rollout-auth-hardening.sh': PLAN_ONLY,
+    'scripts/sync-tenant-env.sh': PLAN_ONLY,
+    'new-top-level/file.txt': EVERY,
+    'scripts/new-tool.sh': EVERY,
+}
+
+
+class PathMap(unittest.TestCase):
+    def test_each_path_selects_exactly_its_consumers(self):
+        for path, (packages, *jobs) in PATH_MAP.items():
+            with self.subTest(path=path):
+                plan = checks.affected([path])
+                self.assertEqual(plan['packages'], packages)
+                self.assertEqual([plan[key] for key in ('runtime', 'macos', 'harness', 'isolation')], jobs)
+
+    def test_every_consumer_rule_has_a_row(self):
+        first = {path: next((pattern for pattern, _ in checks.CONSUMERS
+                             if checks.fnmatchcase(path, pattern)), None) for path in PATH_MAP}
+        for pattern, _ in checks.CONSUMERS:
+            with self.subTest(pattern=pattern):
+                self.assertIn(pattern, first.values())
+
+    def test_plan_only_paths_run_no_native_job(self):
+        plan = checks.affected(['docs/runtime/bash-rtk.md', 'scripts/ui-shell-smoke.cjs',
+                                '.github/workflows/demo-browser.yml'])
+        self.assertEqual((plan['packages'], plan['configs']), ([], []))
+
+    def test_a_plan_only_path_never_narrows_a_real_change(self):
+        plan = checks.affected(['README.md', 'saturn/src/workspace.rs'])
+        self.assertTrue(plan['runtime'] and plan['macos'] and plan['isolation'])
+        plan = checks.affected(['scripts/ui-shell-smoke.cjs', 'new-component/source.rs'])
+        self.assertTrue(all(plan[key] for key in ('runtime', 'macos', 'isolation', 'harness')))
+
+    def test_runtime_manifest_reaches_the_harness_genai_pin(self):
+        plan = checks.affected(['saturn/Cargo.toml'])
+        self.assertTrue(plan['runtime'] and plan['harness'])
+
+    def test_ci_calls_no_local_workflow_or_action(self):
+        # Other workflows are plan-only because no CI job executes them.
+        workflow = (ROOT / '.github/workflows/ci.yml').read_text()
+        self.assertNotRegex(workflow, r'uses:\s*\./')
 
 
 class CacheKeys(unittest.TestCase):

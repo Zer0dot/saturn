@@ -1,8 +1,16 @@
 # Moves ghcr.io/zer0dot/saturn-tenant:latest (what `saturn update` pulls) to
 # the image of the release Zer0dot/saturn-selfhost marks Latest. selfhost-release
 # only builds :selfhost-v<version> and drafts the release; nothing reaches
-# installs until that draft is published. Dispatch after publishing, or let the
-# hourly run pick it up. Idempotent: a matching :latest is left alone.
+# installs until that draft is published. Idempotent: a matching :latest is
+# left alone.
+#
+# Release procedure: publish the draft, then dispatch this once with the
+# published version (fails unless it is the Latest release):
+#   gh workflow run selfhost-promote.yml --repo Zer0dot/saturn -f version=X.Y.Z
+# The release repo has no workflows, so publishing cannot trigger this without a
+# cross-repo token. A daily run is the backstop for a publish that skipped the
+# dispatch: it heals :latest and then fails so the miss is reported. A day with
+# nothing to move passes quietly.
 #
 # Never rolls :latest back to an older version label (e.g. while a newer
 # release is still unpublished) unless dispatched with allow_downgrade=true —
@@ -26,7 +34,7 @@ on:
         type: boolean
         default: false
   schedule:
-    - cron: "23 * * * *"
+    - cron: "23 6 * * *"
 
 concurrency:
   group: selfhost-promote
@@ -54,6 +62,7 @@ jobs:
           ALLOW_DOWNGRADE: ${{ inputs.allow_downgrade }}
           # A held downgrade only warns on the schedule and dry runs.
           STRICT: ${{ github.event_name == 'workflow_dispatch' && !inputs.dry_run }}
+          SAFETY_NET: ${{ github.event_name == 'schedule' }}
         run: python3 .github/scripts/selfhost-promote.py
       - name: Log in to ghcr.io
         if: steps.plan.outputs.promote == 'true'
@@ -73,3 +82,11 @@ jobs:
         env:
           DIGEST: ${{ steps.plan.outputs.digest }}
         run: python3 .github/scripts/selfhost-promote.py verify "${DIGEST}"
+      - name: Report the skipped promote dispatch
+        # :latest is already healed; failing makes the missed release step loud.
+        if: steps.plan.outputs.heal == 'true'
+        env:
+          SOURCE: ${{ steps.plan.outputs.source }}
+        run: |
+          echo "::error::the daily safety net moved :latest to ${SOURCE}: a release was published without its selfhost-promote dispatch"
+          exit 1

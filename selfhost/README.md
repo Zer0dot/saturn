@@ -178,12 +178,14 @@ and must be absolute; HOST must exist and be a directory. Paths containing `:`
    Release `selfhost-vX.Y.Z` on the public repo (AppImage + tarballs +
    SHA256SUMS + GPL corresponding-source notes) and syncs `install.sh` there.
    Keep the ghcr package public.
-3. Review the notes and publish the draft as Latest. Then dispatch
-   `selfhost-promote.yml` (or wait for its hourly run) to move `:latest` — what
-   `saturn update` pulls — to that release's image, and confirm `:latest` and
-   `:selfhost-vX.Y.Z` have the same digest. It never moves `:latest` to an
-   older version; to roll back, mark the older release Latest and dispatch with
-   `allow_downgrade=true`.
+3. Review the notes and publish the draft as Latest. Then move `:latest` —
+   what `saturn update` pulls — to that release's image with one dispatch:
+   `gh workflow run selfhost-promote.yml --repo Zer0dot/saturn -f version=X.Y.Z`.
+   It fails unless X.Y.Z is the published Latest, and verifies that `:latest`
+   and `:selfhost-vX.Y.Z` have the same digest. A daily run catches a publish
+   that skipped this dispatch: it moves `:latest` and then fails, so the miss is
+   reported. It never moves `:latest` to an older version; to roll back, mark
+   the older release Latest and dispatch with `allow_downgrade=true`.
 
 ## Packaged release (macOS, Apple Silicon)
 

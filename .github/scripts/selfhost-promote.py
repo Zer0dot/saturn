@@ -7,8 +7,10 @@ Registry reads are anonymous: exactly what installs see. :latest never moves to
 an older version label unless ALLOW_DOWNGRADE=true (an explicit rollback).
 
 `plan` env: VERSION (optional; must be the Latest release), DRY_RUN,
-ALLOW_DOWNGRADE, STRICT (a held downgrade fails instead of warning), GH_TOKEN.
-Writes promote/source/digest to $GITHUB_OUTPUT. `verify <digest>` checks :latest.
+ALLOW_DOWNGRADE, STRICT (a held downgrade fails instead of warning), SAFETY_NET
+(the scheduled backstop: a move it makes is a skipped release dispatch), GH_TOKEN.
+Writes promote/source/digest/heal to $GITHUB_OUTPUT. `verify <digest>` checks
+:latest.
 """
 import hashlib
 import json
@@ -160,7 +162,9 @@ def plan(env):
     elif env.get('DRY_RUN') == 'true':
         print(f'dry run: would retag :latest -> {IMAGE}@{target[0]}')
         promote = False
-    output(env, promote=str(promote).lower(), source=f'{IMAGE}@{target[0]}', digest=target[0])
+    heal = promote and env.get('SAFETY_NET') == 'true'
+    output(env, promote=str(promote).lower(), source=f'{IMAGE}@{target[0]}', digest=target[0],
+           heal=str(heal).lower())
     return 0
 
 

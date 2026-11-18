@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Dependency-aware native CI selection and quick affected-component checks."""
 import argparse
+from fnmatch import fnmatchcase
 import hashlib
 import json
 import os
@@ -58,6 +59,78 @@ def workspace_graph(root=ROOT):
 
 RUNTIME_PINNED_FIXTURE = 'crates/saturn-app-client/src/production/conversation/fixtures/compacted_history.json'
 
+# Paths outside the three Cargo roots, mapped to the PR jobs that read or execute
+# them. A consumer is a workspace package (plus its dependents), 'packages' (every
+# workspace package), or a native job: 'runtime', 'macos', 'harness', 'isolation'.
+# An empty set means only the always-on plan job (its contract tests) or non-PR
+# workflows read the path. First match wins (`*` crosses `/`); anything unmatched
+# selects everything. A new cross-root read (include_str!, a test running a repo
+# script, a Docker COPY, a CI step) must be added here.
+EVERYTHING = frozenset({'packages', 'runtime', 'macos', 'harness', 'isolation'})
+SELFHOST = frozenset({'saturn-selfhost'})
+PLAN_ONLY = frozenset()
+CONSUMERS = (
+    # The CI driver, the job definitions and the toolchain pin reach every job.
+    ('scripts/check.py', EVERYTHING),
+    ('.github/workflows/ci.yml', EVERYTHING),
+    ('rust-toolchain.toml', EVERYTHING),
+    # Job setup scripts.
+    ('.github/scripts/install-test-caddy.sh', frozenset({'packages', 'runtime'})),
+    ('.github/scripts/runtime-boundary.sh', frozenset({'runtime'})),
+    ('.github/scripts/prepare-isolation-runner.sh', frozenset({'runtime', 'isolation'})),
+    # Packaging: the Docker isolation and boundary probes, runtime tests and the
+    # per-leg RTK install, and saturn-selfhost's script tests.
+    ('docker/*', frozenset({'runtime', 'isolation', 'saturn-selfhost'})),
+    ('.dockerignore', frozenset({'runtime', 'isolation'})),
+    ('Caddyfile', frozenset({'runtime', 'saturn-selfhost'})),
+    ('Caddyfile.prod', frozenset({'runtime', 'saturn-selfhost'})),
+    ('*.md', PLAN_ONLY),
+    ('selfhost/*', SELFHOST),
+    ('dev.sh', SELFHOST),
+    ('run.sh', SELFHOST),
+    ('scripts/lib/*', SELFHOST),
+    ('scripts/fly/*', SELFHOST),
+    ('scripts/desloppify_i_update_machines_test.py', SELFHOST),
+    # Read only by the plan job's own tests or by dispatch/scheduled/self-gated
+    # workflows: never by a native job.
+    ('LICENSE', PLAN_ONLY),
+    ('.gitignore', PLAN_ONLY),
+    ('Dockerfile', PLAN_ONLY),
+    ('fly.edge.toml', PLAN_ONLY),
+    ('fly.tenant.toml', PLAN_ONLY),
+    ('.github/workflows/*', PLAN_ONLY),
+    ('.github/scripts/candidate-source-gate.py', PLAN_ONLY),
+    ('.github/scripts/ci-image-contract.py', PLAN_ONLY),
+    ('.github/scripts/ci-image-contract-test.py', PLAN_ONLY),
+    ('.github/scripts/ci-workflow-concurrency-test.py', PLAN_ONLY),
+    ('.github/scripts/selfhost-promote.py', PLAN_ONLY),
+    ('.github/scripts/test-ci-plan.py', PLAN_ONLY),
+    ('.github/scripts/test-prepare-isolation-runner.py', PLAN_ONLY),
+    ('.github/scripts/test-selfhost-promote.py', PLAN_ONLY),
+    ('.github/scripts/test-tenant-ui-features.py', PLAN_ONLY),
+    # Browser/UI tooling.
+    ('scripts/ui-*', PLAN_ONLY),
+    ('scripts/test-ui-*', PLAN_ONLY),
+    ('scripts/test_ui_*', PLAN_ONLY),
+    ('scripts/serve-ui-*', PLAN_ONLY),
+    ('scripts/run-ui-runtime-smoke.py', PLAN_ONLY),
+    ('scripts/export-ui-runtime-site.py', PLAN_ONLY),
+    ('scripts/seed-ui-configuration-fixtures.py', PLAN_ONLY),
+    ('scripts/fixtures/*', PLAN_ONLY),
+    # Fleet operations, run by hand or by fly-deploy.yml.
+    ('scripts/merge-legacy-identity.sh', PLAN_ONLY),
+    ('scripts/migrate.sh', PLAN_ONLY),
+    ('scripts/provision-tenant.sh', PLAN_ONLY),
+    ('scripts/recover-tenant-dbs.sh', PLAN_ONLY),
+    ('scripts/rollout-auth-hardening.sh', PLAN_ONLY),
+    ('scripts/sync-tenant-env.sh', PLAN_ONLY),
+)
+
+
+def consumers(path):
+    """The consumer set of a path outside the Cargo roots, or None if unknown."""
+    return next((found for pattern, found in CONSUMERS if fnmatchcase(path, pattern)), None)
+
 
 def affected(paths, root=ROOT):
     members, dependencies = workspace_graph(root)
@@ -65,12 +138,13 @@ def affected(paths, root=ROOT):
     runtime = harness = isolation = macos = False
     broad = not paths
     for path in paths:
-        if path in ('AGENTS.md', 'CLAUDE.md', 'LICENSE'):
-            continue
         if path.startswith('saturn/'):
             runtime = macos = isolation = True
             if path.startswith(('saturn/src/api/', 'saturn/docs/api/')) or path in ('saturn/src/events.rs', 'saturn/src/db/models.rs'):
                 selected.add('saturn-app-client')
+                harness = True
+            if path == 'saturn/Cargo.toml':
+                # harness/tests/genai_contract.rs pins the runtime's genai version.
                 harness = True
         elif path.startswith('harness/'):
             harness = True
@@ -92,8 +166,16 @@ def affected(paths, root=ROOT):
                 if 'saturn-supervisor' in owning:
                     # Proven only against real runtimes in the packaged boundary.
                     runtime = isolation = True
-            else:
+            elif (found := consumers(path)) is None:
                 broad = True
+            else:
+                selected.update(found & members.keys())
+                if 'packages' in found:
+                    selected.update(members)
+                runtime |= 'runtime' in found
+                macos |= 'macos' in found
+                harness |= 'harness' in found
+                isolation |= 'isolation' in found
     if broad:
         selected.update(members)
         runtime = harness = isolation = macos = True

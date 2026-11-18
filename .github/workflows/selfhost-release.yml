@@ -11,8 +11,10 @@
 # private; the release repo carries install.sh + assets. The monorepo gets
 # tag selfhost-v<version> at publish — the next changelog's anchor.
 #
-# This workflow never moves :latest (what `saturn update` pulls): after the
-# draft is published, selfhost-promote.yml points it at the release image.
+# This workflow never moves :latest (what `saturn update` pulls). After the
+# draft is published, dispatch selfhost-promote.yml once to point it at the
+# release image (the publish job summary prints the exact command):
+#   gh workflow run selfhost-promote.yml --repo Zer0dot/saturn -f version=X.Y.Z
 #
 # Dispatch with dry_run=true to exercise test/build/build-mac/smoke/changelog
 # from any branch without touching image tags or publishing.
@@ -487,3 +489,12 @@ jobs:
               -f content="${content}" "${sha_arg[@]}"; then
             echo "::warning::tap bump failed: could not write Formula/saturn.rb to ${TAP_REPO}"
           fi
+      - name: Next steps
+        run: |
+          {
+            echo "Draft \`selfhost-v${VERSION}\` is on ${RELEASE_REPO}. Review and publish it as Latest, then move \`:latest\` once:"
+            echo
+            echo '```sh'
+            echo "gh workflow run selfhost-promote.yml --repo ${GITHUB_REPOSITORY} -f version=${VERSION}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

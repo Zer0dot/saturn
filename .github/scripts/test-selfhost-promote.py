@@ -81,6 +81,18 @@ class PlanRun(unittest.TestCase):
         self.assertEqual((code, outputs['promote'], outputs['source']),
                          (0, 'true', 'ghcr.io/zer0dot/saturn-tenant@sha256:47'))
 
+    def test_safety_net_flags_only_a_move_it_had_to_make(self):
+        lagging = {'latest': ('sha256:46', '0.2.46'), 'selfhost-v0.2.47': IMAGE_47}
+        code, outputs = self.run_plan(lagging, SAFETY_NET='true')
+        self.assertEqual((code, outputs['promote'], outputs['heal']), (0, 'true', 'true'))
+        current = {'latest': IMAGE_47, 'selfhost-v0.2.47': IMAGE_47}
+        code, outputs = self.run_plan(current, SAFETY_NET='true')
+        self.assertEqual((code, outputs['promote'], outputs['heal']), (0, 'false', 'false'))
+        held = {'latest': IMAGE_48, 'selfhost-v0.2.47': IMAGE_47}
+        self.assertEqual(self.run_plan(held, SAFETY_NET='true'), (0, {'promote': 'false'}))
+        code, outputs = self.run_plan(lagging, VERSION='0.2.47', STRICT='true')
+        self.assertEqual((code, outputs['promote'], outputs['heal']), (0, 'true', 'false'))
+
     def test_dispatch_naming_an_unpublished_version_fails(self):
         registry = {'latest': IMAGE_48, 'selfhost-v0.2.47': IMAGE_47}
         self.assertEqual(self.run_plan(registry, VERSION='0.2.48', DRY_RUN='true')[0], 1)
