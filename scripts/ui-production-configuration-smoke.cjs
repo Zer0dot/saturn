@@ -15,10 +15,15 @@ async function until(read,predicate,label){const end=Date.now()+12000;do{const v
  const page=await context.newPage(),errors=[];page.on('pageerror',e=>errors.push(e.message));
  const select=async(name)=>{await page.locator('.ui-shell-agent-row').filter({hasText:name}).first().click();await page.locator('.ui-shell-agent-row[aria-current="page"]').filter({hasText:name}).first().waitFor();};
  const loadout=page.locator('.ui-shell-loadout');
+ // Loadout sections start collapsed and their bodies are inert (#487); a user opens them before editing.
+ // Open state is shared for the page session, so expanding once keeps them open for every agent.
+ // An agent switch keeps an open Loadout drawer open (#488), and its Open button is hidden while it is.
+ const openLoadout=async()=>{if(await page.locator('.ui-shell-loadout[data-open="true"]').count()===0)await page.getByRole('button',{name:'Open Loadout',exact:true}).click();await page.locator('.ui-shell-loadout[data-open="true"]').waitFor();};
+ const expand=async(...sections)=>{for(const id of sections){const toggle=loadout.locator(`.loadout-disclosure[data-section="${id}"] .loadout-disclosure-toggle`);if(await toggle.getAttribute('aria-expanded')==='false')await toggle.click();await loadout.locator(`.loadout-disclosure[data-section="${id}"] .loadout-disclosure-toggle[aria-expanded="true"]`).waitFor();}};
  try{
   await control({reset:true});const url=new URL(base);url.searchParams.set('ui-production','1');await page.goto(url.href);
   await page.locator('[data-production-ui="opt-in"]').waitFor();await select('Atlas');
-  await page.getByRole('button',{name:'Open Loadout',exact:true}).click();
+  await openLoadout();await expand('agent','instructions');
   const name=loadout.getByLabel('Name',{exact:true}),guidance=loadout.getByLabel('Agent instructions',{exact:true});
   await until(()=>name.inputValue(),v=>v==='Atlas','agent hydration');
   await name.fill('Atlas renamed');await guidance.fill('Only agent instructions');
@@ -34,8 +39,11 @@ async function until(read,predicate,label){const end=Date.now()+12000;do{const v
   await loadout.getByRole('button',{name:'Apply name, model and effort',exact:true}).click();
   await until(state,s=>s.agents.atlas.title==='Atlas renamed','rename canonical');
   await until(()=>loadout.getByRole('button',{name:'Apply name, model and effort',exact:true}).isEnabled(),v=>!v,'rename refetched');
+  // Apply is also disabled while the save is still in flight; an agent switch then is held behind the
+  // pending-save guard and dropped when the save lands. Switch only once nothing is unapplied or saving.
+  await loadout.locator('.loadout-apply-footer[data-open="false"]').waitFor({state:'attached'});
   assert.deepEqual((await mutations('/agents/atlas')).at(-1).body,{title:'Atlas renamed'},'rename never clears untouched override fields');
-  await select('Juniper');await page.getByRole('button',{name:'Open Loadout',exact:true}).click();
+  await select('Juniper');await openLoadout();
   await until(()=>name.isEditable(),Boolean,'B canonical control admitted');await until(()=>name.inputValue(),v=>v==='Juniper','B hydrated');
   await name.fill('Juniper draft');await until(()=>loadout.getByRole('button',{name:'Apply name, model and effort',exact:true}).isEnabled(),Boolean,'B draft admitted to controller');
   await page.locator('.ui-shell-agent-row').filter({hasText:'Atlas'}).first().click();
@@ -46,9 +54,9 @@ async function until(read,predicate,label){const end=Date.now()+12000;do{const v
   assert.equal(await page.locator('.cv-transcript').getAttribute('id'),'production-history-juniper');
   await loadout.getByRole('button',{name:'Reset agent configuration',exact:true}).click();
   await until(()=>name.inputValue(),value=>value==='Juniper','explicit reset returns B to canonical');
-  await select('Atlas');await page.getByRole('button',{name:'Open Loadout',exact:true}).click();
+  await select('Atlas');await openLoadout();
   await until(()=>name.inputValue(),v=>v==='Atlas renamed','A canonical cache');
-  await select('Juniper');await page.getByRole('button',{name:'Open Loadout',exact:true}).click();
+  await select('Juniper');await openLoadout();
   await until(()=>name.inputValue(),v=>v==='Juniper','B canonical after explicit reset');
   await select('Atlas');
 
@@ -91,12 +99,14 @@ async function until(read,predicate,label){const end=Date.now()+12000;do{const v
   assert.deepEqual((await state()).skills['review-brief'].files,[{path:'reference.md',size_bytes:14}]);
   await editor.getByRole('button',{name:'Cancel',exact:true}).click();await editor.waitFor({state:'hidden'});
   await settings.getByRole('button',{name:'Close Settings',exact:true}).click();await settings.waitFor({state:'hidden'});
-  await page.getByRole('button',{name:'Open Loadout',exact:true}).click();
+  await openLoadout();await expand('skills');
   await loadout.getByRole('button',{name:'Add skills',exact:true}).click();
   const picker=page.getByRole('dialog',{name:'Add skills',exact:true});await picker.waitFor();
   await picker.getByRole('button',{name:'Attach review-brief',exact:true}).click();
   await until(state,s=>s.attached_skills.atlas?.includes('review-brief'),'canonical attach');
-  await picker.getByRole('button',{name:'Close Add skills',exact:true}).click();
+  // A successful attach closes the picker itself once its canonical refetch lands (#359), so the picker
+  // may already be gone by now; clicking its Close button raced that refetch.
+  await picker.waitFor({state:'hidden'});
   await loadout.getByRole('button',{name:'Edit review-brief',exact:true}).click();
   await editor.waitFor();assert.equal(await body.inputValue(),'Updated shared synthetic guidance','same shared editor from Loadout');
   await editor.getByRole('button',{name:'Cancel',exact:true}).click();
