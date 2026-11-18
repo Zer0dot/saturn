@@ -16,9 +16,9 @@
 //! the obvious shapes early; this layer catches symlink-out shenanigans.
 
 use super::models::{Frontmatter, SaturnSidecar};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use thiserror::Error;
@@ -130,6 +130,8 @@ pub fn sidecar_path(root: &Path, name: &str) -> PathBuf {
 
 /// Write a skill (SKILL.md + sidecar) to disk. Creates the directory if
 /// missing. Returns error if the skill already exists when `overwrite=false`.
+/// Each file is replaced atomically, so readers that skip the skill lock never
+/// see a partial file.
 pub fn write_skill(
     root: &Path,
     name: &str,
@@ -138,16 +140,82 @@ pub fn write_skill(
     sidecar: &SaturnSidecar,
     overwrite: bool,
 ) -> Result<(), StorageError> {
+    write_skill_with(root, name, fm, body, sidecar, overwrite, &mut write_bytes)
+}
+
+fn write_skill_with(
+    root: &Path,
+    name: &str,
+    fm: &Frontmatter,
+    body: &str,
+    sidecar: &SaturnSidecar,
+    overwrite: bool,
+    write: WriteBytes<'_>,
+) -> Result<(), StorageError> {
     let dir = skill_dir(root, name);
     if dir.exists() && !overwrite {
         return Err(StorageError::AlreadyExists {
             name: name.to_string(),
         });
     }
+    let skill_md = render_skill_md(fm, body)?;
+    let sidecar = serde_norway::to_string(sidecar)?;
     fs::create_dir_all(&dir)?;
-    fs::write(skill_md_path(root, name), render_skill_md(fm, body)?)?;
-    fs::write(sidecar_path(root, name), serde_norway::to_string(sidecar)?)?;
+    replace_file_with(
+        root,
+        name,
+        &skill_md_path(root, name),
+        skill_md.as_bytes(),
+        write,
+    )?;
+    replace_file_with(
+        root,
+        name,
+        &sidecar_path(root, name),
+        sidecar.as_bytes(),
+        write,
+    )?;
     Ok(())
+}
+
+/// Writes staged bytes; tests inject a pause to observe the target mid-write.
+type WriteBytes<'a> = &'a mut dyn FnMut(&mut fs::File, &[u8]) -> std::io::Result<()>;
+
+fn write_bytes(file: &mut fs::File, contents: &[u8]) -> std::io::Result<()> {
+    file.write_all(contents)
+}
+
+/// Replace `target` so a reader sees its previous bytes or the new ones, never a
+/// partial file. The bytes are staged under the skills root, as staged creates
+/// are, so skill listings and archives never contain them; the root holds every
+/// skill directory, so the rename stays on one filesystem. An existing target's
+/// permissions carry over, and the staged file is removed if any step fails.
+fn replace_file_with(
+    root: &Path,
+    name: &str,
+    target: &Path,
+    contents: &[u8],
+    write: WriteBytes<'_>,
+) -> std::io::Result<()> {
+    let staged = root.join(format!(".{name}.replacing-{}", uuid::Uuid::new_v4()));
+    let result = (|| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged)?;
+        match fs::metadata(target) {
+            Ok(previous) => file.set_permissions(previous.permissions())?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        write(&mut file, contents)?;
+        file.sync_all()?;
+        fs::rename(&staged, target)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&staged);
+    }
+    result
 }
 
 /// Stage every file for a never-before-created skill, then publish the complete
@@ -324,21 +392,59 @@ impl SkillSnapshot {
     }
 
     pub(crate) fn restore(&self, root: &Path, name: &str) -> Result<(), std::io::Error> {
+        self.restore_with(root, name, &mut write_bytes)
+    }
+
+    /// Put each captured file back with an atomic replace (so SKILL.md stays
+    /// readable throughout), then remove whatever the failed mutation added.
+    fn restore_with(
+        &self,
+        root: &Path,
+        name: &str,
+        write: WriteBytes<'_>,
+    ) -> Result<(), std::io::Error> {
         let dir = skill_dir(root, name);
-        std::fs::remove_dir_all(&dir)?;
-        std::fs::create_dir_all(&dir)?;
+        fs::create_dir_all(&dir)?;
         for relative in &self.directories {
-            std::fs::create_dir_all(dir.join(relative))?;
+            let path = dir.join(relative);
+            if fs::symlink_metadata(&path).is_ok_and(|metadata| !metadata.is_dir()) {
+                fs::remove_file(&path)?;
+            }
+            fs::create_dir_all(&path)?;
         }
         for (relative, contents) in &self.files {
             let path = dir.join(relative);
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
+            if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
+                fs::remove_dir_all(&path)?;
             }
-            std::fs::write(path, contents)?;
+            replace_file_with(root, name, &path, contents, write)?;
         }
-        Ok(())
+        let directories: HashSet<&Path> = self.directories.iter().map(PathBuf::as_path).collect();
+        let files: HashSet<&Path> = self.files.iter().map(|(path, _)| path.as_path()).collect();
+        remove_uncaptured(&dir, Path::new(""), &directories, &files)
     }
+}
+
+fn remove_uncaptured(
+    dir: &Path,
+    relative: &Path,
+    directories: &HashSet<&Path>,
+    files: &HashSet<&Path>,
+) -> Result<(), std::io::Error> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let child = relative.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            if directories.contains(child.as_path()) {
+                remove_uncaptured(&entry.path(), &child, directories, files)?;
+            } else {
+                fs::remove_dir_all(entry.path())?;
+            }
+        } else if !files.contains(child.as_path()) {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 /// Remove a newly-published skill after its index insert fails. Failed creates
@@ -420,7 +526,7 @@ pub fn write_supporting_file(
 
     let resolved = resolve_under_root(root, &target_rel)?;
     reject_structural_target(root, name, &resolved)?;
-    fs::write(resolved, content)?;
+    replace_file_with(root, name, &resolved, content, &mut write_bytes)?;
     Ok(())
 }
 
@@ -1118,5 +1224,211 @@ mod tests {
         }
         let err = unpack_tar_gz(tmp.path(), &buf, 1_048_576);
         assert!(matches!(err, Err(StorageError::ArchiveParse(_))));
+    }
+    /// Writes the first half of the first file, waits while the other side
+    /// observes the target, then finishes every write normally.
+    fn pause_first_write(
+        entered: Arc<std::sync::Barrier>,
+        release: Arc<std::sync::Barrier>,
+    ) -> impl FnMut(&mut fs::File, &[u8]) -> std::io::Result<()> {
+        let mut paused = false;
+        move |file, contents| {
+            let (head, tail) = contents.split_at(contents.len() / 2);
+            file.write_all(head)?;
+            if !paused {
+                paused = true;
+                entered.wait();
+                release.wait();
+            }
+            file.write_all(tail)
+        }
+    }
+
+    fn assert_nothing_staged(root: &Path) {
+        let staged: Vec<_> = fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".replacing-"))
+            .collect();
+        assert!(staged.is_empty(), "staged files left behind: {staged:?}");
+    }
+
+    #[test]
+    fn a_reader_during_a_skill_update_still_gets_the_whole_previous_skill_md() {
+        let tmp = TempDir::new().unwrap();
+        ensure_root(tmp.path()).unwrap();
+        let root = tmp.path().to_path_buf();
+        let sidecar = SaturnSidecar::default();
+        write_skill(
+            &root,
+            "foo",
+            &fm_with("foo", "old"),
+            "old body\n",
+            &sidecar,
+            false,
+        )
+        .unwrap();
+        let before =
+            super::super::parser::parse_skill_md(&read_skill_md(&root, "foo").unwrap()).unwrap();
+
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let writer = {
+            let (root, entered, release) = (root.clone(), entered.clone(), release.clone());
+            std::thread::spawn(move || {
+                let mut write = pause_first_write(entered, release);
+                write_skill_with(
+                    &root,
+                    "foo",
+                    &fm_with("foo", "new"),
+                    "new body\n",
+                    &SaturnSidecar::default(),
+                    true,
+                    &mut write,
+                )
+            })
+        };
+        entered.wait();
+        let during = read_skill_md(&root, "foo")
+            .map(|raw| super::super::parser::parse_skill_md(&raw).map_err(|e| e.to_string()));
+        release.wait();
+        writer.join().unwrap().unwrap();
+
+        let during = during
+            .unwrap()
+            .expect("SKILL.md parses while an update is mid-write");
+        assert_eq!(during.body, before.body);
+        assert_eq!(during.frontmatter.description.as_deref(), Some("old"));
+        let after =
+            super::super::parser::parse_skill_md(&read_skill_md(&root, "foo").unwrap()).unwrap();
+        assert_eq!(after.body, "new body\n");
+        assert_eq!(after.frontmatter.description.as_deref(), Some("new"));
+        assert_nothing_staged(&root);
+    }
+
+    #[test]
+    fn rollback_restores_the_snapshot_and_skill_md_stays_readable_throughout() {
+        let tmp = TempDir::new().unwrap();
+        ensure_root(tmp.path()).unwrap();
+        let root = tmp.path().to_path_buf();
+        let sidecar = SaturnSidecar::default();
+        write_skill(
+            &root,
+            "foo",
+            &fm_with("foo", "old"),
+            "old body\n",
+            &sidecar,
+            false,
+        )
+        .unwrap();
+        write_supporting_file(&root, "foo", "keep.md", b"keep").unwrap();
+        let before = read_skill_md(&root, "foo").unwrap();
+        let snapshot = SkillSnapshot::capture(&root, "foo").unwrap();
+        // The failed mutation rewrote SKILL.md, changed a file and added more.
+        write_skill(
+            &root,
+            "foo",
+            &fm_with("foo", "failed"),
+            "failed\n",
+            &sidecar,
+            true,
+        )
+        .unwrap();
+        write_supporting_file(&root, "foo", "keep.md", b"changed").unwrap();
+        write_supporting_file(&root, "foo", "added/extra.md", b"extra").unwrap();
+
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let restorer = {
+            let (root, entered, release) = (root.clone(), entered.clone(), release.clone());
+            std::thread::spawn(move || {
+                let mut write = pause_first_write(entered, release);
+                snapshot.restore_with(&root, "foo", &mut write)
+            })
+        };
+        entered.wait();
+        let during = read_skill_md(&root, "foo")
+            .map(|raw| super::super::parser::parse_skill_md(&raw).map_err(|e| e.to_string()));
+        release.wait();
+        restorer.join().unwrap().unwrap();
+
+        during
+            .unwrap()
+            .expect("SKILL.md exists and parses while a rollback is mid-write");
+        assert_eq!(read_skill_md(&root, "foo").unwrap(), before);
+        assert_eq!(
+            read_supporting_file(&root, "foo", "keep.md").unwrap(),
+            b"keep"
+        );
+        assert_eq!(
+            list_supporting_files(&root, "foo").unwrap(),
+            vec![("keep.md".to_string(), 4)]
+        );
+        assert!(!skill_dir(&root, "foo").join("added").exists());
+        assert_nothing_staged(&root);
+    }
+
+    #[test]
+    fn a_failed_replacement_keeps_the_target_and_cleans_up_its_staged_file() {
+        let tmp = TempDir::new().unwrap();
+        ensure_root(tmp.path()).unwrap();
+        let root = tmp.path().to_path_buf();
+        let sidecar = SaturnSidecar::default();
+        write_skill(
+            &root,
+            "foo",
+            &fm_with("foo", "old"),
+            "old body\n",
+            &sidecar,
+            false,
+        )
+        .unwrap();
+        let before = read_skill_md(&root, "foo").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(
+                skill_md_path(&root, "foo"),
+                fs::Permissions::from_mode(0o640),
+            )
+            .unwrap();
+        }
+
+        let error = write_skill_with(
+            &root,
+            "foo",
+            &fm_with("foo", "new"),
+            "new body\n",
+            &sidecar,
+            true,
+            &mut |_, _| Err(std::io::Error::other("injected write failure")),
+        )
+        .unwrap_err();
+        assert!(matches!(error, StorageError::Io(_)));
+        assert_eq!(read_skill_md(&root, "foo").unwrap(), before);
+        assert_nothing_staged(&root);
+
+        write_skill(
+            &root,
+            "foo",
+            &fm_with("foo", "new"),
+            "new body\n",
+            &sidecar,
+            true,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(skill_md_path(&root, "foo"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(
+                mode & 0o777,
+                0o640,
+                "the replaced SKILL.md keeps its permissions"
+            );
+        }
     }
 }
