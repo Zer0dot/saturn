@@ -29,7 +29,16 @@ module.exports.runManagementConfiguration = async ({page, api, check, until, set
     await page.locator('body').focus(); await page.keyboard.press('c');
     await precreate().waitFor({state:'visible'});
   };
-  const row = id => management().locator(`[data-management-agent="${id}"]`);
+  // Manage agents is a list plus inspector (#468): each agent's list row carries
+  // its status and bulk checkbox; its actions render only in the selected
+  // agent's inspector.
+  const listRow = id => management().locator(`[id="settings-agents-row-${id}"]`);
+  // `has` is matched inside each item, so the row locator must be relative (page-rooted
+  // management() would require the dialog inside the item and match nothing).
+  const checkbox = id => management().locator('.settings-split-item')
+    .filter({has:page.locator(`[id="settings-agents-row-${id}"]`)}).getByRole('checkbox');
+  const inspector = id => management().locator(`[data-management-agent="${id}"]`);
+  const inspect = async id => {await listRow(id).click();await inspector(id).waitFor({state:'visible'});return inspector(id);};
   const closeResults = async () => {
     for(const notice of await results().all())
       await notice.getByRole('button',{name:'Dismiss notification',exact:true}).click({timeout:4000}).catch(()=>{});
@@ -207,10 +216,13 @@ module.exports.runManagementConfiguration = async ({page, api, check, until, set
         try{
           const mobile=await touch.newPage();await mobile.goto(page.url());await mobile.locator('[data-production-ui="opt-in"]').waitFor();
           await mobile.locator(`.ui-shell-agent-row[data-agent-id="${id}"]`).first().click();
-          const edit=mobile.locator('.ui-shell-header-avatar-edit');await until(()=>edit.evaluate(node=>getComputedStyle(node).opacity),value=>Number(value)===1,'touch exposes the pencil without hover');
+          // #443 hides the idle pencil everywhere; on touch the whole picture is the target.
+          const edit=mobile.locator('.ui-shell-header-avatar-edit');
+          const target=await edit.evaluate(node=>{const box=element=>{const {x,y,width,height}=element.getBoundingClientRect();return {x,y,width,height};};return {edit:box(node),avatar:box(node.parentElement)};});
+          assert.deepEqual(target.edit,target.avatar,'touch target covers the whole picture');
           await edit.tap();await mobile.locator(`#avatar-editor-${id}`).waitFor();
           await mobile.locator(`#avatar-editor-${id}`).getByRole('button',{name:'CANCEL',exact:true}).tap();await mobile.locator(`#avatar-editor-${id}`).waitFor({state:'detached'});
-          receipt.touch={opened:true,withoutHover:true};await record();await mobile.screenshot({path:path.join(output,'avatar-chat-pencil-touch.png')});
+          receipt.touch={opened:true,wholePictureTarget:true};await record();await mobile.screenshot({path:path.join(output,'avatar-chat-pencil-touch.png')});
         }finally{await touch.close();}
         await sidebarRow().click();await headerEdit().focus();await headerEdit().click();await avatar().waitFor();
         await avatar().getByRole('button',{name:'REMOVE',exact:true}).click();await avatar().waitFor({state:'detached'});
@@ -223,7 +235,7 @@ module.exports.runManagementConfiguration = async ({page, api, check, until, set
         receipt.removed={uploads,puts,allFieldsNull:true,reloadedGlyph:true};await record();
         await page.screenshot({path:path.join(output,'avatar-removed-reloaded.png')});
         await manage();
-        await row(id).getByRole('button',{name:'Edit avatar',exact:true}).click();await avatar().waitFor();await pick();
+        await (await inspect(id)).getByRole('button',{name:'Edit avatar',exact:true}).click();await avatar().waitFor();await pick();
         const delayed=await holdRealResponse(page,'**/api/v1/files',request=>request.method()==='POST');
         try{
           const beforeUploads=uploads,beforePuts=puts;
@@ -234,8 +246,8 @@ module.exports.runManagementConfiguration = async ({page, api, check, until, set
           await page.mouse.click(2,2);assert(await avatar().isVisible());
           await page.locator(`#avatar-modal-${id}`).getByRole('button',{name:'Close Profile picture',exact:true}).click();assert(await avatar().isVisible());
           await api('POST',`agents/${id}/terminate`);await avatar().waitFor({state:'detached'});await api('POST',`agents/${id}/restore`);
-          await until(()=>row(id).getByRole('button',{name:'Edit avatar',exact:true}).count(),count=>count===1,'restored target in live graph');
-          await row(id).getByRole('button',{name:'Edit avatar',exact:true}).click();await avatar().waitFor();await delayed.release();
+          await until(()=>inspector(id).getByRole('button',{name:'Edit avatar',exact:true}).count(),count=>count===1,'restored target in live graph');
+          await inspector(id).getByRole('button',{name:'Edit avatar',exact:true}).click();await avatar().waitFor();await delayed.release();
           await page.waitForTimeout(150);assert.equal(uploads,beforeUploads+1);assert.equal(puts,beforePuts);assert(await avatar().isVisible());
           receipt.stale={uploads:uploads-beforeUploads,puts:puts-beforePuts,reopenedModalVisible:true};await record();
           await avatar().getByRole('button',{name:'CANCEL',exact:true}).click();await avatar().waitFor({state:'detached'});
@@ -248,7 +260,7 @@ module.exports.runManagementConfiguration = async ({page, api, check, until, set
       }
     });
     await check('embedded management survives category switches and blocks Settings close during a real mutation',async()=>{
-      await manage();const id=created[1];assert(id);await row(id).getByRole('checkbox').check();
+      await manage();const id=created[1];assert(id);await checkbox(id).check();
       const delayed=await holdRealResponse(page,'**/api/v1/agents/stop-all',request=>request.method()==='POST');
       try{
         await confirmAction('Stop all agents',['/api/v1/agents/stop-all'],{held:true});
@@ -258,12 +270,12 @@ module.exports.runManagementConfiguration = async ({page, api, check, until, set
         assert(await guard.getByRole('button',{name:'Discard and continue',exact:true}).isDisabled());
         assert((await guard.innerText()).includes('operation is pending'));
         await guard.getByRole('button',{name:'Keep editing',exact:true}).click();
-        await category('Manage agents');assert(await row(id).getByRole('checkbox').isChecked());
+        await category('Manage agents');assert(await checkbox(id).isChecked());
         assert(await management().getByRole('button',{name:'Terminate selected',exact:true}).isDisabled());
         await delayed.release();
         await closeResults();
-        assert(await settings().isVisible());assert(await row(id).getByRole('checkbox').isChecked());
-        await row(id).getByRole('checkbox').uncheck();
+        assert(await settings().isVisible());assert(await checkbox(id).isChecked());
+        await checkbox(id).uncheck();
         await close();await settings().waitFor({state:'detached'});
       }finally{await delayed.release();}
     });
@@ -273,7 +285,7 @@ module.exports.runManagementConfiguration = async ({page, api, check, until, set
       const historyRows=async id=>api('GET',`agents/${id}/history?limit=100&order=asc`);
       const histories=await Promise.all(originals.map(historyRows));
       assert(histories.some(rows=>rows.length>0),'the first-send fixture has retained history');
-      for(const id of originals)await row(id).getByRole('checkbox').check();
+      for(const id of originals)await checkbox(id).check();
       assert((await management().getByRole('button',{name:'Terminate selected',exact:true}).getAttribute('title')).includes('workspace'));
       await confirmAction('Terminate selected',originals.map(id=>`/api/v1/agents/${id}/terminate`));
       await until(()=>Promise.all(originals.map(id=>api('GET',`agents/${id}`))),rows=>rows.every(row=>row.status==='terminated'),'real bulk termination');
@@ -290,11 +302,11 @@ module.exports.runManagementConfiguration = async ({page, api, check, until, set
       assert.equal(await legacyPanel().count(),0,'completed termination leaves no permanent management status');
       for(let i=0;i<originals.length;i++)assert.deepEqual(await historyRows(originals[i]),histories[i],'termination retains canonical history');
       await management().getByRole('button',{name:'Refresh agents',exact:true}).click();
-      for(const id of originals)await until(()=>row(id).innerText(),text=>text.includes('Terminated'),'terminated management row');
+      for(const id of originals)await until(()=>listRow(id).innerText(),text=>text.includes('Terminated'),'terminated management row');
       const collision=await api('POST','agents',{title:'UI configured agent'});created.push(collision.id);
       const replacementHistory=await historyRows(collision.id);
       const revived=originals.slice(0,2);
-      for(const id of revived)await row(id).getByRole('checkbox').check();
+      for(const id of revived)await checkbox(id).check();
       await confirmAction('Restore selected',revived.map(id=>`/api/v1/agents/${id}/restore`));
       await until(resultText,text=>revived.every(id=>text.includes(`${id}: Restored with an empty workspace`)),'each restored identity reports an empty workspace');
       const restored=await Promise.all(revived.map(id=>api('GET',`agents/${id}`)));

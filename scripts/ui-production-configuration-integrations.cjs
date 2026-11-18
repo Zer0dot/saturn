@@ -75,6 +75,10 @@ module.exports.runIntegrationConfiguration = async ({page, api, check, until, se
     await page.getByRole('button', {name:'Open Loadout', exact:true}).click();
     const loadout = page.locator('.ui-shell-loadout');
     await loadout.getByRole('button', {name:'Refresh Loadout', exact:true}).click();
+    // Loadout sections are disclosures (#487); a closed body is inert and collapsed.
+    const integrations = loadout.locator('section.loadout-disclosure[data-section="integrations"]');
+    if (await integrations.getAttribute('data-open') !== 'true') await integrations.locator('button.loadout-disclosure-toggle').click();
+    await until(() => integrations.getAttribute('data-open'), value => value === 'true', 'Loadout integrations section open');
     await loadout.getByRole('button', {name:'Remove UI HTTP fixture', exact:true}).click();
     await until(() => confirm().innerText(), text => text.includes('Only this agent'), 'shared detach impact');
     await confirm().getByRole('button', {name:'Confirm remove attachment', exact:true}).click();

@@ -158,11 +158,22 @@ async function runNext16Management(input = {}) {
     await until(() => target.locator('.cv-transcript').getAttribute('id'),
       value => value === `production-history-${id}`, `agent ${id} selected in-app`);
   }
+  // Loadout sections are disclosures (#487): a closed body is inert and
+  // collapsed, so its controls take no input and its text is not rendered.
+  // Open state is page-global and survives agent switches until a reload.
+  async function openSection(target, slug) {
+    const section = drawer(target).locator(`section.loadout-disclosure[data-section="${slug}"]`);
+    if (await section.getAttribute('data-open') !== 'true') {
+      await section.locator('button.loadout-disclosure-toggle').click();
+    }
+    await until(() => section.getAttribute('data-open'), value => value === 'true', `Loadout ${slug} section open`);
+  }
   async function openLoadout(target, id) {
     if (await drawer(target).getAttribute('data-open') !== 'true') {
       await target.getByRole('button', {name: 'Open Loadout', exact: true}).click();
     }
     await until(() => drawer(target).getAttribute('data-open'), value => value === 'true', 'Loadout open');
+    for (const slug of ['agent', 'model', 'instructions', 'skills', 'integrations']) await openSection(target, slug);
     await field(target, '-name', id).waitFor({state: 'visible'});
   }
   async function closeLoadout(target, timeout) {
@@ -190,6 +201,25 @@ async function runNext16Management(input = {}) {
     await openSettings(target);
     await openCategory(target, 'Manage agents');
     await target.locator('#settings-agent-management').waitFor({state: 'visible'});
+  }
+  // Manage agents is a list plus inspector (#468): an agent's actions render only
+  // in the inspector of the selected list row. Below 820 px the inspector replaces
+  // the list once a row is chosen, and its Back control returns to the list.
+  // Navigation uses keyboard activation so a notice floating over the top of the
+  // narrow pane cannot swallow it; the actions themselves are still clicked.
+  async function managementRow(target, id) {
+    const section = target.locator('#settings-agent-management');
+    const listRow = section.locator(`[id="settings-agents-row-${id}"]`);
+    const back = section.locator('button.settings-split-back');
+    if (!await listRow.isVisible() && await back.isVisible()) {
+      await back.focus();
+      await back.press('Enter');
+    }
+    await listRow.focus();
+    await listRow.press('Enter');
+    const inspector = section.locator(`[data-management-agent="${id}"]`);
+    await inspector.waitFor({state: 'visible'});
+    return inspector;
   }
   let restoreAgentId = (input.agent && input.agent.id) || null;
   // Source-derived guard: `production/shortcuts.rs::escape_intent` maps a bare
@@ -586,7 +616,7 @@ async function runNext16Management(input = {}) {
       const id = await newAgent('UI396 delayed confirm');
       const cancel = await newAgent('UI396 escape cancel');
       await openManagement();
-      const row = page.locator(`#settings-agent-management [data-management-agent="${id}"]`);
+      const row = await managementRow(page, id);
       const button = row.locator('button.ui-inline-confirm').first();
       assert.equal(await row.getByRole('button', {name: 'Terminate', exact: true}).count(), 1,
         'existing row action is the in-place Terminate control');
@@ -669,7 +699,7 @@ async function runNext16Management(input = {}) {
 
         await page.emulateMedia({reducedMotion: 'reduce'});
         await openCategory(page, 'Manage agents');
-        const cancelRow = page.locator(`#settings-agent-management [data-management-agent="${cancel}"]`);
+        const cancelRow = await managementRow(page, cancel);
         const cancelControl = cancelRow.locator('button.ui-inline-confirm').first();
         await cancelControl.scrollIntoViewIfNeeded();
         const cancelBox = await cancelControl.boundingBox();
@@ -709,7 +739,7 @@ async function runNext16Management(input = {}) {
         // Keyboard-only path: focused Enter arms, wait for ready, Enter acts once.
         const keyboardAgent = await newAgent('UI396 keyboard confirm');
         await openCategory(page, 'Manage agents');
-        const keyRow = page.locator(`#settings-agent-management [data-management-agent="${keyboardAgent}"]`);
+        const keyRow = await managementRow(page, keyboardAgent);
         const keyControl = keyRow.locator('button.ui-inline-confirm').first();
         await keyControl.focus();
         await pressKey('Enter');
@@ -742,7 +772,7 @@ async function runNext16Management(input = {}) {
       const evidence = {times: {}, probes: []};
       const save = () => fs.writeFileSync(path.join(outputDir, 'next16-management-425-host-and-deadlines.json'), JSON.stringify(evidence, null, 2));
       const terminateInUi = async id => {
-        const control = page.locator(`#settings-agent-management [data-management-agent="${id}"] button.ui-inline-confirm`).first();
+        const control = (await managementRow(page, id)).locator('button.ui-inline-confirm').first();
         assert.equal(await control.getAttribute('aria-label'), 'Terminate', 'live row offers termination');
         await control.click();
         await until(() => control.getAttribute('data-confirm-ready'), value => value === 'true', 'termination confirmation ready');
@@ -1032,8 +1062,12 @@ async function runNext16Management(input = {}) {
           assert.deepEqual(retryIds, eligible, 'retry ids are exactly the eligible set, once each');
           assert.equal(writesTo(recorder, retryPath(ids.healthy)).length, 0, 'healthy agent is never retried');
           assert.equal(writesTo(recorder, retryPath(ids.running)).length, 0, 'running agent is never retried');
-          await until(() => page.locator('#settings-agent-management').innerText(),
-            text => text.includes(ids.a), 'per-id failure feedback names the exact failed agent id');
+          // Per-agent outcomes are `<id>: <result>` lines of one expiring notice (#512).
+          const notices = () => page.locator('[data-toast-host] [data-toast-id] span.flex-1').allTextContents();
+          const outcome = (text, id) => text.join('\n').split('\n').some(line => line.startsWith(`${id}: Retry failed`));
+          const feedback = await until(notices, text => outcome(text, ids.a),
+            'per-id failure feedback names the exact failed agent id');
+          assert(!outcome(feedback, ids.b), 'the recovered agent is not reported as failed');
           assert.equal(await page.locator('#production-management-results').count(), 0, 'no results modal');
           await shot('407-partial-failure');
           await until(() => agentStatus(ids.b), status => status === 'idle', 'the non-injected retry recovers to idle');
