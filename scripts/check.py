@@ -132,8 +132,62 @@ def consumers(path):
     return next((found for pattern, found in CONSUMERS if fnmatchcase(path, pattern)), None)
 
 
+NATIVE = ('runtime', 'macos', 'harness', 'isolation')
+JOB = re.compile(r'^  ([\w-]+):\s*$', re.MULTILINE)
+GATE = re.compile(r"needs\.plan\.outputs\.(\w+) == 'true'")
+SHELL_SCRIPT = re.compile(r'\b(?:bash|sh)\s+([\w./-]+\.sh)\b')
+PACKAGE = re.compile(r'(?:^|\s)(?:-p|--package)[ =]([\w-]+)')
+MANIFEST = re.compile(r'--manifest-path[ =]([\w./-]+)/Cargo\.toml')
+
+
+def native_builds(members, dependencies, root=ROOT):
+    """Workspace packages each native job builds, plus their path dependencies.
+
+    Read from the `cargo -p`/`--package`/member `--manifest-path` calls in each
+    ci.yml job gated on a native plan output and in the shell scripts its steps
+    run (transitively), so a new build in those scripts selects its job without
+    a hand list. Python helpers are not scanned: `check.py runtime` runs cargo
+    only in the saturn/ root.
+    """
+    workflow = root / '.github/workflows/ci.yml'
+    if not workflow.exists():
+        return {}
+    text = workflow.read_text().split('\njobs:\n', 1)[1]
+    by_path = {directory: name for name, (directory, _) in members.items()}
+    built = {flag: set() for flag in NATIVE}
+    starts = list(JOB.finditer(text))
+    for start, end in zip(starts, starts[1:] + [None]):
+        job = text[start.end():end.start() if end else len(text)]
+        flags = set(GATE.findall(job)) & built.keys()
+        if not flags:
+            continue
+        sources, seen = [job], set()
+        while sources:
+            source = sources.pop()
+            for line in source.replace('\\\n', ' ').splitlines():
+                for script in SHELL_SCRIPT.findall(line):
+                    if script not in seen and (root / script).is_file():
+                        seen.add(script)
+                        sources.append((root / script).read_text())
+                if 'cargo ' not in line:
+                    continue
+                names = set(PACKAGE.findall(line)) & members.keys()
+                names |= {by_path[path] for manifest in MANIFEST.findall(line)
+                          if (path := (root / manifest).resolve()) in by_path}
+                for flag in flags:
+                    built[flag] |= names
+    for names in built.values():
+        pending = list(names)
+        while pending:
+            for dependency in dependencies[pending.pop()] - names:
+                names.add(dependency)
+                pending.append(dependency)
+    return built
+
+
 def affected(paths, root=ROOT):
     members, dependencies = workspace_graph(root)
+    builds = native_builds(members, dependencies, root)
     selected = set()
     runtime = harness = isolation = macos = False
     broad = not paths
@@ -150,6 +204,11 @@ def affected(paths, root=ROOT):
             harness = True
         elif path in ('Cargo.toml', 'Cargo.lock'):
             selected.update(members)
+            # Native jobs build their workspace packages against this manifest and lock.
+            runtime |= bool(builds.get('runtime'))
+            macos |= bool(builds.get('macos'))
+            harness |= bool(builds.get('harness'))
+            isolation |= bool(builds.get('isolation'))
         elif path.startswith('static/'):
             selected.add('saturn-app-client')
         else:
@@ -158,6 +217,11 @@ def affected(paths, root=ROOT):
                       if absolute.is_relative_to(directory)}
             if owning:
                 selected.update(owning)
+                # A package a native job builds (or one it depends on) selects that job.
+                runtime |= bool(owning & builds.get('runtime', set()))
+                macos |= bool(owning & builds.get('macos', set()))
+                harness |= bool(owning & builds.get('harness', set()))
+                isolation |= bool(owning & builds.get('isolation', set()))
                 if path == 'crates/saturn-selfhost/src/tailnet.rs':
                     runtime = macos = isolation = True
                 if path == RUNTIME_PINNED_FIXTURE:

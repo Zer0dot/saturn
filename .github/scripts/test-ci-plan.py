@@ -74,7 +74,8 @@ class Selection(unittest.TestCase):
     def test_cargo_lock_changes_reach_the_entire_containing_workspace(self):
         plan = checks.affected(['Cargo.lock'])
         self.assertEqual(len(plan['packages']), 6)
-        self.assertFalse(plan['runtime'])
+        # The runtime boundary builds the supervisor and app server against it.
+        self.assertTrue(plan['runtime'])
         self.assertFalse(plan['harness'])
 
     def test_deletions_and_cross_component_renames_are_literal_and_nul_safe(self):
@@ -208,6 +209,68 @@ class PathMap(unittest.TestCase):
         # Other workflows are plan-only because no CI job executes them.
         workflow = (ROOT / '.github/workflows/ci.yml').read_text()
         self.assertNotRegex(workflow, r'uses:\s*\./')
+
+
+def cargo_path_dependencies():
+    # Cargo's own view of the workspace, independent of workspace_graph's parse.
+    metadata = json.loads(subprocess.check_output(
+        ['cargo', 'metadata', '--no-deps', '--format-version', '1'], cwd=ROOT,
+        env={**os.environ, 'RUSTUP_TOOLCHAIN': os.environ.get('RUSTUP_TOOLCHAIN', 'stable')}))
+    by_directory = {Path(package['manifest_path']).parent: package['name'] for package in metadata['packages']}
+    return {package['name']: {by_directory[Path(dependency['path'])] for dependency in package['dependencies']
+                              if Path(dependency.get('path', '/')) in by_directory}
+            for package in metadata['packages']}
+
+
+class NativeBuilds(unittest.TestCase):
+    def test_workspace_graph_matches_cargo_path_dependencies(self):
+        _, dependencies = checks.workspace_graph()
+        self.assertEqual(dependencies, cargo_path_dependencies())
+
+    def test_runtime_boundary_builds_are_found(self):
+        builds = checks.native_builds(*checks.workspace_graph())
+        self.assertLessEqual({'saturn-supervisor', 'saturn-app-server', 'saturn-app-auth'}, builds['runtime'])
+
+    def test_every_built_package_and_its_path_dependencies_select_the_building_job(self):
+        cargo = cargo_path_dependencies()
+        members, dependencies = checks.workspace_graph()
+        builds = checks.native_builds(members, dependencies)
+        for flag, built in builds.items():
+            closure, pending = set(built), list(built)
+            while pending:
+                for dependency in cargo[pending.pop()] - closure:
+                    closure.add(dependency)
+                    pending.append(dependency)
+            for package in sorted(closure):
+                with self.subTest(job=flag, package=package):
+                    manifest = (members[package][0] / 'Cargo.toml').relative_to(ROOT.resolve())
+                    self.assertTrue(checks.affected([str(manifest)])[flag])
+
+    def test_a_new_build_in_a_gated_job_script_selects_that_job(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / 'Cargo.toml').write_text((ROOT / 'Cargo.toml').read_text())
+            for manifest in ROOT.glob('crates/*/Cargo.toml'):
+                target = root / manifest.relative_to(ROOT)
+                target.parent.mkdir(parents=True)
+                target.write_text(manifest.read_text())
+            scripts = root / '.github/scripts'
+            scripts.mkdir(parents=True)
+            (scripts / 'outer.sh').write_text('bash .github/scripts/inner.sh\n')
+            (scripts / 'inner.sh').write_text('cargo build \\\n  -p saturn-app-edge --release\n')
+            (root / '.github/workflows').mkdir()
+            (root / '.github/workflows/ci.yml').write_text(
+                "on: pull_request\njobs:\n"
+                "  plan:\n    runs-on: ubuntu-latest\n"
+                "  workspace:\n    if: needs.plan.outputs.configs != '[]'\n"
+                "    steps:\n      - run: cargo test -p saturn-app-client\n"
+                "  isolation-startup:\n    if: needs.plan.outputs.isolation == 'true'\n"
+                "    steps:\n      - run: bash .github/scripts/outer.sh\n")
+            builds = checks.native_builds(*checks.workspace_graph(root), root)
+            self.assertEqual(builds['isolation'], {'saturn-app-edge', 'saturn-app-auth'})
+            self.assertEqual(builds['runtime'], set())
+            self.assertTrue(checks.affected(['crates/saturn-app-auth/src/lib.rs'], root)['isolation'])
+            self.assertFalse(checks.affected(['crates/saturn-app-client/src/lib.rs'], root)['isolation'])
 
 
 class CacheKeys(unittest.TestCase):
