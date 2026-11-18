@@ -132,6 +132,15 @@ pub fn Conversation(
         } if !text.is_empty() => Some(id.clone()),
         _ => None,
     });
+    // Pending requests trail the transcript. The working status sits above them
+    // in a slot that stays reserved while they show, so the agent starting or
+    // stopping never moves a request the user is answering.
+    let request_tail = display
+        .entries
+        .iter()
+        .rposition(|entry| !matches!(entry, TranscriptEntry::Request(_)))
+        .map_or(0, |last| last + 1);
+    let trailing_requests = request_tail < display.entries.len();
     rsx! {
         Styles {}
         section { class: if fill_parent { "ui-conversation cv-fill-parent" } else { "ui-conversation" }, "data-conversation-id": display.id.clone(), "data-conversation-focus-scope": focus_scope_key, aria_label: format!("Conversation with {}", display.agent_name),
@@ -184,8 +193,11 @@ pub fn Conversation(
                 if display.entries.is_empty() && matches!(display.history, HistoryState::Ready { .. }) {
                     p { class: "cv-empty", "Start a conversation" }
                 }
-                for entry in &display.entries {
+                for (index, entry) in display.entries.iter().enumerate() {
                     div { key: "{entry.id()}", class: if matches!(entry, TranscriptEntry::Human(_) | TranscriptEntry::Assistant { .. }) { "cv-entry cv-message-entry" } else if matches!(entry, TranscriptEntry::Ask(_)) { "cv-entry cv-ask-entry" } else { "cv-entry" }, "data-entry-id": entry.id(),
+                        if index == request_tail {
+                            WorkingStatus { working: display.working }
+                        }
                         match entry {
                             TranscriptEntry::Human(message) => rsx! {
                                 HumanMessageView { message: message.clone(), viewer_id: display.viewer_id.clone(), mode: EditMode::RewindRerun, on_intent,
@@ -216,13 +228,8 @@ pub fn Conversation(
                         }
                     }
                 }
-                if display.working {
-                    div { class: "cv-working", role: "status", aria_live: "polite",
-                        span { class: "cv-working-planet", aria_hidden: "true",
-                            span { class: "cv-working-orbit" }
-                        }
-                        span { class: "cv-working-label", "Working…" }
-                    }
+                if display.working && !trailing_requests {
+                    WorkingStatus { working: true }
                 }
                 }
             }
@@ -1025,6 +1032,21 @@ fn AgentAskBody(ask: AgentAsk, on_intent: Option<EventHandler<ConversationIntent
                 }
             }
         },
+    }
+}
+
+/// The agent's working status. Idle, it keeps its height as an empty slot.
+#[component]
+fn WorkingStatus(working: bool) -> Element {
+    rsx! {
+        div { class: if working { "cv-working" } else { "cv-working cv-working-idle" }, role: "status", aria_live: "polite",
+            if working {
+                span { class: "cv-working-planet", aria_hidden: "true",
+                    span { class: "cv-working-orbit" }
+                }
+                span { class: "cv-working-label", "Working…" }
+            }
+        }
     }
 }
 

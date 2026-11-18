@@ -1409,6 +1409,63 @@ fn canonical_dates_share_message_actions_without_inventing_unknown_or_stream_dat
     }
 }
 
+/// A transcript ending in a pending request, with the agent working or idle.
+fn transcript_with_pending_request(working: bool) -> String {
+    let mut display = conversation();
+    display.working = working;
+    display.entries = vec![
+        TranscriptEntry::Human(message("viewer")),
+        TranscriptEntry::Request(HumanRequest {
+            id: "request".into(),
+            agent_name: "Atlas".into(),
+            eligible: true,
+            content: RequestContent::Protected {
+                label: "Issue tracker".into(),
+            },
+            state: RequestState::Pending,
+        }),
+    ];
+    let mut dom = VirtualDom::new_with_props(
+        |display: ConversationDisplay| rsx! { Conversation { display, on_intent: |_| {} } },
+        display,
+    );
+    dom.rebuild_in_place();
+    dioxus_ssr::render(&dom)
+}
+
+/// The markup from the working slot to the end of the transcript.
+fn from_working_slot(html: &str) -> &str {
+    let slot = html.find("class=\"cv-working").expect("working slot");
+    &html[slot..html
+        .find("cv-sr-only cv-queue-status")
+        .expect("transcript end")]
+}
+
+#[test]
+fn working_status_stays_above_a_pending_request() {
+    let html = transcript_with_pending_request(true);
+    assert_eq!(html.matches("class=\"cv-working\"").count(), 1);
+    let tail = from_working_slot(&html);
+    assert!(tail.contains("Working…"));
+    assert!(tail.find("Working…").unwrap() < tail.find("cv-request").unwrap());
+    assert!(html.find("data-entry-id=\"human-1\"").unwrap() < html.find("cv-working").unwrap());
+}
+
+#[test]
+fn idle_agent_keeps_an_empty_slot_above_a_pending_request() {
+    let idle = transcript_with_pending_request(false);
+    assert!(!idle.contains("Working…"));
+    assert!(!idle.contains("cv-working-planet"));
+    let tail = from_working_slot(&idle);
+    assert!(tail.starts_with("class=\"cv-working cv-working-idle\""));
+    assert!(tail.contains("cv-request"));
+    // Starting work fills the same slot rather than adding one below the request.
+    let working = transcript_with_pending_request(true);
+    let working_tail = from_working_slot(&working);
+    let after_slot = |tail: &str| tail[tail.find("cv-request").unwrap()..].to_string();
+    assert_eq!(after_slot(tail), after_slot(working_tail));
+}
+
 #[test]
 fn idle_conversation_has_no_working_motion_or_status() {
     let html = render(|| rsx! { Conversation { display: conversation(), on_intent: |_| {} } });

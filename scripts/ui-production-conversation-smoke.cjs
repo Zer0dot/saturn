@@ -33,6 +33,16 @@ async function until(read,predicate,label){const end=Date.now()+12000;do{const v
   assert.equal(await needsHeading.locator('.ui-shell-count').innerText(),'2');
   const input=page.locator('.cv-composer-text');await input.fill('Unrelated Atlas draft');
   const ordinary=page.locator('.cv-request').filter({hasText:'Approve the test launch?'});await ordinary.waitFor();
+  // The working status fills a reserved slot above pending requests: starting or stopping work never moves them.
+  const requestTop=()=>ordinary.evaluate(node=>node.getBoundingClientRect().top);const settledTop=async()=>{let previous=await requestTop();for(let i=0;i<20;i++){await page.waitForTimeout(250);const next=await requestTop();if(next===previous)return next;previous=next;}throw new Error('request position never settled');};
+  const restingTop=await settledTop();
+  const atlasStatus=status=>control({events:[{name:'agent.status_changed',data:{type:'agent_status_changed',id:'atlas',status}}]});
+  await atlasStatus('executing');const working=page.locator('.cv-working').filter({hasText:'Working…'});await working.waitFor();
+  assert.equal(await page.locator('.cv-working').count(),1,'one working status');
+  assert.ok(await working.evaluate(node=>node.getBoundingClientRect().bottom)<=restingTop,'working status sits above the request');
+  assert.equal(await requestTop(),restingTop,'working status does not move the request');
+  await atlasStatus('idle');await working.waitFor({state:'detached'});
+  assert.equal(await requestTop(),restingTop,'idle status does not move the request');
   await ordinary.locator('textarea').fill('Synthetic ordinary answer');
   await control({fail_next:[{request:'POST /agents/atlas/priority'}]});
   await ordinary.getByRole('button',{name:'Submit answer',exact:true}).click();
@@ -135,6 +145,6 @@ async function until(read,predicate,label){const end=Date.now()+12000;do{const v
   await wheelToControl(page.locator('.cv-request').filter({hasText:'Provide this value in the protected form.'}).getByRole('button',{name:'Provide securely',exact:true}));
   assert.equal(await page.locator('.ui-shell-conversation').evaluate(node=>node.scrollTop),0,'no parent scroll rescue');
   assert.deepEqual((await state()).unexpected,[]);assert.deepEqual(errors,[]);
-  console.log('PASS production conversation transport: callback failure/retry, protected field isolation, create-once/send-only retry, unrelated drafts, clickable Priority toggle, one composer and compact request wheel containment');
+  console.log('PASS production conversation transport: callback failure/retry, protected field isolation, create-once/send-only retry, unrelated drafts, working status above pending requests, clickable Priority toggle, one composer and compact request wheel containment');
  }finally{await context.close();await browser.close();}
 })().catch(e=>{console.error(e);process.exit(1);});
