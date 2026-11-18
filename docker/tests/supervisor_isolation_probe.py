@@ -662,7 +662,15 @@ def main():
         raise
     finally:
         os.killpg(stack.pid, signal.SIGTERM)
-        stack.wait(90)
+        try:
+            stack.wait(90)
+        except subprocess.TimeoutExpired:
+            # A stack that outlives its SIGTERM (#532): show what is still running and why.
+            log.flush()
+            pids = map(int, filter(str.isdigit, os.listdir('/proc')))
+            print('stack still running after SIGTERM', sup.described(pids), flush=True)
+            print(Path('/tmp/isolation-stack.log').read_text(errors='replace')[-6000:], flush=True)
+            raise
         upstream.shutdown()
 
 

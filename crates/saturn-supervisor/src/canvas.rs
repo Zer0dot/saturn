@@ -367,6 +367,17 @@ impl Group {
         unsafe { libc::killpg(self.pgid, signal) == 0 }
     }
 
+    /// Whether a process that is not a zombie is still in the group.
+    ///
+    /// `killpg(pgid, 0)` also succeeds while only zombies remain, and nothing
+    /// but their parent can remove those. A member orphaned at stop goes to
+    /// PID 1, and a PID 1 that never reaps (a container whose init is
+    /// `sleep`) leaves it a zombie for good, so the group would never look
+    /// empty. A zombie holds nothing, so it does not count.
+    fn occupied(&self) -> bool {
+        live_members(self.pgid).unwrap_or_else(|| self.signal(0))
+    }
+
     /// TERM the group, give it the grace period, then KILL what is left.
     async fn terminate(&mut self) {
         self.signal(libc::SIGTERM);
@@ -379,13 +390,45 @@ impl Group {
             self.signal(libc::SIGKILL);
             let _ = self.child.wait().await;
         }
-        while self.signal(0) {
+        while self.occupied() {
             if tokio::time::Instant::now() >= deadline {
                 self.signal(libc::SIGKILL);
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
+}
+
+/// Whether `/proc` lists a member of group `pgid` that is not a zombie, or
+/// `None` when `/proc` cannot be read.
+fn live_members(pgid: libc::pid_t) -> Option<bool> {
+    let entries = std::fs::read_dir("/proc").ok()?;
+    Some(entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        if !name
+            .to_str()
+            .is_some_and(|name| name.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return false;
+        }
+        // A process can exit between the listing and this read; it is gone.
+        std::fs::read_to_string(entry.path().join("stat"))
+            .is_ok_and(|stat| live_in_group(&stat, pgid))
+    }))
+}
+
+/// `/proc/<pid>/stat` after the command name is `state ppid pgrp ...`; the
+/// name is in parentheses and may itself contain spaces or parentheses.
+fn live_in_group(stat: &str, pgid: libc::pid_t) -> bool {
+    let mut fields = stat
+        .rsplit_once(')')
+        .map_or("", |(_, rest)| rest)
+        .split_whitespace();
+    let state = fields.next();
+    let pgrp = fields
+        .nth(1)
+        .and_then(|field| field.parse::<libc::pid_t>().ok());
+    pgrp == Some(pgid) && !matches!(state, Some("Z" | "X") | None)
 }
 
 #[cfg(test)]
@@ -418,5 +461,81 @@ mod tests {
         assert_eq!(config.ports(31117), Some((65534, 65535)));
         assert_eq!(config.ports(31118), None);
         assert_eq!(config.ports(u32::MAX), None);
+    }
+
+    #[test]
+    fn only_a_member_that_is_not_a_zombie_occupies_a_group() {
+        assert!(live_in_group("40 (sh) S 1 40 40 0 -1", 40));
+        assert!(live_in_group("41 (a) b (c)) R 40 40 40 0 -1", 40));
+        assert!(!live_in_group("42 (sleep) Z 1 40 40 0 -1", 40));
+        assert!(!live_in_group("43 (sleep) X 1 40 40 0 -1", 40));
+        assert!(!live_in_group("44 (sh) S 1 41 41 0 -1", 40));
+        assert!(!live_in_group("45 (sh)", 40));
+        assert!(!live_in_group("", 40));
+    }
+
+    /// `(pid, ppid, state)` of every process `/proc` lists in group `pgid`.
+    #[cfg(target_os = "linux")]
+    fn members(pgid: libc::pid_t) -> Vec<(libc::pid_t, libc::pid_t, String)> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<libc::pid_t>() else {
+                continue;
+            };
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            let fields: Vec<_> = stat
+                .rsplit_once(')')
+                .unwrap()
+                .1
+                .split_whitespace()
+                .collect();
+            if fields[2].parse() == Ok(pgid) {
+                found.push((pid, fields[1].parse().unwrap(), fields[0].to_owned()));
+            }
+        }
+        found
+    }
+
+    /// Stopping a canvas must finish once only zombies remain in its group,
+    /// even when nothing ever reaps them (#532).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn terminate_ends_when_only_unreaped_zombies_remain() {
+        // This test process stands in for a PID 1 that never reaps: orphans of
+        // the group are re-parented to it, and it never waits for them.
+        // SAFETY: prctl with integer arguments only.
+        assert_eq!(
+            unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) },
+            0
+        );
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "sleep 60 & exit 0"]);
+        let mut group = spawn(command).unwrap();
+        group.child.wait().await.unwrap();
+        let orphan = members(group.pgid);
+        assert!(
+            matches!(orphan.as_slice(), [(_, parent, state)]
+                if *parent == std::process::id() as libc::pid_t && state != "Z"),
+            "the group keeps one live member orphaned to this process: {orphan:?}"
+        );
+        let member = orphan[0].0;
+
+        tokio::time::timeout(STOP_GRACE + Duration::from_secs(5), group.terminate())
+            .await
+            .expect("stop kept waiting on a group of zombies");
+
+        // The member died but is still there, unreaped: the case was exercised.
+        assert_eq!(
+            members(group.pgid),
+            [(member, std::process::id() as libc::pid_t, "Z".to_owned())]
+        );
+        assert!(group.signal(0), "killpg still reports a group of zombies");
+        // SAFETY: member is our own zombie child; reaping it is all this does.
+        assert_eq!(
+            unsafe { libc::waitpid(member, std::ptr::null_mut(), 0) },
+            member
+        );
     }
 }
