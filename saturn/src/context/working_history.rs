@@ -417,6 +417,7 @@ mod tests {
         };
         for percent in [1, 10, 20, 50, 90] {
             let config = effective_context_config(
+                "gpt-test",
                 &global,
                 Some(&ModelContextOverride {
                     retain_percent: Some(percent),

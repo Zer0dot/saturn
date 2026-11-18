@@ -93,6 +93,7 @@ pub fn resolve_agent_context_config(
 ) -> crate::config::ContextConfig {
     let seeded = crate::model_discovery::seeded_context_window(discovered, models, resolved_model);
     crate::config::effective_context_config(
+        resolved_model,
         global,
         crate::config::context_override_for(overrides, resolved_model).as_ref(),
         seeded,
@@ -1435,21 +1436,24 @@ mod tests {
             resolve_agent_context_config(model, overrides, discovered, login, &cfg.context)
         };
 
-        // Nothing reported: the claude-opus-* family default.
+        // Nothing reported: the claude-opus-* family default, compacting at
+        // 400k counted tokens (Claude counts up to 2x cl100k).
         let eff = resolve(&none, &Vec::new(), &Default::default());
         assert_eq!(eff.max_tokens, 1_000_000);
-        assert_eq!(
-            eff.compact_threshold,
-            crate::config::discovered_threshold(1_000_000)
-        );
+        assert_eq!(eff.compact_threshold, 400_000);
 
-        // A managed window beats the family default, even when smaller.
+        // A managed 1M window seeds the same 400k.
+        let eff = resolve(
+            &none,
+            &Vec::new(),
+        );
+        assert_eq!(eff.compact_threshold, 400_000);
+
+        // A managed window beats the family default, even when smaller;
+        // 200k windows keep the plain seeding (136k).
         let eff = resolve(&none, &Vec::new(), &login);
         assert_eq!(eff.max_tokens, 200_000);
-        assert_eq!(
-            eff.compact_threshold,
-            crate::config::discovered_threshold(200_000)
-        );
+        assert_eq!(eff.compact_threshold, 136_000);
 
         // A login entry that reported no window keeps the family default.
         assert_eq!(eff.max_tokens, 1_000_000);
@@ -1586,7 +1590,8 @@ mod tests {
             &cfg.context,
         );
         assert_eq!(eff.max_tokens, 500_000);
-        assert_eq!(eff.compact_threshold, 400_000);
+        // Claude windows above 200k seed half the usual 400k.
+        assert_eq!(eff.compact_threshold, 200_000);
         assert_eq!(eff.compact_tail_tokens, cfg.context.compact_tail_tokens);
     }
 

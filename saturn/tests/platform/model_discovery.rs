@@ -590,7 +590,8 @@ async fn get_model_context_exposes_discovered_defaults() {
         crate::common::body_json(get(app, "/api/v1/settings/model-context", &cookie).await).await;
     let seeded = &body["discovered"]["claude-nova-1"];
     assert_eq!(seeded["max_tokens"], 500_000);
-    assert_eq!(seeded["compact_threshold"], 400_000);
+    // A Claude window above 200k seeds half the usual threshold.
+    assert_eq!(seeded["compact_threshold"], 200_000);
     // No window → no seeded defaults (global placeholders apply).
     assert!(body["discovered"].get("claude-mystery").is_none());
 }
@@ -1067,7 +1068,7 @@ async fn dated_snapshot_seeds_context_for_builtin_genai_name() {
         crate::common::body_json(get(app, "/api/v1/settings/model-context", &cookie).await).await;
     let seeded = &body["discovered"]["claude-opus-4-8"];
     assert_eq!(seeded["max_tokens"], 900_000);
-    assert_eq!(seeded["compact_threshold"], 720_000);
+    assert_eq!(seeded["compact_threshold"], 360_000);
 
     // The dispatcher's per-turn config seeds off the dated snapshot too.
     let global = saturn::config::ContextConfig {
@@ -1083,7 +1084,7 @@ async fn dated_snapshot_seeds_context_for_builtin_genai_name() {
         &global,
     );
     assert_eq!(eff.max_tokens, 900_000);
-    assert_eq!(eff.compact_threshold, 720_000);
+    assert_eq!(eff.compact_threshold, 360_000);
 }
 
 #[tokio::test]

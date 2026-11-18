@@ -726,6 +726,7 @@ async fn get_model_context(State(state): State<AppState>) -> Response {
                 let mut ovr = own.clone();
                 clear(&mut ovr);
                 crate::config::effective_context_config(
+                    name,
                     &state.config.context,
                     Some(&ovr.or(&inherited)),
                     seeded,

@@ -99,11 +99,44 @@ pub fn discovered_threshold(max_tokens: usize) -> usize {
     }
 }
 
+/// Claude's tokenizer yields up to ~2x the cl100k tokens Saturn counts.
+const CLAUDE_TOKEN_UNDERCOUNT: usize = 2;
+
+/// Claude windows up to this size keep [`discovered_threshold`]: the
+/// undercount rule would cut a 200k window's default from 136k to 68k, which
+/// is pending a decision.
+const CLAUDE_UNDERCOUNTED_ABOVE: usize = 200_000;
+
+/// Whether `model` names a Claude model, in any `adapter::` or `vendor/`
+/// spelling.
+pub fn is_claude_model(model: &str) -> bool {
+    let bare = model.rsplit("::").next().unwrap_or(model);
+    bare.rsplit('/')
+        .next()
+        .unwrap_or(bare)
+        .starts_with("claude-")
+}
+
+/// Default compact threshold for `model` on a seeded (not user-set) window.
+/// A Claude window above 200k seeds half the usual threshold, so a full
+/// history counted 2x low still leaves the turn's output reservation inside
+/// the real window: 1M seeds 400k. Every other window uses
+/// [`discovered_threshold`].
+pub fn seeded_threshold(model: &str, max_tokens: usize) -> usize {
+    let threshold = discovered_threshold(max_tokens);
+    if is_claude_model(model) && max_tokens > CLAUDE_UNDERCOUNTED_ABOVE {
+        threshold / CLAUDE_TOKEN_UNDERCOUNT
+    } else {
+        threshold
+    }
+}
+
 /// Per-field overlay onto the global config: user override > discovered
 /// provider metadata > global. Enforces the `compact_threshold < max_tokens`
-/// invariant by clamping the effective threshold to 80% of the effective max
-/// when the mix contradicts it.
+/// invariant by clamping the effective threshold to the model's seeded
+/// default when the mix contradicts it.
 pub fn effective_context_config(
+    model: &str,
     global: &ContextConfig,
     ovr: Option<&ModelContextOverride>,
     discovered_max: Option<usize>,
@@ -120,13 +153,13 @@ pub fn effective_context_config(
     let mut compact_threshold = ovr
         .compact_threshold
         // Discovered metadata seeds the threshold off the *effective* max, so
-        // an overridden max keeps the 80% headroom rather than the global value.
-        .or_else(|| discovered_max.map(|_| discovered_threshold(max_tokens)))
+        // an overridden max keeps the seeded headroom rather than the global value.
+        .or_else(|| discovered_max.map(|_| seeded_threshold(model, max_tokens)))
         .unwrap_or(global.compact_threshold);
     if compact_threshold >= max_tokens {
         // Floor the clamp at MIN_CONTEXT_TOKENS (staying below max) so a small
         // max can't push the effective threshold into per-turn compaction.
-        compact_threshold = discovered_threshold(max_tokens)
+        compact_threshold = seeded_threshold(model, max_tokens)
             .max(MIN_CONTEXT_TOKENS.min(max_tokens.saturating_sub(1)));
     }
     // u128 math: threshold is operator-controlled and may sit near usize::MAX.
@@ -158,13 +191,67 @@ mod tests {
     }
 
     #[test]
+    fn claude_windows_above_200k_seed_half_the_threshold() {
+        for model in [
+            "claude-opus-5-5",
+            "anthropic::claude-opus-5-5",
+            "openrouter::anthropic/claude-opus-5-5",
+        ] {
+            assert!(is_claude_model(model), "{model}");
+            assert_eq!(seeded_threshold(model, 1_000_000), 400_000, "{model}");
+            // 200k keeps the plain seeding pending a decision.
+            assert_eq!(seeded_threshold(model, 200_000), 136_000, "{model}");
+        }
+        for model in ["gpt-test", "gemini::gemini-3.7-pro", "kimi-claude-k2"] {
+            assert!(!is_claude_model(model), "{model}");
+            assert_eq!(seeded_threshold(model, 1_000_000), 800_000, "{model}");
+        }
+        // At a 2x undercount a full history plus the output reservation
+        // stays inside the real window.
+        let output = crate::executor::TURN_MAX_OUTPUT_TOKENS as usize;
+        for window in [200_001, 250_000, 300_000, 500_000, 1_000_000, 2_000_000] {
+            let threshold = seeded_threshold("claude-opus-5-5", window);
+            assert!(
+                threshold * CLAUDE_TOKEN_UNDERCOUNT + output <= window,
+                "{window}"
+            );
+        }
+        assert_eq!(seeded_threshold("claude-sonnet-5", 300_000), 118_000);
+    }
+
+    #[test]
+    fn claude_seeding_never_changes_an_explicit_threshold() {
+        let model = "anthropic::claude-opus-5-5";
+        let seeded = effective_context_config(model, &global(), None, Some(1_000_000));
+        assert_eq!(seeded.max_tokens, 1_000_000);
+        assert_eq!(seeded.compact_threshold, 400_000);
+        let explicit = ModelContextOverride {
+            max_tokens: Some(1_000_000),
+            compact_threshold: Some(600_000),
+            ..Default::default()
+        };
+        let eff = effective_context_config(model, &global(), Some(&explicit), Some(1_000_000));
+        assert_eq!(eff.compact_threshold, 600_000);
+        // A max-only override still seeds the threshold off its own window.
+        let max_only = ModelContextOverride {
+            max_tokens: Some(1_000_000),
+            ..Default::default()
+        };
+        let eff = effective_context_config(model, &global(), Some(&max_only), Some(200_000));
+        assert_eq!(eff.compact_threshold, 400_000);
+    }
+
+    #[test]
     fn no_override_returns_global_unchanged() {
-        assert_eq!(effective_context_config(&global(), None, None), global());
+        assert_eq!(
+            effective_context_config("gpt-test", &global(), None, None),
+            global()
+        );
     }
 
     #[test]
     fn discovered_max_seeds_window_and_80_percent_threshold() {
-        let eff = effective_context_config(&global(), None, Some(1_000_000));
+        let eff = effective_context_config("gpt-test", &global(), None, Some(1_000_000));
         assert_eq!(eff.max_tokens, 1_000_000);
         assert_eq!(eff.compact_threshold, 800_000);
         assert_eq!(eff.compact_tail_tokens, 30_000);
@@ -178,7 +265,7 @@ mod tests {
             max_tokens: Some(500_000),
             ..Default::default()
         };
-        let eff = effective_context_config(&global(), Some(&ovr), Some(1_000_000));
+        let eff = effective_context_config("gpt-test", &global(), Some(&ovr), Some(1_000_000));
         assert_eq!(eff.max_tokens, 500_000);
         assert_eq!(eff.compact_threshold, 400_000);
 
@@ -187,7 +274,7 @@ mod tests {
             compact_threshold: Some(120_000),
             ..Default::default()
         };
-        let eff = effective_context_config(&global(), Some(&ovr), Some(1_000_000));
+        let eff = effective_context_config("gpt-test", &global(), Some(&ovr), Some(1_000_000));
         assert_eq!(eff.max_tokens, 1_000_000);
         assert_eq!(eff.compact_threshold, 120_000);
     }
@@ -199,12 +286,12 @@ mod tests {
             retain_percent: Some(10),
             ..Default::default()
         };
-        let eff = effective_context_config(&global(), Some(&ovr), Some(400_000));
+        let eff = effective_context_config("gpt-test", &global(), Some(&ovr), Some(400_000));
         assert_eq!(eff.compact_threshold, 320_000);
         assert_eq!(eff.compact_tail_tokens, 32_000);
 
         // Global absolute tail still clamps under a small discovered window.
-        let eff = effective_context_config(&global(), None, Some(32_000));
+        let eff = effective_context_config("gpt-test", &global(), None, Some(32_000));
         assert_eq!(eff.compact_threshold, 25_600);
         assert_eq!(eff.compact_tail_tokens, 25_600 * 9 / 10);
         assert!(eff.compact_tail_tokens < eff.compact_threshold);
@@ -216,7 +303,7 @@ mod tests {
             max_tokens: Some(1_000_000),
             ..Default::default()
         };
-        let eff = effective_context_config(&global(), Some(&ovr), None);
+        let eff = effective_context_config("gpt-test", &global(), Some(&ovr), None);
         assert_eq!(eff.max_tokens, 1_000_000);
         assert_eq!(eff.compact_threshold, 160_000);
         assert_eq!(eff.compact_tail_tokens, 30_000);
@@ -225,7 +312,7 @@ mod tests {
             compact_threshold: Some(100_000),
             ..Default::default()
         };
-        let eff = effective_context_config(&global(), Some(&ovr), None);
+        let eff = effective_context_config("gpt-test", &global(), Some(&ovr), None);
         assert_eq!(eff.max_tokens, 200_000);
         assert_eq!(eff.compact_threshold, 100_000);
         assert_eq!(eff.compact_tail_tokens, 30_000);
@@ -238,7 +325,7 @@ mod tests {
             retain_percent: Some(20),
             ..Default::default()
         };
-        let eff = effective_context_config(&global(), Some(&ovr), None);
+        let eff = effective_context_config("gpt-test", &global(), Some(&ovr), None);
         assert_eq!(eff.compact_tail_tokens, 20_000);
     }
 
@@ -251,7 +338,7 @@ mod tests {
             retain_percent: Some(10),
             ..Default::default()
         };
-        let eff = effective_context_config(&global(), Some(&ovr), None);
+        let eff = effective_context_config("gpt-test", &global(), Some(&ovr), None);
         assert_eq!(eff.max_tokens, 128_000);
         assert_eq!(eff.compact_threshold, 102_400);
         assert_eq!(eff.compact_tail_tokens, 10_240);
@@ -263,7 +350,7 @@ mod tests {
             max_tokens: Some(128_000),
             ..Default::default()
         };
-        let eff = effective_context_config(&global(), Some(&ovr), None);
+        let eff = effective_context_config("gpt-test", &global(), Some(&ovr), None);
         assert_eq!(eff.compact_threshold, 102_400);
         assert!(eff.compact_threshold < eff.max_tokens);
     }
@@ -276,7 +363,7 @@ mod tests {
             max_tokens: Some(32_000),
             ..Default::default()
         };
-        let eff = effective_context_config(&global(), Some(&ovr), None);
+        let eff = effective_context_config("gpt-test", &global(), Some(&ovr), None);
         assert_eq!(eff.compact_threshold, 25_600);
         assert_eq!(eff.compact_tail_tokens, 25_600 * 9 / 10);
         assert!(eff.compact_tail_tokens < eff.compact_threshold);
@@ -291,7 +378,7 @@ mod tests {
             max_tokens: Some(MIN_CONTEXT_TOKENS),
             ..Default::default()
         };
-        let eff = effective_context_config(&global(), Some(&ovr), None);
+        let eff = effective_context_config("gpt-test", &global(), Some(&ovr), None);
         assert_eq!(eff.compact_threshold, MIN_CONTEXT_TOKENS - 1);
         assert!(eff.compact_threshold < eff.max_tokens);
         assert!(eff.compact_tail_tokens < eff.compact_threshold);
@@ -306,7 +393,7 @@ mod tests {
             compact_threshold: Some(usize::MAX),
             ..Default::default()
         };
-        let eff = effective_context_config(&global(), Some(&ovr), None);
+        let eff = effective_context_config("gpt-test", &global(), Some(&ovr), None);
         assert_eq!(eff.compact_threshold, (usize::MAX as u128 * 4 / 5) as usize);
         assert!(eff.compact_threshold < eff.max_tokens);
     }
@@ -318,7 +405,7 @@ mod tests {
             compact_threshold: Some(usize::MAX - 1),
             retain_percent: Some(90),
         };
-        let eff = effective_context_config(&global(), Some(&ovr), None);
+        let eff = effective_context_config("gpt-test", &global(), Some(&ovr), None);
         assert_eq!(
             eff.compact_tail_tokens,
             ((usize::MAX - 1) as u128 * 90 / 100) as usize
@@ -333,7 +420,7 @@ mod tests {
             compact_threshold: Some(800_000),
             retain_percent: Some(25),
         };
-        let eff = effective_context_config(&global(), Some(&ovr), None);
+        let eff = effective_context_config("gpt-test", &global(), Some(&ovr), None);
         assert_eq!(eff.max_tokens, 1_000_000);
         assert_eq!(eff.compact_threshold, 800_000);
         assert_eq!(eff.compact_tail_tokens, 200_000);
