@@ -118,6 +118,26 @@ def supervised_canvases(container, image, runtime, supervisor):
     run('exec', container, '/usr/bin/python3', '/usr/local/bin/supervisor-probe.py')
 
 
+def supervised_isolation(container, image, runtime, supervisor):
+    # Canvas isolation in the tenant stack as shipped, behind the real pinned Caddy.
+    if runtime is None or supervisor is None:
+        return
+    caddy = shutil.which('caddy')
+    assert caddy, 'the canvas isolation probe needs the pinned test Caddy (.github/scripts/install-test-caddy.sh)'
+    # The GitHub App stand-in signs with a throwaway key; the image has no openssl.
+    key = subprocess.run(['openssl', 'genrsa', '2048'], check=True, capture_output=True, text=True).stdout
+    run('run', '-d', '--name', container, '--mount', 'type=volume,destination=/data',
+        '--device', '/dev/net/tun:/dev/net/tun:rwm', '--cap-add', 'SYS_ADMIN', '--cap-add', 'SYS_PTRACE',
+        '--security-opt', 'seccomp=unconfined', '--security-opt', 'apparmor=unconfined',
+        '--tmpfs', '/run:mode=0755', '--tmpfs', '/tmp:mode=1777', '--entrypoint', '/usr/bin/sleep', image, 'infinity')
+    for binary, name in ((runtime, 'saturn'), (supervisor, 'saturn-supervisor'), (caddy, 'caddy')):
+        run('cp', str(binary), f'{container}:/usr/local/bin/{name}')
+        run('exec', container, '/bin/chown', 'root:root', f'/usr/local/bin/{name}')
+        run('exec', container, '/bin/chmod', '0755', f'/usr/local/bin/{name}')
+    run('exec', '-e', f'SATURN_PROBE_APP_KEY={key}', container, '/usr/bin/python3',
+        '/usr/local/bin/supervisor-isolation-probe.py')
+
+
 def required_host_tun():
     path = "/dev/net/tun"
     try:
@@ -147,6 +167,7 @@ COPY docker/tests/isolation_probe.py /usr/local/bin/isolation-probe.py
 COPY docker/tests/canvas_roots_probe.py /usr/local/bin/canvas-roots-probe.py
 COPY docker/tests/two_runtime_probe.py /usr/local/bin/two-runtime-probe.py
 COPY docker/tests/supervisor_probe.py /usr/local/bin/supervisor-probe.py
+COPY docker/tests/supervisor_isolation_probe.py /usr/local/bin/supervisor-isolation-probe.py
 COPY docker/tests/fixtures/pre-user-store /opt/probe/pre-user-store
 COPY docker/Caddyfile /app/Caddyfile
 RUN printf '#!/bin/bash\necho $$ >> ${SATURN_DATABASE__PATH%%/*}/saturn-starts\nwhile [[ ! -f ${SATURN_DATABASE__PATH%%/*}/restart ]]; do sleep 0.1; done\nrm ${SATURN_DATABASE__PATH%%/*}/restart\nexit 75\n' > /usr/local/bin/saturn \
@@ -190,12 +211,13 @@ ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
             run('exec', container, 'bash', '-ec', 'kill -0 $(tail -1 /data/state/saturn-starts)')
             two_runtimes(f'{container}-pair', image, runtime_binary)
             supervised_canvases(f'{container}-supervised', image, runtime_binary, supervisor_binary)
+            supervised_isolation(f'{container}-isolated', image, runtime_binary, supervisor_binary)
             denied = subprocess.run(['docker', 'run', '--rm', '-e', 'SATURN_AGENT_NS=0', image])
             assert denied.returncode != 0, 'disabled isolation started an unsafe stack'
             print('SATURN_PACKAGING_SMOKE=PASS')
         finally:
             subprocess.run(['docker', 'rm', '-fv', container, f'{container}-pair'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            subprocess.run(['docker', 'rm', '-fv', f'{container}-supervised'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(['docker', 'rm', '-fv', f'{container}-supervised', f'{container}-isolated'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             subprocess.run(['docker', 'image', 'rm', image], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 

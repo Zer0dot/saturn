@@ -186,8 +186,18 @@ class LauncherProgressTest(unittest.TestCase):
                 self.assertEqual(caught.exception.code, 2)
                 docker.assert_not_called()
 
+    def test_supervisor_binary_is_required_by_and_only_by_the_canvas_profile(self):
+        for profile, extra in (('canvas', []), ('controls', ['--supervisor-binary', '/unused'])):
+            with self.subTest(profile=profile), \
+                 patch('sys.argv',['launcher','--site','/unused','--output','/unused','--profile',profile,*extra]), \
+                 patch.object(launcher,'docker') as docker:
+                with self.assertRaises(SystemExit) as caught:
+                    launcher.main()
+                self.assertEqual(caught.exception.code, 2)
+                docker.assert_not_called()
+
     def test_actual_main_keeps_each_profile_through_namespace_and_final_receipt(self):
-        for profile, count in [('management', 41), ('asks', 5), ('controls', 6)]:
+        for profile, count in [('management', 41), ('asks', 5), ('controls', 6), ('canvas', 5)]:
             with self.subTest(profile=profile):
                 self.exercise_main(profile, count)
 
@@ -195,8 +205,16 @@ class LauncherProgressTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             site, output = Path(directory,'site'), Path(directory,'output')
             site.mkdir(); (site / 'index.html').write_text('synthetic compiled client')
+            supervisor = Path(directory,'saturn-supervisor')
+            supervisor.write_bytes(b'synthetic supervisor'); supervisor.chmod(0o755)
+            extra = ['--supervisor-binary', str(supervisor)] if profile == 'canvas' else []
+            copied = {}
             head='a'*40
             def docker(*args):
+                if args[0] == 'cp' and str(args[2]).startswith('saturn-ui-regression-'):
+                    copied[str(args[2]).split(':', 1)[1]] = Path(args[1]).read_bytes() if Path(args[1]).is_file() else None
+                if args[0] == 'exec' and 'sha256sum' in args and '/usr/local/bin/saturn-supervisor' in args:
+                    return hashlib.sha256(supervisor.read_bytes()).hexdigest()+'  saturn-supervisor'
                 if args[:2] == ('image','inspect'):
                     return json.dumps([{'Id':'synthetic','RepoDigests':[launcher.IMAGE.removeprefix('ghcr.io/')],
                         'Config':{'Labels':{'org.opencontainers.image.version':'0.2.36'}}}])
@@ -229,7 +247,7 @@ class LauncherProgressTest(unittest.TestCase):
                 status=200
                 def __enter__(self): return self
                 def __exit__(self,*args): pass
-            with patch('sys.argv',['launcher','--site',str(site),'--output',str(output),'--profile',profile]), \
+            with patch('sys.argv',['launcher','--site',str(site),'--output',str(output),'--profile',profile,*extra]), \
                  patch.object(launcher.shutil,'disk_usage',return_value=SimpleNamespace(free=9*1024**3)), \
                  patch.object(launcher.subprocess,'check_output',return_value=head), \
                  patch.object(launcher,'docker',side_effect=docker), \
@@ -244,6 +262,17 @@ class LauncherProgressTest(unittest.TestCase):
             for key in ('schema','source_head','nonce','profile'):
                 self.assertEqual(receipt[key],manifest[key])
             self.assertEqual(json.loads((output/'profile-summary.json').read_text())['executed'],count)
+            identity=json.loads((output/'identity.json').read_text())
+            overlay={destination for _, destination, _ in launcher.CANVAS_OVERLAY}
+            if profile == 'canvas':
+                self.assertEqual(copied['/usr/local/bin/saturn-supervisor'], b'synthetic supervisor')
+                self.assertEqual(identity['supervisor_binary_sha256'], hashlib.sha256(b'synthetic supervisor').hexdigest())
+                for source, destination, _ in launcher.CANVAS_OVERLAY:
+                    self.assertEqual(copied[destination], (launcher.ROOT/source).read_bytes())
+                    self.assertEqual(identity['canvas_overlay'][destination], hashlib.sha256(copied[destination]).hexdigest())
+            else:
+                self.assertFalse(overlay & set(copied) or '/usr/local/bin/saturn-supervisor' in copied)
+                self.assertNotIn('supervisor_binary_sha256', identity)
 
 
     def test_cleanup_attempts_removal_despite_receipt_failure_and_reports_removal_failure(self):

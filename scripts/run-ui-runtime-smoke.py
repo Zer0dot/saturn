@@ -9,6 +9,7 @@ from pathlib import Path
 import secrets
 import shutil
 import subprocess
+import tempfile
 import time
 from urllib.request import urlopen
 import uuid
@@ -18,6 +19,15 @@ SOURCE = '74f686316d5fb07a53bb4c71bc6f6bfbf3c29a1d'
 ROOT = Path(__file__).resolve().parents[1]
 # Aggregate browser cap only; individual check deadlines remain unchanged.
 BROWSER_TIMEOUT_SECONDS = 1500
+# The canvas profile serves extra canvases through this head's supervisor, so the
+# pinned image also takes this head's stack wiring: (source, destination, mode).
+CANVAS_OVERLAY = (
+    ('docker/entrypoint.sh', '/usr/local/bin/entrypoint.sh', 0o755),
+    ('docker/agent-ns.py', '/usr/local/bin/agent-ns.py', 0o755),
+    ('docker/sqlite-temp.py', '/usr/local/bin/sqlite-temp.py', 0o755),
+    ('docker/tests/isolation_probe.py', '/usr/local/bin/isolation-probe.py', 0o755),
+    ('docker/Caddyfile', '/app/Caddyfile', 0o644),
+)
 
 
 class Progress:
@@ -156,9 +166,13 @@ def main():
     parser.add_argument('--site', required=True, type=Path)
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--runtime-binary', type=Path)
+    parser.add_argument('--supervisor-binary', type=Path,
+                        help='canvas profile: this head\'s saturn-supervisor')
     parser.add_argument('--profile', choices=tuple(profile_policy.PROFILE_ENTRIES), default='management')
     args = parser.parse_args()
     site, output = args.site.resolve(), args.output.resolve()
+    if (args.profile == 'canvas') != (args.supervisor_binary is not None):
+        parser.error('--supervisor-binary is required by, and only by, the canvas profile')
     assert (site / 'index.html').is_file(), 'compiled client required'
     assert shutil.disk_usage(ROOT).free >= 8 * 1024**3, 'disposable runner needs 8 GiB free'
     output.mkdir(parents=True, exist_ok=True)
@@ -225,6 +239,20 @@ def main():
             assert build_receipt['source_head'] == head, 'same-head runtime build receipt'
             assert build_receipt['runtime_binary_sha256'] == identity['runtime_binary_sha256'], 'same built runtime bytes'
             identity['runtime_build_receipt'] = build_receipt
+        if args.supervisor_binary:
+            supervisor = args.supervisor_binary.resolve(strict=True)
+            assert supervisor.is_file() and os.access(supervisor, os.X_OK)
+            identity['supervisor_binary_sha256'] = hashlib.sha256(supervisor.read_bytes()).hexdigest()
+            identity['canvas_overlay'] = {}
+            with tempfile.TemporaryDirectory() as staging:
+                for source, destination, mode in ((None, '/usr/local/bin/saturn-supervisor', 0o755), *CANVAS_OVERLAY):
+                    data = (supervisor if source is None else ROOT / source).read_bytes()
+                    staged = Path(staging, Path(destination).name)
+                    staged.write_bytes(data)
+                    staged.chmod(mode)
+                    docker('cp', staged, container + ':' + destination)
+                    if source:
+                        identity['canvas_overlay'][destination] = hashlib.sha256(data).hexdigest()
         review_manifest = output / 'compiled-site-manifest.json'
         if review_manifest.is_file():
             exported = json.loads(review_manifest.read_text())
@@ -263,6 +291,9 @@ def main():
             assert installed == identity['runtime_binary_sha256'], 'same-head runtime bytes'
             identity['runtime_head'] = head
             (output / 'identity.json').write_text(json.dumps(identity, indent=2) + '\n')
+        if args.supervisor_binary:
+            installed = docker('exec', container, 'sha256sum', '/usr/local/bin/saturn-supervisor').split()[0]
+            assert installed == identity['supervisor_binary_sha256'], 'same-head supervisor bytes'
         namespace = json.loads(docker('exec', container, 'cat', '/run/saturn-agent-ns.pid'))
         assert namespace['version'] == 1 and namespace['pid'] > 1
         docker('exec', container, 'test', '-d', f'/proc/{namespace["pid"]}/ns')

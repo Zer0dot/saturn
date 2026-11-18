@@ -379,6 +379,52 @@ async fn viz_socket_opens_only_for_a_caller_the_runtime_accepts() {
     }
 }
 
+/// A runtime that accepts the connection and then never answers.
+#[tokio::test]
+async fn a_runtime_that_hangs_does_not_hold_the_gate_or_a_health_poll() {
+    let hung =
+        serve(Router::new().fallback(any(|| async { std::future::pending::<StatusCode>().await })))
+            .await;
+    let client = Client::with_answer_timeout(Duration::from_millis(300));
+    let viz_port = serve(viz()).await;
+    let table: Table = Arc::new(RwLock::new(BTreeMap::new()));
+    table.write().unwrap().insert(
+        "one".into(),
+        Canvas {
+            api_port: hung,
+            viz_port,
+            state: State::Ready,
+            restarts: 0,
+        },
+    );
+    let port = serve(router(Routes {
+        table,
+        client: client.clone(),
+    }))
+    .await;
+
+    let began = std::time::Instant::now();
+    assert_eq!(client.status(hung, "/health").await, None);
+    match tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio_tungstenite::connect_async(socket(port, "one", "session=member")),
+    )
+    .await
+    .expect("the socket gate waited on a hung runtime")
+    {
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            assert_eq!(response.status(), 503);
+            assert_eq!(response.headers()["retry-after"], "1");
+        }
+        other => panic!("a hung gate opened the socket: {other:?}"),
+    }
+    let elapsed = began.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(600) && elapsed < Duration::from_secs(4),
+        "{elapsed:?}"
+    );
+}
+
 #[tokio::test]
 async fn status_lists_canvases_for_loopback() {
     let (port, _) = stack().await;

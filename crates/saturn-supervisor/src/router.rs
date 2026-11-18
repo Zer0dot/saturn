@@ -5,6 +5,7 @@
 //! it) and bodies stream in both directions, so SSE is never buffered.
 
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Request, State};
@@ -31,21 +32,37 @@ const HOP_BY_HOP: [&str; 8] = [
     "upgrade",
 ];
 
+/// How long a runtime may take to answer a health poll or the socket gate.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Loopback HTTP/1 client shared by the proxy, health polls and the viz gate.
 #[derive(Clone)]
-pub struct Client(hyper_util::client::legacy::Client<HttpConnector, Body>);
+pub struct Client {
+    http: hyper_util::client::legacy::Client<HttpConnector, Body>,
+    answer_timeout: Duration,
+}
 
 impl Default for Client {
     fn default() -> Self {
-        Self(
-            hyper_util::client::legacy::Client::builder(TokioExecutor::new())
-                .set_host(false)
-                .build_http(),
-        )
+        Self::with_answer_timeout(ANSWER_TIMEOUT)
     }
 }
 
 impl Client {
+    /// A client whose own questions to a runtime (health, socket gate) give
+    /// up after `answer_timeout`. Proxied requests are never timed: an event
+    /// stream stays open for as long as its caller does.
+    pub fn with_answer_timeout(answer_timeout: Duration) -> Self {
+        Self {
+            http: hyper_util::client::legacy::Client::builder(TokioExecutor::new())
+                .set_host(false)
+                .build_http(),
+            answer_timeout,
+        }
+    }
+
+    /// Status of a loopback GET; `None` when nothing answered in time, so a
+    /// runtime that accepts and then hangs cannot stall its caller.
     async fn get(&self, port: u16, path: &str, headers: HeaderMap) -> Option<StatusCode> {
         let mut request = Request::new(Body::empty());
         *request.uri_mut() = upstream(port, path)?;
@@ -56,7 +73,8 @@ impl Client {
                 HeaderValue::from_str(&format!("127.0.0.1:{port}")).ok()?,
             );
         }
-        Some(self.0.request(request).await.ok()?.status())
+        let response = tokio::time::timeout(self.answer_timeout, self.http.request(request));
+        Some(response.await.ok()?.ok()?.status())
     }
 
     /// Status of a loopback GET, or `None` when nothing answered.
@@ -226,7 +244,7 @@ async fn forward(client: &Client, mut request: Request, port: u16, path: &str) -
     if request.method() == Method::CONNECT {
         return error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
     }
-    let mut response = match client.0.request(request).await {
+    let mut response = match client.http.request(request).await {
         Ok(response) => response,
         Err(cause) => {
             tracing::debug!(%cause, port, "canvas upstream did not answer");

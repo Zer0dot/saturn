@@ -10,6 +10,7 @@ on:
           - management
           - asks
           - controls
+          - canvas
         default: management
         required: true
 
@@ -127,6 +128,9 @@ jobs:
           }
           Path(os.environ['RUNNER_TEMP'], 'ui-runtime-evidence', 'runtime-build-receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
           PY
+      - name: Build the exact-head canvas supervisor
+        if: inputs.profile == 'canvas'
+        run: cargo build -p saturn-supervisor
       - name: Prepare disposable isolation prerequisites
         run: |
           sudo modprobe tun
@@ -139,11 +143,16 @@ jobs:
           NODE_PATH: ${{ runner.temp }}/ui-browser/node_modules
           BROWSER_PROFILE: ${{ inputs.profile }}
         run: |
+          canvas=()
+          if [ "$BROWSER_PROFILE" = canvas ]; then
+            canvas=(--supervisor-binary target/debug/saturn-supervisor)
+          fi
           python3 scripts/run-ui-runtime-smoke.py \
             --site target/dx/saturn-app-client/release/web/public \
             --runtime-binary saturn/target/debug/saturn \
             --profile "$BROWSER_PROFILE" \
-            --output "$RUNNER_TEMP/ui-runtime-evidence"
+            --output "$RUNNER_TEMP/ui-runtime-evidence" \
+            "${canvas[@]}"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

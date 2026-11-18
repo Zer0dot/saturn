@@ -77,6 +77,24 @@ test('controls manifest requires its six actual outcomes and the observation hel
     fs.writeFileSync(file,JSON.stringify(controls));assert.throws(()=>loadManifest(file,root,'a'.repeat(40)));
   }finally{fs.rmSync(dir,{recursive:true});}
 });
+test('canvas manifest requires its five actual outcomes and cannot reuse other profiles',()=>{
+  const canvas=makeManifest('canvas'), dir=fs.mkdtempSync(path.join(os.tmpdir(),'ui-canvas-profile-'));
+  const file=path.join(dir,'manifest.json');
+  try{
+    fs.writeFileSync(file,JSON.stringify(canvas));
+    assert.equal(loadManifest(file,root,'a'.repeat(40)).profile,'canvas');
+    assert.equal(canvas.expected_names.length,5);
+    assert(canvas.source_files['scripts/ui-production-canvas-runtime.cjs']);
+    validateResults(canvas,result(canvas));
+    for(const other of [manifest,makeManifest('asks'),makeManifest('controls')])assert.throws(()=>validateResults(canvas,result(other)));
+    for(const change of [value=>value.checks.pop(),value=>value.checks[0].passed=false,
+      value=>value.checks[0].name='unregistered canvas check']){
+      const ledger=result(canvas);change(ledger);assert.throws(()=>validateResults(canvas,ledger));
+    }
+    canvas.source_files['scripts/ui-production-canvas-runtime.cjs']='0'.repeat(64);
+    fs.writeFileSync(file,JSON.stringify(canvas));assert.throws(()=>loadManifest(file,root,'a'.repeat(40)));
+  }finally{fs.rmSync(dir,{recursive:true});}
+});
 test('canonical manifests reject name substitutions and incomplete or extended hash graphs',()=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'ui-profile-'));
   const file=path.join(dir,'manifest.json');

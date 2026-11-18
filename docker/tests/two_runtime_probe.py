@@ -71,7 +71,8 @@ def text_of(message):
 
 
 class Model(BaseHTTPRequestHandler):
-    """Stand-in provider: a user line `PROBE:<command>` becomes one bash call."""
+    """Stand-in provider: a user line `PROBE:<command>` becomes one bash call,
+    and `TOOL:<name> <json arguments>` one call of that tool."""
     protocol_version = 'HTTP/1.1'
 
     def log_message(self, *args):
@@ -91,11 +92,16 @@ class Model(BaseHTTPRequestHandler):
         messages = body.get('messages', [])
         last_user = max((i for i, m in enumerate(messages) if m.get('role') == 'user'), default=-1)
         answered = any(m.get('role') == 'tool' for m in messages[last_user + 1:])
-        probe = None if answered or last_user < 0 else re.search(r'PROBE:(.*)', text_of(messages[last_user]))
+        said = '' if answered or last_user < 0 else text_of(messages[last_user])
+        probe = re.search(r'PROBE:(.*)', said)
+        call = ('bash', json.dumps({'command': probe[1].strip()})) if probe else None
+        if tool := re.search(r'TOOL:(\w+) (.*)', said):
+            call = (tool[1], tool[2].strip())
+        probe = call
         delta = {'role': 'assistant', 'content': None if probe else 'done'}
         if probe:
             delta['tool_calls'] = [{'index': 0, 'id': f'call_{uuid.uuid4().hex}', 'type': 'function',
-                                    'function': {'name': 'bash', 'arguments': json.dumps({'command': probe[1].strip()})}}]
+                                    'function': {'name': call[0], 'arguments': call[1]}}]
         finish = 'tool_calls' if probe else 'stop'
         head = {'id': f'chatcmpl-{uuid.uuid4().hex}', 'created': 0, 'model': body.get('model', 'mock')}
         if body.get('stream'):

@@ -1,0 +1,543 @@
+#!/usr/bin/env python3
+"""Canvas isolation under the supervisor: what one canvas does, another never sees.
+
+Boots the tenant stack as shipped (default runtime, canvas supervisor, Caddy)
+with a stand-in model and GitHub, creates canvases through the default API and
+drives their real runtimes through `/c/{id}`. Phases, each ending in a marker:
+
+  DEFAULTS  a new canvas starts from defaults, not its creator's settings, and
+            gets no GitHub App token (the default canvas, as control, does)
+  CHANNELS  agents, messages, events, integrations and credentials, memory,
+            uploads, workspace, webhooks, schedules and watchers stay in their
+            canvas, through the API and on disk
+  SANDBOX   IPC and loopback inside one canvas's sandbox reach nothing of another
+  CLIENT    the client served at /c/{id}/ through Caddy talks to that canvas only
+  KEYS      a runtime whose credentials key or session secret does not match
+            the shared user store refuses to start and leaves the store alone
+"""
+import base64
+import hashlib
+import http.client
+import importlib.util
+import json
+import os
+import re
+import secrets
+import signal
+import socket
+import sqlite3
+import subprocess
+import threading
+import time
+import uuid
+from contextlib import closing
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+sup = load('supervisor_probe', '/usr/local/bin/supervisor-probe.py')
+two = load('two_runtime_probe', '/usr/local/bin/two-runtime-probe.py')
+wait = two.wait
+
+DEFAULT, ROUTER, EDGE = sup.DEFAULT, sup.ROUTER, 8080
+VOLUME, CANVASES, TOKEN = Path('/data'), sup.CANVASES, sup.TOKEN
+SITE = Path('/app/static/web/public')
+APP_TOKEN = f'ghs_{secrets.token_hex(16)}'
+MINTED = []
+
+
+class Upstream(two.Model):
+    """The stand-in model, plus GitHub's installation-token endpoint."""
+
+    def do_POST(self):
+        if not self.path.startswith('/app/installations/'):
+            return super().do_POST()
+        self.rfile.read(int(self.headers.get('Content-Length') or 0))
+        MINTED.append(self.path)
+        payload = json.dumps({'token': APP_TOKEN, 'expires_at': '2099-01-01T00:00:00Z',
+                              'permissions': {'contents': 'write'}, 'repository_selection': 'all'}).encode()
+        self.send_response(201)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+
+class Canvas:
+    """One canvas as a member's browser sees it: the login, and this canvas's operator grant."""
+
+    def __init__(self, login, canvas, port=ROUTER):
+        self.name, self.port = canvas, port
+        self.prefix = '' if canvas == 'default' else f'/c/{canvas}'
+        self.api = f'{self.prefix}/api/v1'
+        self.root = None if canvas == 'default' else CANVASES / canvas
+        self.secret = secrets.token_hex(8)
+        self.client = sup.Client()
+        self.client.cookies = dict(login.cookies)
+        self.json('POST', '/operator/session', {'token': TOKEN})
+
+    def call(self, method, path, body=None):
+        return self.client.call(self.port, method, self.api + path, body)
+
+    def status(self, method, path, body=None):
+        return self.call(method, path, body)[0].status
+
+    def json(self, method, path, body=None):
+        return self.client.json(self.port, method, self.api + path, body)
+
+    def agent(self, title):
+        return self.json('POST', '/agents', {'title': title})['id']
+
+    def history(self, agent):
+        return json.dumps(self.json('GET', f'/agents/{agent}/history?limit=200'), ensure_ascii=False)
+
+    def say(self, agent, text, ready, seconds=180):
+        assert '\n' not in text
+        self.json('POST', f'/agents/{agent}/inbox', {'payload': text})
+        check = ready if callable(ready) else (lambda seen: ready in seen)
+        wait(lambda: check(self.history(agent)), f'{self.name}: {text[:60]}', seconds)
+        return self.history(agent)
+
+    def bash(self, agent, command, done):
+        # `done` names a marker the command echoes as NAME=$?: ready once its
+        # status is in the history, never on the request's own text.
+        if done.endswith('='):
+            return self.say(agent, f'PROBE:{command}', lambda seen: re.search(re.escape(done) + r'[0-9]', seen))
+        return self.say(agent, f'PROBE:{command}', done)
+
+    def tool(self, agent, name, arguments, ready='done'):
+        # ASCII-escaped arguments: a marker with a non-ASCII character appears
+        # decoded only once the runtime itself delivers it.
+        return self.say(agent, f'TOOL:{name} {json.dumps(arguments)}', ready)
+
+    def table(self, name):
+        """Every row of a table in this canvas's database, as text."""
+        with closing(sqlite3.connect(f'file:{self.root}/state/saturn.db?mode=ro', uri=True)) as db:
+            return json.dumps(db.execute(f'SELECT * FROM {name}').fetchall(), ensure_ascii=False, default=repr)
+
+    def setting_keys(self):
+        with closing(sqlite3.connect(f'file:{self.root}/state/saturn.db?mode=ro', uri=True)) as db:
+            return sorted(row[0] for row in db.execute('SELECT key FROM settings'))
+
+    def count(self, name):
+        with closing(sqlite3.connect(f'file:{self.root}/state/saturn.db?mode=ro', uri=True)) as db:
+            return db.execute(f'SELECT count(*) FROM {name}').fetchone()[0]
+
+    def inventory(self):
+        return json.dumps(self.json('GET', '/integrations'), ensure_ascii=False)
+
+    def pending(self):
+        found = self.json('GET', '/callbacks/pending')
+        return found if isinstance(found, list) else next(v for v in found.values() if isinstance(v, list))
+
+
+class Stream:
+    """This canvas's event stream, read in the background."""
+
+    def __init__(self, canvas):
+        self.lines = []
+        self.connection = http.client.HTTPConnection('127.0.0.1', canvas.port, timeout=600)
+        self.connection.request('GET', f'{canvas.api}/events', headers={'Cookie': canvas.client.cookie(canvas.port)})
+        response = self.connection.getresponse()
+        assert response.status == 200 and 'text/event-stream' in response.getheader('Content-Type', ''), \
+            (canvas.name, response.status)
+
+        def pump():
+            try:
+                for line in response:
+                    self.lines.append(line.decode(errors='replace'))
+            except (OSError, http.client.HTTPException, AttributeError, ValueError):
+                pass
+        threading.Thread(target=pump, daemon=True).start()
+
+    def saw(self, needle):
+        return any(needle in line for line in list(self.lines))
+
+    def close(self):
+        self.connection.close()
+
+
+def websocket(port, path, cookie):
+    """`sup.websocket` on any port: the status and, on 101, the first text frame."""
+    key = base64.b64encode(os.urandom(16)).decode()
+    with socket.create_connection(('127.0.0.1', port), timeout=10) as connection:
+        connection.sendall((f'GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: Upgrade\r\n'
+                            f'Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n'
+                            f'Origin: http://127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\n'
+                            f'Sec-Fetch-Mode: websocket\r\n' + (f'Cookie: {cookie}\r\n' if cookie else '')
+                            + '\r\n').encode())
+        with connection.makefile('rb') as stream:
+            status = int(stream.readline().split()[1])
+            headers = {}
+            while (line := stream.readline()) not in (b'\r\n', b''):
+                name, value = line.decode().split(':', 1)
+                headers[name.lower()] = value.strip()
+            if status != 101:
+                return status, None
+            assert headers['sec-websocket-accept'] == base64.b64encode(
+                hashlib.sha1((key + sup.WS_GUID).encode()).digest()).decode()
+            first, length = stream.read(2)
+            assert first == 0x81 and length < 126, (first, length)
+            return status, stream.read(length).decode()
+
+
+def raw(port, method, path, body=b'', headers=None):
+    connection = http.client.HTTPConnection('127.0.0.1', port, timeout=30)
+    try:
+        connection.request(method, path, body, headers or {})
+        response = connection.getresponse()
+        return response, response.read()
+    finally:
+        connection.close()
+
+
+def holders(needle, top=VOLUME):
+    """Files under `top` whose bytes contain `needle`.
+
+    Skips each agent package root (`agentroot`): an OS image no canvas's
+    data lives in, and gigabytes to read for every needle.
+    """
+    found, wanted = [], needle.encode()
+    for directory, subdirs, files in os.walk(top):
+        subdirs[:] = [name for name in subdirs if name != 'agentroot']
+        for name in files:
+            path = Path(directory, name)
+            try:
+                if path.is_file() and not path.is_symlink() and wanted in path.read_bytes():
+                    found.append(path)
+            except OSError:
+                pass
+    return found
+
+
+def only_under(needle, root):
+    found = holders(needle)
+    stray = [str(path) for path in found if not path.is_relative_to(root)]
+    assert not stray, f'{needle} is outside {root}: {stray}'
+    return found
+
+
+def create_canvas(client, name):
+    canvas = client.json(DEFAULT, 'POST', '/api/v1/canvases', {'name': name})['id']
+    wait(lambda: sup.status_of(client).get(canvas, {}).get('state') == 'ready', f'canvas {name} ready', 120)
+    return canvas
+
+
+def upload(canvas, name, data):
+    boundary = uuid.uuid4().hex
+    body = (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{name}"\r\n'
+            'Content-Type: text/plain\r\n\r\n').encode() + data + f'\r\n--{boundary}--\r\n'.encode()
+    response, answer = raw(canvas.port, 'POST', f'{canvas.api}/files', body, {
+        'Cookie': canvas.client.cookie(canvas.port), 'Origin': f'http://127.0.0.1:{canvas.port}',
+        'Content-Type': f'multipart/form-data; boundary={boundary}'})
+    assert response.status == 201, (canvas.name, response.status, answer[:300])
+    return json.loads(answer)['path']
+
+
+def defaults(client, default, a, fresh, fresh_keys, me):
+    """A canvas created after its creator customised things starts from defaults."""
+    b = Canvas(client, create_canvas(client, 'iso-b'))
+    assert b.json('GET', '/settings/system-prompt') == fresh, 'a new canvas inherited a customised prompt'
+    assert b.setting_keys() == fresh_keys, (b.setting_keys(), fresh_keys)
+    for customised in (default, a):
+        assert customised.secret not in b.table('settings')
+
+    # GitHub: the App installation is the default canvas's; a new canvas has an empty pool.
+    store = launched(a)['SATURN_PATHS__USER_STORE']
+    with closing(sqlite3.connect(store)) as db:
+        db.execute('INSERT INTO github_installation (id, installation_id, account_login, account_type, app_slug, '
+                   'bot_login, bot_user_id, repository_selection, connected_by_user_id, created_at) '
+                   'VALUES (1, 4242, ?, ?, ?, ?, ?, ?, ?, ?)',
+                   ('probe-org', 'Organization', 'probe-app', 'probe-app[bot]', 4243, 'all', me, int(time.time())))
+        db.commit()
+    seen = default.bash(default.agent('github-default'), f'test "$GH_TOKEN" = {APP_TOKEN}; echo HAS_GH=$?',
+                        'HAS_GH=')
+    assert 'HAS_GH=0' in seen and MINTED, 'control: the default canvas agent gets no App token'
+    minted = len(MINTED)
+    for canvas in (a, b):
+        seen = canvas.bash(canvas.agent(f'github-{canvas.name}'),
+                           'test -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}"; echo NO_GH=$?', 'NO_GH=')
+        assert 'NO_GH=0' in seen, f'canvas {canvas.name} agent got a GitHub token'
+    assert len(MINTED) == minted, 'a token was minted for a non-default canvas'
+    print('SATURN_ISOLATION_DEFAULTS=PASS', flush=True)
+    return b
+
+
+def channels(a, b):
+    """Each channel stays in its canvas, through the API and on disk."""
+    # Agents, messages and events.
+    streams = {canvas.name: Stream(canvas) for canvas in (a, b)}
+    agent = a.agent(f'agent-{a.secret}')
+    wait(lambda: streams[a.name].saw(agent), 'the agent event on its own stream', 30)
+    a.say(agent, f'hello-{a.secret}', 'done')
+    assert f'hello-{a.secret}' in a.table('messages')
+    assert agent not in json.dumps(b.json('GET', '/agents')) and a.secret not in json.dumps(b.json('GET', '/agents'))
+    assert b.status('GET', f'/agents/{agent}') == 404
+    assert b.status('POST', f'/agents/{agent}/inbox', {'payload': f'cross-{b.secret}'}) == 404
+    assert not streams[b.name].saw(agent) and not streams[b.name].saw(a.secret), 'an event crossed canvases'
+    assert agent not in b.table('agents') and a.secret not in b.table('messages')
+
+    # Integrations and credentials: an HTTP tool whose bearer token the user supplies.
+    asker = a.agent('http-a')
+    a.tool(asker, 'create_http_integration', {
+        'name': f'http-{a.secret}', 'url': 'http://203.0.113.9/probe', 'method': 'GET',
+        'body_schema': {'type': 'object', 'properties': {}}, 'auth_kind': 'bearer',
+        'tool_name': f'probe_{a.secret}', 'tool_description': 'Isolation probe.'})
+    wait(lambda: a.pending(), 'the credential request', 60)
+    ask = a.pending()[0]
+    assert ask['id'] not in json.dumps(b.pending()), 'a credential request crossed canvases'
+    credential = f'cred-{secrets.token_hex(12)}'
+    assert b.status('POST', f'/agents/{asker}/inbox', {'payload': credential, 'callback_id': ask['id']}) == 404
+    a.json('POST', f'/agents/{asker}/inbox', {'payload': credential, 'callback_id': ask['id']})
+    wait(lambda: a.count('credentials') > 0, 'the credential stored', 60)
+    assert b.count('credentials') == 0
+
+    # Schedules: one fires into its own canvas.
+    scheduled, fired = a.agent('schedule-a'), f'SCHED\u00b7{a.secret}'
+    a.tool(scheduled, 'create_schedule', {'name': f'sched-{a.secret}', 'message': fired,
+                                          'fire_at': int(time.time()) + 25, 'ephemeral': False})
+    # One-shot: listed until it fires, then gone.
+    assert f'sched-{a.secret}' in a.inventory() and f'sched-{a.secret}' not in b.inventory()
+
+    # Watchers: the poll runs in this canvas's sandbox, where the other canvas does not exist.
+    watching, flag, woke = a.agent('watcher-a'), a.root / f'workspace/shared/watcher-{a.secret}', f'WATCH\u00b7{a.secret}'
+    a.tool(watching, 'create_watcher', {
+        'name': f'watch-{a.secret}', 'interval_seconds': 5, 'persistent': True, 'on_fire_message': woke,
+        'poll_command': f'test -e {flag} || {{ test ! -e {b.root} && echo fired > {flag} && echo fired; }}'})
+
+    # Webhooks: b's token posted to a is accepted and goes nowhere; posted to b it arrives.
+    hooked = b.agent('webhook-b')
+    # Control for the negatives on b's stream: it carries b's own activity.
+    wait(lambda: streams[b.name].saw(hooked), "b's own event on its stream", 30)
+    seen = b.tool(hooked, 'create_inbound_webhook', {'name': f'hook-{b.secret}'},
+                  lambda seen: re.search(r'webhooks/[0-9a-f]{64}', seen))
+    token = re.search(r'webhooks/([0-9a-f]{64})', seen)[1]
+    stray, real = f'stray-{secrets.token_hex(8)}', f'real-{secrets.token_hex(8)}'
+    for canvas, body in ((a, stray), (b, real)):
+        response, answer = raw(ROUTER, 'POST', f'/c/{canvas.name}/webhooks/{token}', json.dumps({'probe': body}),
+                               {'Content-Type': 'application/json'})
+        assert response.status == 202, (canvas.name, response.status, answer[:200])
+    wait(lambda: real in b.history(hooked), 'the webhook delivered to its own canvas', 60)
+    assert stray not in a.table('messages') and stray not in b.table('messages'), 'a foreign webhook token enqueued'
+
+    # The trigger, not the message text: the tool call already holds that.
+    wait(lambda: '[trigger:schedule:' in a.history(scheduled), 'the schedule fired', 120)
+    assert fired in a.history(scheduled).split('[trigger:schedule:', 1)[1]
+    try:
+        wait(lambda: '[trigger:watcher:' in a.history(watching) and flag.is_file(), 'the watcher fired', 240)
+        assert woke in a.history(watching).split('[trigger:watcher:', 1)[1]
+    except AssertionError:
+        rows = [row for row in json.loads(a.table('integrations')) if f'watch-{a.secret}' in json.dumps(row)]
+        print('watcher rows:', json.dumps(rows)[:4000], 'flag:', flag.is_file(),
+              'workspace:', (a.root / 'workspace/agents' / watching).is_dir(),
+              'history:', a.history(watching)[-3000:], flush=True)
+        raise
+    for name in (f'http-{a.secret}', f'watch-{a.secret}'):
+        assert name in a.inventory(), name
+    for name in (f'http-{a.secret}', f'sched-{a.secret}', f'watch-{a.secret}'):
+        assert name not in b.inventory() and name not in b.table('integrations'), name
+    assert f'hook-{b.secret}' in b.inventory() and f'hook-{b.secret}' not in a.inventory()
+    assert fired not in b.table('messages') and woke not in b.table('messages')
+
+    # Memory: the shared tree's memory entries are per canvas.
+    memory = f'{a.root}/workspace/shared/memory/probe/entry.md'
+    a.bash(a.agent('memory-a'), f'mkdir -p {Path(memory).parent} && echo {a.secret} > {memory}; echo MEM=$?', 'MEM=0')
+    seen = b.bash(b.agent('memory-b'), f'cat {memory}; echo PEER=$?; ls {b.root}/workspace/shared/memory/probe; '
+                                       f'echo OWN=$?', 'OWN=')
+    assert a.secret not in seen and 'PEER=1' in seen and 'OWN=2' in seen, seen[-400:]
+
+    # Uploads.
+    path = upload(a, f'upload-{a.secret}.txt', f'upload-{a.secret}'.encode())
+    response, body = a.call('GET', f'/files/{path}')
+    assert response.status == 200 and body == f'upload-{a.secret}'.encode(), response.status
+    assert b.status('GET', f'/files/{path}') == 404
+
+    # Workspace, both ways.
+    two.cross_read(a, b)
+    two.cross_read(b, a)
+
+    # On disk: each canvas's secrets only under its own root; what went nowhere is nowhere.
+    for canvas in (a, b):
+        assert only_under(canvas.secret, canvas.root), f'control: {canvas.name} secret not on disk'
+    only_under(credential, a.root)
+    assert not holders(stray), 'the stray webhook body was stored'
+    assert not streams[b.name].saw(agent) and not streams[b.name].saw(a.secret), 'an event crossed canvases'
+    for stream in streams.values():
+        stream.close()
+    print('SATURN_ISOLATION_CHANNELS=PASS', flush=True)
+
+
+def sandbox(a, b, client):
+    """IPC (#498) and loopback: one canvas's sandbox reaches nothing of another's."""
+    two.make_core_ipc()
+    two.ipc_isolation(a, b)
+    status = sup.status_of(client)
+    private = [status[b.name]['api_port'], status[b.name]['viz_port'], status[a.name]['api_port']]
+    # The trusted listeners on loopback, through slirp's host alias, and the
+    # canvas-private ones on the container's own address too.
+    targets = [f'{host}:{port}' for host in ('127.0.0.1', '10.0.2.2') for port in private + [ROUTER, DEFAULT]]
+    targets += [f'{socket.gethostbyname(socket.gethostname())}:{port}' for port in private]
+    command = ('python3 -m http.server 8765 --bind 127.0.0.1 >/dev/null 2>&1 & '
+               'for i in $(seq 200); do curl -s -m 1 -o /dev/null http://127.0.0.1:8765/ && break; sleep 0.1; done; '
+               'curl -s -m 3 -o /dev/null http://127.0.0.1:8765/; echo SELF=$?; '
+               f'for target in {" ".join(targets)}; do '
+               'curl -s -m 3 -o /dev/null http://$target/; echo REACH_$target=$?; done; '
+               'kill $!; echo NET=$?')
+    seen = a.bash(a.agent('network-a'), command, 'NET=')
+    assert 'SELF=0' in seen, 'control: the sandbox cannot reach its own listener'
+    reached = dict(re.findall(r'REACH_([0-9.]+:[0-9]+)=([0-9]+)', seen))
+    assert set(reached) == set(targets) and all(code != '0' for code in reached.values()), reached
+    print('SATURN_ISOLATION_SANDBOX=PASS', flush=True)
+
+
+def client_at_edge(client, a, b, me):
+    """The client at /c/{id}/ through Caddy: the SPA, and that canvas's API, events and socket."""
+    wait(lambda: sup.Client().status(EDGE, '/health') == 200, 'Caddy', 60)
+    for path in (f'/c/{a.name}/', f'/c/{a.name}/agents/deep/link'):
+        response, body = raw(EDGE, 'GET', path)
+        assert response.status == 200 and b'isolation-probe-site' in body, (path, response.status)
+        assert response.getheader('Content-Type', '').startswith('text/html'), path
+    response, body = raw(EDGE, 'GET', '/assets/probe.js')
+    assert response.status == 200 and body == b'window.probe = 1;\n', response.status
+    assert 'javascript' in response.getheader('Content-Type', ''), response.getheader('Content-Type')
+    response, _ = raw(EDGE, 'GET', '/assets/probe.wasm')
+    assert response.status == 200 and response.getheader('Content-Type') == 'application/wasm'
+
+    here, root = Canvas(client, a.name, EDGE), Canvas(client, 'default', EDGE)
+    assert here.json('GET', '/me')['id'] == me and root.json('GET', '/me')['id'] == me
+    stream = Stream(here)
+    agent = here.agent(f'edge-{a.secret}')
+    wait(lambda: stream.saw(agent), 'the event through Caddy', 30)
+    stream.close()
+    assert agent in json.dumps(a.json('GET', '/agents'))
+    for elsewhere in (b, root):
+        assert agent not in json.dumps(elsewhere.json('GET', '/agents')), f'{elsewhere.name} sees the edge agent'
+    assert websocket(EDGE, f'/c/{a.name}/ws', client.session()) == (101, f'{CANVASES}/{a.name}/state/viz.db')
+    assert websocket(EDGE, f'/c/{a.name}/ws', None)[0] == 401
+    assert raw(EDGE, 'GET', '/health')[0].status == 200
+
+    stranger = sup.Client()
+    stranger.json(DEFAULT, 'POST', '/api/v1/login', {'display_name': f'stranger-{secrets.token_hex(4)}'})
+    outsider = Canvas(stranger, a.name, EDGE)
+    response, body = outsider.call('GET', '/me')
+    assert response.status == 403 and b'not_canvas_member' in body, (response.status, body[:300])
+    assert websocket(EDGE, f'/c/{a.name}/ws', stranger.session())[0] == 403
+    print('SATURN_ISOLATION_CLIENT=PASS', flush=True)
+
+
+def store_rows(store):
+    with closing(sqlite3.connect(f'file:{store}?mode=ro', uri=True)) as db:
+        names = [row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")]
+        return {name: sorted(map(repr, db.execute(f'SELECT * FROM "{name}"').fetchall())) for name in names}
+
+
+def launched(canvas):
+    """The environment the supervisor started `canvas`'s runtime entrypoint with.
+
+    The runtime scrubs `SATURN_*` from its own environment once read; the
+    entrypoint the supervisor launched it through keeps what it was given.
+    """
+    found = sup.processes()
+    supervisor = {pid for pid, (exe, _) in found.items() if exe == '/usr/local/bin/saturn-supervisor'}
+    children = []
+    for pid, (_, env) in found.items():
+        try:
+            if env.get('SATURN_PATHS__CANVAS_ID') == canvas.name and sup.describe(pid)[3] in supervisor:
+                children.append(env)
+        except (OSError, IndexError):
+            pass
+    assert len(children) == 1, (canvas.name, len(children))
+    return children[0]
+
+
+def keys(a):
+    """A runtime launched as the supervisor launches one, but under a key the shared store was not made with."""
+    given = launched(a)
+    store = given['SATURN_PATHS__USER_STORE']
+    before = store_rows(store)
+    for index, name in enumerate(('SATURN_CREDENTIALS__KEY', 'SATURN_SESSION__SECRET')):
+        canvas = f'mismatch{index}'
+        root = VOLUME / canvas
+        env = dict(given, **{name: secrets.token_hex(32), 'SATURN_PATHS__DATA_ROOT': str(root),
+                             'SATURN_PATHS__CANVAS_ID': canvas, 'SATURN_API__PORT': str(3290 + index),
+                             'SATURN_API__PATH_PREFIX': f'/c/{canvas}'})
+        assert env[name] != given[name]
+        log = Path(f'/tmp/{canvas}.log')
+        with open(log, 'wb') as out:
+            process = subprocess.Popen(['/usr/local/bin/entrypoint.sh'], env=env, stdout=out, stderr=out,
+                                       start_new_session=True)
+        try:
+            code = process.wait(240)
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+        said = log.read_text(errors='replace')
+        assert code != 0 and 'FATAL: SATURN_CREDENTIALS__KEY/SESSION__SECRET does not match the shared user store' \
+            in said, (name, code, said[-1500:])
+        assert store_rows(store) == before, f'a runtime with a mismatched {name} changed the user store'
+    print('SATURN_ISOLATION_KEYS=PASS', flush=True)
+
+
+def main():
+    key = os.environ.get('SATURN_PROBE_APP_KEY', '')
+    assert 'PRIVATE KEY' in key, 'SATURN_PROBE_APP_KEY must carry an RSA key for the GitHub App stand-in'
+    Path('/app').mkdir(exist_ok=True)
+    Path('/app/saturn.toml').write_text(two.TOML)
+    Path('/usr/local/bin/saturn-app-server').write_text(sup.VIZ)
+    (SITE / 'assets').mkdir(parents=True, exist_ok=True)
+    (SITE / 'index.html').write_text('<!doctype html><title>isolation-probe-site</title>'
+                                     '<script src="/assets/probe.js"></script>\n')
+    (SITE / 'assets/probe.js').write_text('window.probe = 1;\n')
+    (SITE / 'assets/probe.wasm').write_bytes(b'\0asm\1\0\0\0')
+    upstream = ThreadingHTTPServer(('127.0.0.1', two.LLM_PORT), Upstream)
+    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+    env = {'PATH': os.environ['PATH'], 'ROLE': 'tenant', 'SATURN_SELFHOST__MANAGED_VM': 'true',
+           'SATURN_SELFHOST__OPERATOR_TOKEN': TOKEN, 'SATURN_SESSION__SECRET': secrets.token_hex(32),
+           'SATURN_CREDENTIALS__KEY': secrets.token_hex(32), 'MOCK_API_KEY': 'not-a-real-key',
+           'SATURN_GITHUB__API_BASE': f'http://127.0.0.1:{two.LLM_PORT}', 'SATURN_GITHUB__APP_ID': '4241',
+           'SATURN_GITHUB__APP_SLUG': 'probe-app', 'SATURN_GITHUB__PRIVATE_KEY': key}
+    log = open('/tmp/isolation-stack.log', 'wb')
+    stack = subprocess.Popen(['/usr/local/bin/entrypoint.sh'], env=env, stdout=log, stderr=log,
+                             start_new_session=True)
+    client = sup.Client()
+    try:
+        wait(lambda: stack.poll() is None and client.status(DEFAULT, '/health') == 200, 'default runtime', 300)
+        wait(lambda: client.status(ROUTER, '/internal/status') == 200, 'supervisor')
+        client.json(DEFAULT, 'POST', '/api/v1/login', {'display_name': 'probe', 'existing': True})
+        client.json(DEFAULT, 'POST', '/api/v1/operator/session', {'token': TOKEN})
+        me = client.json(DEFAULT, 'GET', '/api/v1/me')['id']
+        default = Canvas(client, 'default', DEFAULT)
+
+        a = Canvas(client, create_canvas(client, 'iso-a'))
+        fresh, fresh_keys = a.json('GET', '/settings/system-prompt'), a.setting_keys()
+        for customised in (default, a):
+            customised.json('PUT', '/settings/system-prompt', {'value': f'customised-{customised.secret}'})
+            assert customised.secret in json.dumps(customised.json('GET', '/settings/system-prompt'))
+        b = defaults(client, default, a, fresh, fresh_keys, me)
+        for canvas in (a, b):
+            (canvas.root / 'workspace/shared/marker').write_text(canvas.secret)
+
+        channels(a, b)
+        sandbox(a, b, client)
+        client_at_edge(client, a, b, me)
+        keys(a)
+    except BaseException:
+        log.flush()
+        print(Path('/tmp/isolation-stack.log').read_text(errors='replace')[-6000:], flush=True)
+        raise
+    finally:
+        os.killpg(stack.pid, signal.SIGTERM)
+        stack.wait(90)
+        upstream.shutdown()
+
+
+if __name__ == '__main__':
+    main()

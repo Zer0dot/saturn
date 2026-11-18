@@ -30,9 +30,17 @@ CONTROLS_NAMES = (
     'reduced motion shows the static latest tool fallback',
     'request controls lifecycle has no uncaught browser error',
 )
+CANVAS_NAMES = (
+    'the built client boots at its canvas path and keeps API, events and socket there',
+    'a chat started at the canvas path runs in that canvas only',
+    'the root canvas still boots on root paths and never sees the canvas chat',
+    'a signed-in non-member sees the not-member message',
+    'canvas client lifecycle has no uncaught browser error',
+)
 PROFILE_ENTRIES = {'management': 'ui-production-runtime-smoke.cjs',
                    'asks': 'ui-production-asks-runtime.cjs',
-                   'controls': 'ui-production-controls-runtime.cjs'}
+                   'controls': 'ui-production-controls-runtime.cjs',
+                   'canvas': 'ui-production-canvas-runtime.cjs'}
 
 
 def inventory(root, read=None, entries=('ui-production-runtime-smoke.cjs',)):
@@ -75,7 +83,7 @@ def make_manifest(root, profile, head, nonce):
         expected = sorted([*children, *ROOT_NAMES])
         assert len(expected) == len(set(expected)) == CHECK_COUNT, 'management source registry changed'
     else:
-        expected = sorted({'asks': ASK_NAMES, 'controls': CONTROLS_NAMES}[profile])
+        expected = sorted({'asks': ASK_NAMES, 'controls': CONTROLS_NAMES, 'canvas': CANVAS_NAMES}[profile])
     assert names == expected, 'browser source registry must contain only ' + profile + ' checks'
     return {'schema': 1, 'source_head': head, 'nonce': nonce, 'profile': profile,
             'expected_names': expected, 'source_files': hashes}

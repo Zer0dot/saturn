@@ -59,6 +59,21 @@ class ManifestTest(unittest.TestCase):
                 with self.assertRaisesRegex(AssertionError, 'only controls checks'):
                     policy.make_manifest(ROOT, 'controls', HEAD, NONCE)
 
+    def test_canvas_profile_keeps_five_source_checks_separate_from_other_profiles(self):
+        manifest, result = self.fixture('canvas')
+        self.assertEqual(manifest['expected_names'], sorted(policy.CANVAS_NAMES))
+        self.assertEqual(policy.validate_results(manifest, result)['executed'], 5)
+        self.assertIn('scripts/ui-production-canvas-runtime.cjs', manifest['source_files'])
+        self.assertNotIn(ENTRY, manifest['source_files'])
+        self.assertNotIn('scripts/ui-production-controls-runtime.cjs', manifest['source_files'])
+        for profile in ('management', 'asks', 'controls'):
+            with self.subTest(profile=profile), self.assertRaises(AssertionError):
+                policy.validate_results(manifest, self.fixture(profile)[1])
+        for names in (list(policy.CANVAS_NAMES)[:-1], [*policy.CANVAS_NAMES, 'extra']):
+            with self.subTest(names=names), patch.object(policy, 'inventory', return_value=(sorted(names), {})):
+                with self.assertRaisesRegex(AssertionError, 'only canvas checks'):
+                    policy.make_manifest(ROOT, 'canvas', HEAD, NONCE)
+
     def test_real_registry_has_exact_focused_checks_and_dependency_hashes(self):
         manifest, _ = self.fixture()
         names, hashes = policy.inventory(ROOT)
