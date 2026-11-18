@@ -222,6 +222,7 @@ pub(super) async fn import_skill(
             created_by_agent_id: None,
             created_at: now,
             updated_at: now,
+            ..Default::default()
         };
         let mut files = vec![
             (PathBuf::from("SKILL.md"), parts[skill_md].1.clone()),

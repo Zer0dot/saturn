@@ -1917,8 +1917,8 @@ mod tests {
     const SYSTEM_PROMPT_LEGACY_CEILING: usize = 2_725;
     // Raised for name-vs-ID targeting guidance (#334).
     const SYSTEM_PROMPT_WORKSPACE_CEILING: usize = 3_625;
-    // Raised for attach_skill/detach_skill and ID-prefix targeting (#334).
-    const TOOL_DESCRIPTIONS_DEFAULT_CEILING: usize = 4_470;
+    // Raised for attach_skill/detach_skill, ID-prefix targeting and fork_skill.
+    const TOOL_DESCRIPTIONS_DEFAULT_CEILING: usize = 4_485;
 
     fn workspace_prompt() -> String {
         build_system_prompt(

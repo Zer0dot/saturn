@@ -5,6 +5,7 @@
 //! supporting files alongside). A Saturn-only `_saturn.yaml` sidecar carries
 //! provenance so SKILL.md frontmatter stays export-clean.
 
+pub mod fork;
 pub mod index;
 pub mod invoke;
 pub mod load;

@@ -62,7 +62,7 @@ fn skill_with_owner(name: &str, owner: Option<&str>) -> Skill {
 fn authoring_tools_registered_and_ephemeral_gated() {
     let names = saturn::tools::builtin_tool_names();
     let defs = saturn::tools::get_tool_definitions();
-    for t in ["create_skill", "update_skill", "delete_skill"] {
+    for t in ["create_skill", "fork_skill", "update_skill", "delete_skill"] {
         assert!(names.contains(&t), "{t} must be in builtin_tool_names()");
         assert!(
             defs.iter().any(|d| d.name.as_str() == t),
@@ -147,6 +147,7 @@ async fn authored_skill_attributes_creator_and_survives_reindex() {
         created_by_agent_id: Some(agent.id.clone()),
         created_at: now,
         updated_at: now,
+        ..Default::default()
     };
     skills::storage::write_skill(
         root,
@@ -1117,4 +1118,94 @@ async fn create_write_and_index_failures_leave_no_payload_or_archive() {
         )["status"],
         "created"
     );
+}
+
+#[tokio::test]
+async fn fork_skill_gives_the_caller_an_attached_copy_it_can_edit() {
+    let harness = AuthoringHarness::new().await;
+    let owner = crate::common::create_test_agent(&harness.pool, "owner", None).await;
+    let root = harness.skills_dir.path();
+    skills::storage::ensure_root(root).unwrap();
+    let frontmatter = fm("team-guide", "The team's review procedure.");
+    let sidecar = skills::models::SaturnSidecar {
+        created_by_agent_id: Some(owner.id.clone()),
+        created_at: 1,
+        updated_at: 1,
+        ..Default::default()
+    };
+    skills::storage::write_skill(
+        root,
+        "team-guide",
+        &frontmatter,
+        "theirs\n",
+        &sidecar,
+        false,
+    )
+    .unwrap();
+    let row =
+        skills::index::skill_row_from_parts("team-guide", &frontmatter, &sidecar, "team-guide", 1);
+    assert!(db::claim_skill(&harness.pool, &row, "default")
+        .await
+        .unwrap());
+    db::attach_skill(
+        &harness.pool,
+        &harness.agent_id,
+        "team-guide",
+        db::AttachedBy::User,
+        1,
+    )
+    .await
+    .unwrap();
+    let denied = harness
+        .call(
+            "update_skill",
+            serde_json::json!({"name": "team-guide", "body": "mine\n"}),
+        )
+        .await;
+    assert!(matches!(denied, ToolResult::Error(_)));
+
+    let forked = success(
+        harness
+            .call(
+                "fork_skill",
+                serde_json::json!({"source": "team-guide", "name": "my-guide"}),
+            )
+            .await,
+    );
+
+    assert_eq!(forked["status"], "forked");
+    assert_eq!(forked["attached"], true);
+    let copy = db::get_skill(&harness.pool, "my-guide")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        copy.created_by_agent_id.as_deref(),
+        Some(harness.agent_id.as_str())
+    );
+    let attached: Vec<String> = db::list_attached_skills(&harness.pool, &harness.agent_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|a| a.skill.name)
+        .collect();
+    assert_eq!(attached, ["my-guide", "team-guide"]);
+    success(
+        harness
+            .call(
+                "update_skill",
+                serde_json::json!({"name": "my-guide", "body": "mine\n"}),
+            )
+            .await,
+    );
+    assert_eq!(harness.body("my-guide"), "mine\n");
+    assert_eq!(harness.body("team-guide"), "theirs\n");
+
+    let again = harness
+        .call(
+            "fork_skill",
+            serde_json::json!({"source": "team-guide", "name": "my-guide"}),
+        )
+        .await;
+    assert!(matches!(&again, ToolResult::Error(e) if e.contains("already exists")));
 }

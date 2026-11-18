@@ -4,6 +4,7 @@
 //! authenticated user can read/write any skill; no per-agent ACL yet.
 
 mod crud;
+mod fork;
 mod import;
 mod read;
 
@@ -15,6 +16,7 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use axum::Router;
 use crud::{add_supporting_file, create_skill, delete_skill, delete_supporting_file, update_skill};
+use fork::fork_skill;
 use import::import_skill;
 use read::{export_skill, get_skill, get_supporting_file, list_skills};
 use std::path::PathBuf;
@@ -28,6 +30,7 @@ pub fn routes() -> Router<AppState> {
             get(get_skill).put(update_skill).delete(delete_skill),
         )
         .route("/skills/{name}/export", get(export_skill))
+        .route("/skills/{name}/fork", post(fork_skill))
         .route("/skills/{name}/files", post(add_supporting_file))
         .route(
             "/skills/{name}/files/{*path}",

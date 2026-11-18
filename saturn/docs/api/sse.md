@@ -79,7 +79,7 @@ The JSON payload always includes a `type` field (snake_case version of the event
 | `integration.detached` | id, agent_id, kind, by: { kind: "user"\|"agent", id: "..." } | One agent unhooked from an integration that still exists for other agents. Distinct from `integration.deleted` — the row survives. Emitted by `delete_schedule` when other agents stay attached. |
 | `integration.test_failed` | id, agent_id, kind, reason | `/test` endpoint called and the outbound HTTP call failed (non-2xx or transport error) |
 | `trigger.fired` | integration_id, agent_id, kind, at, message_preview | A schedule, webhook, or watcher fired. Live for `kind="schedule"`, `kind="webhook"`, and `kind="watcher"` (watcher fires on non-empty stdout from the `poll_command`). Persistent fires queue a message into the agent's inbox and `agent_id` names the recipient (first recipient when multiple agents are attached); ephemeral schedule/watcher fires deliver to a spawned fork and `agent_id` names the fork. Per-recipient detail is in the accompanying `message.sent` events. |
-| `skill.created` | agent_id, skill_name | Skill created. `agent_id` is null for operator/REST creation (`POST /skills` / `POST /skills/import`); it carries the authoring agent's id when an agent uses the `create_skill` tool. |
+| `skill.created` | agent_id, skill_name | Skill created. `agent_id` is null for operator/REST creation (`POST /skills` / `POST /skills/import` / `POST /skills/{name}/fork`); it carries the authoring agent's id when an agent uses the `create_skill` or `fork_skill` tool. |
 | `skill.updated` | agent_id, skill_name | Skill body/frontmatter updated via `PUT /skills/{name}` (`agent_id` null) or the `update_skill` tool (`agent_id` set). |
 | `skill.deleted` | agent_id, skill_name | Skill soft-deleted (directory archived, index row dropped) via `DELETE /skills/{name}` (`agent_id` null) or the `delete_skill` tool (`agent_id` set). |
 | `skill.invoked` | caller_id, skill_name, ephemeral, fork_id | A skill was invoked. `caller_id` is the agent id (agent tool) or `"user:<id>"` (REST user invocation). `ephemeral=true` + a `fork_id` for fork modes (isolated/contextual); `ephemeral=false` + null `fork_id` for inline. |
@@ -828,8 +828,8 @@ Emitted on every `/web-search` mutation (key upsert/delete, provider selection).
 ```
 
 Skill mutation signal, not the full skill. `agent_id` is null for `POST /skills`,
-`POST /skills/import`, `PUT /skills/{name}`, and `DELETE /skills/{name}`; it is the author ID for
-`create_skill`, `update_skill`, and `delete_skill` tools. Refetch the list or skill.
+`POST /skills/import`, `POST /skills/{name}/fork`, `PUT /skills/{name}`, and `DELETE /skills/{name}`;
+it is the author ID for `create_skill`, `fork_skill`, `update_skill`, and `delete_skill` tools. Refetch the list or skill.
 
 ### skill.invoked
 
@@ -867,7 +867,7 @@ Emitted when a **skill scout** is dispatched for a persistent agent — an ephem
 }
 ```
 
-A skill entered/left `agent_id`'s **loadout** — the per-agent attachment set that controls which skills render in its system-prompt SKILLS section (invocation is never gated by attachment). `attached_by` / `detached_by` is `scout` (the agent's skill scout), `self` (the agent's own `attach_skill`/`detach_skill` call, also `create_skill`'s auto-attach), or `user` (the REST endpoints). The prompt section reflects the change at the agent's next compaction; refetch `GET /agents/{id}/skills` for the live loadout. `skill.detached` is not `skill.deleted` — the skill still exists in the catalog. A skill deletion cascades its attachment rows without per-agent `skill.detached` events.
+A skill entered/left `agent_id`'s **loadout** — the per-agent attachment set that controls which skills render in its system-prompt SKILLS section (invocation is never gated by attachment). `attached_by` / `detached_by` is `scout` (the agent's skill scout), `self` (the agent's own `attach_skill`/`detach_skill` call, also `create_skill`'s and `fork_skill`'s auto-attach), or `user` (the REST endpoints). The prompt section reflects the change at the agent's next compaction; refetch `GET /agents/{id}/skills` for the live loadout. `skill.detached` is not `skill.deleted` — the skill still exists in the catalog. A skill deletion cascades its attachment rows without per-agent `skill.detached` events.
 
 ## Event Lifecycles
 

@@ -103,6 +103,7 @@ pub(super) async fn create_skill(
         created_by_agent_id: None, // REST creators are operators, not agents
         created_at: now,
         updated_at: now,
+        ..Default::default()
     };
 
     let skill_md = match skills::storage::render_skill_md(&fm, &req.body) {
@@ -297,6 +298,7 @@ pub(super) async fn update_skill(
             created_by_agent_id: existing_row.created_by_agent_id.clone(),
             created_at: existing_row.created_at,
             updated_at: existing_row.updated_at,
+            ..Default::default()
         });
     sidecar.updated_at = chrono::Utc::now().timestamp();
 

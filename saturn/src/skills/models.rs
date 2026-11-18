@@ -94,4 +94,7 @@ pub struct SaturnSidecar {
     pub created_at: i64,
     #[serde(default)]
     pub updated_at: i64,
+    /// Skill this one was copied from by a fork.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<String>,
 }

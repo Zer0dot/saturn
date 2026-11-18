@@ -1483,7 +1483,7 @@ Procedural skills are global artifacts on the canvas (any agent can invoke any s
 
 When `config.skills.enabled = false`, every endpoint here returns `503 skills_disabled` (the read-only `GET /agents/{id}/skills` stays available).
 
-Agents invoke skills with the `use_skill` / `browse_skills` / `read_skill` tools, author them with `create_skill` / `update_skill` / `delete_skill`, and curate their loadout with `attach_skill` / `detach_skill` (all tool-side, not REST). The REST surface is the operator's management channel (create/import/edit/delete + loadout management) plus the **user-invocation** endpoint below; operator writes bypass the agent-side ownership ACL.
+Agents invoke skills with the `use_skill` / `browse_skills` / `read_skill` tools, author them with `create_skill` / `fork_skill` / `update_skill` / `delete_skill`, and curate their loadout with `attach_skill` / `detach_skill` (all tool-side, not REST). The REST surface is the operator's management channel (create/import/fork/edit/delete + loadout management) plus the **user-invocation** endpoint below; operator writes bypass the agent-side ownership ACL.
 
 `create_skill` accepts exactly one procedure source: literal `body` or `body_file`. `update_skill` accepts at most one; omitting both preserves the existing body. A relative `body_file` resolves from the calling agent's private workspace. Absolute paths are accepted only when their canonical target remains inside that workspace or the canonical `canvas-skills` directory directly under its shared workspace; traversal and symlink escapes are rejected. Sources must be accessible regular UTF-8 files no larger than 1 MiB raw. These roots come from the authenticated tool context, not tool arguments.
 
@@ -1515,7 +1515,7 @@ The canonical synchronization check for the host-mounted `parallel-audit` source
 `last_used_at` is the canvas-wide last-invocation timestamp (any agent, any
 mode, including REST user invocation); `null` = never used.
 
-`created_by_agent_id` is `null` for operator-imported skills (REST `POST /skills` / `POST /skills/import`); it carries the authoring agent's id when a skill is created by an agent via `create_skill`. It survives the owner's termination (audit trail) — and once the owner is terminated (or absent), any agent may edit/delete the skill via `update_skill`/`delete_skill`.
+`created_by_agent_id` is `null` for operator-imported skills (REST `POST /skills` / `POST /skills/import` / `POST /skills/{name}/fork`); it carries the authoring agent's id when a skill is created by an agent via `create_skill` or `fork_skill`. It survives the owner's termination (audit trail) — and once the owner is terminated (or absent), any agent may edit/delete the skill via `update_skill`/`delete_skill`.
 
 ### GET /skills
 
@@ -1564,6 +1564,12 @@ Only `name`, `description`, `body` are required. Supporting files are inline + b
 ### POST /skills/import
 
 Multipart. Either an `archive` field carrying a `.tar.gz` of a single top-level skill directory (the directory name becomes the skill name), **or** one-or-more file parts where one is `SKILL.md` (the skill name is derived from its frontmatter). `.zip` is not yet supported (`415 zip_not_supported`). **Response:** 201 with the summary shape. **Status:** 201, 400 (`archive_parse` / `missing_skill_md` / `invalid_name` / `invalid_frontmatter` / `file_extension_denied`), 409 (`already_exists`), 413, 415, 401, 503, 500.
+
+### POST /skills/{name}/fork
+
+Copy `{name}` under a new name: the same `SKILL.md` (with its frontmatter `name` rewritten) and supporting files, and a fresh `_saturn.yaml` with `forked_from: {name}`. The copy is operator-owned and attached to no agent; the source is unchanged. The agent tool `fork_skill` does the same, owned by and attached to the calling agent. The copy is validated against this canvas's rules (see **Validation**).
+
+**Request:** `{ "name": "release-notes-ops" }`. **Response:** 201 with the summary shape. **Status:** 201, 400 (`invalid_name` / `invalid_frontmatter` / `invalid_file_path` / `file_extension_denied`), 404 (`not_found` — no such source), 409 (`skill_exists`), 413 (`skill_too_large`), 401, 503, 500.
 
 ### PUT /skills/{name}
 

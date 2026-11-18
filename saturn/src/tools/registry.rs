@@ -7,8 +7,8 @@ use super::{
     ask_agent, ask_user, attach_integration, attach_skill, bash, browse_skills,
     create_http_integration, create_inbound_webhook, create_mcp_integration, create_schedule,
     create_skill, create_watcher, defer_callback_reminders, delete_http_integration,
-    delete_schedule, delete_skill, delete_watcher, detach_skill, edit_file, get_timezone,
-    install_common_integration, list_common_integrations, list_http_integrations,
+    delete_schedule, delete_skill, delete_watcher, detach_skill, edit_file, fork_skill,
+    get_timezone, install_common_integration, list_common_integrations, list_http_integrations,
     list_pending_callbacks, list_schedules, list_watchers, publish_app, read_file, read_skill,
     read_upload, request_github_repo, request_private_host, search_agents, search_integrations,
     send_message, spawn_agent, uninstall_common_integration, update_http_integration,
@@ -61,6 +61,7 @@ pub fn get_tool_definitions() -> Vec<Tool> {
         browse_skills::tool(),
         read_skill::tool(),
         create_skill::tool(),
+        fork_skill::tool(),
         update_skill::tool(),
         delete_skill::tool(),
         attach_skill::tool(),
@@ -120,6 +121,7 @@ pub fn builtin_tool_names() -> &'static [&'static str] {
         "browse_skills",
         "read_skill",
         "create_skill",
+        "fork_skill",
         "update_skill",
         "delete_skill",
         "attach_skill",
@@ -167,6 +169,7 @@ pub fn is_ephemeral_disabled(name: &str) -> bool {
             // No fork-of-fork (mirrors ask_agent); browse/read_skill stay available.
             | "use_skill"
             | "create_skill"
+            | "fork_skill"
             | "update_skill"
             | "delete_skill"
             | "attach_skill"
@@ -229,6 +232,7 @@ mod tests {
             "list_watchers",
             "use_skill",
             "create_skill",
+            "fork_skill",
             "update_skill",
             "delete_skill",
             "attach_skill",
@@ -271,6 +275,7 @@ mod tests {
         assert!(!ephemeral_tool_denied("attach_skill", true, true));
         assert!(!ephemeral_tool_denied("detach_skill", true, true));
         assert!(ephemeral_tool_denied("delete_skill", true, true));
+        assert!(ephemeral_tool_denied("fork_skill", true, true));
         assert!(ephemeral_tool_denied("use_skill", true, true));
         assert!(ephemeral_tool_denied("write_file", true, true));
         // Non-scout forks get no carve-out at all.

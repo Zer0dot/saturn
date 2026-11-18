@@ -218,6 +218,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         created_by_agent_id: Some(author.to_string()),
         created_at: now,
         updated_at: now,
+        ..Default::default()
     };
 
     // Validate and measure the complete serialized directory before publishing it.

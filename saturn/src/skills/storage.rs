@@ -370,6 +370,11 @@ impl SkillSnapshot {
         Ok(snapshot)
     }
 
+    /// The captured files as paths relative to the skill directory.
+    pub(crate) fn into_files(self) -> Vec<(PathBuf, Vec<u8>)> {
+        self.files
+    }
+
     fn capture_dir(&mut self, dir: &Path, relative: &Path) -> Result<(), std::io::Error> {
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
@@ -928,6 +933,7 @@ mod tests {
             created_by_agent_id: Some("a1".into()),
             created_at: 100,
             updated_at: 100,
+            ..Default::default()
         };
         write_skill(tmp.path(), "foo", &fm, "# body\n", &sidecar, false).unwrap();
         let raw = read_skill_md(tmp.path(), "foo").unwrap();

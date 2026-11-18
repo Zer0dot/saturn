@@ -1192,6 +1192,7 @@ async fn human_rewrites_scout_skill_and_subsequent_invocation_uses_saved_body() 
         created_by_agent_id: Some(scout.id.clone()),
         created_at: 1,
         updated_at: 1,
+        ..Default::default()
     };
     skills::storage::write_skill(
         tmp.path(),

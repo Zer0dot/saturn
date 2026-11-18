@@ -192,6 +192,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             created_by_agent_id: existing.created_by_agent_id.clone(),
             created_at: existing.created_at,
             updated_at: existing.updated_at,
+            ..Default::default()
         });
     sidecar.updated_at = now;
 
