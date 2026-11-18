@@ -1,6 +1,7 @@
 //! Production graph/header/navigation adapter. Existing App contexts and transport only.
 #[cfg(any(target_arch = "wasm32", test))]
 mod browser_history;
+mod canvases;
 mod favorites;
 pub(super) mod projection;
 pub(super) mod routes;
@@ -358,6 +359,7 @@ pub(super) fn use_navigation(needs_you: Vec<NeedsYouRow>) -> NavigationAdapter {
     let agents = agents();
     let selected = ui.read().selected_node.clone();
     let p = presentation.read().clone();
+    let canvases = canvases::use_canvases(p.sidebar.collapsed);
     let user_name = current_user
         .read()
         .user
@@ -430,8 +432,12 @@ pub(super) fn use_navigation(needs_you: Vec<NeedsYouRow>) -> NavigationAdapter {
         },
         header,
         sidebar: p.sidebar,
+        canvases: canvases.head,
         on_shell_intent,
         overlays: rsx! {
+            if let Some(title) = canvases.title {
+                document::Title { "{title}" }
+            }
             if let Some(confirm)=confirmation_value {
                 DialogFrame { id:"production-agent-action", title:if confirm.action==Action::Stop {"Stop current turn?"} else {"Retry agent?"},
                     on_close:move |_| confirmation.set(None),

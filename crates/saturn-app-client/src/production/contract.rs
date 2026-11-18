@@ -25,6 +25,8 @@ pub(super) struct NavigationAdapter {
     pub navigation: NavigationModel,
     pub header: Option<HeaderModel>,
     pub sidebar: SidebarState,
+    /// Canvas switcher beside the wordmark; `None` without a canvas registry.
+    pub canvases: Option<Element>,
     pub overlays: Element,
     pub on_shell_intent: EventHandler<ShellIntent>,
 }

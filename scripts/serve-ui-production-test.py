@@ -95,7 +95,9 @@ def seed():
                          "/settings/reasoning-effort": {"value": "medium"},
                          "/settings/dispatcher-cap": {"value": 4, "config_default": 4},
                          "/settings/model-context": {}},
-            "models": copy.deepcopy(MODELS), "sse_total": 0}
+            "models": copy.deepcopy(MODELS), "sse_total": 0,
+            # Empty: a runtime without a canvas registry, like most fixtures.
+            "canvases": [], "ready_canvases": []}
 
 
 class State:
@@ -120,6 +122,10 @@ class State:
                     if message.get("callback_id"):
                         message["payload"] = "[redacted callback answer]"
             return {**data, "sse_active": len(self.listeners)}
+
+
+# Every canvas shares this one fixture; `/c/{id}` only scopes its paths.
+CANVAS_PATH = re.compile(r"/c/([A-Za-z0-9_-]{1,64})(/.*)?")
 
 
 def request_record(method, path, body):
@@ -157,8 +163,28 @@ class Handler(SimpleHTTPRequestHandler):
         except (ValueError, UnicodeDecodeError):
             return {"multipart_bytes": len(raw)}
 
-    def do_GET(self):
+    def canvas_path(self, method):
+        """`/c/{id}/…` → `/…`, answering readiness and the SPA shell itself."""
         path = urlsplit(self.path).path
+        match = CANVAS_PATH.fullmatch(path)
+        if not match:
+            return path
+        rest = match[2] or "/"
+        if method == "GET" and rest == "/health":
+            with self.server.state.lock:
+                ready = match[1] in self.server.state.data["ready_canvases"]
+            self.json("ok" if ready else {"error": "canvas_not_ready"}, 200 if ready else 503)
+            return None
+        if method == "GET" and not rest.startswith(("/api/", "/ws")):
+            self.path = "/"
+            super().do_GET()
+            return None
+        return rest
+
+    def do_GET(self):
+        path = self.canvas_path("GET")
+        if path is None:
+            return
         if path == "/__test/state":
             return self.json(self.server.state.snapshot())
         if path == "/api/v1/events":
@@ -171,7 +197,7 @@ class Handler(SimpleHTTPRequestHandler):
         return super().do_GET()
 
     def do_POST(self):
-        path = urlsplit(self.path).path
+        path = self.canvas_path("POST")
         body = self.body()
         if path == "/__test/control":
             state = self.server.state
@@ -180,7 +206,7 @@ class Handler(SimpleHTTPRequestHandler):
                     state.data = seed()
                 for key in ("authenticated", "user", "agents", "history", "inbox", "callbacks",
                             "responses", "fail_next", "delays", "skills", "attached_skills",
-                            "work"):
+                            "work", "canvases", "ready_canvases"):
                     if key in body:
                         state.data[key] = copy.deepcopy(body[key])
             for event in body.get("events", []):
@@ -189,10 +215,10 @@ class Handler(SimpleHTTPRequestHandler):
         return self.api("POST", path, body)
 
     def do_PUT(self):
-        return self.api("PUT", urlsplit(self.path).path, self.body())
+        return self.api("PUT", self.canvas_path("PUT"), self.body())
 
     def do_DELETE(self):
-        return self.api("DELETE", urlsplit(self.path).path, self.body())
+        return self.api("DELETE", self.canvas_path("DELETE"), self.body())
 
     def events(self):
         state = self.server.state
@@ -267,6 +293,7 @@ class Handler(SimpleHTTPRequestHandler):
                 if route == "/graph":
                     return self.json({"nodes": list(data["agents"].values()), "edges": []})
                 if route == "/work": return self.json(data["work"])
+                if route == "/canvases": return self.json(data["canvases"])
                 if route == "/me/recent": return self.json([])
                 if route == "/users": return self.json([data["user"]])
                 if route in ("/workstreams", "/files"): return self.json([])
@@ -346,6 +373,14 @@ class Handler(SimpleHTTPRequestHandler):
                 data["inbox"][agent_id] = [m for m in data["inbox"].get(agent_id, []) if m["id"] != message_id]
                 state.emit("message.deleted", {"type": "message_deleted", "agent_id": agent_id, "id": message_id, "reason": "deleted"})
                 return self.json(None, 204)
+            if method == "POST" and route == "/canvases":
+                name = (body.get("name") or "").strip()
+                if not 1 <= len(name) <= 64:
+                    return self.json({"error": "canvas name must be 1 to 64 characters", "code": "invalid_name"}, 400)
+                item = {"id": "canvas-" + str(len(data["canvases"])), "name": name}
+                item["path"] = "/c/" + item["id"]
+                data["canvases"].append({**item, "role": "owner", "created_at": 3})
+                return self.json(item, 201)
             if method == "POST" and route == "/agents":
                 data["created"] += 1
                 item = agent("created-" + str(data["created"]), body["title"])

@@ -6,6 +6,8 @@ mod agents;
 mod auth;
 mod backup;
 mod callbacks;
+#[cfg(feature = "ui-production")]
+mod canvases;
 pub(crate) mod claude;
 mod codex;
 mod dispatcher;
@@ -32,6 +34,8 @@ pub use agents::*;
 pub use auth::*;
 pub use backup::*;
 pub use callbacks::*;
+#[cfg(feature = "ui-production")]
+pub use canvases::*;
 pub use claude::*;
 pub use codex::*;
 pub use dispatcher::*;

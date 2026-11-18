@@ -1,0 +1,182 @@
+//! Canvases on this host the user may enter, creating one, and waiting for a
+//! new canvas's runtime to answer before navigating there.
+
+use std::future::Future;
+
+use serde::Deserialize;
+
+use super::{get, post, BASE_URL};
+
+/// One canvas as `GET /canvases` lists it.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Canvas {
+    pub id: String,
+    pub name: String,
+    /// `""` for the default canvas, else `/c/{id}`.
+    pub path: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CreateCanvasError {
+    /// 409 `canvas_limit`: the host is full.
+    Limit,
+    Failed,
+}
+
+#[derive(Deserialize)]
+struct ApiError {
+    #[serde(default)]
+    code: String,
+}
+
+/// Probe spacing and count: a new canvas gets about a minute to boot.
+const READY_PAUSE_MS: u32 = 500;
+const READY_PROBES: u32 = 120;
+
+pub async fn list_canvases() -> Result<Vec<Canvas>, String> {
+    super::api_call(
+        get(&format!("{BASE_URL}/canvases")),
+        None,
+        "list_canvases",
+        false,
+    )
+    .await
+}
+
+pub async fn create_canvas(name: &str) -> Result<Canvas, CreateCanvasError> {
+    let response = post(&format!("{BASE_URL}/canvases"))
+        .json(&serde_json::json!({ "name": name }))
+        .map_err(|_| CreateCanvasError::Failed)?
+        .send()
+        .await
+        .map_err(|_| CreateCanvasError::Failed)?;
+    if response.ok() {
+        return response
+            .json::<Canvas>()
+            .await
+            .map_err(|_| CreateCanvasError::Failed);
+    }
+    let code = response
+        .json::<ApiError>()
+        .await
+        .map(|body| body.code)
+        .unwrap_or_default();
+    Err(create_error(response.status(), &code))
+}
+
+fn create_error(status: u16, code: &str) -> CreateCanvasError {
+    if status == 409 && code == "canvas_limit" {
+        CreateCanvasError::Limit
+    } else {
+        CreateCanvasError::Failed
+    }
+}
+
+/// Whether the canvas at `path` answers `{path}/health` with 200. Until its
+/// runtime is up the router answers 503, or 404 before it has registered it.
+async fn canvas_answers(path: &str) -> bool {
+    match get(&format!("{path}/health")).send().await {
+        Ok(response) => response.status() == 200,
+        Err(_) => false,
+    }
+}
+
+/// Waits, bounded, for a new canvas at `path` to answer. `false` on timeout.
+pub async fn wait_until_ready(path: &str) -> bool {
+    probe_until(
+        || canvas_answers(path),
+        || gloo_timers::future::TimeoutFuture::new(READY_PAUSE_MS),
+        READY_PROBES,
+    )
+    .await
+}
+
+async fn probe_until<P, S>(
+    mut probe: impl FnMut() -> P,
+    mut pause: impl FnMut() -> S,
+    probes: u32,
+) -> bool
+where
+    P: Future<Output = bool>,
+    S: Future<Output = ()>,
+{
+    for attempt in 0..probes {
+        if attempt > 0 {
+            pause().await;
+        }
+        if probe().await {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::FutureExt;
+    use std::cell::Cell;
+
+    #[test]
+    fn only_a_full_host_is_reported_as_the_canvas_limit() {
+        assert_eq!(create_error(409, "canvas_limit"), CreateCanvasError::Limit);
+        for (status, code) in [
+            (409, "name_exists"),
+            (400, "invalid_name"),
+            (403, "not_canvas_member"),
+            (404, "canvases_unavailable"),
+            (500, ""),
+        ] {
+            assert_eq!(create_error(status, code), CreateCanvasError::Failed);
+        }
+    }
+
+    #[test]
+    fn readiness_wait_stops_at_the_first_answer_or_after_its_bound() {
+        let probes = Cell::new(0);
+        let pauses = Cell::new(0);
+        let ready_on_third = probe_until(
+            || {
+                probes.set(probes.get() + 1);
+                std::future::ready(probes.get() == 3)
+            },
+            || {
+                pauses.set(pauses.get() + 1);
+                std::future::ready(())
+            },
+            READY_PROBES,
+        );
+        assert_eq!(ready_on_third.now_or_never(), Some(true));
+        assert_eq!((probes.get(), pauses.get()), (3, 2));
+
+        probes.set(0);
+        pauses.set(0);
+        let never = probe_until(
+            || {
+                probes.set(probes.get() + 1);
+                std::future::ready(false)
+            },
+            || {
+                pauses.set(pauses.get() + 1);
+                std::future::ready(())
+            },
+            READY_PROBES,
+        );
+        assert_eq!(never.now_or_never(), Some(false));
+        assert_eq!(
+            (probes.get(), pauses.get()),
+            (READY_PROBES, READY_PROBES - 1)
+        );
+    }
+
+    #[test]
+    fn listed_canvases_parse_with_extra_fields() {
+        let listed: Vec<Canvas> = serde_json::from_str(
+            r#"[{"id":"default","name":"Default","path":"","role":"owner","created_at":1},
+                {"id":"r1","name":"Research","path":"/c/r1","role":"member","created_at":2}]"#,
+        )
+        .unwrap();
+        assert_eq!(listed[0].path, "");
+        assert_eq!(listed[1].name, "Research");
+    }
+}

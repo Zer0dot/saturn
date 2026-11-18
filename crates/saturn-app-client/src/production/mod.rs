@@ -270,7 +270,7 @@ pub(crate) fn ProductionRoot() -> Element {
                 "data-hotkey-hints": show_hints.to_string(),
                 ShellFrame {
                 id: "production-shell", navigation: nav.navigation, header: nav.header,
-                sidebar: nav.sidebar, phase: chat.phase, operation: chat.operation,
+                sidebar: nav.sidebar, canvases: nav.canvases, phase: chat.phase, operation: chat.operation,
                 planet_src: APPROVED_PLANET_MOTION.to_string(),
                 planet_still_src: APPROVED_PLANET_STILL.to_string(),
                 reduced_motion: config.reduced_motion, loadout_open: config.loadout_open,

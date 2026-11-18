@@ -74,6 +74,9 @@ pub fn ShellNavigation(
     #[props(default = "Ctrl+E".to_owned())] launcher_hint: String,
     #[props(default = true)] show_hotkey_hints: bool,
     on_intent: EventHandler<ShellIntent>,
+    /// Beside the wordmark: the host's canvas switcher, if it has one.
+    #[props(default)]
+    canvases: Option<Element>,
 ) -> Element {
     let needs_id = format!("{id}-needs");
     let tree_id = format!("{id}-agents");
@@ -100,6 +103,7 @@ pub fn ShellNavigation(
                     aria_label: "Saturn · New chat", onclick: move |_| on_intent.call(ShellIntent::NewChat),
                     span { "Saturn" }
                 }
+                if let Some(canvases) = canvases { {canvases} }
             }
             scroll_edges::ScrollBoundary { id: format!("{id}-scroll"), class: "ui-shell-sidebar-scroll-frame", viewport_class: "ui-shell-sidebar-scroll",
                 button { class: "ui-shell-nav-row ui-shell-new", title: "New chat", aria_label: "New chat",
