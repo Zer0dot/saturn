@@ -118,10 +118,12 @@ def supervised_canvases(container, image, runtime, supervisor):
     run('exec', container, '/usr/bin/python3', '/usr/local/bin/supervisor-probe.py')
 
 
-def supervised_isolation(container, image, runtime, supervisor):
-    # Canvas isolation in the tenant stack as shipped, behind the real pinned Caddy.
+def supervised_isolation(container, image, runtime, supervisor, app_server):
+    # Canvas isolation in the tenant stack as shipped, behind the real pinned Caddy
+    # and with the real viz server, so graph positions are this canvas's own.
     if runtime is None or supervisor is None:
         return
+    assert app_server, 'the canvas isolation probe needs SATURN_APP_SERVER_BINARY (the real viz server)'
     caddy = shutil.which('caddy')
     assert caddy, 'the canvas isolation probe needs the pinned test Caddy (.github/scripts/install-test-caddy.sh)'
     # The GitHub App stand-in signs with a throwaway key; the image has no openssl.
@@ -130,7 +132,8 @@ def supervised_isolation(container, image, runtime, supervisor):
         '--device', '/dev/net/tun:/dev/net/tun:rwm', '--cap-add', 'SYS_ADMIN', '--cap-add', 'SYS_PTRACE',
         '--security-opt', 'seccomp=unconfined', '--security-opt', 'apparmor=unconfined',
         '--tmpfs', '/run:mode=0755', '--tmpfs', '/tmp:mode=1777', '--entrypoint', '/usr/bin/sleep', image, 'infinity')
-    for binary, name in ((runtime, 'saturn'), (supervisor, 'saturn-supervisor'), (caddy, 'caddy')):
+    for binary, name in ((runtime, 'saturn'), (supervisor, 'saturn-supervisor'), (app_server, 'saturn-app-server'),
+                         (caddy, 'caddy')):
         run('cp', str(binary), f'{container}:/usr/local/bin/{name}')
         run('exec', container, '/bin/chown', 'root:root', f'/usr/local/bin/{name}')
         run('exec', container, '/bin/chmod', '0755', f'/usr/local/bin/{name}')
@@ -153,6 +156,7 @@ def main():
     unit_binary = configured_domain_binary('SATURN_DOMAIN_UNIT_BINARY')
     runtime_binary = configured_domain_binary('SATURN_RUNTIME_BINARY')
     supervisor_binary = configured_domain_binary('SATURN_SUPERVISOR_BINARY')
+    app_server_binary = configured_domain_binary('SATURN_APP_SERVER_BINARY')
     assert shutil.which('docker'), 'Docker is mandatory; this gate must not skip unsupported hosts'
     required_host_tun()
     suffix = uuid.uuid4().hex[:12]
@@ -211,7 +215,8 @@ ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
             run('exec', container, 'bash', '-ec', 'kill -0 $(tail -1 /data/state/saturn-starts)')
             two_runtimes(f'{container}-pair', image, runtime_binary)
             supervised_canvases(f'{container}-supervised', image, runtime_binary, supervisor_binary)
-            supervised_isolation(f'{container}-isolated', image, runtime_binary, supervisor_binary)
+            supervised_isolation(f'{container}-isolated', image, runtime_binary, supervisor_binary,
+                                 app_server_binary)
             denied = subprocess.run(['docker', 'run', '--rm', '-e', 'SATURN_AGENT_NS=0', image])
             assert denied.returncode != 0, 'disabled isolation started an unsafe stack'
             print('SATURN_PACKAGING_SMOKE=PASS')

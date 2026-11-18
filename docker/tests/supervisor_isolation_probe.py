@@ -12,6 +12,8 @@ drives their real runtimes through `/c/{id}`. Phases, each ending in a marker:
             canvas, through the API and on disk
   SANDBOX   IPC and loopback inside one canvas's sandbox reach nothing of another
   CLIENT    the client served at /c/{id}/ through Caddy talks to that canvas only
+  POSITIONS graph positions set over one canvas's socket live in that canvas's
+            viz server alone: its snapshots and database, never another's
   KEYS      a runtime whose credentials key or session secret does not match
             the shared user store refuses to start and leaves the store alone
 """
@@ -186,6 +188,91 @@ def websocket(port, path, cookie):
             first, length = stream.read(2)
             assert first == 0x81 and length < 126, (first, length)
             return status, stream.read(length).decode()
+
+
+class Socket:
+    """A graph socket, as the client holds one: the welcome snapshot, then live frames."""
+
+    def __init__(self, port, path, cookie):
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.path, self.frames, self.lock = path, [], threading.Lock()
+        self.connection = socket.create_connection(('127.0.0.1', port), timeout=30)
+        self.connection.sendall((f'GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: Upgrade\r\n'
+                                 f'Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n'
+                                 f'Origin: http://127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\n'
+                                 f'Sec-Fetch-Mode: websocket\r\nCookie: {cookie}\r\n\r\n').encode())
+        self.stream = self.connection.makefile('rb')
+        status = int(self.stream.readline().split()[1])
+        headers = {}
+        while (line := self.stream.readline()) not in (b'\r\n', b''):
+            name, value = line.decode().split(':', 1)
+            headers[name.lower()] = value.strip()
+        assert status == 101, (path, status)
+        assert headers['sec-websocket-accept'] == base64.b64encode(
+            hashlib.sha1((key + sup.WS_GUID).encode()).digest()).decode()
+        self.welcome = self.receive()
+        assert self.welcome and self.welcome['type'] == 'welcome', (path, self.welcome)
+        self.connection.settimeout(None)
+        threading.Thread(target=self.pump, daemon=True).start()
+
+    def receive(self):
+        """The next text frame as JSON; None once the socket is closed."""
+        while True:
+            head = self.stream.read(2)
+            if len(head) < 2:
+                return None
+            opcode, length = head[0] & 0x0F, head[1] & 0x7F
+            assert head[0] & 0x80 and not head[1] & 0x80, head  # whole, unmasked server frames
+            if length >= 126:
+                length = int.from_bytes(self.stream.read(2 if length == 126 else 8), 'big')
+            payload = self.stream.read(length)
+            if opcode == 0x1:
+                return json.loads(payload)
+            if opcode == 0x8:
+                return None
+            if opcode == 0x9:
+                self.write(0xA, payload)
+
+    def pump(self):
+        try:
+            while (frame := self.receive()) is not None:
+                self.frames.append(frame)
+        except (OSError, ValueError):
+            pass
+
+    def write(self, opcode, payload):
+        mask = os.urandom(4)
+        length = len(payload)
+        head = bytes((0x80 | opcode,)) + (bytes((0x80 | length,)) if length < 126
+                                          else bytes((0x80 | 126,)) + length.to_bytes(2, 'big'))
+        with self.lock:
+            self.connection.sendall(head + mask + bytes(c ^ mask[i % 4] for i, c in enumerate(payload)))
+
+    def send(self, message):
+        self.write(0x1, json.dumps(message).encode())
+
+    def placed(self):
+        """Node id to position, as this socket's welcome snapshot holds them."""
+        return {p['node_id']: (p['x'], p['y']) for p in self.welcome['positions']}
+
+    def saw(self, node):
+        return any(f.get('type') == 'position_update' and f.get('node_id') == node for f in list(self.frames))
+
+    def close(self):
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.connection.close()
+
+
+def snapshot(port, path, cookie):
+    """What a newly opened socket on `path` is told is placed where."""
+    fresh = Socket(port, path, cookie)
+    try:
+        return fresh.placed()
+    finally:
+        fresh.close()
 
 
 def raw(port, method, path, body=b'', headers=None):
@@ -419,7 +506,7 @@ def client_at_edge(client, a, b, me):
     assert agent in json.dumps(a.json('GET', '/agents'))
     for elsewhere in (b, root):
         assert agent not in json.dumps(elsewhere.json('GET', '/agents')), f'{elsewhere.name} sees the edge agent'
-    assert websocket(EDGE, f'/c/{a.name}/ws', client.session()) == (101, f'{CANVASES}/{a.name}/state/viz.db')
+    Socket(EDGE, f'/c/{a.name}/ws', client.session()).close()
     assert websocket(EDGE, f'/c/{a.name}/ws', None)[0] == 401
     assert raw(EDGE, 'GET', '/health')[0].status == 200
 
@@ -430,6 +517,44 @@ def client_at_edge(client, a, b, me):
     assert response.status == 403 and b'not_canvas_member' in body, (response.status, body[:300])
     assert websocket(EDGE, f'/c/{a.name}/ws', stranger.session())[0] == 403
     print('SATURN_ISOLATION_CLIENT=PASS', flush=True)
+
+
+def positions(client, default, a, b, me):
+    """A node placed over one canvas's socket is placed in that canvas alone."""
+    login = client.session()
+    canvases = (default, a, b)
+    path = {c.name: '/ws' if c.name == 'default' else f'/c/{c.name}/ws' for c in canvases}
+    viz = {c.name: VOLUME / 'state/viz.db' if c.name == 'default' else c.root / 'state/viz.db' for c in canvases}
+    node = {c.name: c.agent(f'placed-{c.secret}') for c in canvases}
+    spot = {c.name: (100.5 + 10 * i, -200.25 - 10 * i) for i, c in enumerate(canvases)}
+    live = {c.name: Socket(EDGE, path[c.name], login) for c in canvases}
+    try:
+        for c in canvases:
+            assert live[c.name].welcome['user_id'] == me, (c.name, live[c.name].welcome['user_id'])
+            assert not set(live[c.name].placed()) & set(node.values()), (c.name, live[c.name].placed())
+        for c in canvases:
+            x, y = spot[c.name]
+            live[c.name].send({'type': 'position_update', 'node_id': node[c.name], 'x': x, 'y': y, 'pinned': True})
+            # The viz server writes the row, then echoes the update to every socket of its canvas.
+            wait(lambda: live[c.name].saw(node[c.name]), f'{c.name}: the echo of its own position', 30)
+        for c in canvases:
+            # Positive control: a fresh snapshot of the same canvas holds the position.
+            wait(lambda: snapshot(EDGE, path[c.name], login).get(node[c.name]) == spot[c.name],
+                 f'{c.name}: a fresh snapshot holds its own position', 30)
+        for c in canvases:
+            held = snapshot(EDGE, path[c.name], login)
+            for other in canvases:
+                if other is not c:
+                    assert node[other.name] not in held, f'{c.name} snapshot holds {other.name} position'
+                    assert not live[c.name].saw(node[other.name]), f'{c.name} socket saw {other.name} position'
+            with closing(sqlite3.connect(f'file:{viz[c.name]}?mode=ro', uri=True)) as db:
+                rows = {row[0]: (row[1], row[2]) for row in db.execute('SELECT node_id, x, y FROM positions')}
+            assert rows.get(node[c.name]) == spot[c.name], (c.name, rows)
+            assert not {node[o.name] for o in canvases if o is not c} & set(rows), (c.name, rows)
+    finally:
+        for socket_ in live.values():
+            socket_.close()
+    print('SATURN_ISOLATION_POSITIONS=PASS', flush=True)
 
 
 def store_rows(store):
@@ -491,7 +616,8 @@ def main():
     assert 'PRIVATE KEY' in key, 'SATURN_PROBE_APP_KEY must carry an RSA key for the GitHub App stand-in'
     Path('/app').mkdir(exist_ok=True)
     Path('/app/saturn.toml').write_text(two.TOML)
-    Path('/usr/local/bin/saturn-app-server').write_text(sup.VIZ)
+    # The real viz server, copied in by packaging-smoke: positions are its to keep.
+    assert Path('/usr/local/bin/saturn-app-server').read_bytes()[:4] == b'\x7fELF', 'needs the real saturn-app-server'
     (SITE / 'assets').mkdir(parents=True, exist_ok=True)
     (SITE / 'index.html').write_text('<!doctype html><title>isolation-probe-site</title>'
                                      '<script src="/assets/probe.js"></script>\n')
@@ -528,6 +654,7 @@ def main():
         channels(a, b)
         sandbox(a, b, client)
         client_at_edge(client, a, b, me)
+        positions(client, default, a, b, me)
         keys(a)
     except BaseException:
         log.flush()

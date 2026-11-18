@@ -256,7 +256,7 @@ import json, os, sys
 from pathlib import Path
 name = Path(sys.argv[0]).name
 with open(os.environ['TRACE'], 'a') as stream:
-    stream.write(json.dumps([name, sys.argv[1:], os.environ.get('SATURN_DOMAIN_TEST_BINARY'), os.environ.get('SATURN_DOMAIN_UNIT_BINARY'), os.environ.get('SATURN_RUNTIME_BINARY'), os.environ.get('SATURN_SUPERVISOR_BINARY')]) + '\\n')
+    stream.write(json.dumps([name, sys.argv[1:], os.environ.get('SATURN_DOMAIN_TEST_BINARY'), os.environ.get('SATURN_DOMAIN_UNIT_BINARY'), os.environ.get('SATURN_RUNTIME_BINARY'), os.environ.get('SATURN_SUPERVISOR_BINARY'), os.environ.get('SATURN_APP_SERVER_BINARY')]) + '\\n')
 if name == 'sudo' and sys.argv[1] == 'env':
     os.execvp('env', ['env', *sys.argv[2:]])
 if name == 'bash' and 'workspace-bootstrap-smoke.sh' in sys.argv[1] and os.environ.get('FAIL_PROBE') == 'workspace':
@@ -267,8 +267,9 @@ if name == 'cargo':
     if os.environ.get('FAIL_CARGO') == '1':
         sys.exit(7)
     if sys.argv[1] == 'build':
-        supervisor = 'saturn-supervisor' in sys.argv
-        print(json.dumps({'reason': 'compiler-artifact', 'target': {'name': 'saturn-supervisor' if supervisor else 'saturn', 'kind': ['bin']}, 'profile': {'test': False}, 'executable': '/fixture/supervisor' if supervisor else '/fixture/runtime'}))
+        built = next((name for name in ('saturn-supervisor', 'saturn-app-server') if name in sys.argv), 'saturn')
+        fixture = {'saturn-supervisor': '/fixture/supervisor', 'saturn-app-server': '/fixture/app-server', 'saturn': '/fixture/runtime'}[built]
+        print(json.dumps({'reason': 'compiler-artifact', 'target': {'name': built, 'kind': ['bin']}, 'profile': {'test': False}, 'executable': fixture}))
         sys.exit(0)
     unit = '--lib' in sys.argv
     print(json.dumps({'reason': 'compiler-artifact', 'target': {'name': 'saturn' if unit else 'managed_domain', 'kind': ['lib'] if unit else ['test']}, 'profile': {'test': True}, 'executable': '/fixture/unit' if unit else '/fixture/domain'}))
@@ -292,19 +293,23 @@ if name == 'cargo':
         self.assertTrue(any(name == 'cargo' and '--test' in args and 'target_shell' in args for name, args, *_ in calls))
         self.assertTrue(any(name == 'sudo' and args[0] == 'env' and 'SATURN_REQUIRE_USERNS_TEST=1' in args for name, args, *_ in calls))
         packaged = [call for call in calls if call[0] == 'python3']
-        self.assertEqual(packaged, [['python3', ['docker/tests/packaging-smoke.py'], '/fixture/domain', '/fixture/unit', '/fixture/runtime', '/fixture/supervisor']])
+        self.assertEqual(packaged, [['python3', ['docker/tests/packaging-smoke.py'], '/fixture/domain', '/fixture/unit', '/fixture/runtime', '/fixture/supervisor', '/fixture/app-server']])
+        app_server = [args for name, args, *_ in calls if name == 'cargo' and 'saturn-app-server' in args]
+        self.assertEqual(len(app_server), 1)
+        self.assertNotIn('--no-default-features', app_server[0])
 
     def test_open_keeps_network_prerequisites_and_no_default_features(self):
         result, calls = self.exercise('open')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(any(name == 'sudo' and args == ['modprobe', 'tun'] for name, args, *_ in calls))
         cargo = [args for name, args, *_ in calls if name == 'cargo']
-        self.assertEqual([args[0] for args in cargo], ['test', 'build', 'build'])
-        for args in cargo[:2]:
+        self.assertEqual([args[0] for args in cargo], ['test', 'build', 'build', 'build'])
+        for args in cargo[:2] + cargo[3:]:
             self.assertIn('--no-default-features', args)
         self.assertEqual(cargo[2][:3], ['build', '-p', 'saturn-supervisor'])
+        self.assertEqual(cargo[3][:3], ['build', '-p', 'saturn-app-server'])
         self.assertEqual([call for call in calls if call[0] == 'python3'],
-                         [['python3', ['docker/tests/packaging-smoke.py'], '/fixture/domain', None, '/fixture/runtime', '/fixture/supervisor']])
+                         [['python3', ['docker/tests/packaging-smoke.py'], '/fixture/domain', None, '/fixture/runtime', '/fixture/supervisor', '/fixture/app-server']])
 
     def test_hosted_packaged_proof_survives_earlier_probe_failure(self):
         for probe in ('workspace', 'userns'):
@@ -313,7 +318,7 @@ if name == 'cargo':
                 self.assertNotEqual(result.returncode, 0)
                 self.assertTrue(any(name == 'cargo' and 'target_shell' in args for name, args, *_ in calls))
                 self.assertEqual([call for call in calls if call[0] == 'python3'],
-                                 [['python3', ['docker/tests/packaging-smoke.py'], '/fixture/domain', '/fixture/unit', '/fixture/runtime', '/fixture/supervisor']])
+                                 [['python3', ['docker/tests/packaging-smoke.py'], '/fixture/domain', '/fixture/unit', '/fixture/runtime', '/fixture/supervisor', '/fixture/app-server']])
 
     def test_compiler_pipeline_failure_cannot_be_reported_as_boundary_success(self):
         for auth in ('hosted', 'open'):

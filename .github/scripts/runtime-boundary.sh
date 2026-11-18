@@ -40,6 +40,10 @@ sudo chown -R "$(id -u):$(id -g)" "${CARGO_HOME:-$HOME/.cargo}/registry"
 SUPERVISOR=$(cargo build -p saturn-supervisor --message-format=json-render-diagnostics | jq -r 'select(.reason == "compiler-artifact" and .target.name == "saturn-supervisor" and .target.kind == ["bin"]) | .executable // empty')
 test -n "$SUPERVISOR"
 export SATURN_SUPERVISOR_BINARY="$SUPERVISOR"
+# The canvas isolation probe runs the real viz server, built for this job's auth.
+APP_SERVER=$(cargo build -p saturn-app-server "${flags[@]}" --message-format=json-render-diagnostics | jq -r 'select(.reason == "compiler-artifact" and .target.name == "saturn-app-server" and .target.kind == ["bin"]) | .executable // empty')
+test -n "$APP_SERVER"
+export SATURN_APP_SERVER_BINARY="$APP_SERVER"
 if [ "$AUTH" = hosted ]; then
   UNIT=$(cargo test --manifest-path saturn/Cargo.toml --lib --no-run --message-format=json | jq -r 'select(.reason == "compiler-artifact" and .target.kind == ["lib"] and .profile.test) | .executable // empty')
   test -n "$UNIT"
