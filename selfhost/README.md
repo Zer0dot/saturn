@@ -178,14 +178,30 @@ and must be absolute; HOST must exist and be a directory. Paths containing `:`
    Release `selfhost-vX.Y.Z` on the public repo (AppImage + tarballs +
    SHA256SUMS + GPL corresponding-source notes) and syncs `install.sh` there.
    Keep the ghcr package public.
-3. Review the notes and publish the draft as Latest. Then move `:latest` —
-   what `saturn update` pulls — to that release's image with one dispatch:
-   `gh workflow run selfhost-promote.yml --repo Zer0dot/saturn -f version=X.Y.Z`.
-   It fails unless X.Y.Z is the published Latest, and verifies that `:latest`
-   and `:selfhost-vX.Y.Z` have the same digest. A daily run catches a publish
-   that skipped this dispatch: it moves `:latest` and then fails, so the miss is
-   reported. It never moves `:latest` to an older version; to roll back, mark
-   the older release Latest and dispatch with `allow_downgrade=true`.
+3. Review the notes (edit them in the UI, but don't publish there), then run,
+   from a checkout of main with `gh` logged in:
+   `selfhost/publish-release.py X.Y.Z` (add `--release-id N` to pin the
+   draft's release ID). It publishes that draft by ID as Latest (refusing
+   anything but the draft step 2 made), dispatches `selfhost-promote.yml`
+   with `version=X.Y.Z` to move `:latest` — what `saturn update` pulls —
+   waits for the run, and checks that ghcr `:latest` has the digest of
+   `:selfhost-vX.Y.Z`. Any failure exits
+   non-zero with the state things are in and the command that retries the
+   promote; re-running the script is safe and skips an already-published
+   release. Caveats:
+   - Nothing moves `:latest` on a schedule: a draft published from the
+     GitHub UI stays off `:latest` until the script (or that dispatch) runs.
+   - The script acts with your `gh` login, which needs rights to publish
+     releases on Zer0dot/saturn-selfhost and to dispatch workflows on
+     Zer0dot/saturn.
+   - The retag runs in the `selfhost-promote.yml` workflow, not locally. If
+     Actions can't run, the release is
+     published, `:latest` stays put, and the script fails with the exact
+     retry command; run it once Actions is available.
+
+   Promotion never moves `:latest` to an older version; to roll back, mark the
+   older release Latest and dispatch `selfhost-promote.yml` with
+   `allow_downgrade=true`.
 
 ## Packaged release (macOS, Apple Silicon)
 

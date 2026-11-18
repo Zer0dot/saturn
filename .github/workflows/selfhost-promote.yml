@@ -4,13 +4,11 @@
 # installs until that draft is published. Idempotent: a matching :latest is
 # left alone.
 #
-# Release procedure: publish the draft, then dispatch this once with the
-# published version (fails unless it is the Latest release):
-#   gh workflow run selfhost-promote.yml --repo Zer0dot/saturn -f version=X.Y.Z
-# The release repo has no workflows, so publishing cannot trigger this without a
-# cross-repo token. A daily run is the backstop for a publish that skipped the
-# dispatch: it heals :latest and then fails so the miss is reported. A day with
-# nothing to move passes quietly.
+# Release procedure: `selfhost/publish-release.py X.Y.Z` publishes the draft,
+# dispatches this with version=X.Y.Z (it fails unless X.Y.Z is the published
+# Latest), waits for the run and checks the :latest digest. Re-running it after a
+# partial failure skips the publish. The release repo has no workflows, so a
+# publish cannot trigger this itself; there is no scheduled backstop.
 #
 # Never rolls :latest back to an older version label (e.g. while a newer
 # release is still unpublished) unless dispatched with allow_downgrade=true —
@@ -33,8 +31,6 @@ on:
         description: "Allow moving :latest to an older version (rollback)"
         type: boolean
         default: false
-  schedule:
-    - cron: "23 6 * * *"
 
 concurrency:
   group: selfhost-promote
@@ -60,9 +56,8 @@ jobs:
           VERSION: ${{ inputs.version }}
           DRY_RUN: ${{ inputs.dry_run }}
           ALLOW_DOWNGRADE: ${{ inputs.allow_downgrade }}
-          # A held downgrade only warns on the schedule and dry runs.
+          # A held downgrade only warns on a dry run.
           STRICT: ${{ github.event_name == 'workflow_dispatch' && !inputs.dry_run }}
-          SAFETY_NET: ${{ github.event_name == 'schedule' }}
         run: python3 .github/scripts/selfhost-promote.py
       - name: Log in to ghcr.io
         if: steps.plan.outputs.promote == 'true'
@@ -82,11 +77,3 @@ jobs:
         env:
           DIGEST: ${{ steps.plan.outputs.digest }}
         run: python3 .github/scripts/selfhost-promote.py verify "${DIGEST}"
-      - name: Report the skipped promote dispatch
-        # :latest is already healed; failing makes the missed release step loud.
-        if: steps.plan.outputs.heal == 'true'
-        env:
-          SOURCE: ${{ steps.plan.outputs.source }}
-        run: |
-          echo "::error::the daily safety net moved :latest to ${SOURCE}: a release was published without its selfhost-promote dispatch"
-          exit 1

@@ -7,14 +7,15 @@
 # (git-cliff over commits since the last selfhost-v* monorepo tag) → publish.
 # Publishing creates a DRAFT GitHub Release on the SEPARATE public repo
 # (Zer0dot/saturn-selfhost) via the SELFHOST_RELEASE_PAT secret — review the
-# generated notes, then publish from the GitHub UI. This monorepo stays
+# generated notes (edit them in the UI, but don't publish there), then publish
+# with selfhost/publish-release.py. This monorepo stays
 # private; the release repo carries install.sh + assets. The monorepo gets
 # tag selfhost-v<version> at publish — the next changelog's anchor.
 #
-# This workflow never moves :latest (what `saturn update` pulls). After the
-# draft is published, dispatch selfhost-promote.yml once to point it at the
-# release image (the publish job summary prints the exact command):
-#   gh workflow run selfhost-promote.yml --repo Zer0dot/saturn -f version=X.Y.Z
+# This workflow never moves :latest (what `saturn update` pulls). One command
+# publishes the draft and moves :latest to the release image (the publish job
+# summary prints it):
+#   selfhost/publish-release.py X.Y.Z
 #
 # Dispatch with dry_run=true to exercise test/build/build-mac/smoke/changelog
 # from any branch without touching image tags or publishing.
@@ -92,7 +93,8 @@ jobs:
           fi
 
   # Fresh image for this release, pushed as :<short-sha> + :selfhost-v<version>
-  # only. :latest moves via selfhost-promote.yml once the release is published —
+  # only. :latest moves via selfhost-promote.yml (which selfhost/publish-release.py
+  # dispatches) once the release is published —
   # a draft or failed release must never reach installs (`saturn update` pulls
   # :latest).
   image:
@@ -492,9 +494,9 @@ jobs:
       - name: Next steps
         run: |
           {
-            echo "Draft \`selfhost-v${VERSION}\` is on ${RELEASE_REPO}. Review and publish it as Latest, then move \`:latest\` once:"
+            echo "Draft \`selfhost-v${VERSION}\` is on ${RELEASE_REPO}. Review its notes (edit, don't publish, in the UI), then publish it and move \`:latest\` with one command from a checkout of main:"
             echo
             echo '```sh'
-            echo "gh workflow run selfhost-promote.yml --repo ${GITHUB_REPOSITORY} -f version=${VERSION}"
+            echo "selfhost/publish-release.py ${VERSION}"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
