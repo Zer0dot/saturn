@@ -231,7 +231,7 @@ pub async fn set_model_context(
 
 /// Percent-encode a single URL path segment (RFC 3986 unreserved chars pass
 /// through) — model keys can contain `/`, which would otherwise add a segment.
-fn encode_path_segment(s: &str) -> String {
+pub(super) fn encode_path_segment(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         match b {

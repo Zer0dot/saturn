@@ -4,6 +4,7 @@ mod data;
 mod draft;
 mod integrations;
 mod lifecycle;
+mod members;
 mod personal;
 mod precreate;
 #[allow(dead_code)]
@@ -206,6 +207,7 @@ pub(super) fn use_configuration_with_controls(
         personal::use_personal(section_input.clone(), sign_out, state.read().signing_out);
     let precreate = precreate::use_precreate(section_input.clone(), create);
     let management = management::use_management(section_input.clone(), on_management_committed);
+    let members = members::use_members(section_input.clone());
     let provider_sections = providers::use_sections(section_input);
     let section_targets: Vec<_> = personal
         .targets
@@ -377,6 +379,7 @@ pub(super) fn use_configuration_with_controls(
         ),
         Category::Files => Some(files),
         Category::Agents => Some(management.content),
+        Category::Users => members,
         _ => personal.content,
     };
     if settings_data.category == Category::Skills || category_content.is_some() {
@@ -403,7 +406,7 @@ pub(super) fn use_configuration_with_controls(
     let overlays = rsx! {
         SettingsView { data: settings_data, category_content, on_intent: on_settings, on_editor_request: request_editor,
             capabilities: SettingsCapabilities {
-                categories: Some(data::LIVE_SETTINGS_CATEGORIES.to_vec()),
+                categories: Some(data::live_settings_categories()),
                 forms: Some(vec![FormId::Account, FormId::Provider, FormId::Tier, FormId::Model, FormId::Instructions]),
                 controls: Some(personal_controls()), inventory_create: false,
                 inventory_associations: true, role_badge: false,

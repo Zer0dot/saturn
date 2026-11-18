@@ -23,7 +23,17 @@ impl AgentValues {
     }
 }
 
-pub(super) const LIVE_SETTINGS_CATEGORIES: [Category; 11] = [
+/// The categories this page offers: "Users & access" only on a non-default
+/// canvas, where membership is enforced.
+pub(super) fn live_settings_categories() -> Vec<Category> {
+    let mut categories = LIVE_SETTINGS_CATEGORIES.to_vec();
+    if super::members::shown() {
+        categories.insert(3, Category::Users);
+    }
+    categories
+}
+
+const LIVE_SETTINGS_CATEGORIES: [Category; 11] = [
     Category::General,
     Category::Account,
     Category::Keyboard,

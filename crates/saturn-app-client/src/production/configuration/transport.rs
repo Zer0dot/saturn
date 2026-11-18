@@ -519,13 +519,13 @@ impl Context {
             SettingsIntent::KeepEditing => self.keep_editing(),
             SettingsIntent::DiscardAndClose => self.discard(Target::Settings),
             SettingsIntent::Navigate(category)
-                if super::data::LIVE_SETTINGS_CATEGORIES.contains(&category) =>
+                if super::data::live_settings_categories().contains(&category) =>
             {
                 self.state.write().settings.category = category;
             }
             SettingsIntent::Search(query) => self.state.write().settings.query = query,
             SettingsIntent::SearchResult(category, highlight)
-                if super::data::LIVE_SETTINGS_CATEGORIES.contains(&category) =>
+                if super::data::live_settings_categories().contains(&category) =>
             {
                 let mut state = self.state.write();
                 state.settings.category = category;
@@ -1193,7 +1193,7 @@ mod navigation_tests {
                 toasts: use_signal(ToastState::default),
                 on_navigate: EventHandler::new(|_| {}),
             };
-            for category in super::super::data::LIVE_SETTINGS_CATEGORIES {
+            for category in super::super::data::live_settings_categories() {
                 context.settings_intent(SettingsIntent::Navigate(category));
                 assert_eq!(state.peek().settings.category, category);
                 state.write().settings.query = "search".into();
@@ -1203,7 +1203,7 @@ mod navigation_tests {
                 assert!(state.peek().settings.query.is_empty());
             }
             for category in Category::ALL {
-                if super::super::data::LIVE_SETTINGS_CATEGORIES.contains(&category) {
+                if super::super::data::live_settings_categories().contains(&category) {
                     continue;
                 }
                 let before = state.peek().settings.category;

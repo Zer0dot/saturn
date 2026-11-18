@@ -16,6 +16,8 @@ mod history;
 mod host_grants;
 mod integrations;
 mod invites;
+#[cfg(feature = "ui-production")]
+mod members;
 mod messages;
 mod provider_keys;
 mod rtk;
@@ -40,6 +42,8 @@ pub use history::*;
 pub use host_grants::*;
 pub use integrations::*;
 pub use invites::*;
+#[cfg(feature = "ui-production")]
+pub use members::*;
 pub use messages::*;
 pub use provider_keys::*;
 pub use rtk::*;
