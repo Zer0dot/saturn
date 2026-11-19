@@ -182,8 +182,10 @@ pub fn LoginScreen(visible: bool) -> Element {
 fn google_sign_in() -> Element {
     let go = move |_evt: Event<MouseData>| {
         if let Some(window) = web_sys::window() {
-            // Root on purpose: the hosted edge is not canvas-aware yet (P7–P8).
-            let _ = window.location().set_href("/auth/google/start");
+            let location = window.location();
+            let path = location.pathname().unwrap_or_default();
+            let search = location.search().unwrap_or_default();
+            let _ = location.set_href(&hosted_login_url(&path, &search));
         }
     };
     rsx! {
@@ -217,6 +219,28 @@ fn google_sign_in() -> Element {
     }
 }
 
+#[cfg(feature = "hosted")]
+fn hosted_login_url(path: &str, search: &str) -> String {
+    const START: &str = "/auth/google/start";
+    let prefix = saturn_app_client::canvas::prefix_of(path);
+    let child = if path.strip_suffix('/').unwrap_or(path) == prefix {
+        prefix.strip_prefix("/c/").filter(|id| *id != "default")
+    } else {
+        None
+    };
+    let production = search
+        .strip_prefix('?')
+        .unwrap_or(search)
+        .split('&')
+        .any(|p| p == "ui-production=1");
+    match (child, production) {
+        (None, false) => START.to_owned(),
+        (None, true) => format!("{START}?ui-production=1"),
+        (Some(id), false) => format!("{START}?canvas_id={id}"),
+        (Some(id), true) => format!("{START}?canvas_id={id}&ui-production=1"),
+    }
+}
+
 /// True when served from `localhost` or a loopback IP; picks the login mode
 /// (loopback = display-name form, anything else = Google-only).
 #[cfg(feature = "hosted")]
@@ -242,12 +266,40 @@ fn is_loopback_hostname(hostname: &str) -> bool {
 
 #[cfg(all(test, feature = "hosted"))]
 mod tests {
-    use super::is_loopback_hostname;
+    use super::{hosted_login_url, is_loopback_hostname};
 
     #[test]
     fn loopback_hostnames_pick_the_name_form() {
         for h in ["localhost", "127.0.0.1", "127.1.2.3", "0.0.0.0", "[::1]"] {
             assert!(is_loopback_hostname(h), "{h}");
+        }
+    }
+
+    #[test]
+    fn hosted_login_returns_to_a_home_without_forwarding_page_state() {
+        for (path, search, expected) in [
+            ("/", "", "/auth/google/start"),
+            (
+                "/",
+                "?ui-production=1&config=connections",
+                "/auth/google/start?ui-production=1",
+            ),
+            (
+                "/c/child_1-/",
+                "?invite=secret&ui-production=1",
+                "/auth/google/start?canvas_id=child_1-&ui-production=1",
+            ),
+            (
+                "/c/child_1-",
+                "?ui-production=%31",
+                "/auth/google/start?canvas_id=child_1-",
+            ),
+            ("/c/default/", "?ui-production=0", "/auth/google/start"),
+            ("/c/%63hild/", "", "/auth/google/start"),
+            ("/c/child/extra", "", "/auth/google/start"),
+            ("//evil.example/c/child/", "", "/auth/google/start"),
+        ] {
+            assert_eq!(hosted_login_url(path, search), expected, "{path}{search}");
         }
     }
 
