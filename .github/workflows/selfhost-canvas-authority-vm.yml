@@ -38,15 +38,14 @@ jobs:
           CANDIDATE_SHA: ${{ inputs.candidate_sha }}
         run: |
           test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
-          python3 -m unittest discover -s selfhost/package/canvas_authority_vm -p 'test_*.py'
-      - name: Free disposable runner build space
-        if: runner.environment == 'github-hosted'
+          /usr/bin/python3 -m unittest discover -s selfhost/package/canvas_authority_vm -p 'test_*.py'
+      - name: Measure and reclaim only unused hosted-runner SDKs
+        env:
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
         run: |
-          echo 'Available bytes before SDK cleanup:'
-          df -B1 --output=target,avail "$RUNNER_TEMP"
-          sudo rm -rf -- /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          echo 'Available bytes after SDK cleanup:'
-          df -B1 --output=target,avail "$RUNNER_TEMP"
+          /usr/bin/python3 selfhost/package/canvas_authority_vm/run.py --capacity-stage prepare \
+            --expected-sha "$CANDIDATE_SHA" --workflow-sha "$WORKFLOW_SHA"
       - name: Require KVM and enable disposable user namespaces
         run: |
           test -c /dev/kvm
@@ -72,24 +71,33 @@ jobs:
         run: |
           npm install --prefix "$RUNNER_TEMP/canvas-browser" --no-audit --no-fund playwright@1.64.1
           "$RUNNER_TEMP/canvas-browser/node_modules/.bin/playwright" install --with-deps chromium
+      - name: Admit only known build filesystems with 40 GiB after all tools
+        env:
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          /usr/bin/python3 selfhost/package/canvas_authority_vm/run.py --capacity-stage admit \
+            --expected-sha "$CANDIDATE_SHA" --workflow-sha "$WORKFLOW_SHA"
       - name: Verify exact candidate through private OCI and packaged launcher
         env:
           CANDIDATE_SHA: ${{ inputs.candidate_sha }}
           WORKFLOW_SHA: ${{ github.workflow_sha }}
         run: |
-          python3 selfhost/package/canvas_authority_vm/run.py \
+          /usr/bin/python3 selfhost/package/canvas_authority_vm/run.py \
             --expected-sha "$CANDIDATE_SHA" --workflow-sha "$WORKFLOW_SHA" \
             --registry-binary "$RUNNER_TEMP/canvas-registry-package/extracted/usr/bin/docker-registry" \
             --node-path "$RUNNER_TEMP/canvas-browser/node_modules"
       - name: Tear down only this attempt's private state
         if: always()
-        run: python3 selfhost/package/canvas_authority_vm/run.py --cleanup
+        run: /usr/bin/python3 selfhost/package/canvas_authority_vm/run.py --cleanup
       - uses: actions/upload-artifact@v4
         id: receipt
         if: always()
         with:
           name: canvas-authority-${{ inputs.candidate_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/canvas-authority-receipt.json
+          path: |
+            ${{ runner.temp }}/canvas-authority-capacity.json
+            ${{ runner.temp }}/canvas-authority-receipt.json
           if-no-files-found: error
           retention-days: 7
       - name: Record immutable receipt identity

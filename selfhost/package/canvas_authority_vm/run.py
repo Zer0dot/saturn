@@ -29,10 +29,176 @@ REQUIRED_CHECKS = (
     "second_canvas_isolation", "invite_member_only", "default_retained",
 )
 GIB = 1024 ** 3
+CAPACITY_FLOOR = 40 * GIB
+UNUSED_SDKS = tuple(Path(path) for path in (
+    "/usr/share/dotnet", "/usr/local/lib/android", "/opt/ghc",
+    "/opt/hostedtoolcache/CodeQL", "/usr/share/swift", "/usr/lib/jvm",
+    "/opt/hostedtoolcache/go", "/opt/hostedtoolcache/Python",
+    "/opt/hostedtoolcache/PyPy", "/opt/hostedtoolcache/Ruby",
+))
 
 
 class Failed(Exception):
     pass
+
+
+def capacity_output(args):
+    return subprocess.check_output(args, stderr=subprocess.DEVNULL, timeout=60).decode().strip()
+
+
+def hosted_capacity_host():
+    os_release = platform.freedesktop_os_release()
+    if (os.environ.get("GITHUB_ACTIONS") != "true"
+            or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
+            or os.environ.get("ImageOS") != "ubuntu24"
+            or platform.machine() != "x86_64"
+            or os_release.get("ID") != "ubuntu" or os_release.get("VERSION_ID") != "24.04"):
+        raise Failed("capacity_unsupported_host")
+
+
+def require_unmounted_sdks(mountinfo):
+    targets = set()
+    for line in mountinfo.splitlines():
+        fields = line.split()
+        if len(fields) < 10 or "-" not in fields[6:]:
+            raise Failed("capacity_invalid_mountinfo")
+        target = fields[4]
+        for encoded, decoded in ((r"\040", " "), (r"\011", "\t"),
+                                 (r"\012", "\n"), (r"\134", "\\")):
+            target = target.replace(encoded, decoded)
+        path = Path(target)
+        if not path.is_absolute() or ".." in path.parts:
+            raise Failed("capacity_invalid_mountinfo")
+        targets.add(path)
+    if Path("/") not in targets:
+        raise Failed("capacity_invalid_mountinfo")
+    for sdk in UNUSED_SDKS:
+        if any(target != Path("/") and (target == sdk or sdk in target.parents or target in sdk.parents)
+               for target in targets):
+            raise Failed("capacity_sdk_mount")
+
+
+def capacity_snapshot(parent):
+    hosted_capacity_host()
+    require_unmounted_sdks(Path("/proc/self/mountinfo").read_text())
+    docker_root = Path(capacity_output(["docker", "info", "--format", "{{.DockerRootDir}}"]))
+    if docker_root != Path("/var/lib/docker") or docker_root.resolve() != docker_root:
+        raise Failed("capacity_unknown_docker_root")
+    paths = {"root": Path("/"), "runner_temp": parent, "docker": docker_root}
+    filesystems = {}
+    root_device = Path("/").stat().st_dev
+    for name, path in paths.items():
+        mount = json.loads(capacity_output([
+            "findmnt", "--json", "--target", str(path), "--output", "FSTYPE,TARGET",
+        ]))["filesystems"]
+        device = path.stat().st_dev
+        if (len(mount) != 1 or mount[0] != {"fstype": "ext4", "target": "/"}
+                or device != root_device):
+            raise Failed("capacity_unknown_filesystem_layout")
+        usage = os.statvfs(path)
+        filesystems[name] = {"path": str(path), "device": device, "fstype": "ext4", "mount": "/",
+                             "available_bytes": usage.f_bavail * usage.f_frsize}
+    allocated = {}
+    for path in UNUSED_SDKS:
+        if path.resolve() != path or (path.exists() and path.stat().st_dev != root_device):
+            raise Failed("capacity_unsafe_sdk_path")
+        size = capacity_output([
+            "/usr/bin/sudo", "--non-interactive", "/usr/bin/du", "--summarize",
+            "--one-file-system", "--block-size=1", "--", str(path),
+        ]).split()[0] if path.exists() else "0"
+        if not size.isdigit():
+            raise Failed("capacity_invalid_allocated_bytes")
+        allocated[str(path)] = int(size)
+    return {"filesystems": filesystems, "sdk_allocated_bytes": allocated}
+
+
+def checked_capacity_snapshot(snapshot, parent):
+    if set(snapshot) != {"filesystems", "sdk_allocated_bytes"}:
+        raise Failed("capacity_invalid_snapshot")
+    filesystems = snapshot["filesystems"]
+    paths = {"root": "/", "runner_temp": str(parent), "docker": "/var/lib/docker"}
+    if set(filesystems) != set(paths) or set(snapshot["sdk_allocated_bytes"]) != set(map(str, UNUSED_SDKS)):
+        raise Failed("capacity_invalid_snapshot")
+    for name, fs in filesystems.items():
+        if (set(fs) != {"path", "device", "fstype", "mount", "available_bytes"}
+                or fs["path"] != paths[name] or fs["fstype"] != "ext4" or fs["mount"] != "/"
+                or type(fs["device"]) is not int or fs["device"] < 0
+                or type(fs["available_bytes"]) is not int or fs["available_bytes"] < 0):
+            raise Failed("capacity_invalid_snapshot")
+    if any(type(size) is not int or size < 0 for size in snapshot["sdk_allocated_bytes"].values()):
+        raise Failed("capacity_invalid_snapshot")
+    return snapshot
+
+
+def check_capacity_snapshots(snapshots):
+    if set(snapshots) != {"before_cleanup", "after_cleanup", "after_tools"}:
+        raise Failed("capacity_not_admitted")
+    before = snapshots["before_cleanup"]["filesystems"]
+    for snapshot in snapshots.values():
+        filesystems = snapshot["filesystems"]
+        if set(filesystems) != {"root", "runner_temp", "docker"}:
+            raise Failed("capacity_unknown_filesystem_layout")
+        for name, fs in filesystems.items():
+            if any(fs[key] != before[name][key] for key in ("path", "device", "fstype", "mount")):
+                raise Failed("capacity_filesystem_changed")
+    if any(fs["available_bytes"] < CAPACITY_FLOOR
+           for fs in snapshots["after_tools"]["filesystems"].values()):
+        raise Failed("capacity_below_floor")
+
+
+def require_capacity(parent, identity):
+    receipt = json.loads((parent / "canvas-authority-capacity.json").read_text())
+    if (receipt.get("status") != "admitted"
+            or any(receipt.get(key) != value for key, value in identity.items())
+            or receipt.get("floor_bytes") != CAPACITY_FLOOR):
+        raise Failed("capacity_not_admitted")
+    check_capacity_snapshots(receipt.get("snapshots", {}))
+
+
+def capacity_step(parent, stage, identity):
+    path = parent / "canvas-authority-capacity.json"
+    receipt = {"schema": 1, **identity, "status": "failed", "phase": "before_cleanup",
+               "floor_bytes": CAPACITY_FLOOR, "snapshots": {}}
+    try:
+        if stage == "prepare":
+            if path.exists():
+                raise Failed("capacity_prepare_already_recorded")
+            atomic_json(path, receipt)
+            receipt["snapshots"]["before_cleanup"] = capacity_snapshot(parent)
+            atomic_json(path, receipt)
+            # Only verified unused SDKs on this disposable hosted runner are removed.
+            subprocess.run(["/usr/bin/sudo", "--non-interactive", "/usr/bin/rm", "-rf",
+                            "--one-file-system", "--preserve-root=all", "--",
+                            *map(str, UNUSED_SDKS)], check=True, timeout=480,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            receipt["phase"] = "after_cleanup"
+            receipt["snapshots"]["after_cleanup"] = capacity_snapshot(parent)
+            receipt["status"] = "prepared"
+        else:
+            receipt["phase"] = "after_tools"
+            prepared = json.loads(path.read_text())
+            if (set(prepared) != {"schema", *identity, "status", "phase", "floor_bytes", "snapshots"}
+                    or prepared.get("schema") != 1 or prepared.get("status") != "prepared"
+                    or prepared.get("phase") != "after_cleanup"
+                    or prepared.get("floor_bytes") != CAPACITY_FLOOR
+                    or any(prepared.get(key) != value for key, value in identity.items())
+                    or set(prepared.get("snapshots", {})) != {"before_cleanup", "after_cleanup"}):
+                raise Failed("capacity_prepare_required")
+            # Carry only measured fields; never echo incoming JSON into failure evidence.
+            snapshots = {stage_name: checked_capacity_snapshot(measured, parent)
+                         for stage_name, measured in prepared["snapshots"].items()}
+            receipt["snapshots"] = snapshots
+            atomic_json(path, receipt)
+            snapshot = capacity_snapshot(parent)
+            receipt["snapshots"]["after_tools"] = snapshot
+            check_capacity_snapshots(receipt["snapshots"])
+            receipt["status"] = "admitted"
+    except Exception as error:
+        receipt["status"] = "failed"
+        receipt["failure"] = str(error) if isinstance(error, Failed) else "capacity_measurement_failed"
+    atomic_json(path, receipt)
+    print(json.dumps(receipt, sort_keys=True))
+    return 0 if receipt["status"] in {"prepared", "admitted"} else 1
 
 
 def command(args, root, *, env=None, cwd=REPO, timeout=60):
@@ -312,6 +478,7 @@ def main():
     parser.add_argument("--registry-binary", type=Path)
     parser.add_argument("--node-path")
     parser.add_argument("--cleanup", action="store_true")
+    parser.add_argument("--capacity-stage", choices=("prepare", "admit"))
     args = parser.parse_args()
     run_id, attempt = os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"]
     if not run_id.isdigit() or not attempt.isdigit():
@@ -321,6 +488,10 @@ def main():
     if args.cleanup:
         return 0 if cleanup(root) else 1
     sha, workflow_sha = literal_sha(args.expected_sha), literal_sha(args.workflow_sha)
+    identity = {"candidate_sha": sha, "workflow_sha": workflow_sha,
+                "run_id": run_id, "attempt": int(attempt)}
+    if args.capacity_stage:
+        return capacity_step(parent, args.capacity_stage, identity)
     receipt_path = parent / "canvas-authority-receipt.json"
     receipt = {"schema": 1, "status": "failed", "candidate_sha": sha, "workflow_sha": workflow_sha,
                "run_id": run_id, "attempt": int(attempt), "platform": "linux/amd64", "phase": "preflight",
@@ -341,6 +512,7 @@ def main():
     signal.signal(signal.SIGINT, interrupted)
     try:
         phases = (
+            ("capacity_admission", lambda: require_capacity(parent, identity)),
             ("preflight", lambda: preflight(root, sha)),
             ("tls_registry", lambda: tls_registry(root, args.registry_binary.resolve(strict=True), state)),
             ("guest_build", lambda: receipt["artifacts"].update(build_image(root, state))),

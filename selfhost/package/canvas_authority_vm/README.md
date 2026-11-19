@@ -23,13 +23,25 @@ owner. Do not run this in parallel with another packaged proof for the candidate
 
 ## Actual path
 
-Before installing tools, the disposable GitHub-hosted runner prints available
-bytes on the build filesystem before and after removing the four preinstalled
-SDK paths allowlisted by `ci.yml` (.NET, Android, GHC and CodeQL). No workspace or
-credential paths are removed. The job requires accessible `/dev/kvm`, user
-namespaces, Docker/buildx, at least 32 GiB free disk and 4 GiB available RAM
-**before** heavy builds. Insufficient space still fails preflight; there is no
-larger/paid runner fallback. Budget: at most 120 minutes,
+Before installing tools, a capacity-only stage checks the disposable GitHub-hosted
+Ubuntu 24.04 runner and records allocated bytes for its unused .NET, Android,
+GHC, CodeQL, Swift, JVM and cached Go/Python/PyPy/Ruby SDKs. Only these fixed
+paths are removed; Node, Rust, workspace, Docker layers and existing artifacts
+are retained. All Python commands use `/usr/bin/python3`, not a removed cache.
+
+The capacity receipt measures `/`, `RUNNER_TEMP` and Docker's actual data root
+before/after SDK removal and after **all** tool/browser installation. The known
+layout requires `/var/lib/docker` and all build paths on the same root ext4
+filesystem, with no redirected SDK paths or mounts at/below their trees. An unexpected layout or less than
+**40 GiB available after setup** blocks the build. Root and temporary space are
+not counted twice, and moving temporary files within that filesystem frees no
+space. SDK allocation counts are measurements, not promised reclaimed capacity.
+SDK removal alone has a bounded 480-second limit inside the unchanged job budget.
+
+The job also requires accessible `/dev/kvm`, user namespaces, Docker/buildx and
+the unchanged harness minimums of 32 GiB free disk and 4 GiB available RAM.
+Insufficient capacity fails closed; there is no larger/paid runner fallback or
+automatic retry. Budget: at most 120 minutes,
 one cold single-architecture guest build, one packaged-launcher build, one boot,
 one browser proof. Dependencies require normal public build downloads; no live
 provider interaction is part of acceptance.
@@ -77,7 +89,12 @@ WebSocket, released-image installation or publication proof.
 
 ## Evidence and teardown
 
-Only a closed sanitized receipt is uploaded (7-day retention). It records exact
+Only sanitized capacity and packaged-proof receipts are uploaded (7-day retention).
+The capacity receipt binds candidate/workflow/run/attempt identities, measured
+filesystem/SDK bytes, admission floor and preparation/admission failure phase.
+`prepared` means cleanup completed, not that a build was admitted; only
+`admitted` permits the heavy path. Setup can fail before a packaged-proof receipt
+exists. Such an artifact is **not** packaged PASS. The packaged receipt records exact
 candidate/workflow/run/attempt identities, completed checks, Chromium, image
 manifest/config digests, OCI archive/launcher tarball/binary/fixture hashes and
 sizes, served WASM hash, phase and cleanup result. The artifact step separately
