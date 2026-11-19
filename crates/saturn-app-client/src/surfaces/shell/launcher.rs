@@ -37,6 +37,9 @@ fn results(model: &NavigationModel) -> Vec<(AgentRow, bool)> {
     }
     rows
 }
+fn can_create(model: &NavigationModel, rows: &[(AgentRow, bool)]) -> bool {
+    model.launcher_create && rows.is_empty() && !model.launcher_query.trim().is_empty()
+}
 fn step(index: usize, len: usize, backwards: bool) -> usize {
     if len == 0 {
         return 0;
@@ -82,14 +85,21 @@ pub(super) fn AgentLauncher(
     let mut selected = use_signal(|| 0usize);
     let mut pointer_position = use_signal(|| None::<(f64, f64)>);
     let rows = results(&navigation);
+    let create = can_create(&navigation, &rows);
+    let pending = navigation.launcher_pending;
     let index = selected().min(rows.len().saturating_sub(1));
     let active_id = rows.get(index).map(|(row, _)| row.id.clone());
     let row_ids: Vec<_> = rows.iter().map(|(row, _)| row.id.clone()).collect();
     let list_id = format!("{id}-results");
-    let active_option = active_id
-        .as_ref()
-        .map(|agent| format!("{id}-result-{agent}"));
+    let active_option = if create {
+        Some(format!("{id}-create"))
+    } else {
+        active_id
+            .as_ref()
+            .map(|agent| format!("{id}-result-{agent}"))
+    };
     let query = navigation.launcher_query.clone();
+    let create_name = query.trim().to_owned();
     let keyboard_id = id.clone();
     let search_id = format!("{id}-search");
     rsx! {
@@ -109,6 +119,7 @@ pub(super) fn AgentLauncher(
                         oninput: move |event| { selected.set(0); on_intent.call(ShellIntent::LauncherQuery(event.value())); },
                         onkeydown: move |event| {
                             if event.is_composing() { return; }
+                            if pending && create && event.key() == Key::Enter { event.prevent_default(); event.stop_propagation(); return; }
                             match event.key() {
                                 Key::ArrowDown | Key::ArrowUp => {
                                     event.prevent_default(); event.stop_propagation();
@@ -118,7 +129,9 @@ pub(super) fn AgentLauncher(
                                 }
                                 Key::Enter => {
                                     event.prevent_default(); event.stop_propagation();
-                                    if let Some(agent) = row_ids.get((*selected.peek()).min(row_ids.len().saturating_sub(1))) {
+                                    if create {
+                                        on_intent.call(ShellIntent::CreateAgentNamed(create_name.clone()));
+                                    } else if let Some(agent) = row_ids.get((*selected.peek()).min(row_ids.len().saturating_sub(1))) {
                                         on_intent.call(ShellIntent::SelectAgent(agent.clone()));
                                     }
                                 }
@@ -130,7 +143,20 @@ pub(super) fn AgentLauncher(
                         onclick: move |_| on_intent.call(ShellIntent::ToggleLauncher), "Esc" }
                 }
                 div { id: list_id, class: "ui-shell-launcher-results", role: "listbox", aria_label: "Agents",
-                    if rows.is_empty() {
+                    if create {
+                        div { class: "ui-shell-launcher-group", role: if navigation.launcher_error.is_some() { "alert" } else { "presentation" },
+                            title: navigation.launcher_error.clone().unwrap_or_default(),
+                            if navigation.launcher_error.is_some() { "Couldn’t create agent" } else { "No agents found" }
+                        }
+                        button { id: format!("{id}-create"), class: "ui-shell-launcher-result selected",
+                            role: "option", aria_selected: "true", aria_busy: pending.to_string(),
+                            tabindex: "-1", r#type: "button", disabled: pending,
+                            onclick: { let name = navigation.launcher_query.trim().to_owned(); move |_| on_intent.call(ShellIntent::CreateAgentNamed(name.clone())) },
+                            span { class: "ui-shell-launcher-avatar", aria_hidden: "true", "+" }
+                            span { class: "ui-shell-launcher-name", if pending { "Creating…" } else { if navigation.launcher_error.is_some() { "Retry creating “{navigation.launcher_query.trim()}”" } else { "Create “{navigation.launcher_query.trim()}”" } } }
+                            span { class: "ui-shell-launcher-enter", aria_hidden: "true", "↵" }
+                        }
+                    } else if rows.is_empty() {
                         div { class: "ui-shell-launcher-empty", role: "status",
                             b { "No agents found" } "Try a different name or ID." }
                     }
@@ -163,7 +189,7 @@ pub(super) fn AgentLauncher(
                 }
                 footer { class: "ui-shell-launcher-footer",
                     span { kbd { "↑ ↓" } "Navigate" }
-                    span { kbd { "↵" } "Open agent" }
+                    span { kbd { "↵" } if create { "Create agent" } else { "Open agent" } }
                     span { kbd { "Esc" } "Close" }
                     span { class: "ui-shell-launcher-footer-note", "Ctrl+E" }
                 }
@@ -209,6 +235,22 @@ mod tests {
             stale: false,
             favorite: false,
         }
+    }
+    #[test]
+    fn only_production_unmatched_nonblank_queries_offer_creation() {
+        let mut model = NavigationModel {
+            agents: vec![agent("atlas", "Atlas")],
+            launcher_create: true,
+            ..Default::default()
+        };
+        for query in ["", " ", "AtL", "atlas"] {
+            model.launcher_query = query.into();
+            assert!(!can_create(&model, &results(&model)));
+        }
+        model.launcher_query = " Orchid ".into();
+        assert!(can_create(&model, &results(&model)));
+        model.launcher_create = false;
+        assert!(!can_create(&model, &results(&model)));
     }
     #[test]
     fn stationary_pointer_cannot_steal_keyboard_target_after_scroll() {

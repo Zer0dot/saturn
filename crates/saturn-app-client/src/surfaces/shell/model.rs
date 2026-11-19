@@ -140,6 +140,9 @@ pub struct NavigationModel {
     pub swarm_open: bool,
     pub launcher_open: bool,
     pub launcher_query: String,
+    pub launcher_create: bool,
+    pub launcher_pending: bool,
+    pub launcher_error: Option<String>,
     /// Launcher history (selection-ordered); unrelated to the rail's Recent.
     pub recent_agents: Vec<String>,
     /// Agents by the user's last send, newest first. Selection never reorders it.
@@ -183,6 +186,9 @@ impl Default for NavigationModel {
             swarm_open: false,
             launcher_open: false,
             launcher_query: String::new(),
+            launcher_create: false,
+            launcher_pending: false,
+            launcher_error: None,
             recent_agents: Vec::new(),
             recent_sent: Vec::new(),
         }
@@ -245,6 +251,7 @@ pub enum ShellIntent {
         created_at: f64,
     },
     CreateAgent,
+    CreateAgentNamed(String),
     SelectAgent(String),
     OpenRequest {
         agent_id: String,
@@ -272,6 +279,7 @@ impl ShellIntent {
         matches!(
             self,
             Self::NewChat
+                | Self::CreateAgentNamed(_)
                 | Self::ManageAgents
                 | Self::Files
                 | Self::FilesGoToMessage { .. }
@@ -283,7 +291,7 @@ impl ShellIntent {
     /// An agent pick swaps the content at once, so the overlay snaps shut
     /// with it instead of wiping sideways across the new agent.
     pub fn closes_compact_navigation_instantly(&self) -> bool {
-        matches!(self, Self::SelectAgent(_))
+        matches!(self, Self::SelectAgent(_) | Self::CreateAgentNamed(_))
     }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -429,6 +437,9 @@ mod tests {
         );
         assert!(ShellIntent::SelectAgent("atlas".into()).closes_compact_navigation());
         assert!(ShellIntent::NewChat.closes_compact_navigation());
+        assert!(
+            ShellIntent::CreateAgentNamed("Orchid".into()).closes_compact_navigation_instantly()
+        );
         assert!(!ShellIntent::ToggleSidebar.closes_compact_navigation());
     }
     fn row(id: &str) -> AgentRow {

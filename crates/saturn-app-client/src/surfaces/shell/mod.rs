@@ -53,6 +53,7 @@ pub fn ShellFrame(
     #[props(default)] loadout_open: bool,
     #[props(default)] reduced_motion: bool,
     #[props(default = true)] keyboard_shortcuts: bool,
+    #[props(default)] direct_create_revision: u64,
     #[props(default = "Ctrl+E".to_owned())] launcher_hint: String,
     #[props(default = true)] show_hotkey_hints: bool,
     #[props(default)] on_unhandled_escape: Option<EventHandler<()>>,
@@ -87,6 +88,21 @@ pub fn ShellFrame(
     // An agent pick closes the overlay instantly; the strip highlight is the
     // feedback. Explicit closes keep the animated close.
     let mut instant_close = use_signal(|| false);
+    // A committed production handoff (never an attempted/failed create) snaps
+    // once, then releases normal motion after the new layout has painted.
+    let mut painted_creation = use_signal(|| 0u64);
+    let direct_create =
+        phase == StartPhase::Chat && direct_create_revision > *painted_creation.read();
+    use_effect(use_reactive!(|phase, direct_create_revision| {
+        if phase == StartPhase::Chat && direct_create_revision > *painted_creation.peek() {
+            spawn(async move {
+                let _ = document::eval("await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))); return true;").await;
+                if direct_create_revision > *painted_creation.peek() {
+                    painted_creation.set(direct_create_revision);
+                }
+            });
+        }
+    }));
     let on_intent = use_callback(move |intent: ShellIntent| {
         if compact && !sidebar.collapsed && intent.closes_compact_navigation() {
             instant_close.set(intent.closes_compact_navigation_instantly());
@@ -127,7 +143,7 @@ pub fn ShellFrame(
         } else {
             ""
         },
-        if reduced_motion {
+        if reduced_motion || direct_create {
             " ui-shell-reduced"
         } else {
             ""
@@ -184,7 +200,9 @@ pub fn ShellFrame(
                 }
             },
             div { class: "ui-shell-product", inert: (loadout_open && narrow).then_some("true"), aria_hidden: (loadout_open && narrow).to_string(),
-            StartScene { planet_src, planet_still_src, phase, operation }
+            if !direct_create {
+                StartScene { planet_src, planet_still_src, phase, operation }
+            }
             ShellNavigation { id: id.clone(), navigation: navigation.clone(), sidebar, preserve_input_focus: !compact, launcher_hint, show_hotkey_hints, on_intent, canvases }
             div {
                 id: resize_id, class: "ui-shell-resize", role: "separator", tabindex: "0",
@@ -241,7 +259,10 @@ pub fn ShellFrame(
                     ShellHeader { id: format!("{id}-header"), model: header, drawer_active: loadout_open || drawer_paint.visible, drawer_open: loadout_open, drawer_id: Some(drawer_id.clone()), on_intent }
                 }
                 div { class: "ui-shell-conversation", "data-slot": "conversation", {conversation} }
-                div { class: "ui-shell-composer", "data-slot": "composer", {composer} StartQuote { id: format!("{id}-quote"), phase, reduced_motion } }
+                div { class: "ui-shell-composer", "data-slot": "composer", {composer}
+                    if !direct_create {
+                        StartQuote { id: format!("{id}-quote"), phase, reduced_motion }
+                    } }
             }
             if let Some(menu) = navigation.agent_menu.clone() {
                 navigation::AgentContextMenu { key: "{menu.header.agent.id}:{menu.x}:{menu.y}", id: format!("{id}-agent-menu"), model: menu, on_intent }

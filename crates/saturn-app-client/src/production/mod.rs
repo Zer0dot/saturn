@@ -57,7 +57,7 @@ pub(crate) fn ProductionRoot() -> Element {
         .binding(crate::models::Action::ToggleAgentLauncher)
         .display();
     let user = use_context::<Signal<crate::models::CurrentUserState>>();
-    let graph = use_context::<Signal<crate::models::GraphState>>();
+    let mut graph = use_context::<Signal<crate::models::GraphState>>();
     let mut create_resolver = use_signal(|| {
         Callback::new(|_: contract::CreateTarget| Some(contract::CreateOptions::default()))
     });
@@ -72,7 +72,25 @@ pub(crate) fn ProductionRoot() -> Element {
         file_navigation,
         slash_skills,
     );
-    let mut nav = navigation::use_navigation(chat.needs_you.clone());
+    let (mut nav, launcher_snapshot) = navigation::use_navigation(chat.needs_you.clone());
+    let mut launcher_creation = use_signal(LauncherCreation::default);
+    let mut direct_create_revision = use_signal(|| 0u64);
+    nav.navigation.launcher_create = true;
+    nav.navigation.launcher_pending = launcher_creation.read().pending;
+    nav.navigation.launcher_error = (launcher_creation.read().name
+        == nav.navigation.launcher_query.trim())
+    .then(|| launcher_creation.read().error.clone())
+    .flatten();
+    let mut creation_serial = use_signal(|| 0u64);
+    use_effect(move || {
+        let owner = user.read().user.as_ref().map(|user| user.id.clone());
+        if !launcher_creation.peek().owner.is_empty()
+            && owner.as_deref() != Some(launcher_creation.peek().owner.as_str())
+        {
+            creation_serial += 1;
+            launcher_creation.set(LauncherCreation::default());
+        }
+    });
     let rail = rail::use_rail();
     nav.navigation.stuck_agents = rail.stuck;
     nav.navigation.recent_sent = rail.recent;
@@ -128,56 +146,155 @@ pub(crate) fn ProductionRoot() -> Element {
     let switch = use_agent_switch("production-shell", select);
     let mut held_work_map_pick = use_hook(|| CopyValue::new(None::<String>));
     let reduced_motion = config.reduced_motion;
-    let dispatch = use_callback(move |(intent, user_selection): (ShellIntent, bool)| {
-        if let ShellIntent::AgentAction { agent_id, .. } = &intent {
-            if preferences.peek().selected_node.as_ref() != Some(agent_id) {
-                on_chat.call(ShellIntent::SelectAgent(agent_id.clone()));
-                on_nav.call(ShellIntent::SelectAgent(agent_id.clone()));
-            }
-        }
-        match intent {
-            ShellIntent::SelectAgent(id) => {
-                let current = preferences.peek().selected_node.clone();
-                if !switch.request(
-                    id.clone(),
-                    user_selection,
-                    current.as_deref(),
-                    reduced_motion,
-                ) {
-                    select.call((id, user_selection));
+    let create_navigation_guard = config.request_navigation;
+    let dispatch =
+        use_callback(move |(intent, user_selection): (ShellIntent, bool)| {
+            if let ShellIntent::AgentAction { agent_id, .. } = &intent {
+                if preferences.peek().selected_node.as_ref() != Some(agent_id) {
+                    on_chat.call(ShellIntent::SelectAgent(agent_id.clone()));
+                    on_nav.call(ShellIntent::SelectAgent(agent_id.clone()));
                 }
             }
-            ShellIntent::CreateAgent => {
-                // C/+ enters optional pre-create configuration; only chat's creator
-                // later allocates an id. New chat itself remains frictionless.
-                on_chat.call(ShellIntent::NewChat);
-                on_config.call(ShellIntent::CreateAgent);
+            match intent {
+                ShellIntent::SelectAgent(id) => {
+                    let current = preferences.peek().selected_node.clone();
+                    if !switch.request(
+                        id.clone(),
+                        user_selection,
+                        current.as_deref(),
+                        reduced_motion,
+                    ) {
+                        select.call((id, user_selection));
+                    }
+                }
+                ShellIntent::CreateAgentNamed(name) => {
+                    let name = name.trim().to_owned();
+                    let Some(owner) = user.peek().user.as_ref().map(|user| user.id.clone()) else {
+                        return;
+                    };
+                    if name.is_empty() || launcher_creation.peek().pending {
+                        return;
+                    }
+                    let selected = preferences.peek().selected_node.clone();
+                    let activation = launcher_snapshot.call(());
+                    if !launcher_create_matches(&name, &activation) {
+                        return;
+                    }
+                    creation_serial += 1;
+                    let serial = *creation_serial.peek();
+                    launcher_creation.set(LauncherCreation {
+                        owner: owner.clone(),
+                        name: name.clone(),
+                        pending: true,
+                        ..Default::default()
+                    });
+                    spawn(async move {
+                        // Recheck immediately before the side effect, not just when
+                        // the event scheduled this task or after the response.
+                        if !user.try_peek().is_ok_and(|user| {
+                            user.user.as_ref().is_some_and(|user| user.id == owner)
+                        }) || !creation_serial
+                            .try_peek()
+                            .is_ok_and(|current| *current == serial)
+                            || launcher_snapshot.call(()) != activation
+                            || preferences.peek().selected_node != selected
+                        {
+                            if creation_serial
+                                .try_peek()
+                                .is_ok_and(|current| *current == serial)
+                            {
+                                launcher_creation.set(LauncherCreation::default());
+                            }
+                            return;
+                        }
+                        let response = crate::net::api::create_agent(&name, None, None, None).await;
+                        if !user.try_peek().is_ok_and(|user| {
+                            user.user.as_ref().is_some_and(|user| user.id == owner)
+                        }) {
+                            return;
+                        }
+                        if !creation_serial
+                            .try_peek()
+                            .is_ok_and(|current| *current == serial)
+                        {
+                            return;
+                        }
+                        if !launcher_creation.try_peek().is_ok_and(|state| {
+                            state.owner == owner && state.name == name && state.pending
+                        }) {
+                            return;
+                        }
+                        match response {
+                            Ok(response) => {
+                                let id = response.id;
+                                let mut node = crate::models::AgentNode::new(
+                                    id.clone(),
+                                    response.title.unwrap_or(name),
+                                    None,
+                                    None,
+                                    None,
+                                );
+                                node.prompt_addendum = response.system_prompt;
+                                node.model = response.model;
+                                node.reasoning_effort = response.reasoning_effort;
+                                node.skill_scout_model = response.skill_scout_model;
+                                node.skill_scout_reasoning_effort =
+                                    response.skill_scout_reasoning_effort;
+                                node.config_loaded = true;
+                                graph.write().nodes.entry(id.clone()).or_insert(node);
+                                {
+                                    let mut state = launcher_creation.write();
+                                    state.pending = false;
+                                }
+                                if activation.1
+                                    && launcher_snapshot.call(()) == activation
+                                    && preferences.peek().selected_node == selected
+                                    && create_navigation_guard
+                                        .call(ShellIntent::SelectAgent(id.clone()))
+                                {
+                                    direct_create_revision += 1;
+                                    select.call((id, true));
+                                }
+                            }
+                            Err(error) => {
+                                let mut state = launcher_creation.write();
+                                state.pending = false;
+                                state.error = Some(format!("Could not create agent: {error}"));
+                            }
+                        }
+                    });
+                }
+                ShellIntent::CreateAgent => {
+                    // C/+ enters optional pre-create configuration; only chat's creator
+                    // later allocates an id. New chat itself remains frictionless.
+                    on_chat.call(ShellIntent::NewChat);
+                    on_config.call(ShellIntent::CreateAgent);
+                }
+                ShellIntent::ManageAgents | ShellIntent::Files => on_config.call(intent),
+                ShellIntent::AgentAction {
+                    agent_id,
+                    action: AgentAction::Avatar,
+                } => on_management.call(management::ManagementIntent::EditAvatar(agent_id)),
+                ShellIntent::AgentAction {
+                    agent_id,
+                    action: AgentAction::Delete,
+                } => on_management.call(management::ManagementIntent::Terminate(vec![agent_id])),
+                ShellIntent::NewChat
+                | ShellIntent::FilesGoToMessage { .. }
+                | ShellIntent::OpenRequest { .. }
+                | ShellIntent::AgentAction {
+                    action: AgentAction::Ask,
+                    ..
+                } => on_chat.call(intent),
+                ShellIntent::Settings
+                | ShellIntent::CloseLoadout
+                | ShellIntent::AgentAction {
+                    action: AgentAction::Loadout,
+                    ..
+                } => on_config.call(intent),
+                _ => on_nav.call(intent),
             }
-            ShellIntent::ManageAgents | ShellIntent::Files => on_config.call(intent),
-            ShellIntent::AgentAction {
-                agent_id,
-                action: AgentAction::Avatar,
-            } => on_management.call(management::ManagementIntent::EditAvatar(agent_id)),
-            ShellIntent::AgentAction {
-                agent_id,
-                action: AgentAction::Delete,
-            } => on_management.call(management::ManagementIntent::Terminate(vec![agent_id])),
-            ShellIntent::NewChat
-            | ShellIntent::FilesGoToMessage { .. }
-            | ShellIntent::OpenRequest { .. }
-            | ShellIntent::AgentAction {
-                action: AgentAction::Ask,
-                ..
-            } => on_chat.call(intent),
-            ShellIntent::Settings
-            | ShellIntent::CloseLoadout
-            | ShellIntent::AgentAction {
-                action: AgentAction::Loadout,
-                ..
-            } => on_config.call(intent),
-            _ => on_nav.call(intent),
-        }
-    });
+        });
     // A resumed guard action was already admitted after explicit discard. Do not
     // send it through the guard a second time or select behind the user's dialog.
     resume_route.set(use_callback(move |intent: ShellIntent| {
@@ -190,6 +307,11 @@ pub(crate) fn ProductionRoot() -> Element {
     }));
     let request_navigation = config.request_navigation;
     let route = use_callback(move |intent: ShellIntent| {
+        if let ShellIntent::CreateAgentNamed(name) = &intent {
+            if !launcher_create_matches(name, &launcher_snapshot.call(())) {
+                return;
+            }
+        }
         held_work_map_pick.write().take();
         if request_navigation.call(intent.clone()) {
             dispatch.call((intent, true));
@@ -197,6 +319,11 @@ pub(crate) fn ProductionRoot() -> Element {
     });
     file_navigation.set(route);
     let request = use_callback(move |(intent, user_selection): (ShellIntent, bool)| {
+        if let ShellIntent::CreateAgentNamed(name) = &intent {
+            if !launcher_create_matches(name, &launcher_snapshot.call(())) {
+                return false;
+            }
+        }
         let work_map = switch.on_work_map();
         held_work_map_pick.write().take();
         if request_navigation.call(intent.clone()) {
@@ -269,6 +396,7 @@ pub(crate) fn ProductionRoot() -> Element {
                 style: "height:100dvh;min-height:0;width:100%;overflow:hidden;--cv-scale:{font_scale}",
                 "data-hotkey-hints": show_hints.to_string(),
                 ShellFrame {
+            direct_create_revision: *direct_create_revision.read(),
                 id: "production-shell", navigation: nav.navigation, header: nav.header,
                 sidebar: nav.sidebar, canvases: nav.canvases, phase: chat.phase, operation: chat.operation,
                 planet_src: APPROVED_PLANET_MOTION.to_string(),
@@ -305,6 +433,22 @@ mod tests {
     use super::{held_pick, query_requested, resumes_held_pick, ShellIntent};
 
     #[test]
+    fn named_create_requires_the_live_open_matching_query() {
+        assert!(super::launcher_create_matches(
+            "Orchid",
+            &(2, true, " Orchid ".into())
+        ));
+        assert!(!super::launcher_create_matches(
+            "Orchid",
+            &(2, false, "Orchid".into())
+        ));
+        assert!(!super::launcher_create_matches(
+            "Orchid",
+            &(2, true, "Other".into())
+        ));
+        assert!(!super::launcher_create_matches(" ", &(2, true, " ".into())));
+    }
+    #[test]
     fn guarded_work_map_pick_resumes_with_the_glass_and_rail_pick_does_not() {
         let pick = |id: &str| ShellIntent::SelectAgent(id.to_owned());
         assert_eq!(
@@ -336,3 +480,15 @@ mod tests {
 
 #[cfg(test)]
 mod callback_tests;
+
+#[derive(Clone, Default, PartialEq)]
+struct LauncherCreation {
+    owner: String,
+    name: String,
+    pending: bool,
+    error: Option<String>,
+}
+
+fn launcher_create_matches(name: &str, activation: &(u64, bool, String)) -> bool {
+    activation.1 && !name.trim().is_empty() && activation.2.trim() == name.trim()
+}

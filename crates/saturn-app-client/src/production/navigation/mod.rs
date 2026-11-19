@@ -62,13 +62,20 @@ struct Confirmation {
     selection_revision: u64,
 }
 
-pub(super) fn use_navigation(needs_you: Vec<NeedsYouRow>) -> NavigationAdapter {
+pub(super) fn use_navigation(
+    needs_you: Vec<NeedsYouRow>,
+) -> (NavigationAdapter, Callback<(), (u64, bool, String)>) {
     let graph = use_context::<Signal<GraphState>>();
     let ui = use_context::<Signal<UiState>>();
     let connection = use_context::<Signal<ConnectionState>>();
     let current_user = use_context::<Signal<CurrentUserState>>();
     let users = use_context::<Signal<UsersState>>();
     let mut presentation = use_signal(Presentation::default);
+    let mut launcher_epoch = use_signal(|| 0u64);
+    let launcher_snapshot = use_callback(move |()| {
+        let p = presentation.peek();
+        (*launcher_epoch.peek(), p.launcher_open, p.query.clone())
+    });
     let mut requests = use_signal(Requests::default);
     let mut toasts = use_context::<Signal<ToastState>>();
     let mut confirmation = use_signal(|| None::<Confirmation>);
@@ -86,8 +93,10 @@ pub(super) fn use_navigation(needs_you: Vec<NeedsYouRow>) -> NavigationAdapter {
         favorites::observe(&mut next, user.as_deref(), selected.as_deref());
         if old != next {
             if old.session != next.session {
+                launcher_epoch += 1;
                 presentation.set(Presentation::default());
             } else if old.selection_revision != next.selection_revision {
+                launcher_epoch += 1;
                 let mut p = presentation.write();
                 p.menu_open = false;
                 p.agent_menu = None;
@@ -261,13 +270,17 @@ pub(super) fn use_navigation(needs_you: Vec<NeedsYouRow>) -> NavigationAdapter {
                 presentation.write().agents_open = !open;
             }
             ShellIntent::ToggleLauncher => {
+                launcher_epoch += 1;
                 let open = presentation.peek().launcher_open;
                 let mut p = presentation.write();
                 p.launcher_open = !open;
                 p.query.clear();
                 p.menu_open = false;
             }
-            ShellIntent::LauncherQuery(query) => presentation.write().query = query,
+            ShellIntent::LauncherQuery(query) => {
+                launcher_epoch += 1;
+                presentation.write().query = query;
+            }
             ShellIntent::SelectAgent(id) => {
                 // Activation closes even when selection is unchanged. The root
                 // conversation controller remains the sole selection owner.
@@ -412,7 +425,7 @@ pub(super) fn use_navigation(needs_you: Vec<NeedsYouRow>) -> NavigationAdapter {
         })
     });
     let confirmation_value = confirmation();
-    NavigationAdapter {
+    let adapter = NavigationAdapter {
         navigation: NavigationModel {
             agent_menu,
             can_manage_agents: false,
@@ -427,6 +440,9 @@ pub(super) fn use_navigation(needs_you: Vec<NeedsYouRow>) -> NavigationAdapter {
             swarm_open: p.agents_open,
             launcher_open: p.launcher_open,
             launcher_query: p.query,
+            launcher_create: false,
+            launcher_pending: false,
+            launcher_error: None,
             recent_agents: p.recent,
             recent_sent: Vec::new(),
         },
@@ -453,7 +469,8 @@ pub(super) fn use_navigation(needs_you: Vec<NeedsYouRow>) -> NavigationAdapter {
                 }
             }
         },
-    }
+    };
+    (adapter, launcher_snapshot)
 }
 
 #[derive(Clone, PartialEq)]

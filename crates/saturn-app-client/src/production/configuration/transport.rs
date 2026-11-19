@@ -132,6 +132,7 @@ impl Context {
                 intent,
                 ShellIntent::NewChat
                     | ShellIntent::CreateAgent
+                    | ShellIntent::CreateAgentNamed(_)
                     | ShellIntent::SelectAgent(_)
                     | ShellIntent::FilesGoToMessage { .. }
                     | ShellIntent::OpenRequest { .. }
@@ -1099,6 +1100,20 @@ mod navigation_tests {
             assert!(state.peek().loadout, "agent switch keeps the drawer open");
             assert!(context.request_navigation(ShellIntent::NewChat));
             assert!(!state.peek().loadout, "other navigation closes the drawer");
+            dirty.set(true);
+            let named = ShellIntent::CreateAgentNamed("Orchid".into());
+            let before = resumes.peek().len();
+            assert!(!context.request_navigation(named.clone()));
+            assert_eq!(resumes.peek().len(), before);
+            pending.set(true);
+            context.discard_section("personal".into());
+            assert_eq!(resumes.peek().len(), before);
+            pending.set(false);
+            context.discard_section("personal".into());
+            assert_eq!(resumes.peek().last(), Some(&named));
+            context.discard_section("personal".into());
+            assert_eq!(resumes.peek().len(), before + 1);
+
             rsx! {}
         }
         VirtualDom::new(root).rebuild_in_place();

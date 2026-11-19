@@ -8,3 +8,18 @@
 - Conversation and composer share a max700 column. At wide sizes Loadout is a410px aside; at narrow sizes it is a bounded modal drawer with inert background, trapped focus and controlled focus return.
 - Loadout remains mounted when hidden. Closing it preserves caller-owned drafts rather than applying or discarding them.
 - Start art is viewport-anchored. Reduced motion uses the static source and removes motion without removing content.
+
+### Ctrl+E: create on no match (production only)
+
+A nonblank search with no name/ID matches selects **Create “name”** in the
+existing palette. Enter or clicking that row creates one agent using normal
+server defaults and opens its empty chat, focusing the composer. It never sends
+the search text or starts the agent. Blank and matching searches are unchanged;
+classic/gallery launchers do not offer creation. Pending creation prevents
+repeat submission; failure retains the query and offers retry. Existing
+configuration navigation guards run before any create request. Late responses
+cannot navigate over a newer selection or another signed-in user's session.
+
+Compiled controlled-transport regression (not real-runtime evidence): run
+`scripts/serve-ui-production-test.py` against the release production App, then
+`UI_LAUNCHER_CREATE=1 UI_PRODUCTION_URL=http://127.0.0.1:8140/ node scripts/ui-shell-smoke.cjs`.
