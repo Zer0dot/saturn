@@ -1,11 +1,10 @@
-//! Canvases on this host the user may enter, creating one, and waiting for a
-//! new canvas's runtime to answer before navigating there.
+//! List, create and rename canvases, and wait for a new runtime to answer.
 
 use std::future::Future;
 
 use serde::Deserialize;
 
-use super::{get, post, BASE_URL};
+use super::{get, post, put, BASE_URL};
 
 /// One canvas as `GET /canvases` lists it.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -14,12 +13,21 @@ pub struct Canvas {
     pub name: String,
     /// `""` for the default canvas, else `/c/{id}`.
     pub path: String,
+    #[serde(default)]
+    pub can_rename: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CreateCanvasError {
     /// 409 `canvas_limit`: the host is full.
     Limit,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenameCanvasError {
+    InvalidName,
+    Unavailable,
     Failed,
 }
 
@@ -69,6 +77,33 @@ fn create_error(status: u16, code: &str) -> CreateCanvasError {
         CreateCanvasError::Limit
     } else {
         CreateCanvasError::Failed
+    }
+}
+
+pub async fn rename_canvas(name: &str) -> Result<Canvas, RenameCanvasError> {
+    let response = put(&format!("{BASE_URL}/canvas/name"))
+        .json(&serde_json::json!({ "name": name }))
+        .map_err(|_| RenameCanvasError::Failed)?
+        .send()
+        .await
+        .map_err(|_| RenameCanvasError::Failed)?;
+    if response.status() == 200 {
+        return response.json().await.map_err(|_| RenameCanvasError::Failed);
+    }
+    let status = response.status();
+    let code = if status == 400 {
+        response.json::<ApiError>().await.ok().map(|body| body.code)
+    } else {
+        None
+    };
+    Err(rename_error(status, code.as_deref()))
+}
+
+fn rename_error(status: u16, code: Option<&str>) -> RenameCanvasError {
+    match (status, code) {
+        (400, Some("invalid_name")) => RenameCanvasError::InvalidName,
+        (403 | 404, _) => RenameCanvasError::Unavailable,
+        _ => RenameCanvasError::Failed,
     }
 }
 
@@ -173,10 +208,28 @@ mod tests {
     fn listed_canvases_parse_with_extra_fields() {
         let listed: Vec<Canvas> = serde_json::from_str(
             r#"[{"id":"default","name":"Default","path":"","role":"owner","created_at":1},
-                {"id":"r1","name":"Research","path":"/c/r1","role":"member","created_at":2}]"#,
+                {"id":"r1","name":"Research","path":"/c/r1","role":"owner","created_at":2,"can_rename":true}]"#,
         )
         .unwrap();
         assert_eq!(listed[0].path, "");
+        assert!(!listed[0].can_rename);
         assert_eq!(listed[1].name, "Research");
+        assert!(listed[1].can_rename);
+    }
+
+    #[test]
+    fn rename_distinguishes_invalid_names_and_unavailable_authority() {
+        assert_eq!(
+            rename_error(400, Some("invalid_name")),
+            RenameCanvasError::InvalidName
+        );
+        for status in [403, 404] {
+            assert_eq!(rename_error(status, None), RenameCanvasError::Unavailable);
+        }
+        assert_eq!(rename_error(400, None), RenameCanvasError::Failed);
+        assert_eq!(
+            rename_error(500, Some("invalid_name")),
+            RenameCanvasError::Failed
+        );
     }
 }

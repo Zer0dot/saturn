@@ -568,6 +568,34 @@ def place(socket_, node, spot):
     socket_.send({'type': 'position_update', 'node_id': node, 'x': x, 'y': y, 'pinned': True})
 
 
+def rename_canvases(canvases, node, spot, live):
+    """Through the public router, only the display names change, with no restart."""
+    def pids():
+        return {pid for pid, (exe, _) in sup.processes().items()
+                if exe in ('/usr/local/bin/saturn', '/usr/local/bin/saturn-app-server')}
+
+    before = pids()
+    assert len(before) == 2 * len(canvases), before
+    root = canvases[0]
+    entries = {row['id']: row for row in root.json('GET', '/canvases')}
+    # Rename Default and one child; the third canvas is an untouched control.
+    for c, name in zip(canvases[:2], ('Renamed home', 'Renamed team')):
+        assert c.json('PUT', '/canvas/name', {'name': f'  {name}  '}) == {
+            **entries[c.name], 'name': name, 'can_rename': True,
+        }
+        entries[c.name]['name'] = name
+    for c in canvases:
+        assert {row['id']: row for row in c.json('GET', '/canvases')} == {
+            id_: {**entry, 'can_rename': id_ == c.name} for id_, entry in entries.items()
+        }
+        frame_count = len(live[c.name].frames)
+        place(live[c.name], node[c.name], spot[c.name])
+        wait(lambda: any(f.get('type') == 'position_update' and f.get('node_id') == node[c.name]
+                         for f in live[c.name].frames[frame_count:]), f'{c.name} original socket remains live', 30)
+    assert pids() == before, 'rename restarted a runtime or visualizer'
+    print('SATURN_ISOLATION_RENAME=PASS', flush=True)
+
+
 def backup_positions(client, default, a, b, path, viz, node, spot, live):
     """Round-trip a child backup across its runtime and viz restart, not a volume restart."""
     login = client.session()
@@ -646,6 +674,7 @@ def positions(client, default, a, b, me):
             assert rows.get(node[c.name]) == spot[c.name], (c.name, rows)
             assert not {node[o.name] for o in canvases if o is not c} & set(rows), (c.name, rows)
         print('SATURN_ISOLATION_POSITIONS=PASS', flush=True)
+        rename_canvases(tuple(Canvas(client, c.name, EDGE) for c in canvases), node, spot, live)
         backup_positions(client, default, a, b, path, viz, node, spot, live)
     finally:
         for socket_ in live.values():

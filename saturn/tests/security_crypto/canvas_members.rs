@@ -66,9 +66,14 @@ async fn send(
         Some(body) => crate::common::json_req(method, uri, cookie, &body),
         None => crate::common::req(method, uri, cookie),
     };
+    run(app, request).await
+}
+
+async fn run(app: &Router, request: Request<Body>) -> (StatusCode, Value) {
+    let event_stream = request.uri().path().ends_with("/events");
     let response = app.clone().oneshot(request).await.unwrap();
     let status = response.status();
-    if status == StatusCode::OK && uri.ends_with("/events") {
+    if status == StatusCode::OK && event_stream {
         return (status, Value::Null);
     }
     let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
@@ -161,6 +166,254 @@ async fn a_members_only_canvas_refuses_non_members_on_every_route_and_the_event_
     // in; the session they yield is then refused like any other.
     let cy = crate::common::make_test_cookie(team, "cy").await.unwrap();
     assert!(refused(&get(team, "/api/v1/me", &cy).await));
+}
+
+const CANVAS_NAME: &str = "/api/v1/canvas/name";
+const CANVAS_LIST: &str = "/api/v1/canvases";
+
+async fn rename(app: &Router, cookie: &str, name: &str) -> (StatusCode, Value) {
+    send(
+        app,
+        Method::PUT,
+        CANVAS_NAME,
+        cookie,
+        Some(json!({"name": name})),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn only_a_child_owner_with_current_authority_can_rename_and_only_the_name_changes() {
+    let host = host().await;
+    let (team, state) = &host.team;
+    let agent = crate::common::create_test_agent(&state.pool, "Existing agent", None).await;
+    let token = invite(team, &host.ada).await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let pending = invite(team, &host.ada).await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let id = &state.config.paths.canvas_id;
+    let (_, before) = get(team, CANVAS_LIST, &host.ada).await;
+    let before = before.as_array().unwrap();
+    let previous = before.iter().find(|item| item["id"] == *id).unwrap();
+    assert_eq!(previous["can_rename"], true);
+    assert_eq!(previous["path"], format!("/c/{id}"));
+    assert!(before
+        .iter()
+        .filter(|item| item["id"] != *id)
+        .all(|item| item["can_rename"] == false));
+    assert!(refused(&rename(team, &host.bob, "Nonmember").await));
+    assert_eq!(accept(team, &host.bob, &token).await.0, StatusCode::OK);
+    let (_, member_list) = get(team, CANVAS_LIST, &host.bob).await;
+    assert_eq!(member_list[1]["can_rename"], false);
+    let (status, denied) = rename(team, &host.bob, "Member").await;
+    assert_eq!(
+        (status, denied["code"].as_str()),
+        (StatusCode::FORBIDDEN, Some("canvas_rename_forbidden"))
+    );
+    assert_eq!(
+        rename(team, "", "Anonymous").await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let identity = host.ada.split(';').next().unwrap();
+    let (status, denied) = rename(team, identity, "Without authority").await;
+    assert_eq!(
+        (status, denied["code"].as_str()),
+        (StatusCode::FORBIDDEN, Some("human_authority_required"))
+    );
+    let mut request = crate::common::json_req(
+        Method::PUT,
+        CANVAS_NAME,
+        &host.ada,
+        &json!({"name": "Foreign"}),
+    );
+    request
+        .headers_mut()
+        .insert("origin", "https://foreign.test".parse().unwrap());
+    let (status, denied) = run(team, request).await;
+    assert_eq!(
+        (status, denied["code"].as_str()),
+        (StatusCode::FORBIDDEN, Some("management_origin_required"))
+    );
+    for invalid in [" ", &"🪐".repeat(65)] {
+        let (status, denied) = rename(team, &host.ada, invalid).await;
+        assert_eq!(
+            (status, denied["code"].as_str()),
+            (StatusCode::BAD_REQUEST, Some("invalid_name"))
+        );
+    }
+    assert_eq!(get(team, CANVAS_LIST, &host.ada).await.1, json!(before));
+
+    let name = "🪐".repeat(64);
+    let (status, changed) = rename(team, &host.ada, &format!("  {name}  ")).await;
+    let mut expected = previous.clone();
+    expected["name"] = json!(name);
+    assert_eq!((status, changed), (StatusCode::OK, expected.clone()));
+    let mut list = before.clone();
+    *list.iter_mut().find(|item| item["id"] == *id).unwrap() = expected;
+    assert_eq!(get(team, CANVAS_LIST, &host.ada).await.1, json!(list));
+    assert_eq!(
+        get(team, &format!("/api/v1/agents/{}", agent.id), &host.bob)
+            .await
+            .1["id"],
+        agent.id
+    );
+    let cy = crate::common::make_test_cookie(&host.home, "cy")
+        .await
+        .unwrap();
+    assert_eq!(accept(team, &cy, &pending).await.0, StatusCode::OK);
+    assert!(refused(&get(&host.other.0, "/api/v1/me", &cy).await));
+}
+
+#[tokio::test]
+async fn local_operator_renames_default_without_creating_a_role_or_changing_access() {
+    let host = host().await;
+    let (_, list) = get(&host.home, CANVAS_LIST, &host.ada).await;
+    let default = &list[0];
+    assert_eq!(default["id"], "default");
+    assert_eq!(default["can_rename"], true);
+    let identity = host.ada.split(';').next().unwrap();
+    assert_eq!(
+        rename(&host.home, identity, "Impostor").await.0,
+        StatusCode::FORBIDDEN
+    );
+    let mut expected = default.clone();
+    expected["name"] = json!("Our home");
+    assert_eq!(
+        rename(&host.home, &host.ada, " Our home ").await,
+        (StatusCode::OK, expected.clone())
+    );
+    assert_eq!(expected["path"], "");
+    assert!(expected["role"].is_null());
+    let (_, bob_list) = get(&host.home, CANVAS_LIST, &host.bob).await;
+    assert_eq!(bob_list, json!([expected]));
+    assert_eq!(
+        get(&host.home, "/api/v1/me", &host.bob).await.0,
+        StatusCode::OK
+    );
+    assert!(refused(&get(&host.team.0, "/api/v1/me", &host.bob).await));
+
+    let root = host._dir.path();
+    let store = root.join("user.db");
+    let (reopened, _) = crate::common::test_app_on_user_store(
+        crate::common::test_config(),
+        root,
+        &store,
+        "default",
+    )
+    .await;
+    assert_eq!(
+        get(&reopened, CANVAS_LIST, &host.bob).await.1,
+        json!([expected])
+    );
+    let (unknown, _) = crate::common::test_app_on_user_store(
+        crate::common::test_config(),
+        root,
+        &store,
+        "unknown",
+    )
+    .await;
+    assert_eq!(
+        rename(&unknown, &host.ada, "Wrong runtime").await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (standalone, _) = crate::common::test_app().await;
+    let cookie = crate::common::make_test_cookie(&standalone, "operator")
+        .await
+        .unwrap();
+    assert_eq!(
+        rename(&standalone, &cookie, "No registry").await.0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[cfg(feature = "hosted")]
+#[tokio::test]
+async fn hosted_default_requires_its_explicit_tenant_owner_and_verified_edge() {
+    const OWNER: &str = "google:tenant-owner";
+    const PROVISIONED: &str = "github:tenant-owner";
+    const PROOF: &str = "local-hosted-fixture-proof";
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("user.db");
+    // Proof alone or owner alone must not silently opt into a hosted rename.
+    for (owner, proof) in [
+        (None, Some(PROOF)),
+        (Some(OWNER), None),
+        (Some(OWNER), Some(PROOF)),
+    ] {
+        let mut config = crate::common::test_config();
+        config.tenant.owner = owner.map(str::to_owned);
+        config.tenant.edge_proof = proof.map(str::to_owned);
+        let (app, state) =
+            crate::common::test_app_on_user_store(config, dir.path(), &store, "default").await;
+        if saturn::db::get_user(&state.pool, PROVISIONED)
+            .await
+            .unwrap()
+            .is_none()
+        {
+            saturn::db::create_user_with_id(&state.pool, PROVISIONED, "provisioned")
+                .await
+                .unwrap();
+        }
+        let owner_cookie = crate::common::mint_signed_session_cookie(OWNER);
+        let owner_identity = owner_cookie.split(';').next().unwrap();
+        let member = crate::common::mint_signed_session_cookie(PROVISIONED);
+        let with_proof = |method, uri, cookie: &str| {
+            let mut request = if method == Method::PUT {
+                crate::common::json_req(method, uri, cookie, &json!({"name": "Tenant home"}))
+            } else {
+                crate::common::req(method, uri, cookie)
+            };
+            request.headers_mut().insert(
+                "fly-replay-src",
+                format!("instance=local;state={PROOF}").parse().unwrap(),
+            );
+            request
+        };
+        let current_cap = if proof.is_some() {
+            owner_identity
+        } else {
+            owner_cookie.as_str()
+        };
+        let allowed = owner.is_some() && proof.is_some();
+        assert_eq!(
+            run(&app, with_proof(Method::GET, CANVAS_LIST, current_cap))
+                .await
+                .1[0]["can_rename"],
+            allowed
+        );
+        assert_eq!(
+            run(&app, with_proof(Method::GET, CANVAS_LIST, &member))
+                .await
+                .1[0]["can_rename"],
+            false
+        );
+        assert_eq!(
+            run(&app, with_proof(Method::PUT, CANVAS_NAME, &member))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        let (status, body) = run(&app, with_proof(Method::PUT, CANVAS_NAME, current_cap)).await;
+        if allowed {
+            assert_eq!((status, body["path"].as_str()), (StatusCode::OK, Some("")));
+            assert_eq!(body["id"], "default");
+            assert_eq!(body["name"], "Tenant home");
+            let (status, denied) = rename(&app, &owner_cookie, "Without edge").await;
+            assert_eq!(
+                (status, denied["code"].as_str()),
+                (StatusCode::FORBIDDEN, Some("edge_proof_required"))
+            );
+        } else {
+            assert_eq!(
+                (status, body["code"].as_str()),
+                (StatusCode::FORBIDDEN, Some("canvas_rename_forbidden"))
+            );
+        }
+    }
 }
 
 #[tokio::test]

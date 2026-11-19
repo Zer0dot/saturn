@@ -305,6 +305,18 @@ fn launcher_authority(state: &AppState, headers: &HeaderMap) -> Option<Capabilit
     .then_some(capability)
 }
 
+/// Default has no canvas owner. A configured hosted tenant requires its owner
+/// over verified edge transit; otherwise only an explicit launcher grant
+/// authorizes renaming. A delegated child or Tailnet grant is not enough.
+pub(super) fn can_rename_default(state: &AppState, headers: &HeaderMap, _user_id: &str) -> bool {
+    #[cfg(feature = "hosted")]
+    if state.config.tenant.owner.is_some() || state.config.tenant.edge_proof.is_some() {
+        return state.config.tenant.owner.as_deref() == Some(_user_id)
+            && trusted_edge(state, headers);
+    }
+    launcher_authority(state, headers).is_some()
+}
+
 #[cfg(not(feature = "hosted"))]
 #[derive(Deserialize)]
 struct CanvasSessionRequest {

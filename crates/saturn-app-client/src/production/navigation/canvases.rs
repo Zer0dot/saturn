@@ -1,13 +1,15 @@
 //! Canvases beside the wordmark: the current canvas's name opens a menu of
-//! real links to each canvas's home and an action to create another; without
-//! a canvas registry, or off the listed canvases, nothing.
+//! real links to each canvas's home and actions to create or rename canvases.
 
 use crate::models::CurrentUserState;
-use crate::net::api::{self, Canvas, CreateCanvasError};
+use crate::net::api::{self, Canvas, CreateCanvasError, RenameCanvasError};
 use dioxus::prelude::*;
 use saturn_app_client::canvas;
+use wasm_bindgen::JsCast;
 
 const MAX_NAME_CHARS: usize = 64;
+const SWITCH_ID: &str = "production-canvas-switch";
+const RENAME_ERROR_ID: &str = "production-canvas-rename-error";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Link {
@@ -36,12 +38,48 @@ fn current(canvases: &[Canvas]) -> Option<&Canvas> {
     canvases.iter().find(|c| c.path == canvas::prefix())
 }
 
-/// Tab title on a non-default canvas, so tabs of different canvases differ.
+fn rename_target(canvases: &[Canvas]) -> Option<&Canvas> {
+    current(canvases).filter(|canvas| canvas.can_rename)
+}
+
 fn title(canvases: &[Canvas]) -> Option<String> {
-    if canvas::is_default() {
-        return None;
+    current(canvases).map(|canvas| {
+        if canvas::is_default() && canvas.name == "Default" {
+            "Saturn".into()
+        } else {
+            format!("{} · Saturn", canvas.name)
+        }
+    })
+}
+
+#[derive(Clone)]
+struct RenamedCanvas {
+    // A GET started before this save may still finish with the old name.
+    revision: u64,
+    user_id: String,
+    canvas: Canvas,
+}
+
+impl RenamedCanvas {
+    fn apply(&self, canvases: &mut [Canvas], user_id: &str, seen_revision: u64) {
+        if self.user_id != user_id || self.revision <= seen_revision {
+            return;
+        }
+        if let Some(row) = canvases
+            .iter_mut()
+            .find(|row| row.id == self.canvas.id && row.path == self.canvas.path)
+        {
+            row.name.clone_from(&self.canvas.name);
+        }
     }
-    current(canvases).map(|c| format!("{} · Saturn", c.name))
+}
+
+fn rename_error(error: RenameCanvasError) -> &'static str {
+    match error {
+        RenameCanvasError::InvalidName => "Enter a name of 1–64 characters",
+        RenameCanvasError::Unavailable => "You can't rename this canvas",
+        RenameCanvasError::Failed => "Couldn't rename canvas. Try again.",
+    }
 }
 
 fn submitted(draft: &str) -> Option<String> {
@@ -87,6 +125,10 @@ enum Menu {
         draft: String,
         failure: Option<Failure>,
     },
+    Renaming {
+        draft: String,
+        error: Option<RenameCanvasError>,
+    },
     /// Creating, then waiting for the new canvas to answer. Closing the menu
     /// keeps the canvas but drops the navigation (`ticket` no longer matches).
     Pending {
@@ -127,13 +169,15 @@ fn navigate(href: &str) {
 
 pub(super) fn use_canvases(collapsed: bool) -> CanvasSwitcher {
     let user = use_context::<Signal<CurrentUserState>>();
+    let mut renamed = use_signal(|| None::<RenamedCanvas>);
+    let mut saving_name = use_signal(|| false);
     let mut listed = use_resource(move || {
-        let signed_in = user.read().user.is_some();
+        let user_id = user.read().user.as_ref().map(|user| user.id.clone());
+        let revision = renamed.peek().as_ref().map_or(0, |rename| rename.revision);
         async move {
-            if !signed_in {
-                return Vec::new();
-            }
-            api::list_canvases().await.unwrap_or_default()
+            let user_id = user_id?;
+            let canvases = api::list_canvases().await.unwrap_or_default();
+            Some((user_id, revision, canvases))
         }
     });
     let mut menu = use_signal(|| Menu::Closed);
@@ -175,7 +219,73 @@ pub(super) fn use_canvases(collapsed: bool) -> CanvasSwitcher {
         });
     });
 
-    let canvases = listed.read().clone().unwrap_or_default();
+    let rename = use_callback(move |(target, draft): (Canvas, String)| {
+        let Some(name) = submitted(&draft).filter(|name| *name != target.name) else {
+            return;
+        };
+        if *saving_name.peek() {
+            return;
+        }
+        let Some(user_id) = user.peek().user.as_ref().map(|user| user.id.clone()) else {
+            return;
+        };
+        saving_name.set(true);
+        menu.set(Menu::Renaming {
+            draft: draft.clone(),
+            error: None,
+        });
+        spawn(async move {
+            let result = api::rename_canvas(&name).await.and_then(|row| {
+                (row.id == target.id && row.path == target.path)
+                    .then_some(row)
+                    .ok_or(RenameCanvasError::Failed)
+            });
+            saving_name.set(false);
+            if user
+                .peek()
+                .user
+                .as_ref()
+                .is_none_or(|user| user.id != user_id)
+            {
+                return;
+            }
+            let editor_open = matches!(*menu.peek(), Menu::Renaming { .. });
+            match result {
+                Ok(canvas) => {
+                    let revision = renamed
+                        .peek()
+                        .as_ref()
+                        .map_or(1, |rename| rename.revision + 1);
+                    renamed.set(Some(RenamedCanvas {
+                        revision,
+                        user_id,
+                        canvas,
+                    }));
+                    if editor_open {
+                        menu.set(Menu::Open { failure: None });
+                        focus_switch();
+                    }
+                }
+                Err(error) if editor_open => menu.set(Menu::Renaming {
+                    draft,
+                    error: Some(error),
+                }),
+                Err(_) => {}
+            }
+        });
+    });
+
+    let user_id = user.read().user.as_ref().map(|user| user.id.clone());
+    let canvases = match listed.read().as_ref().and_then(Option::as_ref) {
+        Some((owner, revision, canvases)) if user_id.as_ref() == Some(owner) => {
+            let mut canvases = canvases.clone();
+            if let Some(renamed) = renamed.read().as_ref() {
+                renamed.apply(&mut canvases, owner, *revision);
+            }
+            canvases
+        }
+        _ => Vec::new(),
+    };
     let title = title(&canvases);
     let Some(current_name) = current(&canvases).map(|c| c.name.clone()) else {
         return CanvasSwitcher { head: None, title };
@@ -183,7 +293,11 @@ pub(super) fn use_canvases(collapsed: bool) -> CanvasSwitcher {
     let state = menu();
     let open = state != Menu::Closed;
     let failure = state.failure();
+    let target = rename_target(&canvases).cloned();
+    let can_rename = target.is_some();
+    let saving = saving_name();
     let links = links(&canvases, &search);
+    let rename_prefill = current_name.clone();
     let toggle = move |_| {
         let next = if *menu.peek() == Menu::Closed {
             Menu::Open { failure: None }
@@ -193,7 +307,7 @@ pub(super) fn use_canvases(collapsed: bool) -> CanvasSwitcher {
         menu.set(next);
     };
     let head = rsx! {
-        button { class: "ui-shell-canvas-switch ui-shell-label", r#type: "button",
+        button { id: SWITCH_ID, class: "ui-shell-canvas-switch ui-shell-label", r#type: "button",
             tabindex: if collapsed { "-1" } else { "0" },
             aria_haspopup: "true", aria_expanded: open.to_string(),
             title: current_name.clone(), onclick: toggle,
@@ -209,7 +323,11 @@ pub(super) fn use_canvases(collapsed: bool) -> CanvasSwitcher {
                     if event.key() == Key::Escape {
                         event.prevent_default();
                         event.stop_propagation();
+                        let was_renaming = matches!(*menu.peek(), Menu::Renaming { .. });
                         menu.set(Menu::Closed);
+                        if was_renaming {
+                            focus_switch();
+                        }
                     }
                 },
                 for link in links {
@@ -256,6 +374,54 @@ pub(super) fn use_canvases(collapsed: bool) -> CanvasSwitcher {
                             }
                         }
                     },
+                    Menu::Renaming { draft, error } if can_rename => {
+                        let target = target.expect("current canvas can rename");
+                        let save_disabled = saving || submitted(&draft).is_none_or(|name| name == target.name);
+                        let submit_target = target;
+                        rsx! {
+                            form { aria_label: "Rename canvas", aria_busy: saving.to_string(),
+                                onsubmit: move |event: FormEvent| {
+                                    event.prevent_default();
+                                    let draft = match &*menu.peek() {
+                                        Menu::Renaming { draft, .. } => draft.clone(),
+                                        _ => return,
+                                    };
+                                    rename.call((submit_target.clone(), draft));
+                                },
+                                div { class: "ui-shell-canvas-form",
+                                    input { class: "ui-shell-canvas-input", r#type: "text", name: "canvas-name",
+                                        autocomplete: "off", spellcheck: "false", aria_label: "Canvas name",
+                                        value: draft, readonly: saving,
+                                        aria_invalid: if error == Some(RenameCanvasError::InvalidName) { "true" },
+                                        aria_describedby: error.map(|_| RENAME_ERROR_ID),
+                                        onmounted: move |event: MountedEvent| async move {
+                                            let _ = event.set_focus(true).await;
+                                        },
+                                        oninput: move |event: FormEvent| {
+                                            if !*saving_name.peek() {
+                                                menu.set(Menu::Renaming { draft: event.value(), error: None });
+                                            }
+                                        },
+                                    }
+                                }
+                                div { class: "ui-shell-canvas-form",
+                                    button { class: "ui-shell-menu-action", r#type: "button", disabled: saving,
+                                        onclick: move |_| {
+                                            menu.set(Menu::Closed);
+                                            focus_switch();
+                                        },
+                                        "Cancel"
+                                    }
+                                    button { class: "ui-shell-menu-action", r#type: "submit",
+                                        disabled: save_disabled, "Save"
+                                    }
+                                }
+                            }
+                            if let Some(error) = error {
+                                div { id: RENAME_ERROR_ID, class: "ui-shell-menu-error", role: "alert", "{rename_error(error)}" }
+                            }
+                        }
+                    },
                     Menu::Pending { name, .. } => rsx! {
                         div { class: "ui-shell-menu-action ui-shell-canvas-pending", aria_busy: "true",
                             span { class: "ui-shell-menu-icon ui-shell-status-working", aria_hidden: "true",
@@ -265,6 +431,13 @@ pub(super) fn use_canvases(collapsed: bool) -> CanvasSwitcher {
                         }
                     },
                     _ => rsx! {
+                        if can_rename {
+                            button { class: "ui-shell-menu-action", r#type: "button", disabled: saving,
+                                onclick: move |_| menu.set(Menu::Renaming { draft: rename_prefill.clone(), error: None }),
+                                span { class: "ui-shell-menu-icon", aria_hidden: "true", "✎" }
+                                "Rename canvas"
+                            }
+                        }
                         button { class: "ui-shell-menu-action", r#type: "button",
                             onclick: move |_| menu.set(Menu::Naming { draft: String::new(), failure: None }),
                             span { class: "ui-shell-menu-icon", aria_hidden: "true", "+" }
@@ -272,6 +445,11 @@ pub(super) fn use_canvases(collapsed: bool) -> CanvasSwitcher {
                         }
                     },
                 }}
+                div { role: "status",
+                    if saving {
+                        div { class: "ui-shell-menu-action ui-shell-canvas-pending", "Renaming…" }
+                    }
+                }
                 if let Some(failure) = failure {
                     div { class: "ui-shell-menu-error", role: "alert", "{failure.message()}" }
                 }
@@ -284,6 +462,16 @@ pub(super) fn use_canvases(collapsed: bool) -> CanvasSwitcher {
     }
 }
 
+fn focus_switch() {
+    if let Some(pill) = web_sys::window()
+        .and_then(|window| window.document())
+        .and_then(|document| document.get_element_by_id(SWITCH_ID))
+        .and_then(|element| element.dyn_into::<web_sys::HtmlElement>().ok())
+    {
+        let _ = pill.focus();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,9 +480,15 @@ mod tests {
         paths
             .iter()
             .map(|(name, path)| Canvas {
-                id: path.rsplit('/').next().unwrap_or("default").to_owned(),
+                id: if path.is_empty() {
+                    "default"
+                } else {
+                    path.rsplit('/').next().unwrap()
+                }
+                .to_owned(),
                 name: (*name).to_owned(),
                 path: (*path).to_owned(),
+                can_rename: false,
             })
             .collect()
     }
@@ -344,9 +538,11 @@ mod tests {
     }
 
     #[test]
-    fn only_a_non_default_canvas_names_itself_in_the_tab_title() {
-        let canvases = listed(&[("Default", ""), ("Research", "/c/r1")]);
-        assert_eq!(title(&canvases), None);
+    fn a_named_canvas_is_identified_in_the_tab_title() {
+        let mut canvases = listed(&[("Default", ""), ("Research", "/c/r1")]);
+        assert_eq!(title(&canvases).as_deref(), Some("Saturn"));
+        canvases[0].name = "Home base".into();
+        assert_eq!(title(&canvases).as_deref(), Some("Home base · Saturn"));
         canvas::with_prefix("/c/r1", || {
             assert_eq!(title(&canvases).as_deref(), Some("Research · Saturn"));
             assert_eq!(title(&[]), None);
@@ -363,6 +559,44 @@ mod tests {
             Some(64)
         );
         assert_eq!(submitted(&"é".repeat(65)), None);
+    }
+
+    #[test]
+    fn rename_action_requires_the_current_canvas_capability() {
+        let mut canvases = listed(&[("Default", ""), ("Research", "/c/r1")]);
+        canvases[1].can_rename = true;
+        assert_eq!(rename_target(&canvases), None);
+        canvas::with_prefix("/c/r1", || {
+            assert_eq!(rename_target(&canvases), Some(&canvases[1]));
+        });
+        canvas::with_prefix("/c/absent", || assert_eq!(rename_target(&canvases), None));
+    }
+
+    #[test]
+    fn last_save_overlays_only_an_older_matching_users_row() {
+        let mut canvases = listed(&[("Default", ""), ("Research", "/c/r1")]);
+        let change = RenamedCanvas {
+            revision: 1,
+            user_id: "owner".into(),
+            canvas: Canvas {
+                name: "Research Studio".into(),
+                can_rename: true,
+                ..canvases[1].clone()
+            },
+        };
+        let before = canvases.clone();
+        change.apply(&mut canvases, "other", 0);
+        change.apply(&mut canvases, "owner", 1);
+        assert_eq!(canvases, before);
+        change.apply(&mut canvases, "owner", 0);
+        assert_eq!(canvases[0], before[0]);
+        assert_eq!(
+            canvases[1],
+            Canvas {
+                name: "Research Studio".into(),
+                ..before[1].clone()
+            }
+        );
     }
 
     #[test]

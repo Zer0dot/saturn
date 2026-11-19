@@ -140,6 +140,31 @@ pub async fn create_canvas(
     })
 }
 
+/// Update the display name only. Child ownership is checked in the same
+/// statement as the write; Default uses the caller's verified operator policy.
+pub async fn rename_canvas(
+    pool: &SqlitePool,
+    canvas_id: &str,
+    user_id: &str,
+    name: &str,
+    can_rename_default: bool,
+) -> Result<Option<Canvas>, sqlx::Error> {
+    sqlx::query_as(
+        "UPDATE us.canvases SET name = ? WHERE id = ? AND (
+            (id = 'default' AND ?) OR (id != 'default' AND EXISTS (
+                SELECT 1 FROM us.canvas_members m
+                WHERE m.canvas_id = canvases.id AND m.user_id = ? AND m.role = 'owner'
+            ))
+         ) RETURNING id, name, CASE WHEN id = 'default' THEN NULL ELSE 'owner' END AS role, created_at",
+    )
+    .bind(name)
+    .bind(canvas_id)
+    .bind(can_rename_default)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
 /// How long an invite stays usable.
 pub const INVITE_TTL_SECS: i64 = 7 * 24 * 60 * 60;
 

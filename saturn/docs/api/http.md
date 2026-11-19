@@ -1487,6 +1487,31 @@ Serve an uploaded file by filename. The filename is the content-addressed SHA-25
 
 ---
 
+## Canvas names
+
+`GET /canvases` includes `can_rename` on each registry entry. Only the canvas
+serving that request can advertise rename availability. As for other canvas
+management requests, the runtime verifies the caller's current authority.
+
+### PUT /canvas/name
+
+Rename the canvas serving this request. Use `/api/v1/canvas/name` for Default
+and `/c/<id>/api/v1/canvas/name` for a child. The request is `{"name":"New name"}`;
+the trimmed name must be 1–64 characters. A child requires its existing owner
+role. Default requires the configured hosted tenant owner with verified edge
+transit, or the local launcher's operator grant when not in hosted tenant
+mode. Access to Default, a child grant, or trusted Tailnet ingress alone does
+not authorize renaming Default.
+
+Returns the updated registry entry (`id`, `name`, `path`, `role`, `can_rename`,
+`created_at`) on success. This changes only the display name; the ID, links,
+storage, roles and invites remain unchanged, and no processes restart.
+
+**Status:** 200, 400 (`invalid_name`), 401, 403 (existing authority gates or
+`canvas_rename_forbidden`), 404 (`canvases_unavailable` if no registry), 500.
+
+---
+
 ## Canvas backup
 
 Export the entire canvas as a single portable `.tar.gz`, or import one to replace all state. The archive holds a snapshot of the runtime DB plus (when configured) the visualizer's node positions.

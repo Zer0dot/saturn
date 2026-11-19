@@ -2,32 +2,39 @@
 //! creating a new one. Served by every canvas runtime from the shared store.
 
 use super::auth::CurrentUser;
-use super::{db_error, error_response, AppState};
+use super::{db_error, error_response, operator, AppState};
 use crate::db;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, put};
 use axum::Json;
 use serde::Deserialize;
 
 const MAX_CANVAS_NAME_CHARS: usize = 64;
 
 pub fn routes() -> axum::Router<AppState> {
-    axum::Router::new().route("/canvases", get(list_canvases).post(create_canvas))
+    axum::Router::new()
+        .route("/canvases", get(list_canvases).post(create_canvas))
+        .route("/canvas/name", put(rename_canvas))
 }
 
-fn canvas_json(canvas: &db::Canvas) -> serde_json::Value {
+fn canvas_json(canvas: &db::Canvas, can_rename: bool) -> serde_json::Value {
     serde_json::json!({
         "id": canvas.id,
         "name": canvas.name,
         "path": canvas.path(),
         "role": canvas.role,
+        "can_rename": can_rename,
         "created_at": canvas.created_at,
     })
 }
 
-async fn list_canvases(State(state): State<AppState>, CurrentUser(user): CurrentUser) -> Response {
+async fn list_canvases(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    headers: HeaderMap,
+) -> Response {
     // A runtime with no user store has no registry and is its only canvas.
     match db::user_store::is_attached(&state.pool).await {
         Ok(true) => {}
@@ -35,29 +42,38 @@ async fn list_canvases(State(state): State<AppState>, CurrentUser(user): Current
         Err(e) => return db_error(e),
     }
     match db::list_canvases_for(&state.pool, &user.id).await {
-        Ok(canvases) => Json(canvases.iter().map(canvas_json).collect::<Vec<_>>()).into_response(),
+        Ok(canvases) => Json(
+            canvases
+                .iter()
+                .map(|canvas| {
+                    let can_rename = canvas.id == state.config.paths.canvas_id
+                        && if canvas.id == db::DEFAULT_CANVAS_ID {
+                            operator::can_rename_default(&state, &headers, &user.id)
+                        } else {
+                            canvas.role.as_deref() == Some("owner")
+                        };
+                    canvas_json(canvas, can_rename)
+                })
+                .collect::<Vec<_>>(),
+        )
+        .into_response(),
         Err(e) => db_error(e),
     }
 }
 
 #[derive(Deserialize)]
-struct CreateCanvas {
+struct CanvasName {
     name: String,
 }
 
 async fn create_canvas(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
-    Json(body): Json<CreateCanvas>,
+    Json(body): Json<CanvasName>,
 ) -> Response {
-    let name = body.name.trim();
-    if name.is_empty() || name.chars().count() > MAX_CANVAS_NAME_CHARS {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_name",
-            "canvas name must be 1 to 64 characters",
-        );
-    }
+    let Some(name) = validated_name(&body.name) else {
+        return invalid_name();
+    };
     match db::user_store::is_attached(&state.pool).await {
         Ok(true) => {}
         Ok(false) => {
@@ -96,5 +112,54 @@ async fn create_canvas(
             "this host already has the maximum number of canvases",
         ),
         Err(db::CreateCanvasError::Sqlx(e)) => db_error(e),
+    }
+}
+
+fn validated_name(raw: &str) -> Option<&str> {
+    let name = raw.trim();
+    (1..=MAX_CANVAS_NAME_CHARS)
+        .contains(&name.chars().count())
+        .then_some(name)
+}
+
+fn invalid_name() -> Response {
+    error_response(
+        StatusCode::BAD_REQUEST,
+        "invalid_name",
+        "canvas name must be 1 to 64 characters",
+    )
+}
+
+async fn rename_canvas(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    headers: HeaderMap,
+    Json(body): Json<CanvasName>,
+) -> Response {
+    let Some(name) = validated_name(&body.name) else {
+        return invalid_name();
+    };
+    match db::user_store::is_attached(&state.pool).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "canvases_unavailable",
+                "this runtime has no canvas registry",
+            )
+        }
+        Err(error) => return db_error(error),
+    }
+    let id = &state.config.paths.canvas_id;
+    let can_rename_default =
+        id == db::DEFAULT_CANVAS_ID && operator::can_rename_default(&state, &headers, &user.id);
+    match db::rename_canvas(&state.pool, id, &user.id, name, can_rename_default).await {
+        Ok(Some(canvas)) => Json(canvas_json(&canvas, true)).into_response(),
+        Ok(None) => error_response(
+            StatusCode::FORBIDDEN,
+            "canvas_rename_forbidden",
+            "You do not have permission to rename this canvas",
+        ),
+        Err(error) => db_error(error),
     }
 }
