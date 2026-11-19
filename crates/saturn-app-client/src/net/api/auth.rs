@@ -185,29 +185,84 @@ fn forbidden_me_message(body: Option<ApiErrorBody>) -> &'static str {
     }
 }
 
-/// `GET /me` — current user, or `Unauthorized`; used for the bootstrap probe.
-pub async fn fetch_me() -> Result<User, AuthError> {
-    let resp = get(&format!("{BASE_URL}/me"))
+/// Only the ordinary local launcher path can use Default's scoped cookie to
+/// prepare a child. Hosted and Tailnet keep their existing ingress authority.
+pub(super) async fn local_canvas_session(invite: Option<&str>) -> Option<u16> {
+    if cfg!(feature = "hosted") {
+        return None;
+    }
+    let canvas_id = saturn_app_client::canvas::prefix().strip_prefix("/c/")?;
+    let location = web_sys::window()?.location();
+    if location.protocol().ok()?.as_str() != "http:"
+        || !matches!(
+            location.hostname().ok()?.as_str(),
+            "localhost" | "127.0.0.1" | "[::1]"
+        )
+    {
+        return None;
+    }
+    let mut body = serde_json::json!({ "canvas_id": canvas_id });
+    if let Some(invite) = invite {
+        body["invite"] = serde_json::Value::String(invite.to_string());
+    }
+    post("/api/v1/operator/canvas-session")
+        .json(&body)
+        .ok()?
         .send()
         .await
-        .map_err(|e| AuthError::Network(format!("fetch_me request failed: {e}")))?;
-    let status = resp.status();
-    if status == 200 {
-        return resp
-            .json::<User>()
+        .ok()
+        .map(|response| response.status())
+}
+
+pub(super) async fn missing_operator_authority(response: &gloo_net::http::Response) -> bool {
+    response.status() == 403
+        && response
+            .json::<ApiErrorBody>()
             .await
-            .map_err(|e| AuthError::Network(format!("fetch_me parse failed: {e}")));
+            .is_ok_and(|body| authority_required(&body))
+}
+
+fn authority_required(body: &ApiErrorBody) -> bool {
+    body.code == "human_authority_required"
+}
+
+/// `GET /me` — current user, or `Unauthorized`; used for the bootstrap probe.
+pub async fn fetch_me() -> Result<User, AuthError> {
+    let mut allow_handoff = true;
+    loop {
+        let resp = get(&format!("{BASE_URL}/me"))
+            .send()
+            .await
+            .map_err(|e| AuthError::Network(format!("fetch_me request failed: {e}")))?;
+        match resp.status() {
+            200 => {
+                return resp
+                    .json::<User>()
+                    .await
+                    .map_err(|e| AuthError::Network(format!("fetch_me parse failed: {e}")))
+            }
+            401 => return Err(AuthError::Unauthorized),
+            403 => {
+                let body = resp.json::<ApiErrorBody>().await.ok();
+                if allow_handoff && body.as_ref().is_some_and(authority_required) {
+                    match local_canvas_session(None).await {
+                        Some(204) => {
+                            allow_handoff = false;
+                            continue;
+                        }
+                        Some(401) => return Err(AuthError::Unauthorized),
+                        _ => {}
+                    }
+                }
+                return Err(AuthError::Network(forbidden_me_message(body).into()));
+            }
+            status => {
+                return Err(AuthError::Network(format!(
+                    "{FETCH_ME_STATUS_PREFIX}{status}"
+                )))
+            }
+        }
     }
-    if status == 401 {
-        return Err(AuthError::Unauthorized);
-    }
-    if status == 403 {
-        let body = resp.json::<ApiErrorBody>().await.ok();
-        return Err(AuthError::Network(forbidden_me_message(body).into()));
-    }
-    Err(AuthError::Network(format!(
-        "{FETCH_ME_STATUS_PREFIX}{status}"
-    )))
 }
 
 /// `fetch_me` for the bootstrap probe: retries gateway statuses (502/503/504)

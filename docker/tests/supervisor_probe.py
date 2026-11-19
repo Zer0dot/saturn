@@ -9,6 +9,7 @@ WebSocket handshake and names the canvas it was started for.
 import base64
 import hashlib
 import http.client
+from http.cookies import SimpleCookie
 import json
 import os
 import secrets
@@ -131,12 +132,18 @@ class Client:
 
     def __init__(self):
         self.cookies = {}
-        # An operator grant is bound to the origin it was made on; a browser
-        # keeps one per origin, under the same cookie name.
+        # A browser keeps same-named operator grants on separate canvas API
+        # paths. Track origin as well, since this probe also calls separate ports.
         self.grants = {}
 
-    def cookie(self, port):
-        held = dict(self.cookies, **({OPERATOR: self.grants[port]} if port in self.grants else {}))
+    def cookie(self, port, request_path):
+        path = request_path.split('?', 1)[0]
+        applicable = [(scope, value) for (origin, scope), value in self.grants.items()
+                      if origin == port and (path == scope or path.startswith(scope + '/'))]
+        held = dict(self.cookies)
+        if applicable:
+            _, value = max(applicable, key=lambda grant: len(grant[0]))
+            held[OPERATOR] = value
         return '; '.join(f'{name}={value}' for name, value in held.items())
 
     def session(self):
@@ -147,8 +154,8 @@ class Client:
     def call(self, port, method, path, body=None, cookies=True):
         connection = http.client.HTTPConnection('127.0.0.1', port, timeout=30)
         headers = {}
-        if cookies and self.cookie(port):
-            headers['Cookie'] = self.cookie(port)
+        if cookies and (cookie := self.cookie(port, path)):
+            headers['Cookie'] = cookie
         if method != 'GET':
             headers.update({'Content-Type': 'application/json', 'Origin': f'http://127.0.0.1:{port}'})
         try:
@@ -170,7 +177,10 @@ class Client:
         for header in response.headers.get_all('Set-Cookie') or []:
             name, value = header.split(';')[0].split('=', 1)
             if name == OPERATOR:
-                self.grants[port] = value
+                parsed = SimpleCookie(header)[OPERATOR]
+                scope = parsed['path']
+                assert scope.startswith('/') and not scope.endswith('/'), scope
+                self.grants[port, scope] = value
             else:
                 self.cookies[name] = value
         return json.loads(raw) if raw else None
@@ -208,7 +218,7 @@ def first_event(client, canvas):
     api = f'/c/{canvas}/api/v1'
     connection = http.client.HTTPConnection('127.0.0.1', ROUTER, timeout=30)
     connection.request('GET', f'{api}/events', headers={
-        'Cookie': client.cookie(ROUTER)})
+        'Cookie': client.cookie(ROUTER, f'{api}/events')})
     response = connection.getresponse()
     assert response.status == 200 and 'text/event-stream' in response.getheader('Content-Type'), response.status
     lines = []

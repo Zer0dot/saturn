@@ -15,6 +15,8 @@ const COOKIE_NAME: &str = "saturn_operator";
 // headers. It is metadata only after configured edge transit is verified.
 const EXTERNAL_PROTO_HEADER: &str = "x-saturn-external-proto";
 const MAX_AGE: i64 = 30 * 24 * 60 * 60;
+#[cfg(not(feature = "hosted"))]
+const CANVAS_COOKIE: &str = "saturn_canvas_operator";
 
 #[derive(Deserialize)]
 struct ExchangeRequest {
@@ -26,10 +28,38 @@ struct Capability {
     origin: String,
     expires: i64,
     token_hash: String,
+    // Legacy launcher cookies are valid only on the unprefixed Default API.
+    #[serde(default)]
+    path_prefix: String,
 }
 
-pub fn routes() -> Router<AppState> {
-    Router::new().route("/operator/session", post(exchange))
+#[cfg(not(feature = "hosted"))]
+#[derive(Deserialize, Serialize)]
+struct CanvasGrant {
+    authority: Capability,
+    canvas_id: String,
+    user_id: String,
+}
+
+pub fn routes(_state: &AppState) -> Router<AppState> {
+    let routes = Router::new().route("/operator/session", post(exchange));
+    #[cfg(not(feature = "hosted"))]
+    let routes = if _state.config.selfhost.managed_vm
+        && _state.config.paths.canvas_id == crate::db::DEFAULT_CANVAS_ID
+        && _state.config.api.path_prefix.is_empty()
+    {
+        routes.merge(
+            Router::new()
+                .route("/operator/canvas-session", post(canvas_session))
+                .route_layer(axum::middleware::from_fn_with_state(
+                    _state.clone(),
+                    super::auth::require_auth,
+                )),
+        )
+    } else {
+        routes
+    };
+    routes
 }
 
 fn fingerprint(token: &str) -> String {
@@ -128,13 +158,20 @@ fn configured_request_origin(headers: &HeaderMap, external: &str) -> Option<Stri
         return Some(external);
     }
     let local = canonical_origin(&format!("http://{host}"))?;
-    let url = url::Url::parse(&local).ok()?;
-    let loopback = match url.host()? {
-        url::Host::Domain(domain) => domain == "localhost",
-        url::Host::Ipv4(address) => address == std::net::Ipv4Addr::LOCALHOST,
-        url::Host::Ipv6(address) => address == std::net::Ipv6Addr::LOCALHOST,
+    is_loopback_http(&local).then_some(local)
+}
+
+fn is_loopback_http(origin: &str) -> bool {
+    let Ok(url) = url::Url::parse(origin) else {
+        return false;
     };
-    loopback.then_some(local)
+    url.scheme() == "http"
+        && match url.host() {
+            Some(url::Host::Domain("localhost")) => true,
+            Some(url::Host::Ipv4(address)) => address == std::net::Ipv4Addr::LOCALHOST,
+            Some(url::Host::Ipv6(address)) => address == std::net::Ipv6Addr::LOCALHOST,
+            _ => false,
+        }
 }
 
 pub(super) fn request_origin_from_headers(
@@ -204,23 +241,43 @@ async fn exchange(
     let Some(origin) = request_origin(&state, &headers) else {
         return origin_rejected();
     };
-    let secure = origin.starts_with("https://");
+    let now = chrono::Utc::now().timestamp();
     let capability = Capability {
         origin,
-        expires: chrono::Utc::now().timestamp() + MAX_AGE,
+        expires: now + MAX_AGE,
         token_hash: fingerprint(expected),
+        path_prefix: state.config.api.path_prefix.clone(),
     };
-    let cookie = Cookie::build((COOKIE_NAME, serde_json::to_string(&capability).unwrap()))
-        .http_only(true)
-        .secure(secure)
-        .same_site(SameSite::Lax)
-        .path(state.config.api.api_base())
-        .max_age(cookie::time::Duration::seconds(MAX_AGE))
-        .build();
+    let cookie = authority_cookie(
+        COOKIE_NAME,
+        &capability,
+        state.config.api.api_base(),
+        MAX_AGE,
+        capability.origin.starts_with("https://"),
+    );
     (jar.add(cookie), StatusCode::NO_CONTENT).into_response()
 }
 
-fn has_capability(state: &AppState, headers: &HeaderMap) -> bool {
+fn authority_cookie(
+    name: &'static str,
+    value: &impl Serialize,
+    path: String,
+    max_age: i64,
+    secure: bool,
+) -> Cookie<'static> {
+    Cookie::build((
+        name,
+        serde_json::to_string(value).expect("serializable authority"),
+    ))
+    .http_only(true)
+    .secure(secure)
+    .same_site(SameSite::Lax)
+    .path(path)
+    .max_age(cookie::time::Duration::seconds(max_age))
+    .build()
+}
+
+fn valid_authority(state: &AppState, headers: &HeaderMap, capability: &Capability) -> bool {
     let Some(token) = state
         .config
         .selfhost
@@ -228,13 +285,6 @@ fn has_capability(state: &AppState, headers: &HeaderMap) -> bool {
         .as_deref()
         .filter(|t| t.len() >= 32)
     else {
-        return false;
-    };
-    let jar = SignedCookieJar::from_headers(headers, state.session_key.clone());
-    let Some(cookie) = jar.get(COOKIE_NAME) else {
-        return false;
-    };
-    let Ok(capability) = serde_json::from_str::<Capability>(cookie.value()) else {
         return false;
     };
     capability.expires > chrono::Utc::now().timestamp()
@@ -245,6 +295,156 @@ fn has_capability(state: &AppState, headers: &HeaderMap) -> bool {
                 .as_bytes()
                 .ct_eq(fingerprint(token).as_bytes()),
         )
+}
+
+fn launcher_authority(state: &AppState, headers: &HeaderMap) -> Option<Capability> {
+    let jar = SignedCookieJar::from_headers(headers, state.session_key.clone());
+    let capability: Capability = serde_json::from_str(jar.get(COOKIE_NAME)?.value()).ok()?;
+    (capability.path_prefix == state.config.api.path_prefix
+        && valid_authority(state, headers, &capability))
+    .then_some(capability)
+}
+
+#[cfg(not(feature = "hosted"))]
+#[derive(Deserialize)]
+struct CanvasSessionRequest {
+    canvas_id: String,
+    #[serde(default)]
+    invite: Option<String>,
+}
+
+/// Unlike the legacy MemberGate, a delegated grant requires a present registry
+/// row as well as explicit membership, even on the invite-accept route.
+#[cfg(not(feature = "hosted"))]
+async fn registered_member(
+    pool: &crate::db::SqlitePool,
+    canvas_id: &str,
+    user_id: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM us.canvases c JOIN us.canvas_members m \
+         ON m.canvas_id = c.id WHERE c.id = ? AND m.user_id = ?)",
+    )
+    .bind(canvas_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+#[cfg(not(feature = "hosted"))]
+async fn canvas_session(
+    State(state): State<AppState>,
+    super::auth::CurrentUser(user): super::auth::CurrentUser,
+    jar: SignedCookieJar,
+    headers: HeaderMap,
+    Json(body): Json<CanvasSessionRequest>,
+) -> Response {
+    use crate::db;
+
+    if !same_origin(&state, &headers, &Method::POST, false) {
+        return origin_rejected();
+    }
+    let Some(mut authority) = launcher_authority(&state, &headers)
+        .filter(|authority| is_loopback_http(&authority.origin))
+    else {
+        return forbidden();
+    };
+    let canvas = body.canvas_id;
+    if canvas == db::DEFAULT_CANVAS_ID
+        || !(1..=64).contains(&canvas.len())
+        || !canvas
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return error_response(StatusCode::NOT_FOUND, "unknown_canvas", "unknown canvas");
+    }
+    match db::user_store::is_attached(&state.pool).await {
+        Ok(true) => {}
+        Ok(false) => return forbidden(),
+        Err(error) => return super::db_error(error),
+    }
+    match db::canvas_registered(&state.pool, &canvas).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return error_response(StatusCode::NOT_FOUND, "unknown_canvas", "unknown canvas")
+        }
+        Err(error) => return super::db_error(error),
+    }
+    if let Some(invite) = body.invite {
+        let invalid = || {
+            error_response(
+                StatusCode::NOT_FOUND,
+                "invalid_invite",
+                "this invite is not valid",
+            )
+        };
+        if invite.is_empty() || invite.len() > 1024 {
+            return invalid();
+        }
+        // The existing transaction checks the target and inviter, spends the
+        // invite once, and inserts only the normal `member` role.
+        match db::accept_canvas_invite(&state.pool, &canvas, &invite, &user.id).await {
+            Ok(true) => {}
+            Ok(false) => return invalid(),
+            Err(error) => return super::db_error(error),
+        }
+    }
+    match registered_member(&state.pool, &canvas, &user.id).await {
+        Ok(true) => {}
+        Ok(false) => return super::auth::not_canvas_member(),
+        Err(error) => return super::db_error(error),
+    }
+    let max_age = authority.expires - chrono::Utc::now().timestamp();
+    if max_age <= 0 {
+        return forbidden();
+    }
+    authority.path_prefix = format!("/c/{canvas}");
+    let cookie = authority_cookie(
+        CANVAS_COOKIE,
+        &CanvasGrant {
+            canvas_id: canvas.clone(),
+            user_id: user.id,
+            authority,
+        },
+        format!("/c/{canvas}/api/v1"),
+        max_age,
+        false,
+    );
+    (jar.add(cookie), StatusCode::NO_CONTENT).into_response()
+}
+
+#[cfg(not(feature = "hosted"))]
+async fn check_canvas_grant(
+    state: &AppState,
+    headers: &HeaderMap,
+    user: Option<&crate::db::User>,
+) -> Result<bool, sqlx::Error> {
+    let canvas = &state.config.paths.canvas_id;
+    if !state.config.selfhost.managed_vm
+        || canvas == crate::db::DEFAULT_CANVAS_ID
+        || state.config.api.path_prefix != format!("/c/{canvas}")
+    {
+        return Ok(false);
+    }
+    let Some(user) = user else {
+        return Ok(false);
+    };
+    let jar = SignedCookieJar::from_headers(headers, state.session_key.clone());
+    let Some(grant) = jar
+        .get(CANVAS_COOKIE)
+        .and_then(|cookie| serde_json::from_str::<CanvasGrant>(cookie.value()).ok())
+    else {
+        return Ok(false);
+    };
+    if grant.canvas_id != *canvas
+        || grant.user_id != user.id
+        || grant.authority.path_prefix != state.config.api.path_prefix
+        || !is_loopback_http(&grant.authority.origin)
+        || !valid_authority(state, headers, &grant.authority)
+    {
+        return Ok(false);
+    }
+    registered_member(&state.pool, canvas, &user.id).await
 }
 
 fn trusted_edge(state: &AppState, headers: &HeaderMap) -> bool {
@@ -301,13 +501,19 @@ pub async fn require_authority(
         return origin_rejected();
     }
     // Existing identity middleware must validate the human session first.
-    if !has_capability(&state, req.headers())
-        && !trusted_edge(&state, req.headers())
-        && !trusted_tailnet_ingress(&state, req.headers())
+    if launcher_authority(&state, req.headers()).is_some()
+        || trusted_edge(&state, req.headers())
+        || trusted_tailnet_ingress(&state, req.headers())
     {
-        return forbidden();
+        return next.run(req).await;
     }
-    next.run(req).await
+    #[cfg(not(feature = "hosted"))]
+    match check_canvas_grant(&state, req.headers(), req.extensions().get()).await {
+        Ok(true) => return next.run(req).await,
+        Ok(false) => {}
+        Err(error) => return super::db_error(error),
+    }
+    forbidden()
 }
 
 pub async fn require_callback_authority(
@@ -318,7 +524,7 @@ pub async fn require_callback_authority(
     if !same_origin(&state, req.headers(), req.method(), true) {
         return origin_rejected();
     }
-    if !has_capability(&state, req.headers())
+    if launcher_authority(&state, req.headers()).is_none()
         && !trusted_edge(&state, req.headers())
         && !trusted_tailnet_ingress(&state, req.headers())
     {

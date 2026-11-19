@@ -1,0 +1,95 @@
+name: Packaged canvas authority (private KVM)
+
+# workflow_dispatch requires this file on the default branch first.
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: Reviewed composed source SHA (40 lowercase hex characters)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: selfhost-canvas-authority-${{ inputs.candidate_sha }}
+  cancel-in-progress: false
+
+jobs:
+  packaged-authority:
+    if: github.repository == 'Zer0dot/saturn'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - name: Validate literal candidate
+        env:
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+        run: |
+          [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.candidate_sha }}
+          persist-credentials: false
+      - name: Check exact source and harness contracts
+        env:
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          python3 -m unittest discover -s selfhost/package/canvas_authority_vm -p 'test_*.py'
+      - name: Require KVM and enable disposable user namespaces
+        run: |
+          test -c /dev/kvm
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          unshare -Ur true
+          docker info >/dev/null
+      - name: Install host tools without starting a registry service
+        run: |
+          printf 'PLAYWRIGHT_BROWSERS_PATH=%s/canvas-authority-browsers\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends skopeo openssl
+          mkdir -p "$RUNNER_TEMP/canvas-registry-package"
+          cd "$RUNNER_TEMP/canvas-registry-package"
+          apt-get download docker-registry
+          dpkg-deb -x ./*.deb extracted
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install pinned browser tools
+        run: |
+          npm install --prefix "$RUNNER_TEMP/canvas-browser" --no-audit --no-fund playwright@1.64.1
+          "$RUNNER_TEMP/canvas-browser/node_modules/.bin/playwright" install --with-deps chromium
+      - name: Verify exact candidate through private OCI and packaged launcher
+        env:
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          python3 selfhost/package/canvas_authority_vm/run.py \
+            --expected-sha "$CANDIDATE_SHA" --workflow-sha "$WORKFLOW_SHA" \
+            --registry-binary "$RUNNER_TEMP/canvas-registry-package/extracted/usr/bin/docker-registry" \
+            --node-path "$RUNNER_TEMP/canvas-browser/node_modules"
+      - name: Tear down only this attempt's private state
+        if: always()
+        run: python3 selfhost/package/canvas_authority_vm/run.py --cleanup
+      - uses: actions/upload-artifact@v4
+        id: receipt
+        if: always()
+        with:
+          name: canvas-authority-${{ inputs.candidate_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/canvas-authority-receipt.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Record immutable receipt identity
+        if: always() && steps.receipt.outcome == 'success'
+        env:
+          ARTIFACT_ID: ${{ steps.receipt.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.receipt.outputs.artifact-digest }}
+        run: |
+          [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]]
+          [[ "$ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          printf 'Sanitized receipt artifact ID: %s; SHA256: %s\n' "$ARTIFACT_ID" "$ARTIFACT_DIGEST" >> "$GITHUB_STEP_SUMMARY"

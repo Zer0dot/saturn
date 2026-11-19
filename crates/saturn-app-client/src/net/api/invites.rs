@@ -44,7 +44,7 @@ enum Outcome {
 
 fn classify(status: u16) -> Outcome {
     match status {
-        200 => Outcome::Joined,
+        200 | 204 => Outcome::Joined,
         401 => Outcome::SignInFirst,
         404 => Outcome::Rejected(INVALID_INVITE),
         _ => Outcome::Rejected("The invite could not be accepted; open the link again to retry"),
@@ -58,7 +58,15 @@ pub async fn accept_pending_invite() -> Option<Result<(), &'static str>> {
     let status = match post(&format!("{BASE_URL}/canvas/invites/accept"))
         .json(&serde_json::json!({ "token": token }))
     {
-        Ok(request) => request.send().await.map_or(0, |response| response.status()),
+        Ok(request) => match request.send().await {
+            Ok(response) if super::auth::missing_operator_authority(&response).await => {
+                super::auth::local_canvas_session(Some(&token))
+                    .await
+                    .unwrap_or(403)
+            }
+            Ok(response) => response.status(),
+            Err(_) => 0,
+        },
         Err(_) => 0,
     };
     match classify(status) {
@@ -114,6 +122,7 @@ mod tests {
     #[test]
     fn only_sign_in_keeps_the_invite_link_for_a_retry() {
         assert_eq!(classify(200), Outcome::Joined);
+        assert_eq!(classify(204), Outcome::Joined);
         assert_eq!(classify(401), Outcome::SignInFirst);
         assert_eq!(classify(404), Outcome::Rejected(INVALID_INVITE));
         assert!(matches!(classify(500), Outcome::Rejected(_)));

@@ -159,7 +159,8 @@ class Stream:
     def __init__(self, canvas):
         self.lines = []
         self.connection = http.client.HTTPConnection('127.0.0.1', canvas.port, timeout=600)
-        self.connection.request('GET', f'{canvas.api}/events', headers={'Cookie': canvas.client.cookie(canvas.port)})
+        path = f'{canvas.api}/events'
+        self.connection.request('GET', path, headers={'Cookie': canvas.client.cookie(canvas.port, path)})
         response = self.connection.getresponse()
         assert response.status == 200 and 'text/event-stream' in response.getheader('Content-Type', ''), \
             (canvas.name, response.status)
@@ -334,8 +335,9 @@ def upload(canvas, name, data):
     boundary = uuid.uuid4().hex
     body = (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{name}"\r\n'
             'Content-Type: text/plain\r\n\r\n').encode() + data + f'\r\n--{boundary}--\r\n'.encode()
-    response, answer = raw(canvas.port, 'POST', f'{canvas.api}/files', body, {
-        'Cookie': canvas.client.cookie(canvas.port), 'Origin': f'http://127.0.0.1:{canvas.port}',
+    path = f'{canvas.api}/files'
+    response, answer = raw(canvas.port, 'POST', path, body, {
+        'Cookie': canvas.client.cookie(canvas.port, path), 'Origin': f'http://127.0.0.1:{canvas.port}',
         'Content-Type': f'multipart/form-data; boundary={boundary}'})
     assert response.status == 201, (canvas.name, response.status, answer[:300])
     return json.loads(answer)['path']

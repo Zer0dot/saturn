@@ -512,3 +512,426 @@ async fn tailnet_proof_is_scoped_to_managed_open_auth_and_keeps_origin_and_ident
         );
     }
 }
+
+#[cfg(not(feature = "hosted"))]
+mod local_canvas {
+    use super::*;
+    use common::{test_app_on_user_store, test_config, test_session_key};
+    use saturn::config::Config;
+    use saturn::db;
+    use serde_json::{json, Value};
+    use sha2::{Digest, Sha256};
+
+    const HANDOFF: &str = "/api/v1/operator/canvas-session";
+    const ROTATED: &str = "rotated_operator_token_for_canvas_test_0000000000";
+
+    struct Host {
+        dir: tempfile::TempDir,
+        config: Config,
+        root: Router,
+        registry: db::SqlitePool,
+        alice: db::User,
+        bob: db::User,
+        a: db::Canvas,
+        b: db::Canvas,
+        launcher: String,
+    }
+
+    impl Host {
+        async fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = test_config();
+            config.selfhost.managed_vm = true;
+            config.api.external_base_url = Some("https://tailnet.example".into());
+            let (root, state) = test_app_on_user_store(
+                config.clone(),
+                dir.path(),
+                &dir.path().join("user.db"),
+                "default",
+            )
+            .await;
+            let registry = state.pool;
+            let alice = db::create_user(&registry, "alice").await.unwrap();
+            let bob = db::create_user(&registry, "bob").await.unwrap();
+            let a = db::create_canvas(&registry, "First", &alice.id)
+                .await
+                .unwrap();
+            let b = db::create_canvas(&registry, "Second", &alice.id)
+                .await
+                .unwrap();
+            // The launcher establishes the existing authority before login.
+            let root_grant = exchange(&root, "", TEST_OPERATOR_TOKEN).await;
+            assert_eq!(root_grant.status(), StatusCode::NO_CONTENT);
+            let launcher = cookie(&root_grant);
+            Self {
+                dir,
+                config,
+                root,
+                registry,
+                alice,
+                bob,
+                a,
+                b,
+                launcher,
+            }
+        }
+
+        async fn child(&self, canvas: &db::Canvas, rotated: bool) -> Router {
+            let mut cfg = self.config.clone();
+            cfg.api.path_prefix = canvas.path();
+            if rotated {
+                cfg.selfhost.operator_token = Some(ROTATED.into());
+            }
+            test_app_on_user_store(
+                cfg,
+                self.dir.path(),
+                &self.dir.path().join("user.db"),
+                &canvas.id,
+            )
+            .await
+            .0
+        }
+
+        fn with_launcher(&self, user: &db::User) -> String {
+            format!("{}; {}", self::identity(user), self.launcher)
+        }
+
+        async fn handoff(&self, cookies: &str, body: Value) -> Response {
+            self.root
+                .clone()
+                .oneshot(json_req(Method::POST, HANDOFF, cookies, &body))
+                .await
+                .unwrap()
+        }
+    }
+
+    fn identity(user: &db::User) -> String {
+        format!("saturn_user={}", user.id)
+    }
+
+    fn with_grant(user: &db::User, grant: &str) -> String {
+        format!("{}; {grant}", identity(user))
+    }
+
+    async fn me(app: &Router, prefix: &str, cookies: &str) -> Response {
+        app.clone()
+            .oneshot(get_req(&format!("{prefix}/api/v1/me"), cookies))
+            .await
+            .unwrap()
+    }
+
+    async fn expect_no_grant(resp: Response, status: StatusCode, code: &str) {
+        assert_eq!(resp.status(), status);
+        assert!(resp.headers().get("set-cookie").is_none());
+        assert_eq!(body_json(resp).await["code"], code);
+    }
+
+    #[tokio::test]
+    async fn default_authority_delegates_to_only_the_registered_member_and_target_path() {
+        let host = Host::new().await;
+        let a = host.child(&host.a, false).await;
+        let b = host.child(&host.b, false).await;
+        let alice = identity(&host.alice);
+        let root = host.with_launcher(&host.alice);
+        let bob_root = host.with_launcher(&host.bob);
+        let target = json!({"canvas_id":host.a.id});
+        assert_eq!(me(&host.root, "", &root).await.status(), StatusCode::OK);
+        expect_no_grant(
+            me(&a, &host.a.path(), &root).await,
+            StatusCode::FORBIDDEN,
+            "human_authority_required",
+        )
+        .await;
+        expect_no_grant(
+            host.handoff(&alice, target.clone()).await,
+            StatusCode::FORBIDDEN,
+            "human_authority_required",
+        )
+        .await;
+        expect_no_grant(
+            host.handoff(&host.launcher, target.clone()).await,
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+        )
+        .await;
+        expect_no_grant(
+            host.handoff(&bob_root, target.clone()).await,
+            StatusCode::FORBIDDEN,
+            "not_canvas_member",
+        )
+        .await;
+        for missing in ["default", "not-registered", "../escape", "", "other/path"] {
+            expect_no_grant(
+                host.handoff(&root, json!({"canvas_id":missing})).await,
+                StatusCode::NOT_FOUND,
+                "unknown_canvas",
+            )
+            .await;
+        }
+        let raw = host.handoff(&root, target.clone()).await;
+        assert_eq!(raw.status(), StatusCode::NO_CONTENT);
+        let set_cookie = raw.headers()["set-cookie"].to_str().unwrap();
+        assert!(set_cookie.starts_with("saturn_canvas_operator="));
+        assert!(set_cookie.contains(&format!("Path={}/api/v1", host.a.path())));
+        assert!(set_cookie.contains("HttpOnly") && set_cookie.contains("SameSite=Lax"));
+        assert!(!set_cookie.contains(TEST_OPERATOR_TOKEN));
+        let authority = cookie(&raw);
+        let scoped = with_grant(&host.alice, &authority);
+        let resp = me(&a, &host.a.path(), &scoped).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_json(resp).await["id"], host.alice.id);
+        expect_no_grant(
+            me(&host.root, "", &scoped).await,
+            StatusCode::FORBIDDEN,
+            "human_authority_required",
+        )
+        .await;
+        expect_no_grant(
+            me(&b, &host.b.path(), &scoped).await,
+            StatusCode::FORBIDDEN,
+            "human_authority_required",
+        )
+        .await;
+        expect_no_grant(
+            me(&a, &host.a.path(), &authority).await,
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+        )
+        .await;
+        assert_eq!(
+            a.clone()
+                .oneshot(json_req(
+                    Method::POST,
+                    &format!("{}{HANDOFF}", host.a.path()),
+                    &scoped,
+                    &target
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        let foreign = [
+            "https://elsewhere.example",
+            "null",
+            "https://localhost",
+            "http://localhost:9001",
+        ];
+        for origin in foreign {
+            let mut request = json_req(Method::POST, HANDOFF, &root, &target);
+            request
+                .headers_mut()
+                .insert("origin", origin.parse().unwrap());
+            expect_no_grant(
+                host.root.clone().oneshot(request).await.unwrap(),
+                StatusCode::FORBIDDEN,
+                "management_origin_required",
+            )
+            .await;
+        }
+        let mut request = json_req(Method::POST, HANDOFF, &root, &target);
+        request.headers_mut().remove("origin");
+        expect_no_grant(
+            host.root.clone().oneshot(request).await.unwrap(),
+            StatusCode::FORBIDDEN,
+            "management_origin_required",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn delegated_authority_is_checked_against_current_identity_membership_origin_and_credential(
+    ) {
+        let host = Host::new().await;
+        let a = host.child(&host.a, false).await;
+        let path = host.a.path();
+        let raw = host
+            .handoff(
+                &host.with_launcher(&host.alice),
+                json!({"canvas_id":host.a.id}),
+            )
+            .await;
+        assert_eq!(raw.status(), StatusCode::NO_CONTENT);
+        let scoped = cookie(&raw);
+        let alice = with_grant(&host.alice, &scoped);
+        let me_path = format!("{path}/api/v1/me");
+        sqlx::query("INSERT INTO us.canvas_members(canvas_id,user_id,role,added_at) VALUES (?,?,'member',0)")
+            .bind(&host.a.id).bind(&host.bob.id).execute(&host.registry).await.unwrap();
+        // Both are members: a different login must still not use Alice's grant.
+        expect_no_grant(
+            me(&a, &path, &with_grant(&host.bob, &scoped)).await,
+            StatusCode::FORBIDDEN,
+            "human_authority_required",
+        )
+        .await;
+        let mut request = get_req(&me_path, &alice);
+        request
+            .headers_mut()
+            .insert("host", "127.0.0.1".parse().unwrap());
+        request
+            .headers_mut()
+            .insert("origin", "http://127.0.0.1".parse().unwrap());
+        expect_no_grant(
+            a.clone().oneshot(request).await.unwrap(),
+            StatusCode::FORBIDDEN,
+            "human_authority_required",
+        )
+        .await;
+        let rotated = host.child(&host.a, true).await;
+        expect_no_grant(
+            me(&rotated, &path, &alice).await,
+            StatusCode::FORBIDDEN,
+            "human_authority_required",
+        )
+        .await;
+
+        let mut jar = cookie::CookieJar::new();
+        jar.signed_mut(&test_session_key()).add(cookie::Cookie::new("saturn_canvas_operator",json!({
+            "authority":{"origin":"http://localhost","expires":1,"token_hash":hex::encode(Sha256::digest(TEST_OPERATOR_TOKEN)),"path_prefix":path},
+            "canvas_id":host.a.id,"user_id":host.alice.id,
+        }).to_string()));
+        let expired = format!(
+            "saturn_canvas_operator={}",
+            jar.get("saturn_canvas_operator").unwrap().value()
+        );
+        expect_no_grant(
+            me(&a, &path, &with_grant(&host.alice, &expired)).await,
+            StatusCode::FORBIDDEN,
+            "human_authority_required",
+        )
+        .await;
+        let mut jar = cookie::CookieJar::new();
+        jar.signed_mut(&test_session_key()).add(cookie::Cookie::new("saturn_canvas_operator",json!({
+            "authority":{"origin":"http://localhost","expires":chrono::Utc::now().timestamp()+300,"token_hash":hex::encode(Sha256::digest(TEST_OPERATOR_TOKEN)),"path_prefix":path},
+            "canvas_id":host.a.id,
+        }).to_string()));
+        let missing_user = format!(
+            "saturn_canvas_operator={}",
+            jar.get("saturn_canvas_operator").unwrap().value()
+        );
+        expect_no_grant(
+            me(&a, &path, &with_grant(&host.alice, &missing_user)).await,
+            StatusCode::FORBIDDEN,
+            "human_authority_required",
+        )
+        .await;
+
+        // A stale child can still have an orphan membership row. The grant
+        // must not reopen it if the registry itself no longer knows the id.
+        sqlx::query("DELETE FROM us.canvases WHERE id = ?")
+            .bind(&host.a.id)
+            .execute(&host.registry)
+            .await
+            .unwrap();
+        expect_no_grant(
+            me(&a, &path, &alice).await,
+            StatusCode::FORBIDDEN,
+            "human_authority_required",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn default_operator_redeems_an_invite_before_issuing_a_grant_without_changing_tailnet() {
+        let host = Host::new().await;
+        let a = host.child(&host.a, false).await;
+        let invite = db::create_canvas_invite(&host.registry, &host.a.id, &host.alice.id)
+            .await
+            .unwrap();
+        let bob = identity(&host.bob);
+        let bob_root = host.with_launcher(&host.bob);
+        let path = host.a.path();
+        let body = json!({"canvas_id":host.a.id,"invite":invite.token});
+        expect_no_grant(
+            host.handoff(&bob, body.clone()).await,
+            StatusCode::FORBIDDEN,
+            "human_authority_required",
+        )
+        .await;
+        expect_no_grant(
+            host.handoff(
+                &bob_root,
+                json!({"canvas_id":host.b.id,"invite":invite.token}),
+            )
+            .await,
+            StatusCode::NOT_FOUND,
+            "invalid_invite",
+        )
+        .await;
+        assert_eq!(
+            db::canvas_role(&host.registry, &host.a.id, &host.bob.id)
+                .await
+                .unwrap(),
+            None
+        );
+        let granted = host.handoff(&bob_root, body.clone()).await;
+        assert_eq!(granted.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            db::canvas_role(&host.registry, &host.a.id, &host.bob.id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("member")
+        );
+        expect_no_grant(
+            host.handoff(&bob_root, body).await,
+            StatusCode::NOT_FOUND,
+            "invalid_invite",
+        )
+        .await;
+        let granted = with_grant(&host.bob, &cookie(&granted));
+        assert_eq!(me(&a, &path, &granted).await.status(), StatusCode::OK);
+        let proof = hex::encode(Sha256::digest(format!(
+            "saturn-tailnet-ingress\0{TEST_OPERATOR_TOKEN}"
+        )));
+        let tailnet = |mut request: Request<Body>| {
+            request
+                .headers_mut()
+                .insert("host", "tailnet.example".parse().unwrap());
+            request
+                .headers_mut()
+                .insert("origin", "https://tailnet.example".parse().unwrap());
+            request
+                .headers_mut()
+                .insert("x-saturn-tailnet-proof", proof.parse().unwrap());
+            request
+        };
+        let request = tailnet(get_req(&format!("{path}/api/v1/me"), &bob));
+        assert_eq!(
+            a.clone().oneshot(request).await.unwrap().status(),
+            StatusCode::OK
+        );
+        let request = tailnet(json_req(
+            Method::POST,
+            HANDOFF,
+            &bob,
+            &json!({"canvas_id":host.a.id}),
+        ));
+        expect_no_grant(
+            host.root.clone().oneshot(request).await.unwrap(),
+            StatusCode::FORBIDDEN,
+            "human_authority_required",
+        )
+        .await;
+        assert_eq!(
+            db::remove_canvas_member(&host.registry, &host.a.id, &host.bob.id)
+                .await
+                .unwrap(),
+            db::RemoveMember::Removed
+        );
+        expect_no_grant(
+            me(&a, &path, &granted).await,
+            StatusCode::FORBIDDEN,
+            "not_canvas_member",
+        )
+        .await;
+        expect_no_grant(
+            a.oneshot(tailnet(get_req(&format!("{path}/api/v1/me"), &bob)))
+                .await
+                .unwrap(),
+            StatusCode::FORBIDDEN,
+            "not_canvas_member",
+        )
+        .await;
+    }
+}

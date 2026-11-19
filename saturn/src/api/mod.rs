@@ -364,7 +364,7 @@ pub fn router(state: AppState) -> Router {
                 operator::reject_foreign_origin,
             )),
         )
-        .merge(operator::routes())
+        .merge(operator::routes(&state))
         .merge(
             auth_github::public_routes().route_layer(middleware::from_fn_with_state(
                 state.clone(),
