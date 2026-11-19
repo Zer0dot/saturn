@@ -152,6 +152,38 @@ async fn status_reconcile_adopts_single_installation() {
     }
 }
 
+/// An installation adopted for a stored App is managed by whoever set it up.
+#[tokio::test]
+async fn adopted_installation_inherits_the_app_connector() {
+    let mock = MockServer::start().await;
+    mount_app_probe(&mock, "octocat").await;
+    mount_installation_list(
+        &mock,
+        serde_json::json!([{
+            "id": 42,
+            "account": {"login": "acme-org", "type": "Organization"},
+            "repository_selection": "selected"
+        }]),
+    )
+    .await;
+    mount_installation_mocks(&mock, 42).await;
+    let (app, pool) =
+        test_app_with_config(config_with_github(github_config_for_mock(&mock.uri()))).await;
+    let cookie = make_test_cookie(&app, "alice").await.unwrap();
+    let alice = db::get_user_by_name(&pool, "alice").await.unwrap().unwrap();
+    seed_manifest_app(&pool, Some("octocat")).await;
+    sqlx::query("UPDATE github_app SET connected_by_user_id = ?")
+        .bind(&alice.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let body = get_status(&app, &cookie, false).await;
+    assert_eq!(body["connected"], serde_json::Value::Bool(true));
+    let row = db::get_github_installation(&pool).await.unwrap().unwrap();
+    assert_eq!(row.connected_by_user_id.as_deref(), Some(alice.id.as_str()));
+}
+
 #[tokio::test]
 async fn status_reconcile_reports_candidates_on_multiple_installations() {
     let mock = MockServer::start().await;
@@ -408,6 +440,37 @@ async fn installation_select_saves_candidate_and_drops_old_pool() {
         }
         other => panic!("unexpected event: {other:?}"),
     }
+}
+
+/// Picking an installation with none connected clears first; an
+/// unreadable pool record must survive that as `none`, not read as a first
+/// connection that opens the default canvas to every repository.
+#[tokio::test]
+async fn installation_select_from_the_pick_state_keeps_an_unreadable_pool_closed() {
+    let mock = MockServer::start().await;
+    mount_installation_list(
+        &mock,
+        serde_json::json!([
+            {"id": 42, "account": {"login": "acme-org", "type": "Organization"}},
+            {"id": 43, "account": {"login": "octocat", "type": "User"}}
+        ]),
+    )
+    .await;
+    mount_installation_mocks(&mock, 42).await;
+    let (app, pool) =
+        test_app_with_config(config_with_github(github_config_for_mock(&mock.uri()))).await;
+    let cookie = make_test_cookie(&app, "alice").await.unwrap();
+    assert!(db::get_github_installation(&pool).await.unwrap().is_none());
+    db::set_setting(&pool, db::REPO_SCOPE_KEY, "{unreadable")
+        .await
+        .unwrap();
+
+    let resp = post_select(&app, &cookie, 42).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let scope = db::get_repo_scope(&pool, 42, true).await.unwrap();
+    assert_eq!(scope.mode, db::RepoPoolMode::None);
+    assert!(scope.repos.is_empty());
 }
 
 #[tokio::test]

@@ -3,8 +3,8 @@
 //! Builds system prompts, user messages (with attachment resolution),
 //! assistant messages (with tool calls + reasoning), and tool result messages.
 
+use super::github_auth::GithubAccess;
 use crate::db::{Agent, AttachedSkill, Message, MessageSender, MessageType};
-use crate::github_app::GithubAuth;
 use genai::chat::{ChatMessage, ChatRole, ContentPart, MessageContent, ToolCall, ToolResponse};
 use tracing::debug;
 
@@ -315,7 +315,7 @@ pub(super) fn build_system_prompt(
     agent: &Agent,
     workspace_dir: Option<&std::path::Path>,
     shared_dir: Option<&std::path::Path>,
-    github: Option<&GithubAuth>,
+    github: &GithubAccess,
     uploads_dir: &str,
 ) -> String {
     let mut prompt = format!(
@@ -352,9 +352,9 @@ pub(super) fn build_system_prompt(
     prompt
 }
 
-fn github_section(github: Option<&GithubAuth>) -> String {
+fn github_section(github: &GithubAccess) -> String {
     match github {
-        Some(c) => {
+        GithubAccess::Granted(c) => {
             // Disclose auth flavor + effective scope: PATs act as the token
             // owner with no repo scoping; App tokens may be restricted to the
             // canvas pool ∪ agent's extras (expandable via request_github_repo).
@@ -377,11 +377,6 @@ fn github_section(github: Option<&GithubAuth>) -> String {
                     "- Access covers every repository the token can reach.".to_string()
                 }
                 None => "- Access covers every repository the App is installed on.".to_string(),
-                Some(repos) if repos.is_empty() => {
-                    "- You currently have access to no repositories. Use `request_github_repo` \
-                     to ask the user to grant one."
-                        .to_string()
-                }
                 Some(repos) => format!(
                     "- You can act on these repositories only: {}. For any other repo, call \
                      `request_github_repo` to ask the user to grant access — operations on \
@@ -402,7 +397,13 @@ fn github_section(github: Option<&GithubAuth>) -> String {
                 bot = c.bot_login,
             )
         }
-        None => String::from(
+        GithubAccess::NoRepositories { account_login } => format!(
+            "\n\nGITHUB:\n\
+             A GitHub App is installed on @{account_login}, but no repositories are open to you \
+             on this canvas, so `gh` CLI and `git push` to GitHub will fail. Call \
+             `request_github_repo` to ask the user to grant one."
+        ),
+        GithubAccess::Unavailable => String::from(
             "\n\nGITHUB:\n\
              No GitHub App is connected. `gh` CLI and `git push` to GitHub will fail. \
              Ask the human user (via ask_user) to connect GitHub in the visualizer settings \
@@ -1037,6 +1038,7 @@ pub(super) fn build_tool_results_message(responses: Vec<ToolResponse>) -> ChatMe
 mod tests {
     use super::*;
     use crate::db::{Agent, AgentStatus};
+    use crate::github_app::GithubAuth;
     use std::path::Path;
 
     #[test]
@@ -1205,7 +1207,7 @@ mod tests {
 
     #[test]
     fn github_section_unrestricted_says_every_repo() {
-        let s = github_section(Some(&auth_with(None)));
+        let s = github_section(&GithubAccess::Granted(auth_with(None)));
         assert!(s.contains("every repository the App is installed on"));
         assert!(!s.contains("request_github_repo"));
     }
@@ -1220,7 +1222,7 @@ mod tests {
             effective_repos: None,
             pat: true,
         };
-        let s = github_section(Some(&auth));
+        let s = github_section(&GithubAccess::Granted(auth));
         assert!(s.contains("personal access token"));
         assert!(s.contains("every repository the token can reach"));
         assert!(!s.contains("GitHub App installed on"));
@@ -1229,7 +1231,7 @@ mod tests {
 
     #[test]
     fn github_section_restricted_lists_repos_and_request_tool() {
-        let s = github_section(Some(&auth_with(Some(vec![
+        let s = github_section(&GithubAccess::Granted(auth_with(Some(vec![
             "acme/alpha".into(),
             "acme/beta".into(),
         ]))));
@@ -1243,8 +1245,18 @@ mod tests {
 
     #[test]
     fn github_section_disconnected_points_at_settings() {
-        let s = github_section(None);
+        let s = github_section(&GithubAccess::Unavailable);
         assert!(s.contains("No GitHub App is connected"));
+    }
+
+    #[test]
+    fn github_section_without_repositories_points_at_request_tool() {
+        let s = github_section(&GithubAccess::NoRepositories {
+            account_login: "acme".into(),
+        });
+        assert!(s.contains("@acme"));
+        assert!(s.contains("request_github_repo"));
+        assert!(!s.contains("No GitHub App is connected"));
     }
 
     /// Docker-shape uploads dir for prompt tests — fixed length so token-
@@ -1317,16 +1329,28 @@ mod tests {
         };
 
         assert_eq!(
-            build_system_prompt(&target, None, None, None, TEST_UPLOADS_DIR),
-            build_system_prompt(&fork, None, None, None, TEST_UPLOADS_DIR),
+            build_system_prompt(&target, None, None, &GithubAccess::Unavailable, TEST_UPLOADS_DIR),
+            build_system_prompt(&fork, None, None, &GithubAccess::Unavailable, TEST_UPLOADS_DIR),
             "legacy-mode system prompt must be byte-identical for fork and target — prompt cache depends on this"
         );
 
         let ws = Path::new("/workspace/agents/x");
         let sd = Path::new("/workspace/shared");
         assert_eq!(
-            build_system_prompt(&target, Some(ws), Some(sd), None, TEST_UPLOADS_DIR),
-            build_system_prompt(&fork, Some(ws), Some(sd), None, TEST_UPLOADS_DIR),
+            build_system_prompt(
+                &target,
+                Some(ws),
+                Some(sd),
+                &GithubAccess::Unavailable,
+                TEST_UPLOADS_DIR
+            ),
+            build_system_prompt(
+                &fork,
+                Some(ws),
+                Some(sd),
+                &GithubAccess::Unavailable,
+                TEST_UPLOADS_DIR
+            ),
             "workspace-mode system prompt must be byte-identical for fork and target"
         );
     }
@@ -1340,12 +1364,12 @@ mod tests {
         let custom = "/srv/saturn-custom-uploads";
 
         for prompt in [
-            build_system_prompt(&a, None, None, None, custom),
+            build_system_prompt(&a, None, None, &GithubAccess::Unavailable, custom),
             build_system_prompt(
                 &a,
                 Some(Path::new("/workspace/agents/a1")),
                 Some(Path::new("/workspace/shared")),
-                None,
+                &GithubAccess::Unavailable,
                 custom,
             ),
         ] {
@@ -1369,7 +1393,8 @@ mod tests {
     #[test]
     fn prompt_mentions_list_pending_callbacks_in_both_modes() {
         let a = stub_agent();
-        let legacy = build_system_prompt(&a, None, None, None, TEST_UPLOADS_DIR);
+        let legacy =
+            build_system_prompt(&a, None, None, &GithubAccess::Unavailable, TEST_UPLOADS_DIR);
         assert!(
             legacy.contains("list_pending_callbacks"),
             "legacy prompt should mention list_pending_callbacks"
@@ -1377,7 +1402,13 @@ mod tests {
 
         let ws = Path::new("/workspace/agents/a1");
         let sd = Path::new("/workspace/shared");
-        let workspace = build_system_prompt(&a, Some(ws), Some(sd), None, TEST_UPLOADS_DIR);
+        let workspace = build_system_prompt(
+            &a,
+            Some(ws),
+            Some(sd),
+            &GithubAccess::Unavailable,
+            TEST_UPLOADS_DIR,
+        );
         assert!(
             workspace.contains("list_pending_callbacks"),
             "workspace prompt should mention list_pending_callbacks"
@@ -1387,12 +1418,19 @@ mod tests {
     #[test]
     fn prompt_mentions_ship_end_to_end_in_both_modes() {
         let a = stub_agent();
-        let legacy = build_system_prompt(&a, None, None, None, TEST_UPLOADS_DIR);
+        let legacy =
+            build_system_prompt(&a, None, None, &GithubAccess::Unavailable, TEST_UPLOADS_DIR);
         assert!(legacy.contains("Ship end-to-end"));
 
         let ws = Path::new("/workspace/agents/a1");
         let sd = Path::new("/workspace/shared");
-        let workspace = build_system_prompt(&a, Some(ws), Some(sd), None, TEST_UPLOADS_DIR);
+        let workspace = build_system_prompt(
+            &a,
+            Some(ws),
+            Some(sd),
+            &GithubAccess::Unavailable,
+            TEST_UPLOADS_DIR,
+        );
         assert!(workspace.contains("Ship end-to-end"));
     }
 
@@ -1404,12 +1442,12 @@ mod tests {
     fn prompt_states_no_self_terminate_and_cap_recovery() {
         let a = stub_agent();
         for prompt in [
-            build_system_prompt(&a, None, None, None, TEST_UPLOADS_DIR),
+            build_system_prompt(&a, None, None, &GithubAccess::Unavailable, TEST_UPLOADS_DIR),
             build_system_prompt(
                 &a,
                 Some(Path::new("/workspace/agents/a1")),
                 Some(Path::new("/workspace/shared")),
-                None,
+                &GithubAccess::Unavailable,
                 TEST_UPLOADS_DIR,
             ),
         ] {
@@ -1428,12 +1466,12 @@ mod tests {
     fn prompt_routes_queries_to_ask_agent_in_both_modes() {
         let a = stub_agent();
         for prompt in [
-            build_system_prompt(&a, None, None, None, TEST_UPLOADS_DIR),
+            build_system_prompt(&a, None, None, &GithubAccess::Unavailable, TEST_UPLOADS_DIR),
             build_system_prompt(
                 &a,
                 Some(Path::new("/workspace/agents/a1")),
                 Some(Path::new("/workspace/shared")),
-                None,
+                &GithubAccess::Unavailable,
                 TEST_UPLOADS_DIR,
             ),
         ] {
@@ -1465,12 +1503,12 @@ mod tests {
     fn prompt_tells_agents_to_always_use_ask_user_for_questions() {
         let a = stub_agent();
         for prompt in [
-            build_system_prompt(&a, None, None, None, TEST_UPLOADS_DIR),
+            build_system_prompt(&a, None, None, &GithubAccess::Unavailable, TEST_UPLOADS_DIR),
             build_system_prompt(
                 &a,
                 Some(Path::new("/workspace/agents/a1")),
                 Some(Path::new("/workspace/shared")),
-                None,
+                &GithubAccess::Unavailable,
                 TEST_UPLOADS_DIR,
             ),
         ] {
@@ -1501,7 +1539,13 @@ mod tests {
         let a = stub_agent();
         let ws = Path::new("/workspace/agents/a1");
         let sd = Path::new("/workspace/shared");
-        let prompt = build_system_prompt(&a, Some(ws), Some(sd), None, TEST_UPLOADS_DIR);
+        let prompt = build_system_prompt(
+            &a,
+            Some(ws),
+            Some(sd),
+            &GithubAccess::Unavailable,
+            TEST_UPLOADS_DIR,
+        );
 
         assert!(
             prompt.contains("REVIEW:"),
@@ -1552,12 +1596,12 @@ mod tests {
     fn prompt_clarifies_chat_audience_and_no_callback_reply_path() {
         let a = stub_agent();
         for prompt in [
-            build_system_prompt(&a, None, None, None, TEST_UPLOADS_DIR),
+            build_system_prompt(&a, None, None, &GithubAccess::Unavailable, TEST_UPLOADS_DIR),
             build_system_prompt(
                 &a,
                 Some(Path::new("/workspace/agents/a1")),
                 Some(Path::new("/workspace/shared")),
-                None,
+                &GithubAccess::Unavailable,
                 TEST_UPLOADS_DIR,
             ),
         ] {
@@ -1594,7 +1638,8 @@ mod tests {
     #[test]
     fn legacy_prompt_parallelization_block_uses_two_axis_framing() {
         let a = stub_agent();
-        let prompt = build_system_prompt(&a, None, None, None, TEST_UPLOADS_DIR);
+        let prompt =
+            build_system_prompt(&a, None, None, &GithubAccess::Unavailable, TEST_UPLOADS_DIR);
 
         assert!(prompt.contains("PARALLELIZATION:"));
         assert!(
@@ -1615,12 +1660,12 @@ mod tests {
     fn prompt_mentions_create_watcher_in_both_modes() {
         let a = stub_agent();
         for prompt in [
-            build_system_prompt(&a, None, None, None, TEST_UPLOADS_DIR),
+            build_system_prompt(&a, None, None, &GithubAccess::Unavailable, TEST_UPLOADS_DIR),
             build_system_prompt(
                 &a,
                 Some(Path::new("/workspace/agents/a1")),
                 Some(Path::new("/workspace/shared")),
-                None,
+                &GithubAccess::Unavailable,
                 TEST_UPLOADS_DIR,
             ),
         ] {
@@ -1659,12 +1704,12 @@ mod tests {
         // assistant text isn't delivery, (3) close with the operator's line.
         let a = stub_agent();
         for prompt in [
-            build_system_prompt(&a, None, None, None, TEST_UPLOADS_DIR),
+            build_system_prompt(&a, None, None, &GithubAccess::Unavailable, TEST_UPLOADS_DIR),
             build_system_prompt(
                 &a,
                 Some(Path::new("/workspace/agents/a1")),
                 Some(Path::new("/workspace/shared")),
-                None,
+                &GithubAccess::Unavailable,
                 TEST_UPLOADS_DIR,
             ),
         ] {
@@ -1696,12 +1741,12 @@ mod tests {
         // only — without the nudge agents burn turns guessing npm names.
         let a = stub_agent();
         for prompt in [
-            build_system_prompt(&a, None, None, None, TEST_UPLOADS_DIR),
+            build_system_prompt(&a, None, None, &GithubAccess::Unavailable, TEST_UPLOADS_DIR),
             build_system_prompt(
                 &a,
                 Some(Path::new("/workspace/agents/a1")),
                 Some(Path::new("/workspace/shared")),
-                None,
+                &GithubAccess::Unavailable,
                 TEST_UPLOADS_DIR,
             ),
         ] {
@@ -1727,12 +1772,12 @@ mod tests {
         // rationalize asking for a token in chat, the exact leak surface.
         let a = stub_agent();
         for prompt in [
-            build_system_prompt(&a, None, None, None, TEST_UPLOADS_DIR),
+            build_system_prompt(&a, None, None, &GithubAccess::Unavailable, TEST_UPLOADS_DIR),
             build_system_prompt(
                 &a,
                 Some(Path::new("/workspace/agents/a1")),
                 Some(Path::new("/workspace/shared")),
-                None,
+                &GithubAccess::Unavailable,
                 TEST_UPLOADS_DIR,
             ),
         ] {
@@ -1747,12 +1792,12 @@ mod tests {
     fn prompt_warns_create_schedule_message_is_entire_prompt_in_both_modes() {
         let a = stub_agent();
         for prompt in [
-            build_system_prompt(&a, None, None, None, TEST_UPLOADS_DIR),
+            build_system_prompt(&a, None, None, &GithubAccess::Unavailable, TEST_UPLOADS_DIR),
             build_system_prompt(
                 &a,
                 Some(Path::new("/workspace/agents/a1")),
                 Some(Path::new("/workspace/shared")),
-                None,
+                &GithubAccess::Unavailable,
                 TEST_UPLOADS_DIR,
             ),
         ] {
@@ -1768,7 +1813,13 @@ mod tests {
         let a = stub_agent();
         let ws = Path::new("/workspace/agents/a1");
         let sd = Path::new("/workspace/shared");
-        let prompt = build_system_prompt(&a, Some(ws), Some(sd), None, TEST_UPLOADS_DIR);
+        let prompt = build_system_prompt(
+            &a,
+            Some(ws),
+            Some(sd),
+            &GithubAccess::Unavailable,
+            TEST_UPLOADS_DIR,
+        );
 
         assert!(
             prompt.contains("apt-get install"),
@@ -1801,7 +1852,13 @@ mod tests {
         let a = stub_agent();
         let ws = Path::new("/workspace/agents/a1");
         let sd = Path::new("/workspace/shared");
-        let prompt = build_system_prompt(&a, Some(ws), Some(sd), None, TEST_UPLOADS_DIR);
+        let prompt = build_system_prompt(
+            &a,
+            Some(ws),
+            Some(sd),
+            &GithubAccess::Unavailable,
+            TEST_UPLOADS_DIR,
+        );
 
         assert!(
             !prompt.contains("sudo rm"),
@@ -1831,7 +1888,13 @@ mod tests {
         let a = stub_agent();
         let ws = Path::new("/workspace/agents/a1");
         let sd = Path::new("/workspace/shared");
-        let prompt = build_system_prompt(&a, Some(ws), Some(sd), None, TEST_UPLOADS_DIR);
+        let prompt = build_system_prompt(
+            &a,
+            Some(ws),
+            Some(sd),
+            &GithubAccess::Unavailable,
+            TEST_UPLOADS_DIR,
+        );
 
         assert!(
             prompt.contains("`bash` and file-tool relative paths default to this directory"),
@@ -1855,7 +1918,13 @@ mod tests {
         let a = stub_agent();
         let ws = Path::new("/workspace/agents/a1");
         let sd = Path::new("/workspace/shared");
-        let prompt = build_system_prompt(&a, Some(ws), Some(sd), None, TEST_UPLOADS_DIR);
+        let prompt = build_system_prompt(
+            &a,
+            Some(ws),
+            Some(sd),
+            &GithubAccess::Unavailable,
+            TEST_UPLOADS_DIR,
+        );
 
         assert!(
             prompt.contains("`$WS` (this directory) and `$SHARED`"),
@@ -1925,13 +1994,19 @@ mod tests {
             &stub_agent(),
             Some(Path::new("/workspace/agents/a1")),
             Some(Path::new("/workspace/shared")),
-            None,
+            &GithubAccess::Unavailable,
             TEST_UPLOADS_DIR,
         )
     }
 
     fn legacy_prompt() -> String {
-        build_system_prompt(&stub_agent(), None, None, None, TEST_UPLOADS_DIR)
+        build_system_prompt(
+            &stub_agent(),
+            None,
+            None,
+            &GithubAccess::Unavailable,
+            TEST_UPLOADS_DIR,
+        )
     }
 
     fn default_tool_descriptions_tokens() -> usize {

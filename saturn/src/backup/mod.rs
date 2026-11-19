@@ -327,6 +327,10 @@ async fn scrub_plaintext_secrets(
         sqlx::query("DELETE FROM github_agent_repo")
             .execute(&mut *conn)
             .await?;
+        sqlx::query("DELETE FROM settings WHERE key = ?")
+            .bind(crate::db::REPO_SCOPE_KEY)
+            .execute(&mut *conn)
+            .await?;
         // Private-host grants are approvals for one human's own network. On
         // another machine the same address is a different host entirely, and
         // importing must not re-arm them without that human approving.

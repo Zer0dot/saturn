@@ -444,6 +444,18 @@ async fn handle_callback_response(
         };
     }
     // The guard spans hooks, not a SQLite or interrupt mutex.
+    // A repo-grant approval by someone who may not grant is answered with
+    // the refusal instead, decided before anything is written.
+    let refusal = if callback.purpose.as_deref() == Some(crate::tools::request_github_repo::PURPOSE)
+    {
+        match github_grant::refused_approval(state, user, &body.payload).await {
+            Ok(refusal) => refusal,
+            Err(resp) => return resp,
+        }
+    } else {
+        None
+    };
+    let public_answer = refusal.unwrap_or(public_answer);
     let _publication = crate::callback_delivery::UserAnswerGuard::new(agent_id);
     // CAS-claim before side effects: racing POSTs can both pass the Pending
     // check, but only one wins the UPDATE — the loser 409s; no double-enqueue.
@@ -505,7 +517,7 @@ async fn handle_callback_response(
     // Non-credential hook (answer not redacted): records the per-agent GitHub repo grant.
     if callback.purpose.as_deref() == Some(crate::tools::request_github_repo::PURPOSE) {
         if let Err(resp) =
-            github_grant::handle_github_repo_grant(state, agent_id, &callback, &body.payload).await
+            github_grant::handle_github_repo_grant(state, agent_id, &callback, public_answer).await
         {
             return resp;
         }

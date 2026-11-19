@@ -1,5 +1,4 @@
 use crate::db::{self, Agent};
-use crate::github_app::GithubAuth;
 use genai::chat::{ChatMessage, Tool};
 use sha2::Digest;
 use tracing::warn;
@@ -18,7 +17,7 @@ impl ExecutorContext {
         agent: &Agent,
         batch: &[BatchItem],
         history: Vec<ChatMessage>,
-        github: Option<&GithubAuth>,
+        github: &super::github_auth::GithubAccess,
         retry: &mut super::llm_retry::RetryState,
         interrupt_rx: &mut tokio::sync::watch::Receiver<Option<crate::interrupt::InterruptCause>>,
     ) -> Result<(Vec<ChatMessage>, usize, StandingInstructions), ExecutorError> {

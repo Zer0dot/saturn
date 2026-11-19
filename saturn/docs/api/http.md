@@ -201,6 +201,18 @@ clearing it.
 
 The **callback** endpoint is invoked only by GitHub's redirect. The visualizer must never call it directly.
 
+### Who may change the GitHub setup
+
+On every canvas, the default one included, only whoever connected a piece of the GitHub setup may change it; other members get `403 github_not_manager`:
+- `GET /auth/github/app/new`, `GET /auth/github/start` (and the install callback's write), repo pool (`PUT`/`DELETE /auth/github/pool`), `POST /auth/github/installation` and `POST /auth/github/disconnect`: whoever connected the installation, else whoever set up the App — so anyone may set up and install the first one;
+- `POST /auth/github/app/deprovision`: whoever set up the App;
+- approving an agent's `request_github_repo` ask (answering its callback with Approve): whoever connected the installation, else whoever set up the App. Anyone else's Approve is checked before anything is written and recorded as the answer "Not approved: only the person who connected GitHub can approve repo access.", which the agent receives; nothing is granted;
+- `PUT`/`DELETE /auth/github/pat` and `POST /auth/github/mode`: whoever saved the PAT, else whoever connected the installation, else whoever set up the App. A saved PAT is active at once, so the first one needs whoever manages the App setup; with no GitHub setup recorded anyone may save it.
+
+With nobody recorded (or that user deleted), any member may. An installation adopted by reconcile is recorded as connected by whoever set up the App.
+
+The App, its installation and the PAT serve every canvas, so every change to them is made from the default canvas only: off it, even whoever connected them gets `409 github_default_canvas_only` from `app/new`, `start`, `installation`, `disconnect`, `app/deprovision`, `PUT`/`DELETE /auth/github/pat` and `mode`, and those `can` flags are `false` there for everyone. A canvas's repo pool and approving its agents' repository requests are changed on that canvas. The `can` flags in `GET /auth/github/status` and `GET /auth/github/repositories` come from the same decision.
+
 ### GET /auth/github/start
 
 **This is a full-page navigation, not a fetch.** The browser must actually navigate to this URL so GitHub's install page can redirect back to the callback on Saturn's origin with cookies intact.
@@ -222,7 +234,7 @@ fetch('/api/v1/auth/github/start', { credentials: 'include' });
 
 **Response:** `303 See Other` with `Location: https://github.com/apps/<slug>/installations/new?state=...` and `Set-Cookie: saturn_github_oauth_state=...`
 
-**Status:** 303, 401 (`unauthorized`), 503 (`github_not_configured` — server has no GitHub App credentials), 500
+**Status:** 303, 401 (`unauthorized`), 403 (`github_not_manager`), 409 (`github_default_canvas_only` — called on a canvas other than the default; GitHub's callbacks return to the default canvas), 503 (`github_not_configured` — server has no GitHub App credentials), 500
 
 ---
 
@@ -250,6 +262,7 @@ Query params: `installation_id` + `setup_action` + `state` on success, or `error
 | `missing_state` | GitHub didn't include `state` (malformed request) |
 | `invalid_state` | State cookie present but unparseable or mismatching the query param (CSRF signal) |
 | `session_mismatch` | The session completing the flow differs from the one that started it |
+| `github_not_manager` | Someone else now manages the GitHub setup; nothing was written |
 | `session_lost` | No session cookie, or the cookie points to a user row that no longer exists (most commonly: Saturn restarted with a wiped DB while the browser kept its old cookie). The fix is to log out and back in. |
 | `installation_fetch_failed` | `GET /app/installations/{id}` on GitHub returned non-2xx or malformed JSON |
 | `db_error` | Failed to save the installation row |
@@ -309,13 +322,14 @@ The App fields drive a connect-panel state machine — `key_error` → **provisi
 - `account_login`: the org/user account the App is installed on. Present iff `connected: true`.
 - `bot_login`: the `{slug}[bot]` identity agents act as. Present iff `connected: true`.
 - `repository_selection`: `"all"` or `"selected"` — how the user scoped the App at install time. Omitted if GitHub didn't report it.
-- `connected_by`: the Saturn user who completed the install. Absent when that user was deleted, or when reconcile adopted the installation (no acting user).
+- `connected_by`: the Saturn user who completed the install; for an installation reconcile adopted, whoever set up the App. Absent when that user was deleted or nobody is recorded.
 - `auth_mode`: `"app"` | `"pat"` — which credential agents use right now.
 - `pat_configured`: `true` when a PAT is stored (whether or not it's the active mode).
 - `pat_login`: the token owner's login — live from the `GET /user` probe when it succeeded, else as captured at save time. Omitted when no PAT is stored.
 - `pat_invalid`: `true` when the active-PAT probe got a definitive 401 (token expired/revoked). The row is preserved; the fix is replacing the token.
 - `pat_key_error`: `true` when the stored PAT won't decrypt with this instance's credential key.
 - `pat_stale`: `true` when GitHub couldn't be reached for the PAT probe — PAT fields are last-known.
+- `can`: what the caller may change, one flag per action — `install`, `pool_edit`, `select_installation`, `disconnect`, `forget_app`, `pat_save`, `pat_remove`, `pat_mode`, `grant_repo`, plus `install_default`: whether the caller may install from the default canvas (`install` with the default canvas as scope; on the default canvas it equals `install`). See **Who may change the GitHub setup** below.
 - **Never contains** an access token or any credential material
 
 **Live updates:** the visualizer should also subscribe to `github.connected`, `github.disconnected`, `github.app_provisioned`, `github.app_deprovisioned`, `github.pat_updated`, `github.pat_cleared`, and `github.auth_mode_changed` SSE events — another user on the same canvas (or reconcile itself) can change the connection state at any time, and the UI needs to reflect that without a refresh.
@@ -326,7 +340,7 @@ The App fields drive a connect-panel state machine — `key_error` → **provisi
 
 ### POST /auth/github/installation
 
-Connects one of the App's live installations — the submit action for the `candidates` picker. The id must appear in GitHub's authenticated `GET /app/installations` list (a client can't graft a foreign installation). Any previously connected installation's repo pool + per-agent extras are dropped first, so stale repo ids can never poison scoped-token mints. Emits `github.connected`.
+Connects one of the App's live installations — the submit action for the `candidates` picker. The id must appear in GitHub's authenticated `GET /app/installations` list (a client can't graft a foreign installation). Every canvas's repo pool and per-agent grants belong to the installation they were chosen under; once another is connected, each canvas starts over (see `GET /auth/github/repositories`), so stale repo ids can never poison scoped-token mints. Emits `github.connected`.
 
 **Request body:**
 ```json
@@ -338,7 +352,7 @@ Connects one of the App's live installations — the submit action for the `cand
 { "ok": true, "account_login": "acme-org" }
 ```
 
-**Status:** 200, 400 (bad body), 401 (`unauthorized`), 404 (`installation_not_found`), 502 (`github_unreachable` / `installation_fetch_failed`), 503 (`github_not_configured` / `github_key_error`)
+**Status:** 200, 400 (bad body), 401 (`unauthorized`), 403 (`github_not_manager`), 409 (`github_default_canvas_only`), 404 (`installation_not_found`), 502 (`github_unreachable` / `installation_fetch_failed`), 503 (`github_not_configured` / `github_key_error`)
 
 ---
 
@@ -347,7 +361,7 @@ Connects one of the App's live installations — the submit action for the `cand
 **Uninstalls the App from its account on GitHub** (JWT-authed `DELETE /app/installations/{id}`; a 404 from GitHub counts as already-uninstalled), then clears local state — Saturn and GitHub never silently diverge. If GitHub can't be reached, nothing changes locally and the call fails with 502. A dead App (`app_unreachable`) can't uninstall this way; its exit is `POST /auth/github/app/deprovision` (local-only by design).
 
 **Effect:**
-- Removes the installation on GitHub, then deletes the `github_installation` row (+ repo pool and per-agent extras).
+- Removes the installation on GitHub, then deletes the `github_installation` row (+ this canvas's repo pool and per-agent grants; other canvases drop theirs on their next read).
 - Emits `github.disconnected` SSE event to all canvas subscribers.
 - Any agent bash turn that starts *after* this call will not have `GH_TOKEN` injected. In-flight turns that already captured a token will complete with it — Saturn does not interrupt running commands.
 
@@ -356,20 +370,38 @@ Connects one of the App's live installations — the submit action for the `cand
 { "ok": true }
 ```
 
-**Status:** 200, 401 (`unauthorized`), 409 (`github_not_connected` — nothing to uninstall), 502 (`github_unreachable` — GitHub refused/unreachable, state kept), 503 (`github_not_configured` / `github_key_error`), 500
+**Status:** 200, 401 (`unauthorized`), 403 (`github_not_manager`), 409 (`github_not_connected` — nothing to uninstall; `github_default_canvas_only`), 502 (`github_unreachable` — GitHub refused/unreachable, state kept), 503 (`github_not_configured` / `github_key_error`), 500
 
 ---
 
 ### GET /auth/github/repositories
 
-Lists the repositories the App is installed on (the "universe"), each flagged with whether it's in the active **canvas pool** — the curated subset agents' tokens are scoped to. Issues a live GitHub call, so only available when connected.
+Lists the repositories the App is installed on (the "universe"), each flagged with whether this **canvas's pool** covers it. Agents' App tokens are scoped to the pool plus the repositories granted to each agent (`request_github_repo`). Issues a live GitHub call, so only available when connected; repositories no longer installed are dropped from the pool and grants.
 
-The pool has two states: **no restriction** (empty pool → every installed repo is in scope; `selection_active: false`, all items `in_pool: true`) and **restricted** (`selection_active: true`, only pool members `in_pool: true`).
+Each canvas has its own pool, in one of three modes:
+- `all` — every installed repository, including ones installed later (`selection_active: false`, all items `in_pool: true`).
+- `selected` — the chosen repositories only.
+- `none` — no repository beyond each agent's grants.
+
+With nothing recorded, the default canvas starts at `all` and every other canvas at `none`. When another installation is connected, or GitHub is disconnected and connected again, every other canvas goes to `none`, and the default canvas keeps `all` if it had it and is otherwise `none`. A `selected` pool never becomes `all`: left with no repositories (each one uninstalled, or the pool recorded under a replaced installation) it becomes `none`. An unreadable pool record, or repositories with no recorded mode, count as a selection too: disconnecting with either, connected or not, reconnects as `none`.
 
 **Response (200):**
 ```json
 {
+  "mode": "selected",
   "selection_active": true,
+  "can": {
+    "install": true,
+    "pool_edit": true,
+    "select_installation": true,
+    "disconnect": true,
+    "forget_app": true,
+    "pat_save": true,
+    "pat_remove": true,
+    "pat_mode": true,
+    "grant_repo": true,
+    "install_default": true
+  },
   "repositories": [
     { "id": 11, "full_name": "acme/alpha", "in_pool": true },
     { "id": 22, "full_name": "acme/beta",  "in_pool": false }
@@ -377,13 +409,13 @@ The pool has two states: **no restriction** (empty pool → every installed repo
 }
 ```
 
-**Status:** 200, 401 (`unauthorized`), 409 (`github_not_connected` — no installation), 502 (`github_unreachable` — GitHub list call failed)
+**Status:** 200, 401 (`unauthorized`), 409 (`github_not_connected` — no installation; `github_installation_changed` — another installation was connected meanwhile, nothing written), 502 (`github_unreachable` — GitHub list call failed)
 
 ---
 
 ### PUT /auth/github/pool
 
-Sets the canvas repo pool. Agents' next turn mints a token scoped to exactly these repositories (by stable repo id). Selecting **every** installed repo, or sending an empty list, is normalized to the unrestricted "all installed" default.
+Sets this canvas's repo pool. Agents' next turn mints a token scoped to these repositories (by stable repo id) plus the agent's grants. An empty list sets mode `all`; any other list sets `selected`, even one naming every installed repository (repositories installed later are not added).
 
 **Request body:**
 ```json
@@ -394,10 +426,23 @@ Every id must belong to the App installation; an unknown id is rejected (`repo_n
 
 **Response (200):**
 ```json
-{ "ok": true, "selection_active": true }
+{ "ok": true, "mode": "selected", "selection_active": true }
 ```
 
-**Status:** 200, 400 (`repo_not_installed`), 401 (`unauthorized`), 409 (`github_not_connected`), 502 (`github_unreachable`)
+**Status:** 200, 400 (`repo_not_installed`), 401 (`unauthorized`), 403 (`github_not_manager`), 409 (`github_not_connected` / `github_installation_changed`), 502 (`github_unreachable`)
+
+---
+
+### DELETE /auth/github/pool
+
+Sets this canvas's repo pool to mode `none`: agents keep only the repositories granted to them.
+
+**Response (200):**
+```json
+{ "ok": true, "mode": "none", "selection_active": true }
+```
+
+**Status:** 200, 401 (`unauthorized`), 403 (`github_not_manager`), 409 (`github_not_connected` / `github_installation_changed`), 500
 
 ---
 
@@ -417,7 +462,7 @@ The token is never logged, never echoed back, and scrubbed from canvas backups. 
 { "ok": true, "login": "octocat" }
 ```
 
-**Status:** 200, 400 (bad body), 401 (`unauthorized`), 422 (`pat_empty` / `pat_invalid` — GitHub rejected it), 502 (`github_unreachable` — validation impossible, nothing saved), 500
+**Status:** 200, 400 (bad body), 401 (`unauthorized`), 403 (`github_not_manager`), 409 (`github_default_canvas_only`), 422 (`pat_empty` / `pat_invalid` — GitHub rejected it), 502 (`github_unreachable` — validation impossible, nothing saved), 500
 
 ---
 
@@ -430,7 +475,7 @@ Forgets the stored PAT (local-only — revoke the token on GitHub yourself). The
 { "ok": true }
 ```
 
-**Status:** 200, 401 (`unauthorized`), 409 (`no_pat` — nothing stored), 500
+**Status:** 200, 401 (`unauthorized`), 403 (`github_not_manager`), 409 (`no_pat` — nothing stored; `github_default_canvas_only`), 500
 
 ---
 
@@ -448,7 +493,7 @@ Picks which credential agents use. `"pat"` requires a stored token (409 otherwis
 { "ok": true, "auth_mode": "pat" }
 ```
 
-**Status:** 200, 400 (bad body), 401 (`unauthorized`), 409 (`no_pat`), 422 (`invalid_mode`), 500
+**Status:** 200, 400 (bad body), 401 (`unauthorized`), 403 (`github_not_manager`), 409 (`no_pat` / `github_default_canvas_only`), 422 (`invalid_mode`), 500
 
 ---
 
@@ -467,7 +512,7 @@ The manifest's `setup_url`/`callback_urls`/`redirect_url` are built from the **r
 <a href="/api/v1/auth/github/app/new?owner=acme-org">Set up GitHub (org)</a>
 ```
 
-**Status:** 200 (the form), 400 (`bad_owner`), 401 (`unauthorized`), 409 (`github_already_provisioned` / `github_key_error`), 503 (`github_not_configured` — no derivable origin and no configured URLs; effectively never)
+**Status:** 200 (the form), 400 (`bad_owner`), 401 (`unauthorized`), 403 (`github_not_manager`), 409 (`github_already_provisioned` / `github_key_error` / `github_default_canvas_only` — the App is set up from the default canvas only), 503 (`github_not_configured` — no derivable origin and no configured URLs; effectively never)
 
 ---
 
@@ -492,7 +537,7 @@ Rejects a config/env App (`409 no_manifest_app`) — those are operator-managed 
 { "ok": true }
 ```
 
-**Status:** 200, 401 (`unauthorized`), 409 (`no_manifest_app`), 500
+**Status:** 200, 401 (`unauthorized`), 403 (`github_not_manager`), 409 (`no_manifest_app` / `github_default_canvas_only`), 500
 
 ---
 

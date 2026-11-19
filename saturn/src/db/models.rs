@@ -183,6 +183,26 @@ pub struct GithubRepo {
     pub full_name: String,
 }
 
+/// Which repositories a canvas's App installation tokens cover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RepoPoolMode {
+    /// Every repository the installation covers.
+    All,
+    /// The pool's repositories.
+    Selected,
+    /// None; each agent keeps only the repositories granted to it.
+    None,
+}
+
+/// A canvas's repo pool under the current installation; `repos` is empty
+/// unless the mode is `Selected`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RepoScope {
+    pub mode: RepoPoolMode,
+    pub repos: Vec<GithubRepo>,
+}
+
 /// Conversation role of a message; orthogonal to [`Urgency`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

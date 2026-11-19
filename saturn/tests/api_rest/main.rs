@@ -16,6 +16,7 @@ mod events;
 mod github_auth;
 mod github_pat;
 mod github_reconcile;
+mod github_repo_pool;
 mod inbox_clear;
 mod list_pending_callbacks;
 mod models_discovery;

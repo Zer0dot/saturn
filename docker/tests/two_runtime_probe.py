@@ -317,7 +317,9 @@ def shared():
     """Two canvases on one user store: one login, one set of secrets, one skills catalog."""
     common = {'SATURN_PATHS__USER_STORE': str(STORE), 'SATURN_SKILLS__DIR': str(CATALOG),
               'SATURN_SESSION__SECRET': secrets.token_hex(32), 'SATURN_CREDENTIALS__KEY': secrets.token_hex(32)}
-    c, d = (Runtime(name, port, SATURN_PATHS__CANVAS_ID=name, **common) for name, port in (('c', 3903), ('d', 3904)))
+    # GitHub's shared setup is changed from the default canvas only, so c is it.
+    c, d = (Runtime(name, port, SATURN_PATHS__CANVAS_ID=canvas, **common)
+            for name, canvas, port in (('c', 'default', 3903), ('d', 'd', 3904)))
     outside = tree(VOLUME, c.root, d.root, STORE.parent, CATALOG)
     c.start()
     d.start()
@@ -327,6 +329,11 @@ def shared():
     assert d.json('GET', '/provider-keys')['groq'] is True, 'a provider key set on c is not visible on d'
     github = d.json('GET', '/auth/github/status')
     assert github['pat_configured'] and github.get('pat_login') == GITHUB_LOGIN and not github['pat_key_error'], github
+    # d uses the token but can't replace it.
+    stored = rows(STORE, 'github_pat')
+    response, raw = d.call('PUT', f'{d.api}/auth/github/pat', {'token': 'ghp_from_d'})
+    assert response.status == 409 and json.loads(raw)['code'] == 'github_default_canvas_only', (response.status, raw[:300])
+    assert rows(STORE, 'github_pat') == stored, 'a PAT save refused on d changed the stored token'
     assert 'catalog-skill' in {s['name'] for s in d.json('GET', '/skills')}
 
     # The login made on c is the same user on d. Each runtime still wants its own

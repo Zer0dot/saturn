@@ -7,6 +7,8 @@ drives their real runtimes through `/c/{id}`. Phases, each ending in a marker:
 
   DEFAULTS  a new canvas starts from defaults, not its creator's settings, and
             gets no GitHub App token (the default canvas, as control, does)
+            until its own repo pool covers a repository; connecting another
+            installation empties that pool again
   CHANNELS  agents, messages, events, integrations and credentials, memory,
             uploads, workspace, webhooks, schedules and watchers stay in their
             canvas, through the API and on disk
@@ -53,19 +55,30 @@ VOLUME, CANVASES, TOKEN = Path('/data'), sup.CANVASES, sup.TOKEN
 SITE = Path('/app/static/web/public')
 APP_TOKEN = f'ghs_{secrets.token_hex(16)}'
 MINTED = []
+REPO = {'id': 4250, 'full_name': 'probe-org/probe-repo'}
+# A second installed repository, so a pool of REPO alone is a selection, not the whole installation.
+OTHER_REPO = {'id': 4251, 'full_name': 'probe-org/probe-other'}
 
 
 class Upstream(two.Model):
-    """The stand-in model, plus GitHub's installation-token endpoint."""
+    """The stand-in model, plus GitHub's installation-token and installed-repositories endpoints."""
+
+    def do_GET(self):
+        if not self.path.startswith('/installation/repositories'):
+            return super().do_GET()
+        self.send(200, {'total_count': 2, 'repositories': [REPO, OTHER_REPO]})
 
     def do_POST(self):
         if not self.path.startswith('/app/installations/'):
             return super().do_POST()
-        self.rfile.read(int(self.headers.get('Content-Length') or 0))
-        MINTED.append(self.path)
-        payload = json.dumps({'token': APP_TOKEN, 'expires_at': '2099-01-01T00:00:00Z',
-                              'permissions': {'contents': 'write'}, 'repository_selection': 'all'}).encode()
-        self.send_response(201)
+        body = self.rfile.read(int(self.headers.get('Content-Length') or 0))
+        MINTED.append((self.path, (json.loads(body) if body else {}).get('repository_ids')))
+        self.send(201, {'token': APP_TOKEN, 'expires_at': '2099-01-01T00:00:00Z',
+                        'permissions': {'contents': 'write'}, 'repository_selection': 'all'})
+
+    def send(self, status, body):
+        payload = json.dumps(body).encode()
+        self.send_response(status)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(payload)))
         self.end_headers()
@@ -353,6 +366,28 @@ def defaults(client, default, a, fresh, fresh_keys, me):
                            'test -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}"; echo NO_GH=$?', 'NO_GH=')
         assert 'NO_GH=0' in seen, f'canvas {canvas.name} agent got a GitHub token'
     assert len(MINTED) == minted, 'a token was minted for a non-default canvas'
+    assert a.json('GET', '/auth/github/repositories')['mode'] == 'none'
+
+    # A canvas's own pool opens its repositories to its agents, and no other canvas's.
+    assert a.json('PUT', '/auth/github/pool', {'repo_ids': [REPO['id']]})['mode'] == 'selected'
+    seen = a.bash(a.agent('github-pool'), f'test "$GH_TOKEN" = {APP_TOKEN}; echo HAS_GH=$?', 'HAS_GH=')
+    assert 'HAS_GH=0' in seen, 'an agent on a canvas with a repo pool got no App token'
+    assert ('/app/installations/4242/access_tokens', [REPO['id']]) in MINTED, MINTED[minted:]
+    seen = b.bash(b.agent('github-pool'), 'test -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}"; echo NO_GH=$?', 'NO_GH=')
+    assert 'NO_GH=0' in seen, "another canvas's repo pool reached canvas b"
+    assert b.count('github_repo_pool') == 0 and a.count('github_repo_pool') == 1
+
+    # Connecting another installation resets every canvas's pool.
+    with closing(sqlite3.connect(store)) as db:
+        db.execute('UPDATE github_installation SET installation_id = 4244 WHERE id = 1')
+        db.commit()
+    seen = a.bash(a.agent('github-switched'), 'test -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}"; echo NO_GH=$?', 'NO_GH=')
+    assert 'NO_GH=0' in seen, 'a repo pool outlived its installation'
+    assert a.count('github_repo_pool') == 0
+
+    # The App is set up and connected from the default canvas only.
+    for path in ('/auth/github/app/new', '/auth/github/start'):
+        assert a.status('GET', path) == 409, path
     print('SATURN_ISOLATION_DEFAULTS=PASS', flush=True)
     return b
 

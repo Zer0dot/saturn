@@ -98,17 +98,51 @@ pub async fn save_github_installation(
     })
 }
 
-/// Clears the GitHub App installation, repo pool, and per-agent extras.
-/// Idempotent, local-only — does not uninstall the App on GitHub.
+/// Clears the GitHub App installation, and this canvas's repo pool and
+/// per-agent extras. The canvas's recorded mode survives, narrowed: `All`
+/// stays `All`, anything else (a selection whose repositories are gone, an
+/// unreadable record, rows never recorded) becomes `None`, so reconnecting
+/// never widens it. With no installation to record it under, the narrowed
+/// `None` is kept under [`NO_INSTALLATION`], which every connection reads
+/// as replaced. Only a canvas that recorded nothing starts over. Other
+/// canvases drop theirs when they next read them under a different
+/// installation. Idempotent, local-only — does not uninstall the App on
+/// GitHub.
 pub async fn clear_github_installation(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let installation: Option<i64> =
+        sqlx::query_scalar("SELECT installation_id FROM github_installation WHERE id = 1")
+            .fetch_optional(&mut *tx)
+            .await?;
+    let raw = read_stamp_in(&mut tx).await?;
+    let had_rows = !pool_rows_in(&mut tx).await?.is_empty();
     sqlx::query("DELETE FROM github_installation WHERE id = 1")
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
-    clear_repo_pool(pool).await?;
-    sqlx::query("DELETE FROM github_agent_repo")
-        .execute(pool)
-        .await?;
-    Ok(())
+    clear_scope_in(&mut tx).await?;
+    let known = installation.unwrap_or(NO_INSTALLATION);
+    let kept = match raw.map(|raw| serde_json::from_str::<ScopeStamp>(&raw)) {
+        Some(Ok(stamp)) => Some((
+            stamp.installation_id,
+            match stamp.mode {
+                RepoPoolMode::All => RepoPoolMode::All,
+                RepoPoolMode::Selected | RepoPoolMode::None => RepoPoolMode::None,
+            },
+        )),
+        Some(Err(_)) => Some((known, RepoPoolMode::None)),
+        None if had_rows => Some((known, RepoPoolMode::None)),
+        None => None,
+    };
+    match kept {
+        Some((installation_id, mode)) => write_stamp_in(&mut tx, installation_id, mode).await?,
+        None => {
+            sqlx::query("DELETE FROM settings WHERE key = ?")
+                .bind(REPO_SCOPE_KEY)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    tx.commit().await
 }
 
 /// Refresh the GitHub-derived installation fields from a live listing;
@@ -331,7 +365,7 @@ pub async fn clear_github_pat(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-/// Fetches the canvas repo pool; empty means "inherit full installation", not "no repos".
+/// Raw pool rows; [`get_repo_scope`] says whether they apply.
 pub async fn get_repo_pool(pool: &SqlitePool) -> Result<Vec<GithubRepo>, sqlx::Error> {
     let rows = sqlx::query_as::<_, (i64, String)>(
         "SELECT repo_id, repo_full_name FROM github_repo_pool ORDER BY repo_full_name",
@@ -344,8 +378,9 @@ pub async fn get_repo_pool(pool: &SqlitePool) -> Result<Vec<GithubRepo>, sqlx::E
         .collect())
 }
 
-/// Replaces the canvas repo pool with `repos` (atomic); empty slice restores
-/// the "inherit full installation" default.
+/// Replaces the raw pool rows, leaving the recorded scope alone; a canvas
+/// with none recorded adopts non-empty rows under the current installation.
+/// Product writes go through [`set_repo_scope`].
 pub async fn set_repo_pool(pool: &SqlitePool, repos: &[GithubRepo]) -> Result<(), sqlx::Error> {
     let added_at = now();
     let mut tx = pool.begin().await?;
@@ -367,14 +402,6 @@ pub async fn set_repo_pool(pool: &SqlitePool, repos: &[GithubRepo]) -> Result<()
     Ok(())
 }
 
-/// Clear the canvas repo pool. Idempotent.
-pub async fn clear_repo_pool(pool: &SqlitePool) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM github_repo_pool")
-        .execute(pool)
-        .await?;
-    Ok(())
-}
-
 /// Fetches an agent's repo extras — repos granted on top of the canvas pool.
 pub async fn get_agent_repo_extras(
     pool: &SqlitePool,
@@ -393,30 +420,8 @@ pub async fn get_agent_repo_extras(
         .collect())
 }
 
-/// Drops per-agent extras not in `valid_ids` (self-heals repos uninstalled
-/// after grant — a stale extra strands the agent's scoped-token mint).
-/// Empty `valid_ids` clears all extras.
-pub async fn prune_agent_extras_to_universe(
-    pool: &SqlitePool,
-    valid_ids: &[i64],
-) -> Result<(), sqlx::Error> {
-    if valid_ids.is_empty() {
-        sqlx::query("DELETE FROM github_agent_repo")
-            .execute(pool)
-            .await?;
-        return Ok(());
-    }
-    let placeholders = vec!["?"; valid_ids.len()].join(",");
-    let sql = format!("DELETE FROM github_agent_repo WHERE repo_id NOT IN ({placeholders})");
-    let mut q = sqlx::query(&sql);
-    for id in valid_ids {
-        q = q.bind(id);
-    }
-    q.execute(pool).await?;
-    Ok(())
-}
-
-/// Grant a repo to an agent. Idempotent (re-granting the same repo is a no-op).
+/// Raw extra row insert, bypassing the installation check; product grants go
+/// through [`grant_agent_repo`]. Idempotent.
 pub async fn add_agent_repo_extra(
     pool: &SqlitePool,
     agent_id: &str,
@@ -433,4 +438,310 @@ pub async fn add_agent_repo_extra(
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// `settings` key recording which installation this canvas's pool and agent
+/// grants belong to, and the pool's mode: `{"installation_id", "mode"}`.
+pub const REPO_SCOPE_KEY: &str = "github_repo_scope";
+
+/// Installation id for a record kept while nothing is connected. GitHub
+/// installation ids are positive, so every connection reads it as replaced.
+const NO_INSTALLATION: i64 = 0;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ScopeStamp {
+    installation_id: i64,
+    mode: RepoPoolMode,
+}
+
+enum Stamp {
+    Current(RepoPoolMode),
+    /// Recorded under another installation, with the mode it had there.
+    Stale(RepoPoolMode),
+    /// Present but unreadable: the mode is unknown.
+    Unreadable,
+    Absent,
+}
+
+fn stamp_state(raw: Option<String>, installation_id: i64) -> Stamp {
+    match raw.map(|raw| serde_json::from_str::<ScopeStamp>(&raw)) {
+        None => Stamp::Absent,
+        Some(Ok(stamp)) if stamp.installation_id == installation_id => Stamp::Current(stamp.mode),
+        Some(Ok(stamp)) => Stamp::Stale(stamp.mode),
+        Some(Err(_)) => Stamp::Unreadable,
+    }
+}
+
+/// Mode with nothing recorded for the current installation: the default
+/// canvas keeps full-installation scope, any other canvas starts with none.
+fn fresh_mode(default_canvas: bool) -> RepoPoolMode {
+    if default_canvas {
+        RepoPoolMode::All
+    } else {
+        RepoPoolMode::None
+    }
+}
+
+async fn read_stamp_in(conn: &mut sqlx::SqliteConnection) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
+        .bind(REPO_SCOPE_KEY)
+        .fetch_optional(conn)
+        .await
+}
+
+async fn write_stamp_in(
+    conn: &mut sqlx::SqliteConnection,
+    installation_id: i64,
+    mode: RepoPoolMode,
+) -> Result<(), sqlx::Error> {
+    let value = serde_json::to_string(&ScopeStamp {
+        installation_id,
+        mode,
+    })
+    .expect("scope stamp serializes");
+    sqlx::query("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)")
+        .bind(REPO_SCOPE_KEY)
+        .bind(value)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// `installation_id` is still the connected installation. Every scope
+/// write checks this inside its transaction: a caller that read the
+/// installation before another was connected must not wipe or restamp the
+/// new installation's pool.
+async fn still_connected_in(
+    conn: &mut sqlx::SqliteConnection,
+    installation_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let current: Option<i64> =
+        sqlx::query_scalar("SELECT installation_id FROM github_installation WHERE id = 1")
+            .fetch_optional(conn)
+            .await?;
+    Ok(current == Some(installation_id))
+}
+
+async fn clear_scope_in(conn: &mut sqlx::SqliteConnection) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM github_repo_pool")
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("DELETE FROM github_agent_repo")
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+async fn pool_rows_in(conn: &mut sqlx::SqliteConnection) -> Result<Vec<GithubRepo>, sqlx::Error> {
+    let rows = sqlx::query_as::<_, (i64, String)>(
+        "SELECT repo_id, repo_full_name FROM github_repo_pool ORDER BY repo_full_name",
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, full_name)| GithubRepo { id, full_name })
+        .collect())
+}
+
+/// Brings this canvas's recorded scope up to `installation_id` and returns
+/// its mode: rows from another installation are dropped (only the default
+/// canvas's `All` carries over; anything else becomes `None`), unrecorded
+/// rows are adopted. An unreadable record never widens: its rows stay the selection,
+/// and with none the canvas covers nothing. `None`, with nothing written, if
+/// `installation_id` is no longer the connected installation. Run inside a
+/// write transaction.
+async fn current_mode_in(
+    conn: &mut sqlx::SqliteConnection,
+    installation_id: i64,
+    default_canvas: bool,
+) -> Result<Option<RepoPoolMode>, sqlx::Error> {
+    if !still_connected_in(conn, installation_id).await? {
+        return Ok(None);
+    }
+    let raw = read_stamp_in(conn).await?;
+    let mode = match stamp_state(raw, installation_id) {
+        Stamp::Current(mode) => return Ok(Some(mode)),
+        Stamp::Stale(previous) => {
+            clear_scope_in(conn).await?;
+            // Never widens: only a default canvas that chose `all` keeps it;
+            // a selection (its repositories gone with the old installation)
+            // and every other canvas cover none.
+            if default_canvas && previous == RepoPoolMode::All {
+                RepoPoolMode::All
+            } else {
+                RepoPoolMode::None
+            }
+        }
+        Stamp::Absent if pool_rows_in(conn).await?.is_empty() => fresh_mode(default_canvas),
+        Stamp::Unreadable if pool_rows_in(conn).await?.is_empty() => RepoPoolMode::None,
+        Stamp::Absent | Stamp::Unreadable => RepoPoolMode::Selected,
+    };
+    write_stamp_in(conn, installation_id, mode).await?;
+    Ok(Some(mode))
+}
+
+async fn scope_in(
+    conn: &mut sqlx::SqliteConnection,
+    mode: RepoPoolMode,
+) -> Result<RepoScope, sqlx::Error> {
+    let repos = match mode {
+        RepoPoolMode::Selected => pool_rows_in(conn).await?,
+        RepoPoolMode::All | RepoPoolMode::None => Vec::new(),
+    };
+    Ok(RepoScope { mode, repos })
+}
+
+/// This canvas's repo pool under installation `installation_id`. Rows
+/// recorded under another installation are dropped first; a canvas with
+/// nothing recorded is `All` on the default canvas, else `None`. If another
+/// installation was connected since the caller read `installation_id`,
+/// nothing is written and the scope is `None`.
+pub async fn get_repo_scope(
+    pool: &SqlitePool,
+    installation_id: i64,
+    default_canvas: bool,
+) -> Result<RepoScope, sqlx::Error> {
+    let none = RepoScope {
+        mode: RepoPoolMode::None,
+        repos: Vec::new(),
+    };
+    let mut conn = pool.acquire().await?;
+    if !still_connected_in(&mut conn, installation_id).await? {
+        return Ok(none);
+    }
+    let raw = read_stamp_in(&mut conn).await?;
+    match stamp_state(raw, installation_id) {
+        Stamp::Current(mode) => return scope_in(&mut conn, mode).await,
+        Stamp::Absent if pool_rows_in(&mut conn).await?.is_empty() => {
+            return Ok(RepoScope {
+                mode: fresh_mode(default_canvas),
+                repos: Vec::new(),
+            })
+        }
+        Stamp::Absent | Stamp::Stale(_) | Stamp::Unreadable => {}
+    }
+    drop(conn);
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let Some(mode) = current_mode_in(&mut tx, installation_id, default_canvas).await? else {
+        return Ok(none);
+    };
+    let scope = scope_in(&mut tx, mode).await?;
+    tx.commit().await?;
+    Ok(scope)
+}
+
+/// Records this canvas's pool under `installation_id`: `repos` for
+/// `Selected` (none left is `None`), no rows otherwise. Agent grants from
+/// another installation are dropped; current ones are kept. `false`, with
+/// nothing written, if `installation_id` is no longer the connected
+/// installation.
+#[must_use = "false means another installation is connected and nothing was written"]
+pub async fn set_repo_scope(
+    pool: &SqlitePool,
+    installation_id: i64,
+    mode: RepoPoolMode,
+    repos: &[GithubRepo],
+) -> Result<bool, sqlx::Error> {
+    let mode = match mode {
+        RepoPoolMode::Selected if repos.is_empty() => RepoPoolMode::None,
+        mode => mode,
+    };
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    if !still_connected_in(&mut tx, installation_id).await? {
+        return Ok(false);
+    }
+    let raw = read_stamp_in(&mut tx).await?;
+    if matches!(stamp_state(raw, installation_id), Stamp::Stale(_)) {
+        clear_scope_in(&mut tx).await?;
+    }
+    sqlx::query("DELETE FROM github_repo_pool")
+        .execute(&mut *tx)
+        .await?;
+    if mode == RepoPoolMode::Selected {
+        let added_at = now();
+        for repo in repos {
+            sqlx::query(
+                "INSERT OR REPLACE INTO github_repo_pool (repo_id, repo_full_name, added_at) \
+                 VALUES (?, ?, ?)",
+            )
+            .bind(repo.id)
+            .bind(&repo.full_name)
+            .bind(added_at)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    write_stamp_in(&mut tx, installation_id, mode).await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// Drops pool rows and agent grants outside `universe` (the installation's
+/// repositories); a `Selected` pool left empty becomes `None`. `None`, with
+/// nothing written, if `installation_id` is no longer the connected
+/// installation.
+pub async fn prune_repo_scope(
+    pool: &SqlitePool,
+    installation_id: i64,
+    default_canvas: bool,
+    universe: &[i64],
+) -> Result<Option<RepoScope>, sqlx::Error> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let Some(mut mode) = current_mode_in(&mut tx, installation_id, default_canvas).await? else {
+        return Ok(None);
+    };
+    for table in ["github_repo_pool", "github_agent_repo"] {
+        let placeholders = vec!["?"; universe.len()].join(",");
+        let sql = if universe.is_empty() {
+            format!("DELETE FROM {table}")
+        } else {
+            format!("DELETE FROM {table} WHERE repo_id NOT IN ({placeholders})")
+        };
+        let mut query = sqlx::query(&sql);
+        for id in universe {
+            query = query.bind(id);
+        }
+        query.execute(&mut *tx).await?;
+    }
+    if mode == RepoPoolMode::Selected && pool_rows_in(&mut tx).await?.is_empty() {
+        mode = RepoPoolMode::None;
+        write_stamp_in(&mut tx, installation_id, mode).await?;
+    }
+    let scope = scope_in(&mut tx, mode).await?;
+    tx.commit().await?;
+    Ok(Some(scope))
+}
+
+/// Grants `repo` to one agent under installation `installation_id`, after
+/// dropping this canvas's pool and grants from any other installation.
+/// `false`, with nothing written, if `installation_id` is no longer the
+/// connected installation.
+#[must_use = "false means another installation is connected and nothing was granted"]
+pub async fn grant_agent_repo(
+    pool: &SqlitePool,
+    installation_id: i64,
+    default_canvas: bool,
+    agent_id: &str,
+    repo: &GithubRepo,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    if current_mode_in(&mut tx, installation_id, default_canvas)
+        .await?
+        .is_none()
+    {
+        return Ok(false);
+    }
+    sqlx::query(
+        "INSERT OR REPLACE INTO github_agent_repo (agent_id, repo_id, repo_full_name, added_at) \
+         VALUES (?, ?, ?, ?)",
+    )
+    .bind(agent_id)
+    .bind(repo.id)
+    .bind(&repo.full_name)
+    .bind(now())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(true)
 }

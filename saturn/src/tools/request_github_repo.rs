@@ -76,9 +76,12 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         Err(e) => return ToolResult::Error(format!("Failed to read GitHub installation: {e}")),
     };
 
-    // Empty pool = unrestricted canvas: every installed repo already in scope.
-    let pool = db::get_repo_pool(ctx.pool).await.unwrap_or_default();
-    if pool.is_empty() {
+    let default_canvas = ctx.github_config.canvas_id == db::DEFAULT_CANVAS_ID;
+    let scope = match db::get_repo_scope(ctx.pool, inst.installation_id, default_canvas).await {
+        Ok(scope) => scope,
+        Err(e) => return ToolResult::Error(format!("Failed to read the GitHub repo pool: {e}")),
+    };
+    if scope.mode == db::RepoPoolMode::All {
         return ToolResult::Success(json!({
             "status": "already_accessible",
             "note": "GitHub access is unrestricted on this canvas — you can already act on every installed repo."
@@ -123,7 +126,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         ));
     };
 
-    let in_pool = pool.iter().any(|r| r.id == found.id);
+    let in_pool = scope.repos.iter().any(|r| r.id == found.id);
     let already_extra = db::get_agent_repo_extras(ctx.pool, ctx.agent_id)
         .await
         .unwrap_or_default()
@@ -138,7 +141,12 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     }
 
     // Carries validated id+name so approval skips a second GitHub call.
-    let purpose_ref = json!({ "repo_id": found.id, "full_name": found.full_name }).to_string();
+    let purpose_ref = json!({
+        "repo_id": found.id,
+        "full_name": found.full_name,
+        "installation_id": inst.installation_id,
+    })
+    .to_string();
     let question = match reason {
         Some(r) if !r.trim().is_empty() => format!(
             "Grant write access to {} for this agent? Reason: {}",

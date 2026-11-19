@@ -17,8 +17,15 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite, SignedCookieJar};
+use db::RepoPoolMode;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+pub(super) mod authz;
+use authz::{
+    authorize_github, capabilities, require, Decision, GithubAction, GithubCapabilities,
+    GithubScope,
+};
 
 /// CSRF state-cookie payload; binds the initiating session's `user.id` so
 /// a callback in a different session is rejected (blocks an attacker
@@ -88,7 +95,7 @@ pub fn authed_routes() -> Router<AppState> {
         .route("/auth/github/disconnect", post(disconnect))
         .route("/auth/github/installation", post(select_installation))
         .route("/auth/github/repositories", get(repositories))
-        .route("/auth/github/pool", put(set_pool))
+        .route("/auth/github/pool", put(set_pool).delete(clear_pool))
         .route("/auth/github/app/new", get(app_new))
         .route("/auth/github/app/deprovision", post(app_deprovision))
         .route("/auth/github/pat", put(set_pat).delete(delete_pat))
@@ -101,6 +108,10 @@ pub fn public_routes() -> Router<AppState> {
     Router::new()
         .route("/auth/github/callback", get(callback))
         .route("/auth/github/app/callback", get(app_callback))
+}
+
+fn default_canvas(state: &AppState) -> bool {
+    state.config.github.canvas_id == db::DEFAULT_CANVAS_ID
 }
 
 #[derive(Deserialize)]
@@ -118,6 +129,9 @@ async fn app_new(
     Query(q): Query<AppNewQuery>,
     jar: SignedCookieJar,
 ) -> Response {
+    if let Err(refused) = require(&state, &acting_user, GithubAction::Install).await {
+        return refused;
+    }
     // Manifest URLs (app_url + setup/callback) follow the request origin;
     // provisioning from a browser always registers the origin it came in on.
     let mut cfg = state.config.github.clone();
@@ -381,6 +395,9 @@ async fn start(
     headers: HeaderMap,
     jar: SignedCookieJar,
 ) -> Response {
+    if let Err(refused) = require(&state, &acting_user, GithubAction::Install).await {
+        return refused;
+    }
     let cfg = &state.config.github;
     let creds =
         match github_app::resolve_app_credentials(&state.pool, cfg, &state.credential_key).await {
@@ -547,6 +564,20 @@ async fn callback(
     // All verified — clear the state cookie now so every remaining exit path removes it.
     let jar = jar.remove(removal);
 
+    // The installation id comes from the query, so finishing GitHub's flow
+    // proves nothing: whoever may not install must not write it either.
+    let scope = GithubScope::of(&state);
+    match authorize_github(&state, &acting_user, GithubAction::Install, scope).await {
+        Ok(Decision::Allow) => {}
+        Ok(Decision::Deny(reason)) => {
+            return callback_redirect(jar, cfg, "error", Some(reason.code()));
+        }
+        Err(e) => {
+            tracing::error!("GitHub callback: authorization failed: {}", e);
+            return callback_redirect(jar, cfg, "error", Some("db_error"));
+        }
+    }
+
     // Authenticate as the App (JWT) and fetch the install account + {slug}[bot] identity.
     let now = github_app::now_secs();
     let meta = match github_app::fetch_installation(&creds, installation_id, now).await {
@@ -663,6 +694,8 @@ struct StatusResponse {
     pat_key_error: bool,
     /// GitHub was unreachable for the PAT probe — PAT fields are last-known.
     pat_stale: bool,
+    /// What the caller may change.
+    can: GithubCapabilities,
 }
 
 /// PAT half of the status: probes the active PAT (cached ~60s). The probe
@@ -754,7 +787,7 @@ struct StatusQuery {
 
 async fn status(
     State(state): State<AppState>,
-    CurrentUser(_): CurrentUser,
+    CurrentUser(user): CurrentUser,
     Query(q): Query<StatusQuery>,
 ) -> Response {
     let cfg = &state.config.github;
@@ -796,6 +829,7 @@ async fn status(
         .as_ref()
         .filter(|s| !s.candidates.is_empty())
         .map(|s| s.candidates.iter().map(CandidateItem::from).collect());
+    let can = capabilities(&state, &user).await;
 
     match db::get_github_installation(&state.pool).await {
         Ok(None) => Json(StatusResponse {
@@ -819,6 +853,7 @@ async fn status(
             pat_invalid: pat.invalid,
             pat_key_error: pat.key_error,
             pat_stale: pat.stale,
+            can,
         })
         .into_response(),
         Ok(Some(inst)) => {
@@ -853,6 +888,7 @@ async fn status(
                 pat_invalid: pat.invalid,
                 pat_key_error: pat.key_error,
                 pat_stale: pat.stale,
+                can,
             })
             .into_response()
         }
@@ -865,6 +901,9 @@ async fn status(
 /// → 502 with local state kept, so Saturn never silently diverges; a dead
 /// App's exit is `/app/deprovision` instead (local-only by design).
 async fn disconnect(State(state): State<AppState>, CurrentUser(user): CurrentUser) -> Response {
+    if let Err(refused) = require(&state, &user, GithubAction::Disconnect).await {
+        return refused;
+    }
     let cfg = &state.config.github;
     let creds = match resolve_creds_or_error(&state, cfg).await {
         Ok(c) => c,
@@ -922,6 +961,9 @@ async fn select_installation(
     CurrentUser(user): CurrentUser,
     Json(req): Json<SelectInstallationRequest>,
 ) -> Response {
+    if let Err(refused) = require(&state, &user, GithubAction::SelectInstallation).await {
+        return refused;
+    }
     let cfg = &state.config.github;
     let creds = match resolve_creds_or_error(&state, cfg).await {
         Ok(c) => c,
@@ -1001,6 +1043,9 @@ async fn app_deprovision(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
 ) -> Response {
+    if let Err(refused) = require(&state, &user, GithubAction::ForgetApp).await {
+        return refused;
+    }
     match db::get_github_app(&state.pool).await {
         Ok(Some(_)) => {}
         Ok(None) => return error_response(
@@ -1042,6 +1087,9 @@ async fn set_pat(
     CurrentUser(user): CurrentUser,
     Json(req): Json<SetPatRequest>,
 ) -> Response {
+    if let Err(refused) = require(&state, &user, GithubAction::PatSave).await {
+        return refused;
+    }
     let token = req.token.trim();
     if token.is_empty() {
         return error_response(
@@ -1090,6 +1138,9 @@ async fn set_pat(
 /// `DELETE /auth/github/pat` — forget the stored token (local-only; revoke it
 /// on GitHub yourself). Auth falls back to the App, if one is connected.
 async fn delete_pat(State(state): State<AppState>, CurrentUser(user): CurrentUser) -> Response {
+    if let Err(refused) = require(&state, &user, GithubAction::PatRemove).await {
+        return refused;
+    }
     match db::get_github_pat(&state.pool).await {
         Ok(Some(_)) => {}
         Ok(None) => {
@@ -1126,6 +1177,9 @@ async fn set_auth_mode(
     CurrentUser(user): CurrentUser,
     Json(req): Json<SetModeRequest>,
 ) -> Response {
+    if let Err(refused) = require(&state, &user, GithubAction::PatMode).await {
+        return refused;
+    }
     let active = match req.mode.as_str() {
         "pat" => true,
         "app" => false,
@@ -1167,8 +1221,11 @@ async fn set_auth_mode(
 #[derive(serde::Serialize)]
 struct RepoListResponse {
     repositories: Vec<RepoListItem>,
-    /// True when a pool restriction is active; false means every repo is in scope.
+    /// False when every installed repository is in scope (`mode` is `all`).
     selection_active: bool,
+    mode: RepoPoolMode,
+    /// What the caller may change.
+    can: GithubCapabilities,
 }
 
 #[derive(serde::Serialize)]
@@ -1178,15 +1235,14 @@ struct RepoListItem {
     in_pool: bool,
 }
 
-/// Shared install-universe preamble for `/repositories` and `/pool`: resolves
-/// creds, loads the installation, lists its repos, then self-heals stored state
-/// (pool ids + per-agent extras) against that universe. Both endpoints must
-/// prune — a stale id makes GitHub reject the scoped-token mint, stranding ALL
-/// agent access — so a canvas that only ever PUTs a pool still heals. Carries
-/// the pruned pool so callers can reuse it without a second read.
+/// Shared install-universe preamble for the pool endpoints: resolves creds,
+/// loads the installation, lists its repos, then self-heals this canvas's
+/// pool and agent grants against that universe (a stale id makes GitHub
+/// reject the scoped-token mint, stranding ALL agent access).
 struct InstalledUniverse {
+    installation_id: i64,
     universe: Vec<github_app::RepoInfo>,
-    pruned_pool: Vec<crate::db::GithubRepo>,
+    scope: db::RepoScope,
 }
 
 /// `unreachable_msg` is the operator-facing text for a failed list — it differs
@@ -1197,17 +1253,7 @@ async fn installed_universe(
 ) -> Result<InstalledUniverse, Response> {
     let cfg = &state.config.github;
     let creds = resolve_creds_or_error(state, cfg).await?;
-    let inst = match db::get_github_installation(&state.pool).await {
-        Ok(Some(i)) => i,
-        Ok(None) => {
-            return Err(error_response(
-                StatusCode::CONFLICT,
-                "github_not_connected",
-                "No GitHub App installation is connected",
-            ))
-        }
-        Err(e) => return Err(db_error(e)),
-    };
+    let inst = connected_installation(state).await?;
 
     let universe = match github_app::list_installation_repositories(
         &creds,
@@ -1227,55 +1273,68 @@ async fn installed_universe(
         }
     };
 
-    let pool = match db::get_repo_pool(&state.pool).await {
-        Ok(p) => p,
-        Err(e) => return Err(db_error(e)),
-    };
-
-    // Self-heal: drop pool entries no longer in the installation — a stale
-    // id makes GitHub reject the scoped-token mint, stranding ALL agent access.
-    let universe_ids: std::collections::HashSet<i64> = universe.iter().map(|r| r.id).collect();
-    let pruned_pool: Vec<_> = pool
-        .iter()
-        .filter(|r| universe_ids.contains(&r.id))
-        .cloned()
-        .collect();
-    if pruned_pool.len() != pool.len() {
-        if let Err(e) = db::set_repo_pool(&state.pool, &pruned_pool).await {
-            return Err(db_error(e));
-        }
-    }
-    // Same self-heal for per-agent extras — a stale one strands access at mint time.
-    let universe_vec: Vec<i64> = universe_ids.iter().copied().collect();
-    if let Err(e) = db::prune_agent_extras_to_universe(&state.pool, &universe_vec).await {
-        return Err(db_error(e));
-    }
-
+    let ids: Vec<i64> = universe.iter().map(|r| r.id).collect();
+    let scope = db::prune_repo_scope(
+        &state.pool,
+        inst.installation_id,
+        default_canvas(state),
+        &ids,
+    )
+    .await
+    .map_err(db_error)?
+    .ok_or_else(installation_changed)?;
     Ok(InstalledUniverse {
+        installation_id: inst.installation_id,
         universe,
-        pruned_pool,
+        scope,
     })
 }
 
+/// Another installation was connected while this request was in flight.
+fn installation_changed() -> Response {
+    error_response(
+        StatusCode::CONFLICT,
+        "github_installation_changed",
+        "The GitHub installation changed; reload the repositories",
+    )
+}
+
+async fn connected_installation(state: &AppState) -> Result<db::GithubInstallation, Response> {
+    match db::get_github_installation(&state.pool).await {
+        Ok(Some(i)) => Ok(i),
+        Ok(None) => Err(error_response(
+            StatusCode::CONFLICT,
+            "github_not_connected",
+            "No GitHub App installation is connected",
+        )),
+        Err(e) => Err(db_error(e)),
+    }
+}
+
+fn pool_response(mode: RepoPoolMode) -> Response {
+    Json(serde_json::json!({
+        "ok": true,
+        "selection_active": mode != RepoPoolMode::All,
+        "mode": mode,
+    }))
+    .into_response()
+}
+
 /// `GET /auth/github/repositories` — the universe of installed repos, each
-/// flagged with whether it's in the active canvas pool.
-async fn repositories(State(state): State<AppState>, CurrentUser(_): CurrentUser) -> Response {
+/// flagged with whether this canvas's pool covers it.
+async fn repositories(State(state): State<AppState>, CurrentUser(user): CurrentUser) -> Response {
     let InstalledUniverse {
-        universe,
-        pruned_pool,
+        universe, scope, ..
     } = match installed_universe(&state, "Could not list installed repositories").await {
         Ok(u) => u,
         Err(resp) => return resp,
     };
 
-    let pool_ids: std::collections::HashSet<i64> = pruned_pool.iter().map(|r| r.id).collect();
-    let selection_active = !pool_ids.is_empty();
-
+    let pool_ids: std::collections::HashSet<i64> = scope.repos.iter().map(|r| r.id).collect();
     let repositories = universe
         .into_iter()
         .map(|r| RepoListItem {
-            // With no active restriction every repo is effectively in scope.
-            in_pool: !selection_active || pool_ids.contains(&r.id),
+            in_pool: scope.mode == RepoPoolMode::All || pool_ids.contains(&r.id),
             id: r.id,
             full_name: r.full_name,
         })
@@ -1283,7 +1342,9 @@ async fn repositories(State(state): State<AppState>, CurrentUser(_): CurrentUser
 
     Json(RepoListResponse {
         repositories,
-        selection_active,
+        selection_active: scope.mode != RepoPoolMode::All,
+        mode: scope.mode,
+        can: capabilities(&state, &user).await,
     })
     .into_response()
 }
@@ -1293,14 +1354,21 @@ struct SetPoolRequest {
     repo_ids: Vec<i64>,
 }
 
-/// `PUT /auth/github/pool` — set the canvas repo pool. Ids must be a subset
-/// of the installation; selecting all normalizes to an empty pool (inherit all).
+/// `PUT /auth/github/pool` — set this canvas's repo pool. Ids must be a
+/// subset of the installation; none, or every one, selects all of them.
 async fn set_pool(
     State(state): State<AppState>,
-    CurrentUser(_): CurrentUser,
+    CurrentUser(user): CurrentUser,
     Json(req): Json<SetPoolRequest>,
 ) -> Response {
-    let InstalledUniverse { universe, .. } = match installed_universe(
+    if let Err(refused) = require(&state, &user, GithubAction::PoolEdit).await {
+        return refused;
+    }
+    let InstalledUniverse {
+        installation_id,
+        universe,
+        ..
+    } = match installed_universe(
         &state,
         "Could not validate repositories against the installation",
     )
@@ -1312,7 +1380,6 @@ async fn set_pool(
     let by_id: std::collections::HashMap<i64, String> =
         universe.into_iter().map(|r| (r.id, r.full_name)).collect();
 
-    // Dedup ids so duplicates can't defeat the "all selected" normalization below.
     let mut requested = req.repo_ids.clone();
     requested.sort_unstable();
     requested.dedup();
@@ -1334,17 +1401,37 @@ async fn set_pool(
             }
         }
     }
-    // Normalize "everything selected" to empty pool → mints an unscoped token.
-    let store = if !repos.is_empty() && repos.len() == by_id.len() {
-        Vec::new()
+    // `All` is an explicit choice (an empty list): a list naming every
+    // installed repository stays `Selected` and does not follow ones
+    // installed later.
+    let mode = if repos.is_empty() {
+        RepoPoolMode::All
     } else {
-        repos
+        RepoPoolMode::Selected
     };
 
-    if let Err(e) = db::set_repo_pool(&state.pool, &store).await {
-        return db_error(e);
+    match db::set_repo_scope(&state.pool, installation_id, mode, &repos).await {
+        Ok(true) => pool_response(mode),
+        Ok(false) => installation_changed(),
+        Err(e) => db_error(e),
     }
-    Json(serde_json::json!({ "ok": true, "selection_active": !store.is_empty() })).into_response()
+}
+
+/// `DELETE /auth/github/pool` — this canvas's App tokens cover no
+/// repository beyond each agent's own grants.
+async fn clear_pool(State(state): State<AppState>, CurrentUser(user): CurrentUser) -> Response {
+    if let Err(refused) = require(&state, &user, GithubAction::PoolEdit).await {
+        return refused;
+    }
+    let inst = match connected_installation(&state).await {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    match db::set_repo_scope(&state.pool, inst.installation_id, RepoPoolMode::None, &[]).await {
+        Ok(true) => pool_response(RepoPoolMode::None),
+        Ok(false) => installation_changed(),
+        Err(e) => db_error(e),
+    }
 }
 
 /// Resolve App credentials, mapping non-resolved cases to distinct JSON

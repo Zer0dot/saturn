@@ -375,6 +375,14 @@ struct InstallationTokenResp {
     expires_at: String,
 }
 
+/// Mint error for a scope GitHub refuses (a repository outside the installation).
+pub(crate) const SCOPE_REJECTED: &str = "token mint rejected the repository scope";
+
+/// Whether a mint failed on its repository scope rather than auth or transport.
+pub(crate) fn is_scope_rejection(error: &str) -> bool {
+    error.starts_with(SCOPE_REJECTED)
+}
+
 /// Mint an installation access token, restricted to `repository_ids` when
 /// `Some` (numeric ids, so a rename can't drop a repo from scope), full
 /// installation when `None`. Returns `(token, expires_at_epoch_secs)`.
@@ -407,6 +415,9 @@ pub async fn mint_installation_token(
     if !resp.status().is_success() {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
+        if repository_ids.is_some() && status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
+            return Err(format!("{SCOPE_REJECTED}: {text}"));
+        }
         return Err(format!("token mint returned {status}: {text}"));
     }
 

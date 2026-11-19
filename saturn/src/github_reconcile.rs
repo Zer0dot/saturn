@@ -304,6 +304,16 @@ async fn adopt(
         }
     };
     let bot_login = format!("{}[bot]", meta.app_slug);
+    // Whoever set up the App manages an installation adopted for it; an
+    // unreadable App row must not adopt it as unmanaged.
+    let app = match db::get_github_app(pool).await {
+        Ok(app) => app,
+        Err(e) => {
+            tracing::warn!("GitHub reconcile: App read failed; adoption skipped this pass: {e}");
+            snap.stale = true;
+            return;
+        }
+    };
     match db::save_github_installation(
         pool,
         summary.installation_id,
@@ -313,7 +323,7 @@ async fn adopt(
         &bot_login,
         meta.bot_user_id,
         meta.repository_selection.as_deref(),
-        None,
+        app.and_then(|app| app.connected_by_user_id).as_deref(),
     )
     .await
     {

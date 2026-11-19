@@ -93,7 +93,7 @@ pub(crate) async fn mount_installation_mocks(mock: &MockServer, installation_id:
 /// Return the raw `name=value` head (pre-semicolon) of the state Set-Cookie,
 /// ready to echo back as a `Cookie:` header. The value is signed by
 /// SignedCookieJar — we never compare or decode it; we just replay it.
-fn state_cookie_header(resp: &axum::response::Response) -> Option<String> {
+pub(crate) fn state_cookie_header(resp: &axum::response::Response) -> Option<String> {
     for h in resp.headers().get_all("set-cookie").iter() {
         let s = h.to_str().ok()?;
         let head = s.split(';').next()?;
@@ -105,7 +105,7 @@ fn state_cookie_header(resp: &axum::response::Response) -> Option<String> {
 }
 
 /// Extract the Location header value as a `String`.
-fn location(resp: &axum::response::Response) -> String {
+pub(crate) fn location(resp: &axum::response::Response) -> String {
     resp.headers()
         .get("location")
         .expect("expected Location header")
@@ -115,7 +115,7 @@ fn location(resp: &axum::response::Response) -> String {
 }
 
 /// Parse `state=` query param from a URL.
-fn extract_state_param(url: &str) -> Option<String> {
+pub(crate) fn extract_state_param(url: &str) -> Option<String> {
     let (_, q) = url.split_once('?')?;
     for pair in q.split('&') {
         if let Some(rest) = pair.strip_prefix("state=") {
@@ -193,7 +193,7 @@ async fn start_redirects_to_install_page_and_sets_state_cookie() {
 
 /// Assert a callback response redirects back to the visualizer with
 /// `github_auth=<status>` and (optionally) `code=<code>` query params appended.
-fn assert_callback_redirect(
+pub(crate) fn assert_callback_redirect(
     resp: &axum::response::Response,
     expected_status: &str,
     expected_code: Option<&str>,
@@ -735,7 +735,7 @@ async fn mount_repo_universe(mock: &MockServer, repos: &[(i64, &str)]) {
         .await;
 }
 
-async fn seed_installation(pool: &sqlx::SqlitePool, user_id: &str) {
+pub(crate) async fn seed_installation(pool: &sqlx::SqlitePool, user_id: &str) {
     db::save_github_installation(
         pool,
         42,
@@ -843,7 +843,7 @@ async fn set_pool_persists_subset() {
 }
 
 #[tokio::test]
-async fn set_pool_whole_universe_normalizes_to_empty() {
+async fn set_pool_naming_every_repository_stays_selected() {
     let mock = MockServer::start().await;
     mount_repo_universe(&mock, &[(11, "acme/alpha"), (22, "acme/beta")]).await;
     let (app, pool) =
@@ -866,13 +866,19 @@ async fn set_pool_whole_universe_normalizes_to_empty() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let body = body_json(resp).await;
-    // Selecting everything is the canonical "all" state — stored as empty pool.
-    assert_eq!(body["selection_active"], serde_json::Value::Bool(false));
-    assert!(db::get_repo_pool(&pool).await.unwrap().is_empty());
+    // Only an empty list means all; naming every repository is a selection.
+    assert_eq!(body["selection_active"], serde_json::Value::Bool(true));
+    let stored: Vec<i64> = db::get_repo_pool(&pool)
+        .await
+        .unwrap()
+        .iter()
+        .map(|repo| repo.id)
+        .collect();
+    assert_eq!(stored, vec![11, 22]);
 }
 
 #[tokio::test]
-async fn set_pool_dedups_duplicates_when_normalizing() {
+async fn set_pool_dedups_duplicate_ids() {
     let mock = MockServer::start().await;
     mount_repo_universe(&mock, &[(11, "acme/alpha"), (22, "acme/beta")]).await;
     let (app, pool) =
@@ -881,7 +887,7 @@ async fn set_pool_dedups_duplicates_when_normalizing() {
     let user = db::get_user_by_name(&pool, "alice").await.unwrap().unwrap();
     seed_installation(&pool, &user.id).await;
 
-    // Duplicate ids covering the whole universe must still normalize to "all".
+    // Duplicate ids are stored once.
     let resp = app
         .oneshot(
             Request::builder()
@@ -896,8 +902,14 @@ async fn set_pool_dedups_duplicates_when_normalizing() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let body = body_json(resp).await;
-    assert_eq!(body["selection_active"], serde_json::Value::Bool(false));
-    assert!(db::get_repo_pool(&pool).await.unwrap().is_empty());
+    assert_eq!(body["selection_active"], serde_json::Value::Bool(true));
+    let stored: Vec<i64> = db::get_repo_pool(&pool)
+        .await
+        .unwrap()
+        .iter()
+        .map(|repo| repo.id)
+        .collect();
+    assert_eq!(stored, vec![11, 22]);
 }
 
 /// A canvas that only ever PUTs a pool must still self-heal per-agent extras —
@@ -1932,6 +1944,64 @@ async fn app_deprovision_forgets_manifest_app_and_installation() {
         }
     };
     assert_eq!(event, user.id);
+}
+
+/// Forgetting the App with no installation connected clears too; an
+/// unreadable pool record must survive that as `none`, so the next
+/// connection doesn't open the default canvas to every repository.
+#[tokio::test]
+async fn app_deprovision_while_not_installed_keeps_an_unreadable_pool_closed() {
+    let (app, pool) = test_app_with_config(config_with_github(github_url_only_config(
+        "https://github.test",
+        "https://api.github.test",
+    )))
+    .await;
+    let cookie = make_test_cookie(&app, "alice").await.unwrap();
+    db::save_github_app(
+        &pool,
+        4082501,
+        "saturn-app",
+        None,
+        b"enc-key",
+        None,
+        None,
+        Some("manifest"),
+        Some("octocat"),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(db::get_github_installation(&pool).await.unwrap().is_none());
+    db::set_setting(&pool, db::REPO_SCOPE_KEY, "{unreadable")
+        .await
+        .unwrap();
+
+    let resp = app
+        .oneshot(req(
+            Method::POST,
+            "/api/v1/auth/github/app/deprovision",
+            &cookie,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    db::save_github_installation(
+        &pool,
+        42,
+        "octocat",
+        Some("User"),
+        "saturn-app",
+        "saturn-app[bot]",
+        Some(99887766),
+        Some("all"),
+        None,
+    )
+    .await
+    .unwrap();
+    let scope = db::get_repo_scope(&pool, 42, true).await.unwrap();
+    assert_eq!(scope.mode, db::RepoPoolMode::None);
+    assert!(scope.repos.is_empty());
 }
 
 #[tokio::test]

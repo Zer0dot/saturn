@@ -1,5 +1,6 @@
 //! Locks the `github_repo_grant` callback: Approve adds the repo to the
-//! asking agent's extras, Deny adds nothing. Exercises the real
+//! asking agent's extras, Deny adds nothing, and neither applies once the
+//! installation it was asked under is gone. Exercises the real
 //! `handle_callback_response` → `handle_github_repo_grant` dispatch path.
 
 use crate::common::{create_test_agent, test_app_authed};
@@ -15,7 +16,12 @@ async fn pending_grant_callback(
     repo_id: i64,
     full_name: &str,
 ) -> db::Callback {
-    let purpose_ref = serde_json::json!({ "repo_id": repo_id, "full_name": full_name }).to_string();
+    let purpose_ref = serde_json::json!({
+        "repo_id": repo_id,
+        "full_name": full_name,
+        "installation_id": 42,
+    })
+    .to_string();
     db::create_callback(
         pool,
         &db::MessageSender::Agent(agent_id.to_string()),
@@ -32,6 +38,22 @@ async fn pending_grant_callback(
     )
     .await
     .unwrap()
+}
+
+async fn connect_installation(pool: &sqlx::SqlitePool, installation_id: i64) {
+    db::save_github_installation(
+        pool,
+        installation_id,
+        "acme",
+        Some("Organization"),
+        "saturn-app",
+        "saturn-app[bot]",
+        Some(1),
+        Some("all"),
+        None,
+    )
+    .await
+    .unwrap();
 }
 
 async fn answer(
@@ -71,6 +93,7 @@ async fn approve_grants_repo_to_agent() {
         .unwrap()
         .id;
     let agent = create_test_agent(&pool, "Asker", None).await;
+    connect_installation(&pool, 42).await;
 
     let cb = pending_grant_callback(&pool, &agent.id, &user_id, 555, "acme/backend").await;
     answer(&app, &cookie, &agent.id, &cb.id, "Approve").await;
@@ -90,6 +113,7 @@ async fn deny_grants_nothing() {
         .unwrap()
         .id;
     let agent = create_test_agent(&pool, "Asker", None).await;
+    connect_installation(&pool, 42).await;
 
     let cb = pending_grant_callback(&pool, &agent.id, &user_id, 555, "acme/backend").await;
     answer(&app, &cookie, &agent.id, &cb.id, "Deny").await;
@@ -101,4 +125,24 @@ async fn deny_grants_nothing() {
             .is_empty(),
         "deny must not grant any repo"
     );
+}
+
+/// The repo was checked against installation 42; under 43 it may not exist.
+#[tokio::test]
+async fn approve_after_an_installation_change_grants_nothing() {
+    let (app, pool, cookie) = test_app_authed().await;
+    let user_id = db::get_user_by_name(&pool, "test_user")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let agent = create_test_agent(&pool, "Asker", None).await;
+    let cb = pending_grant_callback(&pool, &agent.id, &user_id, 555, "acme/backend").await;
+    connect_installation(&pool, 43).await;
+
+    answer(&app, &cookie, &agent.id, &cb.id, "Approve").await;
+    assert!(db::get_agent_repo_extras(&pool, &agent.id)
+        .await
+        .unwrap()
+        .is_empty());
 }
