@@ -1,4 +1,5 @@
 use super::confirmation_state::{Activation, Confirmation};
+use crate::ui::ButtonTone;
 use dioxus::prelude::*;
 
 /// The same button becomes Confirm, with a short deliberate-click delay. Its
@@ -11,19 +12,32 @@ pub fn DelayedConfirmButton(
     #[props(default)] disabled: bool,
     #[props(default)] menu: bool,
     #[props(default)] description: String,
+    /// Tone of the non-menu button; Danger unless the action is not destructive.
+    #[props(default = ButtonTone::Danger)]
+    tone: ButtonTone,
+    /// Accessible name when the visible label is shortened.
+    #[props(default)]
+    aria_label: Option<String>,
 ) -> Element {
+    let danger = menu || tone == ButtonTone::Danger;
+    let class = if menu {
+        "ui-shell-menu-action ui-inline-confirm".to_owned()
+    } else {
+        format!("{} ui-inline-confirm", tone.class())
+    };
+    let name = aria_label.unwrap_or_else(|| label.clone());
     let mut state = use_signal(Confirmation::default);
     let armed = state.read().armed(&identity);
     let ready = state.read().ready(&identity);
     let activation_identity = identity.clone();
     rsx! {
         button {
-            class: if menu { "ui-shell-menu-action ui-inline-confirm" } else { "ui-button ui-button-danger ui-inline-confirm" },
+            class,
             r#type: "button", disabled, role: if menu { "menuitem" } else { "button" },
             title: description,
-            "data-danger": "true", "data-confirm-armed": armed.to_string(), "data-confirm-ready": ready.to_string(),
+            "data-danger": danger.to_string(), "data-confirm-armed": armed.to_string(), "data-confirm-ready": ready.to_string(),
             aria_disabled: (disabled || armed && !ready).to_string(),
-            aria_label: if armed { "Confirm".to_owned() } else { label.clone() },
+            aria_label: if armed { "Confirm".to_owned() } else { name },
             onblur: move |_| state.write().cancel(),
             onkeydown: move |event: KeyboardEvent| {
                 if event.key() == Key::Escape && state.peek().armed(&identity) {

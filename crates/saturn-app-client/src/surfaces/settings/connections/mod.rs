@@ -1,5 +1,6 @@
 use super::providers::{Field, FormFeedback, FormStatus};
 use super::split::{effective_selection, ListInspector, ListRow};
+use crate::surfaces::shell::DelayedConfirmButton;
 use crate::ui::{ActionButton, ButtonTone};
 use dioxus::prelude::*;
 
@@ -26,9 +27,13 @@ pub struct RepositoryView {
 #[derive(Clone, Default, PartialEq)]
 pub struct GithubView {
     pub mode: String,
+    /// One line: "Connected to acme as saturn-acme[bot] · by Alice".
     pub app_status: String,
+    /// Short PAT state: "None stored", "Stored · octocat", ….
     pub pat_status: String,
     pub configured: bool,
+    /// An installation is connected, so the repository pool applies.
+    pub connected: bool,
     pub can_setup: bool,
     pub can_install: bool,
     pub can_disconnect: bool,
@@ -39,10 +44,36 @@ pub struct GithubView {
     pub repositories: Vec<RepositoryView>,
     pub pool_loaded: bool,
     pub pool_error: Option<String>,
-    pub pool_active: bool,
+    /// The staged mode: saved, or as changed and not yet applied.
+    pub pool_mode: PoolMode,
+    /// What the viewer may change.
+    pub can: GithubCan,
     pub status: FormStatus,
     pub pat_form: FormStatus,
     pub pool_status: FormStatus,
+}
+/// The GitHub changes the viewer may make, one flag per action.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub struct GithubCan {
+    pub install: bool,
+    pub pool_edit: bool,
+    pub select_installation: bool,
+    pub disconnect: bool,
+    pub forget_app: bool,
+    pub pat_save: bool,
+    pub pat_remove: bool,
+    pub pat_mode: bool,
+    /// May install from the default canvas: gates the link there from
+    /// other canvases, where `install` itself is always false.
+    pub install_default: bool,
+}
+/// Which repositories the canvas's App repo pool opens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PoolMode {
+    All,
+    Selected,
+    #[default]
+    None,
 }
 #[derive(Clone, Default, PartialEq)]
 pub struct HostGrantView {
@@ -71,7 +102,6 @@ pub enum ConnectionIntent {
     SaveSearch(String),
     RemoveSearch(String),
     SelectSearch(String),
-    GithubRefresh,
     Mode(String),
     Pat(String),
     SavePat,
@@ -82,8 +112,9 @@ pub enum ConnectionIntent {
     ForgetApp,
     LoadRepositories,
     ToggleRepository(i64, bool),
+    /// Stage the pool's mode; applied with `SavePool`.
+    PoolMode(PoolMode),
     SavePool,
-    AllRepositories,
     RevokeHost(String, String),
     Discard(String),
 }
@@ -98,6 +129,7 @@ pub fn ConnectionsView(
 ) -> Element {
     let mut selected = use_signal(move || initial);
     let mut query = use_signal(String::new);
+    let more = use_signal(|| false);
     let needle = query().trim().to_lowercase();
     let mut rows: Vec<ListRow> = data
         .search
@@ -240,83 +272,7 @@ pub fn ConnectionsView(
                         }
                 }
                     } else if current == "github" {
-                section { class: "provider-card", id: "settings-github", h3 { "GitHub" }
-                    p { class: "settings-help", "App and PAT configurations coexist. Switching the active source preserves stored configuration. PAT permissions are not constrained by the App repository pool." }
-                    label { class: "provider-field", "Active GitHub source"
-                        select { class: "settings-input", value: data.github.mode, disabled: data.github.status.pending,
-                            onchange: move |event| on_intent.call(ConnectionIntent::Mode(event.value())),
-                            option { value: "app", "GitHub App" } option { value: "pat", "Personal access token" }
-                        }
-                    }
-                    ActionButton { label: "Refresh GitHub status", busy: data.github.status.pending,
-                        onclick: move |_| on_intent.call(ConnectionIntent::GithubRefresh) }
-                    p { class: "connection-state", "{data.github.app_status}" }
-                    FormFeedback { status: data.github.status.clone() }
-                    if !github_connect { p { class: "settings-help", "Connect GitHub from the default canvas; the connection applies to every canvas." } }
-                    if github_connect && data.github.can_setup {
-                        Field { id: "github-organization", label: "Organization login (blank for personal account)", value: data.github.org,
-                            oninput: move |value| on_intent.call(ConnectionIntent::Organization(value)) }
-                        if org_valid { a { class: "ui-button", href: setup_href, target: "_blank", rel: "noopener noreferrer", "Set up GitHub App (opens GitHub)" } }
-                        else { p { class: "ui-error", "Use letters, numbers and hyphens for an organization login." } }
-                    }
-                    if github_connect && data.github.can_install { a { class: "ui-button", href: "{api}/auth/github/start", target: "_blank", rel: "noopener noreferrer", "Install / reconnect GitHub App" } }
-                    for installation in data.github.installations {
-                        div { class: "connection-installation", key: "{installation.id}", span { "{installation.label}" }
-                            if installation.suspended { span { "Suspended on GitHub" } }
-                            ActionButton { label: "Use installation", disabled: installation.suspended || data.github.status.pending,
-                                onclick: move |_| on_intent.call(ConnectionIntent::SelectInstallation(installation.id)) }
-                        }
-                    }
-                    div { class: "ui-actions",
-                        if data.github.can_disconnect {
-                            ActionButton { label: "Uninstall installation from GitHub…", tone: ButtonTone::Danger, disabled: data.github.status.pending,
-                                onclick: move |_| on_intent.call(ConnectionIntent::Disconnect) }
-                        }
-                        if data.github.can_forget {
-                            ActionButton { label: "Forget local App registration…", tone: ButtonTone::Danger, disabled: data.github.status.pending,
-                                onclick: move |_| on_intent.call(ConnectionIntent::ForgetApp) }
-                        }
-                    }
-                    h4 { "Personal access token" }
-                    p { class: "connection-state", "{data.github.pat_status}" }
-                    Field { id: "github-pat", label: "New personal access token", secret: true, value: data.github.pat.clone(), disabled: data.github.pat_form.pending,
-                        oninput: move |value| on_intent.call(ConnectionIntent::Pat(value)) }
-                    p { class: "settings-help", "Apply validates with GitHub. A failed replacement keeps the existing token. Removing it here does not revoke it on GitHub." }
-                    div { class: "ui-actions",
-                        ActionButton { label: "Validate and apply PAT", busy: data.github.pat_form.pending, disabled: data.github.pat.trim().is_empty(),
-                            onclick: move |_| on_intent.call(ConnectionIntent::SavePat) }
-                        ActionButton { label: "Cancel PAT replacement", disabled: data.github.pat_form.pending || !data.github.pat_form.dirty,
-                            onclick: move |_| on_intent.call(ConnectionIntent::Discard("github:pat".into())) }
-                        if data.github.configured {
-                            ActionButton { label: "Remove stored PAT…", tone: ButtonTone::Danger, disabled: data.github.pat_form.pending,
-                                onclick: move |_| on_intent.call(ConnectionIntent::RemovePat) }
-                        }
-                    }
-                    FormFeedback { status: data.github.pat_form.clone() }
-                    h4 { "App repository pool" }
-                    p { class: "settings-help", "Applies only to App access. Choose All explicitly, or save a nonempty selected subset." }
-                    ActionButton { label: "Load installed repositories", busy: data.github.pool_status.pending,
-                        onclick: move |_| on_intent.call(ConnectionIntent::LoadRepositories) }
-                    if let Some(error) = data.github.pool_error { p { role: "alert", class: "ui-error", "{error}" } }
-                    if data.github.pool_loaded {
-                        p { if data.github.pool_active { "Selected subset active" } else { "All installed repositories active" } }
-                        for repo in data.github.repositories.iter().cloned() {
-                            label { class: "provider-discovered", input { r#type: "checkbox", checked: repo.selected, disabled: data.github.pool_status.pending,
-                                onchange: move |event| on_intent.call(ConnectionIntent::ToggleRepository(repo.id, event.checked())) }
-                                "{repo.label}"
-                            }
-                        }
-                        div { class: "ui-actions",
-                            ActionButton { label: "Apply repository pool", busy: data.github.pool_status.pending, disabled: !data.github.pool_status.dirty || !data.github.repositories.iter().any(|repo| repo.selected),
-                                onclick: move |_| on_intent.call(ConnectionIntent::SavePool) }
-                            ActionButton { label: "Use all installed repositories…", disabled: data.github.pool_status.pending,
-                                onclick: move |_| on_intent.call(ConnectionIntent::AllRepositories) }
-                            ActionButton { label: "Discard pool changes", disabled: data.github.pool_status.pending || !data.github.pool_status.dirty,
-                                onclick: move |_| on_intent.call(ConnectionIntent::Discard("github:pool".into())) }
-                        }
-                    }
-                    FormFeedback { status: data.github.pool_status.clone() }
-                }
+                {github_card(data.github.clone(), github_connect, org_valid, setup_href.clone(), more, on_intent)}
                     } else if let Some(grant) = host_item {
                 section { class: "provider-card", id: "settings-private-hosts", key: "{grant.target}", h3 { "{grant.host}" }
                     p { class: "settings-help", "Grants are per agent, host and pinned address. Revoking removes all addresses for this host on that agent, affecting subsequent requests; other agents are unchanged." }
@@ -336,6 +292,236 @@ pub fn ConnectionsView(
                 }
                     }
                     },
+                }
+            }
+        }
+    }
+}
+
+const POOL_MODES: [(PoolMode, &str); 3] = [
+    (PoolMode::All, "All"),
+    (PoolMode::Selected, "Selected"),
+    (PoolMode::None, "None"),
+];
+
+/// Repositories, Connection and Personal access token, each a heading row,
+/// a body and a footer; every button sits at the right of a heading or
+/// footer row.
+fn github_card(
+    github: GithubView,
+    github_connect: bool,
+    org_valid: bool,
+    setup_href: String,
+    mut more: Signal<bool>,
+    on_intent: EventHandler<ConnectionIntent>,
+) -> Element {
+    let api = crate::canvas::ApiBase;
+    let can = github.can;
+    let pool = github.pool_status.clone();
+    let pool_locked = pool.pending || !can.pool_edit || !github.pool_loaded;
+    let picks_locked = pool_locked || github.pool_mode != PoolMode::Selected;
+    let pool_apply = !pool_locked
+        && pool.dirty
+        && (github.pool_mode != PoolMode::Selected
+            || github.repositories.iter().any(|repo| repo.selected));
+    let status = github.status.clone();
+    let status_shown = status.pending || status.error.is_some() || status.note.is_some();
+    let uninstall = github.can_disconnect && can.disconnect && !status.pending;
+    let forget = github.can_forget && can.forget_app && !status.pending;
+    let connection_actions = (if github_connect {
+        github.can_install
+    } else {
+        github.can_setup || github.can_install
+    }) || github.can_disconnect
+        || github.can_forget;
+    let pat = github.pat_form.clone();
+    rsx! {
+        section { class: "provider-card", id: "settings-github", aria_label: "GitHub",
+            if github.connected {
+                section { class: "github-section", id: "github-repositories",
+                    div { class: "github-row",
+                        h4 { "Repositories" }
+                        div { class: "ladder-effort github-segments", role: "radiogroup", aria_label: "Repository access",
+                            for (mode, name) in POOL_MODES {
+                                label { class: "ladder-seg", key: "{name}",
+                                    input { r#type: "radio", name: "github-pool-mode", value: "{name}",
+                                        checked: github.pool_mode == mode, disabled: pool_locked,
+                                        onchange: move |_| on_intent.call(ConnectionIntent::PoolMode(mode)) }
+                                    span { "{name}" }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(error) = github.pool_error.clone() {
+                        div { class: "github-row",
+                            p { role: "alert", class: "ui-error", "{error}" }
+                            ActionButton { label: "Retry", disabled: pool.pending,
+                                aria_label: "Retry loading repositories".to_string(),
+                                onclick: move |_| on_intent.call(ConnectionIntent::LoadRepositories) }
+                        }
+                    } else if !github.pool_loaded {
+                        p { role: "status", class: "ui-secondary", "Loading repositories…" }
+                    }
+                    if github.pool_loaded {
+                        div { class: "github-repos",
+                            for repo in github.repositories.iter().cloned() {
+                                label { class: "provider-discovered", key: "{repo.id}", "data-locked": picks_locked.to_string(),
+                                    input { r#type: "checkbox", disabled: picks_locked,
+                                        checked: match github.pool_mode { PoolMode::All => true, PoolMode::None => false, PoolMode::Selected => repo.selected },
+                                        onchange: move |event| on_intent.call(ConnectionIntent::ToggleRepository(repo.id, event.checked())) }
+                                    "{repo.label}"
+                                }
+                            }
+                        }
+                    }
+                    div { class: "github-row",
+                        FormFeedback { status: pool.clone() }
+                        div { class: "ui-actions github-pool-actions",
+                            ActionButton { label: "Discard", aria_label: "Discard repository changes".to_string(),
+                                disabled: pool.pending || !can.pool_edit || !pool.dirty,
+                                onclick: move |_| on_intent.call(ConnectionIntent::Discard("github:pool".into())) }
+                            match github.pool_mode {
+                                PoolMode::Selected => rsx! {
+                                    ActionButton { label: "Apply", aria_label: "Apply repositories".to_string(), tone: ButtonTone::Primary,
+                                        busy: pool.pending, disabled: !pool_apply,
+                                        onclick: move |_| on_intent.call(ConnectionIntent::SavePool) }
+                                },
+                                PoolMode::All => rsx! {
+                                    DelayedConfirmButton { identity: "github:pool:all", label: "Apply", aria_label: "Apply repositories".to_string(),
+                                        tone: ButtonTone::Primary, disabled: !pool_apply,
+                                        description: "Open every installed repository to this canvas's agents.",
+                                        on_confirm: move |_| on_intent.call(ConnectionIntent::SavePool) }
+                                },
+                                PoolMode::None => rsx! {
+                                    DelayedConfirmButton { identity: "github:pool:none", label: "Apply", aria_label: "Apply repositories".to_string(),
+                                        disabled: !pool_apply,
+                                        description: "Agents keep only repositories granted to them.",
+                                        on_confirm: move |_| on_intent.call(ConnectionIntent::SavePool) }
+                                },
+                            }
+                        }
+                    }
+                }
+            }
+            section { class: "github-section", id: "github-connection",
+                div { class: "github-row",
+                    h4 { "Connection" }
+                    div { class: "ladder-effort github-segments", role: "radiogroup", aria_label: "Active GitHub source",
+                        for (mode, name) in [("app", "App"), ("pat", "PAT")] {
+                            label { class: "ladder-seg", key: "{mode}",
+                                input { r#type: "radio", name: "github-source", value: mode, checked: github.mode == mode,
+                                    disabled: status.pending || !can.pat_mode || (mode == "pat" && !github.configured && github.mode != "pat"),
+                                    onchange: move |_| on_intent.call(ConnectionIntent::Mode(mode.into())) }
+                                span { "{name}" }
+                            }
+                        }
+                    }
+                }
+                p { class: "connection-state", "{github.app_status}" }
+                if connection_actions {
+                    div { class: "github-row github-actions-row",
+                        div { class: "ui-actions",
+                            if !github_connect && (github.can_setup || github.can_install) {
+                                if can.install_default { a { class: "ui-button", href: crate::canvas::default_canvas_url(), "Connect or change GitHub globally ↗" } }
+                                else { ActionButton { label: "Connect or change GitHub globally ↗", disabled: true, onclick: |_| {} } }
+                            }
+                            if github_connect && github.can_install {
+                                if can.install { a { class: "ui-button", href: "{api}/auth/github/start", target: "_blank", rel: "noopener noreferrer",
+                                    aria_label: "Install / reconnect GitHub App", "Install / reconnect App" } }
+                                else { ActionButton { label: "Install / reconnect App", aria_label: "Install / reconnect GitHub App".to_string(), disabled: true, onclick: |_| {} } }
+                            }
+                            if github.can_disconnect || github.can_forget {
+                                div { class: "github-more",
+                                    onkeydown: move |event: KeyboardEvent| {
+                                        if event.key() == Key::Escape && *more.peek() {
+                                            // Escape dismisses the menu, not the native Settings dialog.
+                                            event.prevent_default();
+                                            event.stop_propagation();
+                                            more.set(false);
+                                        }
+                                    },
+                                    button { class: "ui-icon-button", r#type: "button", aria_label: "More GitHub actions", aria_haspopup: "menu",
+                                        aria_expanded: more().to_string(), disabled: !uninstall && !forget,
+                                        onclick: move |_| { let open = more(); more.set(!open); }, "⋯" }
+                                    if more() {
+                                        div { class: "ui-shell-menu-dismiss github-more-dismiss", aria_hidden: "true", onpointerdown: move |_| more.set(false) }
+                                        div { class: "ui-shell-agent-menu github-more-menu", role: "menu", aria_label: "More GitHub actions",
+                                            if github.can_disconnect {
+                                                DelayedConfirmButton { identity: "github:uninstall", label: "Uninstall from GitHub", menu: true, disabled: !uninstall,
+                                                    aria_label: "Uninstall installation from GitHub".to_string(),
+                                                    description: "Removes repository access through this installation on GitHub.",
+                                                    on_confirm: move |_| { more.set(false); on_intent.call(ConnectionIntent::Disconnect) } }
+                                            }
+                                            if github.can_forget {
+                                                DelayedConfirmButton { identity: "github:forget", label: "Forget App", menu: true, disabled: !forget,
+                                                    aria_label: "Forget local App registration".to_string(),
+                                                    description: "Removes Saturn's registration; the App stays on GitHub.",
+                                                    on_confirm: move |_| { more.set(false); on_intent.call(ConnectionIntent::ForgetApp) } }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for installation in github.installations.clone() {
+                    div { class: "github-row connection-installation", key: "{installation.id}",
+                        span { "{installation.label}" }
+                        div { class: "ui-actions",
+                            if installation.suspended { span { class: "settings-badge", "Suspended" } }
+                            ActionButton { label: "Use", aria_label: format!("Use installation {}", installation.label),
+                                disabled: installation.suspended || status.pending || !can.select_installation,
+                                onclick: move |_| on_intent.call(ConnectionIntent::SelectInstallation(installation.id)) }
+                        }
+                    }
+                }
+                if github_connect && github.can_setup {
+                    Field { id: "github-organization", label: "Organization (optional)", value: github.org.clone(), disabled: !can.install,
+                        oninput: move |value| on_intent.call(ConnectionIntent::Organization(value)) }
+                    if !org_valid { p { class: "ui-error", "Use letters, numbers and hyphens for an organization login." } }
+                }
+                if status_shown || (github_connect && github.can_setup) {
+                    div { class: "github-row",
+                        FormFeedback { status: status.clone() }
+                        if github_connect && github.can_setup {
+                            div { class: "ui-actions",
+                                if can.install && org_valid { a { class: "ui-button ui-button-primary", href: setup_href, target: "_blank", rel: "noopener noreferrer",
+                                    aria_label: "Set up GitHub App (opens GitHub)", "Set up App" } }
+                                else { ActionButton { label: "Set up App", aria_label: "Set up GitHub App (opens GitHub)".to_string(), tone: ButtonTone::Primary, disabled: true, onclick: |_| {} } }
+                            }
+                        }
+                    }
+                }
+            }
+            section { class: "github-section", id: "github-token",
+                div { class: "github-row",
+                    h4 { "Personal access token" }
+                    div { class: "ui-actions",
+                        span { class: "settings-badge", "{github.pat_status}" }
+                        if github_connect {
+                            DelayedConfirmButton { identity: "github:pat:remove", label: "Remove", aria_label: "Remove stored PAT".to_string(),
+                                disabled: !github.configured || pat.pending || !can.pat_remove,
+                                description: "Removes the token from Saturn; it is not revoked on GitHub.",
+                                on_confirm: move |_| on_intent.call(ConnectionIntent::RemovePat) }
+                        }
+                    }
+                }
+                // The PAT serves every canvas and is changed from the default
+                // one; elsewhere the section shows its state only.
+                if github_connect {
+                    Field { id: "github-pat", label: "New token", secret: true, value: github.pat.clone(), disabled: pat.pending || !can.pat_save,
+                        oninput: move |value| on_intent.call(ConnectionIntent::Pat(value)) }
+                    div { class: "github-row",
+                        FormFeedback { status: pat.clone() }
+                        div { class: "ui-actions",
+                            ActionButton { label: "Discard", aria_label: "Discard PAT".to_string(), disabled: pat.pending || !pat.dirty,
+                                onclick: move |_| on_intent.call(ConnectionIntent::Discard("github:pat".into())) }
+                            ActionButton { label: "Validate and apply", aria_label: "Validate and apply PAT".to_string(), tone: ButtonTone::Primary,
+                                busy: pat.pending, disabled: github.pat.trim().is_empty() || !can.pat_save,
+                                onclick: move |_| on_intent.call(ConnectionIntent::SavePat) }
+                        }
+                    }
                 }
             }
         }

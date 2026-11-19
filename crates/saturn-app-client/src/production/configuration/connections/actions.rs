@@ -2,6 +2,7 @@ use super::super::providers::actions::confirm;
 use super::state::{host_target, pool_selection};
 use super::*;
 use crate::models::GithubAuthState;
+use crate::net::api::GithubPoolMode;
 
 fn target(action: &ConnectionIntent) -> Option<String> {
     use ConnectionIntent::*;
@@ -11,7 +12,7 @@ fn target(action: &ConnectionIntent) -> Option<String> {
         }
         SelectSearch(_) => "search:selection".into(),
         SavePat | RemovePat => "github:pat".into(),
-        SavePool | AllRepositories => "github:pool".into(),
+        SavePool => "github:pool".into(),
         Mode(_) | SelectInstallation(_) | Disconnect | ForgetApp => "github:status".into(),
         RevokeHost(agent, host) => host_target(agent, host),
         _ => return None,
@@ -28,10 +29,6 @@ impl Context {
         use ConnectionIntent::*;
         let message = match &action {
             RemoveSearch(_) => Some("Remove Saturn's stored search key? A deployment-supplied key may remain effective, and Saturn's existing resolver may select another configured provider. This does not revoke the key upstream."),
-            RemovePat => Some("Remove the stored PAT from Saturn? This does not revoke it on GitHub. Existing server behavior may change the active source."),
-            Disconnect => Some("Uninstall this App installation from GitHub? This is a remote destructive action: all repository access through that installation is removed."),
-            ForgetApp => Some("Forget Saturn's local GitHub App registration? This removes local configuration, not the remote App on GitHub."),
-            AllRepositories => Some("Allow App access to all installed repositories? This clears the selected shared subset. PAT access is unaffected."),
             RevokeHost(_, _) => Some("Revoke all pinned addresses for this host on this agent? Other agents are unchanged; subsequent requests are affected, not already-running requests."),
             _ => None,
         };
@@ -66,12 +63,15 @@ impl Context {
                     if !self.current(&expected, &target, ticket) {
                         return;
                     }
+                    let reload_pool =
+                        target == "github:status" && fresh.as_ref().is_ok_and(super::connected);
                     let mut state = self.state;
                     let mut state = state.write();
                     match (fresh, pool) {
                         (Ok(fresh), Some(Ok(pool))) => {
                             state.snapshot = Some(fresh);
                             state.pool.selected = pool_selection(&pool);
+                            state.pool.mode = Some(pool.mode);
                             state.pool.baseline = Some(pool.clone());
                             state.pool.canonical = Some(pool);
                             state.pool.error = None;
@@ -85,6 +85,11 @@ impl Context {
                         _ => {
                             state.guards.finish(&target, ticket, Err("Request may have applied, but canonical refresh failed. Draft retained; reload to reconcile before retrying.".into()));
                         }
+                    }
+                    drop(state);
+                    // A new installation or source changes which repositories are listed.
+                    if reload_pool {
+                        self.load_pool();
                     }
                 }
                 Err(error) => {
@@ -204,8 +209,9 @@ impl Context {
                 api::post_github_app_deprovision().await
             }
             SavePool => {
-                if draft.pool.selected.is_empty() {
-                    return Err("Select at least one repository, or choose All explicitly.".into());
+                let mode = draft.pool.mode.ok_or("Repositories have not loaded.")?;
+                if mode == GithubPoolMode::Selected && draft.pool.selected.is_empty() {
+                    return Err("Select at least one repository, or choose All.".into());
                 }
                 let current = api::fetch_github_repositories().await.map_err(|_| {
                     "Could not refresh repository pool; draft retained.".to_string()
@@ -214,24 +220,30 @@ impl Context {
                     return Err("Session or target changed.".into());
                 }
                 if draft.pool.baseline.as_ref().is_none_or(|baseline| {
-                    baseline.selection_active != current.selection_active
+                    baseline.mode != current.mode
                         || pool_selection(baseline) != pool_selection(&current)
                 }) {
                     return Err("Repository pool changed since this draft. Reload before applying; draft retained.".into());
                 }
-                if !draft
-                    .pool
-                    .selected
-                    .iter()
-                    .all(|id| current.repositories.iter().any(|repo| repo.id == *id))
-                {
-                    return Err(
-                        "A selected repository is no longer installed. Reload the pool.".into(),
-                    );
+                match mode {
+                    GithubPoolMode::All => api::put_github_pool(Vec::new()).await,
+                    GithubPoolMode::None => api::delete_github_pool().await,
+                    GithubPoolMode::Selected => {
+                        if !draft
+                            .pool
+                            .selected
+                            .iter()
+                            .all(|id| current.repositories.iter().any(|repo| repo.id == *id))
+                        {
+                            return Err(
+                                "A selected repository is no longer installed. Reload the pool."
+                                    .into(),
+                            );
+                        }
+                        api::put_github_pool(draft.pool.selected.iter().copied().collect()).await
+                    }
                 }
-                api::put_github_pool(draft.pool.selected.iter().copied().collect()).await
             }
-            AllRepositories => api::put_github_pool(Vec::new()).await,
             RevokeHost(agent, host) => {
                 if !fresh
                     .hosts

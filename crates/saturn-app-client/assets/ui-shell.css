@@ -344,6 +344,7 @@
 .saturn-ui .ui-shell-avatar-image { position:relative; z-index:1; width:31px; height:31px; border-radius:inherit; object-fit:cover; }
 
 .saturn-ui .ui-inline-confirm{min-width:7.5rem;color:var(--danger,#e78383)}
+.saturn-ui .ui-inline-confirm[data-danger="false"]{color:inherit}.saturn-ui .ui-button-primary.ui-inline-confirm{color:var(--ui-on-action)}
 /* Only "Confirm" is bold, armed or not: the overlaid labels then reserve the
    same width in both states, so arming never moves the button or its neighbours. */
 .saturn-ui .ui-inline-confirm-label>span:last-child{font-weight:600}

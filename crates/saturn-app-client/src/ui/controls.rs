@@ -17,7 +17,7 @@ pub enum ButtonTone {
 }
 
 impl ButtonTone {
-    fn class(self) -> &'static str {
+    pub(crate) fn class(self) -> &'static str {
         match self {
             Self::Primary => "ui-button ui-button-primary",
             Self::Quiet => "ui-button",

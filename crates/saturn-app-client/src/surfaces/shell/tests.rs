@@ -620,3 +620,56 @@ fn switch_fallback_veil_is_opaque_at_full_cover_and_keeps_the_prefixed_test() {
     // lightningcss folds `not ((a) or (-webkit-a))` to `not (a)`; never use it.
     assert!(!css.contains("or (-webkit-backdrop-filter"));
 }
+
+/// #548 for every tone: idle and armed lay out the same two overlaid labels
+/// (only their opacity changes), so arming never changes the width. The
+/// default tone stays Danger.
+#[test]
+fn inline_confirm_reserves_both_labels_in_every_tone() {
+    use crate::ui::ButtonTone;
+    thread_local!(static TONE: std::cell::Cell<Option<ButtonTone>> = const { std::cell::Cell::new(None) });
+    for (tone, class) in [
+        (None, "ui-button ui-button-danger ui-inline-confirm"),
+        (
+            Some(ButtonTone::Danger),
+            "ui-button ui-button-danger ui-inline-confirm",
+        ),
+        (
+            Some(ButtonTone::Primary),
+            "ui-button ui-button-primary ui-inline-confirm",
+        ),
+        (Some(ButtonTone::Quiet), "ui-button ui-inline-confirm"),
+    ] {
+        TONE.with(|cell| cell.set(tone));
+        let html = render(|| match TONE.with(|cell| cell.get()) {
+            None => {
+                rsx! { DelayedConfirmButton { identity: "x", label: "Apply", on_confirm: |_| {} } }
+            }
+            Some(tone) => {
+                rsx! { DelayedConfirmButton { identity: "x", label: "Apply", tone, on_confirm: |_| {} } }
+            }
+        });
+        assert!(html.contains(&format!("class=\"{class}\"")), "{html}");
+        let label = html
+            .split("class=\"ui-inline-confirm-label\"")
+            .nth(1)
+            .expect("overlaid labels");
+        assert!(label.contains("opacity:1\">Apply</span>"), "{label}");
+        assert!(label.contains("opacity:0\">Confirm</span>"), "{label}");
+    }
+    // No tone gets a rule that sizes an inline confirm differently.
+    let css = include_str!("../../../assets/ui-shell.css");
+    for rule in css
+        .split('}')
+        .filter(|rule| rule.contains("ui-inline-confirm"))
+    {
+        if rule.contains("ui-button-primary") || rule.contains("data-danger") {
+            assert!(
+                !["width", "padding", "font", "letter-spacing"]
+                    .iter()
+                    .any(|property| rule.contains(property)),
+                "{rule}"
+            );
+        }
+    }
+}

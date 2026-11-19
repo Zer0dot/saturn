@@ -73,6 +73,22 @@ pub fn scoped_key(base: &str) -> Cow<'_, str> {
     }
 }
 
+/// The default canvas, opened on Connections' GitHub row (the production UI
+/// honours `config=connections`), keeping this page's query.
+pub fn default_canvas_url() -> String {
+    #[cfg(target_arch = "wasm32")]
+    let search = web_sys::window()
+        .and_then(|window| window.location().search().ok())
+        .unwrap_or_default();
+    #[cfg(not(target_arch = "wasm32"))]
+    let search = String::new();
+    let search = search.trim_start_matches('?');
+    if search.is_empty() {
+        "/?config=connections".to_string()
+    } else {
+        format!("/?{search}&config=connections")
+    }
+}
 /// Invite link into this page's canvas: `{origin}{prefix}/#/invite/{token}`.
 pub fn invite_url(origin: &str, token: &str) -> String {
     format!("{origin}{}/#/invite/{token}", prefix())

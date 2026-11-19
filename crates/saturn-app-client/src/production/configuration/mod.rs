@@ -1,6 +1,7 @@
 #[allow(dead_code)]
 mod connections;
 mod data;
+mod deep_link;
 mod draft;
 mod integrations;
 mod lifecycle;
@@ -246,6 +247,16 @@ pub(super) fn use_configuration_with_controls(
             precreate.on_guard,
             management.on_guard,
         ],
+    });
+
+    // Opened from another canvas's "Connect or change GitHub globally".
+    let mut deep_link = use_signal(deep_link::requested);
+    use_effect(move || {
+        let signed_in = context.user.read().user.is_some() && state.read().user.is_some();
+        if signed_in && *deep_link.peek() && context.session_ready() {
+            deep_link.set(false);
+            context.navigate(Destination::SettingsCategory(Category::Connections));
+        }
     });
 
     let session = state.peek().life.session;

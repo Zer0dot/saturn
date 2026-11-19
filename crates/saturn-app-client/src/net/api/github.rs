@@ -11,11 +11,45 @@ pub struct GithubRepoItem {
     pub in_pool: bool,
 }
 
+/// Which repositories a canvas's repo pool opens to its agents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GithubPoolMode {
+    /// Every installed repository.
+    All,
+    /// The repositories flagged `in_pool`.
+    Selected,
+    /// None beyond each agent's own grants.
+    None,
+}
+
 /// `GET /auth/github/repositories` response.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct GithubRepoList {
     pub repositories: Vec<GithubRepoItem>,
-    pub selection_active: bool,
+    pub mode: GithubPoolMode,
+    /// What the caller may change.
+    #[serde(default)]
+    pub can: GithubCapabilities,
+}
+
+/// What of the GitHub setup the caller may change, one flag per action;
+/// absent flags deny.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(default)]
+pub struct GithubCapabilities {
+    pub install: bool,
+    pub pool_edit: bool,
+    pub select_installation: bool,
+    pub disconnect: bool,
+    pub forget_app: bool,
+    pub pat_save: bool,
+    pub pat_remove: bool,
+    pub pat_mode: bool,
+    /// May install from the default canvas (offered as a link elsewhere).
+    pub install_default: bool,
+    /// May approve an agent's repository request.
+    pub grant_repo: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -53,6 +87,8 @@ struct GithubStatusResponse {
     pat_key_error: bool,
     #[serde(default)]
     pat_stale: bool,
+    #[serde(default)]
+    can: GithubCapabilities,
 }
 
 /// Combined GitHub state: the App connect-panel half + the PAT half.
@@ -61,6 +97,8 @@ pub struct GithubStatus {
     pub app_source: Option<String>,
     pub auth: GithubAuthState,
     pub pat: GithubPatState,
+    /// What the caller may change.
+    pub can: GithubCapabilities,
 }
 
 /// Maps the PAT half of the status; unknown/absent `auth_mode` = App.
@@ -142,6 +180,7 @@ pub async fn fetch_github_status(force: bool) -> Result<GithubStatus, String> {
     Ok(GithubStatus {
         app_source: body.source.clone(),
         pat: map_github_pat(&body),
+        can: body.can,
         auth: map_github_status(body),
     })
 }
@@ -230,7 +269,19 @@ pub async fn fetch_github_repositories() -> Result<GithubRepoList, String> {
     .await
 }
 
-/// `PUT /auth/github/pool`: sets the repo pool; empty or all-repos clears it.
+/// `DELETE /auth/github/pool`: the pool opens no repository.
+#[cfg_attr(not(feature = "ui-production"), allow(dead_code))]
+pub async fn delete_github_pool() -> Result<(), String> {
+    api_call_unit(
+        delete(&format!("{BASE_URL}/auth/github/pool")),
+        None,
+        "delete_github_pool",
+        true,
+    )
+    .await
+}
+
+/// `PUT /auth/github/pool`: an empty list selects All; a nonempty list stays Selected.
 pub async fn put_github_pool(repo_ids: Vec<i64>) -> Result<(), String> {
     let body = serde_json::json!({ "repo_ids": repo_ids });
     api_call_unit(
@@ -252,6 +303,17 @@ mod status_tests {
 
     fn parse_pat(json: serde_json::Value) -> GithubPatState {
         map_github_pat(&serde_json::from_value(json).expect("status shape"))
+    }
+
+    #[test]
+    fn capabilities_parse_grant_repo_and_absent_flags_deny() {
+        let can: GithubCapabilities =
+            serde_json::from_value(serde_json::json!({ "grant_repo": true })).unwrap();
+        assert!(can.grant_repo);
+        assert!(!can.install);
+        let can: GithubCapabilities = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(can, GithubCapabilities::default());
+        assert!(!can.grant_repo);
     }
 
     #[test]

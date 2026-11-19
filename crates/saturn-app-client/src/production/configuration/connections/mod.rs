@@ -55,11 +55,27 @@ impl Context {
             {
                 return;
             }
-            let mut state = self.state;
-            let mut state = state.write();
-            state.loading = false;
-            match result { Ok(fresh) => { state.snapshot = Some(fresh); state.error = None; },
-                Err(_) => state.error = Some("Could not refresh connections. Last-known state and drafts retained; this is not proof of disconnection.".into()) }
+            let connected = {
+                let mut state = self.state;
+                let mut state = state.write();
+                state.loading = false;
+                match result {
+                    Ok(fresh) => {
+                        let connected = connected(&fresh);
+                        state.snapshot = Some(fresh);
+                        state.error = None;
+                        connected
+                    }
+                    Err(_) => {
+                        state.error = Some("Could not refresh connections. Last-known state and drafts retained; this is not proof of disconnection.".into());
+                        false
+                    }
+                }
+            };
+            // One refresh covers the repositories too.
+            if connected {
+                self.load_pool();
+            }
         });
     }
     fn discard(mut self, target: &str) -> bool {
@@ -71,8 +87,7 @@ impl Context {
         }
         use ConnectionIntent::*;
         match intent {
-            Reload => self.reload(false),
-            GithubRefresh => self.reload(true),
+            Reload => self.reload(true),
             Discard(target) => {
                 self.discard(&target);
             }
@@ -109,16 +124,48 @@ impl Context {
                 {
                     return;
                 }
+                if state.pool.mode != Some(api::GithubPoolMode::Selected) {
+                    return;
+                }
                 if checked {
                     state.pool.selected.insert(id);
                 } else {
                     state.pool.selected.remove(&id);
                 }
-                let dirty = state
-                    .pool
-                    .canonical
-                    .as_ref()
-                    .is_some_and(|pool| state.pool.selected != state::pool_selection(pool));
+                let dirty = state.pool_dirty();
+                state.guards.edit("github:pool", dirty);
+            }
+            PoolMode(mode) => {
+                let mut state = self.state;
+                let mut state = state.write();
+                if state.guards.busy() || state.pool.loading || state.pool.canonical.is_none() {
+                    return;
+                }
+                let mode = match mode {
+                    saturn_app_client::surfaces::settings::connections::PoolMode::All => {
+                        api::GithubPoolMode::All
+                    }
+                    saturn_app_client::surfaces::settings::connections::PoolMode::Selected => {
+                        api::GithubPoolMode::Selected
+                    }
+                    saturn_app_client::surfaces::settings::connections::PoolMode::None => {
+                        api::GithubPoolMode::None
+                    }
+                };
+                // Leaving All for Selected starts from what All showed.
+                if mode == api::GithubPoolMode::Selected
+                    && state.pool.mode == Some(api::GithubPoolMode::All)
+                    && state.pool.selected.is_empty()
+                {
+                    state.pool.selected = state
+                        .pool
+                        .canonical
+                        .iter()
+                        .flat_map(|pool| pool.repositories.iter().map(|repo| repo.id))
+                        .collect();
+                }
+                state.pool.mode = Some(mode);
+                let dirty = state.pool_dirty();
                 state.guards.edit("github:pool", dirty);
             }
             action => self.action(action),
@@ -157,6 +204,13 @@ impl Context {
             }
         });
     }
+}
+/// An installation is connected, so its repository pool can be listed.
+fn connected(snapshot: &Snapshot) -> bool {
+    matches!(
+        snapshot.github.auth,
+        crate::models::GithubAuthState::Connected { .. }
+    )
 }
 async fn fetch(force: bool) -> Result<Snapshot, String> {
     Ok(Snapshot {
@@ -227,7 +281,8 @@ pub fn use_connections(input: SectionsInput) -> SectionsOutput {
         Default::default()
     };
     SectionsOutput {
-        connections: rsx! { ConnectionsView { data, on_intent: move |intent| context.intent(intent) } },
+        connections: rsx! { ConnectionsView { data, on_intent: move |intent| context.intent(intent),
+        initial: super::deep_link::initial_row(super::deep_link::requested()) } },
         targets,
         on_guard,
         read_targets,

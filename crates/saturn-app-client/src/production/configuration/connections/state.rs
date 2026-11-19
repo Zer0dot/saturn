@@ -3,7 +3,7 @@ use super::super::{
     sections::{SectionSession, SectionTarget},
 };
 use crate::models::{HostGrantEntry, WebSearchStatus};
-use crate::net::api::{GithubRepoList, GithubStatus};
+use crate::net::api::{GithubPoolMode, GithubRepoList, GithubStatus};
 use saturn_app_client::surfaces::settings::providers::FormStatus;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,6 +17,8 @@ pub struct Snapshot {
 pub struct Pool {
     pub canonical: Option<GithubRepoList>,
     pub baseline: Option<GithubRepoList>,
+    /// Staged mode; `None` until the pool first loads.
+    pub mode: Option<GithubPoolMode>,
     pub selected: BTreeSet<i64>,
     pub error: Option<String>,
     pub loading: bool,
@@ -42,10 +44,23 @@ impl State {
             .is_none_or(|target| !target.dirty)
         {
             self.pool.selected = pool_selection(&fresh);
+            self.pool.mode = Some(fresh.mode);
             self.pool.baseline = Some(fresh.clone());
         }
         self.pool.canonical = Some(fresh);
         self.pool.error = None;
+    }
+    /// The staged pool differs from the saved one.
+    pub fn pool_dirty(&self) -> bool {
+        let Some(saved) = &self.pool.canonical else {
+            return false;
+        };
+        match self.pool.mode {
+            None => false,
+            Some(mode) if mode != saved.mode => true,
+            Some(GithubPoolMode::Selected) => self.pool.selected != pool_selection(saved),
+            Some(_) => false,
+        }
     }
     pub fn reset_session(&mut self, session: Option<SectionSession>) {
         *self = Self {
@@ -83,17 +98,12 @@ impl State {
         self.keys.remove(id);
         if id == "github:pool" {
             self.pool.baseline = self.pool.canonical.clone();
+            self.pool.mode = self.pool.canonical.as_ref().map(|data| data.mode);
             self.pool.selected = self
                 .pool
                 .canonical
                 .as_ref()
-                .map(|data| {
-                    data.repositories
-                        .iter()
-                        .filter(|repo| repo.in_pool)
-                        .map(|repo| repo.id)
-                        .collect()
-                })
+                .map(pool_selection)
                 .unwrap_or_default();
         }
         true
@@ -144,9 +154,10 @@ mod tests {
     }
     #[test]
     fn pool_refresh_preserves_dirty_selection_and_original_conflict_baseline() {
-        use crate::net::api::GithubRepoItem;
+        use crate::net::api::{GithubPoolMode, GithubRepoItem};
         let pool = |selected| GithubRepoList {
-            selection_active: true,
+            mode: GithubPoolMode::Selected,
+            can: Default::default(),
             repositories: vec![
                 GithubRepoItem {
                     id: 1,
@@ -176,6 +187,34 @@ mod tests {
             pool_selection(state.pool.baseline.as_ref().unwrap()),
             [2].into_iter().collect()
         );
+    }
+    #[test]
+    fn a_staged_mode_is_a_change_until_applied_or_discarded() {
+        use crate::net::api::GithubRepoItem;
+        let saved = GithubRepoList {
+            mode: GithubPoolMode::Selected,
+            can: Default::default(),
+            repositories: vec![GithubRepoItem {
+                id: 1,
+                full_name: "synthetic/one".into(),
+                in_pool: true,
+            }],
+        };
+        let mut state = State::default();
+        state.apply_pool(saved);
+        assert!(!state.pool_dirty());
+        state.pool.mode = Some(GithubPoolMode::All);
+        assert!(state.pool_dirty());
+        state.pool.mode = Some(GithubPoolMode::Selected);
+        assert!(!state.pool_dirty());
+        state.pool.selected.clear();
+        assert!(state.pool_dirty());
+        state.pool.mode = Some(GithubPoolMode::None);
+        state.guards.edit("github:pool", true);
+        assert!(state.discard("github:pool"));
+        assert_eq!(state.pool.mode, Some(GithubPoolMode::Selected));
+        assert_eq!(state.pool.selected, [1].into_iter().collect());
+        assert!(!state.pool_dirty());
     }
     #[test]
     fn host_targets_do_not_alias_with_delimiters_in_host() {

@@ -1,5 +1,6 @@
 use super::state::*;
 use crate::models::{GithubAuthMode, GithubAuthState};
+use crate::net::api::{GithubCapabilities, GithubPoolMode};
 use saturn_app_client::surfaces::settings::connections::*;
 
 pub fn project(state: &State) -> ConnectionsData {
@@ -47,27 +48,36 @@ pub fn project(state: &State) -> ConnectionsData {
         ..Default::default()
     };
     view.pat_status = if github.pat.key_error {
-        "Stored token cannot be decrypted; replace or remove it.".into()
+        "Unreadable".into()
     } else if github.pat.invalid {
-        "GitHub rejected the stored token (invalid or revoked).".into()
-    } else if github.pat.stale {
-        "GitHub unreachable; last-known token status retained.".into()
+        "Rejected by GitHub".into()
     } else if github.pat.configured {
-        format!("Stored token configured{}; status checked, not a guarantee of every repository permission.", github.pat.login.as_ref().map(|login| format!(" for {login}")).unwrap_or_default())
+        let login = github
+            .pat
+            .login
+            .as_ref()
+            .map(|login| format!(" · {login}"))
+            .unwrap_or_default();
+        let stale = if github.pat.stale {
+            " · unverified"
+        } else {
+            ""
+        };
+        format!("Stored{login}{stale}")
     } else {
-        "No token stored.".into()
+        "None stored".into()
     };
     match &github.auth {
-        GithubAuthState::Unknown => view.app_status = "App status unavailable.".into(),
+        GithubAuthState::Unknown => view.app_status = "Status unavailable".into(),
         GithubAuthState::NotProvisioned => {
-            view.app_status = "GitHub App setup required.".into();
+            view.app_status = "Not set up".into();
             view.can_setup = true;
         }
         GithubAuthState::KeyError => {
-            view.app_status = "Stored App key cannot be decrypted. Forget the local registration to re-provision.".into();
+            view.app_status = "App key unreadable".into();
             view.can_forget = github.app_source.as_deref() == Some("manifest");
             if !view.can_forget {
-                view.app_status = "Stored App key cannot be decrypted; deployment-managed registration must be repaired by the operator.".into();
+                view.app_status.push_str(" · deployment-managed");
             }
         }
         GithubAuthState::AppUnreachable {
@@ -75,17 +85,15 @@ pub fn project(state: &State) -> ConnectionsData {
             owner_login,
         } => {
             view.app_status = format!(
-                "App missing or unreachable at GitHub{}.",
+                "App unreachable on GitHub{}",
                 owner_login
                     .as_ref()
-                    .map(|owner| format!(" ({owner})"))
+                    .map(|owner| format!(" · {owner}"))
                     .unwrap_or_default()
             );
             view.can_forget = source.as_deref() == Some("manifest");
             if !view.can_forget {
-                view.app_status.push_str(
-                    " Deployment-configured App; ask the operator to repair its configuration.",
-                );
+                view.app_status.push_str(" · deployment-managed");
             }
         }
         GithubAuthState::Provisioned {
@@ -93,7 +101,7 @@ pub fn project(state: &State) -> ConnectionsData {
             owner_login,
         } => {
             view.app_status = format!(
-                "App registered{}; installation required.",
+                "Registered{} · not installed",
                 owner_login
                     .as_ref()
                     .map(|owner| format!(" for {owner}"))
@@ -103,7 +111,7 @@ pub fn project(state: &State) -> ConnectionsData {
             view.can_forget = source.as_deref() == Some("manifest");
         }
         GithubAuthState::PickInstallation { candidates } => {
-            view.app_status = "Choose a GitHub App installation.".into();
+            view.app_status = "Choose an installation".into();
             view.can_install = true;
             view.installations = candidates
                 .iter()
@@ -124,15 +132,26 @@ pub fn project(state: &State) -> ConnectionsData {
         GithubAuthState::Connected {
             account,
             bot_login,
-            repository_selection,
             connected_by,
             source,
             suspended,
             stale,
+            ..
         } => {
-            view.app_status = format!("Connected to {account}; bot {bot_login}; repository access: {repository_selection}{}{}{}.",
-                if *suspended { "; suspended at GitHub" } else { "" }, if *stale { "; GitHub unreachable, last-known status" } else { "" },
-                connected_by.as_ref().map(|user| format!("; connected by {}", user.display_name)).unwrap_or_default());
+            view.app_status = format!(
+                "Connected to {account} as {bot_login}{}{}{}",
+                connected_by
+                    .as_ref()
+                    .map(|user| format!(" · by {}", user.display_name))
+                    .unwrap_or_default(),
+                if *suspended {
+                    " · suspended on GitHub"
+                } else {
+                    ""
+                },
+                if *stale { " · GitHub unreachable" } else { "" },
+            );
+            view.connected = true;
             view.can_install = true;
             view.can_disconnect = true;
             view.can_forget = source.as_deref() == Some("manifest");
@@ -141,8 +160,14 @@ pub fn project(state: &State) -> ConnectionsData {
     view.pool_loaded = state.pool.canonical.is_some();
     view.pool_error = state.pool.error.clone();
     view.pool_status.pending |= state.pool.loading;
+    view.can = github_can(github.can);
     if let Some(pool) = &state.pool.canonical {
-        view.pool_active = pool.selection_active;
+        view.pool_mode = match state.pool.mode.unwrap_or(pool.mode) {
+            GithubPoolMode::All => PoolMode::All,
+            GithubPoolMode::Selected => PoolMode::Selected,
+            GithubPoolMode::None => PoolMode::None,
+        };
+        view.can.pool_edit = pool.can.pool_edit;
         view.repositories = pool
             .repositories
             .iter()
@@ -171,4 +196,18 @@ pub fn project(state: &State) -> ConnectionsData {
     }
     data.hosts = grouped.into_values().collect();
     data
+}
+
+fn github_can(can: GithubCapabilities) -> GithubCan {
+    GithubCan {
+        install: can.install,
+        pool_edit: can.pool_edit,
+        select_installation: can.select_installation,
+        disconnect: can.disconnect,
+        forget_app: can.forget_app,
+        pat_save: can.pat_save,
+        pat_remove: can.pat_remove,
+        pat_mode: can.pat_mode,
+        install_default: can.install_default,
+    }
 }
