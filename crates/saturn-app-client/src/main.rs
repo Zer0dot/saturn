@@ -164,6 +164,8 @@ fn App() -> Element {
         if let Some(stored) = helpers::storage::get_json::<UiSettings>(UI_SETTINGS_KEY) {
             let mut ui_w = ui.write();
             ui_w.agent_panel_font_scale = stored.font_scale.clamp(0.5, 2.0);
+            ui_w.chat_width =
+                settings::chat_width(stored.chat_width.unwrap_or(settings::CHAT_WIDTH_DEFAULT));
             ui_w.sidebar_open = stored.sidebar_open;
             ui_w.agent_panel_open = stored.agent_panel_open;
             if let Some(v) = stored.typewriter_enabled {
@@ -960,6 +962,7 @@ fn LegacyRoot(visible: bool, dev_panel_open: bool) -> Element {
 
 #[derive(Clone, PartialEq)]
 struct PersistedUi {
+    chat_width: u32,
     font_scale: f64,
     sidebar_open: bool,
     agent_panel_open: bool,
@@ -975,6 +978,7 @@ struct PersistedUi {
 impl From<&UiState> for PersistedUi {
     fn from(ui: &UiState) -> Self {
         Self {
+            chat_width: settings::chat_width(ui.chat_width),
             font_scale: ui.agent_panel_font_scale,
             sidebar_open: ui.sidebar_open,
             agent_panel_open: ui.agent_panel_open,
@@ -992,6 +996,7 @@ impl From<&UiState> for PersistedUi {
 impl PersistedUi {
     fn into_settings(self) -> UiSettings {
         UiSettings {
+            chat_width: Some(self.chat_width),
             font_scale: self.font_scale,
             sidebar_open: self.sidebar_open,
             agent_panel_open: self.agent_panel_open,

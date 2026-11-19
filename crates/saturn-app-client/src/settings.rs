@@ -2,6 +2,14 @@
 
 use crate::models::SimParams;
 
+pub const CHAT_WIDTH_DEFAULT: u32 = 700;
+pub const CHAT_WIDTH_MIN: u32 = 560;
+pub const CHAT_WIDTH_MAX: u32 = 1400;
+
+pub fn chat_width(value: u32) -> u32 {
+    value.clamp(CHAT_WIDTH_MIN, CHAT_WIDTH_MAX)
+}
+
 pub const DEV_SETTINGS_KEY: &str = "saturn_dev_settings";
 pub const SIM_SETTINGS_KEY: &str = "saturn_settings_sim";
 pub const UI_SETTINGS_KEY: &str = "saturn_settings_ui";
@@ -45,6 +53,8 @@ pub struct DraftSettings {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct UiSettings {
+    #[serde(default)]
+    pub chat_width: Option<u32>,
     pub font_scale: f64,
     pub sidebar_open: bool,
     pub agent_panel_open: bool,
@@ -67,6 +77,26 @@ pub struct UiSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_width_keeps_old_preferences_and_bounds_saved_values() {
+        let old = r#"{"font_scale":1.0,"sidebar_open":true,"agent_panel_open":true}"#;
+        let mut preferences: UiSettings = serde_json::from_str(old).unwrap();
+        assert_eq!(preferences.chat_width, None);
+        assert_eq!(chat_width(CHAT_WIDTH_DEFAULT), 700);
+        for (value, expected) in [
+            (0, 560),
+            (560, 560),
+            (700, 700),
+            (1400, 1400),
+            (u32::MAX, 1400),
+        ] {
+            preferences.chat_width = Some(value);
+            let saved = serde_json::to_string(&preferences).unwrap();
+            let restored: UiSettings = serde_json::from_str(&saved).unwrap();
+            assert_eq!(chat_width(restored.chat_width.unwrap()), expected);
+        }
+    }
 
     #[test]
     fn ui_settings_without_hotkey_hints_field_loads_as_none() {

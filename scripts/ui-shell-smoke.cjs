@@ -183,6 +183,48 @@ async function exerciseComposed(browser, baseUrl, traffic, errors) {
   }
 }
 
+// Release-compiled production App; controlled loopback transport, not runtime proof.
+async function exerciseChatWidth(browser) {
+ const base=new URL(process.env.UI_PRODUCTION_URL||'http://127.0.0.1:8140/');
+ assert.ok(['127.0.0.1','localhost'].includes(base.hostname));
+ for(const width of [2560,390]) {
+  const context=await browser.newContext({viewport:{width,height:1000}});
+  await context.routeWebSocket('**/ws',s=>{s.send(JSON.stringify({type:'welcome',user_id:'test-user',positions:[],users:[]}));s.onMessage(()=>{});});
+  await context.request.post(new URL('/__test/control',base).href,{data:{reset:true}});
+  const page=await context.newPage(),errors=[];page.on('pageerror',e=>errors.push(e.message));
+  const url=new URL(base);url.searchParams.set('ui-production','1');await page.goto(url.href);
+  const select=async()=>{await page.locator('[data-production-ui="opt-in"]').waitFor();await page.locator('.ui-shell-agent-row').filter({hasText:'Atlas'}).first().waitFor({state:'attached'});await page.keyboard.press('Control+e');const input=page.getByRole('combobox',{name:'Find agent'});await input.fill('Atlas');await page.locator('[id$="-result-atlas"]').waitFor();await input.press('Enter');await page.locator('.cv-entry').first().waitFor();};
+  await select();await page.locator('.cv-composer-text').fill('Retain width draft');
+  const settings=page.getByRole('dialog',{name:'Settings',exact:true});
+  const open=async()=>{await page.getByRole('button',{name:'Open Settings',exact:true}).click();await settings.waitFor();await settings.getByRole('button',{name:'General',exact:true}).click();await settings.getByRole('slider',{name:/Chat width/}).waitFor();};
+  const close=async()=>{await settings.getByRole('button',{name:'Close Settings',exact:true}).click();await settings.waitFor({state:'hidden'});};
+  const slider=settings.getByRole('slider',{name:/Chat width/});
+  const measure=()=>page.evaluate(()=>{const rect=selector=>{const r=document.querySelector(selector).getBoundingClientRect();return {x:r.x,y:r.y,width:r.width,right:r.right}};return {transcript:rect('.cv-transcript-content'),entry:rect('.cv-entry'),composer:rect('.cv-composer'),host:rect('.ui-shell-composer'),overflow:document.documentElement.scrollWidth>innerWidth||document.body.scrollWidth>innerWidth};});
+  const verify=async value=>{
+   await page.waitForFunction(v=>getComputedStyle(document.querySelector('[data-production-ui]')).getPropertyValue('--ui-chat-width').trim()===v+'px',value);
+   const m=await measure();const expected=Math.min(value,width===390?284:value);
+   assert.ok(Math.abs(m.transcript.width-expected)<1,JSON.stringify(m));
+   for(const r of[m.entry,m.composer,m.host]){assert.ok(Math.abs(r.width-m.transcript.width)<1,JSON.stringify(m));assert.ok(Math.abs(r.x-m.transcript.x)<1,JSON.stringify(m));assert.ok(r.x>=0&&r.right<=width+1);}
+   assert.equal(m.overflow,false);return m;
+  };
+  await verify(700);await open();assert.equal(await slider.inputValue(),'700');
+  await slider.focus();await slider.press('Home');assert.equal(await slider.inputValue(),'560');await verify(560);
+  await slider.press('ArrowRight');assert.equal(await slider.inputValue(),'580');
+  await slider.press('End');assert.equal(await slider.inputValue(),'1400');await verify(1400);
+  // Native pointer interaction, not a scripted input event.
+  const box=await slider.boundingBox();await page.mouse.click(box.x+box.width/2,box.y+box.height/2);
+  const pointer=Number(await slider.inputValue());assert.ok(pointer>560&&pointer<1400);await verify(pointer);
+  await slider.press('End');await close();const before=await verify(1400);
+  assert.equal(await page.locator('.cv-composer-text').inputValue(),'Retain width draft');
+  const frames=await page.evaluate(()=>new Promise(resolve=>{const values=[];const tick=()=>{const a=document.querySelector('.cv-entry').getBoundingClientRect(),b=document.querySelector('.cv-composer').getBoundingClientRect();values.push([a.x,a.width,b.x,b.width,b.y]);if(values.length===4)resolve(values);else requestAnimationFrame(tick)};requestAnimationFrame(tick)}));
+  assert.ok(frames.every(f=>f.every((v,i)=>Math.abs(v-frames[0][i])<1)),'settled width must not jump across frames');
+  await page.reload();await select();const restored=await verify(1400);assert.ok(Math.abs(before.composer.width-restored.composer.width)<1);
+  await open();assert.equal(await slider.inputValue(),'1400');await slider.press('Home');await slider.press('ArrowRight');await slider.press('ArrowRight');await slider.press('ArrowRight');await slider.press('ArrowRight');await slider.press('ArrowRight');await slider.press('ArrowRight');await slider.press('ArrowRight');assert.equal(await slider.inputValue(),'700');await close();await verify(700);
+  assert.deepEqual(errors,[]);await context.close();
+ }
+ console.log('Production Chat width widescreen+narrow PASS (controlled transport)');
+}
+
 // Compiled production UI with controlled loopback REST/SSE, not runtime proof.
 async function exerciseLauncherCreate(browser) {
  const base = new URL(process.env.UI_PRODUCTION_URL || 'http://127.0.0.1:8140/');
@@ -280,6 +322,7 @@ async function exerciseLauncherCreate(browser) {
   const browser = await chromium.launch({ headless: true,
     ...(process.env.CHROMIUM_PATH ? { executablePath: process.env.CHROMIUM_PATH } : {}) });
   try {
+    if (process.env.UI_CHAT_WIDTH === '1') { await exerciseChatWidth(browser); return; }
     if (process.env.UI_LAUNCHER_CREATE === '1') { await exerciseLauncherCreate(browser); return; }
     const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
     const traffic = [], errors = [];

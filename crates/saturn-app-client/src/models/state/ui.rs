@@ -102,6 +102,8 @@ pub struct UiState {
     /// Zoom factor applied to the right agent panel (chat/config/inbox).
     /// 1.0 = default, 0.7..=1.6 is the dev-panel slider range.
     pub agent_panel_font_scale: f64,
+    /// Production chat column maximum in CSS pixels; viewport limits still apply.
+    pub chat_width: u32,
     /// Set (e.g. by the Files panel) to request scroll-to-entry `(agent_id,
     /// created_at)` in that agent's history view; cleared by HistoryView after.
     pub scroll_target: Option<(String, f64)>,
@@ -191,6 +193,7 @@ impl Default for UiState {
             focus_name_edit: None,
             focus_composer: None,
             agent_panel_font_scale: 1.0,
+            chat_width: crate::settings::CHAT_WIDTH_DEFAULT,
             scroll_target: None,
             drag_snapshot: None,
             pending_settle_broadcast: false,

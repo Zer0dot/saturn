@@ -2,6 +2,7 @@ use dioxus::prelude::*;
 use saturn_app_client::ui::ToggleField;
 
 use crate::models::{SimState, UiState};
+use crate::settings::{chat_width, CHAT_WIDTH_MAX, CHAT_WIDTH_MIN};
 
 #[component]
 pub(super) fn Preferences() -> Element {
@@ -15,6 +16,10 @@ pub(super) fn Preferences() -> Element {
             p { class: "ui-secondary", "Saved in this browser, shared with the legacy UI." }
             ToggleField { id: "production-hotkey-hints", label: "Show shortcut hints", checked: preferences.show_hotkey_hints,
                 onchange: move |value| ui.write().show_hotkey_hints = value }
+            label { r#for: "production-chat-width", "Chat width · {preferences.chat_width}px" }
+            input { id: "production-chat-width", r#type: "range", min: CHAT_WIDTH_MIN, max: CHAT_WIDTH_MAX, step: "20", value: preferences.chat_width,
+                aria_valuetext: "{preferences.chat_width} pixels",
+                oninput: move |event| { if let Ok(value) = event.value().parse::<u32>() { ui.write().chat_width = chat_width(value); } } }
             label { r#for: "production-font-scale", "Panel font · {(preferences.agent_panel_font_scale * 100.0).round()}%" }
             input { id: "production-font-scale", r#type: "range", min: "50", max: "200", step: "5", value: preferences.agent_panel_font_scale * 100.0,
                 oninput: move |event| { if let Some(value) = bounded(&event.value(), 50.0, 200.0) { ui.write().agent_panel_font_scale = value / 100.0; } } }

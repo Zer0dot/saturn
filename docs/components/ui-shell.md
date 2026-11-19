@@ -23,3 +23,8 @@ cannot navigate over a newer selection or another signed-in user's session.
 Compiled controlled-transport regression (not real-runtime evidence): run
 `scripts/serve-ui-production-test.py` against the release production App, then
 `UI_LAUNCHER_CREATE=1 UI_PRODUCTION_URL=http://127.0.0.1:8140/ node scripts/ui-shell-smoke.cjs`.
+
+Production Settings → General includes Chat width (560–1400px; default 700px).
+It previews immediately and follows the browser's UI preferences on reload.
+Transcript, queue and composer share the width; the viewport and open panels
+still constrain it on smaller screens. Classic UI is unaffected.

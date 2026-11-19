@@ -8,7 +8,7 @@
     --ui-shell-drawer-target: min(var(--ui-shell-inspector-width,410px), max(0px, calc(100cqw - var(--ui-shell-width))));
     --ui-shell-motion-reduced: 0;
     --ui-shell-safe: calc(var(--ui-shell-width) + 24px);
-    --ui-shell-column: min(700px, max(0px, calc(100cqw - var(--ui-shell-drawer) - var(--ui-shell-safe) - 24px)));
+    --ui-shell-column: min(var(--ui-chat-width,700px), max(0px, calc(100cqw - var(--ui-shell-drawer) - var(--ui-shell-safe) - 24px)));
     /* Prefer the viewport axis; panels constrain it only when it cannot fit. */
     --ui-shell-left: clamp(var(--ui-shell-safe), calc((100cqw - var(--ui-shell-column))/2), max(var(--ui-shell-safe), calc(100cqw - var(--ui-shell-drawer) - 24px - var(--ui-shell-column))));
     --ui-shell-transcript-inset: calc(var(--ui-shell-left) - var(--ui-shell-content-start));
@@ -245,7 +245,7 @@
    column. It cannot squeeze an input to 26px or move it off the viewport. */
 .saturn-ui .ui-shell-nav-backdrop { position: absolute; inset: 0; z-index: 3; border: 0; padding: 0; background: #0004; }
 @media (max-width:899px) {
-    .saturn-ui .ui-shell { --ui-shell-content-start: 58px; --ui-shell-safe: 82px; --ui-shell-left: max(calc((100cqw - 700px)/2), 82px); --ui-shell-column: min(700px, calc(100cqw - 106px)); }
+    .saturn-ui .ui-shell { --ui-shell-content-start: 58px; --ui-shell-safe: 82px; --ui-shell-left: max(calc((100cqw - var(--ui-chat-width,700px))/2), 82px); --ui-shell-column: min(var(--ui-chat-width,700px), calc(100cqw - 106px)); }
     .saturn-ui .ui-shell-sidebar { max-width: calc(100% - 24px); }
     .saturn-ui .ui-shell-resize { display: none; }
     .saturn-ui .ui-shell-header-actions { max-width: 100%; }
@@ -409,3 +409,7 @@
 .saturn-ui [data-hotkey-hints="false"] .work-map[data-hint=hover] .work-map-hint { opacity: 0; }
 @media (hover: none) { .saturn-ui .work-map-hint { display: none; } }
 @media (prefers-reduced-motion: reduce) { .saturn-ui .work-map-plane[data-animate=true], .saturn-ui .work-map-hint, .saturn-ui .work-map-node { transition: none; } }
+
+/* The production width preference owns one shared transcript/composer column. */
+.saturn-ui [data-production-ui] .ui-shell-conversation .cv-entry,
+.saturn-ui [data-production-ui] .ui-shell-composer .cv-composer { max-width: none; }

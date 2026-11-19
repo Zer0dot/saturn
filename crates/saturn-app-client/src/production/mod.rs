@@ -52,6 +52,7 @@ pub(crate) fn ProductionRoot() -> Element {
     let keymap = use_context::<Signal<crate::models::Keymap>>();
     let font_scale = preferences.read().agent_panel_font_scale.clamp(0.5, 2.0);
     let show_hints = preferences.read().show_hotkey_hints;
+    let chat_width = crate::settings::chat_width(preferences.read().chat_width);
     let launcher_hint = keymap
         .read()
         .binding(crate::models::Action::ToggleAgentLauncher)
@@ -393,7 +394,7 @@ pub(crate) fn ProductionRoot() -> Element {
             div { "data-production-ui": "opt-in",
                 // Shared foundation owns tokens/controls; this host owns only
                 // the viewport bound required by percentage-height Shell.
-                style: "height:100dvh;min-height:0;width:100%;overflow:hidden;--cv-scale:{font_scale}",
+                style: "height:100dvh;min-height:0;width:100%;overflow:hidden;--cv-scale:{font_scale};--ui-chat-width:{chat_width}px",
                 "data-hotkey-hints": show_hints.to_string(),
                 ShellFrame {
             direct_create_revision: *direct_create_revision.read(),
