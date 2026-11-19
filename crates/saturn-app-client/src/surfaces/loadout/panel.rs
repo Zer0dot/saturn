@@ -24,7 +24,7 @@ pub fn LoadoutView(
     work_size: usize,
 ) -> Element {
     let prefix = model.instance_id.clone();
-    let blocked = model.readonly || model.loading;
+    let blocked = model.readonly || model.saving || model.loading;
     let mut schedule_picker = use_signal(|| false);
     let mut open_picker = move |kind: PickerKind, schedules: bool| {
         schedule_picker.set(schedules);
@@ -81,7 +81,7 @@ pub fn LoadoutView(
                     StagedTextEditor { id: format!("{prefix}-instructions"), label: "Agent instructions",
                         description: "Adds guidance for this agent only.", value: model.instructions.clone(),
                         dirty: model.instructions != model.saved_instructions,
-                        state: model.instruction_state.clone(), readonly: model.readonly,
+                        state: model.instruction_state.clone(), readonly: blocked,
                         on_input: move |v| on_intent.call(LoadoutIntent::Instructions(v)),
                         on_apply: move |_| on_intent.call(LoadoutIntent::ApplyInstructions),
                         on_reset: move |_| on_intent.call(LoadoutIntent::ResetInstructions), }

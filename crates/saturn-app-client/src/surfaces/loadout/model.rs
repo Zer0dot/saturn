@@ -91,6 +91,7 @@ pub struct LoadoutModel {
     pub keep_workspace: bool,
     pub workspace_status: String,
     pub readonly: bool,
+    pub saving: bool,
     pub loading: bool,
     pub feedback: FeedbackState,
     pub picker: Option<AttachmentPicker>,

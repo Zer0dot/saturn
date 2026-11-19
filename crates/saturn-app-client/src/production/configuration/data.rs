@@ -150,7 +150,8 @@ impl AgentDraft {
             integrations: self.integrations.clone(),
             keep_workspace: false,
             workspace_status: String::new(),
-            readonly: !self.hydrated || busy,
+            readonly: !self.hydrated,
+            saving: busy,
             loading: self.loading,
             feedback,
             picker: self.picker.clone(),
@@ -573,6 +574,24 @@ fn settings_data() -> SettingsData {
 mod tests {
     use super::*;
     use saturn_app_client::surfaces::{EditorKind, EditorRequest};
+
+    #[test]
+    fn pending_loadout_save_locks_editing_without_marking_agent_readonly() {
+        let node = AgentNode::new("agent".into(), "Atlas".into(), None, None, None);
+        let mut draft = AgentDraft::new(&node);
+        let models = ModelsState::default();
+        let tiers = TierModelsState::default();
+        assert!(draft.project(&node.id, &models, &tiers, false).readonly);
+
+        draft.hydrated = true;
+        draft.loading = false;
+        let pending = draft.project(&node.id, &models, &tiers, true);
+        assert!(pending.saving);
+        assert!(!pending.readonly);
+        assert!(pending.instruction_state.is_busy());
+        assert!(matches!(pending.feedback, FeedbackState::Saving));
+        assert!(!draft.project(&node.id, &models, &tiers, false).saving);
+    }
 
     fn request(id: &str) -> EditorRequest {
         EditorRequest {

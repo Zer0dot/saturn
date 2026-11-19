@@ -102,6 +102,7 @@ pub fn fixture_loadout(agent: &str) -> LoadoutModel {
         keep_workspace: true,
         workspace_status: "Protected by Keep workspace".into(),
         readonly: false,
+        saving: false,
         loading: false,
         feedback: FeedbackState::Idle,
         picker: None,
