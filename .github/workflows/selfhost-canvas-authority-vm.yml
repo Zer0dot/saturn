@@ -39,6 +39,14 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
           python3 -m unittest discover -s selfhost/package/canvas_authority_vm -p 'test_*.py'
+      - name: Free disposable runner build space
+        if: runner.environment == 'github-hosted'
+        run: |
+          echo 'Available bytes before SDK cleanup:'
+          df -B1 --output=target,avail "$RUNNER_TEMP"
+          sudo rm -rf -- /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          echo 'Available bytes after SDK cleanup:'
+          df -B1 --output=target,avail "$RUNNER_TEMP"
       - name: Require KVM and enable disposable user namespaces
         run: |
           test -c /dev/kvm

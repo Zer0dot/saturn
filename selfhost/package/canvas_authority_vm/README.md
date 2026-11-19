@@ -23,10 +23,13 @@ owner. Do not run this in parallel with another packaged proof for the candidate
 
 ## Actual path
 
-The job requires accessible `/dev/kvm`, user namespaces, Docker/buildx, at least
-32 GiB free disk and 4 GiB available RAM **before** heavy builds. A standard
-runner with insufficient free disk fails; this workflow does not silently delete
-preinstalled tools or choose a larger/paid runner. Budget: at most 120 minutes,
+Before installing tools, the disposable GitHub-hosted runner prints available
+bytes on the build filesystem before and after removing the four preinstalled
+SDK paths allowlisted by `ci.yml` (.NET, Android, GHC and CodeQL). No workspace or
+credential paths are removed. The job requires accessible `/dev/kvm`, user
+namespaces, Docker/buildx, at least 32 GiB free disk and 4 GiB available RAM
+**before** heavy builds. Insufficient space still fails preflight; there is no
+larger/paid runner fallback. Budget: at most 120 minutes,
 one cold single-architecture guest build, one packaged-launcher build, one boot,
 one browser proof. Dependencies require normal public build downloads; no live
 provider interaction is part of acceptance.
