@@ -2,6 +2,7 @@
 //! and its viz server, each in its own process group, restarted together.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -17,6 +18,8 @@ use crate::router::Client;
 const FAILED_RETRY: Duration = Duration::from_secs(60);
 const EXIT_WINDOW: Duration = Duration::from_secs(60);
 const STOP_GRACE: Duration = Duration::from_secs(10);
+// The supervised child entrypoint propagates this intentional runtime exit.
+const IMPORT_RESTART_EXIT_CODE: i32 = 75;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -183,6 +186,7 @@ struct Run {
 
 enum Outcome {
     Exited,
+    Imported,
     Stopped,
 }
 
@@ -192,6 +196,10 @@ impl Run {
             canvas.state = state;
             canvas.restarts = restarts;
         }
+    }
+
+    fn viz_path(&self) -> PathBuf {
+        self.config.canvas_base.join(&self.id).join("state/viz.db")
     }
 
     fn runtime(&self) -> Command {
@@ -217,6 +225,10 @@ impl Run {
         }
         command
             .env("ROLE", "runtime")
+            .env("SATURN_SUPERVISED_CANVAS", "1")
+            // The runtime stages backups against the same DB the child viz opens,
+            // even when the parent has an explicit Fly viz path.
+            .env("SATURN_DATABASE__VIZ_PATH", self.viz_path())
             .env("SATURN_PATHS__DATA_ROOT", &root)
             .env("SATURN_PATHS__CANVAS_ID", &self.id)
             .env("SATURN_PATHS__USER_STORE", &self.config.store)
@@ -235,7 +247,7 @@ impl Run {
                 "VIZ_SERVER_BIND",
                 format!("127.0.0.1:{}", self.canvas.viz_port),
             )
-            .env("VIZ_DB_PATH", state.join("viz.db"))
+            .env("VIZ_DB_PATH", self.viz_path())
             .env("HOME", state.join("core-home"))
             .env("SQLITE_TMPDIR", state.join("sqlite-tmp"));
         command
@@ -251,6 +263,10 @@ impl Run {
                 return;
             }
             restarts += 1;
+            if matches!(outcome, Outcome::Imported) {
+                // The old runtime and viz are already stopped; this is not a crash.
+                continue;
+            }
             let now = Instant::now();
             exits.push_back(now);
             while exits
@@ -287,7 +303,13 @@ impl Run {
         let mut poll = tokio::time::interval(Duration::from_millis(250));
         let outcome = loop {
             tokio::select! {
-                _ = runtime.child.wait() => break Outcome::Exited,
+                status = runtime.child.wait() => {
+                    break if status.ok().and_then(|status| status.code()) == Some(IMPORT_RESTART_EXIT_CODE) {
+                        Outcome::Imported
+                    } else {
+                        Outcome::Exited
+                    };
+                }
                 _ = wait(&mut viz) => break Outcome::Exited,
                 _ = until_stopped(self.stopped.clone()) => break Outcome::Stopped,
                 _ = poll.tick(), if self.table_state() == State::Starting => {

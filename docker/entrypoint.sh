@@ -179,8 +179,11 @@ while true; do
   EXITED_PID=""
   if wait -n -p EXITED_PID "${CORE_PIDS[@]}"; then STATUS=0; else STATUS=$?; fi
   if [[ "$EXITED_PID" == "$SATURN_PID" && "$STATUS" == "$IMPORT_RESTART_CODE" ]]; then
-    echo "[entrypoint] canvas-import restart — relaunching Saturn only"
-    continue
+    if [[ "$ROLE" != runtime || "${SATURN_SUPERVISED_CANVAS:-0}" != 1 ]]; then
+      echo "[entrypoint] canvas-import restart — relaunching Saturn only"
+      continue
+    fi
+    # Let the supervisor restart both processes so viz consumes its staged DB.
   fi
   shutdown
   exit "$STATUS"

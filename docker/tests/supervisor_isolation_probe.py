@@ -16,6 +16,8 @@ drives their real runtimes through `/c/{id}`. Phases, each ending in a marker:
   CLIENT    the client served at /c/{id}/ through Caddy talks to that canvas only
   POSITIONS graph positions set over one canvas's socket live in that canvas's
             viz server alone: its snapshots and database, never another's
+  BACKUP    a child exports and restores only its own positions, even with
+            an explicit parent viz path; its sibling and Default stay live
   KEYS      a runtime whose credentials key or session secret does not match
             the shared user store refuses to start and leaves the store alone
 """
@@ -23,6 +25,7 @@ import base64
 import hashlib
 import http.client
 import importlib.util
+import io
 import json
 import os
 import re
@@ -31,6 +34,8 @@ import signal
 import socket
 import sqlite3
 import subprocess
+import tarfile
+import tempfile
 import threading
 import time
 import uuid
@@ -53,6 +58,7 @@ wait = two.wait
 DEFAULT, ROUTER, EDGE = sup.DEFAULT, sup.ROUTER, 8080
 VOLUME, CANVASES, TOKEN = Path('/data'), sup.CANVASES, sup.TOKEN
 SITE = Path('/app/static/web/public')
+DEFAULT_VIZ = VOLUME / 'state/viz.db'
 APP_TOKEN = f'ghs_{secrets.token_hex(16)}'
 MINTED = []
 REPO = {'id': 4250, 'full_name': 'probe-org/probe-repo'}
@@ -331,14 +337,18 @@ def create_canvas(client, name):
     return canvas
 
 
-def upload(canvas, name, data):
+def post_file(canvas, route, name, data, content_type):
     boundary = uuid.uuid4().hex
     body = (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{name}"\r\n'
-            'Content-Type: text/plain\r\n\r\n').encode() + data + f'\r\n--{boundary}--\r\n'.encode()
-    path = f'{canvas.api}/files'
-    response, answer = raw(canvas.port, 'POST', path, body, {
+            f'Content-Type: {content_type}\r\n\r\n').encode() + data + f'\r\n--{boundary}--\r\n'.encode()
+    path = canvas.api + route
+    return raw(canvas.port, 'POST', path, body, {
         'Cookie': canvas.client.cookie(canvas.port, path), 'Origin': f'http://127.0.0.1:{canvas.port}',
         'Content-Type': f'multipart/form-data; boundary={boundary}'})
+
+
+def upload(canvas, name, data):
+    response, answer = post_file(canvas, '/files', name, data, 'text/plain')
     assert response.status == 201, (canvas.name, response.status, answer[:300])
     return json.loads(answer)['path']
 
@@ -556,12 +566,69 @@ def client_at_edge(client, a, b, me):
     print('SATURN_ISOLATION_CLIENT=PASS', flush=True)
 
 
+def positions_in_db(path):
+    with closing(sqlite3.connect(f'file:{path}?mode=ro', uri=True)) as db:
+        return {row[0]: (row[1], row[2]) for row in db.execute('SELECT node_id, x, y FROM positions')}
+
+
+def place(socket_, node, spot):
+    x, y = spot
+    socket_.send({'type': 'position_update', 'node_id': node, 'x': x, 'y': y, 'pinned': True})
+
+
+def backup_positions(client, default, a, b, path, viz, node, spot, live):
+    """Round-trip a child backup across its runtime and viz restart, not a volume restart."""
+    login = client.session()
+    edge = Canvas(client, a.name, EDGE)
+    response, bundle = edge.call('GET', '/canvas/export')
+    assert response.status == 200 and response.getheader('Content-Type') == 'application/gzip', response.status
+    with tempfile.TemporaryDirectory() as tmp, tarfile.open(fileobj=io.BytesIO(bundle), mode='r:gz') as archive:
+        archived = Path(tmp) / 'viz.db'
+        with archive.extractfile('viz.db') as member:
+            archived.write_bytes(member.read())
+        assert positions_in_db(archived) == {node[a.name]: spot[a.name]}, 'child export used another viz DB'
+
+    def agents(canvas):
+        return {item['id'] for item in canvas.json('GET', '/agents')}
+
+    controls = (default, b)
+    before = {c.name: (agents(c), positions_in_db(viz[c.name])) for c in controls}
+    new_agent = edge.agent('after-child-export')
+    new_spot = (250.5, -610.25)
+    place(live[a.name], node[a.name], new_spot)
+    wait(lambda: snapshot(EDGE, path[a.name], login).get(node[a.name]) == new_spot, 'child position changed')
+    generations = sup.status_of(client)
+    response, answer = post_file(edge, '/canvas/import', 'canvas.tar.gz', bundle, 'application/gzip')
+    assert response.status == 200, (response.status, answer[:200])
+    assert json.loads(answer) == {'status': 'restarting', 'staged_positions': True}, answer
+
+    def restarted():
+        status = sup.status_of(client).get(a.name, {})
+        return status.get('state') == 'ready' and status.get('restarts', -1) > generations[a.name]['restarts']
+
+    wait(restarted, 'restored child runtime and viz ready', 120)
+    assert node[a.name] in agents(edge) and new_agent not in agents(edge)
+    assert snapshot(EDGE, path[a.name], login) == {node[a.name]: spot[a.name]}
+    assert positions_in_db(viz[a.name]) == {node[a.name]: spot[a.name]}
+    assert sup.status_of(client)[b.name]['restarts'] == generations[b.name]['restarts']
+    for c in controls:
+        # A fresh confirmation on the original socket shows this viz never restarted.
+        frames = len(live[c.name].frames)
+        place(live[c.name], node[c.name], spot[c.name])
+        wait(lambda: any(f.get('type') == 'position_update' and f.get('node_id') == node[c.name]
+                         for f in live[c.name].frames[frames:]), f'{c.name} original socket still live', 30)
+        assert (agents(c), positions_in_db(viz[c.name])) == before[c.name], f'{c.name} changed across child restore'
+    for target in viz.values():
+        assert not target.with_suffix('.db.import').exists(), f'unapplied positions at {target}'
+    print('SATURN_ISOLATION_BACKUP=PASS', flush=True)
+
+
 def positions(client, default, a, b, me):
     """A node placed over one canvas's socket is placed in that canvas alone."""
     login = client.session()
     canvases = (default, a, b)
     path = {c.name: '/ws' if c.name == 'default' else f'/c/{c.name}/ws' for c in canvases}
-    viz = {c.name: VOLUME / 'state/viz.db' if c.name == 'default' else c.root / 'state/viz.db' for c in canvases}
+    viz = {c.name: DEFAULT_VIZ if c.name == 'default' else c.root / 'state/viz.db' for c in canvases}
     node = {c.name: c.agent(f'placed-{c.secret}') for c in canvases}
     spot = {c.name: (100.5 + 10 * i, -200.25 - 10 * i) for i, c in enumerate(canvases)}
     live = {c.name: Socket(EDGE, path[c.name], login) for c in canvases}
@@ -570,8 +637,7 @@ def positions(client, default, a, b, me):
             assert live[c.name].welcome['user_id'] == me, (c.name, live[c.name].welcome['user_id'])
             assert not set(live[c.name].placed()) & set(node.values()), (c.name, live[c.name].placed())
         for c in canvases:
-            x, y = spot[c.name]
-            live[c.name].send({'type': 'position_update', 'node_id': node[c.name], 'x': x, 'y': y, 'pinned': True})
+            place(live[c.name], node[c.name], spot[c.name])
             # The viz server writes the row, then echoes the update to every socket of its canvas.
             wait(lambda: live[c.name].saw(node[c.name]), f'{c.name}: the echo of its own position', 30)
         for c in canvases:
@@ -584,14 +650,14 @@ def positions(client, default, a, b, me):
                 if other is not c:
                     assert node[other.name] not in held, f'{c.name} snapshot holds {other.name} position'
                     assert not live[c.name].saw(node[other.name]), f'{c.name} socket saw {other.name} position'
-            with closing(sqlite3.connect(f'file:{viz[c.name]}?mode=ro', uri=True)) as db:
-                rows = {row[0]: (row[1], row[2]) for row in db.execute('SELECT node_id, x, y FROM positions')}
+            rows = positions_in_db(viz[c.name])
             assert rows.get(node[c.name]) == spot[c.name], (c.name, rows)
             assert not {node[o.name] for o in canvases if o is not c} & set(rows), (c.name, rows)
+        print('SATURN_ISOLATION_POSITIONS=PASS', flush=True)
+        backup_positions(client, default, a, b, path, viz, node, spot, live)
     finally:
         for socket_ in live.values():
             socket_.close()
-    print('SATURN_ISOLATION_POSITIONS=PASS', flush=True)
 
 
 def store_rows(store):
@@ -663,6 +729,7 @@ def main():
     upstream = ThreadingHTTPServer(('127.0.0.1', two.LLM_PORT), Upstream)
     threading.Thread(target=upstream.serve_forever, daemon=True).start()
     env = {'PATH': os.environ['PATH'], 'ROLE': 'tenant', 'SATURN_SELFHOST__MANAGED_VM': 'true',
+           'SATURN_DATABASE__VIZ_PATH': str(DEFAULT_VIZ),
            'SATURN_SELFHOST__OPERATOR_TOKEN': TOKEN, 'SATURN_SESSION__SECRET': secrets.token_hex(32),
            'SATURN_CREDENTIALS__KEY': secrets.token_hex(32), 'MOCK_API_KEY': 'not-a-real-key',
            'SATURN_GITHUB__API_BASE': f'http://127.0.0.1:{two.LLM_PORT}', 'SATURN_GITHUB__APP_ID': '4241',
