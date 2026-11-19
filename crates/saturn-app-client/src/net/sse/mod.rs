@@ -5,7 +5,7 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 
 use crate::models::*;
-use crate::net::api::BASE_URL;
+use crate::net::{api::BASE_URL, github_grant::GithubGrantStatus};
 
 // Same-title prompt updates must invalidate a clean, open Loadout too.
 static AGENT_CONFIGURATION_REVISIONS: GlobalSignal<HashMap<String, u64>> =
@@ -63,6 +63,7 @@ pub struct SseSignals {
     pub files: Signal<FilesState>,
     pub github_auth: Signal<GithubAuthState>,
     pub github_pat: Signal<GithubPatState>,
+    pub github_can_grant: GithubGrantStatus,
     pub toasts: Signal<ToastState>,
     pub users: Signal<UsersState>,
     pub current_user: Signal<CurrentUserState>,
@@ -234,6 +235,7 @@ pub fn connect_sse(ctx: SseSignals) {
                 ask_user_reconnect,
                 graph_pending,
                 current_user_reconnect,
+                ctx.github_can_grant,
             )
             .await;
         });

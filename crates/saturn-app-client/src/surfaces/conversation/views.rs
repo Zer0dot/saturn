@@ -1117,6 +1117,7 @@ pub fn RequestView(request: HumanRequest, on_intent: EventHandler<ConversationIn
                                             button { r#type: "button", class: "cv-option-select",
                                                 aria_label: crate::ui::markdown::markdown_to_plain(option),
                                                 aria_pressed: (question.draft == *option).to_string(),
+                                                disabled: question.withholds(option),
                                                 onclick: {
                                                     let id = id.clone();
                                                     let option = option.clone();

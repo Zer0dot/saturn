@@ -4,12 +4,17 @@ use crate::models::*;
 
 use super::SseSignals;
 
-/// Refetch GitHub status into both halves of the panel state (App + PAT).
-fn refetch_github(github_auth: Signal<GithubAuthState>, github_pat: Signal<GithubPatState>) {
+/// Refetch GitHub status into both halves of the panel state (App + PAT)
+/// and whether this user may approve repo grants.
+fn refetch_github(
+    github_auth: Signal<GithubAuthState>,
+    github_pat: Signal<GithubPatState>,
+    github_can_grant: crate::net::github_grant::GithubGrantStatus,
+) {
     let mut ga = github_auth;
     let mut gp = github_pat;
     wasm_bindgen_futures::spawn_local(async move {
-        if let Ok(s) = crate::net::api::fetch_github_status(false).await {
+        if let Ok(s) = github_can_grant.fetch(false).await {
             ga.set(s.auth);
             gp.set(s.pat);
         }
@@ -25,6 +30,7 @@ pub(super) fn handle_github_connected(
         mut toasts,
         github_auth,
         github_pat,
+        github_can_grant,
         current_user,
         users,
         ..
@@ -34,7 +40,7 @@ pub(super) fn handle_github_connected(
         ToastKind::Success,
         format!("{who} connected GitHub as @{github_login}"),
     );
-    refetch_github(github_auth, github_pat);
+    refetch_github(github_auth, github_pat, github_can_grant);
 }
 
 pub(super) fn handle_github_disconnected(ctx: SseSignals, by_user_id: Option<String>) {
@@ -42,6 +48,7 @@ pub(super) fn handle_github_disconnected(ctx: SseSignals, by_user_id: Option<Str
         mut toasts,
         github_auth,
         github_pat,
+        github_can_grant,
         current_user,
         users,
         ..
@@ -52,7 +59,7 @@ pub(super) fn handle_github_disconnected(ctx: SseSignals, by_user_id: Option<Str
         .push(ToastKind::Info, format!("{who} disconnected GitHub"));
     // Forgetting the installation doesn't forget the App — result may be
     // Provisioned or NotProvisioned, so refetch rather than assume.
-    refetch_github(github_auth, github_pat);
+    refetch_github(github_auth, github_pat, github_can_grant);
 }
 
 pub(super) fn handle_github_app_deprovisioned(ctx: SseSignals, by_user_id: String) {
@@ -60,6 +67,7 @@ pub(super) fn handle_github_app_deprovisioned(ctx: SseSignals, by_user_id: Strin
         mut toasts,
         github_auth,
         github_pat,
+        github_can_grant,
         current_user,
         users,
         ..
@@ -69,7 +77,7 @@ pub(super) fn handle_github_app_deprovisioned(ctx: SseSignals, by_user_id: Strin
         .write()
         .push(ToastKind::Info, format!("{who} reset the GitHub App"));
     // Drops to NOT_PROVISIONED (or NotConfigured); refetch the authoritative shape.
-    refetch_github(github_auth, github_pat);
+    refetch_github(github_auth, github_pat, github_can_grant);
 }
 
 pub(super) fn handle_github_app_provisioned(
@@ -81,6 +89,7 @@ pub(super) fn handle_github_app_provisioned(
         mut toasts,
         github_auth,
         github_pat,
+        github_can_grant,
         current_user,
         users,
         ..
@@ -94,7 +103,7 @@ pub(super) fn handle_github_app_provisioned(
         format!("{who} set up the GitHub App{where_}"),
     );
     // Advances NOT_PROVISIONED → PROVISIONED; refetch for the authoritative shape.
-    refetch_github(github_auth, github_pat);
+    refetch_github(github_auth, github_pat, github_can_grant);
 }
 
 pub(super) fn handle_github_pat_updated(ctx: SseSignals, login: String, by_user_id: String) {
@@ -102,6 +111,7 @@ pub(super) fn handle_github_pat_updated(ctx: SseSignals, login: String, by_user_
         mut toasts,
         github_auth,
         github_pat,
+        github_can_grant,
         current_user,
         users,
         ..
@@ -111,7 +121,7 @@ pub(super) fn handle_github_pat_updated(ctx: SseSignals, login: String, by_user_
         ToastKind::Success,
         format!("{who} set a GitHub access token for @{login}"),
     );
-    refetch_github(github_auth, github_pat);
+    refetch_github(github_auth, github_pat, github_can_grant);
 }
 
 pub(super) fn handle_github_pat_cleared(ctx: SseSignals, by_user_id: String) {
@@ -119,6 +129,7 @@ pub(super) fn handle_github_pat_cleared(ctx: SseSignals, by_user_id: String) {
         mut toasts,
         github_auth,
         github_pat,
+        github_can_grant,
         current_user,
         users,
         ..
@@ -128,7 +139,7 @@ pub(super) fn handle_github_pat_cleared(ctx: SseSignals, by_user_id: String) {
         ToastKind::Info,
         format!("{who} removed the GitHub access token"),
     );
-    refetch_github(github_auth, github_pat);
+    refetch_github(github_auth, github_pat, github_can_grant);
 }
 
 pub(super) fn handle_github_auth_mode_changed(ctx: SseSignals, mode: String, by_user_id: String) {
@@ -136,6 +147,7 @@ pub(super) fn handle_github_auth_mode_changed(ctx: SseSignals, mode: String, by_
         mut toasts,
         github_auth,
         github_pat,
+        github_can_grant,
         current_user,
         users,
         ..
@@ -149,7 +161,7 @@ pub(super) fn handle_github_auth_mode_changed(ctx: SseSignals, mode: String, by_
         ToastKind::Info,
         format!("{who} switched GitHub auth to the {label}"),
     );
-    refetch_github(github_auth, github_pat);
+    refetch_github(github_auth, github_pat, github_can_grant);
 }
 
 /// Actor string for events with an optional actor: `None` = GitHub-side

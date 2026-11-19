@@ -231,10 +231,8 @@ pub enum SystemEvent {
         sub_questions: Vec<crate::db::SubQuestion>,
         /// If set, only this user_id can answer. None = any user (broadcast).
         target_user: Option<String>,
-        /// Credential-collection intent: `integration_credential` / `mcp_credential`
-        /// / `watcher_credential`, or None for plain `ask_user`. Mask input, don't
-        /// echo answers in plaintext. Free-form string (not the internal enum) —
-        /// treat any non-null value ending in `_credential` as credential.
+        /// Callback intent, or None for a plain ask. Only `_credential` suffixes
+        /// require masked input. `github_repo_grant` is an ordinary options ask.
         purpose: Option<String>,
     },
     /// Agent asked another agent via an ephemeral fork. Visualizer renders the

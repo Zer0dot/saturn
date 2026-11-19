@@ -93,6 +93,7 @@ pub(super) fn use_conversation(
     let answers = Answers {
         state: answer_state,
         pending: pending_questions,
+        can_grant: use_context::<crate::net::github_grant::GithubGrantStatus>(),
         actions,
     };
     let request_composer_focus = selection_focus::use_selection_focus(actions);

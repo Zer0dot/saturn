@@ -500,6 +500,7 @@ fn request_failure_keeps_draft_and_resolved_shared_request_is_readonly() {
                 prompt: "Which layout?".into(),
                 options: vec!["Compact".into()],
                 draft: "My custom answer".into(),
+                withheld: Vec::new(),
             }]),
             state: RequestState::Failed("Answer not accepted".into()),
         };
@@ -516,6 +517,7 @@ fn request_failure_keeps_draft_and_resolved_shared_request_is_readonly() {
                 prompt: "Which layout?".into(),
                 options: vec![],
                 draft: "Local draft".into(),
+                withheld: Vec::new(),
             }]),
             state: RequestState::Resolved {
                 answered_by: "Alex".into(),
@@ -528,6 +530,37 @@ fn request_failure_keeps_draft_and_resolved_shared_request_is_readonly() {
     assert!(resolved.contains("Answered by Alex"));
     assert!(!resolved.contains("Submit answer"));
     assert!(!resolved.contains("Local draft"));
+}
+
+#[test]
+fn withheld_option_renders_disabled_and_cannot_be_submitted() {
+    fn request(draft: &str) -> HumanRequest {
+        HumanRequest {
+            id: "grant".into(),
+            agent_name: "Atlas".into(),
+            eligible: true,
+            content: RequestContent::Questions(vec![QuestionDisplay {
+                prompt: "Grant access to acme/api?".into(),
+                options: vec!["Approve".into(), "Deny".into()],
+                draft: draft.into(),
+                withheld: vec!["Approve".into()],
+            }]),
+            state: RequestState::Pending,
+        }
+    }
+    let html = render(|| rsx! { RequestView { request: request(""), on_intent: |_| {} } });
+    let select = |label: &str| {
+        let start = html.find(&format!("aria-label=\"{label}\"")).unwrap();
+        let tag_start = html[..start].rfind("<button").unwrap();
+        let tag_end = start + html[start..].find('>').unwrap();
+        html[tag_start..tag_end].to_string()
+    };
+    assert!(select("Approve").contains("disabled"), "{html}");
+    assert!(!select("Deny").contains("disabled"), "{html}");
+    assert!(html.contains("Refuse to answer"));
+    assert!(!request("Approve").can_submit());
+    assert!(!request(" approve ").can_submit());
+    assert!(request("Deny").can_submit());
 }
 
 #[test]
@@ -623,6 +656,7 @@ fn readonly_composer_and_ineligible_question_are_natively_disabled() {
                 prompt: "Which?".into(),
                 options: vec!["Compact".into()],
                 draft: "Draft".into(),
+                withheld: Vec::new(),
             }]),
             state: RequestState::Pending,
         };
@@ -706,6 +740,7 @@ fn request_anchor_supports_programmatic_focus_without_an_extra_tab_stop() {
                 prompt: "Which layout?".into(),
                 options: vec![],
                 draft: String::new(),
+                withheld: Vec::new(),
             }]),
             state: RequestState::Pending,
         };
@@ -761,6 +796,7 @@ fn request_outcome_has_a_persistent_atomic_polite_status_region() {
                     prompt: "Proceed?".into(),
                     options: vec![],
                     draft: "Yes".into(),
+                    withheld: Vec::new(),
                 }]),
                 state: if resolved {
                     RequestState::Resolved {
@@ -1484,6 +1520,7 @@ fn ordinary_request_has_distinct_refuse_minimize_and_restore_controls() {
                 prompt: "Choose a path".into(),
                 options: vec![],
                 draft: "Kept answer".into(),
+                withheld: Vec::new(),
             }]),
             state,
         }

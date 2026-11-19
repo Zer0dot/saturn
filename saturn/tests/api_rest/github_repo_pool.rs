@@ -309,13 +309,33 @@ async fn an_approved_request_grants_one_agent_a_repository_on_an_empty_canvas() 
     let asker = create_test_agent(pool, "Asker", None).await;
     let bystander = create_test_agent(pool, "Bystander", None).await;
 
+    let (events, mut received) = tokio::sync::broadcast::channel(8);
     let args = json!({ "repo": "acme/beta" });
-    let ToolResult::Success(asked) =
-        exec_tool_with(pool, &asker.id, &host.config, "request_github_repo", args).await
+    let ToolResult::Success(asked) = exec_tool_with_events(
+        pool,
+        &asker.id,
+        &host.config,
+        "request_github_repo",
+        args,
+        &events,
+    )
+    .await
     else {
         panic!("request_github_repo failed");
     };
     assert_eq!(asked["status"], "approval_requested");
+    let persisted = db::get_callback(pool, asked["callback_id"].as_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let event = std::iter::from_fn(|| received.try_recv().ok())
+        .find(|event| event.event_name() == "agent.ask_user")
+        .expect("live user ask");
+    let wire = serde_json::to_value(event).unwrap();
+    assert_eq!(wire["callback_id"], persisted.id);
+    assert_eq!(wire["purpose"], "github_repo_grant");
+    assert_eq!(wire["purpose"].as_str(), persisted.purpose.as_deref());
+    assert!(wire.get("purpose_ref").is_none());
 
     let answer = json!({ "payload": "Approve", "callback_id": asked["callback_id"] });
     let uri = format!("/api/v1/agents/{}/inbox", asker.id);

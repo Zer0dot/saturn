@@ -892,6 +892,15 @@ pub enum GithubAuthMode {
     Pat,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GithubCanGrant {
+    #[default]
+    Unknown,
+    Checking,
+    Allowed,
+    Denied,
+}
+
 /// PAT half of the GitHub connect panel, alongside [`GithubAuthState`] (the
 /// App half). Both configurations coexist; `mode` says which one is active.
 #[derive(Debug, Clone, PartialEq, Default)]

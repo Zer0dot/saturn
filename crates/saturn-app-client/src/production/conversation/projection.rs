@@ -3,8 +3,9 @@ use saturn_app_client::surfaces::conversation::*;
 use saturn_app_client::surfaces::shell::NeedsYouRow;
 use serde_json::Value;
 
+use crate::components::shell::question_answer::withheld_options;
 use crate::helpers::files::{parse_file_refs, upload_url};
-use crate::models::{HistoryEntry, HistoryOrigin, PendingQuestion};
+use crate::models::{GithubCanGrant, HistoryEntry, HistoryOrigin, PendingQuestion};
 
 /// Legacy parity: shown only while the agent is errored; leaving errored clears it.
 pub(super) fn agent_error(node: &crate::models::AgentNode) -> Option<AgentErrorDisplay> {
@@ -65,6 +66,7 @@ pub(super) fn request(
     drafts: &[String],
     submitting: bool,
     error: Option<&String>,
+    can_grant: GithubCanGrant,
 ) -> HumanRequest {
     let content = if protected(question) {
         RequestContent::Protected {
@@ -78,6 +80,11 @@ pub(super) fn request(
                 prompt: question.question.clone(),
                 options: question.options.clone(),
                 draft: drafts.first().cloned().unwrap_or_default(),
+                withheld: withheld_options(
+                    question.purpose.as_deref(),
+                    &question.options,
+                    can_grant,
+                ),
             }]
         } else {
             question
@@ -88,6 +95,7 @@ pub(super) fn request(
                     prompt: sub.question.clone(),
                     options: sub.options.clone(),
                     draft: drafts.get(index).cloned().unwrap_or_default(),
+                    withheld: Vec::new(),
                 })
                 .collect()
         };

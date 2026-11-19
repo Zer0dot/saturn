@@ -117,11 +117,13 @@ fn request() -> HumanRequest {
                 prompt: "Which layout should I use?".into(),
                 options: vec!["Compact".into(), "Comfortable".into()],
                 draft: String::new(),
+                withheld: Vec::new(),
             },
             QuestionDisplay {
                 prompt: "Anything else to keep in mind?".into(),
                 options: vec![],
                 draft: String::new(),
+                withheld: Vec::new(),
             },
         ]),
         state: RequestState::Pending,

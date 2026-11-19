@@ -493,6 +493,7 @@ pub fn MessageInput(agent_id: String) -> Element {
         let q_cb = q.callback_id.clone();
         let q_question = q.question.clone();
         let q_options = q.options.clone();
+        let q_purpose = q.purpose.clone();
         let q_subs = q.sub_questions.clone();
         let dismiss_agent = q_agent.clone();
         let dismiss_cb = q_cb.clone();
@@ -571,6 +572,7 @@ pub fn MessageInput(agent_id: String) -> Element {
                         options: q_options,
                         is_credential: is_cred,
                         sending: sending_answer,
+                        purpose: q_purpose,
                     }
                 }
                 button {

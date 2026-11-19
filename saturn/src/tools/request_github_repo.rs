@@ -198,8 +198,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             options: options.clone(),
             sub_questions: Vec::new(),
             target_user: None,
-            // Rendered as a normal Approve/Deny prompt — not a credential ask.
-            purpose: None,
+            purpose: callback.purpose.clone(),
         },
     );
 

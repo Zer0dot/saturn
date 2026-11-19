@@ -11,7 +11,7 @@ use wasm_bindgen::JsCast;
 use crate::helpers::dom::{add_listener, ListenerHandle};
 use crate::helpers::format::truncate_text;
 use crate::helpers::markdown::{markdown_to_plain, render_markdown};
-use crate::models::{AskUserState, PendingSendsState, SubQuestion, ToastState};
+use crate::models::{AskUserState, GithubCanGrant, PendingSendsState, SubQuestion, ToastState};
 
 /// The answer the Dismiss button submits. Sent verbatim even for a batched ask;
 /// the runtime detects the non-array shape and applies it to every sub-question.
@@ -393,6 +393,32 @@ pub(crate) fn is_credential_purpose(purpose: &Option<String>) -> bool {
         .is_some_and(|p| p.ends_with("_credential"))
 }
 
+/// Suppress approval while checking a repo grant or after an explicit denial.
+pub(crate) fn withheld_options(
+    purpose: Option<&str>,
+    options: &[String],
+    can_grant: GithubCanGrant,
+) -> Vec<String> {
+    if purpose != Some(crate::net::github_grant::PURPOSE)
+        || !matches!(can_grant, GithubCanGrant::Checking | GithubCanGrant::Denied)
+    {
+        return Vec::new();
+    }
+    options
+        .iter()
+        .filter(|option| option.trim().eq_ignore_ascii_case("approve"))
+        .cloned()
+        .collect()
+}
+
+/// Whether `answer` picks a withheld option, read as the server reads answers
+/// (trimmed, case-insensitive).
+pub(crate) fn is_withheld(answer: &str, withheld: &[String]) -> bool {
+    withheld
+        .iter()
+        .any(|option| option.trim().eq_ignore_ascii_case(answer.trim()))
+}
+
 /// Whether the current user may answer this ask. A `None` target means anyone
 /// can answer; otherwise only the explicitly targeted user.
 pub(crate) fn can_answer_question(target_user: &Option<String>, my_id: Option<&str>) -> bool {
@@ -513,7 +539,11 @@ pub(crate) fn QuestionAnswerControls(
     options: Vec<String>,
     is_credential: bool,
     sending: Signal<bool>,
+    #[props(default)] purpose: Option<String>,
 ) -> Element {
+    let grant_status = try_use_context::<crate::net::github_grant::GithubGrantStatus>();
+    let can_grant = grant_status.map(|status| status.read()).unwrap_or_default();
+    let withheld = withheld_options(purpose.as_deref(), &options, can_grant);
     let ask_user = use_context::<Signal<AskUserState>>();
     let pending_sends = use_context::<Signal<PendingSendsState>>();
     let toasts = use_context::<Signal<ToastState>>();
@@ -540,7 +570,13 @@ pub(crate) fn QuestionAnswerControls(
     let send_answer = {
         let agent_id = agent_id.clone();
         let callback_id = callback_id.clone();
+        let options = options.clone();
         move |answer: String| {
+            let can_grant = grant_status.map(|status| status.peek()).unwrap_or_default();
+            let withheld = withheld_options(purpose.as_deref(), &options, can_grant);
+            if is_withheld(&answer, &withheld) {
+                return;
+            }
             submit_user_answer(
                 ask_user,
                 pending_sends,
@@ -554,11 +590,21 @@ pub(crate) fn QuestionAnswerControls(
         }
     };
 
+    // Nothing to send: empty, or a typed withheld option.
+    let unsendable = {
+        let withheld = withheld.clone();
+        move |text: &str| text.trim().is_empty() || is_withheld(text, &withheld)
+    };
+    let free_text_blocked = sending() || unsendable(&reply_text.read());
+
     let send_free_text = {
         let send = send_answer.clone();
+        let unsendable = unsendable.clone();
         move |_| {
             let text = reply_text.read().clone();
-            send(text);
+            if !unsendable(&text) {
+                send(text);
+            }
         }
     };
 
@@ -573,7 +619,7 @@ pub(crate) fn QuestionAnswerControls(
             let outcome = enter_outcome(
                 evt.modifiers().shift(),
                 evt.is_auto_repeating(),
-                text.trim().is_empty(),
+                unsendable(&text),
                 sending(),
             );
             if outcome.prevent {
@@ -594,6 +640,7 @@ pub(crate) fn QuestionAnswerControls(
                     {
                         let opt_text = option.clone();
                         let send = send_answer.clone();
+                        let option_withheld = is_withheld(option, &withheld);
                         rsx! {
                             button {
                                 // Background/border in Tailwind classes, not inline
@@ -601,7 +648,7 @@ pub(crate) fn QuestionAnswerControls(
                                 // `answer-option` is a focus marker for the panel
                                 // auto-focus selector, not a style class.
                                 class: "answer-option text-left px-3 py-1.5 rounded text-xs text-cream cursor-pointer bg-amber/15 border border-amber/40 transition-colors hover:bg-amber/25 hover:border-amber/60 disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-amber/15",
-                                disabled: sending(),
+                                disabled: sending() || option_withheld,
                                 onclick: move |_| send(opt_text.clone()),
                                 "{option}"
                             }
@@ -667,12 +714,12 @@ pub(crate) fn QuestionAnswerControls(
                 }
                 button {
                     class: "self-end px-3 py-1 rounded text-xs font-medium cursor-pointer transition-colors disabled:opacity-50 disabled:cursor-not-allowed",
-                    class: if sending() || reply_text.read().trim().is_empty() {
+                    class: if free_text_blocked {
                         "text-mute/60 border border-gray-700 bg-transparent"
                     } else {
                         "text-bg bg-gold hover:bg-amber"
                     },
-                    disabled: sending() || reply_text.read().trim().is_empty(),
+                    disabled: free_text_blocked,
                     onclick: send_free_text,
                     if sending() { "Sending…" } else { "Send" }
                 }

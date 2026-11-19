@@ -111,12 +111,12 @@ pub fn QuestionsPanel() -> Element {
                                 .flatten()
                                 .unwrap_or(panel);
                             let target = scope
-                                .query_selector("[data-batch-current=\"true\"]")
+                                .query_selector("[data-batch-current=\"true\"]:not(:disabled)")
                                 .ok()
                                 .flatten()
                                 .or_else(|| {
                                     scope
-                                        .query_selector("textarea, input, .answer-option")
+                                        .query_selector("textarea:not(:disabled), input:not(:disabled), .answer-option:not(:disabled)")
                                         .ok()
                                         .flatten()
                                 });
@@ -328,6 +328,7 @@ fn QuestionCard(
                         options: options.clone(),
                         is_credential,
                         sending,
+                        purpose: purpose.clone(),
                     }
                 }
             }

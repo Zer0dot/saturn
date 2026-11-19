@@ -563,6 +563,7 @@ The `ask_user` tool accepts a display name in `target_user`; the server resolves
 emits the resulting user ID in this event. A non-null ID restricts the answerer; `null` allows any
 user. All subscribers still see the event, so other-user clients must ignore a targeted ask. `purpose` is a future-extensible UX hint:
 render values ending in `_credential` as masked/locked input and unknown/null values as plain text.
+`request_github_repo` sends `github_repo_grant`; this is an ordinary Approve/Deny ask, not a credential form.
 Respond through `/inbox` or `/priority` with `callback_id`; the agent remains unblocked while waiting.
 
 **Credential purposes:**

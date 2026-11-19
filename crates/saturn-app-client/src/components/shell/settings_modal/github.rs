@@ -6,16 +6,20 @@ use dioxus::prelude::*;
 use crate::models::{
     GithubAuthMode, GithubAuthState, GithubCandidate, GithubPatState, ToastKind, ToastState,
 };
-use crate::net::api::{self, BASE_URL};
+use crate::net::{
+    api::{self, BASE_URL},
+    github_grant::GithubGrantStatus,
+};
 use saturn_app_client::canvas;
 
 /// Refetch status into both context signals (the App + PAT halves).
 async fn refresh_github(
     mut auth: Signal<GithubAuthState>,
     mut pat: Signal<GithubPatState>,
+    grant: GithubGrantStatus,
     force: bool,
 ) {
-    if let Ok(s) = api::fetch_github_status(force).await {
+    if let Ok(s) = grant.fetch(force).await {
         auth.set(s.auth);
         pat.set(s.pat);
     }
@@ -24,6 +28,7 @@ async fn refresh_github(
 #[component]
 pub fn GithubSection() -> Element {
     let github_auth = use_context::<Signal<GithubAuthState>>();
+    let grant = use_context::<GithubGrantStatus>();
     let github_pat = use_context::<Signal<GithubPatState>>();
     let state = github_auth.read().clone();
     let pat = github_pat.read().clone();
@@ -36,7 +41,7 @@ pub fn GithubSection() -> Element {
     // reconcile against GitHub instead of the server's 60s snapshot.
     use_hook(move || {
         wasm_bindgen_futures::spawn_local(async move {
-            refresh_github(github_auth, github_pat, true).await;
+            refresh_github(github_auth, github_pat, grant, true).await;
         });
     });
 
@@ -94,6 +99,7 @@ fn GithubModeToggle(
 ) -> Element {
     let toasts = use_context::<Signal<ToastState>>();
     let github_auth = use_context::<Signal<GithubAuthState>>();
+    let grant = use_context::<GithubGrantStatus>();
     let github_pat = use_context::<Signal<GithubPatState>>();
     let switching = use_signal(|| false);
 
@@ -125,7 +131,7 @@ fn GithubModeToggle(
                     *m = None;
                 }
             }
-            refresh_github(github_auth, github_pat, false).await;
+            refresh_github(github_auth, github_pat, grant, false).await;
             if let Ok(mut s) = switching.try_write() {
                 *s = false;
             }
@@ -170,6 +176,7 @@ fn GithubModeToggle(
 fn GithubPatView(pat: GithubPatState) -> Element {
     let mut toasts = use_context::<Signal<ToastState>>();
     let github_auth = use_context::<Signal<GithubAuthState>>();
+    let grant = use_context::<GithubGrantStatus>();
     let github_pat = use_context::<Signal<GithubPatState>>();
     let mut token = use_signal(String::new);
     let mut editing = use_signal(|| false);
@@ -196,7 +203,7 @@ fn GithubPatView(pat: GithubPatState) -> Element {
                     if let Ok(mut e) = editing.try_write() {
                         *e = false;
                     }
-                    refresh_github(github_auth, github_pat, false).await;
+                    refresh_github(github_auth, github_pat, grant, false).await;
                 }
                 Err(e) => {
                     if let Ok(mut s) = save_error.try_write() {
@@ -228,7 +235,7 @@ fn GithubPatView(pat: GithubPatState) -> Element {
         working.set(true);
         wasm_bindgen_futures::spawn_local(async move {
             match api::delete_github_pat().await {
-                Ok(()) => refresh_github(github_auth, github_pat, false).await,
+                Ok(()) => refresh_github(github_auth, github_pat, grant, false).await,
                 Err(e) => {
                     toasts
                         .write()
@@ -441,6 +448,7 @@ fn GithubDefaultCanvasNote() -> Element {
 fn GithubKeyErrorView() -> Element {
     let mut toasts = use_context::<Signal<ToastState>>();
     let github_auth = use_context::<Signal<GithubAuthState>>();
+    let grant = use_context::<GithubGrantStatus>();
     let github_pat = use_context::<Signal<GithubPatState>>();
     let mut working = use_signal(|| false);
 
@@ -463,7 +471,7 @@ fn GithubKeyErrorView() -> Element {
         working.set(true);
         wasm_bindgen_futures::spawn_local(async move {
             match api::post_github_app_deprovision().await {
-                Ok(()) => refresh_github(github_auth, github_pat, false).await,
+                Ok(()) => refresh_github(github_auth, github_pat, grant, false).await,
                 Err(e) => {
                     toasts
                         .write()
@@ -506,6 +514,7 @@ fn GithubKeyErrorView() -> Element {
 fn ForgetAppButton(label: String, confirm_msg: String) -> Element {
     let mut toasts = use_context::<Signal<ToastState>>();
     let github_auth = use_context::<Signal<GithubAuthState>>();
+    let grant = use_context::<GithubGrantStatus>();
     let github_pat = use_context::<Signal<GithubPatState>>();
     let mut working = use_signal(|| false);
 
@@ -522,7 +531,7 @@ fn ForgetAppButton(label: String, confirm_msg: String) -> Element {
         working.set(true);
         wasm_bindgen_futures::spawn_local(async move {
             match api::post_github_app_deprovision().await {
-                Ok(()) => refresh_github(github_auth, github_pat, false).await,
+                Ok(()) => refresh_github(github_auth, github_pat, grant, false).await,
                 Err(e) => {
                     toasts
                         .write()
@@ -631,6 +640,7 @@ fn GithubAppGoneView(source: Option<String>, owner_login: Option<String>) -> Ele
 fn GithubPickerView(candidates: Vec<GithubCandidate>) -> Element {
     let mut toasts = use_context::<Signal<ToastState>>();
     let github_auth = use_context::<Signal<GithubAuthState>>();
+    let grant = use_context::<GithubGrantStatus>();
     let github_pat = use_context::<Signal<GithubPatState>>();
     let mut working = use_signal(|| false);
 
@@ -667,7 +677,7 @@ fn GithubPickerView(candidates: Vec<GithubCandidate>) -> Element {
                                 wasm_bindgen_futures::spawn_local(async move {
                                     match api::post_github_select_installation(id).await {
                                         Ok(()) => {
-                                            refresh_github(github_auth, github_pat, false).await
+                                            refresh_github(github_auth, github_pat, grant, false).await
                                         }
                                         Err(e) => {
                                             toasts.write().push(
@@ -702,6 +712,7 @@ fn GithubConnectedView(
 ) -> Element {
     let mut toasts = use_context::<Signal<ToastState>>();
     let github_auth = use_context::<Signal<GithubAuthState>>();
+    let grant = use_context::<GithubGrantStatus>();
     let github_pat = use_context::<Signal<GithubPatState>>();
     let mut disconnecting = use_signal(|| false);
     let mut show_help = use_signal(|| false);
@@ -733,7 +744,7 @@ fn GithubConnectedView(
         wasm_bindgen_futures::spawn_local(async move {
             match api::post_github_disconnect().await {
                 // Refetch rather than assume; SSE refetches too, just snaps sooner.
-                Ok(()) => refresh_github(github_auth, github_pat, false).await,
+                Ok(()) => refresh_github(github_auth, github_pat, grant, false).await,
                 Err(e) => {
                     toasts
                         .write()

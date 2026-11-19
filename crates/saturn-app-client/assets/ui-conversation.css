@@ -137,6 +137,8 @@
 .saturn-ui .ui-conversation .cv-option-content { pointer-events: none; }
 .saturn-ui .ui-conversation .cv-option-content :is(a,button) { position: relative; z-index: 1; pointer-events: auto; }
 .saturn-ui .ui-conversation .cv-option:has(.cv-option-select[aria-pressed="true"]) { border-color: var(--ui-accent); background: var(--ui-selected); }
+.saturn-ui .ui-conversation .cv-option:has(> .cv-option-select[disabled]) { opacity: .5; }
+.saturn-ui .ui-conversation .cv-option-select[disabled] { cursor: not-allowed; }
 .saturn-ui .ui-conversation .cv-answer-input { border: 1px solid var(--ui-border); border-radius: var(--ui-radius-control); margin-top: 10px; min-height: 64px; }
 .saturn-ui .ui-conversation .cv-answer { white-space: pre-wrap; }
 .saturn-ui .ui-conversation .cv-protected { color: var(--ui-muted); padding: 10px 0; }

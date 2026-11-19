@@ -40,7 +40,7 @@ use models::{
     TierModelsState, ToastKind, ToastState, TutorialState, UiState, UsersState, WebSearchState,
     WorkstreamInfo, WorkstreamState,
 };
-use net::api::AuthError;
+use net::{api::AuthError, github_grant::GithubGrantStatus};
 use settings::{
     DevSettings, DraftSettings, SimSettings, UiSettings, DEV_SETTINGS_KEY, SIM_SETTINGS_KEY,
     UI_SETTINGS_KEY,
@@ -108,6 +108,7 @@ fn App() -> Element {
     let mut users = use_context_provider(|| Signal::new(UsersState::default()));
     let mut github_auth = use_context_provider(|| Signal::new(GithubAuthState::default()));
     let mut github_pat = use_context_provider(|| Signal::new(GithubPatState::default()));
+    let github_can_grant = use_context_provider(|| GithubGrantStatus::new(current_user));
     let mut toasts = use_context_provider(|| Signal::new(ToastState::default()));
     use_dialog_notification_host();
     let lightbox = use_context_provider(|| Signal::new(LightboxState::default()));
@@ -443,13 +444,16 @@ fn App() -> Element {
             // Install finished on github.com (no local flow): reconcile picks
             // it up — force a fresh status so adoption happens right now.
             "pending" => {
+                if current_user.read().user.is_none() {
+                    return;
+                }
                 toasts
                     .write()
                     .push(ToastKind::Info, "Finishing GitHub setup…");
                 let mut ga = github_auth;
                 let mut gp = github_pat;
                 wasm_bindgen_futures::spawn_local(async move {
-                    if let Ok(state) = net::api::fetch_github_status(true).await {
+                    if let Ok(state) = github_can_grant.fetch(true).await {
                         ga.set(state.auth);
                         gp.set(state.pat);
                     }
@@ -545,10 +549,24 @@ fn App() -> Element {
             .user
             .as_ref()
             .map(|user| user.id.clone());
+        if github_can_grant.sync_user(user_id.as_deref()) && user_id.is_some() {
+            wasm_bindgen_futures::spawn_local(async move {
+                if let Ok(state) = github_can_grant.fetch(false).await {
+                    github_auth.set(state.auth);
+                    github_pat.set(state.pat);
+                }
+            });
+        }
         history_stream.write().sync_user(user_id.as_deref());
         if ask_user.write().sync_user(user_id.as_deref()) && user_id.is_some() {
             wasm_bindgen_futures::spawn_local(async move {
-                let _ = net::sse::refresh_pending_questions(ask_user, graph, current_user).await;
+                let _ = net::sse::refresh_pending_questions(
+                    ask_user,
+                    graph,
+                    current_user,
+                    github_can_grant,
+                )
+                .await;
             });
         }
     });
@@ -579,6 +597,7 @@ fn App() -> Element {
             files,
             github_auth,
             github_pat,
+            github_can_grant,
             toasts,
             users,
             current_user,
@@ -723,18 +742,6 @@ fn App() -> Element {
                         Err(e) => helpers::errors::report_api_error(&mut toasts, "Fetch users", &e),
                     }
 
-                    match net::api::fetch_github_status(false).await {
-                        Ok(state) => {
-                            github_auth.set(state.auth);
-                            github_pat.set(state.pat);
-                        }
-                        Err(e) => helpers::errors::report_api_error(
-                            &mut toasts,
-                            "Fetch GitHub status",
-                            &e,
-                        ),
-                    }
-
                     // Must run after fetch_users() (Welcome resolves display names)
                     // and after the graph write: the first Welcome is the only
                     // saved-layout restore, so the graph must exist to receive it.
@@ -771,8 +778,13 @@ fn App() -> Element {
                     }
 
                     // Reconcile after the graph exists so asks route to named chats.
-                    if let Err(e) =
-                        net::sse::refresh_pending_questions(ask_user, graph, current_user).await
+                    if let Err(e) = net::sse::refresh_pending_questions(
+                        ask_user,
+                        graph,
+                        current_user,
+                        github_can_grant,
+                    )
+                    .await
                     {
                         helpers::errors::report_api_error(
                             &mut toasts,

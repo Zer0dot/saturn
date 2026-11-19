@@ -51,7 +51,7 @@ impl Context {
             }
             match result {
                 Ok(note) => {
-                    let fresh = fetch(false).await;
+                    let fresh = self.fetch(false).await;
                     if !self.current(&expected, &target, ticket) {
                         return;
                     }
@@ -108,7 +108,7 @@ impl Context {
         target: &str,
         ticket: u64,
     ) -> Result<String, String> {
-        let fresh = fetch(false).await.map_err(|_| {
+        let fresh = self.fetch(false).await.map_err(|_| {
             "Preflight refresh failed. No mutation sent; draft retained.".to_string()
         })?;
         if !self.current(expected, target, ticket) {

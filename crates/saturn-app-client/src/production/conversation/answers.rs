@@ -8,8 +8,10 @@ use saturn_app_client::surfaces::conversation::{
 use saturn_app_client::ui::{ActionButton, DialogFrame};
 
 use super::{actions::Actions, projection};
-use crate::components::shell::question_answer::{build_batched_answer_payload, DECLINE_ANSWER};
-use crate::models::{AskUserState, PendingQuestion};
+use crate::components::shell::question_answer::{
+    build_batched_answer_payload, is_withheld, withheld_options, DECLINE_ANSWER,
+};
+use crate::models::{AskUserState, GithubCanGrant, PendingQuestion};
 use crate::net::api;
 
 #[derive(Default)]
@@ -21,7 +23,12 @@ pub(super) struct AnswerState {
 }
 
 impl AnswerState {
-    fn request(&self, question: &PendingQuestion, pending: &AskUserState) -> HumanRequest {
+    fn request(
+        &self,
+        question: &PendingQuestion,
+        pending: &AskUserState,
+        can_grant: GithubCanGrant,
+    ) -> HumanRequest {
         let id = &question.callback_id;
         let submitting = pending.submitting.contains(id);
         let mut request = projection::request(
@@ -29,6 +36,7 @@ impl AnswerState {
             self.drafts.get(id).map(Vec::as_slice).unwrap_or(&[]),
             submitting,
             self.errors.get(id),
+            can_grant,
         );
         if !projection::protected(question) {
             if submitting && self.declining.contains(id) {
@@ -41,12 +49,20 @@ impl AnswerState {
     }
 }
 
-fn answer_payload(question: &PendingQuestion, answers: &[String], decline: bool) -> Option<String> {
+fn answer_payload(
+    question: &PendingQuestion,
+    answers: &[String],
+    decline: bool,
+    can_grant: GithubCanGrant,
+) -> Option<String> {
     if decline {
         return (!projection::protected(question)).then(|| DECLINE_ANSWER.into());
     }
+    let withheld = withheld_options(question.purpose.as_deref(), &question.options, can_grant);
     if answers.len() != question.sub_questions.len().max(1)
-        || answers.iter().any(|answer| answer.trim().is_empty())
+        || answers
+            .iter()
+            .any(|answer| answer.trim().is_empty() || is_withheld(answer, &withheld))
     {
         return None;
     }
@@ -61,6 +77,7 @@ fn answer_payload(question: &PendingQuestion, answers: &[String], decline: bool)
 pub(super) struct Answers {
     pub state: Signal<AnswerState>,
     pub pending: Signal<AskUserState>,
+    pub can_grant: crate::net::github_grant::GithubGrantStatus,
     pub actions: Actions,
 }
 
@@ -164,7 +181,8 @@ impl Answers {
                 .cloned()
                 .unwrap_or_default()
         });
-        let Some(payload) = answer_payload(&question, &answers, decline) else {
+        let Some(payload) = answer_payload(&question, &answers, decline, self.can_grant.peek())
+        else {
             return false;
         };
         if !self.pending.write().claim_submit(&id) {
@@ -266,10 +284,11 @@ impl Answers {
     pub fn entries(&self, agent: &str) -> Vec<TranscriptEntry> {
         let state = self.state.read();
         let pending = self.pending.read();
+        let can_grant = self.can_grant.read();
         self.questions()
             .iter()
             .filter(|question| question.agent_id == agent)
-            .map(|question| TranscriptEntry::Request(state.request(question, &pending)))
+            .map(|question| TranscriptEntry::Request(state.request(question, &pending, can_grant)))
             .collect()
     }
 
@@ -366,15 +385,62 @@ mod tests {
     }
 
     #[test]
+    fn repo_grant_approve_is_withheld_only_when_the_server_says_no() {
+        let mut question = question();
+        question.options = vec!["Approve".into(), "Deny".into()];
+        question.purpose = Some("github_repo_grant".into());
+        let denied = GithubCanGrant::Denied;
+        let approve = |question: &PendingQuestion, answer: &str, can: GithubCanGrant| {
+            answer_payload(question, &[answer.into()], false, can)
+        };
+        assert!(approve(&question, "Approve", denied).is_none());
+        assert!(approve(&question, "Approve", GithubCanGrant::Checking).is_none());
+        assert_eq!(
+            approve(&question, "Deny", GithubCanGrant::Checking).as_deref(),
+            Some("Deny")
+        );
+        assert!(
+            approve(&question, "  approve ", denied).is_none(),
+            "typed approval is the same answer"
+        );
+        assert_eq!(approve(&question, "Deny", denied).as_deref(), Some("Deny"));
+        assert_eq!(
+            answer_payload(&question, &[], true, denied).as_deref(),
+            Some(DECLINE_ANSWER)
+        );
+        assert_eq!(
+            approve(&question, "Approve", GithubCanGrant::Allowed).as_deref(),
+            Some("Approve")
+        );
+        assert_eq!(
+            approve(&question, "Approve", GithubCanGrant::Unknown).as_deref(),
+            Some("Approve")
+        );
+
+        let request = AnswerState::default().request(&question, &AskUserState::default(), denied);
+        let RequestContent::Questions(shown) = &request.content else {
+            panic!("ordinary request")
+        };
+        assert_eq!(shown[0].options, ["Approve", "Deny"]);
+        assert_eq!(shown[0].withheld, ["Approve"]);
+
+        question.purpose = None;
+        assert_eq!(
+            approve(&question, "Approve", denied).as_deref(),
+            Some("Approve")
+        );
+    }
+
+    #[test]
     fn refusal_uses_the_bare_canonical_payload_not_draft_or_batch_answers() {
         let mut question = question();
         assert_eq!(
-            answer_payload(&question, &[], true).as_deref(),
+            answer_payload(&question, &[], true, GithubCanGrant::default()).as_deref(),
             Some(DECLINE_ANSWER)
         );
         let draft = vec!["An unfinished answer".into()];
         assert_eq!(
-            answer_payload(&question, &draft, true).as_deref(),
+            answer_payload(&question, &draft, true, GithubCanGrant::default()).as_deref(),
             Some(DECLINE_ANSWER)
         );
         question.sub_questions = vec![
@@ -388,17 +454,18 @@ mod tests {
             },
         ];
         assert_eq!(
-            answer_payload(&question, &draft, true).as_deref(),
+            answer_payload(&question, &draft, true, GithubCanGrant::default()).as_deref(),
             Some(DECLINE_ANSWER)
         );
-        assert!(answer_payload(&question, &draft, false).is_none());
+        assert!(answer_payload(&question, &draft, false, GithubCanGrant::default()).is_none());
         let answers = vec!["One".into(), "Two".into()];
-        let payload = answer_payload(&question, &answers, false).unwrap();
+        let payload =
+            answer_payload(&question, &answers, false, GithubCanGrant::default()).unwrap();
         let batch: serde_json::Value = serde_json::from_str(&payload).unwrap();
         assert_eq!(batch[0]["answer"], "One");
         assert_eq!(batch[1]["answer"], "Two");
         question.purpose = Some("mcp_credential".into());
-        assert!(answer_payload(&question, &[], true).is_none());
+        assert!(answer_payload(&question, &[], true, GithubCanGrant::default()).is_none());
     }
 
     #[test]
@@ -410,9 +477,9 @@ mod tests {
         state
             .drafts
             .insert(question.callback_id.clone(), vec!["Kept draft".into()]);
-        let before = state.request(&question, &pending);
+        let before = state.request(&question, &pending, GithubCanGrant::default());
         pending.deferred.insert(question.callback_id.clone());
-        let minimized = state.request(&question, &pending);
+        let minimized = state.request(&question, &pending, GithubCanGrant::default());
         assert_eq!(before.id, minimized.id);
         assert!(minimized.state == RequestState::Minimized);
         assert_eq!(
@@ -422,9 +489,14 @@ mod tests {
         assert_eq!(state.drafts[&question.callback_id], vec!["Kept draft"]);
         let refresh = pending.begin_refresh(Some("person"));
         pending.reconcile_refresh(refresh, vec![question.clone()], Some("person"));
-        assert!(state.request(&question, &pending).state == RequestState::Minimized);
+        assert!(
+            state
+                .request(&question, &pending, GithubCanGrant::default())
+                .state
+                == RequestState::Minimized
+        );
         pending.deferred.remove(&question.callback_id);
-        let restored = state.request(&question, &pending);
+        let restored = state.request(&question, &pending, GithubCanGrant::default());
         assert!(restored.state == RequestState::Pending);
         assert!(
             matches!(restored.content, RequestContent::Questions(questions) if questions[0].draft == "Kept draft")
@@ -432,7 +504,12 @@ mod tests {
         assert!(pending.claim_submit(&question.callback_id));
         assert!(!pending.claim_submit(&question.callback_id));
         state.declining.insert(question.callback_id.clone());
-        assert!(state.request(&question, &pending).state == RequestState::Declining);
+        assert!(
+            state
+                .request(&question, &pending, GithubCanGrant::default())
+                .state
+                == RequestState::Declining
+        );
         pending.release_submit(&question.callback_id);
         state.declining.remove(&question.callback_id);
         state.errors.insert(
@@ -440,7 +517,9 @@ mod tests {
             "Refusal was not confirmed".into(),
         );
         assert!(matches!(
-            state.request(&question, &pending).state,
+            state
+                .request(&question, &pending, GithubCanGrant::default())
+                .state,
             RequestState::Failed(_)
         ));
         assert_eq!(state.drafts[&question.callback_id], vec!["Kept draft"]);
@@ -457,8 +536,18 @@ mod tests {
         pending.deferred.insert(question.callback_id.clone());
         let mut state = AnswerState::default();
         state.declining.insert(question.callback_id.clone());
-        assert!(state.request(&question, &pending).state == RequestState::Pending);
+        assert!(
+            state
+                .request(&question, &pending, GithubCanGrant::default())
+                .state
+                == RequestState::Pending
+        );
         pending.claim_submit(&question.callback_id);
-        assert!(state.request(&question, &pending).state == RequestState::Submitting);
+        assert!(
+            state
+                .request(&question, &pending, GithubCanGrant::default())
+                .state
+                == RequestState::Submitting
+        );
     }
 }

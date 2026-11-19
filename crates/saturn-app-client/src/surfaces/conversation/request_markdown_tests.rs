@@ -6,7 +6,7 @@ fn request() -> HumanRequest {
         id: "markdown-request".into(), agent_name: "Atlas".into(), eligible: true,
         content: RequestContent::Questions(vec![QuestionDisplay {
             prompt: "Choose **bold** and `code`\n\n- First\n- Second\n\n[Docs](https://example.com) [Unsafe](javascript:alert%281%29)\n\n<script>bad()</script>".into(),
-            options: vec!["**Recommended** — use `safe`\n\n[Details](https://example.com)".into()], draft: String::new(),
+            options: vec!["**Recommended** — use `safe`\n\n[Details](https://example.com)".into()], draft: String::new(), withheld: Vec::new()
         }]), state: RequestState::Pending,
     }
 }

@@ -577,6 +577,17 @@ pub async fn exec_tool_with(
     args: serde_json::Value,
 ) -> saturn::tools::ToolResult {
     let (events, _) = broadcast::channel(32);
+    exec_tool_with_events(pool, agent_id, config, name, args, &events).await
+}
+
+pub async fn exec_tool_with_events(
+    pool: &SqlitePool,
+    agent_id: &str,
+    config: &Config,
+    name: &str,
+    args: serde_json::Value,
+    events: &broadcast::Sender<SystemEvent>,
+) -> saturn::tools::ToolResult {
     let tiers = config.resolve_tiers().unwrap();
     let uploads = tempfile::tempdir().unwrap();
     let sandbox = saturn::tools::sandbox::SandboxPolicy {
@@ -599,7 +610,7 @@ pub async fn exec_tool_with(
         skills: &config.skills,
         mcp_config: &config.mcp,
         api: &config.api,
-        events: &events,
+        events,
         sandbox: &sandbox,
         protected_paths: &protected,
         uploads_dir: uploads.path().to_str().unwrap(),

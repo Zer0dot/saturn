@@ -2,7 +2,7 @@ mod actions;
 mod project;
 mod state;
 use super::sections::{SectionGuardCommand, SectionSession, SectionsInput, SectionsOutput};
-use crate::net::api;
+use crate::net::{api, github_grant::GithubGrantStatus};
 use dioxus::prelude::*;
 use saturn_app_client::surfaces::settings::{
     connections::{ConnectionIntent, ConnectionsView},
@@ -14,6 +14,7 @@ use state::{Snapshot, State};
 struct Context {
     state: Signal<State>,
     input: Signal<SectionsInput>,
+    github_grant: GithubGrantStatus,
 }
 impl Context {
     fn live(&self) -> bool {
@@ -48,7 +49,7 @@ impl Context {
             if !self.accepts(&expected) {
                 return;
             }
-            let result = fetch(force).await;
+            let result = self.fetch(force).await;
             if !self.accepts(&expected)
                 || self.state.peek().generation != generation
                 || self.state.peek().guards.busy()
@@ -212,12 +213,14 @@ fn connected(snapshot: &Snapshot) -> bool {
         crate::models::GithubAuthState::Connected { .. }
     )
 }
-async fn fetch(force: bool) -> Result<Snapshot, String> {
-    Ok(Snapshot {
-        search: api::fetch_web_search().await?,
-        github: api::fetch_github_status(force).await?,
-        hosts: api::fetch_host_grants().await?,
-    })
+impl Context {
+    async fn fetch(self, force: bool) -> Result<Snapshot, String> {
+        Ok(Snapshot {
+            search: api::fetch_web_search().await?,
+            github: self.github_grant.fetch(force).await?,
+            hosts: api::fetch_host_grants().await?,
+        })
+    }
 }
 
 pub fn use_connections(input: SectionsInput) -> SectionsOutput {
@@ -229,6 +232,7 @@ pub fn use_connections(input: SectionsInput) -> SectionsOutput {
     let context = Context {
         state,
         input: latest,
+        github_grant: use_context::<GithubGrantStatus>(),
     };
     use_effect(move || {
         let input = latest.read().clone();

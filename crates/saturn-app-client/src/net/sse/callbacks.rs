@@ -3,6 +3,7 @@ use dioxus::prelude::*;
 use crate::models::*;
 
 use super::SseSignals;
+use crate::net::github_grant::{GithubGrantStatus, PURPOSE};
 
 pub(super) fn handle_callback_created(ctx: SseSignals, id: String, from: String, to: String) {
     let SseSignals { mut graph, .. } = ctx;
@@ -30,6 +31,7 @@ pub(crate) async fn refresh_pending_questions(
     mut ask_user: Signal<AskUserState>,
     graph: Signal<GraphState>,
     current_user: Signal<CurrentUserState>,
+    github_grant: GithubGrantStatus,
 ) -> Result<(), String> {
     let my_id = current_user
         .read()
@@ -58,6 +60,14 @@ pub(crate) async fn refresh_pending_questions(
     ask_user
         .write()
         .reconcile_refresh(refresh, questions, my_id.as_deref());
+    if ask_user
+        .peek()
+        .questions_for_user(my_id.as_deref())
+        .iter()
+        .any(|q| q.purpose.as_deref() == Some(PURPOSE))
+    {
+        github_grant.refresh_for_ask();
+    }
     Ok(())
 }
 
@@ -96,6 +106,9 @@ pub(super) fn handle_ask_user(
         .write()
         .upsert_for_user(pending.clone(), my_id.as_deref());
     if inserted {
+        if pending.purpose.as_deref() == Some(PURPOSE) {
+            ctx.github_can_grant.refresh_for_ask();
+        }
         toasts
             .write()
             .push(ToastKind::Info, ask_user_toast_message(&pending));

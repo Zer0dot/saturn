@@ -34,7 +34,7 @@ pub struct GithubRepoList {
 }
 
 /// What of the GitHub setup the caller may change, one flag per action;
-/// absent flags deny.
+/// absent flags deny except grant_repo, which can be unknown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(default)]
 pub struct GithubCapabilities {
@@ -49,7 +49,7 @@ pub struct GithubCapabilities {
     /// May install from the default canvas (offered as a link elsewhere).
     pub install_default: bool,
     /// May approve an agent's repository request.
-    pub grant_repo: bool,
+    pub grant_repo: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -306,14 +306,23 @@ mod status_tests {
     }
 
     #[test]
-    fn capabilities_parse_grant_repo_and_absent_flags_deny() {
-        let can: GithubCapabilities =
-            serde_json::from_value(serde_json::json!({ "grant_repo": true })).unwrap();
-        assert!(can.grant_repo);
-        assert!(!can.install);
-        let can: GithubCapabilities = serde_json::from_value(serde_json::json!({})).unwrap();
-        assert_eq!(can, GithubCapabilities::default());
-        assert!(!can.grant_repo);
+    fn grant_repo_distinguishes_allow_deny_and_missing() {
+        for (json, expected) in [
+            (
+                serde_json::json!({ "connected": true, "can": { "grant_repo": true } }),
+                Some(true),
+            ),
+            (
+                serde_json::json!({ "connected": true, "can": { "grant_repo": false } }),
+                Some(false),
+            ),
+            (serde_json::json!({ "connected": true, "can": {} }), None),
+            (serde_json::json!({ "connected": true }), None),
+        ] {
+            let status: GithubStatusResponse = serde_json::from_value(json).unwrap();
+            assert_eq!(status.can.grant_repo, expected);
+            assert!(!status.can.install);
+        }
     }
 
     #[test]

@@ -427,7 +427,7 @@ impl HumanRequest {
         self.eligible
             && matches!(self.state, RequestState::Pending | RequestState::Failed(_))
             && matches!(&self.content, RequestContent::Questions(questions)
-                if !questions.is_empty() && questions.iter().all(|question| !question.draft.trim().is_empty()))
+                if !questions.is_empty() && questions.iter().all(|question| !question.draft.trim().is_empty() && !question.withholds(&question.draft)))
     }
 }
 
@@ -440,6 +440,17 @@ pub struct QuestionDisplay {
     pub prompt: String,
     pub options: Vec<String>,
     pub draft: String,
+    /// Options this person can't choose: shown disabled, never submitted.
+    pub withheld: Vec<String>,
+}
+
+impl QuestionDisplay {
+    /// Whether `answer` picks a withheld option (trimmed, case-insensitive).
+    pub fn withholds(&self, answer: &str) -> bool {
+        self.withheld
+            .iter()
+            .any(|option| option.trim().eq_ignore_ascii_case(answer.trim()))
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -585,11 +596,13 @@ mod answer_shortcut_tests {
                     prompt: "First".into(),
                     options: vec![],
                     draft: "Answer".into(),
+                    withheld: Vec::new(),
                 },
                 QuestionDisplay {
                     prompt: "Second".into(),
                     options: vec![],
                     draft: " ".into(),
+                    withheld: Vec::new(),
                 },
             ]),
         };
