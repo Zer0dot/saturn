@@ -763,34 +763,14 @@ fn display(
         };
     }
     let name = identity.1.clone();
-    if let Some(text) = visible_stream.filter(|text| !text.is_empty()) {
-        entries.push(stream_entry(&view.id, text));
-    }
     let stream_snapshot = history.live.read();
-    if let Some(reasoning) = stream_snapshot
-        .reasoning
-        .as_ref()
-        .filter(|text| !text.is_empty())
-    {
-        let item = TranscriptEntry::Activity(ActivityBlock {
-            id: format!("stream-reasoning-{}", view.id),
-            events: vec![ActivityEvent {
-                tool_call_id: None,
-                id: format!("stream-reasoning-{}", view.id),
-                arrival_label: "Thinking".into(),
-                detail: ActivityDetail::System {
-                    origin: "Reasoning".into(),
-                    detail: reasoning.clone(),
-                },
-            }],
-        });
-        let index = if stream_snapshot.live {
-            entries.len().saturating_sub(1)
-        } else {
-            entries.len()
-        };
-        entries.insert(index, item);
-    }
+    append_live_entries(
+        &mut entries,
+        &view.id,
+        visible_stream.as_deref(),
+        stream_snapshot.reasoning.as_deref(),
+        stream_snapshot.live,
+    );
     drop(stream_snapshot);
     let history_ids: HashSet<_> = view
         .snapshot
@@ -992,6 +972,45 @@ fn entries_from_canonical(
     coalesce_activities(chronological(timed))
 }
 
+fn append_live_entries(
+    entries: &mut Vec<TranscriptEntry>,
+    agent: &str,
+    text: Option<&str>,
+    reasoning: Option<&str>,
+    text_streaming: bool,
+) {
+    let mut text = text.filter(|text| !text.is_empty());
+    // An ended attempt's held prose is a real separator before new reasoning.
+    // A raw stream with no visible text is not a separator.
+    if !text_streaming {
+        if let Some(text) = text.take() {
+            entries.push(stream_entry(agent, text.to_owned()));
+        }
+    }
+    if let Some(reasoning) = reasoning.filter(|text| !text.is_empty()) {
+        // Live reasoning has the same chronology and grouping as its durable
+        // activity, including when a stream exists but has not emitted text.
+        append_transcript_entry(
+            entries,
+            TranscriptEntry::Activity(ActivityBlock {
+                id: format!("stream-reasoning-{agent}"),
+                events: vec![ActivityEvent {
+                    tool_call_id: None,
+                    id: format!("stream-reasoning-{agent}"),
+                    arrival_label: "Thinking".into(),
+                    detail: ActivityDetail::System {
+                        origin: "Reasoning".into(),
+                        detail: reasoning.to_owned(),
+                    },
+                }],
+            }),
+        );
+    }
+    if let Some(text) = text {
+        entries.push(stream_entry(agent, text.to_owned()));
+    }
+}
+
 fn stream_entry(agent: &str, text: String) -> TranscriptEntry {
     TranscriptEntry::Assistant {
         id: format!("{agent}-stream"),
@@ -1087,6 +1106,81 @@ mod timeline_projection_tests {
             _ => "other",
         }
     }
+    #[test]
+    fn live_reasoning_extends_the_existing_tool_group_before_any_text() {
+        let tool = TranscriptEntry::Activity(ActivityBlock {
+            id: "first-tool".into(),
+            events: vec![ActivityEvent {
+                id: "call-1".into(),
+                tool_call_id: Some("call-1".into()),
+                arrival_label: "Read file".into(),
+                detail: ActivityDetail::Tool {
+                    name: "read_file".into(),
+                    status: "Done".into(),
+                    detail: "result".into(),
+                },
+            }],
+        });
+        for text in [None, Some(""), Some("Actual reply")] {
+            let mut entries = vec![tool.clone()];
+            append_live_entries(&mut entries, "agent", text, Some("Inspect next file"), true);
+            let TranscriptEntry::Activity(block) = &entries[0] else {
+                panic!("existing group moved");
+            };
+            assert_eq!(block.id, "first-tool");
+            assert_eq!(block.events.len(), 2);
+            assert_eq!(block.events[0].id, "call-1");
+            let TranscriptEntry::Activity(original) = &tool else {
+                unreachable!()
+            };
+            assert!(block.events[0] == original.events[0]);
+            assert!(matches!(&block.events[1].detail,
+                ActivityDetail::System { origin, detail }
+                if origin == "Reasoning" && detail == "Inspect next file"));
+            assert_eq!(
+                entries.len(),
+                if text == Some("Actual reply") { 2 } else { 1 }
+            );
+            if text == Some("Actual reply") {
+                assert!(
+                    matches!(&entries[1], TranscriptEntry::Assistant { text, streaming: true, .. } if text == "Actual reply")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ended_prose_remains_before_the_next_attempts_reasoning() {
+        let mut entries = vec![];
+        append_live_entries(
+            &mut entries,
+            "agent",
+            Some("Previous reply"),
+            Some("Next attempt"),
+            false,
+        );
+        assert!(
+            matches!(&entries[0], TranscriptEntry::Assistant { text, .. } if text == "Previous reply")
+        );
+        assert!(matches!(&entries[1], TranscriptEntry::Activity(block)
+            if matches!(&block.events[0].detail, ActivityDetail::System { detail, .. } if detail == "Next attempt")));
+        assert_eq!(entries.len(), 2);
+    }
+
+    #[test]
+    fn live_reasoning_never_crosses_a_message_or_an_unrelated_agent() {
+        let mut entries = entries_with_stream(&[row(1, 1.0)], vec![], "agent", "Agent", "u", None);
+        let first = entries[0].clone();
+        append_live_entries(&mut entries, "agent", None, Some("New turn"), false);
+        assert!(entries[0] == first);
+        assert!(
+            matches!(&entries[1], TranscriptEntry::Activity(block) if block.id == "stream-reasoning-agent")
+        );
+        let unchanged = entries.clone();
+        append_live_entries(&mut entries, "other", Some(""), None, false);
+        assert!(entries == unchanged);
+    }
+
     #[test]
     fn canonical_append_never_duplicates_its_live_preview_or_removes_old_assistants() {
         let assistant = |seq| HistoryEntry {
