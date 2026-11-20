@@ -17,6 +17,8 @@ pub struct Canvas {
     pub can_rename: bool,
     #[serde(default)]
     pub can_delete: bool,
+    #[serde(default)]
+    pub can_import_as_new: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

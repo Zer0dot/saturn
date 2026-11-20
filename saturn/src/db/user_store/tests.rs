@@ -922,6 +922,102 @@ async fn a_fresh_store_has_the_canvas_registry_and_the_default_canvas() {
     assert_eq!(canvases, 1);
 }
 
+#[tokio::test]
+async fn canvas_lifecycle_upgrades_preserve_previous_registry_rows() {
+    for previous in [2_i64, 3] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = store(dir.path());
+        let mut conn = store_options(&db, Duration::from_secs(5))
+            .connect()
+            .await
+            .unwrap();
+        let mut seed = conn.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE schema_migrations (id INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)",
+        )
+        .execute(&mut *seed)
+        .await
+        .unwrap();
+        for (id, schema) in [(1, MIGRATION_1), (2, MIGRATION_2), (3, MIGRATION_3)] {
+            if id > previous {
+                break;
+            }
+            sqlx::raw_sql(schema).execute(&mut *seed).await.unwrap();
+            sqlx::query("INSERT INTO schema_migrations VALUES (?,0)")
+                .bind(id)
+                .execute(&mut *seed)
+                .await
+                .unwrap();
+        }
+        sqlx::raw_sql("INSERT INTO canvases VALUES ('live','Existing team',2,'members','alice',42);
+                       INSERT INTO canvas_members VALUES ('live','alice','owner',NULL,42);
+                       INSERT INTO canvas_invites VALUES ('test-hash','live','alice',42,420,NULL,NULL,NULL);")
+            .execute(&mut *seed).await.unwrap();
+        let archived = "INSERT INTO retired_canvases VALUES ('retired',1,41,'alice',NULL)";
+        if previous == 3 {
+            sqlx::query(archived).execute(&mut *seed).await.unwrap();
+        }
+        seed.commit().await.unwrap();
+
+        // An interrupted upgrade must publish neither tables nor its version.
+        let mut pending = conn.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        if previous == 2 {
+            sqlx::raw_sql(MIGRATION_3)
+                .execute(&mut *pending)
+                .await
+                .unwrap();
+        }
+        sqlx::raw_sql(MIGRATION_4)
+            .execute(&mut *pending)
+            .await
+            .unwrap();
+        pending.rollback().await.unwrap();
+        conn.close().await.unwrap();
+
+        for _ in 0..2 {
+            migrate_store(&db, Duration::from_secs(5)).await.unwrap();
+        }
+        let mut conn = store_options(&db, Duration::from_secs(5))
+            .connect()
+            .await
+            .unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT MAX(id) FROM schema_migrations")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap(),
+            LATEST_USER_STORE_MIGRATION_ID
+        );
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM canvases WHERE (id='default' AND access='open') OR (id='live' AND name='Existing team' AND ordinal=2 AND created_at=42)")
+            .fetch_one(&mut conn).await.unwrap(), 2);
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM canvas_members WHERE canvas_id='live' AND user_id='alice' AND role='owner'")
+            .fetch_one(&mut conn).await.unwrap(), 1);
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM canvas_invites WHERE token_hash='test-hash' AND canvas_id='live'")
+            .fetch_one(&mut conn).await.unwrap(), 1);
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM retired_canvases WHERE id='retired' AND ordinal=1 AND quarantined_at IS NULL")
+            .fetch_one(&mut conn).await.unwrap(), i64::from(previous == 3));
+        let pending_scan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+            "EXPLAIN QUERY PLAN SELECT id FROM retired_canvases
+             WHERE quarantined_at IS NULL AND id > ? ORDER BY id LIMIT ?",
+        )
+        .bind("")
+        .bind(16)
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+        assert!(pending_scan
+            .iter()
+            .any(|row| row.3.contains("retired_canvas_pending")));
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM canvas_import_receipts")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+}
+
 async fn verifier_rows(pool: &SqlitePool) -> i64 {
     sqlx::query_scalar("SELECT COUNT(*) FROM us.key_verifier")
         .fetch_one(pool)

@@ -23,12 +23,25 @@ const IMPORT_RESTART_EXIT_CODE: i32 = 75;
 /// Grace window before exit so the 200 response flushes before socket drop.
 const RESTART_DELAY: Duration = Duration::from_millis(750);
 
+#[cfg(target_os = "linux")]
+mod import_new;
+
 pub fn routes(import_max_bytes: usize) -> Router<AppState> {
-    Router::new()
+    let routes = Router::new()
         .route("/canvas/export", get(export_canvas))
         .route("/canvas/import", post(import_canvas))
-        // Overrides the global 1MB body ceiling — DB w/ history is much larger.
-        .layer(DefaultBodyLimit::max(import_max_bytes))
+        // Preserve the in-place import's existing body limit.
+        .layer(DefaultBodyLimit::max(import_max_bytes));
+    #[cfg(target_os = "linux")]
+    let routes = routes.merge(
+        Router::new()
+            .route("/canvases/import", post(import_new::import_as_new))
+            // Bound multipart framing independently of the exact archive cap.
+            .layer(DefaultBodyLimit::max(
+                import_max_bytes.saturating_add(16 * 1024),
+            )),
+    );
+    routes
 }
 
 async fn export_canvas(State(state): State<AppState>) -> Response {

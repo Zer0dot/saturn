@@ -1,6 +1,7 @@
 //! Canvases beside the wordmark: the current canvas's name opens a menu of
 //! real links to each canvas's home and actions to create or rename canvases.
 
+use super::import_canvas::ImportCanvas;
 use crate::models::CurrentUserState;
 use crate::net::api::{self, Canvas, CreateCanvasError, DeleteCanvasError, RenameCanvasError};
 use dioxus::prelude::*;
@@ -36,6 +37,10 @@ fn links(canvases: &[Canvas], search: &str) -> Vec<Link> {
 
 fn current(canvases: &[Canvas]) -> Option<&Canvas> {
     canvases.iter().find(|c| c.path == canvas::prefix())
+}
+
+fn can_import_as_new(canvases: &[Canvas]) -> bool {
+    current(canvases).is_some_and(|canvas| canvas.can_import_as_new)
 }
 
 fn rename_target(canvases: &[Canvas]) -> Option<&Canvas> {
@@ -127,6 +132,7 @@ enum Failure {
     Limit,
     Create,
     Start,
+    ImportStarting,
 }
 
 impl Failure {
@@ -135,6 +141,9 @@ impl Failure {
             Self::Limit => "Canvas limit reached",
             Self::Create => "Couldn't create canvas",
             Self::Start => "Canvas didn't start",
+            Self::ImportStarting => {
+                "Canvas was imported but is not ready. Open it from this list once it starts."
+            }
         }
     }
 }
@@ -205,6 +214,17 @@ pub(super) fn use_canvases(collapsed: bool) -> CanvasSwitcher {
     let mut renamed = use_signal(|| None::<RenamedCanvas>);
     let mut saving_name = use_signal(|| false);
     let mut deletion = use_signal(|| None::<Deletion>);
+    let mut importing = use_signal(|| None::<String>);
+    use_effect(move || {
+        let owner = user.read().user.as_ref().map(|user| user.id.clone());
+        if importing
+            .read()
+            .as_ref()
+            .is_some_and(|who| Some(who) != owner.as_ref())
+        {
+            importing.set(None);
+        }
+    });
     let mut listed = use_resource(move || {
         let user_id = user.read().user.as_ref().map(|user| user.id.clone());
         let revision = renamed.peek().as_ref().map_or(0, |rename| rename.revision);
@@ -248,6 +268,54 @@ pub(super) fn use_canvases(collapsed: bool) -> CanvasSwitcher {
             if menu.peek().pending(ticket) {
                 menu.set(Menu::Open {
                     failure: Some(Failure::Start),
+                });
+            }
+        });
+    });
+
+    let import_search = search.clone();
+    let import_created = use_callback(move |canvas: Canvas| {
+        let Some(owner) = importing.peek().clone() else {
+            return;
+        };
+        if user
+            .peek()
+            .user
+            .as_ref()
+            .is_none_or(|user| user.id != owner)
+        {
+            return;
+        }
+        importing.set(None);
+        let ticket = *tickets.peek() + 1;
+        tickets.set(ticket);
+        menu.set(Menu::Pending {
+            name: canvas.name.clone(),
+            ticket,
+        });
+        focus_switch();
+        let search = import_search.clone();
+        spawn(async move {
+            let ready = api::wait_until_ready(&canvas.path).await;
+            if user
+                .peek()
+                .user
+                .as_ref()
+                .is_none_or(|user| user.id != owner)
+            {
+                if menu.peek().pending(ticket) {
+                    menu.set(Menu::Closed);
+                }
+                return;
+            }
+            if ready && menu.peek().pending(ticket) {
+                navigate(&home_href(&canvas.path, &search));
+                return;
+            }
+            listed.restart();
+            if menu.peek().pending(ticket) {
+                menu.set(Menu::Open {
+                    failure: Some(Failure::ImportStarting),
                 });
             }
         });
@@ -373,6 +441,11 @@ pub(super) fn use_canvases(collapsed: bool) -> CanvasSwitcher {
     let can_rename = target.is_some();
     let delete_target = delete_target(&canvases).cloned();
     let confirmation = deletion().filter(|state| user_id.as_deref() == Some(&state.user_id));
+    let import_allowed = can_import_as_new(&canvases);
+    let import_open = import_allowed
+        && user_id
+            .as_ref()
+            .is_some_and(|id| importing.read().as_ref() == Some(id));
     let saving = saving_name();
     let links = links(&canvases, &search);
     let rename_prefill = current_name.clone();
@@ -527,6 +600,19 @@ pub(super) fn use_canvases(collapsed: bool) -> CanvasSwitcher {
                                 "Remove canvas"
                             }
                         }
+                        if import_allowed {
+                            button { class: "ui-shell-menu-action", r#type: "button",
+                                onclick: move |_| {
+                                    if let Some(owner) = user.peek().user.as_ref().map(|user| user.id.clone()) {
+                                        menu.set(Menu::Closed);
+                                        focus_switch();
+                                        importing.set(Some(owner));
+                                    }
+                                },
+                                span { class: "ui-shell-menu-icon", aria_hidden: "true", "↑" }
+                                "Import as new canvas"
+                            }
+                        }
                         button { class: "ui-shell-menu-action", r#type: "button",
                             onclick: move |_| menu.set(Menu::Naming { draft: String::new(), failure: None }),
                             span { class: "ui-shell-menu-icon", aria_hidden: "true", "+" }
@@ -542,6 +628,12 @@ pub(super) fn use_canvases(collapsed: bool) -> CanvasSwitcher {
                 if let Some(failure) = failure {
                     div { class: "ui-shell-menu-error", role: "alert", "{failure.message()}" }
                 }
+            }
+        }
+        if import_open {
+            ImportCanvas {
+                on_created: move |canvas| import_created.call(canvas),
+                on_cancel: move |_| { importing.set(None); focus_switch(); },
             }
         }
         if let Some(state) = confirmation {
@@ -614,6 +706,7 @@ mod tests {
                 path: (*path).to_owned(),
                 can_rename: false,
                 can_delete: false,
+                can_import_as_new: false,
             })
             .collect()
     }
@@ -779,6 +872,16 @@ mod tests {
                 ..before[1].clone()
             }
         );
+    }
+
+    #[test]
+    fn only_the_current_canvas_can_offer_import_as_new() {
+        let mut rows = listed(&[("Default", ""), ("Child", "/c/r1")]);
+        assert!(!can_import_as_new(&rows));
+        rows[1].can_import_as_new = true;
+        assert!(!can_import_as_new(&rows));
+        rows[0].can_import_as_new = true;
+        assert!(can_import_as_new(&rows));
     }
 
     #[test]

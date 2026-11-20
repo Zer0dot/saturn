@@ -1565,6 +1565,38 @@ Replace all canvas state with an uploaded backup, then restart.
 
 **Behavior:** Validates the archive (SQLite integrity check + a schema-version ceiling — a newer export is rejected rather than force-loaded into an older binary), stages the files beside their live counterparts as `*.import`, responds, then exits the process (code 75). The next boot swaps the staged files in *before* opening the pool (no live hot-swap of an open pool). In Docker the entrypoint recognizes exit 75 and relaunches the process stack in-place — so it works even for a bare `docker run` with no restart policy; on Fly the non-zero exit also restarts the Machine. Outside Docker (bare binary / `cargo run`) there's no supervisor, so restart the runtime (and the visualizer server, for positions) yourself. Clients should show a reconnecting state and reload once the server is back.
 
+### POST /canvases/import
+
+Import an export as a **new private child** on a supervised Linux host. The
+current canvas stays live. The signed-in creator needs the existing canvas
+creation authority and is the only initial owner; old links, members, invites
+and grants are not restored.
+
+**Request:** `multipart/form-data` with one `name` (1–64 characters after
+trimming) and one `file` (a `.tar.gz` export). Include a non-nil UUID in
+`Idempotency-Key`. The configured import limit independently bounds uploaded
+archive bytes and inflated bytes. The historical projection also applies
+separate limits to row sizes, JSON structure, and total decoded history.
+An oversized archive or projection does not create a canvas. Retry an
+unconfirmed attempt with the same key, name and file bytes; changing any
+input needs a new key.
+
+**Response:** 201 for a new canvas, 200 for the exact successful retry;
+`{ "id": "c…", "name": "Recovered team", "path": "/c/c…" }`. The response
+acknowledges durable publication; the new runtime may still be starting.
+`GET /canvases` reports `can_import_as_new` on the current canvas where this
+operation is available. A removed result is never recreated by retry.
+
+**Errors:** 400 invalid name/key/archive/schema; 401/403 missing current
+access; 404 when unsupported; 409 import in progress, reused key with different
+input or unavailable result, or host capacity; 413 archive too large.
+
+**Recovered data:** agent records, ordered conversation history and graph
+positions, where present. Historical user attribution is display-only; it
+cannot grant access or create a host account. Agents start terminated. Pending
+work, active integrations, callbacks, credentials, repo access and workspace
+files are not imported. This does not replace the in-place restore endpoint.
+
 ---
 
 ## Skills

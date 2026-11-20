@@ -18,6 +18,8 @@ drives their real runtimes through `/c/{id}`. Phases, each ending in a marker:
             viz server alone: its snapshots and database, never another's
   BACKUP    a child exports and restores only its own positions, even with
             an explicit parent viz path; its sibling and Default stay live
+  IMPORT    a valid child export becomes a fresh private canvas with inert
+            history and separate positions; malformed inputs publish nothing
   REPLAY    the hosted child socket asks its own runtime about Fly transit,
             the signed session, membership and origin before upgrading
   KEYS      a runtime whose credentials key or session secret does not match
@@ -592,11 +594,13 @@ def rename_canvases(canvases, node, spot, live):
     for c, name in zip(canvases[:2], ('Renamed home', 'Renamed team')):
         assert c.json('PUT', '/canvas/name', {'name': f'  {name}  '}) == {
             **entries[c.name], 'name': name, 'can_rename': True, 'can_delete': c.name != 'default',
+            'can_import_as_new': True,
         }
         entries[c.name]['name'] = name
     for c in canvases:
         assert {row['id']: row for row in c.json('GET', '/canvases')} == {
-            id_: {**entry, 'can_rename': id_ == c.name, 'can_delete': id_ == c.name and id_ != 'default'}
+            id_: {**entry, 'can_rename': id_ == c.name, 'can_delete': id_ == c.name and id_ != 'default',
+                  'can_import_as_new': id_ == c.name}
             for id_, entry in entries.items()
         }
         frame_count = len(live[c.name].frames)
@@ -654,6 +658,76 @@ def backup_positions(client, default, a, b, path, viz, node, spot, live):
     print('SATURN_ISOLATION_BACKUP=PASS', flush=True)
 
 
+def import_as_new(client, default, a, b, node, spot, live, me):
+    """Real archive -> separate, private boot; existing runtimes and sockets remain live."""
+    home = Canvas(client, default.name, EDGE)
+    source = Canvas(client, a.name, EDGE)
+    login = client.session()
+    historical = f'Archived import evidence {a.secret}'
+    source.say(node[a.name], historical, ready=lambda history: historical in history and '"role": "Assistant"' in history)
+    response, bundle = source.call('GET', '/canvas/export')
+    assert response.status == 200 and response.getheader('Content-Type') == 'application/gzip'
+    originals = sup.status_of(client)
+    rows = home.json('GET', '/canvases')
+    key = str(uuid.uuid4())
+
+    def submit(data, *, name='Recovered team', key=key, signed=True):
+        boundary = uuid.uuid4().hex
+        body = (f'--{boundary}\r\nContent-Disposition: form-data; name="name"\r\n\r\n{name}\r\n'
+                f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="canvas.tar.gz"\r\n'
+                'Content-Type: application/gzip\r\n\r\n').encode() + data + f'\r\n--{boundary}--\r\n'.encode()
+        route = home.api + '/canvases/import'
+        headers = {'Content-Type': f'multipart/form-data; boundary={boundary}',
+                   'Origin': f'http://127.0.0.1:{EDGE}', 'Idempotency-Key': key}
+        if signed:
+            headers['Cookie'] = home.client.cookie(EDGE, route)
+        return raw(EDGE, 'POST', route, body, headers)
+
+    assert submit(bundle, signed=False)[0].status == 401
+    invalid, error = submit(b'not a gzip archive')
+    assert invalid.status == 400 and json.loads(error)['code'] == 'invalid_archive', (invalid.status, error)
+    assert home.json('GET', '/canvases') == rows
+    created, receipt = submit(bundle)
+    assert created.status == 201, (created.status, receipt[:300])
+    result = json.loads(receipt)
+    cid = result['id']
+    assert cid not in {default.name, a.name, b.name}
+    assert result == {'id': cid, 'name': 'Recovered team', 'path': f'/c/{cid}'}
+    repeated, receipt = submit(bundle)
+    assert repeated.status == 200 and json.loads(receipt) == result
+    conflict, error = submit(bundle, name='Different team')
+    assert conflict.status == 409 and json.loads(error)['code'] == 'import_conflict'
+    wait(lambda: sup.status_of(client).get(cid, {}).get('state') == 'ready', 'imported canvas ready', 120)
+    imported = Canvas(client, cid, EDGE)
+    assert imported.json('GET', '/me')['id'] == me
+    assert not imported.json('GET', '/agents'), 'archived agents resumed as live'
+    archived = imported.json('GET', '/agents?include_terminated=true')
+    assert any(row['id'] == node[a.name] for row in archived)
+    assert all(row['status'] == 'terminated' for row in archived)
+    assert historical in imported.history(node[a.name])
+    assert imported.count('integrations') == imported.count('callbacks') == imported.count('messages') == 0
+    assert not (imported.root / 'workspace/shared/marker').exists()
+    assert snapshot(EDGE, f'/c/{cid}/ws', login) == {node[a.name]: spot[a.name]}
+    assert socket_status(EDGE, f'/c/{cid}/ws', '') == 401
+    outsider = sup.Client()
+    outsider.json(DEFAULT, 'POST', '/api/v1/login', {'display_name': f'import-outsider-{secrets.token_hex(4)}'})
+    assert outsider.status(EDGE, f'/c/{cid}/api/v1/me') == 403
+    assert socket_status(EDGE, f'/c/{cid}/ws', outsider.session()) == 403
+    visible = home.json('GET', '/canvases')
+    assert len(visible) == len(rows) + 1
+    assert next(row for row in visible if row['id'] == cid)['role'] == 'owner'
+    assert (CANVASES / '.import-as-new').stat().st_mode & 0o777 == 0o700
+    assert not (CANVASES / '.import-as-new/pending').exists()
+    after = sup.status_of(client)
+    assert all(after[id_] == state for id_, state in originals.items()), 'import restarted another child'
+    for c in (default, b):
+        frame_count = len(live[c.name].frames)
+        place(live[c.name], node[c.name], spot[c.name])
+        wait(lambda: any(f.get('type') == 'position_update' and f.get('node_id') == node[c.name]
+                         for f in live[c.name].frames[frame_count:]), f'{c.name} original socket live after import', 30)
+    print('SATURN_ISOLATION_IMPORT_AS_NEW=PASS', flush=True)
+
+
 def positions(client, default, a, b, me):
     """A node placed over one canvas's socket is placed in that canvas alone."""
     login = client.session()
@@ -687,6 +761,7 @@ def positions(client, default, a, b, me):
         print('SATURN_ISOLATION_POSITIONS=PASS', flush=True)
         rename_canvases(tuple(Canvas(client, c.name, EDGE) for c in canvases), node, spot, live)
         backup_positions(client, default, a, b, path, viz, node, spot, live)
+        import_as_new(client, default, a, b, node, spot, live, me)
     finally:
         for socket_ in live.values():
             socket_.close()

@@ -5,6 +5,15 @@
 //! stage as `*.import`; [`apply_staged`] swaps it in at next boot — no live
 //! pool hot-swap.
 
+#[cfg(target_os = "linux")]
+mod import_archive;
+#[cfg(target_os = "linux")]
+pub mod import_new;
+#[cfg(target_os = "linux")]
+mod import_projection;
+#[cfg(target_os = "linux")]
+mod import_stage;
+
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::SqlitePool;
 use std::path::{Path, PathBuf};
@@ -385,6 +394,9 @@ async fn scrub_plaintext_secrets(
                 .await?;
             // A retired canvas is not part of any active canvas's export.
             sqlx::query("DELETE FROM us.retired_canvases")
+                .execute(&mut *conn)
+                .await?;
+            sqlx::query("DELETE FROM us.canvas_import_receipts")
                 .execute(&mut *conn)
                 .await?;
             sqlx::query("DELETE FROM us.canvas_members WHERE canvas_id != ?")

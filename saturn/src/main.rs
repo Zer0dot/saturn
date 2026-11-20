@@ -300,6 +300,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(e) => return Err(e.into()),
     };
 
+    #[cfg(target_os = "linux")]
+    if let Err(error) = saturn::backup::import_new::recover_at_boot(&config, &pool).await {
+        tracing::warn!(%error, "canvas import recovery is pending");
+    }
+
     // Seed sentinel system user: owns BYOK provider-key rows (owner_user_id
     // FK), filtered from GET /users so it's never an assignable participant.
     saturn::db::ensure_system_user(&pool).await?;

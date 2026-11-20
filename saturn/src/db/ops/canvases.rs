@@ -110,14 +110,27 @@ pub async fn create_canvas(
     name: &str,
     user_id: &str,
 ) -> Result<Canvas, CreateCanvasError> {
-    let now = chrono::Utc::now().timestamp();
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let canvas = register_canvas_on(&mut tx, name, user_id).await?;
+    tx.commit().await?;
+    Ok(canvas)
+}
+
+/// The same active-canvas/port limits apply to create and import. Caller owns
+/// the IMMEDIATE transaction: import keeps these rows invisible until its
+/// projected root is durable and its idempotency receipt can commit with them.
+pub(crate) async fn register_canvas_on(
+    conn: &mut sqlx::SqliteConnection,
+    name: &str,
+    user_id: &str,
+) -> Result<Canvas, CreateCanvasError> {
+    let now = chrono::Utc::now().timestamp();
     let (count, next): (i64, i64) = sqlx::query_as(
         "SELECT COUNT(*),
                 MAX(COALESCE(MAX(ordinal), 0), (SELECT COALESCE(MAX(ordinal), 0) FROM us.retired_canvases)) + 1
-         FROM canvases",
+         FROM us.canvases",
     )
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *conn)
     .await?;
     let port_base = std::env::var("SUPERVISOR_PORT_BASE")
         .ok()
@@ -129,18 +142,18 @@ pub async fn create_canvas(
     let id = loop {
         let id = new_canvas_id();
         let reserved: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM canvases WHERE id = ?1)
+            "SELECT EXISTS(SELECT 1 FROM us.canvases WHERE id = ?1)
                  OR EXISTS(SELECT 1 FROM us.retired_canvases WHERE id = ?1)",
         )
         .bind(&id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut *conn)
         .await?;
         if !reserved {
             break id;
         }
     };
     sqlx::query(
-        "INSERT INTO canvases (id, name, ordinal, access, created_by, created_at) \
+        "INSERT INTO us.canvases (id, name, ordinal, access, created_by, created_at) \
          VALUES (?, ?, ?, 'members', ?, ?)",
     )
     .bind(&id)
@@ -148,19 +161,18 @@ pub async fn create_canvas(
     .bind(next)
     .bind(user_id)
     .bind(now)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?;
     sqlx::query(
-        "INSERT INTO canvas_members (canvas_id, user_id, role, added_by, added_at) \
+        "INSERT INTO us.canvas_members (canvas_id, user_id, role, added_by, added_at) \
          VALUES (?, ?, 'owner', ?, ?)",
     )
     .bind(&id)
     .bind(user_id)
     .bind(user_id)
     .bind(now)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?;
-    tx.commit().await?;
     Ok(Canvas {
         id,
         name: name.to_string(),

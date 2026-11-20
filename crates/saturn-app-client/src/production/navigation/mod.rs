@@ -3,6 +3,7 @@
 mod browser_history;
 mod canvases;
 mod favorites;
+mod import_canvas;
 pub(super) mod projection;
 pub(super) mod routes;
 mod state;

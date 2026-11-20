@@ -22,7 +22,7 @@ pub const SCHEMA: &str = "us";
 
 /// Highest user-store migration this binary applies. A store recording a
 /// higher id was written by a newer binary and refuses to open.
-pub const LATEST_USER_STORE_MIGRATION_ID: i64 = 3;
+pub const LATEST_USER_STORE_MIGRATION_ID: i64 = 4;
 
 /// Prefix of a canvas table kept (renamed) after its rows were adopted.
 pub const LEGACY_PREFIX: &str = "legacy_p2_";
@@ -380,6 +380,22 @@ CREATE INDEX retired_canvas_pending ON retired_canvases(retired_at, id)
     WHERE quarantined_at IS NULL;
 "#;
 
+// Immutable acknowledgment for an exact create or lost-response retry.
+// Retiring the created canvas does not release its request key.
+const MIGRATION_4: &str = r#"
+DROP INDEX retired_canvas_pending;
+CREATE INDEX retired_canvas_pending ON retired_canvases(id)
+    WHERE quarantined_at IS NULL;
+CREATE TABLE canvas_import_receipts (
+    creator_id TEXT NOT NULL,
+    request_key TEXT NOT NULL,
+    archive_sha256 TEXT NOT NULL,
+    requested_name TEXT NOT NULL,
+    canvas_id TEXT NOT NULL UNIQUE,
+    PRIMARY KEY (creator_id, request_key)
+);
+"#;
+
 fn generation_triggers() -> String {
     let mut sql = String::new();
     for table in MOVED.iter().filter(|t| t.cached) {
@@ -454,6 +470,13 @@ async fn migrate_store_on(conn: &mut SqliteConnection) -> Result<(), UserStoreEr
     if found < 3 {
         sqlx::raw_sql(MIGRATION_3).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO schema_migrations (id, applied_at) VALUES (3, ?)")
+            .bind(chrono::Utc::now().timestamp())
+            .execute(&mut *tx)
+            .await?;
+    }
+    if found < 4 {
+        sqlx::raw_sql(MIGRATION_4).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO schema_migrations (id, applied_at) VALUES (4, ?)")
             .bind(chrono::Utc::now().timestamp())
             .execute(&mut *tx)
             .await?;
@@ -587,10 +610,12 @@ async fn copy_into_store(
                 .await?;
             }
             if name == "skills" {
-                // Rows from a pre-031 legacy table have no canvas column.
-                sqlx::query(
-                    "UPDATE us.skills SET created_by_canvas = ? WHERE created_by_canvas IS NULL",
-                )
+                // Pre-031 rows have no canvas column. Attribute only source
+                // rows: a fresh or imported empty table owns no host skills.
+                sqlx::query(&format!(
+                    "UPDATE us.skills SET created_by_canvas = ? WHERE created_by_canvas IS NULL \
+                     AND EXISTS (SELECT 1 FROM main.\"{source}\" src WHERE src.name = skills.name)"
+                ))
                 .bind(canvas_id)
                 .execute(&mut *tx)
                 .await?;

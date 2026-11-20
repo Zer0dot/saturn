@@ -120,6 +120,27 @@ class Headroom(unittest.TestCase):
 
     def test_real_soft_signals_preserve_bounded_cleanup_and_failure_evidence(self):
         # Real subprocesses/signals, but a harmless fake launcher, not a VM.
+        def diagnostic(exit_code, calls, report_path):
+            commands = ['--launcher-version', 'update', 'up', 'logs', 'down']
+            result = {'exit': exit_code, 'calls': [], 'report': None}
+            with contextlib.suppress(Exception):
+                for line in calls.read_text().splitlines()[:8]:
+                    command = json.loads(line)['command'][0]
+                    result['calls'].append(command if command in commands else '<unexpected>')
+            with contextlib.suppress(Exception):
+                report = json.loads(report_path.read_text())
+                log_error = report.get('log_capture_error')
+                known_errors = ('launcher-stopped-or-timeout', 'fake-logs-readiness-timeout', None)
+                signal = report.get('termination_signal')
+                down_exit = report.get('disposable_down_exit')
+                result['report'] = {
+                    'diagnostic_failed': report.get('status') == 'diagnostic-failed',
+                    'signal': signal if signal in ('SIGINT', 'SIGTERM') else None,
+                    'down_exit': down_exit if type(down_exit) is int else None,
+                    'log_capture_error': log_error if log_error in known_errors else '<unexpected>',
+                }
+            return result
+
         for signum, logs_timeout in ((15, False), (2, True)):
             with self.subTest(signum=signum, logs_timeout=logs_timeout), \
                     tempfile.TemporaryDirectory(prefix='sqlite-gate-signal-') as directory:
@@ -127,9 +148,11 @@ class Headroom(unittest.TestCase):
                 root = parent / 'disposable'
                 root.mkdir()
                 calls = parent / 'calls.jsonl'
+                logs_ready = parent / 'logs-ready'
                 launcher = parent / 'launcher'
                 launcher.write_text(f"""#!{sys.executable}
 import json, os, signal, sys, time
+from pathlib import Path
 with open({str(calls)!r}, 'a') as output:
     output.write(json.dumps({{'command': sys.argv[1:], 'home': os.environ['HOME'], 'data': os.environ['SATURN_HOME']}}) + '\\n')
 if sys.argv[1] == '--launcher-version':
@@ -137,12 +160,16 @@ if sys.argv[1] == '--launcher-version':
 elif sys.argv[1] == 'up':
     os.kill(os.getppid(), {signum})
     time.sleep(5)
-elif sys.argv[1] == 'logs' and {logs_timeout!r}:
-    time.sleep(5)
+elif sys.argv[1] == 'logs':
+    if {logs_timeout!r}:
+        Path({str(logs_ready)!r}).touch()
+        time.sleep(5)  # Stay alive past the deadline even on a fast runner.
+    else:
+        print('synthetic signal cleanup log')
 """)
                 launcher.chmod(0o755)
                 wrapper = parent / 'runner.py'
-                wrapper.write_text(f"""import importlib.util, sys
+                wrapper.write_text(f"""import importlib.util, sys, time
 from pathlib import Path
 spec = importlib.util.spec_from_file_location('gate', {str(SPEC.origin)!r})
 gate = importlib.util.module_from_spec(spec)
@@ -154,7 +181,28 @@ root = Path({str(root)!r})
 (root / 'unused-archive').write_bytes(b'synthetic')
 gate.make_fixture = lambda root: (root / 'unused-archive', {{}})
 gate.instrument_disposable = lambda *args: {{}}
-gate.LOG_TIMEOUT = 0.05
+if {logs_timeout!r}:
+    gate.LOG_TIMEOUT = 0.05
+    run_owned_launcher = gate.run_owned_launcher
+    ready = Path({str(logs_ready)!r})
+    def run(launcher, command, env, evidence, **kwargs):
+        if command[0] != 'logs':
+            return run_owned_launcher(launcher, command, env, evidence, **kwargs)
+        # Bound fake-launcher startup separately. The existing timeout and
+        # real process cleanup run once the deliberate stall is observable.
+        start = time.monotonic()
+        ready_at = None
+        def clock():
+            nonlocal ready_at
+            now = time.monotonic()
+            if ready_at is None:
+                if now - start >= 2:
+                    raise RuntimeError('fake-logs-readiness-timeout')
+                if ready.is_file():
+                    ready_at = now
+            return start if ready_at is None else start + (now - ready_at)
+        return run_owned_launcher(launcher, command, env, evidence, clock=clock, **kwargs)
+    gate.run_owned_launcher = run
 gate.LAUNCHER_SHA256 = {hashlib.sha256(launcher.read_bytes()).hexdigest()!r}
 gate.NATIVE_SHA256 = gate.LAUNCHER_SHA256
 native = Path({str(launcher.parent)!r}) / 'usr/bin/saturn-selfhost'
@@ -163,17 +211,31 @@ native.write_bytes(Path({str(launcher)!r}).read_bytes())
 sys.argv = ['verify-sqlite-temp.py', '--launcher', {str(launcher)!r}, '--image', {IMAGE!r}]
 gate.main()
 """)
-                result = subprocess.run([sys.executable, str(wrapper)], capture_output=True, text=True, timeout=10)
-                self.assertEqual(result.returncode, 1, result.stderr)
-                rows = [json.loads(line) for line in calls.read_text().splitlines()]
-                self.assertEqual([row['command'][0] for row in rows], ['--launcher-version', 'update', 'up', 'logs', 'down'])
-                self.assertTrue(all(row['home'] == str(root / 'home') and row['data'] == str(root / 'data') for row in rows))
-                report = json.loads((root / 'evidence/report.json').read_text())
-                self.assertEqual(report['status'], 'diagnostic-failed')
-                self.assertEqual(report['termination_signal'], 'SIGTERM' if signum == 15 else 'SIGINT')
-                self.assertEqual(report['disposable_down_exit'], 0)
-                self.assertEqual('log_capture_error' in report, logs_timeout)
-                self.assertTrue((root / 'evidence.tar.gz').is_file())
+                exit_code = None
+                report_path = root / 'evidence/report.json'
+                try:
+                    result = subprocess.run([sys.executable, str(wrapper)], capture_output=True, text=True, timeout=10)
+                    exit_code = result.returncode
+                    rows = [json.loads(line) for line in calls.read_text().splitlines()]
+                    report = json.loads(report_path.read_text())
+                    self.assertEqual(exit_code, 1)
+                    self.assertEqual([row['command'][0] for row in rows], ['--launcher-version', 'update', 'up', 'logs', 'down'])
+                    self.assertTrue(all(row['home'] == str(root / 'home') and row['data'] == str(root / 'data') for row in rows))
+                    self.assertEqual(report['status'], 'diagnostic-failed')
+                    self.assertEqual(report['termination_signal'], 'SIGTERM' if signum == 15 else 'SIGINT')
+                    self.assertEqual(report['disposable_down_exit'], 0)
+                    self.assertEqual('log_capture_error' in report, logs_timeout)
+                    self.assertTrue((root / 'evidence.tar.gz').is_file())
+                    if logs_timeout:
+                        self.assertTrue(logs_ready.is_file())
+                        self.assertEqual(report['log_capture_error'], 'launcher-stopped-or-timeout')
+                    else:
+                        self.assertIn('synthetic signal cleanup log', (root / 'evidence/guest.log').read_text())
+                except Exception:
+                    # Retain only synthetic, allowlisted metadata; diagnostics never mask the original failure.
+                    with contextlib.suppress(Exception):
+                        print(diagnostic(exit_code, calls, report_path), file=sys.stderr)
+                    raise
 
     def test_explicit_ci_budget_recorded_default_and_guest_guards_unchanged(self):
         with tempfile.TemporaryDirectory(prefix='sqlite-gate-test-') as directory:

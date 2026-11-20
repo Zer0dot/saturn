@@ -67,6 +67,7 @@ pulldown-cmark = { version = "0.13", default-features = false }
 
 [dev-dependencies]
 dioxus-ssr = "0.7.9"
+proptest = { version = "1", default-features = false, features = ["std"] }
 
 [features]
 default = ["web", "hosted"]

@@ -20,7 +20,12 @@ pub fn routes() -> axum::Router<AppState> {
         .route("/canvas", delete(retire_canvas))
 }
 
-fn canvas_json(canvas: &db::Canvas, can_rename: bool, can_delete: bool) -> serde_json::Value {
+fn canvas_json(
+    canvas: &db::Canvas,
+    can_rename: bool,
+    can_delete: bool,
+    can_import_as_new: bool,
+) -> serde_json::Value {
     serde_json::json!({
         "id": canvas.id,
         "name": canvas.name,
@@ -28,8 +33,19 @@ fn canvas_json(canvas: &db::Canvas, can_rename: bool, can_delete: bool) -> serde
         "role": canvas.role,
         "can_rename": can_rename,
         "can_delete": can_delete,
+        "can_import_as_new": can_import_as_new,
         "created_at": canvas.created_at,
     })
+}
+
+#[cfg(target_os = "linux")]
+fn import_available(state: &AppState) -> bool {
+    crate::backup::import_new::available(&state.config)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn import_available(_: &AppState) -> bool {
+    false
 }
 
 async fn list_canvases(
@@ -43,6 +59,7 @@ async fn list_canvases(
         Ok(false) => return Json(serde_json::json!([])).into_response(),
         Err(e) => return db_error(e),
     }
+    let import_available = import_available(&state);
     match db::list_canvases_for(&state.pool, &user.id).await {
         Ok(canvases) => Json(
             canvases
@@ -55,7 +72,7 @@ async fn list_canvases(
                         || (current
                             && default
                             && operator::can_rename_default(&state, &headers, &user.id));
-                    canvas_json(canvas, can_rename, can_delete)
+                    canvas_json(canvas, can_rename, can_delete, current && import_available)
                 })
                 .collect::<Vec<_>>(),
         )
@@ -118,14 +135,14 @@ async fn create_canvas(
     }
 }
 
-fn validated_name(raw: &str) -> Option<&str> {
+pub(super) fn validated_name(raw: &str) -> Option<&str> {
     let name = raw.trim();
     (1..=MAX_CANVAS_NAME_CHARS)
         .contains(&name.chars().count())
         .then_some(name)
 }
 
-fn invalid_name() -> Response {
+pub(super) fn invalid_name() -> Response {
     error_response(
         StatusCode::BAD_REQUEST,
         "invalid_name",
@@ -157,9 +174,13 @@ async fn rename_canvas(
     let can_rename_default =
         id == db::DEFAULT_CANVAS_ID && operator::can_rename_default(&state, &headers, &user.id);
     match db::rename_canvas(&state.pool, id, &user.id, name, can_rename_default).await {
-        Ok(Some(canvas)) => {
-            Json(canvas_json(&canvas, true, id != db::DEFAULT_CANVAS_ID)).into_response()
-        }
+        Ok(Some(canvas)) => Json(canvas_json(
+            &canvas,
+            true,
+            id != db::DEFAULT_CANVAS_ID,
+            import_available(&state),
+        ))
+        .into_response(),
         Ok(None) => error_response(
             StatusCode::FORBIDDEN,
             "canvas_rename_forbidden",
