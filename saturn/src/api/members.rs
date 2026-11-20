@@ -109,7 +109,7 @@ async fn create_invite(State(state): State<AppState>, CurrentUser(user): Current
         Err(e) => return db_error(e),
     }
     match db::create_canvas_invite(&state.pool, canvas_id, &user.id).await {
-        Ok(invite) => (
+        Ok(Some(invite)) => (
             StatusCode::CREATED,
             Json(serde_json::json!({
                 "token": invite.token,
@@ -119,6 +119,7 @@ async fn create_invite(State(state): State<AppState>, CurrentUser(user): Current
             })),
         )
             .into_response(),
+        Ok(None) => invalid_invite(),
         Err(e) => db_error(e),
     }
 }

@@ -13,7 +13,8 @@ impl Reply {
     fn json(body: &str) -> Self {
         Self {
             wire: format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                // The fake server serves exactly one request per socket.
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             ),
             delay: Duration::ZERO,
@@ -39,7 +40,7 @@ impl Reply {
 
     fn status(status: &str) -> Self {
         Self {
-            wire: format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n"),
+            wire: format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"),
             ..Self::json("")
         }
     }
@@ -431,9 +432,27 @@ async fn say_uses_the_settled_snapshot_for_rendering_and_errored_detection() {
         })
         .await;
         let out = say(&server).await;
-        assert_eq!(out.status.code(), Some(if errored { 1 } else { 0 }));
         let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(stdout.contains("Settled"), "{stdout}");
+        let diagnostic = || {
+            let clip =
+                |bytes: &[u8]| String::from_utf8_lossy(&bytes[..bytes.len().min(512)]).into_owned();
+            format!(
+                "errored={errored} exit={} reads={} stdout({})={:?} stderr({})={:?}",
+                out.status,
+                reads.load(Ordering::SeqCst),
+                out.stdout.len(),
+                clip(&out.stdout),
+                out.stderr.len(),
+                clip(&out.stderr),
+            )
+        };
+        assert_eq!(
+            out.status.code(),
+            Some(if errored { 1 } else { 0 }),
+            "{}",
+            diagnostic(),
+        );
+        assert!(stdout.contains("Settled"), "{}", diagnostic());
         assert_eq!(stdout.contains("agent(s) errored"), errored, "{stdout}");
         assert!(!stdout.contains("TIMEOUT"), "{stdout}");
         assert_eq!(reads.load(Ordering::SeqCst), 2);

@@ -137,10 +137,13 @@ async fn a_live_canvas_keeps_its_agents_skills_from_other_canvases_agents() {
 async fn a_deleted_canvas_leaves_its_skills_to_every_agent() {
     let host = host().await;
     let visitor = guide_from_a(&host).await;
-    sqlx::query("DELETE FROM us.canvases WHERE id = 'a'")
-        .execute(&host.b.0.pool)
+    sqlx::query("INSERT INTO us.canvas_members VALUES ('a', 'owner', 'owner', NULL, 0)")
+        .execute(&host.a.0.pool)
         .await
         .unwrap();
+    assert!(db::retire_canvas(&host.a.0.pool, "a", "owner")
+        .await
+        .unwrap());
 
     assert_eq!(browsed_owner(&host, &visitor).await["status"], "terminated");
     success(

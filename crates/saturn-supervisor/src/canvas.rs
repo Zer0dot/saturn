@@ -2,6 +2,7 @@
 //! and its viz server, each in its own process group, restarted together.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, RwLock};
@@ -13,6 +14,7 @@ use tokio::task::JoinHandle;
 
 use crate::config::Config;
 use crate::registry::{self, Entry};
+use crate::retirement::Retirement;
 use crate::router::Client;
 
 const FAILED_RETRY: Duration = Duration::from_secs(60);
@@ -46,6 +48,8 @@ pub struct Canvas {
     pub viz_port: u16,
     pub state: State,
     pub restarts: u32,
+    pub stopped: watch::Receiver<bool>,
+    pub forwarding: Arc<tokio::sync::RwLock<()>>,
 }
 
 pub type Table = Arc<RwLock<BTreeMap<String, Canvas>>>;
@@ -63,6 +67,7 @@ struct Running {
     entry: Entry,
     stop: watch::Sender<bool>,
     task: JoinHandle<()>,
+    forwarding: Arc<tokio::sync::RwLock<()>>,
 }
 
 pub struct Supervisor {
@@ -70,6 +75,8 @@ pub struct Supervisor {
     table: Table,
     client: Client,
     running: HashMap<String, Running>,
+    retirement: Option<Arc<Retirement>>,
+    draining: HashMap<String, Arc<tokio::sync::RwLock<()>>>,
 }
 
 impl Supervisor {
@@ -79,22 +86,63 @@ impl Supervisor {
             table,
             client,
             running: HashMap::new(),
+            retirement: None,
+            draining: HashMap::new(),
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn managed(
+        config: Arc<Config>,
+        table: Table,
+        client: Client,
+        ownership: crate::keeper::Ownership,
+    ) -> Self {
+        let mut supervisor = Self::new(config, table, client);
+        supervisor.retirement = Some(Arc::new(ownership.0));
+        supervisor
+    }
+
+    async fn storage(&mut self) -> Option<Arc<Retirement>> {
+        if self.retirement.is_none() {
+            let path = self.config.canvas_base.clone();
+            match tokio::task::spawn_blocking(move || Retirement::open(&path)).await {
+                Ok(Ok(retirement)) => self.retirement = Some(Arc::new(retirement)),
+                Ok(Err(error)) => tracing::warn!(%error, "canvas storage unavailable"),
+                Err(error) => tracing::warn!(%error, "canvas storage open failed"),
+            }
+        }
+        self.retirement.clone()
+    }
+
     /// Bring the running set in line with the registry.
-    pub async fn reconcile(&mut self, wanted: Vec<Entry>) {
-        let gone: Vec<String> = self
+    async fn reconcile(&mut self, snapshot: registry::Snapshot) {
+        let wanted = snapshot.active;
+        let gone: Vec<_> = self
             .running
             .iter()
             .filter(|(_, running)| !wanted.contains(&running.entry))
             .map(|(id, _)| id.clone())
             .collect();
-        for id in gone {
-            self.stop(&id).await;
+        for id in &gone {
+            let _ = self.running[id].stop.send(true);
         }
+        for id in gone {
+            let running = self.running.remove(&id).unwrap();
+            let _ = running.task.await;
+            self.table.write().unwrap().remove(&id);
+            self.draining.insert(id, running.forwarding);
+        }
+        self.draining
+            .retain(|_, forwarding| forwarding.try_write().is_err());
+        if wanted.is_empty() && snapshot.pending.is_empty() {
+            return;
+        }
+        let Some(retirement) = self.storage().await else {
+            return;
+        };
         for entry in wanted {
-            if self.running.contains_key(&entry.id) {
+            if self.running.contains_key(&entry.id) || self.draining.contains_key(&entry.id) {
                 continue;
             }
             let Some((api_port, viz_port)) = self.config.ports(entry.ordinal) else {
@@ -105,24 +153,27 @@ impl Supervisor {
                 );
                 continue;
             };
+            let (stop, stopped) = watch::channel(false);
+            let forwarding = Arc::new(tokio::sync::RwLock::new(()));
             let canvas = Canvas {
                 api_port,
                 viz_port,
                 state: State::Starting,
                 restarts: 0,
+                stopped,
+                forwarding: forwarding.clone(),
             };
             self.table
                 .write()
                 .unwrap()
                 .insert(entry.id.clone(), canvas.clone());
-            let (stop, stopped) = watch::channel(false);
             let run = Run {
                 config: self.config.clone(),
                 table: self.table.clone(),
                 client: self.client.clone(),
                 id: entry.id.clone(),
                 canvas,
-                stopped,
+                retirement: retirement.clone(),
             };
             tracing::info!(id = entry.id, api_port, viz_port, "supervising canvas");
             self.running.insert(
@@ -131,16 +182,30 @@ impl Supervisor {
                     entry,
                     stop,
                     task: tokio::spawn(run.run()),
+                    forwarding,
                 },
             );
         }
-    }
-
-    async fn stop(&mut self, id: &str) {
-        if let Some(running) = self.running.remove(id) {
-            let _ = running.stop.send(true);
-            let _ = running.task.await;
-            self.table.write().unwrap().remove(id);
+        let store = self.config.store.clone();
+        let pending: Vec<_> = snapshot
+            .pending
+            .into_iter()
+            .filter(|id| !self.running.contains_key(id) && !self.draining.contains_key(id))
+            .collect();
+        if !pending.is_empty() {
+            let result = tokio::task::spawn_blocking(move || {
+                for id in pending {
+                    if let Err(error) = retirement.quarantine(&id) {
+                        tracing::warn!(%id, %error, "canvas quarantine pending");
+                    } else if let Err(error) = registry::mark_quarantined(&store, &id) {
+                        tracing::warn!(%id, %error, "canvas quarantine completion not committed");
+                    }
+                }
+            })
+            .await;
+            if let Err(error) = result {
+                tracing::warn!(%error, "canvas quarantine task failed");
+            }
         }
     }
 
@@ -158,13 +223,23 @@ impl Supervisor {
     pub async fn run(mut self, shutdown: impl std::future::Future<Output = ()>) {
         tokio::pin!(shutdown);
         let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut after = String::new();
         loop {
             tokio::select! {
                 _ = &mut shutdown => break,
                 _ = tick.tick() => {
                     let store = self.config.store.clone();
-                    match tokio::task::spawn_blocking(move || registry::read(&store)).await {
-                        Ok(Ok(wanted)) => self.reconcile(wanted).await,
+                    let cursor = after.clone();
+                    match tokio::task::spawn_blocking(move || registry::snapshot(&store, &cursor)).await {
+                        Ok(Ok(snapshot)) => {
+                            after = if snapshot.pending.len() == registry::RETIREMENT_BATCH {
+                                snapshot.pending.last().cloned().unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
+                            self.reconcile(snapshot).await;
+                        }
                         Ok(Err(error)) => tracing::warn!(error, "canvas registry unreadable; keeping current canvases"),
                         Err(error) => tracing::warn!(%error, "canvas registry read failed"),
                     }
@@ -181,13 +256,14 @@ struct Run {
     client: Client,
     id: String,
     canvas: Canvas,
-    stopped: watch::Receiver<bool>,
+    retirement: Arc<Retirement>,
 }
 
 enum Outcome {
     Exited,
     Imported,
     Stopped,
+    Uncertain,
 }
 
 impl Run {
@@ -254,13 +330,35 @@ impl Run {
     }
 
     async fn run(self) {
+        let retirement = self.retirement.clone();
+        let id = self.id.clone();
+        if let Err(error) = blocking(move || retirement.begin(&id)).await {
+            tracing::warn!(id = self.id, %error, "canvas launch ownership unavailable");
+            self.set(State::Failed, 0);
+            return;
+        }
+        if self.run_lives().await {
+            let retirement = self.retirement.clone();
+            let id = self.id.clone();
+            if let Err(error) = blocking(move || retirement.stopped(&id)).await {
+                tracing::warn!(id = self.id, %error, "canvas stop could not be recorded");
+            }
+        }
+    }
+
+    async fn run_lives(&self) -> bool {
         let mut exits: VecDeque<Instant> = VecDeque::new();
         let mut restarts = 0;
-        loop {
+        while !*self.canvas.stopped.borrow() {
             self.set(State::Starting, restarts);
             let outcome = self.serve(restarts).await;
-            if matches!(outcome, Outcome::Stopped) {
-                return;
+            match outcome {
+                Outcome::Stopped => break,
+                Outcome::Uncertain => {
+                    self.set(State::Failed, restarts);
+                    return false;
+                }
+                Outcome::Exited | Outcome::Imported => {}
             }
             restarts += 1;
             if matches!(outcome, Outcome::Imported) {
@@ -285,15 +383,25 @@ impl Run {
             self.set(state, restarts);
             tokio::select! {
                 _ = tokio::time::sleep(delay) => {}
-                _ = until_stopped(self.stopped.clone()) => return,
+                _ = until_stopped(self.canvas.stopped.clone()) => break,
             }
         }
+        true
+    }
+
+    async fn spawn(&self, command: Command) -> Result<Option<Group>, String> {
+        let store = self.config.store.clone();
+        let id = self.id.clone();
+        tokio::task::spawn_blocking(move || registry::launch(&store, &id, || spawn(command)))
+            .await
+            .map_err(|error| error.to_string())?
     }
 
     /// One life of the canvas: runtime up, viz up, ready, until either exits.
     async fn serve(&self, restarts: u32) -> Outcome {
-        let mut runtime = match spawn(self.runtime()) {
-            Ok(child) => child,
+        let mut runtime = match self.spawn(self.runtime()).await {
+            Ok(Some(child)) => child,
+            Ok(None) => return Outcome::Stopped,
             Err(error) => {
                 tracing::error!(id = self.id, %error, "cannot start canvas runtime");
                 return Outcome::Exited;
@@ -303,23 +411,30 @@ impl Run {
         let mut poll = tokio::time::interval(Duration::from_millis(250));
         let outcome = loop {
             tokio::select! {
-                status = runtime.child.wait() => {
-                    break if status.ok().and_then(|status| status.code()) == Some(IMPORT_RESTART_EXIT_CODE) {
+                biased;
+                _ = until_stopped(self.canvas.stopped.clone()) => break Outcome::Stopped,
+                status = runtime.exited() => {
+                    break if status.ok().flatten() == Some(IMPORT_RESTART_EXIT_CODE) {
                         Outcome::Imported
                     } else {
                         Outcome::Exited
                     };
                 }
-                _ = wait(&mut viz) => break Outcome::Exited,
-                _ = until_stopped(self.stopped.clone()) => break Outcome::Stopped,
+                _ = exited(&mut viz) => break Outcome::Exited,
                 _ = poll.tick(), if self.table_state() == State::Starting => {
                     if viz.is_none() {
                         // The bare /health stays unprefixed on every runtime.
-                        if self.client.status(self.canvas.api_port, "/health").await != Some(200) {
+                        let status = tokio::select! {
+                            biased;
+                            _ = until_stopped(self.canvas.stopped.clone()) => break Outcome::Stopped,
+                            status = self.client.status(self.canvas.api_port, "/health") => status,
+                        };
+                        if status != Some(200) {
                             continue;
                         }
-                        match spawn(self.viz()) {
-                            Ok(child) => viz = Some(child),
+                        match self.spawn(self.viz()).await {
+                            Ok(Some(child)) => viz = Some(child),
+                            Ok(None) => break Outcome::Stopped,
                             Err(error) => {
                                 tracing::error!(id = self.id, %error, "cannot start canvas viz");
                                 break Outcome::Exited;
@@ -337,11 +452,17 @@ impl Run {
         if self.table_state() == State::Ready {
             self.set(State::Starting, restarts);
         }
-        tokio::join!(runtime.terminate(), async {
+        let (runtime, viz) = tokio::join!(runtime.terminate(), async {
             if let Some(viz) = &mut viz {
-                viz.terminate().await;
+                viz.terminate().await
+            } else {
+                Ok(())
             }
         });
+        if let Err(error) = runtime.and(viz) {
+            tracing::error!(id = self.id, %error, "canvas stop uncertain; preserving launch record");
+            return Outcome::Uncertain;
+        }
         outcome
     }
 
@@ -355,88 +476,141 @@ impl Run {
 }
 
 /// Resolves once the canvas is told to stop (or its supervisor is gone).
-async fn until_stopped(mut stopped: watch::Receiver<bool>) {
+pub(crate) async fn until_stopped(mut stopped: watch::Receiver<bool>) {
     let _ = stopped.wait_for(|stop| *stop).await;
 }
 
-async fn wait(group: &mut Option<Group>) {
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(io::Error::other)?
+}
+
+async fn exited(group: &mut Option<Group>) {
     match group {
         Some(group) => {
-            let _ = group.child.wait().await;
+            let _ = group.exited().await;
         }
         None => std::future::pending().await,
     }
 }
 
-/// A child that leads its own process group, so its whole tree can be signalled.
+/// Hold the unreaped group leader until all group signals are finished. The
+/// kernel cannot recycle its group number even if the leader already exited.
 struct Group {
     child: Child,
     pgid: libc::pid_t,
 }
 
-fn spawn(mut command: Command) -> std::io::Result<Group> {
+fn spawn(mut command: Command) -> io::Result<Group> {
     let child = command.stdin(Stdio::null()).process_group(0).spawn()?;
     let pgid = child
         .id()
         .and_then(|pid| libc::pid_t::try_from(pid).ok())
-        .ok_or_else(|| std::io::Error::other("child has no pid"))?;
+        .ok_or_else(|| io::Error::other("child has no pid"))?;
     Ok(Group { child, pgid })
 }
 
 impl Group {
-    fn signal(&self, signal: libc::c_int) -> bool {
-        // SAFETY: killpg takes plain integers; pgid is a group this process created.
-        unsafe { libc::killpg(self.pgid, signal) == 0 }
-    }
-
-    /// Whether a process that is not a zombie is still in the group.
-    ///
-    /// `killpg(pgid, 0)` also succeeds while only zombies remain, and nothing
-    /// but their parent can remove those. A member orphaned at stop goes to
-    /// PID 1, and a PID 1 that never reaps (a container whose init is
-    /// `sleep`) leaves it a zombie for good, so the group would never look
-    /// empty. A zombie holds nothing, so it does not count.
-    fn occupied(&self) -> bool {
-        live_members(self.pgid).unwrap_or_else(|| self.signal(0))
-    }
-
-    /// TERM the group, give it the grace period, then KILL what is left.
-    async fn terminate(&mut self) {
-        self.signal(libc::SIGTERM);
-        let deadline = tokio::time::Instant::now() + STOP_GRACE;
-        // Reap the leader first: a zombie leader keeps the group visible.
-        if tokio::time::timeout_at(deadline, self.child.wait())
-            .await
-            .is_err()
-        {
-            self.signal(libc::SIGKILL);
-            let _ = self.child.wait().await;
+    fn signal(&self, signal: libc::c_int) -> io::Result<()> {
+        // SAFETY: this group ID is pinned by our unreaped child.
+        let result = unsafe { libc::killpg(self.pgid, signal) };
+        if result == 0 {
+            return Ok(());
         }
-        while self.occupied() {
-            if tokio::time::Instant::now() >= deadline {
-                self.signal(libc::SIGKILL);
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(())
+        } else {
+            Err(error)
+        }
+    }
+
+    async fn exited(&self) -> io::Result<Option<i32>> {
+        loop {
+            let mut status = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+            // SAFETY: only observe our own child; WNOWAIT never reaps it.
+            let result = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    self.pgid as _,
+                    status.as_mut_ptr(),
+                    libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+                )
+            };
+            if result < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            } else {
+                // SAFETY: waitid returns a valid siginfo_t when successful.
+                let status = unsafe { status.assume_init() };
+                if unsafe { status.si_pid() } != 0 {
+                    return Ok(
+                        (status.si_code == libc::CLD_EXITED).then(|| unsafe { status.si_status() })
+                    );
+                }
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
+
+    /// TERM first so the runtime entrypoint can drain its detached worker
+    /// namespace. An escalated stop cannot prove that cleanup ran.
+    async fn terminate(&mut self) -> io::Result<()> {
+        self.terminate_with_grace(STOP_GRACE).await
+    }
+
+    async fn terminate_with_grace(&mut self, grace: Duration) -> io::Result<()> {
+        self.signal(libc::SIGTERM)?;
+        let deadline = tokio::time::Instant::now() + grace;
+        let clean = tokio::time::timeout_at(deadline, self.drain()).await;
+        match clean {
+            Ok(result) => result,
+            Err(_) => {
+                self.signal(libc::SIGKILL)?;
+                let _ = tokio::time::timeout(Duration::from_secs(2), self.drain()).await;
+                Err(io::Error::other(
+                    "canvas process group required forced stop",
+                ))
+            }
+        }
+    }
+
+    async fn drain(&mut self) -> io::Result<()> {
+        self.exited().await?;
+        let pgid = self.pgid;
+        while blocking(move || live_members(pgid)).await? {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        self.child.wait().await?;
+        Ok(())
+    }
 }
 
-/// Whether `/proc` lists a member of group `pgid` that is not a zombie, or
-/// `None` when `/proc` cannot be read.
-fn live_members(pgid: libc::pid_t) -> Option<bool> {
-    let entries = std::fs::read_dir("/proc").ok()?;
-    Some(entries.flatten().any(|entry| {
-        let name = entry.file_name();
-        if !name
+/// Scan only after the unreaped leader has exited. Zombie group members have
+/// no live resources even under a PID 1 that does not reap their exit status.
+fn live_members(pgid: libc::pid_t) -> io::Result<bool> {
+    for entry in std::fs::read_dir("/proc")? {
+        let entry = entry?;
+        if !entry
+            .file_name()
             .to_str()
             .is_some_and(|name| name.bytes().all(|b| b.is_ascii_digit()))
         {
-            return false;
+            continue;
         }
-        // A process can exit between the listing and this read; it is gone.
-        std::fs::read_to_string(entry.path().join("stat"))
-            .is_ok_and(|stat| live_in_group(&stat, pgid))
-    }))
+        match std::fs::read_to_string(entry.path().join("stat")) {
+            Ok(stat) if live_in_group(&stat, pgid) => return Ok(true),
+            Ok(_) => {}
+            Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
 }
 
 /// `/proc/<pid>/stat` after the command name is `state ppid pgrp ...`; the
@@ -496,6 +670,24 @@ mod tests {
         assert!(!live_in_group("", 40));
     }
 
+    #[tokio::test]
+    async fn force_killing_a_group_does_not_claim_orderly_shutdown() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "trap '' TERM; echo ready; exec sleep 600"]);
+        command.stdout(Stdio::piped());
+        let mut group = spawn(command).unwrap();
+        let mut ready = String::new();
+        let mut reader = BufReader::new(group.child.stdout.take().unwrap());
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut ready))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ready, "ready\n");
+        assert!(group.terminate_with_grace(Duration::ZERO).await.is_err());
+        assert!(group.child.try_wait().unwrap().is_some());
+    }
+
     /// `(pid, ppid, state)` of every process `/proc` lists in group `pgid`.
     #[cfg(target_os = "linux")]
     fn members(pgid: libc::pid_t) -> Vec<(libc::pid_t, libc::pid_t, String)> {
@@ -535,8 +727,11 @@ mod tests {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", "sleep 60 & exit 0"]);
         let mut group = spawn(command).unwrap();
-        group.child.wait().await.unwrap();
-        let orphan = members(group.pgid);
+        group.exited().await.unwrap();
+        let orphan: Vec<_> = members(group.pgid)
+            .into_iter()
+            .filter(|(pid, _, _)| *pid != group.pgid)
+            .collect();
         assert!(
             matches!(orphan.as_slice(), [(_, parent, state)]
                 if *parent == std::process::id() as libc::pid_t && state != "Z"),
@@ -546,14 +741,14 @@ mod tests {
 
         tokio::time::timeout(STOP_GRACE + Duration::from_secs(5), group.terminate())
             .await
-            .expect("stop kept waiting on a group of zombies");
+            .expect("stop kept waiting on a group of zombies")
+            .unwrap();
 
         // The member died but is still there, unreaped: the case was exercised.
         assert_eq!(
             members(group.pgid),
             [(member, std::process::id() as libc::pid_t, "Z".to_owned())]
         );
-        assert!(group.signal(0), "killpg still reports a group of zombies");
         // SAFETY: member is our own zombie child; reaping it is all this does.
         assert_eq!(
             unsafe { libc::waitpid(member, std::ptr::null_mut(), 0) },

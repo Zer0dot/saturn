@@ -22,7 +22,7 @@ pub const SCHEMA: &str = "us";
 
 /// Highest user-store migration this binary applies. A store recording a
 /// higher id was written by a newer binary and refuses to open.
-pub const LATEST_USER_STORE_MIGRATION_ID: i64 = 2;
+pub const LATEST_USER_STORE_MIGRATION_ID: i64 = 3;
 
 /// Prefix of a canvas table kept (renamed) after its rows were adopted.
 pub const LEGACY_PREFIX: &str = "legacy_p2_";
@@ -365,6 +365,21 @@ CREATE TABLE key_verifier (
 );
 "#;
 
+// The tombstone outlives the data move and prevents reuse of the old ID.
+// The port slot is retired too: a handshake in flight from the old runtime
+// must never connect to a different canvas after admission.
+const MIGRATION_3: &str = r#"
+CREATE TABLE retired_canvases (
+    id             TEXT PRIMARY KEY NOT NULL CHECK (id != 'default'),
+    ordinal        INTEGER NOT NULL UNIQUE CHECK (ordinal > 0),
+    retired_at     INTEGER NOT NULL,
+    retired_by     TEXT NOT NULL,
+    quarantined_at INTEGER
+);
+CREATE INDEX retired_canvas_pending ON retired_canvases(retired_at, id)
+    WHERE quarantined_at IS NULL;
+"#;
+
 fn generation_triggers() -> String {
     let mut sql = String::new();
     for table in MOVED.iter().filter(|t| t.cached) {
@@ -432,6 +447,13 @@ async fn migrate_store_on(conn: &mut SqliteConnection) -> Result<(), UserStoreEr
     if found < 2 {
         sqlx::raw_sql(MIGRATION_2).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO schema_migrations (id, applied_at) VALUES (2, ?)")
+            .bind(chrono::Utc::now().timestamp())
+            .execute(&mut *tx)
+            .await?;
+    }
+    if found < 3 {
+        sqlx::raw_sql(MIGRATION_3).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO schema_migrations (id, applied_at) VALUES (3, ?)")
             .bind(chrono::Utc::now().timestamp())
             .execute(&mut *tx)
             .await?;

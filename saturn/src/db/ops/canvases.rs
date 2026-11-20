@@ -56,25 +56,35 @@ pub async fn list_canvases_for(
     .await
 }
 
-/// Whether `user_id` may act on `canvas_id`. A canvas that is open, or that
-/// the registry does not know, admits everyone.
+/// Unknown legacy canvases are open, but retirement must never fall back
+/// to "unknown" after the active row disappears.
 pub async fn may_use_canvas(
     pool: &SqlitePool,
     canvas_id: &str,
     user_id: &str,
 ) -> Result<bool, sqlx::Error> {
-    let row: Option<(String, Option<String>)> = sqlx::query_as(
-        "SELECT c.access, m.role FROM canvases c \
-         LEFT JOIN canvas_members m ON m.canvas_id = c.id AND m.user_id = ? WHERE c.id = ?",
+    sqlx::query_scalar(
+        "SELECT NOT EXISTS(SELECT 1 FROM us.retired_canvases WHERE id = ?1) AND NOT EXISTS (
+            SELECT 1 FROM canvases c WHERE c.id = ?1 AND c.access != 'open' AND NOT EXISTS(
+                SELECT 1 FROM canvas_members m WHERE m.canvas_id = c.id AND m.user_id = ?2
+            )
+        )",
     )
-    .bind(user_id)
     .bind(canvas_id)
-    .fetch_optional(pool)
-    .await?;
-    Ok(match row {
-        Some((access, role)) => access == "open" || role.is_some(),
-        None => true,
-    })
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// True only for a retired ID, not a canvas which never had a registry.
+pub async fn canvas_retired(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Error> {
+    if id == DEFAULT_CANVAS_ID || !crate::db::user_store::is_attached(pool).await? {
+        return Ok(false);
+    }
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM us.retired_canvases WHERE id = ?)")
+        .bind(id)
+        .fetch_one(pool)
+        .await
 }
 
 /// Who may create a canvas: anyone who may enter at least one canvas on
@@ -101,15 +111,34 @@ pub async fn create_canvas(
     user_id: &str,
 ) -> Result<Canvas, CreateCanvasError> {
     let now = chrono::Utc::now().timestamp();
-    let id = new_canvas_id();
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let (count, next): (i64, i64) =
-        sqlx::query_as("SELECT COUNT(*), COALESCE(MAX(ordinal), 0) + 1 FROM canvases")
-            .fetch_one(&mut *tx)
-            .await?;
-    if count >= MAX_CANVASES {
+    let (count, next): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*),
+                MAX(COALESCE(MAX(ordinal), 0), (SELECT COALESCE(MAX(ordinal), 0) FROM us.retired_canvases)) + 1
+         FROM canvases",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let port_base = std::env::var("SUPERVISOR_PORT_BASE")
+        .ok()
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(3300);
+    if count >= MAX_CANVASES || next > (i64::from(u16::MAX) - i64::from(port_base) - 1) / 2 {
         return Err(CreateCanvasError::Limit);
     }
+    let id = loop {
+        let id = new_canvas_id();
+        let reserved: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM canvases WHERE id = ?1)
+                 OR EXISTS(SELECT 1 FROM us.retired_canvases WHERE id = ?1)",
+        )
+        .bind(&id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !reserved {
+            break id;
+        }
+    };
     sqlx::query(
         "INSERT INTO canvases (id, name, ordinal, access, created_by, created_at) \
          VALUES (?, ?, ?, 'members', ?, ?)",
@@ -165,17 +194,58 @@ pub async fn rename_canvas(
     .await
 }
 
+/// Retire just the selected child. A single store transaction rechecks
+/// ownership, records the permanent tombstone and removes live admission.
+/// The supervisor acts on the intent; the request never moves files itself.
+pub async fn retire_canvas(
+    pool: &SqlitePool,
+    canvas_id: &str,
+    user_id: &str,
+) -> Result<bool, sqlx::Error> {
+    if canvas_id == DEFAULT_CANVAS_ID {
+        return Ok(false);
+    }
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let inserted = sqlx::query(
+        "INSERT INTO us.retired_canvases (id, ordinal, retired_at, retired_by)
+         SELECT id, ordinal, ?, ? FROM us.canvases WHERE id = ? AND EXISTS (
+             SELECT 1 FROM us.canvas_members m
+             WHERE m.canvas_id = canvases.id AND m.user_id = ? AND m.role = 'owner'
+         )",
+    )
+    .bind(chrono::Utc::now().timestamp())
+    .bind(user_id)
+    .bind(canvas_id)
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await?;
+    if inserted.rows_affected() == 0 {
+        return Ok(false);
+    }
+    for sql in [
+        "DELETE FROM us.canvas_invites WHERE canvas_id = ?",
+        "DELETE FROM us.canvas_members WHERE canvas_id = ?",
+        "DELETE FROM us.canvases WHERE id = ?",
+    ] {
+        sqlx::query(sql).bind(canvas_id).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(true)
+}
+
 /// How long an invite stays usable.
 pub const INVITE_TTL_SECS: i64 = 7 * 24 * 60 * 60;
 
-/// Whether everyone on the host may use `canvas_id`: it is open, or the
-/// registry does not know it.
+/// Open canvases and never-registered legacy runtimes admit everyone.
+/// A retired canvas is never open.
 pub async fn canvas_is_open(pool: &SqlitePool, canvas_id: &str) -> Result<bool, sqlx::Error> {
-    let access: Option<String> = sqlx::query_scalar("SELECT access FROM canvases WHERE id = ?")
-        .bind(canvas_id)
-        .fetch_optional(pool)
-        .await?;
-    Ok(access.is_none_or(|access| access == "open"))
+    sqlx::query_scalar(
+        "SELECT NOT EXISTS(SELECT 1 FROM us.retired_canvases WHERE id = ?1)
+             AND NOT EXISTS(SELECT 1 FROM canvases WHERE id = ?1 AND access != 'open')",
+    )
+    .bind(canvas_id)
+    .fetch_one(pool)
+    .await
 }
 
 /// Whether the registry holds `canvas_id`; `false` means it was deleted.
@@ -334,14 +404,14 @@ pub async fn create_canvas_invite(
     pool: &SqlitePool,
     canvas_id: &str,
     created_by: &str,
-) -> Result<CanvasInvite, sqlx::Error> {
+) -> Result<Option<CanvasInvite>, sqlx::Error> {
     let token = hex::encode(rand::thread_rng().gen::<[u8; 32]>());
     let token_hash = invite_token_hash(&token);
     let now = chrono::Utc::now().timestamp();
     let expires_at = now + INVITE_TTL_SECS;
-    sqlx::query(
-        "INSERT INTO canvas_invites (token_hash, canvas_id, created_by, created_at, expires_at) \
-         VALUES (?, ?, ?, ?, ?)",
+    let result = sqlx::query(
+        "INSERT INTO canvas_invites (token_hash, canvas_id, created_by, created_at, expires_at)
+         SELECT ?1, ?2, ?3, ?4, ?5 WHERE NOT EXISTS(SELECT 1 FROM us.retired_canvases WHERE id = ?2)",
     )
     .bind(&token_hash)
     .bind(canvas_id)
@@ -350,11 +420,11 @@ pub async fn create_canvas_invite(
     .bind(expires_at)
     .execute(pool)
     .await?;
-    Ok(CanvasInvite {
+    Ok((result.rows_affected() == 1).then_some(CanvasInvite {
         token,
         token_hash,
         expires_at,
-    })
+    }))
 }
 
 /// Revokes an unused invite of `canvas_id`; false when there is none.
@@ -389,6 +459,7 @@ pub async fn accept_canvas_invite(
     let spent = sqlx::query(
         "UPDATE canvas_invites SET used_by = ?, used_at = ? WHERE token_hash = ? \
          AND canvas_id = ? AND used_by IS NULL AND revoked_at IS NULL AND expires_at > ? \
+         AND NOT EXISTS(SELECT 1 FROM us.retired_canvases WHERE id = canvas_invites.canvas_id) \
          AND (canvas_id = ? OR EXISTS (SELECT 1 FROM canvas_members m \
          WHERE m.canvas_id = canvas_invites.canvas_id AND m.user_id = canvas_invites.created_by))",
     )

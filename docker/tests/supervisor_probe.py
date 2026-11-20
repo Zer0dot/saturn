@@ -258,7 +258,11 @@ def main():
         client.json(DEFAULT, 'POST', '/api/v1/operator/session', {'token': TOKEN})
         me = client.json(DEFAULT, 'GET', '/api/v1/me')
         time.sleep(3)  # several registry polls
-        assert status_of(client) == {} and not CANVASES.exists() and not of_canvas()
+        assert status_of(client) == {} and not of_canvas()
+        # The keeper takes the volume lease before launching a router, even
+        # with an empty registry. No child or quarantine root is created.
+        assert {path.name for path in CANVASES.iterdir()} == {'.supervisor'}
+        assert (CANVASES / '.supervisor').stat().st_mode & 0o777 == 0o700
         assert [c['id'] for c in client.json(DEFAULT, 'GET', '/api/v1/canvases')] == ['default']
         assert client.status(DEFAULT, '/health') == 200 and client.json(DEFAULT, 'GET', '/api/v1/me') == me
         assert client.status(ROUTER, '/c/nothere/health') == 404
@@ -346,7 +350,8 @@ def main():
         assert agents[x] in json.dumps(client.json(ROUTER, 'GET', f'/c/{x}/api/v1/agents')), 'canvas data lost'
 
         # Stopping the supervisor stops every canvas, and with it the container's stack.
-        supervisor = [pid for pid, (exe, _) in processes().items() if exe == '/usr/local/bin/saturn-supervisor']
+        supervisor = [pid for pid, (exe, _) in processes().items()
+                      if exe == '/usr/local/bin/saturn-supervisor' and describe(pid)[3] == stack.pid]
         assert len(supervisor) == 1, supervisor
         groups = {os.getpgid(pid) for pid in of_canvas()}
         assert len(groups) >= 4 and os.getpgid(supervisor[0]) not in groups, groups

@@ -256,6 +256,11 @@ pub async fn fetch_me() -> Result<User, AuthError> {
                 }
                 return Err(AuthError::Network(forbidden_me_message(body).into()));
             }
+            410 => {
+                return Err(AuthError::Network(
+                    "This canvas was retired. Open Saturn's home to continue.".into(),
+                ))
+            }
             status => {
                 return Err(AuthError::Network(format!(
                     "{FETCH_ME_STATUS_PREFIX}{status}"

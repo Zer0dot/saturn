@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -18,6 +20,7 @@ use hyper_util::client::legacy::Client as HyperClient;
 use hyper_util::rt::TokioExecutor;
 use saturn_supervisor::canvas::{Canvas, State, Table};
 use saturn_supervisor::router::{router, Client, Routes};
+use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 async fn serve(app: Router) -> u16 {
@@ -118,14 +121,46 @@ fn viz() -> Router {
     )
 }
 
-async fn stack() -> (u16, Table) {
-    let (api_port, viz_port) = (serve(api()).await, serve(viz()).await);
+struct Store {
+    path: PathBuf,
+    db: rusqlite::Connection,
+}
+
+impl Store {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "supervisor-router-{}-{}.db",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let db = rusqlite::Connection::open(&path).unwrap();
+        Self { path, db }
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+async fn stack() -> (u16, Table, Store, watch::Sender<bool>) {
+    stack_with(api()).await
+}
+
+async fn stack_with(runtime: Router) -> (u16, Table, Store, watch::Sender<bool>) {
+    let (api_port, viz_port) = (serve(runtime).await, serve(viz()).await);
+    let (stop, stopped) = watch::channel(false);
+    let store = Store::new();
     let table: Table = Arc::new(RwLock::new(BTreeMap::new()));
     let canvas = |state| Canvas {
         api_port,
         viz_port,
         state,
         restarts: 0,
+        stopped: stopped.clone(),
+        forwarding: Default::default(),
     };
     table
         .write()
@@ -138,6 +173,8 @@ async fn stack() -> (u16, Table) {
     table.write().unwrap().insert(
         "dead".into(),
         Canvas {
+            stopped,
+            forwarding: Default::default(),
             api_port: 1,
             viz_port: 1,
             state: State::Ready,
@@ -148,9 +185,12 @@ async fn stack() -> (u16, Table) {
         serve(router(Routes {
             table: table.clone(),
             client: Client::default(),
+            store: store.path.clone(),
         }))
         .await,
         table,
+        store,
+        stop,
     )
 }
 
@@ -201,7 +241,7 @@ async fn text(response: Response<hyper::body::Incoming>) -> String {
 
 #[tokio::test]
 async fn canvas_requests_keep_their_path_host_and_body() {
-    let (port, _) = stack().await;
+    let (port, _, _store, _stop) = stack().await;
     let response = call(port, "POST", "/c/one/api/v1/agents?x=1&y=%2F", "payload").await;
     assert_eq!(response.status(), 200);
     assert_eq!(
@@ -222,7 +262,7 @@ async fn canvas_requests_keep_their_path_host_and_body() {
 /// stop here, in both directions.
 #[tokio::test]
 async fn hop_headers_stop_and_forwarding_headers_pass_unchanged() {
-    let (port, _) = stack().await;
+    let (port, _, _store, _stop) = stack().await;
     let response = call_with(
         port,
         "GET",
@@ -263,7 +303,7 @@ async fn hop_headers_stop_and_forwarding_headers_pass_unchanged() {
 
 #[tokio::test]
 async fn a_canvas_whose_runtime_is_gone_answers_at_once() {
-    let (port, _) = stack().await;
+    let (port, _, _store, _stop) = stack().await;
     for path in ["/c/dead/api/v1/me", "/c/dead/health", "/c/dead/ws"] {
         let response = tokio::time::timeout(Duration::from_secs(5), call(port, "GET", path, ""))
             .await
@@ -276,7 +316,7 @@ async fn a_canvas_whose_runtime_is_gone_answers_at_once() {
 
 #[tokio::test]
 async fn unknown_unready_and_default_never_reach_a_runtime() {
-    let (port, table) = stack().await;
+    let (port, table, _store, _stop) = stack().await;
     for path in ["/c/nope/api/v1/me", "/c/nope/ws", "/c/nope"] {
         let response = call(port, "GET", path, "").await;
         assert_eq!(response.status(), 404, "{path}");
@@ -306,7 +346,7 @@ async fn unknown_unready_and_default_never_reach_a_runtime() {
 
 #[tokio::test]
 async fn sse_event_arrives_while_the_stream_stays_open() {
-    let (port, _) = stack().await;
+    let (port, _, _store, _stop) = stack().await;
     let response = call(port, "GET", "/c/one/api/v1/events", "").await;
     assert_eq!(response.headers()["content-type"], "text/event-stream");
     let mut body = response.into_body();
@@ -344,7 +384,7 @@ fn socket(
 
 #[tokio::test]
 async fn viz_socket_opens_only_for_a_caller_the_runtime_accepts() {
-    let (port, _) = stack().await;
+    let (port, _, _store, _stop) = stack().await;
     let (mut ws, _) = tokio_tungstenite::connect_async(socket(port, "one", "session=member"))
         .await
         .unwrap();
@@ -387,10 +427,14 @@ async fn a_runtime_that_hangs_does_not_hold_the_gate_or_a_health_poll() {
             .await;
     let client = Client::with_answer_timeout(Duration::from_millis(300));
     let viz_port = serve(viz()).await;
+    let (_stop, stopped) = watch::channel(false);
+    let store = Store::new();
     let table: Table = Arc::new(RwLock::new(BTreeMap::new()));
     table.write().unwrap().insert(
         "one".into(),
         Canvas {
+            stopped,
+            forwarding: Default::default(),
             api_port: hung,
             viz_port,
             state: State::Ready,
@@ -400,6 +444,7 @@ async fn a_runtime_that_hangs_does_not_hold_the_gate_or_a_health_poll() {
     let port = serve(router(Routes {
         table,
         client: client.clone(),
+        store: store.path.clone(),
     }))
     .await;
 
@@ -427,7 +472,7 @@ async fn a_runtime_that_hangs_does_not_hold_the_gate_or_a_health_poll() {
 
 #[tokio::test]
 async fn status_lists_canvases_for_loopback() {
-    let (port, _) = stack().await;
+    let (port, _, _store, _stop) = stack().await;
     let status: serde_json::Value =
         serde_json::from_str(&text(call(port, "GET", "/internal/status", "").await).await).unwrap();
     let ids: Vec<_> = status
@@ -445,4 +490,131 @@ async fn status_lists_canvases_for_loopback() {
             && status[1]["viz_port"].is_u64()
             && status[1]["restarts"] == 0
     );
+}
+
+fn retire(store: &Store) {
+    store
+        .db
+        .execute_batch(
+            "CREATE TABLE retired_canvases (id TEXT PRIMARY KEY, retired_at INTEGER NOT NULL,
+          retired_by TEXT NOT NULL, quarantined_at INTEGER);
+         INSERT INTO retired_canvases VALUES ('one', 1, 'owner', NULL);",
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn retired_canvas_is_gone_before_the_process_poll_and_after_eviction() {
+    let (port, table, store, _stop) = stack().await;
+    retire(&store);
+    assert_eq!(table.read().unwrap()["one"].state, State::Ready);
+    let retired_error = r#"{"code":"canvas_retired","error":"canvas_retired"}"#;
+    for path in [
+        "/c/one",
+        "/c/one/health",
+        "/c/one/api/v1/events",
+        "/c/one/ws",
+        "/c/one/webhooks/token",
+    ] {
+        let response = call(port, "POST", path, "").await;
+        assert_eq!(response.status(), StatusCode::GONE, "{path}");
+        assert_eq!(text(response).await, retired_error, "{path}");
+    }
+    table.write().unwrap().remove("one");
+    store
+        .db
+        .execute("UPDATE retired_canvases SET quarantined_at = 2", [])
+        .unwrap();
+    let response = call(port, "GET", "/c/one/health", "").await;
+    assert_eq!(response.status(), StatusCode::GONE);
+    assert_eq!(text(response).await, retired_error);
+    assert_eq!(call(port, "GET", "/c/slow/health", "").await.status(), 503);
+    assert_eq!(
+        call(port, "GET", "/c/default/health", "").await.status(),
+        308
+    );
+}
+
+#[tokio::test]
+async fn unreadable_retirement_schema_does_not_forward() {
+    let (port, _, store, _stop) = stack().await;
+    store
+        .db
+        .execute("CREATE TABLE retired_canvases(wrong_column TEXT)", [])
+        .unwrap();
+    assert_eq!(call(port, "GET", "/c/one/health", "").await.status(), 503);
+    assert_eq!(
+        call(port, "GET", "/c/default/health", "").await.status(),
+        308
+    );
+}
+
+#[tokio::test]
+async fn retirement_while_waiting_for_socket_gate_cannot_reach_viz() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let runtime = Router::new().route(
+        "/c/one/api/v1/canvas/access",
+        get({
+            let (gate, release) = (gate.clone(), release.clone());
+            move || async move {
+                gate.notify_one();
+                release.notified().await;
+                StatusCode::NO_CONTENT
+            }
+        }),
+    );
+    let (port, _, store, _stop) = stack_with(runtime).await;
+    let connect = tokio::spawn(tokio_tungstenite::connect_async(socket(
+        port,
+        "one",
+        "session=member",
+    )));
+    tokio::time::timeout(Duration::from_secs(5), gate.notified())
+        .await
+        .unwrap();
+    retire(&store);
+    release.notify_one();
+    match tokio::time::timeout(Duration::from_secs(5), connect)
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            assert_eq!(response.status(), 410)
+        }
+        other => panic!("retired socket gate reached viz: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn stop_closes_existing_event_stream_and_websocket_with_upstreams_still_live() {
+    let (port, _, store, stop) = stack().await;
+    let mut sse = call(port, "GET", "/c/one/api/v1/events", "")
+        .await
+        .into_body();
+    let frame = tokio::time::timeout(Duration::from_secs(5), sse.frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(frame.into_data().unwrap(), "data: first\n\n");
+    let (mut ws, _) = tokio_tungstenite::connect_async(socket(port, "one", "session=member"))
+        .await
+        .unwrap();
+    ws.send("open".into()).await.unwrap();
+    assert_eq!(
+        ws.next().await.unwrap().unwrap().into_text().unwrap(),
+        "viz:open"
+    );
+    retire(&store);
+    stop.send(true).unwrap();
+    let end = tokio::time::timeout(Duration::from_secs(5), sse.frame())
+        .await
+        .expect("SSE still open");
+    assert!(end.is_none_or(|frame| frame.is_err()));
+    let end = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("WebSocket still open");
+    assert!(end.is_none_or(|frame| frame.is_err()));
 }

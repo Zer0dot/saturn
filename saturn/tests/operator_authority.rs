@@ -837,6 +837,7 @@ mod local_canvas {
         let a = host.child(&host.a, false).await;
         let invite = db::create_canvas_invite(&host.registry, &host.a.id, &host.alice.id)
             .await
+            .unwrap()
             .unwrap();
         let bob = identity(&host.bob);
         let bob_root = host.with_launcher(&host.bob);

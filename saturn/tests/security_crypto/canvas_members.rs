@@ -417,6 +417,125 @@ async fn hosted_default_requires_its_explicit_tenant_owner_and_verified_edge() {
 }
 
 #[tokio::test]
+async fn retiring_a_child_requires_its_owner_and_keeps_all_other_canvases_open_as_before() {
+    use saturn::db;
+    let host = host().await;
+    let (team, state) = (&host.team.0, &host.team.1);
+    let child = &state.config.paths.canvas_id;
+    let pool = &state.pool;
+    let token = invite(team, &host.ada).await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(accept(team, &host.bob, &token).await.0, StatusCode::OK);
+    let pending = invite(team, &host.ada).await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let cy = crate::common::make_test_cookie(&host.home, "cy")
+        .await
+        .unwrap();
+    let other = crate::common::create_test_agent(&host.other.1.pool, "Sibling data", None).await;
+    let kept = crate::common::create_test_agent(pool, "Recovery data", None).await;
+    let delete = |app, cookie| send(app, Method::DELETE, "/api/v1/canvas", cookie, None);
+
+    let (_, list) = get(team, CANVAS_LIST, &host.ada).await;
+    assert_eq!(list[1]["id"], *child);
+    assert_eq!(list[1]["can_delete"], true);
+    assert_eq!(list[0]["can_delete"], false);
+    assert_eq!(list[2]["can_delete"], false);
+    assert_eq!(
+        get(team, CANVAS_LIST, &host.bob).await.1[1]["can_delete"],
+        false
+    );
+    assert_eq!(
+        delete(&host.home, &host.ada).await.1["code"],
+        "canvas_delete_forbidden"
+    );
+    assert_eq!(
+        delete(team, &host.bob).await.1["code"],
+        "canvas_delete_forbidden"
+    );
+    assert!(refused(&delete(team, &cy).await));
+    assert_eq!(delete(team, "").await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        delete(team, host.ada.split(';').next().unwrap()).await.1["code"],
+        "human_authority_required"
+    );
+    let mut request = crate::common::req(Method::DELETE, "/api/v1/canvas", &host.ada);
+    request
+        .headers_mut()
+        .insert("origin", "https://foreign.test".parse().unwrap());
+    assert_eq!(
+        run(team, request).await.1["code"],
+        "management_origin_required"
+    );
+    assert!(!db::canvas_retired(pool, child).await.unwrap());
+
+    // A concurrent invite either completes before the retirement or does not
+    // complete; in both orderings nobody can keep or regain admission.
+    let (retired, racing_invite) =
+        tokio::join!(delete(team, &host.ada), accept(team, &cy, &pending));
+    assert_eq!(
+        retired,
+        (StatusCode::ACCEPTED, json!({"status": "retiring"}))
+    );
+    assert!(matches!(
+        racing_invite.0,
+        StatusCode::OK | StatusCode::NOT_FOUND
+    ));
+    assert!(db::canvas_retired(pool, child).await.unwrap());
+    assert!(!db::canvas_registered(pool, child).await.unwrap());
+    assert!(!db::canvas_is_open(pool, child).await.unwrap());
+    assert!(db::list_canvas_members(pool, child)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        accept(team, &cy, &pending).await.1["code"],
+        "invalid_invite"
+    );
+    assert!(refused(
+        &get(team, "/api/v1/canvas/access", &host.ada).await
+    ));
+    assert!(refused(&get(team, "/api/v1/events", &host.bob).await));
+    assert!(refused(&delete(team, &host.ada).await));
+    assert!(db::get_agent(pool, &kept.id).await.unwrap().is_some());
+    assert_eq!(
+        get(&host.home, "/api/v1/me", &host.bob).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        get(
+            &host.other.0,
+            &format!("/api/v1/agents/{}", other.id),
+            &host.ada
+        )
+        .await
+        .1["id"],
+        other.id
+    );
+    let (_, visible) = get(&host.home, CANVAS_LIST, &host.ada).await;
+    assert_eq!(visible.as_array().unwrap().len(), 2);
+    assert!(visible
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row["id"] != *child));
+
+    let after = db::create_canvas(pool, "Team", "replacement-owner")
+        .await
+        .unwrap();
+    assert_ne!(after.id, *child);
+    let slot: i64 = sqlx::query_scalar("SELECT ordinal FROM us.canvases WHERE id = ?")
+        .bind(&after.id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(slot, 3, "a new canvas does not reuse the retired slot");
+}
+
+#[tokio::test]
 async fn an_invite_admits_one_user_once() {
     let host = host().await;
     let (team, pool) = (&host.team.0, &host.team.1.pool);
@@ -714,6 +833,27 @@ async fn a_webhook_url_only_delivers_on_its_own_canvas() {
         StatusCode::ACCEPTED
     );
     assert_eq!(delivered().await, 1);
+    assert_eq!(
+        send(
+            &host.team.0,
+            Method::DELETE,
+            "/api/v1/canvas",
+            &host.ada,
+            None
+        )
+        .await
+        .0,
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        post(&host.team.0).await.unwrap().status(),
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        delivered().await,
+        1,
+        "a webhook racing retirement must not deliver"
+    );
 }
 
 /// What the supervisor asks before it lets a browser's WebSocket through:

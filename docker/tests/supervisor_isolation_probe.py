@@ -22,6 +22,8 @@ drives their real runtimes through `/c/{id}`. Phases, each ending in a marker:
             the signed session, membership and origin before upgrading
   KEYS      a runtime whose credentials key or session secret does not match
             the shared user store refuses to start and leaves the store alone
+  RECOVERY  the keeper drains old runtime, viz, and detached sandbox processes
+            before replacement restores the active route or quarantines a retired root
 """
 import base64
 import hashlib
@@ -32,16 +34,18 @@ import json
 import os
 import re
 import secrets
+import select
 import signal
 import socket
 import sqlite3
+import stat
 import subprocess
 import tarfile
 import tempfile
 import threading
 import time
 import uuid
-from contextlib import closing, contextmanager, suppress
+from contextlib import ExitStack, closing, contextmanager, suppress
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
@@ -166,6 +170,7 @@ class Stream:
 
     def __init__(self, canvas):
         self.lines = []
+        self.ended = threading.Event()
         self.connection = http.client.HTTPConnection('127.0.0.1', canvas.port, timeout=600)
         path = f'{canvas.api}/events'
         self.connection.request('GET', path, headers={'Cookie': canvas.client.cookie(canvas.port, path)})
@@ -179,6 +184,8 @@ class Stream:
                     self.lines.append(line.decode(errors='replace'))
             except (OSError, http.client.HTTPException, AttributeError, ValueError):
                 pass
+            finally:
+                self.ended.set()
         threading.Thread(target=pump, daemon=True).start()
 
     def saw(self, needle):
@@ -211,6 +218,7 @@ class Socket:
     def __init__(self, port, path, cookie, replay=None, origin=None):
         key = base64.b64encode(os.urandom(16)).decode()
         self.path, self.frames, self.lock = path, [], threading.Lock()
+        self.ended = threading.Event()
         self.connection = socket.create_connection(('127.0.0.1', port), timeout=30)
         self.connection.sendall(socket_request(port, path, key, cookie, replay, origin))
         self.stream = self.connection.makefile('rb')
@@ -251,6 +259,8 @@ class Socket:
                 self.frames.append(frame)
         except (OSError, ValueError):
             pass
+        finally:
+            self.ended.set()
 
     def write(self, opcode, payload):
         mask = os.urandom(4)
@@ -581,12 +591,13 @@ def rename_canvases(canvases, node, spot, live):
     # Rename Default and one child; the third canvas is an untouched control.
     for c, name in zip(canvases[:2], ('Renamed home', 'Renamed team')):
         assert c.json('PUT', '/canvas/name', {'name': f'  {name}  '}) == {
-            **entries[c.name], 'name': name, 'can_rename': True,
+            **entries[c.name], 'name': name, 'can_rename': True, 'can_delete': c.name != 'default',
         }
         entries[c.name]['name'] = name
     for c in canvases:
         assert {row['id']: row for row in c.json('GET', '/canvases')} == {
-            id_: {**entry, 'can_rename': id_ == c.name} for id_, entry in entries.items()
+            id_: {**entry, 'can_rename': id_ == c.name, 'can_delete': id_ == c.name and id_ != 'default'}
+            for id_, entry in entries.items()
         }
         frame_count = len(live[c.name].frames)
         place(live[c.name], node[c.name], spot[c.name])
@@ -679,6 +690,230 @@ def positions(client, default, a, b, me):
     finally:
         for socket_ in live.values():
             socket_.close()
+
+
+def retirement(client, a, b, me):
+    """Only one child closes its public services and retains its prior state."""
+    home = Canvas(client, 'default', EDGE)
+    sibling = Canvas(client, b.name, EDGE)
+    target = Canvas(client, a.name, EDGE)
+    login = client.session()
+    paths = {home: '/ws', sibling: f'{sibling.prefix}/ws', target: f'{target.prefix}/ws'}
+    sockets = {canvas: Socket(EDGE, path, login) for canvas, path in paths.items()}
+    streams = {canvas: Stream(canvas) for canvas in (home, sibling, target)}
+    try:
+        nodes = {c: c.agent(f'retirement-{c.secret}') for c in streams}
+        for c, stream in streams.items():
+            wait(lambda: stream.saw(nodes[c]), f'{c.name} event before retirement', 30)
+        target.json('POST', '/canvas/invites')
+        child_state = sup.status_of(client)[a.name]
+        other_state = sup.status_of(client)[b.name]
+        assert home.status('DELETE', '/canvas') == 403
+        try:
+            response, payload = target.call('DELETE', '/canvas')
+        except (ConnectionResetError, http.client.IncompleteRead):
+            # The supervisor can close its upstream after the commit but
+            # before the acknowledgement is fully delivered.
+            pass
+        else:
+            if response.status == 202:
+                assert json.loads(payload) == {'status': 'retiring'}
+            elif response.status == 503:
+                assert json.loads(payload) == {'error': 'canvas_not_ready'}
+            else:
+                assert response.status == 502 and response.getheader('Server') == 'Caddy' and not payload, (
+                    response.status, payload,
+                )
+        # A read-only request must immediately prove the first DELETE committed,
+        # even if its acknowledgement was lost. A second DELETE cannot make
+        # an uncommitted first attempt look successful.
+        response, payload = raw(EDGE, 'GET', f'{target.prefix}/health')
+        assert response.status == 410 and json.loads(payload)['code'] == 'canvas_retired'
+        response, payload = target.call('DELETE', '/canvas')
+        assert response.status == 410 and json.loads(payload)['code'] == 'canvas_retired'
+        assert target.status('GET', '/me') == 410
+        assert raw(EDGE, 'POST', f'{target.prefix}/webhooks/obsolete')[0].status == 410
+        assert socket_status(EDGE, paths[target], login) == 410
+        assert all(row['id'] != target.name for row in home.json('GET', '/canvases'))
+        wait(streams[target].ended.is_set, 'retired event stream closed', 30)
+        wait(sockets[target].ended.is_set, 'retired graph socket closed', 30)
+
+        archived = CANVASES / '.retired' / target.name
+        store = VOLUME / 'state/user.db'
+
+        def quarantined():
+            with closing(sqlite3.connect(f'file:{store}?mode=ro', uri=True)) as db:
+                row = db.execute('SELECT quarantined_at FROM retired_canvases WHERE id=?', (target.name,)).fetchone()
+                return row is not None and row[0] is not None
+
+        wait(quarantined, 'durable retirement complete', 60)
+        assert not target.root.exists() and archived.is_dir()
+        assert archived.parent.stat().st_mode & 0o777 == 0o700
+        assert (archived / 'workspace/shared/marker').read_text() == a.secret
+        with closing(sqlite3.connect(f'file:{archived}/state/saturn.db?mode=ro', uri=True)) as db:
+            assert db.execute('SELECT id FROM agents WHERE id=?', (nodes[target],)).fetchone() == (nodes[target],)
+        assert (archived / 'state/viz.db').is_file()
+        assert not sup.of_canvas(target.name)
+        assert all(client.status(child_state[key], '/health') is None for key in ('api_port', 'viz_port'))
+        assert sup.status_of(client)[b.name] == other_state
+        for c in (home, sibling):
+            assert c.json('GET', '/me')['id'] == me
+            assert not streams[c].ended.is_set() and not sockets[c].ended.is_set()
+            again = c.agent(f'still-live-{c.secret}')
+            wait(lambda: streams[c].saw(again), f'{c.name} original event stream still live', 30)
+            frame_count = len(sockets[c].frames)
+            place(sockets[c], nodes[c], (2.5, -5.5))
+            wait(lambda: any(f.get('type') == 'position_update' and f.get('node_id') == nodes[c]
+                             and (f.get('x'), f.get('y')) == (2.5, -5.5)
+                             for f in sockets[c].frames[frame_count:]),
+                 f'{c.name} original graph socket still live', 30)
+        print('SATURN_ISOLATION_RETIREMENT=PASS', flush=True)
+    finally:
+        for stream in streams.values():
+            stream.close()
+        for socket_ in sockets.values():
+            socket_.close()
+
+
+def recover_supervisor(client, active, me, stack):
+    """Kill the working manager, not the packaged keeper or Default stack."""
+    default = Canvas(client, 'default', EDGE)
+    visible = Canvas(client, active.name, EDGE)
+    victim = Canvas(client, create_canvas(client, 'retire-across-manager-exit'), EDGE)
+    token = f'recovery-{active.secret}'
+    node = visible.agent(token)
+    (victim.root / 'workspace/shared/recovery-marker').write_text(victim.secret)
+
+    def manager(canvas):
+        launched_with = sup.processes()
+        parents = set()
+        for pid, (_, env) in launched_with.items():
+            if env.get('SATURN_PATHS__CANVAS_ID') == canvas.name:
+                with suppress(OSError, IndexError):
+                    parents.add(sup.describe(pid)[3])
+        binary = '/usr/local/bin/saturn-supervisor'
+        return [pid for pid in parents if launched_with.get(pid, (None,))[0] == binary]
+
+    def process_closed(fd):
+        return bool(select.select([fd], [], [], 0)[0])
+
+    def stopped(pid):
+        return all(sup.describe(int(tid))[2] in ('T', 't', 'Z')
+                   for tid in os.listdir(f'/proc/{pid}/task'))
+
+    store = VOLUME / 'state/user.db'
+
+    def quarantined():
+        with closing(sqlite3.connect(f'file:{store}?mode=ro', uri=True)) as db:
+            row = db.execute('SELECT quarantined_at FROM retired_canvases WHERE id=?', (victim.name,)).fetchone()
+            return row is not None, row[0] if row else None
+
+    [previous] = manager(active)
+    assert manager(victim) == [previous]
+    keeper = sup.describe(previous)[3]
+    assert keeper != stack.pid and sup.describe(keeper)[3] == stack.pid
+    old_state = sup.status_of(client)
+    old_ports = {name: old_state[active.name][name] for name in ('api_port', 'viz_port')}
+    original = {canvas.name: (canvas.root.stat().st_dev, canvas.root.stat().st_ino)
+                for canvas in (active, victim)}
+    retiring_api = old_state[victim.name]['api_port']
+    archived = CANVASES / '.retired' / victim.name
+    assert not archived.exists()
+    default_stream = Stream(default)
+    with ExitStack() as fds:
+        def track(pid):
+            fd = os.pidfd_open(pid)
+            fds.callback(os.close, fd)
+            return fd
+
+        old = track(previous)
+        kept = track(keeper)
+        try:
+            children = []
+            found = sup.processes()
+            for canvas in (active, victim):
+                root = str(canvas.root)
+                [viz] = [pid for pid, (exe, env) in found.items()
+                         if exe == '/usr/local/bin/saturn-app-server' and
+                         env.get('VIZ_DB_PATH') == f'{root}/state/viz.db']
+                assert sup.describe(viz)[3] == previous
+                # Saturn erases its original env block; identify it inside
+                # the launch group rooted in its same-canvas entrypoint.
+                [entrypoint] = [pid for pid in sup.of_canvas(canvas.name) if sup.describe(pid)[3] == previous]
+                [runtime] = [pid for pid in sup.in_groups({os.getpgid(entrypoint)})
+                             if sup.comm(pid) == 'saturn' and sup.describe(pid)[3] == entrypoint]
+                children.extend((track(runtime), track(viz)))
+
+                # The real sandbox scrubbed CANVAS_ID and detached its session.
+                # Use the trusted readiness manifest to locate its PID 1 and
+                # verify that the pidfd pins that exact worker, not a reused PID.
+                manifest_key = hashlib.sha256(root.encode()).hexdigest()[:12]
+                manifest_path = Path(f'/run/saturn-agent-ns-{manifest_key}.pid')
+                manifest_stat = manifest_path.lstat()
+                assert stat.S_ISREG(manifest_stat.st_mode) and manifest_stat.st_uid == 0
+                assert stat.S_IMODE(manifest_stat.st_mode) == 0o600
+                record = json.loads(manifest_path.read_text())
+                assert record['version'] == 1 and record['root'] == f'{root}/agentroot/merged'
+                init = record['pid']
+                children.append(track(init))
+                fields = Path(f'/proc/{init}/stat').read_text().rsplit(')', 1)[1].split()
+                assert int(fields[19]) == record['start_time']
+                assert all(os.readlink(f'/proc/{init}/ns/{ns}') != os.readlink(f'/proc/self/ns/{ns}')
+                           for ns in ('user', 'mnt', 'pid', 'net'))
+                detached = int(fields[1])
+                children.append(track(detached))
+                assert os.getsid(init) == os.getsid(detached) == detached != os.getsid(runtime)
+            assert all(not process_closed(fd) for fd in [old, kept, *children])
+            signal.pidfd_send_signal(old, signal.SIGSTOP)
+            wait(lambda: stopped(previous), 'working supervisor stopped before retire commit', 15)
+            # Call the real child handler over its disposable loopback port,
+            # with the same Host, Origin and signed owner cookie Caddy would
+            # forward. Only bypass the now-paused router, not the authorization.
+            route = f'{victim.api}/canvas'
+            response, body = raw(retiring_api, 'DELETE', route, headers={
+                'Host': f'127.0.0.1:{EDGE}', 'Origin': f'http://127.0.0.1:{EDGE}',
+                'Cookie': victim.client.cookie(EDGE, route)})
+            assert (response.status, json.loads(body)) == (202, {'status': 'retiring'})
+            assert quarantined() == (True, None) and victim.root.is_dir() and not archived.exists()
+            assert all(not process_closed(fd) for fd in children), 'old workers stopped before crash'
+
+            signal.pidfd_send_signal(old, signal.SIGKILL)
+            wait(lambda: process_closed(old), 'old working supervisor died', 15)
+            assert stack.poll() is None and not process_closed(kept)
+
+            # When the proxy returns, the retired route must already be
+            # denied. It may be unreachable while no working manager listens.
+            observed = []
+
+            def permanently_denied():
+                status = client.status(EDGE, f'{victim.prefix}/health')
+                observed.append(status)
+                assert status in (None, 502, 503, 410), observed
+                return status == 410
+
+            wait(permanently_denied, 'retired route denied by replacement', 60)
+            assert all(process_closed(fd) for fd in children), 'replacement accepted requests before old workers exited'
+            wait(lambda: client.status(EDGE, f'{visible.prefix}/health') == 200,
+                 'active canvas ready after unclean supervisor exit', 120)
+            wait(lambda: quarantined()[1] is not None, 'retired root durably quarantined after crash', 60)
+            assert all(process_closed(fd) for fd in children), 'an old child survived replacement'
+            [current] = manager(active)
+            assert sup.describe(current)[3] == keeper and current != previous
+            assert {name: sup.status_of(client)[active.name][name] for name in old_ports} == old_ports
+            assert (active.root.stat().st_dev, active.root.stat().st_ino) == original[active.name]
+            assert node in json.dumps(visible.json('GET', '/agents')) and visible.json('GET', '/me')['id'] == me
+            assert not victim.root.exists() and (archived.stat().st_dev, archived.stat().st_ino) == original[victim.name]
+            assert (archived / 'workspace/shared/recovery-marker').read_text() == victim.secret
+            assert not sup.of_canvas(victim.name)
+            assert permanently_denied() and socket_status(EDGE, f'{victim.prefix}/ws', client.session()) == 410
+            assert not default_stream.ended.is_set() and default.json('GET', '/me')['id'] == me
+            fresh = default.agent('default survived supervisor replacement')
+            wait(lambda: default_stream.saw(fresh), 'original Default stream still delivers', 30)
+            print('SATURN_ISOLATION_SUPERVISOR_RECOVERY=PASS', flush=True)
+        finally:
+            if not process_closed(old):
+                signal.pidfd_send_signal(old, signal.SIGCONT)
+            default_stream.close()
 
 
 def store_rows(store):
@@ -862,6 +1097,10 @@ def main():
             keys(a)
             hosted = '__Host-saturn_session' in client.cookies
             assert hosted or 'saturn_user' in client.cookies, 'unexpected fixture auth mode'
+            retiring = Canvas(client, create_canvas(client, 'retirement-probe'))
+            (retiring.root / 'workspace/shared/marker').write_text(retiring.secret)
+            retirement(client, retiring, b, me)
+            recover_supervisor(client, a, me, stack)
             if hosted:
                 replay_member = prepare_replay_member(a)
         if hosted:

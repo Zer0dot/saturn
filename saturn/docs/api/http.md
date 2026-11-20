@@ -1489,8 +1489,8 @@ Serve an uploaded file by filename. The filename is the content-addressed SHA-25
 
 ## Canvas names
 
-`GET /canvases` includes `can_rename` on each registry entry. Only the canvas
-serving that request can advertise rename availability. As for other canvas
+`GET /canvases` includes `can_rename` and `can_delete` on each registry entry.
+Only the canvas serving that request can advertise these actions. As for other canvas
 management requests, the runtime verifies the caller's current authority.
 
 ### PUT /canvas/name
@@ -1509,6 +1509,28 @@ storage, roles and invites remain unchanged, and no processes restart.
 
 **Status:** 200, 400 (`invalid_name`), 401, 403 (existing authority gates or
 `canvas_rename_forbidden`), 404 (`canvases_unavailable` if no registry), 500.
+
+### DELETE /canvas
+
+An owner with current request authority can retire a child by sending
+`DELETE /c/<id>/api/v1/canvas`. No request body. Default cannot be deleted.
+
+**Response (202):** `{"status":"retiring"}`. Retirement is committed before this
+response: the old ID and links can no longer admit new requests, and members,
+invites and scoped grants cannot reopen it. The supervisor stops this child and
+quarantines its files for operator recovery only after confirming the old
+writers have stopped. A verified working-manager crash can be recovered by
+the packaged Linux keeper; if the keeper is lost and the previous writers
+cannot be verified stopped, the affected roots remain fenced and retirement
+stays pending. A pending or completed retirement never reopens the old ID.
+Data is retained, not purged or expired; recovery must create a new canvas.
+Other canvases and shared accounts and skills stay in place.
+
+If the acknowledgement is lost, the result is unconfirmed until the old
+route returns `410` with `code: canvas_retired`.
+
+**Status:** 202, 401, 403 (existing authority gates or `canvas_delete_forbidden`),
+404 (`canvases_unavailable` if no registry), 410 (a retired route), 500.
 
 ---
 

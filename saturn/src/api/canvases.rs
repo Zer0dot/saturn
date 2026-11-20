@@ -7,7 +7,7 @@ use crate::db;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, put};
+use axum::routing::{delete, get, put};
 use axum::Json;
 use serde::Deserialize;
 
@@ -17,15 +17,17 @@ pub fn routes() -> axum::Router<AppState> {
     axum::Router::new()
         .route("/canvases", get(list_canvases).post(create_canvas))
         .route("/canvas/name", put(rename_canvas))
+        .route("/canvas", delete(retire_canvas))
 }
 
-fn canvas_json(canvas: &db::Canvas, can_rename: bool) -> serde_json::Value {
+fn canvas_json(canvas: &db::Canvas, can_rename: bool, can_delete: bool) -> serde_json::Value {
     serde_json::json!({
         "id": canvas.id,
         "name": canvas.name,
         "path": canvas.path(),
         "role": canvas.role,
         "can_rename": can_rename,
+        "can_delete": can_delete,
         "created_at": canvas.created_at,
     })
 }
@@ -46,13 +48,14 @@ async fn list_canvases(
             canvases
                 .iter()
                 .map(|canvas| {
-                    let can_rename = canvas.id == state.config.paths.canvas_id
-                        && if canvas.id == db::DEFAULT_CANVAS_ID {
-                            operator::can_rename_default(&state, &headers, &user.id)
-                        } else {
-                            canvas.role.as_deref() == Some("owner")
-                        };
-                    canvas_json(canvas, can_rename)
+                    let current = canvas.id == state.config.paths.canvas_id;
+                    let default = canvas.id == db::DEFAULT_CANVAS_ID;
+                    let can_delete = current && !default && canvas.role.as_deref() == Some("owner");
+                    let can_rename = can_delete
+                        || (current
+                            && default
+                            && operator::can_rename_default(&state, &headers, &user.id));
+                    canvas_json(canvas, can_rename, can_delete)
                 })
                 .collect::<Vec<_>>(),
         )
@@ -154,12 +157,48 @@ async fn rename_canvas(
     let can_rename_default =
         id == db::DEFAULT_CANVAS_ID && operator::can_rename_default(&state, &headers, &user.id);
     match db::rename_canvas(&state.pool, id, &user.id, name, can_rename_default).await {
-        Ok(Some(canvas)) => Json(canvas_json(&canvas, true)).into_response(),
+        Ok(Some(canvas)) => {
+            Json(canvas_json(&canvas, true, id != db::DEFAULT_CANVAS_ID)).into_response()
+        }
         Ok(None) => error_response(
             StatusCode::FORBIDDEN,
             "canvas_rename_forbidden",
             "You do not have permission to rename this canvas",
         ),
+        Err(error) => db_error(error),
+    }
+}
+
+async fn retire_canvas(State(state): State<AppState>, CurrentUser(user): CurrentUser) -> Response {
+    let forbidden = || {
+        error_response(
+            StatusCode::FORBIDDEN,
+            "canvas_delete_forbidden",
+            "Only an owner can delete this child canvas",
+        )
+    };
+    let id = &state.config.paths.canvas_id;
+    if id == db::DEFAULT_CANVAS_ID {
+        return forbidden();
+    }
+    match db::user_store::is_attached(&state.pool).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "canvases_unavailable",
+                "this runtime has no canvas registry",
+            )
+        }
+        Err(error) => return db_error(error),
+    }
+    match db::retire_canvas(&state.pool, id, &user.id).await {
+        Ok(true) => (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({"status": "retiring"})),
+        )
+            .into_response(),
+        Ok(false) => forbidden(),
         Err(error) => db_error(error),
     }
 }

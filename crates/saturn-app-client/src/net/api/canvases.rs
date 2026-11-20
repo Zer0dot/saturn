@@ -1,10 +1,10 @@
-//! List, create and rename canvases, and wait for a new runtime to answer.
+//! List, create, rename and retire canvases, and wait for a new runtime to answer.
 
 use std::future::Future;
 
 use serde::Deserialize;
 
-use super::{get, post, put, BASE_URL};
+use super::{delete, get, post, put, BASE_URL};
 
 /// One canvas as `GET /canvases` lists it.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -15,6 +15,8 @@ pub struct Canvas {
     pub path: String,
     #[serde(default)]
     pub can_rename: bool,
+    #[serde(default)]
+    pub can_delete: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,6 +31,51 @@ pub enum RenameCanvasError {
     InvalidName,
     Unavailable,
     Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeleteCanvasError {
+    AlreadyRetired,
+    /// The request was not confirmed; retirement may already have started.
+    Unconfirmed,
+}
+
+#[derive(Deserialize)]
+struct Retirement {
+    status: String,
+}
+
+pub async fn delete_canvas() -> Result<(), DeleteCanvasError> {
+    let response = delete(&format!("{BASE_URL}/canvas"))
+        .send()
+        .await
+        .map_err(|_| DeleteCanvasError::Unconfirmed)?;
+    let status = response.status();
+    if status == 410 {
+        let code = response.json::<ApiError>().await.ok().map(|body| body.code);
+        return Err(retirement_error(status, code.as_deref()));
+    }
+    let body = response
+        .json::<Retirement>()
+        .await
+        .map_err(|_| DeleteCanvasError::Unconfirmed)?;
+    confirmed_retirement(status, &body.status)
+}
+
+fn retirement_error(status: u16, code: Option<&str>) -> DeleteCanvasError {
+    if status == 410 && code == Some("canvas_retired") {
+        DeleteCanvasError::AlreadyRetired
+    } else {
+        DeleteCanvasError::Unconfirmed
+    }
+}
+
+fn confirmed_retirement(status: u16, state: &str) -> Result<(), DeleteCanvasError> {
+    if status == 202 && state == "retiring" {
+        Ok(())
+    } else {
+        Err(DeleteCanvasError::Unconfirmed)
+    }
 }
 
 #[derive(Deserialize)]
@@ -215,6 +262,60 @@ mod tests {
         assert!(!listed[0].can_rename);
         assert_eq!(listed[1].name, "Research");
         assert!(listed[1].can_rename);
+    }
+
+    #[test]
+    fn deletion_capability_is_opt_in_and_retirement_requires_its_exact_acknowledgement() {
+        for (extra, expected) in [
+            ("", false),
+            (",\"can_delete\":false", false),
+            (",\"can_delete\":true", true),
+        ] {
+            let row: Canvas = serde_json::from_str(&format!(
+                r#"{{"id":"r1","name":"Research","path":"/c/r1"{extra}}}"#,
+            ))
+            .unwrap();
+            assert_eq!(row.can_delete, expected);
+        }
+        assert_eq!(confirmed_retirement(202, "retiring"), Ok(()));
+        assert_eq!(
+            retirement_error(410, Some("canvas_retired")),
+            DeleteCanvasError::AlreadyRetired
+        );
+        for (status, code) in [
+            (410, None),
+            (410, Some("other")),
+            (403, Some("canvas_retired")),
+            (404, None),
+        ] {
+            assert_eq!(
+                retirement_error(status, code),
+                DeleteCanvasError::Unconfirmed
+            );
+        }
+        for (status, state) in [
+            (200, "retiring"),
+            (204, "retiring"),
+            (403, "retiring"),
+            (404, "retiring"),
+            (409, "retiring"),
+            (500, "retiring"),
+            (202, "deleted"),
+            (202, ""),
+        ] {
+            assert_eq!(
+                confirmed_retirement(status, state),
+                Err(DeleteCanvasError::Unconfirmed)
+            );
+        }
+        assert!(
+            serde_json::from_str::<Retirement>(r#"{"redirect":"https://example.invalid"}"#)
+                .is_err()
+        );
+        let body: Retirement =
+            serde_json::from_str(r#"{"status":"retiring","redirect":"https://example.invalid"}"#)
+                .unwrap();
+        assert_eq!(confirmed_retirement(202, &body.status), Ok(()));
     }
 
     #[test]

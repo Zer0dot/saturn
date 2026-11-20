@@ -114,6 +114,13 @@ async fn receive_webhook(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    // The supervisor denies new requests as soon as retirement commits. Also
+    // fail closed here if a forwarded webhook races that admission check.
+    match db::canvas_retired(&state.pool, &state.config.paths.canvas_id).await {
+        Ok(false) => {}
+        Ok(true) => return ok_response(),
+        Err(error) => return super::db_error(error),
+    }
     // Look up by token; always 202 on miss so we don't leak which tokens exist.
     let integration = match db::get_webhook_integration_by_token(&state.pool, &token).await {
         Ok(Some(i)) => i,
@@ -157,13 +164,38 @@ async fn receive_webhook(
     // (msg_id, agent_id, created_at)
     let mut delivered: Vec<(String, String, i64)> = Vec::with_capacity(live_agents.len());
     if !live_agents.is_empty() {
-        let mut tx = match state.pool.begin().await {
+        let registered_child = state.config.paths.canvas_id != db::DEFAULT_CANVAS_ID
+            && match db::user_store::is_attached(&state.pool).await {
+                Ok(attached) => attached,
+                Err(error) => return super::db_error(error),
+            };
+        // Serialize child webhook delivery with retirement. BEGIN IMMEDIATE
+        // locks the attached store as well as this canvas's DB: no delivery
+        // can slip between a successful tombstone check and the inbox commit.
+        let mut tx = match if registered_child {
+            state.pool.begin_with("BEGIN IMMEDIATE").await
+        } else {
+            state.pool.begin().await
+        } {
             Ok(t) => t,
             Err(e) => {
                 warn!(error = %e, integration_id = %integration.id, "webhook receiver: failed to begin tx");
                 return (StatusCode::INTERNAL_SERVER_ERROR, "db_error").into_response();
             }
         };
+        if registered_child {
+            let retired = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM us.retired_canvases WHERE id = ?)",
+            )
+            .bind(&state.config.paths.canvas_id)
+            .fetch_one(&mut *tx)
+            .await;
+            match retired {
+                Ok(false) => {}
+                Ok(true) => return ok_response(),
+                Err(error) => return super::db_error(error),
+            }
+        }
         for agent in &live_agents {
             let msg_id = uuid::Uuid::new_v4().to_string();
             let res = sqlx::query(

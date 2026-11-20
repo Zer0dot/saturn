@@ -2,9 +2,9 @@
 //! real links to each canvas's home and actions to create or rename canvases.
 
 use crate::models::CurrentUserState;
-use crate::net::api::{self, Canvas, CreateCanvasError, RenameCanvasError};
+use crate::net::api::{self, Canvas, CreateCanvasError, DeleteCanvasError, RenameCanvasError};
 use dioxus::prelude::*;
-use saturn_app_client::canvas;
+use saturn_app_client::{canvas, ui::DialogFrame};
 use wasm_bindgen::JsCast;
 
 const MAX_NAME_CHARS: usize = 64;
@@ -40,6 +40,39 @@ fn current(canvases: &[Canvas]) -> Option<&Canvas> {
 
 fn rename_target(canvases: &[Canvas]) -> Option<&Canvas> {
     current(canvases).filter(|canvas| canvas.can_rename)
+}
+
+fn delete_target(canvases: &[Canvas]) -> Option<&Canvas> {
+    current(canvases).filter(|canvas| {
+        canvas.can_delete
+            && !canvas::is_default()
+            && canvas.id != "default"
+            && !canvas.path.is_empty()
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Deletion {
+    target: Canvas,
+    user_id: String,
+    pending: bool,
+    error: Option<DeleteCanvasError>,
+}
+
+impl Deletion {
+    fn begin(&mut self, user_id: Option<&str>, canvases: &[Canvas]) -> bool {
+        if self.pending
+            || self.error == Some(DeleteCanvasError::AlreadyRetired)
+            || user_id != Some(self.user_id.as_str())
+            || delete_target(canvases)
+                .is_none_or(|row| row.id != self.target.id || row.path != self.target.path)
+        {
+            return false;
+        }
+        self.pending = true;
+        self.error = None;
+        true
+    }
 }
 
 fn title(canvases: &[Canvas]) -> Option<String> {
@@ -171,6 +204,7 @@ pub(super) fn use_canvases(collapsed: bool) -> CanvasSwitcher {
     let user = use_context::<Signal<CurrentUserState>>();
     let mut renamed = use_signal(|| None::<RenamedCanvas>);
     let mut saving_name = use_signal(|| false);
+    let mut deletion = use_signal(|| None::<Deletion>);
     let mut listed = use_resource(move || {
         let user_id = user.read().user.as_ref().map(|user| user.id.clone());
         let revision = renamed.peek().as_ref().map_or(0, |rename| rename.revision);
@@ -286,6 +320,48 @@ pub(super) fn use_canvases(collapsed: bool) -> CanvasSwitcher {
         }
         _ => Vec::new(),
     };
+    // A confirmation belongs to the same signed-in user and current canvas.
+    let delete_rows = canvases.clone();
+    let delete_search = search.clone();
+    let remove = use_callback(move |_: ()| {
+        let user_id = user.peek().user.as_ref().map(|user| user.id.clone());
+        let owner = {
+            let mut state = deletion.write();
+            let Some(state) = state.as_mut() else {
+                return;
+            };
+            if !state.begin(user_id.as_deref(), &delete_rows) {
+                return;
+            }
+            state.user_id.clone()
+        };
+        let search = delete_search.clone();
+        spawn(async move {
+            let result = api::delete_canvas().await;
+            if user
+                .peek()
+                .user
+                .as_ref()
+                .is_none_or(|user| user.id != owner)
+            {
+                return;
+            }
+            match result {
+                Ok(()) => navigate(&home_href("", &search)),
+                Err(error) => {
+                    if let Some(state) = deletion.write().as_mut() {
+                        state.pending = false;
+                        state.error = Some(error);
+                    }
+                }
+            }
+        });
+    });
+    let close_delete = use_callback(move |_: ()| {
+        if deletion.peek().as_ref().is_some_and(|state| !state.pending) {
+            deletion.set(None);
+        }
+    });
     let title = title(&canvases);
     let Some(current_name) = current(&canvases).map(|c| c.name.clone()) else {
         return CanvasSwitcher { head: None, title };
@@ -295,6 +371,8 @@ pub(super) fn use_canvases(collapsed: bool) -> CanvasSwitcher {
     let failure = state.failure();
     let target = rename_target(&canvases).cloned();
     let can_rename = target.is_some();
+    let delete_target = delete_target(&canvases).cloned();
+    let confirmation = deletion().filter(|state| user_id.as_deref() == Some(&state.user_id));
     let saving = saving_name();
     let links = links(&canvases, &search);
     let rename_prefill = current_name.clone();
@@ -438,6 +516,17 @@ pub(super) fn use_canvases(collapsed: bool) -> CanvasSwitcher {
                                 "Rename canvas"
                             }
                         }
+                        if let Some(target) = delete_target {
+                            button { class: "ui-shell-menu-action", r#type: "button", disabled: saving,
+                                onclick: move |_| {
+                                    if let Some(user_id) = user.peek().user.as_ref().map(|user| user.id.clone()) {
+                                        deletion.set(Some(Deletion { target: target.clone(), user_id, pending: false, error: None }));
+                                    }
+                                },
+                                span { class: "ui-shell-menu-icon", aria_hidden: "true", "−" }
+                                "Remove canvas"
+                            }
+                        }
                         button { class: "ui-shell-menu-action", r#type: "button",
                             onclick: move |_| menu.set(Menu::Naming { draft: String::new(), failure: None }),
                             span { class: "ui-shell-menu-icon", aria_hidden: "true", "+" }
@@ -452,6 +541,41 @@ pub(super) fn use_canvases(collapsed: bool) -> CanvasSwitcher {
                 }
                 if let Some(failure) = failure {
                     div { class: "ui-shell-menu-error", role: "alert", "{failure.message()}" }
+                }
+            }
+        }
+        if let Some(state) = confirmation {
+            DialogFrame { id: "production-canvas-remove", title: "Remove canvas?",
+                on_close: move |_| close_delete.call(()),
+                form { aria_label: "Remove canvas", aria_busy: state.pending.to_string(),
+                    onsubmit: move |event: FormEvent| {
+                        event.prevent_default();
+                        remove.call(());
+                    },
+                    div { class: "ui-dialog-body",
+                        p { "“{state.target.name}” will be removed from use. Its links and invites will stop working." }
+                        p { "Recovery data stays on the server and can only be restored as a new canvas." }
+                        if state.error == Some(DeleteCanvasError::AlreadyRetired) {
+                            p { role: "alert", "This canvas is already removed from use." }
+                        } else if state.error.is_some() {
+                            p { role: "alert", "Removal wasn't confirmed. This canvas may already be unavailable. No further removal request has been sent." }
+                        }
+                        if state.pending {
+                            p { role: "status", "Removing canvas…" }
+                        }
+                    }
+                    div { class: "ui-dialog-actions",
+                        button { r#type: "button", class: "ui-button", disabled: state.pending,
+                            onclick: move |_| close_delete.call(()), "Cancel"
+                        }
+                        if state.error == Some(DeleteCanvasError::AlreadyRetired) {
+                            a { class: "ui-button", href: home_href("", &search), "Return to Default" }
+                        } else {
+                            button { r#type: "submit", class: "ui-button", disabled: state.pending,
+                                "Remove canvas from use"
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -489,6 +613,7 @@ mod tests {
                 name: (*name).to_owned(),
                 path: (*path).to_owned(),
                 can_rename: false,
+                can_delete: false,
             })
             .collect()
     }
@@ -570,6 +695,63 @@ mod tests {
             assert_eq!(rename_target(&canvases), Some(&canvases[1]));
         });
         canvas::with_prefix("/c/absent", || assert_eq!(rename_target(&canvases), None));
+    }
+
+    #[test]
+    fn removal_requires_an_explicit_capability_on_the_current_child() {
+        let mut rows = listed(&[("Default", ""), ("Research", "/c/r1"), ("Other", "/c/r2")]);
+        rows[0].can_delete = true;
+        rows[2].can_delete = true;
+        assert_eq!(delete_target(&rows), None);
+        canvas::with_prefix("/c/r1", || {
+            assert_eq!(delete_target(&rows), None);
+            rows[1].can_delete = true;
+            assert_eq!(delete_target(&rows), Some(&rows[1]));
+            rows[1].id = "default".into();
+            assert_eq!(delete_target(&rows), None);
+        });
+        canvas::with_prefix("/c/missing", || assert_eq!(delete_target(&rows), None));
+    }
+
+    #[test]
+    fn removal_rechecks_identity_and_capability_and_blocks_duplicate_requests() {
+        let mut rows = listed(&[("Research", "/c/r1")]);
+        rows[0].can_delete = true;
+        let mut state = Deletion {
+            target: rows[0].clone(),
+            user_id: "owner".into(),
+            pending: false,
+            error: None,
+        };
+        canvas::with_prefix("/c/r1", || {
+            assert!(!state.begin(None, &rows));
+            assert!(!state.begin(Some("member"), &rows));
+            rows[0].can_delete = false;
+            assert!(!state.begin(Some("owner"), &rows));
+            rows[0].can_delete = true;
+            rows[0].id = "different".into();
+            assert!(!state.begin(Some("owner"), &rows));
+            rows[0].id = "r1".into();
+            assert!(state.begin(Some("owner"), &rows));
+            assert!(state.pending);
+            assert!(!state.begin(Some("owner"), &rows));
+            // An unconfirmed response permits an explicit, never automatic retry.
+            state.pending = false;
+            state.error = Some(DeleteCanvasError::Unconfirmed);
+            assert!(state.begin(Some("owner"), &rows));
+            assert_eq!(state.error, None);
+        });
+    }
+
+    #[test]
+    fn removal_returns_to_known_default_home_without_scoped_path_or_fragment() {
+        canvas::with_prefix("/c/r1", || {
+            assert_eq!(
+                home_href("", "?ui-production=1&keep=two%20words"),
+                "/?ui-production=1&keep=two%20words"
+            );
+            assert_eq!(home_href("", ""), "/");
+        });
     }
 
     #[test]

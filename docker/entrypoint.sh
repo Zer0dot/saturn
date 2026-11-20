@@ -164,7 +164,7 @@ if [[ "$ROLE" == tenant ]]; then
   if [[ "$R" != /data ]]; then
     :
   elif [[ -x /usr/local/bin/saturn-supervisor ]]; then
-    /usr/local/bin/saturn-supervisor &
+    /usr/local/bin/saturn-supervisor --managed &
     SUPERVISOR_PID=$!
   else
     echo "[entrypoint] no saturn-supervisor in this image; only the default canvas is served" >&2

@@ -4,7 +4,13 @@
 //! is mounted under it), Host is preserved (the runtime derives origins from
 //! it) and bodies stream in both directions, so SSE is never buffered.
 
+use std::future::Future;
+use std::io;
 use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -14,12 +20,14 @@ use axum::http::{Method, StatusCode, Uri, Version};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
+use hyper::body::{Frame, Incoming, SizeHint};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde_json::json;
+use tokio::sync::{watch, OwnedRwLockReadGuard, Semaphore};
 
-use crate::canvas::{State as CanvasState, Table};
-use crate::registry::{valid_id, DEFAULT_ID};
+use crate::canvas::{until_stopped, State as CanvasState, Table};
+use crate::registry::{self, valid_id, DEFAULT_ID};
 
 const HOP_BY_HOP: [&str; 8] = [
     "connection",
@@ -34,6 +42,7 @@ const HOP_BY_HOP: [&str; 8] = [
 
 /// How long a runtime may take to answer a health poll or the socket gate.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
+const RETIREMENT_CHECK_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Loopback HTTP/1 client shared by the proxy, health polls and the viz gate.
 #[derive(Clone)]
@@ -89,23 +98,61 @@ impl Client {
 pub struct Routes {
     pub table: Table,
     pub client: Client,
+    pub store: PathBuf,
+}
+
+#[derive(Clone)]
+struct Proxy {
+    routes: Routes,
+    checks: Arc<Semaphore>,
 }
 
 pub fn router(routes: Routes) -> Router {
     Router::new()
         .route("/internal/status", get(status))
         .fallback(route)
-        .with_state(routes)
+        .with_state(Proxy {
+            routes,
+            // Never queue unbounded SQLite opens/checks in the blocking pool.
+            checks: Arc::new(Semaphore::new(32)),
+        })
+}
+
+impl Proxy {
+    async fn check_retirement(&self, id: &str) -> Result<(), Response> {
+        let Ok(permit) = self.checks.clone().try_acquire_owned() else {
+            return Err(unavailable());
+        };
+        let id = id.to_owned();
+        let store = self.routes.store.clone();
+        let check = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            registry::retired(&store, &id)
+        });
+        match tokio::time::timeout(RETIREMENT_CHECK_TIMEOUT, check).await {
+            Ok(Ok(Ok(false))) => Ok(()),
+            Ok(Ok(Ok(true))) => Err((
+                StatusCode::GONE,
+                axum::Json(json!({ "code": "canvas_retired", "error": "canvas_retired" })),
+            )
+                .into_response()),
+            failure => {
+                tracing::debug!(?failure, "canvas retirement check failed closed");
+                Err(unavailable())
+            }
+        }
+    }
 }
 
 async fn status(
-    State(routes): State<Routes>,
+    State(proxy): State<Proxy>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
 ) -> Response {
     if !peer.ip().is_loopback() {
         return error(StatusCode::NOT_FOUND, "not_found");
     }
-    let canvases: Vec<_> = routes
+    let canvases: Vec<_> = proxy
+        .routes
         .table
         .read()
         .unwrap()
@@ -130,7 +177,7 @@ pub fn split(path: &str) -> Option<(&str, &str)> {
     valid_id(id).then_some((id, rest))
 }
 
-async fn route(State(routes): State<Routes>, request: Request) -> Response {
+async fn route(State(proxy): State<Proxy>, request: Request) -> Response {
     let path = request.uri().path().to_string();
     let Some((id, rest)) = split(&path) else {
         return error(StatusCode::NOT_FOUND, "not_found");
@@ -151,14 +198,29 @@ async fn route(State(routes): State<Routes>, request: Request) -> Response {
             Err(_) => error(StatusCode::BAD_REQUEST, "bad_request"),
         };
     }
+    if let Err(response) = proxy.check_retirement(id).await {
+        return response;
+    }
+    let routes = &proxy.routes;
     let Some(canvas) = routes.table.read().unwrap().get(id).cloned() else {
         return error(StatusCode::NOT_FOUND, "unknown_canvas");
     };
-    if canvas.state != CanvasState::Ready {
+    let Ok(forwarding) = canvas.forwarding.try_read_owned() else {
+        return unavailable();
+    };
+    if canvas.state != CanvasState::Ready || *canvas.stopped.borrow() {
         return unavailable();
     }
     if rest != "/ws" {
-        return forward(&routes.client, request, canvas.api_port, &path).await;
+        return forward(
+            &routes.client,
+            request,
+            canvas.api_port,
+            &path,
+            canvas.stopped,
+            forwarding,
+        )
+        .await;
     }
     // The viz server knows nothing of canvases: this canvas's own runtime,
     // and no other, decides whether the caller may open the socket. It asks
@@ -175,17 +237,27 @@ async fn route(State(routes): State<Routes>, request: Request) -> Response {
             gate.append(name.clone(), value.clone());
         }
     }
-    match routes
-        .client
-        .get(
-            canvas.api_port,
-            &format!("/c/{id}/api/v1/canvas/access"),
-            gate,
-        )
-        .await
-    {
+    let access_path = format!("/c/{id}/api/v1/canvas/access");
+    let gate = tokio::select! {
+        biased;
+        _ = until_stopped(canvas.stopped.clone()) => None,
+        status = routes.client.get(canvas.api_port, &access_path, gate) => status,
+    };
+    // Retirement may have committed while the runtime was answering the gate.
+    if let Err(response) = proxy.check_retirement(id).await {
+        return response;
+    }
+    match gate {
         Some(status) if status.is_success() => {
-            forward(&routes.client, request, canvas.viz_port, "/ws").await
+            forward(
+                &routes.client,
+                request,
+                canvas.viz_port,
+                "/ws",
+                canvas.stopped,
+                forwarding,
+            )
+            .await
         }
         Some(status) => error(status, "canvas_access_denied"),
         None => unavailable(),
@@ -227,7 +299,14 @@ fn strip_hop_by_hop(headers: &mut HeaderMap) {
     }
 }
 
-async fn forward(client: &Client, mut request: Request, port: u16, path: &str) -> Response {
+async fn forward(
+    client: &Client,
+    mut request: Request,
+    port: u16,
+    path: &str,
+    stopped: watch::Receiver<bool>,
+    forwarding: OwnedRwLockReadGuard<()>,
+) -> Response {
     let target = match request.uri().query() {
         Some(query) => upstream(port, &format!("{path}?{query}")),
         None => upstream(port, path),
@@ -245,7 +324,12 @@ async fn forward(client: &Client, mut request: Request, port: u16, path: &str) -
     if request.method() == Method::CONNECT {
         return error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
     }
-    let mut response = match client.http.request(request).await {
+    let response = tokio::select! {
+        biased;
+        _ = until_stopped(stopped.clone()) => return unavailable(),
+        result = client.http.request(request) => result,
+    };
+    let mut response = match response {
         Ok(response) => response,
         Err(cause) => {
             tracing::debug!(%cause, port, "canvas upstream did not answer");
@@ -258,19 +342,78 @@ async fn forward(client: &Client, mut request: Request, port: u16, path: &str) -
         };
         let upstream = hyper::upgrade::on(&mut response);
         tokio::spawn(async move {
-            if let (Ok(downstream), Ok(upstream)) = tokio::join!(downstream, upstream) {
-                let _ = tokio::io::copy_bidirectional(
-                    &mut TokioIo::new(downstream),
-                    &mut TokioIo::new(upstream),
-                )
-                .await;
+            let _forwarding = forwarding;
+            let relay = async {
+                if let (Ok(downstream), Ok(upstream)) = tokio::join!(downstream, upstream) {
+                    let _ = tokio::io::copy_bidirectional(
+                        &mut TokioIo::new(downstream),
+                        &mut TokioIo::new(upstream),
+                    )
+                    .await;
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = until_stopped(stopped) => {},
+                _ = relay => {},
             }
         });
         let (parts, _) = response.into_parts();
         return Response::from_parts(parts, Body::empty());
     }
     strip_hop_by_hop(response.headers_mut());
-    response.map(Body::new)
+    response.map(|upstream| {
+        Body::new(ProxyBody {
+            upstream: Some(upstream),
+            stopped: Box::pin(until_stopped(stopped)),
+            _forwarding: forwarding,
+        })
+    })
+}
+
+/// A body already handed to Hyper (including idle SSE) must wake and drop its
+/// upstream as soon as the supervisor signals the canvas's stop.
+struct ProxyBody {
+    upstream: Option<Incoming>,
+    stopped: Pin<Box<dyn Future<Output = ()> + Send + Sync>>,
+    _forwarding: OwnedRwLockReadGuard<()>,
+}
+
+impl hyper::body::Body for ProxyBody {
+    type Data = axum::body::Bytes;
+    type Error = axum::BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        if self.upstream.is_none() {
+            return Poll::Ready(None);
+        }
+        if self.stopped.as_mut().poll(cx).is_ready() {
+            self.upstream = None;
+            return Poll::Ready(Some(Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "canvas stopped",
+            )
+            .into())));
+        }
+        Pin::new(self.upstream.as_mut().unwrap())
+            .poll_frame(cx)
+            .map(|frame| frame.map(|result| result.map_err(Into::into)))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.upstream
+            .as_ref()
+            .is_none_or(hyper::body::Body::is_end_stream)
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.upstream
+            .as_ref()
+            .map_or_else(|| SizeHint::with_exact(0), hyper::body::Body::size_hint)
+    }
 }
 
 fn error(status: StatusCode, code: &str) -> Response {

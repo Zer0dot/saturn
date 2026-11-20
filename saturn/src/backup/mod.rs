@@ -383,6 +383,10 @@ async fn scrub_plaintext_secrets(
             sqlx::query("DELETE FROM us.key_verifier")
                 .execute(&mut *conn)
                 .await?;
+            // A retired canvas is not part of any active canvas's export.
+            sqlx::query("DELETE FROM us.retired_canvases")
+                .execute(&mut *conn)
+                .await?;
             sqlx::query("DELETE FROM us.canvas_members WHERE canvas_id != ?")
                 .bind(canvas_id)
                 .execute(&mut *conn)
@@ -1635,6 +1639,12 @@ mod tests {
         let other = crate::db::create_canvas(&pool, "Other", "bob")
             .await
             .unwrap();
+        let retired = crate::db::create_canvas(&pool, "Retired", "bob")
+            .await
+            .unwrap();
+        assert!(crate::db::retire_canvas(&pool, &retired.id, "bob")
+            .await
+            .unwrap());
         for canvas in [&mine, &other] {
             sqlx::query(
                 "INSERT INTO us.canvas_invites (token_hash, canvas_id, created_by, created_at, expires_at) \
@@ -1659,6 +1669,7 @@ mod tests {
         for (sql, expected) in [
             ("SELECT COUNT(*) FROM canvas_invites", 0),
             ("SELECT COUNT(*) FROM key_verifier", 0),
+            ("SELECT COUNT(*) FROM retired_canvases", 0),
             ("SELECT COUNT(*) FROM canvases", 1),
             ("SELECT COUNT(*) FROM canvas_members", 1),
         ] {
@@ -1675,13 +1686,13 @@ mod tests {
         snap.close().await;
 
         // The live store is untouched by the export.
-        let live: (i64, i64, i64) = sqlx::query_as(
+        let live: (i64, i64, i64, i64) = sqlx::query_as(
             "SELECT (SELECT COUNT(*) FROM us.canvases), (SELECT COUNT(*) FROM us.canvas_invites), \
-             (SELECT COUNT(*) FROM us.key_verifier)",
+             (SELECT COUNT(*) FROM us.key_verifier), (SELECT COUNT(*) FROM us.retired_canvases)",
         )
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!(live, (3, 2, 1));
+        assert_eq!(live, (3, 2, 1, 1));
     }
 }
