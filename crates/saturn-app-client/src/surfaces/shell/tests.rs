@@ -408,8 +408,8 @@ fn working_avatar_matches_canonical_two_sided_orbit_and_round_identity() {
     let html = render(|| rsx! { AgentAvatar { agent: agent() } });
     assert!(html.contains("ui-shell-avatar-working"));
     assert_eq!(html.matches("viewBox=\"0 0 72 60\"").count(), 2);
-    assert!(html.contains("M5 30 A31 9 0 0 1 67 30"));
-    assert!(html.contains("M5 30 A31 9 0 0 0 67 30"));
+    assert!(html.contains("M-47 0 A47 18 0 0 1 47 0 L37 0 A37 10.5 0 0 0 -37 0 Z"));
+    assert!(html.contains("M-47 0 A47 18 0 0 0 47 0 L37 0 A37 10.5 0 0 1 -37 0 Z"));
     assert!(!html.contains("ui-shell-avatar-diamond"));
 }
 

@@ -1042,9 +1042,9 @@ fn WorkingStatus(working: bool) -> Element {
         div { class: if working { "cv-working" } else { "cv-working cv-working-idle" }, role: "status", aria_live: "polite",
             if working {
                 span { class: "cv-working-planet", aria_hidden: "true",
-                    span { class: "cv-working-orbit" }
+                    crate::surfaces::cassini::CassiniOrbit {}
                 }
-                span { class: "cv-working-label", "Working…" }
+                span { class: "cv-working-label", span { class: "cv-working-ink", style: crate::surfaces::cassini::initial_ink_style(), "Working…" } }
             }
         }
     }

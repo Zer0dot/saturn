@@ -1114,7 +1114,9 @@ fn working_is_a_bottom_status_before_any_token_or_tool_text() {
     assert!(html.contains("class=\"cv-working\""));
     assert!(html.contains("Working…"));
     assert!(html.contains("class=\"cv-working-planet\" aria-hidden=\"true\""));
-    assert_eq!(html.matches("class=\"cv-working-orbit\"").count(), 1);
+    assert_eq!(html.matches("class=\"cv-cassini-planet\"").count(), 1);
+    assert_eq!(html.matches("Working…").count(), 1);
+    assert!(html.contains("role=\"status\" aria-live=\"polite\""));
     assert!(html.find("cv-transcript-content").unwrap() < html.find("cv-working").unwrap());
 }
 

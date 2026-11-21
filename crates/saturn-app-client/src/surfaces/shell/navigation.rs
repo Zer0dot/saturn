@@ -18,38 +18,17 @@ pub fn AgentAvatar(agent: AgentRow, #[props(default)] stuck: bool) -> Element {
         .avatar_src
         .filter(|src| failed_src.read().as_ref() != Some(src));
     rsx! { span { class, aria_hidden: "true", title: if stuck { "Stuck" },
-        AvatarOrbit { front: false }
+        AvatarOrbit { front: false, active: agent.status == AgentStatus::Working }
         if let Some(src) = source {
             img { class:"ui-shell-avatar-image", src:src.clone(), alt:"", onerror:move |_| failed_src.set(Some(src.clone())) }
         } else { span { class: "ui-shell-avatar-glyph", "{agent.initial}" } }
-        AvatarOrbit { front: true }
+        AvatarOrbit { front: true, active: agent.status == AgentStatus::Working }
     } }
 }
-/// Exact v39 two-sided orbital SVG, not a replacement diamond or a flat ellipse.
+/// Keep both halves mounted so idle/error retain the existing visual exit.
 #[component]
-fn AvatarOrbit(front: bool) -> Element {
-    let class = if front {
-        "ui-shell-exec-orbit ui-shell-orbit-front"
-    } else {
-        "ui-shell-exec-orbit ui-shell-orbit-back"
-    };
-    let arc = if front {
-        "M5 30 A31 9 0 0 0 67 30"
-    } else {
-        "M5 30 A31 9 0 0 1 67 30"
-    };
-    let outer = if front {
-        "M3 30 A33 10.5 0 0 0 69 30"
-    } else {
-        "M3 30 A33 10.5 0 0 1 69 30"
-    };
-    rsx! { svg { class, view_box: "0 0 72 60", "aria-hidden": "true",
-        g { transform: "rotate(-23 36 30)",
-            path { class: "ui-shell-orbit-ring", d: arc }
-            path { class: "ui-shell-orbit-ring", opacity: "0.48", d: outer }
-            circle { class: if front { "ui-shell-orbit-moon ui-shell-moon-near" } else { "ui-shell-orbit-moon ui-shell-moon-rear" }, cx: "36", cy: "30", r: "1.45" }
-        }
-    } }
+fn AvatarOrbit(front: bool, active: bool) -> Element {
+    rsx! { crate::surfaces::cassini::CassiniOrbit { front: Some(front), active } }
 }
 
 #[component]

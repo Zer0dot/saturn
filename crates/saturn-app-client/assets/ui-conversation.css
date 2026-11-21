@@ -196,15 +196,16 @@
 .saturn-ui .cv-transcript-content { max-width:740px; margin:0 auto; }
 .saturn-ui .ui-shell-conversation .cv-transcript-content { width:var(--ui-shell-column); max-width:none; margin-left:var(--ui-shell-transcript-inset); margin-right:0; }
 .saturn-ui .ui-conversation .cv-working { display:flex; align-items:center; gap:8px; min-height:32px; color:var(--ui-muted); font-size:11px; padding:8px 0; }
-.saturn-ui .ui-conversation .cv-working-planet { position:relative; display:inline-block; width:22px; height:16px; flex:none; color:#d6a14e; }
-.saturn-ui .ui-conversation .cv-working-planet::before { content:""; position:absolute; width:9px; height:9px; border-radius:50%; left:6px; top:3px; background:currentColor; opacity:.85; }
-.saturn-ui .ui-conversation .cv-working-orbit { position:absolute; width:21px; height:7px; border:1px solid currentColor; border-radius:50%; left:0; top:4px; transform:rotate(-25deg); animation:cv-saturn-orbit 2.8s ease-in-out infinite; }
-.saturn-ui .ui-conversation .cv-working-orbit::after { content:""; position:absolute; width:3px; height:3px; border-radius:50%; background:var(--ui-text); left:0; top:1px; }
-.saturn-ui .ui-conversation .cv-working-label { animation:cv-saturn-breathe 2.8s ease-in-out infinite; }
-@keyframes cv-saturn-orbit { 50% { transform:rotate(-10deg); opacity:.5; } }
-@keyframes cv-saturn-breathe { 50% { opacity:.6; } }
-@media(prefers-reduced-motion:reduce) {
-  .saturn-ui .ui-conversation :is(.cv-working-orbit,.cv-working-label) { animation:none; }
+.saturn-ui .ui-conversation .cv-working-planet { position:relative; display:inline-block; width:22px; height:16px; flex:none; }
+.saturn-ui .cv-cassini-planet { display:block; width:22px; height:16px; overflow:visible; pointer-events:none; }
+.saturn-ui .ui-shell-exec-orbit.cv-cassini-avatar { animation:none; }
+.saturn-ui .ui-conversation .cv-working-label { display:inline-block; color:#e1bc83; }
+.saturn-ui .ui-conversation .cv-working-ink { display:inline-block; color:#e1bc83; }
+@supports ((background-clip:text) or (-webkit-background-clip:text)) {
+  .saturn-ui .ui-conversation .cv-working-ink { background:conic-gradient(from var(--cv-light-edge,67deg) at var(--cv-light-x,-11px) var(--cv-light-y,6px),#e1bc83 0deg,#e8c58d 6deg,#f5dca9 13deg,#fff0c9 19deg,#fff8e3 24deg,#fff0c9 29deg,#f5dca9 35deg,#e8c58d 42deg,#e1bc83 48deg,#e1bc83 360deg); background-clip:text; -webkit-background-clip:text; color:transparent; }
+}
+@media(forced-colors:active) {
+  .saturn-ui .ui-conversation .cv-working-ink { color:CanvasText; background:none; }
 }
 .saturn-ui .ui-conversation .cv-fork-button { display:inline-flex; align-items:center; gap:5px; min-height:27px; border:0; border-radius:5px; padding:3px 7px; background:transparent; color:var(--ui-muted); white-space:nowrap; font:inherit; font-size:11px; }
 .saturn-ui .ui-conversation .cv-fork-button svg { width:14px; height:14px; }
