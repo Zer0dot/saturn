@@ -256,8 +256,10 @@
 .saturn-ui .cv-ask-exchanges { overflow-wrap:anywhere; }
 .saturn-ui .cv-ask-exchange + .cv-ask-exchange .cv-ask-question { color:#e3dbcc; }
 .saturn-ui .cv-ask-exchange + .cv-ask-exchange { margin-top:17px; }
-.saturn-ui .cv-inline-ask .cv-ask-question { font-size:12px; font-weight:500; color:#ded7ca; line-height:1.5; padding:0 10px 12px; white-space:pre-wrap; overflow-wrap:anywhere; }
-.saturn-ui .cv-inline-ask .cv-ask-answer { margin:0 10px; padding:12px 13px; border-radius:8px; background:#1d1e1d; color:#d4cebf; font-size:12px; line-height:1.65; white-space:pre-wrap; overflow-wrap:anywhere; }
+.saturn-ui .cv-inline-ask .cv-ask-question { color:#ded7ca; padding:0 10px 12px; white-space:pre-wrap; overflow-wrap:anywhere; }
+.saturn-ui .cv-inline-ask .cv-ask-answer { margin:0 10px; padding:12px 13px; border-radius:8px; background:#1d1e1d; color:#d4cebf; white-space:pre-wrap; overflow-wrap:anywhere; }
+.saturn-ui .cv-inline-ask :is(.cv-ask-question,.cv-ask-answer) { font:400 calc(14px * var(--cv-scale,1))/1.55 var(--ui-font); }
+.saturn-ui .cv-inline-ask .cv-ask-markdown :is(pre,code) { font-size:calc(13px * var(--cv-scale,1)); line-height:1.55; }
 .saturn-ui .cv-inline-ask .cv-ask-markdown { white-space:normal; min-width:0; }
 .saturn-ui .cv-inline-ask .cv-ask-markdown :is(p,ul,ol,blockquote,table) { font-size:inherit; line-height:inherit; }
 .saturn-ui .cv-inline-ask .cv-ask-markdown > :first-child { margin-top:0; }
