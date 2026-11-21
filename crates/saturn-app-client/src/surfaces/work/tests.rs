@@ -163,16 +163,64 @@ fn no_node_enters_the_hint_strip_and_viewport_caps_at_260() {
 }
 
 #[test]
+fn fit_centers_nodes_and_routed_edges_instead_of_unused_plane_space() {
+    let cases = [
+        (map(&[("a", "c"), ("b", "d"), ("d", "c")]), (6., 186.)),
+        (map(&[("a", "b"), ("b", "a")]), (6., 96.)),
+        (map(&[("a", "b"), ("b", "c"), ("a", "c")]), (6., 104.)),
+        (
+            map(&[("a", "c"), ("c", "d"), ("a", "d"), ("b", "e"), ("e", "d")]),
+            (8., 208.),
+        ),
+    ];
+    for (map, (left, right)) in cases {
+        assert_eq!(map.content_x, (left, right));
+        for width in [142., 285., 355., 565.] {
+            let fit = Camera::fit(
+                map.content_x,
+                map.height,
+                Viewport {
+                    width,
+                    height: map.viewport_height(),
+                    strip: HINT_STRIP,
+                },
+            );
+            let left_margin = fit.x + left * fit.zoom;
+            let right_margin = width - (fit.x + right * fit.zoom);
+            assert!((left_margin - right_margin).abs() < 1e-9);
+            assert!(left_margin >= 14. - 1e-9);
+        }
+    }
+}
+
+#[test]
+fn reveal_of_outer_nodes_keeps_a_width_limited_camera_fitted() {
+    let map = map(&[("a", "e"), ("b", "e"), ("c", "e"), ("d", "e")]);
+    let view = Viewport {
+        width: 285.,
+        height: map.viewport_height(),
+        strip: HINT_STRIP,
+    };
+    let fit = Camera::fit(map.content_x, map.height, view);
+    assert!(fit.zoom < 1.);
+    for id in ["a", "d"] {
+        let node = map.node(id).unwrap();
+        let bounds = (node.left, node.top, NODE_WIDTH, 52.);
+        assert_eq!(fit.reveal(bounds, view), fit);
+    }
+}
+
+#[test]
 fn camera_fits_never_above_one_and_clamps_pan_and_zoom() {
     let view = Viewport {
         width: 300.,
         height: 200.,
         strip: HINT_STRIP,
     };
-    let small = Camera::fit((100., 60.), view);
+    let small = Camera::fit((0., 100.), 60., view);
     assert_eq!(small.zoom, 1.);
     assert!(small.fit);
-    let big = Camera::fit((2000., 2000.), view);
+    let big = Camera::fit((0., 2000.), 2000., view);
     assert_eq!(big.zoom, MIN_ZOOM);
     let z = small.zoom_at(150., 100., 5., (100., 60.), view);
     assert_eq!(z.zoom, MAX_ZOOM);

@@ -197,7 +197,7 @@ pub fn WorkMap(
         strip: HINT_STRIP,
     };
     let stored = CAMERAS.read().get(&key).copied().filter(|c| !c.fit);
-    let camera = stored.unwrap_or_else(|| Camera::fit(map, view));
+    let camera = stored.unwrap_or_else(|| Camera::fit(lay.content_x, lay.height, view));
     let mut animate = use_signal(|| false);
     let mut drag = use_signal(|| None::<Drag>);
     let mut pointers = use_signal(BTreeMap::<i32, (f64, f64)>::new);

@@ -25,14 +25,13 @@ pub struct Viewport {
 
 impl Camera {
     /// Centred fit, never above 1×.
-    pub fn fit(map: (f64, f64), view: Viewport) -> Self {
-        let (w, h) = map;
-        let zoom = ((view.width - 2. * PAD) / w)
-            .min((view.height - view.strip - 2. * PAD) / h)
+    pub fn fit((left, right): (f64, f64), height: f64, view: Viewport) -> Self {
+        let zoom = ((view.width - 2. * PAD) / (right - left))
+            .min((view.height - view.strip - 2. * PAD) / height)
             .clamp(MIN_ZOOM, 1.);
         Self {
-            x: (view.width - w * zoom) / 2.,
-            y: (view.height - view.strip - h * zoom) / 2.,
+            x: (view.width - (left + right) * zoom) / 2.,
+            y: (view.height - view.strip - height * zoom) / 2.,
             zoom,
             fit: true,
         }
@@ -76,10 +75,13 @@ impl Camera {
     pub fn reveal(self, rect: (f64, f64, f64, f64), view: Viewport) -> Self {
         let (l, t) = (self.x + rect.0 * self.zoom, self.y + rect.1 * self.zoom);
         let (w, h) = (rect.2 * self.zoom, rect.3 * self.zoom);
+        // A fitted edge can land a few floating-point bits outside PAD.
+        // This isn't a pan and must not turn a fitted camera into a manual one.
+        const REVEAL_EPSILON: f64 = 1e-9;
         let shift = |lo: f64, size: f64, extent: f64| {
-            if lo < PAD {
+            if lo < PAD - REVEAL_EPSILON {
                 PAD - lo
-            } else if lo + size > extent - PAD {
+            } else if lo + size > extent - PAD + REVEAL_EPSILON {
                 extent - PAD - lo - size
             } else {
                 0.

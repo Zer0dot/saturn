@@ -37,6 +37,8 @@ pub struct MapLayout {
     pub height: f64,
     pub nodes: Vec<MapNode>,
     pub edges: Vec<MapEdge>,
+    /// Horizontal span of the node boxes and routed arrows, not the plane.
+    pub(super) content_x: (f64, f64),
 }
 
 impl MapLayout {
@@ -228,6 +230,19 @@ pub fn layout(
     let cx = |k: &str| x[k] + gutter;
     let cy = |k: &str| level[k] as f64 * ROW + 16.;
 
+    let mut content_x =
+        group
+            .iter()
+            .map(|k| cx(k))
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(left, right), x| {
+                (
+                    left.min(x - NODE_WIDTH / 2.),
+                    right.max(x + NODE_WIDTH / 2.),
+                )
+            });
+    if group.is_empty() {
+        content_x = (0., 0.);
+    }
     let edges = raw
         .iter()
         .enumerate()
@@ -235,6 +250,7 @@ pub fn layout(
             let (x1, x2) = (cx(e.f), cx(e.t));
             let path = if e.back {
                 let r = x1.max(x2) + NODE_WIDTH / 2. + 6.;
+                content_x.1 = content_x.1.max(r);
                 let (ya, yb) = (cy(e.f), cy(e.t));
                 format!(
                     "M{} {ya} H{} Q{r} {ya} {r} {} V{} Q{r} {yb} {} {yb} H{}",
@@ -255,7 +271,11 @@ pub fn layout(
                         .map(|n| base + n as f64 * 6.)
                 };
                 match lane(&skip_right, base_width + gutter + 8.).or_else(|| lane(&skip_left, 8.)) {
-                    Some(g) => format!("M{x1} {y1} V{} H{g} V{ym} H{x2} V{y2}", y1 + 8.),
+                    Some(g) => {
+                        content_x.0 = content_x.0.min(g);
+                        content_x.1 = content_x.1.max(g);
+                        format!("M{x1} {y1} V{} H{g} V{ym} H{x2} V{y2}", y1 + 8.)
+                    }
                     None => format!("M{x1} {y1} V{ym} H{x2} V{y2}"),
                 }
             };
@@ -285,5 +305,6 @@ pub fn layout(
         height: (depth.max(1) - 1) as f64 * ROW + 54.,
         nodes,
         edges,
+        content_x,
     }
 }
