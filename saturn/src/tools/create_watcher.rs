@@ -5,7 +5,7 @@
 //! encrypted) or `env_credentials_to_reuse` (decrypted at poll time). Agent
 //! never sees plaintext — any leak path exposes it in the LLM trace.
 
-use super::{ToolContext, ToolResult};
+use super::{integration_auth::request_integration_credential, ToolContext, ToolResult};
 use crate::api::integrations::{CredentialRef, WatcherConfig};
 use crate::db;
 use crate::events::{self, IntegrationActor, SystemEvent};
@@ -399,43 +399,17 @@ pub(crate) async fn spawn_watcher_credential_callback(
          watcher's spawn env at poll time. The agent never sees plaintext.",
         intro, cred_name, where_part, cred_prompt
     );
-    let cb = db::create_callback(
+    request_integration_credential(
         ctx.pool,
-        &db::MessageSender::Agent(ctx.agent_id.to_string()),
-        None,
-        3600,
-        None,
-        Some(&question),
-        None,
-        None,
-        Some(db::CredentialPurpose::Watcher.as_str()),
-        Some(integration_id),
+        ctx.events,
+        ctx.agent_id,
+        agent_title,
+        integration_id,
+        db::CredentialPurpose::Watcher,
+        question,
     )
     .await
-    .map_err(|e| e.to_string())?;
-    // Emit callback-created before ask-user so the UI sees the row first.
-    events::emit(
-        ctx.events,
-        SystemEvent::CallbackCreated {
-            id: cb.id.clone(),
-            from: ctx.agent_id.to_string(),
-            to: "user".to_string(),
-        },
-    );
-    events::emit(
-        ctx.events,
-        SystemEvent::AgentAskUser {
-            agent_id: ctx.agent_id.to_string(),
-            agent_title: agent_title.to_string(),
-            callback_id: cb.id.clone(),
-            question,
-            options: vec![],
-            sub_questions: Vec::new(),
-            target_user: None,
-            purpose: Some(db::CredentialPurpose::Watcher.as_str().to_string()),
-        },
-    );
-    Ok(cb.id)
+    .map_err(|e| e.to_string())
 }
 
 fn parse_collect_array(value: Option<&Value>) -> Result<Vec<CollectEntry>, String> {

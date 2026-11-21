@@ -15,8 +15,8 @@ on:
         required: true
 
 concurrency:
-  group: ui-runtime-browser-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ui-runtime-browser-${{ github.run_id }}
+  cancel-in-progress: false
 
 permissions:
   contents: read

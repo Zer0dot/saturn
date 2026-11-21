@@ -7,6 +7,57 @@ use crate::db::{self, DetachOutcome};
 use crate::events::{self, IntegrationActor, SystemEvent};
 use serde_json::{json, Map, Value};
 use std::future::Future;
+use tokio::sync::broadcast;
+
+pub(super) async fn request_integration_credential(
+    pool: &sqlx::SqlitePool,
+    events: &broadcast::Sender<SystemEvent>,
+    agent_id: &str,
+    agent_title: &str,
+    integration_id: &str,
+    purpose: db::CredentialPurpose,
+    question: String,
+) -> Result<String, sqlx::Error> {
+    let purpose = purpose.as_str();
+    let callback = db::create_callback(
+        pool,
+        &db::MessageSender::Agent(agent_id.to_string()),
+        None,
+        3600,
+        None,
+        Some(&question),
+        None,
+        None,
+        Some(purpose),
+        Some(integration_id),
+    )
+    .await?;
+    let callback_id = callback.id;
+
+    // The UI needs the callback row before it receives the credential prompt.
+    events::emit(
+        events,
+        SystemEvent::CallbackCreated {
+            id: callback_id.clone(),
+            from: agent_id.to_string(),
+            to: "user".into(),
+        },
+    );
+    events::emit(
+        events,
+        SystemEvent::AgentAskUser {
+            agent_id: agent_id.to_string(),
+            agent_title: agent_title.to_string(),
+            callback_id: callback_id.clone(),
+            question,
+            options: Vec::new(),
+            sub_questions: Vec::new(),
+            target_user: None,
+            purpose: Some(purpose.to_string()),
+        },
+    );
+    Ok(callback_id)
+}
 
 /// Parses `integration_id`, erroring via `ToolResult` if missing/empty.
 pub fn parse_integration_id_arg(args: &Value) -> Result<&str, ToolResult> {
@@ -348,4 +399,106 @@ fn delete_payload(
     obj.insert("note".into(), json!(note));
     obj.extend(extra);
     Value::Object(obj)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::sqlite::SqlitePoolOptions;
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    async fn callback_pool() -> sqlx::SqlitePool {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        db::run_migrations(&pool).await.unwrap();
+        pool
+    }
+
+    #[tokio::test]
+    async fn credential_callback_row_and_ordered_events_share_identity() {
+        let pool = callback_pool().await;
+        let (events, mut received) = broadcast::channel(4);
+        let question = "Provide the credential";
+        for purpose in [
+            db::CredentialPurpose::Integration,
+            db::CredentialPurpose::Mcp,
+            db::CredentialPurpose::Watcher,
+        ] {
+            let callback_id = request_integration_credential(
+                &pool,
+                &events,
+                "agent-1",
+                "Agent One",
+                "integration-1",
+                purpose,
+                question.into(),
+            )
+            .await
+            .unwrap();
+            let SystemEvent::CallbackCreated { id, from, to } = received.try_recv().unwrap() else {
+                panic!("expected callback-created event first");
+            };
+            assert_eq!(id, callback_id);
+            assert_eq!(from, "agent-1");
+            assert_eq!(to, "user");
+            let row = db::get_callback(&pool, &id).await.unwrap().unwrap();
+            assert_eq!(row.kind, db::CallbackKind::Credential);
+            assert_eq!(row.asker.id(), Some("agent-1"));
+            assert_eq!(row.status, db::CallbackStatus::Pending);
+            assert_eq!(row.expected_wait_secs, 3600);
+            assert_eq!(row.purpose.as_deref(), Some(purpose.as_str()));
+            assert_eq!(row.purpose_ref.as_deref(), Some("integration-1"));
+            assert!(row.to_agent.is_none() && row.target_user_id.is_none());
+            assert!(row.options.is_none() && row.sub_questions.is_none());
+            let SystemEvent::AgentAskUser {
+                callback_id: prompted_id,
+                agent_id,
+                agent_title,
+                question: prompted_question,
+                purpose: prompted_purpose,
+                options,
+                sub_questions,
+                target_user,
+            } = received.try_recv().unwrap()
+            else {
+                panic!("expected credential prompt second");
+            };
+            assert_eq!(prompted_id, id);
+            assert_eq!(agent_id, from);
+            assert_eq!(agent_title, "Agent One");
+            assert_eq!(prompted_question, question);
+            assert_eq!(row.question.as_deref(), Some(prompted_question.as_str()));
+            assert_eq!(prompted_purpose, row.purpose);
+            assert!(options.is_empty() && sub_questions.is_empty() && target_user.is_none());
+            assert!(matches!(received.try_recv(), Err(TryRecvError::Empty)));
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_credential_callback_insert_emits_neither_event() {
+        let pool = callback_pool().await;
+        sqlx::query(
+            "CREATE TRIGGER reject_credential_prompt BEFORE INSERT ON callbacks \
+             BEGIN SELECT RAISE(ABORT, 'prompt insert rejected'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (events, mut received) = broadcast::channel(4);
+        let result = request_integration_credential(
+            &pool,
+            &events,
+            "agent-1",
+            "Agent One",
+            "integration-1",
+            db::CredentialPurpose::Mcp,
+            "Provide the credential".into(),
+        )
+        .await;
+        assert!(matches!(result, Err(sqlx::Error::Database(_))));
+        assert!(matches!(received.try_recv(), Err(TryRecvError::Empty)));
+    }
 }

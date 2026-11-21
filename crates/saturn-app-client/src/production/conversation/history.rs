@@ -772,16 +772,64 @@ fn display(
         stream_snapshot.live,
     );
     drop(stream_snapshot);
+    let queue_session_current = view
+        .session
+        .as_ref()
+        .is_some_and(|session| history.actions.session_current(session));
+    let queue = project_inbox(&view, me, queue_session_current, &mut entries, |id| {
+        history
+            .actions
+            .graph
+            .read()
+            .nodes
+            .get(id)
+            .map(|node| node.title.clone())
+    });
+    ConversationDisplay {
+        older_cursor: view.older_cursor(),
+        working: false,
+        id: format!("production-history-{}", view.id),
+        agent_name: name,
+        viewer_id: me.to_owned(),
+        entries,
+        recorded_dates: history.canonical.read().dates.clone(),
+        queue,
+        history: if let Some(error) = &view.error {
+            HistoryState::Failed(error.clone())
+        } else if view.loading || !view.loaded {
+            HistoryState::Loading
+        } else {
+            HistoryState::Ready {
+                has_older: !view.snapshot.all_loaded,
+                loading_older: view.older,
+            }
+        },
+        reconnecting: !history.live.read().connected,
+        scroll: if view.following.get(&view.id).copied().unwrap_or(true) {
+            ScrollState::Following
+        } else {
+            ScrollState::Reading {
+                unseen: view.unseen,
+            }
+        },
+    }
+}
+
+// Resolve names only for visible priority agent messages, so unrelated graph
+// changes do not become reactive dependencies of the conversation display.
+fn project_inbox(
+    view: &View,
+    me: &str,
+    queue_session_current: bool,
+    entries: &mut Vec<TranscriptEntry>,
+    mut sender_name: impl FnMut(&str) -> Option<String>,
+) -> Vec<QueuedMessage> {
     let history_ids: HashSet<_> = view
         .snapshot
         .entries
         .iter()
         .filter_map(|row| row.message_id.as_deref())
         .collect();
-    let queue_session_current = view
-        .session
-        .as_ref()
-        .is_some_and(|session| history.actions.session_current(session));
     let mut queue = Vec::new();
     for message in &view.inbox {
         use super::reconciliation::{placement, Placement};
@@ -847,49 +895,14 @@ fn display(
                 .as_ref()
                 .filter(|sender| sender.kind == "agent")
                 .and_then(|sender| sender.id.as_deref())
-                .and_then(|id| {
-                    history
-                        .actions
-                        .graph
-                        .read()
-                        .nodes
-                        .get(id)
-                        .map(|node| node.title.clone())
-                });
+                .and_then(&mut sender_name);
             append_transcript_entry(
-                &mut entries,
+                entries,
                 super::projection::pending_transcript_entry(message, human, sender_name.as_deref()),
             );
         }
     }
-    ConversationDisplay {
-        older_cursor: view.older_cursor(),
-        working: false,
-        id: format!("production-history-{}", view.id),
-        agent_name: name,
-        viewer_id: me.to_owned(),
-        entries,
-        recorded_dates: history.canonical.read().dates.clone(),
-        queue,
-        history: if let Some(error) = &view.error {
-            HistoryState::Failed(error.clone())
-        } else if view.loading || !view.loaded {
-            HistoryState::Loading
-        } else {
-            HistoryState::Ready {
-                has_older: !view.snapshot.all_loaded,
-                loading_older: view.older,
-            }
-        },
-        reconnecting: !history.live.read().connected,
-        scroll: if view.following.get(&view.id).copied().unwrap_or(true) {
-            ScrollState::Following
-        } else {
-            ScrollState::Reading {
-                unseen: view.unseen,
-            }
-        },
-    }
+    queue
 }
 
 #[cfg(test)]
@@ -1676,6 +1689,245 @@ mod queue_delete_tests {
 }
 
 #[cfg(test)]
+mod inbox_projection_tests {
+    use super::*;
+    use crate::models::HistoryEntry;
+    use serde_json::json;
+
+    fn message(id: &str, sender: serde_json::Value, urgency: &str) -> InboxMessage {
+        serde_json::from_value(json!({
+            "id": id, "sender": sender, "msg_type": "standard",
+            "urgency": urgency, "payload": "equal prose", "processed": false,
+            "created_at": 2, "attachments": ["/uploads/report.txt", "/uploads/image.png"],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn normal_inbox_projects_only_the_current_viewers_queue_with_read_only_attachments() {
+        let view = View {
+            inbox: vec![
+                message("own", json!({"kind":"user", "id":"u"}), "normal"),
+                message("other", json!({"kind":"user", "id":"other"}), "normal"),
+                message("agent", json!({"kind":"agent", "id":"u"}), "normal"),
+                message("system", json!({"kind":"system"}), "normal"),
+                message("unknown", serde_json::Value::Null, "normal"),
+                message("no-id", json!({"kind":"user"}), "normal"),
+            ],
+            ..Default::default()
+        };
+        for (viewer, current, expected) in [
+            ("u", true, vec!["own"]),
+            ("other", true, vec!["other"]),
+            ("u", false, vec![]),
+            ("", true, vec![]),
+        ] {
+            let mut entries = Vec::new();
+            let queue = project_inbox(&view, viewer, current, &mut entries, |_| {
+                panic!("normal messages must not read agent names")
+            });
+            assert!(entries.is_empty());
+            assert_eq!(
+                queue
+                    .iter()
+                    .map(|row| row.message.id.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            if let Some(row) = queue.first() {
+                assert_eq!(row.message.sender_id, viewer);
+                assert_eq!(row.message.sender_name, "You");
+                assert_eq!(row.message.text, "equal prose");
+                assert!(row.message.edit.is_none());
+                assert!(!row.message.can_edit && !row.can_delete && !row.can_send_now);
+                assert!(matches!(row.state, QueueState::Queued));
+                let attachments = &row.message.attachments;
+                assert_eq!(attachments.len(), 2);
+                assert_eq!(attachments[0].id, "file:/uploads/report.txt");
+                assert_eq!(attachments[0].name, "report.txt");
+                assert!(attachments[0].image_src.is_none());
+                assert_eq!(attachments[1].detail, "image/png");
+                assert_eq!(
+                    attachments[1].image_src.as_deref(),
+                    Some("/api/v1/files/image.png")
+                );
+                assert!(attachments
+                    .iter()
+                    .all(|file| matches!(file.state, AttachmentState::Ready)));
+            }
+        }
+    }
+
+    #[test]
+    fn priority_humans_keep_typed_ownership_and_legacy_sender_fallback_without_name_reads() {
+        let mut legacy = message("legacy", serde_json::Value::Null, "priority");
+        legacy.from_agent = Some("legacy-peer".into());
+        let view = View {
+            inbox: vec![
+                message("own", json!({"kind":"user", "id":"u"}), "priority"),
+                message("other", json!({"kind":"user", "id":"other"}), "priority"),
+                legacy,
+            ],
+            ..Default::default()
+        };
+        let mut entries = Vec::new();
+        let queue = project_inbox(&view, "u", false, &mut entries, |_| {
+            panic!("human and untyped messages must not read agent names")
+        });
+        assert!(queue.is_empty());
+        let humans = entries
+            .iter()
+            .map(|entry| match entry {
+                TranscriptEntry::Human(message) => message,
+                _ => panic!("expected human fallback"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            humans
+                .iter()
+                .map(|message| message.id.as_str())
+                .collect::<Vec<_>>(),
+            ["own", "other", "legacy"]
+        );
+        assert_eq!(humans[0].sender_id, "u");
+        assert_eq!(humans[0].sender_name, "You");
+        assert_eq!(humans[1].sender_id, "inbox-sender-other");
+        assert_eq!(humans[1].sender_name, "Message");
+        assert_eq!(humans[2].sender_id, "inbox-sender-legacy-peer");
+        assert!(humans.iter().all(|message| !message.can_edit
+            && message.edit.is_none()
+            && message.attachments.len() == 2));
+    }
+
+    #[test]
+    fn canonical_legacy_and_processed_rows_hide_inbox_deliveries_before_sender_lookup() {
+        let mut claimed = message(
+            "processed",
+            json!({"kind":"agent", "id":"peer"}),
+            "priority",
+        );
+        claimed.processed = true;
+        let old_history: HistoryEntry = serde_json::from_value(json!({
+            "role":"User", "from":"user:u:Person", "content":"equal prose", "created_at":1.0,
+        }))
+        .unwrap();
+        let delivered: HistoryEntry = serde_json::from_value(json!({
+            "role":"User", "from":"peer:Peer", "content":"equal prose", "created_at":1.0,
+            "message_id":"canonical",
+        }))
+        .unwrap();
+        let mut view = View {
+            snapshot: HistorySnapshot {
+                entries: vec![old_history, delivered],
+                ..Default::default()
+            },
+            inbox: vec![
+                claimed,
+                message(
+                    "canonical",
+                    json!({"kind":"agent", "id":"peer"}),
+                    "priority",
+                ),
+                message("legacy-human", json!({"kind":"user", "id":"u"}), "priority"),
+                message("queue-human", json!({"kind":"user", "id":"u"}), "normal"),
+            ],
+            ..Default::default()
+        };
+        let mut entries = Vec::new();
+        let queue = project_inbox(&view, "u", true, &mut entries, |_| {
+            panic!("hidden message lookup")
+        });
+        assert!(entries.is_empty() && queue.is_empty());
+        view.snapshot.entries.push(
+            serde_json::from_value(json!({
+                "role":"User", "from":"user:u:Person", "content":"equal prose", "created_at":2.0,
+                "message_id":"another-delivery",
+            }))
+            .unwrap(),
+        );
+        let queue = project_inbox(&view, "u", true, &mut entries, |_| {
+            panic!("human message lookup")
+        });
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].message.id, "queue-human");
+        assert!(
+            matches!(entries.as_slice(), [TranscriptEntry::Human(message)] if message.id == "legacy-human")
+        );
+    }
+
+    #[test]
+    fn only_priority_agents_resolve_names_and_adjacent_deliveries_retain_activity_identity() {
+        let mut system = message("system", json!({"kind":"system"}), "priority");
+        system.payload = "[trigger:watcher:test]\nupdate".into();
+        let view = View {
+            inbox: vec![
+                system,
+                message("named", json!({"kind":"agent", "id":"peer"}), "priority"),
+                message(
+                    "same-id-peer",
+                    json!({"kind":"agent", "id":"u"}),
+                    "priority",
+                ),
+                message(
+                    "missing-name",
+                    json!({"kind":"agent", "id":"gone"}),
+                    "priority",
+                ),
+                message("missing-id", json!({"kind":"agent"}), "priority"),
+                message(
+                    "queued-agent",
+                    json!({"kind":"agent", "id":"queued"}),
+                    "normal",
+                ),
+            ],
+            ..Default::default()
+        };
+        let mut looked_up = Vec::new();
+        let mut entries = Vec::new();
+        let queue = project_inbox(&view, "u", true, &mut entries, |id| {
+            looked_up.push(id.to_owned());
+            match id {
+                "peer" => Some("Peer".into()),
+                "u" => Some("Same-ID peer".into()),
+                _ => None,
+            }
+        });
+        assert_eq!(looked_up, ["peer", "u", "gone"]);
+        assert!(queue.is_empty());
+        let [TranscriptEntry::Activity(block)] = entries.as_slice() else {
+            panic!("adjacent activity block")
+        };
+        assert_eq!(block.id, "activity-system");
+        assert_eq!(
+            block
+                .events
+                .iter()
+                .map(|event| event.id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "system",
+                "named",
+                "same-id-peer",
+                "missing-name",
+                "missing-id"
+            ]
+        );
+        let origins = block
+            .events
+            .iter()
+            .map(|event| match &event.detail {
+                ActivityDetail::System { origin, .. } => origin.as_str(),
+                _ => panic!("expected pending activity"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            origins,
+            ["Watcher", "peer:Peer", "u:Same-ID peer", "gone", "Agent"]
+        );
+    }
+}
+
+#[cfg(test)]
 mod pending_system_handoff_tests {
     use super::*;
     use crate::models::HistoryEntry;
@@ -1690,46 +1942,17 @@ mod pending_system_handoff_tests {
         .unwrap()
     }
 
-    // The same canonical projection, inbox placement and activity append functions
-    // used by display(). No role/origin rewrite or text-based dedup is modeled.
     fn project(rows: &[HistoryEntry], inbox: &[InboxMessage]) -> Vec<TranscriptEntry> {
         let mut output = entries_with_stream(rows, vec![], "a", "Agent", "u", None);
-        let ids = rows
-            .iter()
-            .filter_map(|row| row.message_id.as_deref())
-            .collect();
-        for message in inbox {
-            if super::super::reconciliation::placement(
-                &ids,
-                false,
-                &message.id,
-                if message.urgency.is_priority() {
-                    "priority"
-                } else {
-                    "normal"
-                },
-                message.processed,
-            ) == super::super::reconciliation::Placement::Transcript
-            {
-                let human = HumanMessage {
-                    id: message.id.clone(),
-                    sender_id: "fallback".into(),
-                    sender_name: "Message".into(),
-                    text: message.payload.clone(),
-                    attachments: vec![],
-                    edit: None,
-                    can_edit: false,
-                };
-                append_transcript_entry(
-                    &mut output,
-                    super::super::projection::pending_transcript_entry(
-                        message,
-                        human,
-                        Some("Peer"),
-                    ),
-                );
-            }
-        }
+        let view = View {
+            snapshot: HistorySnapshot {
+                entries: rows.to_vec(),
+                ..Default::default()
+            },
+            inbox: inbox.to_vec(),
+            ..Default::default()
+        };
+        project_inbox(&view, "u", true, &mut output, |_| Some("Peer".into()));
         output
     }
 

@@ -1400,7 +1400,9 @@ async fn every_provider_failure_has_four_attempts_and_preserves_the_request() {
         Arc,
     };
     use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
-    for failure in ["400", "401", "503", "parse", "eof", "refusal", "mixed"] {
+    for failure in [
+        "resolve", "400", "401", "503", "parse", "eof", "refusal", "mixed",
+    ] {
         let server = MockServer::start().await;
         let attempts = Arc::new(AtomicUsize::new(0));
         let count = attempts.clone();
@@ -1442,6 +1444,19 @@ async fn every_provider_failure_has_four_attempts_and_preserves_the_request() {
                 .await;
         set_executing(&state.pool, &agent.id).await;
         let mut ctx = switching_executor(&state, model, format!("{}/", server.uri()));
+        if failure == "resolve" {
+            let attempts = attempts.clone();
+            let resolver = genai::resolver::ServiceTargetResolver::from_resolver_fn(
+                move |_: genai::ServiceTarget| {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    Err(genai::resolver::Error::Custom("fixture unavailable".into()))
+                },
+            );
+            ctx.client = genai::Client::builder()
+                .with_service_target_resolver(resolver)
+                .build()
+                .unwrap();
+        }
         ctx.skills_config.enabled = false;
         ctx.context_config.compact_threshold = 100_000;
         for provider in [
@@ -1455,10 +1470,19 @@ async fn every_provider_failure_has_four_attempts_and_preserves_the_request() {
         }
         let (_sender, receiver) = watch::channel(None);
         let result = ctx.execute(agent.clone(), receiver).await;
-        assert!(result.is_err(), "{failure}: {result:?}");
+        let error = result.expect_err(failure);
+        match failure {
+            "refusal" => assert!(matches!(error, ExecutorError::Refusal { .. }), "{error:?}"),
+            "eof" | "mixed" => assert!(
+                matches!(error, ExecutorError::StreamTruncated { attempts: 4 }),
+                "{error:?}"
+            ),
+            _ => assert!(matches!(error, ExecutorError::Llm(_)), "{error:?}"),
+        }
         assert_eq!(attempts.load(Ordering::SeqCst), 4, "{failure}");
         let requests = server.received_requests().await.unwrap();
-        for request in &requests[1..] {
+        assert_eq!(requests.len(), if failure == "resolve" { 0 } else { 4 });
+        for request in requests.iter().skip(1) {
             assert_eq!(
                 request.body, requests[0].body,
                 "{failure}: retry changed prompt/model"
@@ -1832,5 +1856,220 @@ async fn exhausted_accepted_batch_database_read_halts_instead_of_resetting_the_b
     assert!(
         server.received_requests().await.unwrap().is_empty(),
         "failed setup must not dispatch the provider"
+    );
+}
+
+#[tokio::test]
+async fn interrupted_retry_persists_only_the_current_attempts_partial_reply() {
+    use axum::body::{Body, Bytes};
+    use std::sync::{Arc, Mutex};
+
+    let failed_text = "discarded text ".repeat(8);
+    let failed_reasoning = "discarded reasoning ".repeat(8);
+    let current_text = "current text ".repeat(8);
+    let current_reasoning = "current reasoning ".repeat(8);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let provider = axum::Router::new().fallback({
+        let requests = requests.clone();
+        let texts = [failed_text.clone(), current_text.clone()];
+        let reasoning = [failed_reasoning.clone(), current_reasoning.clone()];
+        move |request: axum::extract::Request| {
+            let requests = requests.clone();
+            let texts = texts.clone();
+            let reasoning = reasoning.clone();
+            async move {
+                let body = axum::body::to_bytes(request.into_body(), 2_000_000)
+                    .await
+                    .unwrap();
+                let attempt = {
+                    let mut requests = requests.lock().unwrap();
+                    let attempt = requests.len();
+                    requests.push(body);
+                    attempt
+                };
+                assert!(attempt < 2, "the interrupt must prevent another attempt");
+                let frame = |delta: serde_json::Value| {
+                    format!(
+                        "data: {}\n\n",
+                        serde_json::json!({
+                            "id":"partial", "object":"chat.completion.chunk", "model":"gpt-4o",
+                            "choices":[{"index":0,"delta":delta,"finish_reason":null}],
+                        })
+                    )
+                };
+                let frames = [
+                    frame(serde_json::json!({"role":"assistant"})),
+                    frame(serde_json::json!({"content":texts[attempt]})),
+                    frame(serde_json::json!({"reasoning_content":reasoning[attempt]})),
+                ]
+                .concat();
+                let body = if attempt == 0 {
+                    Body::from(format!("{frames}data: {{invalid-json\n\n"))
+                } else {
+                    let chunks = futures::stream::once(async {
+                        Ok::<_, std::convert::Infallible>(Bytes::from(frames))
+                    });
+                    Body::from_stream(chunks.chain(futures::stream::pending()))
+                };
+                axum::response::Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(body)
+                    .unwrap()
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1/", listener.local_addr().unwrap());
+    let provider_task = tokio::spawn(async move { axum::serve(listener, provider).await.unwrap() });
+
+    let (_app, state) =
+        crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
+    let agent = crate::common::create_test_agent(&state.pool, "partial-retry", None).await;
+    let message = crate::common::create_test_message(&state.pool, &agent.id, "answer once").await;
+    set_executing(&state.pool, &agent.id).await;
+    let mut ctx = switching_executor(&state, "gpt-4o", endpoint);
+    ctx.skills_config.enabled = false;
+    ctx.context_config.compact_threshold = 100_000;
+    ctx.provider_keys.write().unwrap().set(
+        saturn::provider_keys::ProviderName::OpenAI,
+        "fixture-key".into(),
+    );
+    let mut events = state.events.subscribe();
+    let (interrupt_tx, interrupt_rx) = watch::channel(None);
+    let running_agent = agent.clone();
+    let execution = tokio::spawn(async move { ctx.execute(running_agent, interrupt_rx).await });
+    #[derive(Debug, PartialEq)]
+    enum ProviderEvent {
+        Text(String),
+        Reasoning(String),
+        Status(String),
+        End,
+        RetryNotice(String),
+    }
+    let mut timeline = Vec::new();
+    let mut observe = |event: SystemEvent| {
+        let current_reasoning_arrived = matches!(
+            &event,
+            SystemEvent::AgentReasoningChunk { agent_id, content }
+                if agent_id == &agent.id && content == &current_reasoning
+        );
+        let observed = match event {
+            SystemEvent::AgentStreamChunk { agent_id, content } if agent_id == agent.id => {
+                Some(ProviderEvent::Text(content))
+            }
+            SystemEvent::AgentReasoningChunk { agent_id, content } if agent_id == agent.id => {
+                Some(ProviderEvent::Reasoning(content))
+            }
+            // Only provider lifecycle states, not unrelated executor cleanup.
+            SystemEvent::AgentStatusChanged { id, status }
+                if id == agent.id && matches!(status.as_str(), "reconnecting" | "executing") =>
+            {
+                Some(ProviderEvent::Status(status))
+            }
+            SystemEvent::AgentStreamEnd { agent_id } if agent_id == agent.id => {
+                Some(ProviderEvent::End)
+            }
+            SystemEvent::AgentProviderError {
+                id,
+                detail,
+                retrying,
+            } if id == agent.id => {
+                assert!(retrying, "unexpected terminal provider error: {detail}");
+                Some(ProviderEvent::RetryNotice(detail))
+            }
+            _ => None,
+        };
+        if let Some(observed) = observed {
+            timeline.push(observed);
+        }
+        current_reasoning_arrived
+    };
+    tokio::time::timeout(crate::common::WAIT_DEADLINE, async {
+        loop {
+            let event = match events.recv().await {
+                Ok(event) => event,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(count)) => {
+                    panic!("provider event receiver lagged by {count} events");
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    panic!("provider event channel closed before interrupt");
+                }
+            };
+            if observe(event) {
+                interrupt_tx
+                    .send(Some(InterruptCause::PriorityMessage))
+                    .unwrap();
+                break;
+            }
+        }
+        execution.await.unwrap().unwrap();
+    })
+    .await
+    .expect("the retry must stream real progress and respond to the priority interrupt");
+    loop {
+        match events.try_recv() {
+            Ok(event) => {
+                observe(event);
+            }
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(count)) => {
+                panic!("provider event receiver lagged by {count} events after interrupt");
+            }
+            Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {
+                panic!("provider event channel closed after interrupt");
+            }
+        }
+    }
+    provider_task.abort();
+    assert_eq!(
+        timeline,
+        [
+            ProviderEvent::Text(failed_text.clone()),
+            ProviderEvent::Reasoning(failed_reasoning.clone()),
+            ProviderEvent::End,
+            ProviderEvent::RetryNotice("LLM error: Invalid provider response".into()),
+            ProviderEvent::Status("reconnecting".into()),
+            ProviderEvent::Status("executing".into()),
+            ProviderEvent::Text(current_text.clone()),
+            ProviderEvent::Reasoning(current_reasoning.clone()),
+            ProviderEvent::End,
+        ]
+    );
+    {
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0], requests[1],
+            "retry must preserve the provider request"
+        );
+    }
+    let history = db::get_history_messages(&state.pool, &agent.id)
+        .await
+        .unwrap();
+    let replies: Vec<_> = history
+        .iter()
+        .filter(|row| row.role == genai::chat::ChatRole::Assistant)
+        .collect();
+    assert_eq!(replies.len(), 1);
+    let mut persisted_text = String::new();
+    let mut persisted_reasoning = String::new();
+    for part in replies[0].content.parts() {
+        match part {
+            genai::chat::ContentPart::Text(text) => persisted_text.push_str(text),
+            genai::chat::ContentPart::ReasoningContent(text) => persisted_reasoning.push_str(text),
+            other => panic!("unexpected partial reply part: {other:?}"),
+        }
+    }
+    assert_eq!(persisted_text, current_text);
+    assert_eq!(persisted_reasoning, current_reasoning);
+    let stored = serde_json::to_string(&history).unwrap();
+    assert!(!stored.contains(&failed_text));
+    assert!(!stored.contains(&failed_reasoning));
+    assert!(
+        db::get_message(&state.pool, &message.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .processed
     );
 }

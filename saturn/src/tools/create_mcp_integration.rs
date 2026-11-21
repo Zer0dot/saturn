@@ -5,7 +5,7 @@
 //! `supervisor.register`s (→ `connected`, tools `mcp_{name}_{tool}`, or
 //! `error`). Zero-credential servers register immediately.
 
-use super::{ToolContext, ToolResult};
+use super::{integration_auth::request_integration_credential, ToolContext, ToolResult};
 use crate::api::integrations::{CredentialStatus, McpServerKind, McpStatus};
 use crate::db;
 use crate::events::{self, IntegrationActor, SystemEvent};
@@ -426,21 +426,18 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
              environment variable `{}`: {}",
             agent_title, name, env_name, user_prompt
         );
-        let cb = match db::create_callback(
+        let callback_id = match request_integration_credential(
             ctx.pool,
-            &db::MessageSender::Agent(ctx.agent_id.to_string()),
-            None, // user-facing
-            3600, // 1h before first ping
-            None, // any user can answer
-            Some(&question),
-            None, // free-form
-            None,
-            Some(db::CredentialPurpose::Mcp.as_str()),
-            Some(&integration.id),
+            ctx.events,
+            ctx.agent_id,
+            &agent_title,
+            &integration.id,
+            db::CredentialPurpose::Mcp,
+            question,
         )
         .await
         {
-            Ok(cb) => cb,
+            Ok(id) => id,
             Err(e) => {
                 return ToolResult::Error(format!(
                     "Failed to create callback for credential '{}': {}",
@@ -448,29 +445,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                 ))
             }
         };
-        events::emit(
-            ctx.events,
-            SystemEvent::CallbackCreated {
-                id: cb.id.clone(),
-                from: ctx.agent_id.to_string(),
-                to: "user".to_string(),
-            },
-        );
-        events::emit(
-            ctx.events,
-            SystemEvent::AgentAskUser {
-                agent_id: ctx.agent_id.to_string(),
-                agent_title: agent_title.clone(),
-                callback_id: cb.id.clone(),
-                question: question.clone(),
-                options: vec![],
-                sub_questions: Vec::new(),
-                target_user: None,
-                purpose: Some(db::CredentialPurpose::Mcp.as_str().to_string()),
-            },
-        );
         pending.push(json!({
-            "callback_id": cb.id,
+            "callback_id": callback_id,
             "env_var": env_name,
         }));
     }

@@ -4,7 +4,10 @@
 //! the credential via `ask_user` (persisted in `handle_callback_response` on
 //! answer). Row is written immediately; the tool becomes callable next turn.
 
-use super::{http_integration::private_artifact as artifact, ToolContext, ToolResult};
+use super::{
+    http_integration::private_artifact as artifact,
+    integration_auth::request_integration_credential, ToolContext, ToolResult,
+};
 use crate::api::integrations::{http_credential_status, CredentialStatus, HttpAuthKind};
 use crate::db;
 use crate::events::{self, IntegrationActor, SystemEvent};
@@ -246,57 +249,32 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         agent_title, name, auth_kind
     );
 
-    let callback = match db::create_callback(
+    let callback_id = match request_integration_credential(
         ctx.pool,
-        &db::MessageSender::Agent(ctx.agent_id.to_string()),
-        None, // user-facing
-        3600, // 1h before first ping
-        None, // any user can answer
-        Some(&question),
-        None, // free-form input (no options)
-        None,
-        Some(db::CredentialPurpose::Integration.as_str()),
-        Some(&integration.id),
+        ctx.events,
+        ctx.agent_id,
+        &agent_title,
+        &integration.id,
+        db::CredentialPurpose::Integration,
+        question,
     )
     .await
     {
-        Ok(cb) => cb,
+        Ok(id) => id,
         Err(e) => return ToolResult::Error(format!("Failed to create credential prompt: {}", e)),
     };
-
-    events::emit(
-        ctx.events,
-        SystemEvent::CallbackCreated {
-            id: callback.id.clone(),
-            from: ctx.agent_id.to_string(),
-            to: "user".to_string(),
-        },
-    );
-    events::emit(
-        ctx.events,
-        SystemEvent::AgentAskUser {
-            agent_id: ctx.agent_id.to_string(),
-            agent_title,
-            callback_id: callback.id.clone(),
-            question: question.clone(),
-            options: vec![],
-            sub_questions: Vec::new(),
-            target_user: None,
-            purpose: Some(db::CredentialPurpose::Integration.as_str().to_string()),
-        },
-    );
 
     info!(
         agent_id = %ctx.agent_id,
         integration_id = %integration.id,
-        callback_id = %callback.id,
+        callback_id = %callback_id,
         "create_http_integration: registered, awaiting user credential"
     );
 
     ToolResult::Success(json!({
         "status": "pending_credential",
         "integration_id": integration.id,
-        "callback_id": callback.id,
+        "callback_id": callback_id,
         "note": format!(
             "User has been asked for the {} credential. End your turn; the integration's tool '{}' will be available once the user answers (you'll be woken with the callback response).",
             auth_kind, tool_name
