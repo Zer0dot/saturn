@@ -40,6 +40,10 @@ pub struct AgentNode {
     pub prompt_addendum: Option<String>,
     /// Per-agent model override; `None` = use default tier model.
     pub model: Option<String>,
+    /// Explicit symbolic tier, independent of concrete/operator model pins.
+    pub model_tier: Option<String>,
+    /// Legacy picker intent; unrelated saves must never echo a stale binding.
+    pub model_binding_edited: bool,
     /// Per-agent reasoning effort override; `None` = inherit global default.
     pub reasoning_effort: Option<String>,
     /// Skill-scout fork model (tier keyword or model id); `None` = canvas default.
@@ -86,6 +90,8 @@ impl AgentNode {
             ephemeral_parent_id,
             prompt_addendum: None,
             model: None,
+            model_tier: None,
+            model_binding_edited: false,
             reasoning_effort: None,
             skill_scout_model: None,
             skill_scout_reasoning_effort: None,

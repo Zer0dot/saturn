@@ -31,7 +31,7 @@ pub async fn create_pool(config: &DatabaseConfig) -> Result<SqlitePool, sqlx::Er
 /// Highest migration id this binary applies; canvas-import rejects DBs with
 /// a higher `schema_migrations` max (migrations are forward-only). Keep in
 /// sync with the SQL list and the final data migration in [`run_migrations`].
-pub const LATEST_MIGRATION_ID: i64 = 32;
+pub const LATEST_MIGRATION_ID: i64 = 33;
 
 pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     run_migrations_through(pool, LATEST_MIGRATION_ID).await
@@ -40,6 +40,8 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
 /// Id of the code-only data migration ([`watcher_priority_upgrade`]); runs in
 /// id order between the SQL migrations around it.
 const WATCHER_PRIORITY_MIGRATION_ID: i64 = 30;
+/// Migration 033 records its own marker atomically with its DDL.
+const MODEL_TIER_MIGRATION_ID: i64 = 33;
 
 /// Applies every pending migration with id <= `through`, in id order.
 pub(crate) async fn run_migrations_through(
@@ -123,6 +125,10 @@ pub(crate) async fn run_migrations_through(
         (WATCHER_PRIORITY_MIGRATION_ID, ""),
         (31, include_str!("../../migrations/031_user_store_prep.sql")),
         (32, include_str!("../../migrations/032_callback_skill.sql")),
+        (
+            33,
+            include_str!("../../migrations/033_agent_model_tier.sql"),
+        ),
     ];
 
     for (id, schema) in migrations {
@@ -143,6 +149,9 @@ pub(crate) async fn run_migrations_through(
             continue;
         }
         sqlx::raw_sql(schema).execute(pool).await?;
+        if *id == MODEL_TIER_MIGRATION_ID {
+            continue;
+        }
         let now = chrono::Utc::now().timestamp();
         sqlx::query("INSERT INTO schema_migrations (id, applied_at) VALUES (?, ?)")
             .bind(id)

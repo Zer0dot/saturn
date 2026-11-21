@@ -154,13 +154,14 @@ pub async fn spawn_ask_fork(
     // Fork inherits target's identity verbatim (title/role/workstream/
     // system_prompt/model) so build_system_prompt stays cache-stable; parent_id
     // mirrors target's (not asker's); fork/target link is ephemeral_parent_id.
-    let fork = db::create_ephemeral_agent(
+    let fork = db::create_ephemeral_agent_with_model_tier(
         pool,
         &target.title,
         target.role.as_deref(),
         target.parent_id.as_deref(),
         target.system_prompt.as_deref(),
         target.model.as_deref(),
+        target.model_tier.as_deref(),
         target.reasoning_effort.as_deref(),
         target.workstream.as_deref(),
         &target.id,

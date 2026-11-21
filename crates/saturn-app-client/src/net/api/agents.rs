@@ -62,6 +62,39 @@ pub async fn update_agent(
     .await
 }
 
+/// Production Loadout's explicit tier binding, separate from legacy model pins.
+#[cfg(feature = "ui-production")]
+#[allow(clippy::too_many_arguments)]
+pub async fn update_agent_with_tier(
+    id: &str,
+    title: Option<&str>,
+    system_prompt: Option<&str>,
+    model: Option<Option<&str>>,
+    model_tier: Option<Option<&str>>,
+    reasoning_effort: Option<Option<&str>>,
+    skill_scout_model: Option<Option<&str>>,
+    skill_scout_reasoning_effort: Option<Option<&str>>,
+) -> Result<AgentResponse, String> {
+    let mut body = update_agent_body(
+        title,
+        system_prompt,
+        model,
+        reasoning_effort,
+        skill_scout_model,
+        skill_scout_reasoning_effort,
+    );
+    if let Some(tier) = model_tier {
+        body["model_tier"] = serde_json::json!(tier);
+    }
+    api_call(
+        put(&format!("{BASE_URL}/agents/{id}")),
+        Some(&body),
+        "update_agent",
+        true,
+    )
+    .await
+}
+
 /// PUT body builder: an un-hydrated save must omit the model fields entirely,
 /// or the server reads null as "clear the override".
 fn update_agent_body(
@@ -224,6 +257,8 @@ pub struct AgentResponse {
     pub system_prompt: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub model_tier: Option<String>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
     #[serde(default)]

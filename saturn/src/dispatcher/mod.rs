@@ -81,6 +81,22 @@ pub fn resolve_agent_model(stored: Option<&str>, config: &Config, tier_default: 
     }
 }
 
+/// Resolve an agent's persisted binding against the live tier snapshot.
+/// Tier identity is explicit; legacy model strings remain concrete/operator pins.
+pub fn resolve_agent_model_binding(
+    stored: Option<&str>,
+    model_tier: Option<&str>,
+    config: &Config,
+    tiers: &ResolvedTiers,
+) -> String {
+    match model_tier {
+        Some("cheap") => tiers.cheap.clone(),
+        Some("normal") => tiers.normal.clone(),
+        Some("powerful") => tiers.powerful.clone(),
+        _ => resolve_agent_model(stored, config, &tiers.default_model),
+    }
+}
+
 /// Effective per-turn context config for the agent's *resolved* model, per
 /// field: override (exact key, else the other spelling) > API-key discovery
 /// > managed catalog > built-in family default > global `[context]`.
@@ -115,6 +131,23 @@ pub fn resolve_agent_reasoning_effort(
         Some(e) if !e.is_empty() => e.to_string(),
         _ => tiers.effort_for_model(agent_model, resolved_model, discovered),
     }
+}
+
+/// Explicit tier effort is independent of direct-model aliases and model equality.
+pub fn resolve_agent_binding_reasoning_effort(
+    stored: Option<&str>,
+    model: Option<&str>,
+    model_tier: Option<&str>,
+    resolved_model: &str,
+    tiers: &ResolvedTiers,
+    discovered: &crate::model_discovery::DiscoveredModels,
+) -> String {
+    if stored.is_none_or(str::is_empty) {
+        if let Some(effort) = model_tier.and_then(|tier| tiers.efforts.get(tier)) {
+            return effort.clone().unwrap_or_default();
+        }
+    }
+    resolve_agent_reasoning_effort(stored, model, resolved_model, tiers, discovered)
 }
 
 /// Absolute uploads dir for the system prompt's FILES block; falls back to
@@ -195,13 +228,42 @@ pub async fn finalize_terminal_outcome(
     is_fork: bool,
     err: &crate::executor::ExecutorError,
 ) -> Option<bool> {
+    finalize_terminal_outcome_with_binding(
+        pool,
+        events_tx,
+        workspace,
+        interrupt_map,
+        agent_id,
+        dispatched_model,
+        None,
+        is_fork,
+        err,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn finalize_terminal_outcome_with_binding(
+    pool: &SqlitePool,
+    events_tx: &broadcast::Sender<SystemEvent>,
+    workspace: &crate::config::WorkspaceConfig,
+    interrupt_map: &crate::InterruptMap,
+    agent_id: &str,
+    dispatched_model: Option<&str>,
+    dispatched_model_tier: Option<&str>,
+    is_fork: bool,
+    err: &crate::executor::ExecutorError,
+) -> Option<bool> {
     let message = halt_message_for_error(err)?;
     let _finalization = crate::interrupt::lock_finalization(interrupt_map, agent_id).await;
     let model_changed = db::get_agent(pool, agent_id)
         .await
         .ok()
         .flatten()
-        .is_some_and(|current| current.model.as_deref() != dispatched_model);
+        .is_some_and(|current| {
+            current.model.as_deref() != dispatched_model
+                || current.model_tier.as_deref() != dispatched_model_tier
+        });
     if model_changed {
         info!(
             agent_id,
@@ -354,10 +416,11 @@ fn build_turn_context(
 ) -> ExecutorContext {
     // Stored model is alias-shaped; resolve so genai gets a namespaced
     // adapter::model and the pre-LLM key gate can extract the adapter.
-    let agent_model = resolve_agent_model(
+    let agent_model = resolve_agent_model_binding(
         agent.model.as_deref(),
+        agent.model_tier.as_deref(),
         &turn.config,
-        &tiers_snapshot.default_model,
+        &tiers_snapshot,
     );
     // Per-agent override wins; genai no-ops for models that can't reason.
     let agent_reasoning_effort = {
@@ -365,9 +428,10 @@ fn build_turn_context(
             .discovered_models
             .read()
             .unwrap_or_else(|p| p.into_inner());
-        resolve_agent_reasoning_effort(
+        resolve_agent_binding_reasoning_effort(
             agent.reasoning_effort.as_deref(),
             agent.model.as_deref(),
+            agent.model_tier.as_deref(),
             &agent_model,
             &tiers_snapshot,
             &discovered,
@@ -866,6 +930,7 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
             let handle = tokio::spawn(async move {
                 let agent_id = agent.id.clone();
                 let dispatched_model = agent.model.clone();
+                let dispatched_model_tier = agent.model_tier.clone();
                 let is_fork = agent.ephemeral_parent_id.is_some();
 
                 let exec_result = ctx.execute_claimed(agent, interrupt_rx, claim).await;
@@ -873,13 +938,14 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
                 // Terminal outcomes publish their notice + status only after
                 // winning the same boundary as reconnect-time model mutation.
                 if let Err(ref error) = exec_result {
-                    if let Some(halted) = finalize_terminal_outcome(
+                    if let Some(halted) = finalize_terminal_outcome_with_binding(
                         &ctx.pool,
                         &ctx.events,
                         &ctx.workspace_config,
                         &interrupt_map_worker,
                         &agent_id,
                         dispatched_model.as_deref(),
+                        dispatched_model_tier.as_deref(),
                         is_fork,
                         error,
                     )
@@ -1031,6 +1097,7 @@ mod tests {
                 idle_timeout_secs: None,
                 system_prompt: None,
                 model: None,
+                model_tier: None,
                 reasoning_effort: None,
                 created_at: 0,
                 auto_terminate_after_callback: false,
@@ -1597,6 +1664,89 @@ mod tests {
         assert_eq!(eff.max_tokens, 500_000);
         assert_eq!(eff.compact_threshold, 400_000);
         assert_eq!(eff.compact_tail_tokens, cfg.context.compact_tail_tokens);
+    }
+
+    #[test]
+    fn tier_bindings_follow_live_slots_and_keep_tier_specific_effort() {
+        let config = Config::default();
+        let mut tiers = config.resolve_tiers().unwrap();
+        tiers.cheap = "openai::shared-model".into();
+        tiers.normal = tiers.cheap.clone();
+        tiers.powerful = tiers.cheap.clone();
+        tiers.default_model = tiers.normal.clone();
+        tiers.default_tier = "normal".into();
+        tiers.efforts.cheap = Some("low".into());
+        tiers.efforts.normal = Some("medium".into());
+        tiers.efforts.powerful = Some("high".into());
+        for (binding, effort) in [("cheap", "low"), ("normal", "medium"), ("powerful", "high")] {
+            let resolved = resolve_agent_model_binding(None, Some(binding), &config, &tiers);
+            assert_eq!(resolved, "openai::shared-model");
+            assert_eq!(
+                resolve_agent_binding_reasoning_effort(
+                    None,
+                    None,
+                    Some(binding),
+                    &resolved,
+                    &tiers,
+                    &vec![]
+                ),
+                effort
+            );
+            assert_eq!(
+                resolve_agent_binding_reasoning_effort(
+                    Some("off"),
+                    None,
+                    Some(binding),
+                    &resolved,
+                    &tiers,
+                    &vec![]
+                ),
+                "off"
+            );
+        }
+        tiers.cheap = "openai::changed-model".into();
+        assert_eq!(
+            resolve_agent_model_binding(None, Some("cheap"), &config, &tiers),
+            "openai::changed-model"
+        );
+        assert_eq!(
+            resolve_agent_model_binding(Some("openai::pinned"), None, &config, &tiers),
+            "openai::pinned"
+        );
+        assert_eq!(
+            resolve_agent_model_binding(None, None, &config, &tiers),
+            tiers.default_model
+        );
+    }
+
+    #[test]
+    fn legacy_operator_tier_names_keep_adapter_and_account_routing() {
+        let mut config = Config::default();
+        config.models.insert(
+            "cheap".into(),
+            crate::config::ModelConfig {
+                adapter: "openai".into(),
+                model_name: "legacy-account-model".into(),
+                endpoint: Some("https://operator.invalid/v1".into()),
+                api_key_env: Some("LEGACY_ACCOUNT_KEY".into()),
+                byok_provider: None,
+            },
+        );
+        let tiers = config.resolve_tiers().unwrap();
+        assert_eq!(
+            resolve_agent_model_binding(Some("cheap"), None, &config, &tiers),
+            "openai::legacy-account-model"
+        );
+        assert_eq!(
+            resolve_agent_model_binding(None, Some("cheap"), &config, &tiers),
+            tiers.cheap
+        );
+        let entry = config.merged_models().remove("cheap").unwrap();
+        assert_eq!(entry.api_key_env.as_deref(), Some("LEGACY_ACCOUNT_KEY"));
+        assert_eq!(
+            entry.endpoint.as_deref(),
+            Some("https://operator.invalid/v1")
+        );
     }
 
     #[test]

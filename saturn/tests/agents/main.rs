@@ -11,6 +11,7 @@ mod ephemeral_spawn;
 mod expiry_admission;
 mod fork_answers;
 mod lifecycle;
+mod model_binding;
 mod orphaned_forks;
 mod owned_rewind;
 mod restore;

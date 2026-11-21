@@ -244,6 +244,11 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         parent_agent_id: ctx.agent_id,
         snapshot,
         model: model.as_deref(),
+        model_tier: if invoke::effort_to_tier(skill.effort.as_deref()).is_none() {
+            caller.model_tier.as_deref()
+        } else {
+            None
+        },
         workstream: None,
         callback_ping_interval: ctx.config.callback_ping_interval_secs,
         skills_dir: &ctx.skills.dir,

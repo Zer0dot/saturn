@@ -23,6 +23,7 @@ pub(super) fn row_to_agent(r: AgentRow) -> Agent {
         idle_timeout_secs: r.idle_timeout_secs,
         system_prompt: r.system_prompt,
         model: r.model,
+        model_tier: r.model_tier,
         reasoning_effort: r.reasoning_effort,
         created_at: r.created_at,
         auto_terminate_after_callback: r.auto_terminate_after_callback != 0,
@@ -42,9 +43,9 @@ pub(super) fn row_to_agent(r: AgentRow) -> Agent {
     }
 }
 
-pub(super) const AGENT_COLUMNS: &str = "id, title, role, workstream, status, last_activity, parent_id, idle_timeout_secs, system_prompt, model, reasoning_effort, created_at, auto_terminate_after_callback, spawn_callback_id, ephemeral_parent_id, ephemeral_history_snapshot_rowid, error_message, is_skill_scout, skill_scout_model, skill_scout_reasoning_effort, avatar_path, avatar_source_path, avatar_transform";
+pub(super) const AGENT_COLUMNS: &str = "id, title, role, workstream, status, last_activity, parent_id, idle_timeout_secs, system_prompt, model, model_tier, reasoning_effort, created_at, auto_terminate_after_callback, spawn_callback_id, ephemeral_parent_id, ephemeral_history_snapshot_rowid, error_message, is_skill_scout, skill_scout_model, skill_scout_reasoning_effort, avatar_path, avatar_source_path, avatar_transform";
 
-pub(super) const AGENT_COLUMNS_A: &str = "a.id, a.title, a.role, a.workstream, a.status, a.last_activity, a.parent_id, a.idle_timeout_secs, a.system_prompt, a.model, a.reasoning_effort, a.created_at, a.auto_terminate_after_callback, a.spawn_callback_id, a.ephemeral_parent_id, a.ephemeral_history_snapshot_rowid, a.error_message, a.is_skill_scout, a.skill_scout_model, a.skill_scout_reasoning_effort, a.avatar_path, a.avatar_source_path, a.avatar_transform";
+pub(super) const AGENT_COLUMNS_A: &str = "a.id, a.title, a.role, a.workstream, a.status, a.last_activity, a.parent_id, a.idle_timeout_secs, a.system_prompt, a.model, a.model_tier, a.reasoning_effort, a.created_at, a.auto_terminate_after_callback, a.spawn_callback_id, a.ephemeral_parent_id, a.ephemeral_history_snapshot_rowid, a.error_message, a.is_skill_scout, a.skill_scout_model, a.skill_scout_reasoning_effort, a.avatar_path, a.avatar_source_path, a.avatar_transform";
 
 /// Max length for agent titles + user display names (single-line render cap).
 pub const MAX_AGENT_TITLE_LEN: usize = 64;
@@ -209,6 +210,33 @@ pub async fn create_agent(
     reasoning_effort: Option<&str>,
     auto_terminate_after_callback: bool,
 ) -> Result<Agent, sqlx::Error> {
+    create_agent_with_model_tier(
+        pool,
+        title,
+        role,
+        parent_id,
+        idle_timeout_secs,
+        system_prompt,
+        model,
+        None,
+        reasoning_effort,
+        auto_terminate_after_callback,
+    )
+    .await
+}
+
+pub async fn create_agent_with_model_tier(
+    pool: &SqlitePool,
+    title: &str,
+    role: Option<&str>,
+    parent_id: Option<&str>,
+    idle_timeout_secs: Option<i64>,
+    system_prompt: Option<&str>,
+    model: Option<&str>,
+    model_tier: Option<&str>,
+    reasoning_effort: Option<&str>,
+    auto_terminate_after_callback: bool,
+) -> Result<Agent, sqlx::Error> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     if !agent_name_available_on(&mut tx, title, None).await? {
         return Err(name_collision());
@@ -217,8 +245,8 @@ pub async fn create_agent(
     let ts = now();
 
     sqlx::query(
-        "INSERT INTO agents (id, title, role, workstream, status, last_activity, parent_id, idle_timeout_secs, system_prompt, model, reasoning_effort, created_at, auto_terminate_after_callback)
-         VALUES (?, ?, ?, NULL, 'idle', ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO agents (id, title, role, workstream, status, last_activity, parent_id, idle_timeout_secs, system_prompt, model, model_tier, reasoning_effort, created_at, auto_terminate_after_callback)
+         VALUES (?, ?, ?, NULL, 'idle', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(title)
@@ -228,6 +256,7 @@ pub async fn create_agent(
     .bind(idle_timeout_secs)
     .bind(system_prompt)
     .bind(model)
+    .bind(model_tier)
     .bind(reasoning_effort)
     .bind(ts)
     .bind(auto_terminate_after_callback as i64)
@@ -246,6 +275,7 @@ pub async fn create_agent(
         idle_timeout_secs,
         system_prompt: system_prompt.map(String::from),
         model: model.map(String::from),
+        model_tier: model_tier.map(String::from),
         reasoning_effort: reasoning_effort.map(String::from),
         created_at: ts,
         auto_terminate_after_callback,
@@ -312,12 +342,44 @@ pub async fn create_ephemeral_agent<'e, E>(
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
+    create_ephemeral_agent_with_model_tier(
+        pool,
+        title,
+        role,
+        parent_id,
+        system_prompt,
+        model,
+        None,
+        reasoning_effort,
+        workstream,
+        ephemeral_parent_id,
+        ephemeral_history_snapshot_rowid,
+    )
+    .await
+}
+
+pub async fn create_ephemeral_agent_with_model_tier<'e, E>(
+    pool: E,
+    title: &str,
+    role: Option<&str>,
+    parent_id: Option<&str>,
+    system_prompt: Option<&str>,
+    model: Option<&str>,
+    model_tier: Option<&str>,
+    reasoning_effort: Option<&str>,
+    workstream: Option<&str>,
+    ephemeral_parent_id: &str,
+    ephemeral_history_snapshot_rowid: Option<i64>,
+) -> Result<Agent, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
     let id = new_id();
     let ts = now();
 
     sqlx::query(
-        "INSERT INTO agents (id, title, role, workstream, status, last_activity, parent_id, idle_timeout_secs, system_prompt, model, reasoning_effort, created_at, auto_terminate_after_callback, ephemeral_parent_id, ephemeral_history_snapshot_rowid)
-         VALUES (?, ?, ?, ?, 'idle', ?, ?, 0, ?, ?, ?, ?, 1, ?, ?)",
+        "INSERT INTO agents (id, title, role, workstream, status, last_activity, parent_id, idle_timeout_secs, system_prompt, model, model_tier, reasoning_effort, created_at, auto_terminate_after_callback, ephemeral_parent_id, ephemeral_history_snapshot_rowid)
+         VALUES (?, ?, ?, ?, 'idle', ?, ?, 0, ?, ?, ?, ?, ?, 1, ?, ?)",
     )
     .bind(&id)
     .bind(title)
@@ -327,6 +389,7 @@ where
     .bind(parent_id)
     .bind(system_prompt)
     .bind(model)
+    .bind(model_tier)
     .bind(reasoning_effort)
     .bind(ts)
     .bind(ephemeral_parent_id)
@@ -345,6 +408,7 @@ where
         idle_timeout_secs: Some(0),
         system_prompt: system_prompt.map(String::from),
         model: model.map(String::from),
+        model_tier: model_tier.map(String::from),
         reasoning_effort: reasoning_effort.map(String::from),
         created_at: ts,
         auto_terminate_after_callback: true,
@@ -464,8 +528,8 @@ pub(super) async fn materialize_fork_on(
         source_id
     };
     sqlx::query(
-        "INSERT INTO agents (id, title, role, workstream, status, last_activity, parent_id, idle_timeout_secs, system_prompt, model, reasoning_effort, created_at, auto_terminate_after_callback, avatar_path, avatar_source_path, avatar_transform)
-         VALUES (?, ?, ?, ?, 'idle', ?, ?, 0, ?, ?, ?, ?, 0, ?, ?, ?)",
+        "INSERT INTO agents (id, title, role, workstream, status, last_activity, parent_id, idle_timeout_secs, system_prompt, model, model_tier, reasoning_effort, created_at, auto_terminate_after_callback, avatar_path, avatar_source_path, avatar_transform)
+         VALUES (?, ?, ?, ?, 'idle', ?, ?, 0, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
     )
     .bind(&new_agent_id)
     .bind(new_title)
@@ -475,6 +539,7 @@ pub(super) async fn materialize_fork_on(
     .bind(parent_id)
     .bind(&cfg.system_prompt)
     .bind(&cfg.model)
+    .bind(&cfg.model_tier)
     .bind(&cfg.reasoning_effort)
     .bind(ts)
     .bind(&cfg.avatar_path)
@@ -615,6 +680,7 @@ pub(super) async fn materialize_fork_on(
         idle_timeout_secs: Some(0),
         system_prompt: cfg.system_prompt.clone(),
         model: cfg.model.clone(),
+        model_tier: cfg.model_tier.clone(),
         reasoning_effort: cfg.reasoning_effort.clone(),
         created_at: ts,
         auto_terminate_after_callback: false,
@@ -656,8 +722,8 @@ pub async fn duplicate_persistent_agent(
     // struct — the row written, the 201 body, and the SSE payload must agree
     // even when the source is concurrently updated mid-request.
     sqlx::query(
-        "INSERT INTO agents (id, title, role, workstream, status, last_activity, parent_id, idle_timeout_secs, system_prompt, model, reasoning_effort, created_at, auto_terminate_after_callback, skill_scout_model, skill_scout_reasoning_effort, avatar_path, avatar_source_path, avatar_transform)
-         VALUES (?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)",
+        "INSERT INTO agents (id, title, role, workstream, status, last_activity, parent_id, idle_timeout_secs, system_prompt, model, model_tier, reasoning_effort, created_at, auto_terminate_after_callback, skill_scout_model, skill_scout_reasoning_effort, avatar_path, avatar_source_path, avatar_transform)
+         VALUES (?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)",
     )
     .bind(&new_agent_id)
     .bind(new_title)
@@ -668,6 +734,7 @@ pub async fn duplicate_persistent_agent(
     .bind(source.idle_timeout_secs)
     .bind(&source.system_prompt)
     .bind(&source.model)
+    .bind(&source.model_tier)
     .bind(&source.reasoning_effort)
     .bind(ts)
     .bind(&source.skill_scout_model)
@@ -784,6 +851,7 @@ pub async fn duplicate_persistent_agent(
         idle_timeout_secs: source.idle_timeout_secs,
         system_prompt: source.system_prompt.clone(),
         model: source.model.clone(),
+        model_tier: source.model_tier.clone(),
         reasoning_effort: source.reasoning_effort.clone(),
         created_at: ts,
         auto_terminate_after_callback: false,
@@ -1343,6 +1411,17 @@ pub async fn update_agent(
     id: &str,
     fields: &UpdateAgentFields,
 ) -> Result<Option<Agent>, sqlx::Error> {
+    update_agent_with_model_tier(pool, id, fields, None).await
+}
+
+pub async fn update_agent_with_model_tier(
+    pool: &SqlitePool,
+    id: &str,
+    fields: &UpdateAgentFields,
+    model_tier: Option<Option<String>>,
+) -> Result<Option<Agent>, sqlx::Error> {
+    // A legacy explicit model write replaces any new tier binding atomically.
+    let model_tier = model_tier.or_else(|| fields.model.as_ref().map(|_| None));
     let mut sets = Vec::new();
     if fields.title.is_some() {
         sets.push("title = ?");
@@ -1358,6 +1437,9 @@ pub async fn update_agent(
     }
     if fields.model.is_some() {
         sets.push("model = ?");
+    }
+    if model_tier.is_some() {
+        sets.push("model_tier = ?");
     }
     if fields.reasoning_effort.is_some() {
         sets.push("reasoning_effort = ?");
@@ -1406,6 +1488,9 @@ pub async fn update_agent(
         query = query.bind(s);
     }
     if let Some(inner) = &fields.model {
+        query = query.bind(inner.clone());
+    }
+    if let Some(inner) = &model_tier {
         query = query.bind(inner.clone());
     }
     if let Some(inner) = &fields.reasoning_effort {

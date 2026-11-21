@@ -135,11 +135,13 @@ async fn every_migration_upgrades_to_head_preserving_fixture_data() {
             match sql.get(&step) {
                 Some(migration) => {
                     sqlx::raw_sql(migration).execute(&pool).await.unwrap();
-                    sqlx::query("INSERT INTO schema_migrations (id, applied_at) VALUES (?, 0)")
-                        .bind(step)
-                        .execute(&pool)
-                        .await
-                        .unwrap();
+                    if step != MODEL_TIER_MIGRATION_ID {
+                        sqlx::query("INSERT INTO schema_migrations (id, applied_at) VALUES (?, 0)")
+                            .bind(step)
+                            .execute(&pool)
+                            .await
+                            .unwrap();
+                    }
                 }
                 // Code-only data migration: only reachable via the runner.
                 None => {
@@ -177,5 +179,86 @@ async fn every_migration_upgrades_to_head_preserving_fixture_data() {
                 );
             }
         }
+    }
+}
+
+/// DDL and ledger-write failures must both roll back the entire upgrade.
+/// Close/reopen models process death before a clean, idempotent restart.
+#[tokio::test]
+async fn model_tier_migration_crash_rolls_back_and_preserves_legacy_pins() {
+    let root = tempfile::tempdir().unwrap();
+    for (trigger, fault) in [
+        (
+            "agent_model_binding_update",
+            "CREATE TRIGGER agent_model_binding_update BEFORE UPDATE ON agents BEGIN SELECT 1; END;",
+        ),
+        (
+            "reject_tier_marker",
+            "CREATE TRIGGER reject_tier_marker BEFORE INSERT ON schema_migrations WHEN NEW.id = 33 BEGIN SELECT RAISE(ABORT, 'injected marker failure'); END;",
+        ),
+    ] {
+    let options = SqliteConnectOptions::new()
+        .filename(root.path().join(format!("{trigger}.db")))
+        .create_if_missing(true);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options.clone())
+        .await
+        .unwrap();
+    run_migrations_through(&pool, 32).await.unwrap();
+    for alias in ["cheap", "normal", "powerful"] {
+        sqlx::query(
+            "INSERT INTO agents (id,title,model,last_activity,created_at) VALUES (?,?,?,0,0)",
+        )
+        .bind(alias)
+        .bind(alias)
+        .bind(alias)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::raw_sql(fault).execute(&pool).await.unwrap();
+    let before = schema(&pool).await;
+    assert!(run_migrations(&pool).await.is_err());
+    pool.close().await;
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    assert_eq!(schema(&pool).await, before, "fault: {trigger}");
+    assert_eq!(max_applied(&pool).await, 32);
+    sqlx::raw_sql(&format!("DROP TRIGGER {trigger};"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    run_migrations(&pool).await.unwrap();
+    assert_eq!(max_applied(&pool).await, 33);
+    run_migrations(&pool).await.unwrap();
+    for alias in ["cheap", "normal", "powerful"] {
+        let row: (String, Option<String>) =
+            sqlx::query_as("SELECT model,model_tier FROM agents WHERE id=?")
+                .bind(alias)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(row, (alias.to_owned(), None));
+    }
+    assert!(
+        sqlx::query("UPDATE agents SET model_tier='cheap' WHERE id='cheap'")
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+    assert!(
+        sqlx::query("UPDATE agents SET model=NULL,model_tier='typo' WHERE id='cheap'")
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+    sqlx::query("UPDATE agents SET model=NULL,model_tier='cheap' WHERE id='cheap'")
+        .execute(&pool)
+        .await
+        .unwrap();
     }
 }

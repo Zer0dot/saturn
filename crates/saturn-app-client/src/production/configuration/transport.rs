@@ -760,7 +760,15 @@ impl Context {
                     LoadoutIntent::Instructions(instructions) => {
                         draft.values.instructions = instructions
                     }
-                    LoadoutIntent::Model(model) => draft.values.model = model_value(model),
+                    LoadoutIntent::Model(model) => {
+                        let (direct, tier) = match model {
+                            ModelSelection::CanvasDefault => (None, None),
+                            ModelSelection::Tier(value) => (None, Some(value)),
+                            ModelSelection::Direct(value) => (Some(value), None),
+                        };
+                        draft.values.model = direct;
+                        draft.values.model_tier = tier;
+                    }
                     LoadoutIntent::Effort(effort) => draft.values.effort = effort_value(effort),
                     LoadoutIntent::ScoutModel(model) => {
                         draft.values.scout_model = model_value(model)
@@ -857,11 +865,12 @@ impl Context {
             if !self.before_write(&ticket) {
                 return;
             }
-            let write = api::update_agent(
+            let write = api::update_agent_with_tier(
                 &id,
                 patch.name.as_deref(),
                 patch.instructions.as_deref(),
                 override_ref(&patch.model),
+                override_ref(&patch.model_tier),
                 override_ref(&patch.effort),
                 override_ref(&patch.scout_model),
                 override_ref(&patch.scout_effort),
@@ -903,6 +912,8 @@ impl Context {
                             node.title = fresh.name;
                             node.prompt_addendum = Some(fresh.instructions);
                             node.model = fresh.model;
+                            node.model_tier = fresh.model_tier;
+                            node.model_binding_edited = false;
                             node.reasoning_effort = fresh.effort;
                             node.skill_scout_model = fresh.scout_model;
                             node.skill_scout_reasoning_effort = fresh.scout_effort;

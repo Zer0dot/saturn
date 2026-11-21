@@ -26,6 +26,7 @@ pub struct SkillForkParams<'a> {
     /// `None` = isolated (no history); `Some(rowid)` = inherits host history up to rowid.
     pub snapshot: Option<i64>,
     pub model: Option<&'a str>,
+    pub model_tier: Option<&'a str>,
     pub workstream: Option<&'a str>,
     pub callback_ping_interval: u64,
     /// Skills storage root (`config.skills.dir`) — source for staging supporting files.
@@ -60,13 +61,14 @@ pub async fn spawn_skill_fork(
     p: SkillForkParams<'_>,
 ) -> Result<(Agent, Callback), SkillForkError> {
     // Fork title = skill name (prompt-cache friendly); no persona addendum — runs clean.
-    let fork = db::create_ephemeral_agent(
+    let fork = db::create_ephemeral_agent_with_model_tier(
         pool,
         &format!("{} (skill)", p.skill_name),
         None,
         Some(p.parent_agent_id),
         None,
         p.model,
+        p.model_tier,
         // Skill forks run clean → use the global default reasoning effort, not the host's.
         None,
         p.workstream,

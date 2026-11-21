@@ -16,6 +16,7 @@ pub(super) struct CreateAgentRequest {
     idle_timeout_secs: Option<i64>,
     system_prompt: Option<String>,
     model: Option<String>,
+    model_tier: Option<String>,
     reasoning_effort: Option<String>,
 }
 
@@ -37,6 +38,8 @@ pub(super) struct UpdateAgentRequest {
     system_prompt: Option<String>,
     #[serde(default, deserialize_with = "deserialize_some")]
     model: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    model_tier: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_some")]
     reasoning_effort: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_some")]
@@ -82,7 +85,8 @@ pub(super) async fn create_agent_handler(
         }
     }
 
-    // `model` is a tier alias, `adapter::model`, or `[models.*]` alias —
+    // `model` remains a concrete/operator pin; explicit tiers use model_tier.
+    // `model` is an `adapter::model` or `[models.*]` alias —
     // stored verbatim, resolved at turn time so config edits apply retroactively.
     if let Some(m) = body.model.as_deref() {
         if !state.is_valid_model_value(m) {
@@ -90,13 +94,29 @@ pub(super) async fn create_agent_handler(
         }
     }
 
+    if let Some(tier) = body.model_tier.as_deref() {
+        if !matches!(tier, "cheap" | "normal" | "powerful") {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_model_tier",
+                "Expected cheap, normal or powerful",
+            );
+        }
+        if body.model.is_some() {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "conflicting_model_binding",
+                "Set model or model_tier, not both",
+            );
+        }
+    }
     if let Some(e) = body.reasoning_effort.as_deref() {
         if !crate::config::is_valid_reasoning_effort(e) {
             return invalid_reasoning_effort_error("reasoning_effort");
         }
     }
 
-    let agent = match db::create_agent(
+    let agent = match db::create_agent_with_model_tier(
         &state.pool,
         &body.title,
         body.role.as_deref(),
@@ -104,6 +124,7 @@ pub(super) async fn create_agent_handler(
         idle_timeout_secs,
         body.system_prompt.as_deref(),
         body.model.as_deref(),
+        body.model_tier.as_deref(),
         body.reasoning_effort.as_deref(),
         false,
     )
@@ -148,7 +169,7 @@ pub(super) async fn create_agent_handler(
 pub(super) async fn update_agent_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    Json(body): Json<UpdateAgentRequest>,
+    Json(mut body): Json<UpdateAgentRequest>,
 ) -> Response {
     let agent = match require_live_agent(&state.pool, &id, "Cannot update a terminated agent").await
     {
@@ -156,11 +177,35 @@ pub(super) async fn update_agent_handler(
         Err(resp) => return resp,
     };
 
+    // Normalize the mutually exclusive pair before locking/comparing changes.
+    if let Some(Some(tier)) = body.model_tier.as_ref() {
+        if !matches!(tier.as_str(), "cheap" | "normal" | "powerful") {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_model_tier",
+                "Expected cheap, normal or powerful",
+            );
+        }
+        if body.model.as_ref().is_some_and(Option::is_some) {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "conflicting_model_binding",
+                "Set model or model_tier, not both",
+            );
+        }
+        body.model = Some(None);
+    } else if body.model.is_some() {
+        body.model_tier = Some(None);
+    }
     let old_title = agent.title.clone();
     let model_changing = body
         .model
         .as_ref()
-        .is_some_and(|model| model.as_deref() != agent.model.as_deref());
+        .is_some_and(|model| model.as_deref() != agent.model.as_deref())
+        || body
+            .model_tier
+            .as_ref()
+            .is_some_and(|tier| tier.as_deref() != agent.model_tier.as_deref());
     let title_changing = body
         .title
         .as_ref()
@@ -207,7 +252,7 @@ pub(super) async fn update_agent_handler(
         }
     }
 
-    // Unlike agents.model, tier keywords are valid here — the scout resolver
+    // Tier keywords are valid here too — the scout resolver
     // handles them (`resolve_scout_model_value`). `null` clears to default.
     if let Some(Some(m)) = body.skill_scout_model.as_ref() {
         let is_tier = matches!(m.as_str(), "cheap" | "normal" | "powerful");
@@ -216,6 +261,7 @@ pub(super) async fn update_agent_handler(
         }
     }
 
+    let model_tier = body.model_tier;
     let fields = db::UpdateAgentFields {
         title: body.title,
         role: body.role,
@@ -244,7 +290,8 @@ pub(super) async fn update_agent_handler(
             || current_status == AgentStatus::Reconnecting
             || (current_status == AgentStatus::Executing
                 && crate::interrupt::is_compacting(&state.interrupt_map, &id));
-        let result = db::update_agent(&state.pool, &id, &fields).await;
+        let result =
+            db::update_agent_with_model_tier(&state.pool, &id, &fields, model_tier.clone()).await;
         if interrupts_active_turn && matches!(result, Ok(Some(_))) {
             crate::interrupt::signal(
                 &state.interrupt_map,
@@ -254,7 +301,7 @@ pub(super) async fn update_agent_handler(
         }
         result
     } else {
-        db::update_agent(&state.pool, &id, &fields).await
+        db::update_agent_with_model_tier(&state.pool, &id, &fields, model_tier.clone()).await
     };
 
     match update_result {
@@ -263,6 +310,7 @@ pub(super) async fn update_agent_handler(
                 || updated.role != agent.role
                 || updated.system_prompt != agent.system_prompt
                 || updated.model != agent.model
+                || updated.model_tier != agent.model_tier
                 || updated.reasoning_effort != agent.reasoning_effort
                 || updated.skill_scout_model != agent.skill_scout_model
                 || updated.skill_scout_reasoning_effort != agent.skill_scout_reasoning_effort
@@ -586,10 +634,11 @@ pub(super) async fn retry_agent_handler(
             .read()
             .unwrap_or_else(|p| p.into_inner());
         let tiers = state.tiers.read().unwrap_or_else(|p| p.into_inner());
-        let model = crate::dispatcher::resolve_agent_model(
+        let model = crate::dispatcher::resolve_agent_model_binding(
             agent.model.as_deref(),
+            agent.model_tier.as_deref(),
             &state.config,
-            &tiers.default_model,
+            &tiers,
         );
         let context_config = crate::dispatcher::resolve_agent_context_config(
             &model,

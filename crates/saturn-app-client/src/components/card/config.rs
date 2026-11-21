@@ -24,6 +24,24 @@ fn scout_inputs_locked(is_local: bool, base_locked: bool) -> bool {
     is_local || base_locked
 }
 
+/// Only deliberate picker intent can write a binding. Rename, unmount and
+/// unrelated saves must not echo even a hydrated direct/default snapshot:
+/// another tab may have changed it to a tier since that snapshot was fetched.
+fn legacy_model_write(loaded: bool, edited: bool, model: Option<&str>) -> Option<Option<&str>> {
+    (loaded && edited).then_some(model)
+}
+
+/// Disjoint picker values keep arbitrary direct aliases separate from tiers.
+fn legacy_model_value(model: Option<&str>, tier: Option<&str>) -> String {
+    if let Some(tier) = tier {
+        format!("tier:{tier}")
+    } else {
+        model
+            .map(|model| format!("model:{model}"))
+            .unwrap_or_default()
+    }
+}
+
 /// Initial `save_status` for a (re-)seeded ConfigView: `"Saved"` when the
 /// agent carries a fresh `just_saved` marker (local-N → UUID re-key), else `""`.
 fn initial_save_status(agent_id: &str, just_saved: bool) -> &'static str {
@@ -144,6 +162,8 @@ pub fn ConfigView(agent_id: String) -> Element {
                     if let Some(node) = graph.write().nodes.get_mut(&id) {
                         node.prompt_addendum = resp.system_prompt;
                         node.model = resp.model;
+                        node.model_tier = resp.model_tier;
+                        node.model_binding_edited = false;
                         node.reasoning_effort = resp.reasoning_effort;
                         node.skill_scout_model = resp.skill_scout_model;
                         node.skill_scout_reasoning_effort = resp.skill_scout_reasoning_effort;
@@ -260,10 +280,11 @@ pub fn ConfigView(agent_id: String) -> Element {
 
     let graph_r = graph.read();
     let node = graph_r.nodes.get(&agent_id);
-    let (addendum, model, reasoning_effort, scout_model, scout_effort) = match node {
+    let (addendum, model, model_tier, reasoning_effort, scout_model, scout_effort) = match node {
         Some(n) => (
             n.prompt_addendum.clone().unwrap_or_default(),
             n.model.clone().unwrap_or_default(),
+            n.model_tier.clone(),
             n.reasoning_effort.clone().unwrap_or_default(),
             n.skill_scout_model.clone().unwrap_or_default(),
             n.skill_scout_reasoning_effort.clone().unwrap_or_default(),
@@ -272,8 +293,12 @@ pub fn ConfigView(agent_id: String) -> Element {
     };
     drop(graph_r);
 
+    let model_value = legacy_model_value(
+        (!model.is_empty()).then_some(model.as_str()),
+        model_tier.as_deref(),
+    );
     // Model picker sources Saturn's `/models` registry; option `value` is the
-    // alias `id` (resolved to a genai string at dispatch), label tier-enriched.
+    // encoded alias `id` (resolved at dispatch), label tier-enriched.
     let registry = models_registry.read();
     let tier_state = tier_models.read();
     // alias → tier names; when multiple tiers share an alias (e.g.
@@ -415,11 +440,20 @@ pub fn ConfigView(agent_id: String) -> Element {
                                 text-sm text-gray-200 disabled:opacity-50 \
                                 focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500",
                         disabled: inputs_locked,
-                        value: "{model}",
+                        value: "{model_value}",
                         onchange: move |evt| {
+                            let value = evt.value();
+                            let model = if value.is_empty() {
+                                None
+                            } else if let Some(model) = value.strip_prefix("model:") {
+                                Some(model.to_owned())
+                            } else {
+                                return;
+                            };
                             if let Some(node) = graph.write().nodes.get_mut(&agent_for_model) {
-                                let val = evt.value();
-                                node.model = if val.is_empty() { None } else { Some(val) };
+                                node.model = model;
+                                node.model_tier = None;
+                                node.model_binding_edited = true;
                             }
                             let next = save_request().1 + 1;
                             save_request.set((SaveMode::Debounced, next));
@@ -429,17 +463,21 @@ pub fn ConfigView(agent_id: String) -> Element {
                         // uses the configured default tier; label shows the alias.
                         option {
                             value: "",
-                            selected: model.is_empty(),
+                            selected: model.is_empty() && model_tier.is_none(),
                             "{default_label}"
                         }
                         // Surface a stored value unknown to the registry (e.g. legacy
                         // raw genai names); disabled to force replacing it.
-                        if !stored_in_registry {
+                        if model_tier.is_some() || !stored_in_registry {
                             option {
-                                value: "{model}",
+                                value: "{model_value}",
                                 selected: true,
                                 disabled: true,
-                                "{model} (unknown)"
+                                if let Some(tier) = model_tier.as_deref() {
+                                    "Tier · {tier}"
+                                } else {
+                                    "{model} (unknown)"
+                                }
                             }
                         }
                         for (group_label, entries) in grouped_entries.iter() {
@@ -447,8 +485,8 @@ pub fn ConfigView(agent_id: String) -> Element {
                                 label: "{group_label}",
                                 for (value, label, is_disabled) in entries.iter() {
                                     option {
-                                        value: "{value}",
-                                        selected: value == &model,
+                                        value: "model:{value}",
+                                        selected: model_tier.is_none() && value == &model,
                                         disabled: *is_disabled,
                                         "{label}"
                                     }
@@ -649,13 +687,25 @@ pub fn ConfigView(agent_id: String) -> Element {
 /// safe post-unmount. `Ok(Some(new_id))` on create, `Ok(None)` no-op/update.
 pub(crate) async fn save_agent(sig: SaveSignals, id: String) -> Result<Option<String>, String> {
     let SaveSignals { graph, mut ui, .. } = sig;
-    let (title, addendum, model, reasoning_effort, scout_model, scout_effort, config_loaded) = {
+    let (
+        title,
+        addendum,
+        model,
+        model_tier,
+        model_binding_edited,
+        reasoning_effort,
+        scout_model,
+        scout_effort,
+        config_loaded,
+    ) = {
         let g = graph.read();
         match g.nodes.get(&id) {
             Some(n) => (
                 n.title.clone(),
                 n.prompt_addendum.clone(),
                 n.model.clone(),
+                n.model_tier.clone(),
+                n.model_binding_edited,
                 n.reasoning_effort.clone(),
                 n.skill_scout_model.clone(),
                 n.skill_scout_reasoning_effort.clone(),
@@ -686,7 +736,7 @@ pub(crate) async fn save_agent(sig: SaveSignals, id: String) -> Result<Option<St
             &id,
             Some(&title),
             addendum.as_deref(),
-            config_loaded.then_some(model.as_deref()),
+            legacy_model_write(config_loaded, model_binding_edited, model.as_deref()),
             config_loaded.then_some(reasoning_effort.as_deref()),
             config_loaded.then_some(scout_model.as_deref()),
             config_loaded.then_some(scout_effort.as_deref()),
@@ -702,6 +752,7 @@ pub(crate) async fn save_agent(sig: SaveSignals, id: String) -> Result<Option<St
                 let mut graph_w = graph;
                 if let Some(node) = graph_w.write().nodes.get_mut(&resp.id) {
                     node.config_loaded = true;
+                    node.model_binding_edited = false;
                 }
                 // Stash a transient marker on the new UUID's card: replace_node_id
                 // unmounts this view; the re-seeded ConfigView reads it to flash once.
@@ -710,6 +761,13 @@ pub(crate) async fn save_agent(sig: SaveSignals, id: String) -> Result<Option<St
                 }
                 Ok(Some(resp.id))
             } else {
+                let mut graph_w = graph;
+                if let Some(node) = graph_w.write().nodes.get_mut(&id) {
+                    if model_binding_edited && node.model == model && node.model_tier == model_tier
+                    {
+                        node.model_binding_edited = false;
+                    }
+                }
                 Ok(None)
             }
         }
@@ -803,6 +861,33 @@ fn replace_node_id(sig: SaveSignals, old_id: &str, new_id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_picker_distinguishes_arbitrary_direct_aliases_from_tiers() {
+        let tier = legacy_model_value(None, Some("cheap"));
+        assert_eq!(tier, "tier:cheap");
+        assert_eq!(legacy_model_value(None, None), "");
+        for alias in ["cheap", "@tier:cheap", "tier:cheap", "model:tier:cheap"] {
+            let direct = legacy_model_value(Some(alias), None);
+            assert_ne!(direct, tier);
+            assert_eq!(direct.strip_prefix("model:"), Some(alias));
+        }
+    }
+
+    #[test]
+    fn legacy_rename_unmount_and_unrelated_saves_preserve_tier() {
+        for stale_model in [None, Some("cheap"), Some("claude-sonnet-4-6")] {
+            assert_eq!(legacy_model_write(true, false, stale_model), None);
+        }
+        assert_eq!(legacy_model_write(false, true, None), None);
+        // Picker replacement clears the hydrated tier before saving; both
+        // direct replacement and deliberate default retain explicit semantics.
+        assert_eq!(
+            legacy_model_write(true, true, Some("cheap")),
+            Some(Some("cheap"))
+        );
+        assert_eq!(legacy_model_write(true, true, None), Some(None));
+    }
 
     #[test]
     fn marker_seeds_saved_for_server_agent() {

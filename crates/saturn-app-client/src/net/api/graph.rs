@@ -51,6 +51,8 @@ impl From<GraphNodeData> for AgentNode {
             ephemeral_parent_id: data.ephemeral_parent_id,
             prompt_addendum: None,
             model: data.model,
+            model_tier: None,
+            model_binding_edited: false,
             reasoning_effort: None,
             skill_scout_model: None,
             skill_scout_reasoning_effort: None,

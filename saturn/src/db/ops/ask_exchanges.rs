@@ -313,13 +313,14 @@ async fn insert_round_on(
     snapshot: &[(ChatMessage, Option<history::SnapshotMetadata>)],
     continuation: Option<(&str, &str, &str)>,
 ) -> Result<CreatedAskRound, sqlx::Error> {
-    let mut fork = agents::create_ephemeral_agent(
+    let mut fork = agents::create_ephemeral_agent_with_model_tier(
         &mut *conn,
         &config.title,
         config.role.as_deref(),
         config.parent_id.as_deref(),
         config.system_prompt.as_deref(),
         config.model.as_deref(),
+        config.model_tier.as_deref(),
         config.reasoning_effort.as_deref(),
         config.workstream.as_deref(),
         target_id,

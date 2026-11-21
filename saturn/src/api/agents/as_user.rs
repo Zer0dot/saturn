@@ -160,6 +160,11 @@ pub(super) async fn use_skill_as_user(
         parent_agent_id: &host_id,
         snapshot,
         model: model.as_deref(),
+        model_tier: if crate::skills::invoke::effort_to_tier(skill.effort.as_deref()).is_none() {
+            host.model_tier.as_deref()
+        } else {
+            None
+        },
         workstream: host.workstream.as_deref(),
         callback_ping_interval: state.config.tools.callback_ping_interval_secs,
         skills_dir: &state.config.skills.dir,

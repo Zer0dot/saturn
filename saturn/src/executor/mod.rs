@@ -39,6 +39,7 @@ pub fn render_default_system_prompt(workspace_mode: bool, uploads_dir: &str) -> 
         idle_timeout_secs: None,
         system_prompt: None,
         model: None,
+        model_tier: None,
         reasoning_effort: None,
         created_at: 0,
         auto_terminate_after_callback: false,

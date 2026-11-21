@@ -16,6 +16,7 @@ impl AgentValues {
             name: response.title.unwrap_or(name),
             instructions: response.system_prompt.unwrap_or_default(),
             model: response.model,
+            model_tier: response.model_tier,
             effort: response.reasoning_effort,
             scout_model: response.skill_scout_model,
             scout_effort: response.skill_scout_reasoning_effort,
@@ -127,6 +128,7 @@ impl AgentDraft {
             role: String::new(),
             model: model_controls(
                 &self.values.model,
+                self.values.model_tier.as_deref(),
                 &self.values.effort,
                 models,
                 tiers,
@@ -134,6 +136,7 @@ impl AgentDraft {
             ),
             scout: model_controls(
                 &self.values.scout_model,
+                None,
                 &self.values.scout_effort,
                 models,
                 tiers,
@@ -158,6 +161,7 @@ impl AgentDraft {
             changed: ChangedSections {
                 agent: self.values.name != self.baseline.name,
                 model: self.values.model != self.baseline.model
+                    || self.values.model_tier != self.baseline.model_tier
                     || self.values.effort != self.baseline.effort,
                 advanced: self.values.scout_model != self.baseline.scout_model
                     || self.values.scout_effort != self.baseline.scout_effort,
@@ -203,15 +207,25 @@ pub fn attached_integration(
 
 fn model_controls(
     model: &Option<String>,
+    model_tier: Option<&str>,
     effort: &Option<String>,
     models: &ModelsState,
     tiers: &TierModelsState,
     scout: bool,
 ) -> ModelControls {
-    let selection = match model.as_deref() {
-        None => ModelSelection::CanvasDefault,
-        Some(value @ ("cheap" | "normal" | "powerful")) => ModelSelection::Tier(value.into()),
-        Some(value) => ModelSelection::Direct(value.into()),
+    // Scout retains its existing string-tier contract. Main model pins do not.
+    let tier = model_tier.or_else(|| {
+        scout
+            .then_some(model.as_deref())
+            .flatten()
+            .filter(|value| matches!(*value, "cheap" | "normal" | "powerful"))
+    });
+    let selection = if let Some(value) = tier {
+        ModelSelection::Tier(value.into())
+    } else if let Some(value) = model {
+        ModelSelection::Direct(value.clone())
+    } else {
+        ModelSelection::CanvasDefault
     };
     let mut configurations: Vec<_> = models
         .models
@@ -223,9 +237,7 @@ fn model_controls(
         })
         .collect();
     if let Some(id) = model {
-        if !matches!(id.as_str(), "cheap" | "normal" | "powerful")
-            && !configurations.iter().any(|choice| &choice.id == id)
-        {
+        if tier.is_none() && !configurations.iter().any(|choice| &choice.id == id) {
             configurations.push(Choice {
                 id: id.clone(),
                 label: format!("{id} · current override"),
@@ -242,7 +254,7 @@ fn model_controls(
             })
             .collect(),
         configurations,
-        effective: match model.as_deref() {
+        effective: match tier {
             Some("cheap") => tiers.tiers.cheap.clone(),
             Some("normal") => tiers.tiers.normal.clone(),
             Some("powerful") => tiers.tiers.powerful.clone(),
@@ -261,6 +273,18 @@ fn model_controls(
             .collect(),
         inherited_effort: if scout {
             "Agent effort".into()
+        } else if let Some(tier) = model_tier {
+            match tiers.tiers.efforts.as_ref() {
+                Some(efforts) => match tier {
+                    "cheap" => efforts.cheap.as_ref(),
+                    "normal" => efforts.normal.as_ref(),
+                    "powerful" => efforts.powerful.as_ref(),
+                    _ => None,
+                }
+                .cloned()
+                .unwrap_or_else(|| "Not adjustable".into()),
+                None => "Tier default".into(),
+            }
         } else {
             tiers.default_reasoning_effort.clone()
         },

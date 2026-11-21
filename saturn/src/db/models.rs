@@ -79,7 +79,9 @@ pub struct Agent {
     pub parent_id: Option<String>,      // Who spawned this agent
     pub idle_timeout_secs: Option<i64>, // NULL = global default, 0 = immortal
     pub system_prompt: Option<String>,  // Per-agent system prompt addendum
-    pub model: Option<String>,          // Per-agent model string (NULL = default tier)
+    pub model: Option<String>, // Concrete/operator pin; NULL = default unless model_tier is set.
+    /// Explicit tier binding; legacy model aliases are never reinterpreted.
+    pub model_tier: Option<String>,
     // Per-agent effort override (NULL = global default)
     pub reasoning_effort: Option<String>,
     pub created_at: i64,
@@ -667,6 +669,8 @@ pub struct AgentRow {
     pub idle_timeout_secs: Option<i64>,
     pub system_prompt: Option<String>,
     pub model: Option<String>,
+    /// Explicit tier binding; legacy model aliases are never reinterpreted.
+    pub model_tier: Option<String>,
     pub reasoning_effort: Option<String>,
     pub created_at: i64,
     pub auto_terminate_after_callback: i64, // INTEGER 0/1, converted to bool

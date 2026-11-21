@@ -566,7 +566,8 @@ Create a new agent via the API. Agents created this way have no parent and defau
   "role": "string",                // optional
   "idle_timeout_secs": 0,          // optional, default 0 (immortal)
   "system_prompt": "string",       // optional, per-agent system prompt addendum (stored raw)
-  "model": "string",               // optional, model id OR a namespaced name that exists
+  "model": "string",               // optional, concrete/operator model pin
+  "model_tier": "cheap",           // optional, cheap|normal|powerful; exclusive with model
   "reasoning_effort": "string"     // optional, "off"|"low"|"medium"|"high"|"xhigh"|"max" (null = inherit tier/model default)
 }
 ```
@@ -579,13 +580,18 @@ via REST they stay literal.
 `model` uses the [`GET /models` value contract](#get-models): a built-in ID, operator `[models.*]`
 alias, built-in `genai_name`, or registered custom-provider name. Bare unresolved namespaces are
 rejected. Saturn stores the value verbatim but resolves it each turn, so operator alias edits reach
-existing agents; write-time validation rejects typos.
+existing agents; write-time validation rejects typos. Existing operator aliases named
+`cheap`, `normal`, or `powerful` remain direct pins and are never implicitly reinterpreted.
+Use `model_tier` for an explicit tier binding: its symbolic identity is stored and its model
+and default reasoning effort resolve from current tier settings each turn. Non-null `model`
+and `model_tier` together return `conflicting_model_binding`; invalid tiers return
+`invalid_model_tier`. GET responses expose both nullable fields.
 
 **Response:** `Agent` (201)
 
-**Status:** 201, 400 (`invalid_title`, `unknown_model`, `invalid_reasoning_effort`), 409 (`name_collision`), 500
+**Status:** 201, 400 (`invalid_title`, `unknown_model`, `invalid_model_tier`, `conflicting_model_binding`, `invalid_reasoning_effort`), 409 (`name_collision`), 500
 
-**Behavior:** Creates an idle agent with `parent_id: null`. Emits `agent.spawned` SSE event. If `idle_timeout_secs` is omitted, defaults to `0` (immortal). If `model` is omitted, the agent uses the default tier model. The agent is immediately available for messages and integration attachments.
+**Behavior:** Creates an idle agent with `parent_id: null`. Emits `agent.spawned` SSE event. If `idle_timeout_secs` is omitted, defaults to `0` (immortal). If neither `model` nor `model_tier` is set, the agent uses the default tier model. The agent is immediately available for messages and integration attachments.
 
 ---
 
@@ -608,7 +614,8 @@ Update an agent's mutable fields. Partial update — only provided fields are ch
   "role": "string",                // optional
   "idle_timeout_secs": 0,          // optional
   "system_prompt": "string",       // optional
-  "model": "string | null",        // optional, tri-state: model id OR a namespaced name that exists (null = tier default)
+  "model": "string | null",        // optional, concrete/operator pin
+  "model_tier": "string | null",   // optional, cheap|normal|powerful
   "reasoning_effort": "string | null", // optional, tri-state: "off"|"low"|"medium"|"high"|"xhigh"|"max" (null = inherit tier/model default)
   "skill_scout_model": "string | null",   // optional, tri-state: tier keyword OR model id (null = canvas default)
   "skill_scout_reasoning_effort": "string | null", // optional, tri-state: same enum as reasoning_effort (null = inherit the agent's effort)
@@ -618,14 +625,21 @@ Update an agent's mutable fields. Partial update — only provided fields are ch
 }
 ```
 
-`model`, `reasoning_effort`, both `skill_scout_*` fields, and all three `avatar_*` fields are
+`model`, `model_tier`, `reasoning_effort`, both `skill_scout_*` fields, and all three `avatar_*` fields are
 tri-state: omitted leaves unchanged, `null` clears, and a value sets. Other fields are
 omitted-or-value.
 
 - `avatar_path`/`avatar_source_path` are upload paths; `avatar_transform` is opaque [crop
   state](models.md#avatartransform). Malformed transforms get 422, but the runtime otherwise does
   not validate these fields or file existence.
-- `model` follows POST `/agents`; invalid values return `unknown_model`, and null restores the default tier.
+- `model` follows POST `/agents`; invalid values return `unknown_model`. A present `model`
+  replaces the previous binding and clears its tier unless a tier is supplied in the same request.
+- A non-null `model_tier` replaces the previous direct pin; a non-null `model` and
+  non-null `model_tier` in one request are rejected. Invalid tiers return `invalid_model_tier`.
+  Omit both fields to preserve the binding. `{"model":null,"model_tier":null}` clears both
+  to the default tier; `{"model_tier":null}` clears only the tier and preserves any direct pin.
+  Tier-aware clients send `{"model":null,"model_tier":"cheap"}` for a tier and
+  `{"model":"cheap","model_tier":null}` for an operator alias named cheap.
 - `reasoning_effort` accepts `off`/`low`/`medium`/`high`/`xhigh`/`max`; null inherits the tier/model default (see `POST /settings/tier-models` dispatch resolution).
 - `skill_scout_model` accepts those model values plus `cheap`/`normal`/`powerful`, resolved at fork
   time; null restores `config.skills.scout.default_model`.
@@ -634,7 +648,7 @@ omitted-or-value.
 
 **Response:** `Agent`
 
-**Status:** 200, 400 (`invalid_title`, `unknown_model`, `invalid_reasoning_effort`), 404 (`not_found`), 409 (`agent_terminated`, `name_collision`), 500
+**Status:** 200, 400 (`invalid_title`, `unknown_model`, `invalid_model_tier`, `conflicting_model_binding`, `invalid_reasoning_effort`), 404 (`not_found`), 409 (`agent_terminated`, `name_collision`), 500
 
 **Behavior:** Rejects updates to terminated agents. The `system_prompt` field is appended to the agent's system prompt (after the global addendum) at the start of each turn. When `system_prompt` is changed to a new value, a passive `system` notice ("Your instructions were updated…") is appended to that agent's history (not its inbox) so it re-reads its prompt on its **next** real turn — this does not make the agent dispatch-ready and never burns a turn. The append emits a display-only `agent.history_updated` SSE (no `message.sent`). An unchanged or omitted `system_prompt` appends nothing.
 

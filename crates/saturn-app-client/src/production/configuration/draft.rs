@@ -8,6 +8,7 @@ pub struct AgentValues {
     pub name: String,
     pub instructions: String,
     pub model: Option<String>,
+    pub model_tier: Option<String>,
     pub effort: Option<String>,
     pub scout_model: Option<String>,
     pub scout_effort: Option<String>,
@@ -25,6 +26,7 @@ pub struct AgentPatch {
     pub name: Option<String>,
     pub instructions: Option<String>,
     pub model: Override<String>,
+    pub model_tier: Override<String>,
     pub effort: Override<String>,
     pub scout_model: Override<String>,
     pub scout_effort: Override<String>,
@@ -59,6 +61,7 @@ impl AgentPatch {
                 &current.instructions,
             )
             || field(&self.model, &baseline.model, &current.model)
+            || field(&self.model_tier, &baseline.model_tier, &current.model_tier)
             || field(&self.effort, &baseline.effort, &current.effort)
             || field(
                 &self.scout_model,
@@ -88,17 +91,29 @@ impl AgentValues {
             || instructions && self.instructions != baseline.instructions
             || config
                 && (self.model != baseline.model
+                    || self.model_tier != baseline.model_tier
                     || self.effort != baseline.effort
                     || self.scout_model != baseline.scout_model
                     || self.scout_effort != baseline.scout_effort);
         if !changed {
             return None;
         }
+        // Model and tier form one identity: send both when either changes.
+        let binding_changed =
+            config && (self.model != baseline.model || self.model_tier != baseline.model_tier);
+        fn binding_patch(changed: bool, value: &Option<String>) -> Override<String> {
+            if !changed {
+                Override::Omit
+            } else {
+                value.clone().map(Override::Set).unwrap_or(Override::Clear)
+            }
+        }
         Some(AgentPatch {
             name: (name && self.name != baseline.name).then(|| self.name.clone()),
             instructions: (instructions && self.instructions != baseline.instructions)
                 .then(|| self.instructions.clone()),
-            model: changed_override(config, &baseline.model, &self.model),
+            model: binding_patch(binding_changed, &self.model),
+            model_tier: binding_patch(binding_changed, &self.model_tier),
             effort: changed_override(config, &baseline.effort, &self.effort),
             scout_model: changed_override(config, &baseline.scout_model, &self.scout_model),
             scout_effort: changed_override(config, &baseline.scout_effort, &self.scout_effort),
@@ -135,8 +150,11 @@ impl AgentValues {
         if part == SavePart::Instructions || self.instructions == old.instructions {
             self.instructions = canonical.instructions.clone();
         }
-        if part == SavePart::Configuration || self.model == old.model {
+        if part == SavePart::Configuration
+            || (self.model == old.model && self.model_tier == old.model_tier)
+        {
             self.model = canonical.model.clone();
+            self.model_tier = canonical.model_tier.clone();
         }
         if part == SavePart::Configuration || self.effort == old.effort {
             self.effort = canonical.effort.clone();
@@ -153,11 +171,52 @@ impl AgentValues {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn explicit_tier_changes_are_atomic_and_distinct_from_colliding_direct_pins() {
+        let baseline = AgentValues {
+            name: "Atlas".into(),
+            model: Some("cheap".into()),
+            ..Default::default()
+        };
+        let tier = AgentValues {
+            model: None,
+            model_tier: Some("cheap".into()),
+            ..baseline.clone()
+        };
+        let patch = tier
+            .patch(&baseline, true, SavePart::Configuration)
+            .unwrap();
+        assert_eq!(patch.model, Override::Clear);
+        assert_eq!(patch.model_tier, Override::Set("cheap".into()));
+        let other_tier = AgentValues {
+            model_tier: Some("normal".into()),
+            ..tier.clone()
+        };
+        let patch = other_tier
+            .patch(&tier, true, SavePart::Configuration)
+            .unwrap();
+        assert_eq!(patch.model, Override::Clear);
+        assert_eq!(patch.model_tier, Override::Set("normal".into()));
+        let peer_pin = AgentValues {
+            model: Some("peer".into()),
+            model_tier: None,
+            ..tier.clone()
+        };
+        assert!(patch.conflicts(&tier, &peer_pin));
+        let mut draft = tier.clone();
+        draft.instructions = "Unsaved instructions".into();
+        draft.reconcile(&tier, &peer_pin, SavePart::Name);
+        assert_eq!(draft.model, peer_pin.model);
+        assert_eq!(draft.model_tier, None);
+        assert_eq!(draft.instructions, "Unsaved instructions");
+    }
+
     fn saved() -> AgentValues {
         AgentValues {
             name: "Atlas".into(),
             instructions: "Original".into(),
             model: Some("powerful".into()),
+            model_tier: None,
             effort: Some("high".into()),
             scout_model: Some("cheap".into()),
             scout_effort: None,
@@ -215,6 +274,7 @@ mod tests {
             name: "Renamed".into(),
             instructions: "Uncommitted instructions".into(),
             model: Some("new-model".into()),
+            model_tier: None,
             effort: Some("high".into()),
             scout_model: Some("scout-model".into()),
             scout_effort: Some("low".into()),

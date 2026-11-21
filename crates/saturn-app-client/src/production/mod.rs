@@ -239,6 +239,8 @@ pub(crate) fn ProductionRoot() -> Element {
                                 );
                                 node.prompt_addendum = response.system_prompt;
                                 node.model = response.model;
+                                node.model_tier = response.model_tier;
+                                node.model_binding_edited = false;
                                 node.reasoning_effort = response.reasoning_effort;
                                 node.skill_scout_model = response.skill_scout_model;
                                 node.skill_scout_reasoning_effort =
