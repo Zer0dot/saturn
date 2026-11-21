@@ -92,7 +92,8 @@ pub(crate) fn ProductionRoot() -> Element {
             launcher_creation.set(LauncherCreation::default());
         }
     });
-    let rail = rail::use_rail();
+    let wait = rail::use_wait_projection(try_use_context());
+    let rail = rail::use_rail(wait);
     nav.navigation.stuck_agents = rail.stuck;
     nav.navigation.recent_sent = rail.recent;
     let on_management_committed =
@@ -111,6 +112,7 @@ pub(crate) fn ProductionRoot() -> Element {
     let config = configuration::use_configuration_with_controls(
         chat.create.clone(),
         chat.files.clone(),
+        wait,
         on_management_committed,
         use_callback(move |intent| resume_route.peek().call(intent)),
     );

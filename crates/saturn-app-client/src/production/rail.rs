@@ -5,6 +5,7 @@
 
 use crate::models::{CurrentUserState, RecentSendsState, WorkState};
 use dioxus::prelude::*;
+use std::collections::BTreeSet;
 
 /// Server rows fetched; the rail shows the first five that resolve to live agents.
 const RECENT_FETCH_LIMIT: u32 = 20;
@@ -19,7 +20,42 @@ pub(super) struct RailProjection {
     pub recent: Vec<String>,
 }
 
-pub(super) fn use_rail() -> RailProjection {
+#[derive(Clone, Copy)]
+pub(super) struct WaitProjection {
+    pub pairs: Memo<BTreeSet<(String, String)>>,
+    pub stuck: Memo<BTreeSet<String>>,
+}
+
+pub(super) fn use_wait_projection(work: Option<Signal<WorkState>>) -> WaitProjection {
+    let pairs = use_memo(move || {
+        work.map(|work| {
+            work.read()
+                .graph
+                .pairs()
+                .into_iter()
+                .map(|(from, to)| (from.to_owned(), to.to_owned()))
+                .collect()
+        })
+        .unwrap_or_default()
+    });
+    let stuck = use_memo(move || {
+        // Cycles depend only on distinct directed pairs, not callback counts,
+        // fetch bookkeeping, or labels on the current graph.
+        let _pairs = pairs.read();
+        #[cfg(test)]
+        CYCLE_RUNS.with(|runs| runs.set(runs.get() + 1));
+        work.map(|work| work.peek().graph.stuck_agents())
+            .unwrap_or_default()
+    });
+    WaitProjection { pairs, stuck }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static CYCLE_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn use_rail(wait: WaitProjection) -> RailProjection {
     let current_user = use_context::<Signal<CurrentUserState>>();
     let mut recent = use_context::<Signal<RecentSendsState>>();
     let mut work = use_context::<Signal<WorkState>>();
@@ -60,7 +96,7 @@ pub(super) fn use_rail() -> RailProjection {
         });
     });
 
-    let stuck = work.read().graph.stuck_agents().into_iter().collect();
+    let stuck = wait.stuck.read().iter().cloned().collect();
     let recent = recent.read().agents.clone();
     RailProjection { stuck, recent }
 }

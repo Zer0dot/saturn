@@ -72,7 +72,8 @@ pub(super) fn nodes(graph: &GraphState) -> HashMap<String, NavigationNode> {
         .collect()
 }
 
-pub fn rows(graph: &GraphState, favorites: &HashSet<String>, connected: bool) -> Vec<AgentRow> {
+#[cfg(test)]
+fn rows(graph: &GraphState, favorites: &HashSet<String>, connected: bool) -> Vec<AgentRow> {
     rows_from_nodes(&nodes(graph), favorites, connected)
 }
 

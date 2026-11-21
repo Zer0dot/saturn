@@ -66,15 +66,52 @@ impl WorkMapModel {
         self.members().into_iter().collect::<Vec<_>>().join(" ")
     }
 
-    pub fn layout(&self) -> MapLayout {
+    fn layout_inputs(&self) -> LayoutInputs {
         let working = self
             .agents
             .iter()
             .filter(|a| a.status == AgentStatus::Working)
             .map(|a| a.id.clone())
             .collect();
-        layout(&self.members(), &self.pairs, &working)
+        LayoutInputs {
+            members: self.members(),
+            pairs: self.pairs.clone(),
+            working,
+        }
     }
+
+    pub fn layout(&self) -> MapLayout {
+        self.layout_inputs().layout()
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct LayoutInputs {
+    members: BTreeSet<String>,
+    pairs: BTreeSet<(String, String)>,
+    working: BTreeSet<String>,
+}
+
+impl LayoutInputs {
+    fn layout(&self) -> MapLayout {
+        layout(&self.members, &self.pairs, &self.working)
+    }
+}
+
+fn use_layout(model: &WorkMapModel) -> Memo<MapLayout> {
+    // Selection, labels and camera do not affect geometry. Working agents
+    // need extra arrow clearance, so that subset is part of the key.
+    let inputs = model.layout_inputs();
+    use_memo(use_reactive!(|inputs| {
+        #[cfg(test)]
+        LAYOUT_RUNS.with(|runs| runs.set(runs.get() + 1));
+        inputs.layout()
+    }))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static LAYOUT_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Edge draw class and paint order: plain, then edges touching `highlight`,
@@ -139,7 +176,8 @@ pub fn WorkMap(
     #[props(default)]
     highlight: Option<String>,
 ) -> Element {
-    let lay = model.layout();
+    let layout = use_layout(&model);
+    let lay = layout.read();
     let key = model.group_key();
     let canvas_id = format!("{}-work-map", model.instance);
     let highlight = highlight.unwrap_or_else(|| model.selected.clone());
@@ -568,5 +606,87 @@ impl WidthObserver {
 impl Drop for WidthObserver {
     fn drop(&mut self) {
         self.observer.disconnect();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::surfaces::shell::AvatarShape;
+    use dioxus::dioxus_core::NoOpMutations;
+    use std::cell::{Cell, RefCell};
+
+    type Inputs = (Signal<WorkMapModel>, Signal<Option<String>>);
+    thread_local! {
+        static INPUTS: RefCell<Option<Inputs>> = const { RefCell::new(None) };
+    }
+
+    fn root() -> Element {
+        let model = use_signal(|| WorkMapModel {
+            instance: "geometry-test".into(),
+            agents: ["a", "b"]
+                .map(|id| AgentRow {
+                    id: id.into(),
+                    name: id.into(),
+                    role: String::new(),
+                    initial: id.to_uppercase(),
+                    avatar_src: None,
+                    shape: AvatarShape::Circle,
+                    depth: 0,
+                    status: AgentStatus::Idle,
+                    stale: false,
+                    favorite: false,
+                })
+                .to_vec(),
+            pairs: [("a".into(), "b".into())].into(),
+            stuck: BTreeSet::new(),
+            selected: "a".into(),
+        });
+        let highlight = use_signal(|| None::<String>);
+        INPUTS.with(|slot| *slot.borrow_mut() = Some((model, highlight)));
+        rsx! { WorkMap { model: model(), highlight: highlight(), on_select: move |_: String| {} } }
+    }
+
+    #[test]
+    fn camera_and_highlight_reuse_geometry_but_working_clearance_updates() {
+        LAYOUT_RUNS.with(|runs| runs.set(0));
+        let mut dom = VirtualDom::new(root);
+        dom.rebuild_in_place();
+        let (mut model, mut highlight) = INPUTS.with(|slot| slot.borrow().unwrap());
+        let before = dioxus_ssr::render(&dom);
+        assert_eq!(LAYOUT_RUNS.with(Cell::get), 1);
+        assert!(!before.contains("work-map-fit"));
+        dom.in_runtime(|| {
+            CAMERAS.write().insert(
+                "a b".into(),
+                Camera {
+                    x: 5.,
+                    y: 15.,
+                    zoom: 1.,
+                    fit: false,
+                },
+            );
+        });
+        dom.render_immediate(&mut NoOpMutations);
+        assert!(dioxus_ssr::render(&dom).contains("work-map-fit"));
+        assert_eq!(LAYOUT_RUNS.with(Cell::get), 1);
+
+        dom.in_runtime(|| {
+            highlight.set(Some("b".into()));
+            model.write().agents[1].name = "Named".into();
+        });
+        dom.render_immediate(&mut NoOpMutations);
+        assert!(dioxus_ssr::render(&dom).contains("Named, Idle"));
+        assert_eq!(LAYOUT_RUNS.with(Cell::get), 1);
+
+        dom.in_runtime(|| model.write().agents[1].status = AgentStatus::Working);
+        dom.render_immediate(&mut NoOpMutations);
+        let after = dioxus_ssr::render(&dom);
+        let expected = model.peek().layout().edges[0].path.clone();
+        assert!(
+            after.contains(&expected) && !before.contains(&expected),
+            "working endpoint changes the drawn arrow"
+        );
+        assert_eq!(LAYOUT_RUNS.with(Cell::get), 2);
     }
 }
