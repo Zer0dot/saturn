@@ -34,6 +34,10 @@ impl AskedQuestionsState {
     pub fn push(&mut self, target_id: String, q: AskedQuestion) {
         let entries = self.by_target.entry(target_id.clone()).or_default();
         if let Some(existing) = entries.iter_mut().find(|e| e.callback_id == q.callback_id) {
+            if existing.skill_name.is_none() && q.skill_name.is_some() {
+                existing.skill_name = q.skill_name;
+                *self.invalidations.entry(target_id.clone()).or_insert(0) += 1;
+            }
             if existing.exchange_id.is_none() && q.exchange_id.is_some() {
                 existing.exchange_id = q.exchange_id;
                 *self.invalidations.entry(target_id).or_insert(0) += 1;
@@ -99,6 +103,10 @@ impl AskedQuestionsState {
         for q in fetched {
             match entries.iter_mut().find(|e| e.callback_id == q.callback_id) {
                 Some(existing) => {
+                    if q.skill_name.is_some() && existing.skill_name != q.skill_name {
+                        existing.skill_name = q.skill_name;
+                        changed = true;
+                    }
                     if (!existing.status.is_terminal() || q.status.is_terminal())
                         && existing.status != q.status
                     {
@@ -137,6 +145,7 @@ pub struct AskedPage {
 pub struct AskedQuestion {
     pub callback_id: String,
     pub exchange_id: Option<String>,
+    pub skill_name: Option<String>,
     pub asker: Asker,
     pub fork_id: String,
     pub question: String,
@@ -144,6 +153,13 @@ pub struct AskedQuestion {
     /// Seconds since epoch (matches `helpers::format::relative_time`).
     pub asked_at: f64,
     pub status: AskedQuestionStatus,
+}
+
+#[cfg(feature = "ui-production")]
+impl AskedQuestion {
+    pub fn invoked_skill(&self) -> Option<&str> {
+        self.skill_name.as_deref().filter(|name| !name.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -179,8 +195,26 @@ impl AskedQuestionStatus {
 mod asked_tests {
     use super::*;
 
+    #[test]
+    fn refresh_enriches_skill_provenance_without_regressing_live_resolution() {
+        let mut state = AskedQuestionsState::default();
+        let status = AskedQuestionStatus::Resolved {
+            response: "Done".into(),
+            options: vec![],
+            at: 2.0,
+        };
+        state.push("atlas".into(), q("skill", status.clone()));
+        let mut backfill = q("skill", AskedQuestionStatus::Pending);
+        backfill.skill_name = Some("review-build".into());
+        state.merge_refresh("atlas".into(), vec![backfill]);
+        let row = &state.by_target["atlas"][0];
+        assert_eq!(row.skill_name.as_deref(), Some("review-build"));
+        assert_eq!(row.status, status);
+    }
+
     fn q(cb: &str, status: AskedQuestionStatus) -> AskedQuestion {
         AskedQuestion {
+            skill_name: None,
             callback_id: cb.to_string(),
             exchange_id: None,
             asker: Asker::Agent("a".to_string()),

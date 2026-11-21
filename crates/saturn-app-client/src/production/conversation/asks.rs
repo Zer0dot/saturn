@@ -163,6 +163,7 @@ impl Asks {
                     self.asked.write().push(
                         target.clone(),
                         AskedQuestion {
+                            skill_name: None,
                             callback_id: response.callback_id.clone(),
                             exchange_id: Some(response.exchange_id.clone()),
                             asker,
@@ -363,6 +364,7 @@ impl Asks {
                     self.asked.write().push(
                         target.clone(),
                         AskedQuestion {
+                            skill_name: None,
                             callback_id: response.callback_id,
                             exchange_id: Some(exchange_id.clone()),
                             asker,
@@ -652,8 +654,15 @@ impl Asks {
                 .total_cmp(&b.asked_at)
                 .then(a.callback_id.cmp(&b.callback_id))
         });
+        let mut entries = Vec::new();
         let mut groups: Vec<(String, Vec<AskedQuestion>)> = Vec::new();
         for question in rows {
+            // Skill callbacks are activities regardless of who invoked them;
+            // never group them into human Ask cards or local continuations.
+            if let Some(skill) = question.invoked_skill() {
+                entries.extend(project_skill(&question, skill));
+                continue;
+            }
             let id = question
                 .exchange_id
                 .clone()
@@ -664,7 +673,6 @@ impl Asks {
                 groups.push((id, vec![question]));
             }
         }
-        let mut entries = Vec::new();
         for (id, rows) in groups {
             let question = &rows[0];
             let state = self.state.read();
@@ -715,11 +723,49 @@ fn ask_event(id: String, arrival_label: String, detail: ActivityDetail) -> Trans
     })
 }
 
+fn project_skill(question: &AskedQuestion, skill: &str) -> Vec<Timed<TranscriptEntry>> {
+    let id = format!("ask-{}", question.callback_id);
+    let event = |id, status: &str, detail: String| {
+        ask_event(
+            id,
+            format!("Used {skill}"),
+            ActivityDetail::Tool {
+                name: format!("Skill · {skill}"),
+                status: status.into(),
+                detail,
+            },
+        )
+    };
+    let mut entries = vec![Timed::millis(
+        question.asked_at,
+        event(id.clone(), "Started", format!("Used {skill}")),
+    )];
+    match &question.status {
+        AskedQuestionStatus::Resolved { response, at, .. } => entries.push(Timed::millis(
+            at.max(question.asked_at),
+            event(format!("{id}-answer"), "Completed", response.clone()),
+        )),
+        AskedQuestionStatus::Failed { at, reason } => entries.push(Timed::millis(
+            at.max(question.asked_at),
+            event(
+                format!("{id}-failed"),
+                "Failed",
+                crate::helpers::format::friendly_callback_reason(reason).into(),
+            ),
+        )),
+        AskedQuestionStatus::Pending => {}
+    }
+    entries
+}
+
 pub(super) fn project_ask(
     question: AskedQuestion,
     name: String,
     respondent: String,
 ) -> Vec<Timed<TranscriptEntry>> {
+    if let Some(skill) = question.invoked_skill() {
+        return project_skill(&question, skill);
+    }
     let id = format!("ask-{}", question.callback_id);
     let resolved = matches!(&question.status, AskedQuestionStatus::Resolved { .. });
     let mut entries = vec![Timed::millis(
@@ -874,6 +920,9 @@ pub(super) fn use_asks(actions: Actions) -> Asks {
                         .unwrap_or_default();
                     let mut seen = std::collections::HashSet::new();
                     for row in rows {
+                        if row.invoked_skill().is_some() {
+                            continue;
+                        }
                         let id = row
                             .exchange_id
                             .clone()
@@ -926,6 +975,7 @@ mod chronology_tests {
     use super::*;
     fn question(status: AskedQuestionStatus) -> AskedQuestion {
         AskedQuestion {
+            skill_name: None,
             callback_id: "stable-callback".into(),
             exchange_id: None,
             asker: Asker::Agent("asker".into()),
@@ -942,6 +992,64 @@ mod chronology_tests {
         };
         block
     }
+    #[test]
+    fn skill_invocation_and_result_use_skill_labels_not_self_ask_labels() {
+        for status in [
+            AskedQuestionStatus::Pending,
+            AskedQuestionStatus::Resolved {
+                response: "Build verified".into(),
+                options: vec![],
+                at: 3_000.0,
+            },
+            AskedQuestionStatus::Failed {
+                reason: "responder_terminated".into(),
+                at: 4_000.0,
+            },
+        ] {
+            let mut question = question(status.clone());
+            question.skill_name = Some("review-build".into());
+            let entries = project_ask(question, "Atlas".into(), "Atlas".into());
+            assert_eq!(entries.len(), if status.is_terminal() { 2 } else { 1 });
+            for entry in &entries {
+                let event = &block(entry).events[0];
+                assert_eq!(event.arrival_label, "Used review-build");
+                assert!(matches!(event.detail, ActivityDetail::Tool { .. }));
+            }
+            if let AskedQuestionStatus::Resolved { response, .. } = status {
+                let ActivityDetail::Tool { detail, status, .. } =
+                    &block(&entries[1]).events[0].detail
+                else {
+                    panic!("skill result");
+                };
+                assert_eq!(detail, &response);
+                assert_eq!(status, "Completed");
+            }
+        }
+    }
+
+    #[test]
+    fn genuine_self_asks_with_skill_like_text_keep_question_and_answer_labels() {
+        let mut question = question(AskedQuestionStatus::Resolved {
+            response: "Answer".into(),
+            options: vec![],
+            at: 3_000.0,
+        });
+        question.question = "skill:review-build".into();
+        let entries = project_ask(question, "Atlas".into(), "Atlas".into());
+        assert_eq!(
+            block(&entries[0]).events[0].arrival_label,
+            "Atlas asked Atlas"
+        );
+        assert_eq!(
+            block(&entries[1]).events[0].arrival_label,
+            "Atlas answered Atlas"
+        );
+        assert!(matches!(
+            block(&entries[0]).events[0].detail,
+            ActivityDetail::Ask(_)
+        ));
+    }
+
     #[test]
     fn terminal_updates_preserve_question_identity_and_arrival_label() {
         let pending = project_ask(
@@ -1113,5 +1221,72 @@ mod exchange_tests {
         let mut invalid = original;
         invalid.turns[0].status = "unknown".into();
         assert!(!invalid.valid_for("target", "root"));
+    }
+}
+
+#[cfg(test)]
+mod skill_entry_tests {
+    use super::*;
+
+    fn root() -> Element {
+        let actions = Actions {
+            flow: use_signal(Default::default),
+            drafts: use_signal(Default::default),
+            ui: use_signal(Default::default),
+            graph: use_signal(Default::default),
+            user: use_signal(Default::default),
+            uploads: use_signal(Default::default),
+            provider_keys: use_signal(Default::default),
+            models: use_signal(Default::default),
+            create_resolver: use_signal(|| Callback::new(|_| None)),
+            create_committed: use_signal(|| Callback::new(|_| {})),
+        };
+        let asks = Asks {
+            state: use_signal(AskState::default),
+            actions,
+            history: use_signal(Default::default),
+            toasts: use_signal(Default::default),
+            asked: use_signal(|| {
+                let mut state = AskedQuestionsState::default();
+                let mut rows = Vec::new();
+                for (id, skill) in [("skill", Some("review-build")), ("ordinary", None)] {
+                    let row: api::AskedQuestionRow = serde_json::from_value(serde_json::json!({
+                        "id": id, "exchange_id": "shared", "skill_name": skill,
+                        "to_agent": id, "asker": {"kind": "user", "id": "u"},
+                        "question": "skill:review-build", "created_at": 1,
+                        "resolved_at": 2, "status": "fulfilled", "response_payload": "Result"
+                    }))
+                    .unwrap();
+                    rows.push(row.into());
+                }
+                state.hydrate_page("target".into(), rows, ASKED_PAGE_SIZE);
+                state
+            }),
+        };
+        let entries = asks.entries("target");
+        assert_eq!(entries.len(), 3);
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| matches!(entry.value, TranscriptEntry::Ask(_)))
+                .count(),
+            1
+        );
+        for entry in entries.iter().filter_map(|entry| match &entry.value {
+            TranscriptEntry::Activity(block) => Some(block),
+            _ => None,
+        }) {
+            assert_eq!(entry.events[0].arrival_label, "Used review-build");
+            assert!(matches!(
+                entry.events[0].detail,
+                ActivityDetail::Tool { .. }
+            ));
+        }
+        rsx! {}
+    }
+
+    #[test]
+    fn user_skill_dispatch_precedes_inline_ask_grouping_even_for_same_exchange() {
+        VirtualDom::new(root).rebuild_in_place();
     }
 }

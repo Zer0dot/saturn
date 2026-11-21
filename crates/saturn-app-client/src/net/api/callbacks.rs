@@ -90,6 +90,8 @@ pub struct AskedQuestionRow {
     pub id: String,
     #[serde(default)]
     pub exchange_id: Option<String>,
+    #[serde(default)]
+    pub skill_name: Option<String>,
     pub asker: AskerRef,
     /// The answering ephemeral fork; persistent target is the route param.
     pub to_agent: String,
@@ -132,6 +134,7 @@ impl From<AskedQuestionRow> for AskedQuestion {
         AskedQuestion {
             callback_id: row.id,
             exchange_id: row.exchange_id,
+            skill_name: row.skill_name,
             asker,
             fork_id: row.to_agent,
             question: row.question.unwrap_or_default(),
@@ -223,6 +226,7 @@ mod tests {
 
     fn row(kind: &str, id: Option<&str>, status: &str) -> AskedQuestionRow {
         AskedQuestionRow {
+            skill_name: None,
             id: "cb1".to_string(),
             exchange_id: None,
             asker: AskerRef {
@@ -238,6 +242,23 @@ mod tests {
             resolved_at: Some(1_900),
             fail_reason: Some("responder_terminated".to_string()),
         }
+    }
+
+    #[test]
+    fn callback_wire_retains_explicit_skill_provenance_and_accepts_legacy_rows() {
+        let mut wire = serde_json::json!({
+            "id":"skill-callback", "asker":{"kind":"agent", "id":"atlas"},
+            "to_agent":"fork", "created_at":1, "status":"pending",
+            "question":"skill:review-build"
+        });
+        let legacy: AskedQuestionRow = serde_json::from_value(wire.clone()).unwrap();
+        assert!(AskedQuestion::from(legacy).skill_name.is_none());
+        wire["skill_name"] = "review-build".into();
+        let current: AskedQuestionRow = serde_json::from_value(wire).unwrap();
+        assert_eq!(
+            AskedQuestion::from(current).skill_name.as_deref(),
+            Some("review-build")
+        );
     }
 
     #[test]

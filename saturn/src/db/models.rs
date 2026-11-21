@@ -444,6 +444,9 @@ pub struct Callback {
     pub last_pinged_at: Option<i64>,
     // If set, only this user can answer (ask_user targeting)
     pub target_user_id: Option<String>,
+    /// Explicit skill-fork provenance, independent of question text and titles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_name: Option<String>,
     pub question: Option<String>, // Question text from ask_user/ask_agent
     pub options: Option<Vec<String>>, // Choices; None if free-form
     /// Batched `ask_user` (2+ questions as one unit): `Some` only when a
@@ -724,6 +727,7 @@ pub struct CallbackRow {
     pub expected_wait_secs: i64,
     pub last_pinged_at: Option<i64>,
     pub target_user_id: Option<String>,
+    pub skill_name: Option<String>,
     pub question: Option<String>,
     pub options: Option<String>, // JSON array from DB
     // JSON array of {question, options} from DB; NULL unless batched

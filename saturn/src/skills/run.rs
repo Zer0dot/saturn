@@ -120,17 +120,12 @@ pub async fn spawn_skill_fork(
             .await
             .map_err(|e| format!("Failed to seed skill procedure: {}", e))?;
 
-        let callback = db::create_callback(
+        let callback = db::create_skill_callback(
             pool,
             &p.asker,
-            Some(&fork.id),
+            &fork.id,
             p.callback_ping_interval,
-            None,
-            Some(&format!("skill:{}", p.skill_name)),
-            None,
-            None,
-            None,
-            None,
+            p.skill_name,
         )
         .await
         .map_err(|e| format!("Failed to create callback: {}", e))?;

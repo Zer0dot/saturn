@@ -1089,6 +1089,7 @@ mod timeline_projection_tests {
     use crate::models::{AskedQuestion, AskedQuestionStatus, Asker, HistoryEntry};
     fn question(status: AskedQuestionStatus) -> AskedQuestion {
         AskedQuestion {
+            skill_name: None,
             callback_id: "cb".into(),
             exchange_id: None,
             asker: Asker::User("u".into()),

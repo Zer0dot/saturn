@@ -58,6 +58,7 @@ pub(super) fn row_to_callback(r: CallbackRow) -> Callback {
         expected_wait_secs: r.expected_wait_secs,
         last_pinged_at: r.last_pinged_at,
         target_user_id: r.target_user_id,
+        skill_name: r.skill_name,
         question: r.question,
         options: r
             .options
@@ -74,7 +75,7 @@ pub(super) fn row_to_callback(r: CallbackRow) -> Callback {
     }
 }
 
-const CALLBACK_COLUMNS: &str = "id, sender_kind, sender_id, to_agent, status, created_at, expected_wait_secs, last_pinged_at, target_user_id, question, options, sub_questions, purpose, purpose_ref, response_payload, resolved_at, fail_reason";
+const CALLBACK_COLUMNS: &str = "id, sender_kind, sender_id, to_agent, status, created_at, expected_wait_secs, last_pinged_at, target_user_id, skill_name, question, options, sub_questions, purpose, purpose_ref, response_payload, resolved_at, fail_reason";
 
 /// fail_reason for asker-terminated-first; const keeps both fail-paths in sync.
 const ASKER_TERMINATED_REASON: &str = "asker_terminated";
@@ -160,7 +161,7 @@ mod test_hooks {
 
 /// SELECT with derived `target_id` (COALESCE ephemeral_parent_id else to_agent);
 /// `c.`-qualified since the `agents` join shares column names. Caller appends WHERE.
-pub(super) const CALLBACK_SELECT_WITH_TARGET: &str = "SELECT c.id, c.sender_kind, c.sender_id, c.to_agent, c.status, c.created_at, c.expected_wait_secs, c.last_pinged_at, c.target_user_id, c.question, c.options, c.sub_questions, c.purpose, c.purpose_ref, c.response_payload, c.resolved_at, c.fail_reason, COALESCE(a.ephemeral_parent_id, c.to_agent) AS target_id FROM callbacks c LEFT JOIN agents a ON a.id = c.to_agent";
+pub(super) const CALLBACK_SELECT_WITH_TARGET: &str = "SELECT c.id, c.sender_kind, c.sender_id, c.to_agent, c.status, c.created_at, c.expected_wait_secs, c.last_pinged_at, c.target_user_id, c.skill_name, c.question, c.options, c.sub_questions, c.purpose, c.purpose_ref, c.response_payload, c.resolved_at, c.fail_reason, COALESCE(a.ephemeral_parent_id, c.to_agent) AS target_id FROM callbacks c LEFT JOIN agents a ON a.id = c.to_agent";
 
 /// Idle, nonwaiting agents owing replies, throttled separately per callback.
 pub async fn list_agents_needing_callback_ping(
@@ -500,6 +501,7 @@ where
         expected_wait_secs: expected_wait_secs as i64,
         last_pinged_at: None,
         target_user_id: target_user.map(String::from),
+        skill_name: None,
         question: question.map(String::from),
         options: options.map(|o| o.to_vec()),
         sub_questions: sub_questions.map(|s| s.to_vec()),
@@ -512,6 +514,37 @@ where
         target_id: None,
         kind: classify_callback_kind(asker, purpose, question, sub_questions.is_some()),
     })
+}
+
+pub async fn create_skill_callback(
+    pool: &SqlitePool,
+    asker: &MessageSender,
+    fork_id: &str,
+    ping_interval: u64,
+    skill_name: &str,
+) -> Result<Callback, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let mut callback = create_callback(
+        &mut *tx,
+        asker,
+        Some(fork_id),
+        ping_interval,
+        None,
+        Some(&format!("skill:{skill_name}")),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await?;
+    sqlx::query("UPDATE callbacks SET skill_name = ? WHERE id = ?")
+        .bind(skill_name)
+        .bind(&callback.id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    callback.skill_name = Some(skill_name.into());
+    Ok(callback)
 }
 
 /// Publish an agent callback request and its inbox message in one commit.

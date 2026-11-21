@@ -444,6 +444,7 @@ mod tests {
         asked.by_target.insert(
             "a".into(),
             vec![AskedQuestion {
+                skill_name: None,
                 callback_id: "callback".into(),
                 exchange_id: None,
                 fork_id: "fork".into(),

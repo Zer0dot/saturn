@@ -1269,3 +1269,68 @@ async fn fork_skill_gives_the_caller_an_attached_copy_it_can_edit() {
         .await;
     assert!(matches!(&again, ToolResult::Error(e) if e.contains("already exists")));
 }
+
+#[tokio::test]
+async fn skill_fork_callback_retains_provenance_without_reclassifying_literal_questions() {
+    let pool = test_pool().await;
+    let host = db::create_agent(&pool, "Atlas", None, None, None, None, None, None, false)
+        .await
+        .unwrap();
+    let root = TempDir::new().unwrap();
+    let (events, _) = broadcast::channel(16);
+    for asker in [
+        MessageSender::Agent(host.id.clone()),
+        MessageSender::User("user".into()),
+    ] {
+        let (_, callback) = spawn_skill_fork(
+            &pool,
+            &events,
+            SkillForkParams {
+                skill_name: "review-build",
+                rendered_body: "Review the build.",
+                allowed_tools: &[],
+                asker,
+                caller_label: host.id.clone(),
+                parent_agent_id: &host.id,
+                snapshot: None,
+                model: None,
+                workstream: None,
+                callback_ping_interval: 60,
+                skills_dir: root.path().to_str().unwrap(),
+                workspace_root: None,
+                bash_user: None,
+            },
+        )
+        .await
+        .map_err(|error| error.message().to_owned())
+        .unwrap();
+        let rows = db::get_asked_questions_for_agent(&pool, &host.id, 50, 0)
+            .await
+            .unwrap();
+        let persisted = rows.iter().find(|row| row.id == callback.id).unwrap();
+        assert_eq!(persisted.skill_name.as_deref(), Some("review-build"));
+        assert_eq!(
+            serde_json::to_value(persisted).unwrap()["skill_name"],
+            "review-build"
+        );
+    }
+    let ordinary = db::create_callback(
+        &pool,
+        &MessageSender::Agent(host.id.clone()),
+        Some(&host.id),
+        60,
+        None,
+        Some("skill:review-build"),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let ordinary = db::get_callback(&pool, &ordinary.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ordinary.skill_name.is_none());
+}

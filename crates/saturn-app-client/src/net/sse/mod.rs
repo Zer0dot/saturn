@@ -163,6 +163,7 @@ const EVENT_NAMES: &[&str] = &[
     "host_grant.granted",
     "host_grant.revoked",
     "web_search.updated",
+    "skill.invoked",
     "skill.created",
     "skill.updated",
     "skill.deleted",
@@ -506,6 +507,7 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
             ctx.asked_questions.clone().write().push(
                 target_id,
                 AskedQuestion {
+                    skill_name: None,
                     callback_id,
                     exchange_id,
                     asker: Asker::Agent(asker_id),
@@ -531,6 +533,7 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
             ctx.asked_questions.clone().write().push(
                 target_id,
                 AskedQuestion {
+                    skill_name: None,
                     callback_id,
                     exchange_id,
                     asker: Asker::User(user_id),
@@ -628,6 +631,23 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
         }
         SseEvent::ModelContextUpdated { .. } => handle_model_context_updated(ctx),
         SseEvent::WebSearchUpdated { .. } => handle_web_search_updated(ctx),
+        SseEvent::SkillInvoked { caller_id, fork_id } => {
+            if let Some(fork_id) = fork_id {
+                let target = ctx
+                    .graph
+                    .read()
+                    .nodes
+                    .get(&fork_id)
+                    .and_then(|node| node.ephemeral_parent_id.clone())
+                    .unwrap_or(caller_id);
+                *ctx.asked_questions
+                    .clone()
+                    .write()
+                    .invalidations
+                    .entry(target)
+                    .or_default() += 1;
+            }
+        }
         SseEvent::SkillCreated { .. }
         | SseEvent::SkillUpdated { .. }
         | SseEvent::SkillDeleted { .. }
@@ -702,6 +722,7 @@ mod tests {
     fn committed_configuration_and_all_skill_mutations_are_subscribed() {
         for name in [
             "agent.updated",
+            "skill.invoked",
             "skill.created",
             "skill.updated",
             "skill.deleted",

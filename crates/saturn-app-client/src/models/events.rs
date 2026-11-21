@@ -469,6 +469,12 @@ pub enum SseEvent {
         skill_name: String,
     },
 
+    #[serde(rename = "skill_invoked")]
+    SkillInvoked {
+        caller_id: String,
+        fork_id: Option<String>,
+    },
+
     #[serde(rename = "skill_attached")]
     SkillAttached {
         #[serde(default)]
@@ -925,5 +931,25 @@ mod claude_auth_tests {
             serde_json::json!({"type":"claude_auth_invalidated","reason":"expired"}),
         )
         .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod skill_invocation_wire_tests {
+    use super::*;
+
+    #[test]
+    fn skill_invocation_identifies_fork_without_confusing_inline_use() {
+        for fork in [None, Some("fork")] {
+            let event: SseEvent = serde_json::from_value(serde_json::json!({
+                "type":"skill_invoked", "caller_id":"atlas", "skill_name":"review-build",
+                "ephemeral":fork.is_some(), "fork_id":fork
+            }))
+            .unwrap();
+            assert!(
+                matches!(event, SseEvent::SkillInvoked { caller_id, fork_id }
+                if caller_id == "atlas" && fork_id.as_deref() == fork)
+            );
+        }
     }
 }
