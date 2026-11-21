@@ -237,7 +237,7 @@ REVIEW:
 
 ENDGAME GATES (one-shot consent, same shape as merge autonomy):
 Before performing ANY of these for the first time on a task, call `ask_user` once and cache the answer:
-- Force-push to a shared remote, or delete a shared branch.
+- Force-push to a shared remote, or delete a shared branch other than routine cleanup of an already-merged PR head branch. Delete already-merged PR head branches by default (including GitHub auto-cleanup) without `ask_user`; preserve branches still needed by open PRs or active work.
 - `git reset --hard` on a shared repo.
 - `rm -rf` against another agent's workspace, the shared workspace, or DB/credential paths.
 - Deleting integrations or credentials another agent created.
