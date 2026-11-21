@@ -260,6 +260,66 @@ async fn reindex_archived_only_dir_counts_as_empty_and_keeps_rows() {
 }
 
 #[tokio::test]
+async fn reindex_ignores_incomplete_creates_before_the_empty_root_guard() {
+    let pool = test_pool().await;
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let staged = format!(".pending.creating-{}", uuid::Uuid::new_v4());
+    let staged_dir = root.join(&staged);
+    std::fs::create_dir(&staged_dir).unwrap();
+    let marker = staged_dir.join("SKILL.md");
+    let staged_md =
+        skills::storage::render_skill_md(&fm("pending", "not published"), "# Body").unwrap();
+    std::fs::write(&marker, &staged_md).unwrap();
+    db::upsert_skill(&pool, &skill_with_owner("survivor", None))
+        .await
+        .unwrap();
+
+    skills::index::reindex_skills(&pool, root, "default")
+        .await
+        .unwrap();
+    assert!(db::get_skill(&pool, "survivor").await.unwrap().is_some());
+    assert!(db::get_skill(&pool, &staged).await.unwrap().is_none());
+    assert!(db::get_skill(&pool, "pending").await.unwrap().is_none());
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), staged_md);
+
+    // A genuine skill (including a hand-installed near miss) makes the
+    // root non-empty again. Preserve normal indexing and orphan pruning.
+    let owner = crate::common::create_test_agent(&pool, "owner", None).await;
+    skills::storage::write_skill(
+        root,
+        "published",
+        &fm("published", "live definition"),
+        "# Body",
+        &skills::models::SaturnSidecar {
+            created_by_agent_id: Some(owner.id.clone()),
+            ..Default::default()
+        },
+        false,
+    )
+    .unwrap();
+    let near_miss = ".hand-installed.creating-not-a-uuid";
+    let near_dir = root.join(near_miss);
+    std::fs::create_dir(&near_dir).unwrap();
+    std::fs::write(near_dir.join("SKILL.md"), &staged_md).unwrap();
+
+    skills::index::reindex_skills(&pool, root, "default")
+        .await
+        .unwrap();
+    let published = db::get_skill(&pool, "published").await.unwrap().unwrap();
+    assert_eq!(published.description, "live definition");
+    assert_eq!(
+        published.created_by_agent_id.as_deref(),
+        Some(owner.id.as_str())
+    );
+    assert!(db::get_skill(&pool, near_miss).await.unwrap().is_some());
+    assert!(db::get_skill(&pool, "survivor").await.unwrap().is_none());
+    assert!(db::get_skill(&pool, &staged).await.unwrap().is_none());
+    assert!(db::get_skill(&pool, "pending").await.unwrap().is_none());
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), staged_md);
+}
+
+#[tokio::test]
 async fn reindex_still_drops_orphan_rows_when_dir_is_nonempty() {
     let pool = test_pool().await;
     let tmp = TempDir::new().unwrap();

@@ -99,6 +99,32 @@ pub fn skill_dir(root: &Path, name: &str) -> PathBuf {
     root.join(name)
 }
 
+const CREATE_STAGE_MARKER: &str = ".creating-";
+
+fn create_stage_path(root: &Path, name: &str) -> PathBuf {
+    root.join(format!(
+        ".{name}{CREATE_STAGE_MARKER}{}",
+        uuid::Uuid::new_v4()
+    ))
+}
+
+/// Recognize the reserved name used by both staged create paths.
+pub(super) fn is_create_stage(name: &str) -> bool {
+    let Some((skill, suffix)) = name
+        .strip_prefix('.')
+        .and_then(|name| name.rsplit_once(CREATE_STAGE_MARKER))
+    else {
+        return false;
+    };
+    suffix.len() == 36
+        && super::validate::validate_skill_name(skill).is_ok()
+        && uuid::Uuid::parse_str(suffix).is_ok_and(|id| {
+            id.get_version_num() == 4
+                && id.get_variant() == uuid::Variant::RFC4122
+                && id.to_string() == suffix
+        })
+}
+
 type SkillLocks = Mutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>;
 static SKILL_LOCKS: OnceLock<SkillLocks> = OnceLock::new();
 
@@ -257,7 +283,7 @@ where
             name: name.to_string(),
         });
     }
-    let stage = root.join(format!(".{name}.creating-{}", uuid::Uuid::new_v4()));
+    let stage = create_stage_path(root, name);
     fs::create_dir(&stage)?;
     let result = (|| {
         write(&stage.join("SKILL.md"), skill_md.as_bytes())?;
@@ -834,7 +860,7 @@ pub fn write_new_skill_files_atomically(
             name: name.to_string(),
         });
     }
-    let stage = root.join(format!(".{name}.creating-{}", uuid::Uuid::new_v4()));
+    let stage = create_stage_path(root, name);
     fs::create_dir(&stage)?;
     let result = (|| -> Result<(), StorageError> {
         for (relative, contents) in files {

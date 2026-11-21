@@ -79,8 +79,8 @@ pub async fn reindex_skills(
             Some(n) => n,
             None => continue,
         };
-        // Skip the archive bucket.
-        if name == "_archived" {
+        // Neither archived nor not-yet-published files count as live skills.
+        if name == "_archived" || storage::is_create_stage(&name) {
             continue;
         }
         if !path.join("SKILL.md").exists() {

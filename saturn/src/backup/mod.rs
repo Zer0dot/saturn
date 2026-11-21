@@ -1,6 +1,6 @@
 //! Canvas export/import: back up/restore the runtime DB (+ visualizer
 //! positions) as a `.tar.gz`. Export: `VACUUM INTO` snapshot, scrub plaintext
-//! secrets (GitHub token row dropped, webhook tokens nulled); encrypted
+//! secrets (obsolete GitHub login removed, webhook tokens nulled); encrypted
 //! secrets ride along inert. Import: validate (integrity + schema ceiling),
 //! stage as `*.import`; [`apply_staged`] swaps it in at next boot — no live
 //! pool hot-swap.
@@ -274,13 +274,31 @@ fn vacuum_into_sql(schema: &str, dest: &Path) -> String {
     format!("VACUUM {schema} INTO '{escaped}'")
 }
 
-/// Scrubs plaintext secrets from the snapshot (rollback journal mode, so no
-/// `-wal` sidecar remains to fold back before packing).
-///
-/// Clears the GitHub OAuth token row and webhook tokens — stored in BOTH
-/// `integrations.webhook_token` and the URL in `integrations.config` (`$.url`),
-/// so both must be cleared. Can't reach secrets hand-authored into free-form
-/// config; only encrypted `credentials` is safe for secrets.
+/// Clears obsolete GitHub OAuth rows, if this snapshot has the table. On a
+/// split install it lives in `us`; qualify both queries to avoid fallback.
+async fn scrub_obsolete_github_login(
+    conn: &mut sqlx::SqliteConnection,
+    schema: &str,
+) -> Result<bool, sqlx::Error> {
+    let exists: bool = sqlx::query_scalar(&format!(
+        "SELECT EXISTS(SELECT 1 FROM {schema}.sqlite_master \
+         WHERE type = 'table' AND name = 'github_connection')"
+    ))
+    .fetch_one(&mut *conn)
+    .await?;
+    if !exists {
+        return Ok(false);
+    }
+    let deleted = sqlx::query(&format!("DELETE FROM {schema}.github_connection"))
+        .execute(conn)
+        .await?;
+    Ok(deleted.rows_affected() > 0)
+}
+
+/// Scrubs secrets from the snapshots (rollback journal mode, so no `-wal`
+/// sidecars remain to fold back before packing). Webhook tokens must be
+/// cleared from both their column and the URL in config. This cannot reach
+/// secrets hand-authored into free-form config.
 async fn scrub_plaintext_secrets(
     snapshot: &Path,
     user_snapshot: Option<&Path>,
@@ -323,6 +341,7 @@ async fn scrub_plaintext_secrets(
             .execute(&mut *conn)
             .await?;
         }
+        let removed_main_login = scrub_obsolete_github_login(conn, "main").await?;
         // Installation id ties the canvas to one GitHub App account —
         // meaningless elsewhere. Drop it (re-install is one click; no bearer
         // token lives here) along with the installation-scoped repo pool.
@@ -383,6 +402,7 @@ async fn scrub_plaintext_secrets(
         .execute(&mut *conn)
         .await?;
         if user_snapshot.is_some() {
+            scrub_obsolete_github_login(conn, "us").await?;
             // The bundle is one canvas: other canvases' registry rows and
             // members, pending invites and this host's key fingerprints
             // have no business leaving with it.
@@ -408,9 +428,9 @@ async fn scrub_plaintext_secrets(
                 .execute(&mut *conn)
                 .await?;
         }
-        // Dropped and deleted pages would otherwise ride along in each
-        // file's freelist.
-        if !legacy.is_empty() {
+        // Deleted rows and dropped tables can leave bytes in the snapshot
+        // file even after they are no longer queryable.
+        if removed_main_login || !legacy.is_empty() {
             sqlx::query("VACUUM main").execute(&mut *conn).await?;
         }
         if user_snapshot.is_some() {
@@ -810,21 +830,48 @@ mod tests {
         pool
     }
 
+    const OBSOLETE_GITHUB_TOKEN_MARKER: &str = "synthetic-obsolete-github-login-marker";
+
+    async fn seed_obsolete_github_login(pool: &SqlitePool) -> String {
+        // Fill overflow pages as well as the row itself.
+        let token = OBSOLETE_GITHUB_TOKEN_MARKER.repeat(512);
+        sqlx::query(
+            "INSERT INTO main.github_connection (id, access_token, scopes, github_login, created_at) \
+             VALUES (1, ?, 'repo', 'octocat', 0)",
+        )
+        .bind(&token)
+        .execute(pool)
+        .await
+        .unwrap();
+        token
+    }
+
     #[tokio::test]
     async fn export_scrubs_plaintext_secrets_and_keeps_data() {
         let tmp = tempfile::TempDir::new().unwrap();
         let db = tmp.path().join("saturn.db");
         let db_str = db.to_str().unwrap();
         let pool = seed_runtime_db(db_str).await;
+        let token = seed_obsolete_github_login(&pool).await;
 
         let bytes = export_bundle(&pool, db_str, None, "default").await.unwrap();
         assert!(!bytes.is_empty());
+        let live_token: String =
+            sqlx::query_scalar("SELECT access_token FROM main.github_connection")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(live_token, token);
 
         let out = tempfile::TempDir::new().unwrap();
         let Members { runtime, viz, .. } =
             unpack_members(&bytes, out.path(), 64 * 1024 * 1024).unwrap();
         assert!(viz.is_none(), "no viz_path configured → no viz member");
-        let snap = open_readonly(&runtime.unwrap()).await.unwrap();
+        let runtime = runtime.unwrap();
+        let raw = std::fs::read(&runtime).unwrap();
+        let marker = OBSOLETE_GITHUB_TOKEN_MARKER.as_bytes();
+        assert!(!raw.windows(marker.len()).any(|w| w == marker));
+        let snap = open_readonly(&runtime).await.unwrap();
 
         integrity_check(&snap).await.unwrap();
         let agents: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agents")
@@ -974,10 +1021,27 @@ mod tests {
 
     #[tokio::test]
     async fn export_import_round_trip_via_stage_and_apply() {
+        assert_runtime_round_trip(true).await;
+    }
+
+    #[tokio::test]
+    async fn export_import_round_trip_without_obsolete_github_login_table() {
+        assert_runtime_round_trip(false).await;
+    }
+
+    async fn assert_runtime_round_trip(has_obsolete_login_table: bool) {
         let tmp = tempfile::TempDir::new().unwrap();
         let db = tmp.path().join("saturn.db");
         let db_str = db.to_str().unwrap();
         let pool = seed_runtime_db(db_str).await;
+        if has_obsolete_login_table {
+            seed_obsolete_github_login(&pool).await;
+        } else {
+            sqlx::query("DROP TABLE main.github_connection")
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
         let bytes = export_bundle(&pool, db_str, None, "default").await.unwrap();
         pool.close().await;
 
@@ -1006,6 +1070,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(agents, 1);
+        if has_obsolete_login_table {
+            let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM main.github_connection")
+                .fetch_one(&reopened)
+                .await
+                .unwrap();
+            assert_eq!(rows, 0);
+        } else {
+            assert!(!table_names(&dest)
+                .await
+                .iter()
+                .any(|t| t == "github_connection"));
+        }
         reopened.close().await;
     }
 
@@ -1026,7 +1102,9 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let db_str = tmp.path().join("saturn.db").to_str().unwrap().to_string();
         let store = tmp.path().join("user.db").to_str().unwrap().to_string();
-        seed_runtime_db(&db_str).await.close().await;
+        let original = seed_runtime_db(&db_str).await;
+        let token = seed_obsolete_github_login(&original).await;
+        original.close().await;
         let cfg = DatabaseConfig {
             path: db_str.clone(),
             ..Default::default()
@@ -1045,6 +1123,13 @@ mod tests {
         let bytes = export_bundle(&pool, &db_str, None, "default")
             .await
             .unwrap();
+        for sql in [
+            "SELECT access_token FROM main.legacy_p2_github_connection",
+            "SELECT access_token FROM us.github_connection",
+        ] {
+            let live_token: String = sqlx::query_scalar(sql).fetch_one(&pool).await.unwrap();
+            assert_eq!(live_token, token, "{sql}");
+        }
         pool.close().await;
 
         let out = tempfile::TempDir::new().unwrap();
@@ -1059,13 +1144,18 @@ mod tests {
                 || crate::db::user_store::moved_tables().any(|m| m == t)));
         for file in [&runtime, &user] {
             let raw = std::fs::read(file).unwrap();
-            for secret in [&b"enc-pat-blob"[..], b"enc-private-key-blob"] {
+            for secret in [
+                &b"enc-pat-blob"[..],
+                b"enc-private-key-blob",
+                OBSOLETE_GITHUB_TOKEN_MARKER.as_bytes(),
+            ] {
                 assert!(!raw.windows(secret.len()).any(|w| w == secret));
             }
         }
         let snap = open_readonly(&user).await.unwrap();
         integrity_check(&snap).await.unwrap();
         for (sql, expected) in [
+            ("SELECT COUNT(*) FROM github_connection", 0),
             ("SELECT COUNT(*) FROM github_pat", 0),
             ("SELECT COUNT(*) FROM github_app", 0),
             ("SELECT COUNT(*) FROM codex_auth", 0),
@@ -1118,6 +1208,11 @@ mod tests {
             let found: i64 = sqlx::query_scalar(sql).fetch_one(&restored).await.unwrap();
             assert_eq!(found, 1, "{sql}");
         }
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM us.github_connection")
+            .fetch_one(&restored)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0);
         restored.close().await;
     }
 
