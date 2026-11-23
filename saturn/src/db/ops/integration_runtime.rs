@@ -216,12 +216,14 @@ pub async fn list_due_watchers(
     pool: &SqlitePool,
     now_secs: i64,
 ) -> Result<Vec<Integration>, sqlx::Error> {
+    let blocked = super::credentials::WATCHER_CREDENTIALS_INCOMPLETE;
     let sql = format!(
         "SELECT {INTEGRATION_COLUMNS} FROM integrations \
          WHERE kind = 'watcher' \
            AND next_fire_at IS NOT NULL \
            AND next_fire_at <= ? \
            AND COALESCE(json_extract(config, '$.enabled'), 1) = 1 \
+           AND NOT {blocked} \
          ORDER BY next_fire_at"
     );
     sqlx::query_as::<_, IntegrationRow>(&sql)

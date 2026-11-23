@@ -17,20 +17,22 @@ async function until(read,predicate,label){const end=Date.now()+12000;do{const v
  const select=async name=>{await page.locator('.ui-shell-agent-row').filter({hasText:name}).first().click();await page.locator('.ui-shell-agent-row[aria-current="page"]').filter({hasText:name}).first().waitFor();};
  try{
   const callbacks=[{id:'test-question',asker:{kind:'agent',id:'atlas'},created_at:3,question:'Approve the test launch?',options:[],target_user_id:null,purpose:null},
-   {id:'test-protected',asker:{kind:'agent',id:'atlas'},created_at:4,question:'Test protected value',options:[],target_user_id:'test-user',purpose:'mcp_credential'}];
+   {id:'test-protected',asker:{kind:'agent',id:'atlas'},created_at:4,question:'Test protected value',options:[],target_user_id:'test-user',purpose:'mcp_credential'},
+   {id:'test-refuse-card',asker:{kind:'agent',id:'atlas'},created_at:5,question:'Test protected card refusal',options:[],target_user_id:'test-user',purpose:'integration_credential'},
+   {id:'test-refuse-dialog',asker:{kind:'agent',id:'atlas'},created_at:6,question:'Test protected dialog refusal',options:[],target_user_id:'test-user',purpose:'watcher_credential'}];
   await control({reset:true,callbacks});const url=new URL(base);url.searchParams.set('ui-production','1');await page.goto(url.href);
   await page.locator('[data-production-ui="opt-in"]').waitFor();await select('Atlas');
   const needsHeading=page.locator('.ui-shell-needs > .ui-shell-section-toggle');
-  await until(()=>needsHeading.getAttribute('aria-label'),v=>v==='Needs you · 2 requests','eligible request total');
+  await until(()=>needsHeading.getAttribute('aria-label'),v=>v==='Needs you · 4 requests','eligible request total');
   if(await needsHeading.getAttribute('aria-expanded')==='true')await needsHeading.click();
   assert.equal(await needsHeading.getAttribute('aria-expanded'),'false');
-  assert.equal(await needsHeading.locator('.ui-shell-count').innerText(),'2','two requests from one agent, not one agent row');
+  assert.equal(await needsHeading.locator('.ui-shell-count').innerText(),'4','four requests from one agent, not one agent row');
   assert.equal(await page.locator('.ui-shell-swarm > .ui-shell-section-toggle .ui-shell-count').count(),0);
   await needsHeading.click();
   assert.equal(await needsHeading.getAttribute('aria-expanded'),'true');
   assert.equal(await needsHeading.locator('.ui-shell-count').count(),0,'expanded heading has no badge');
   await needsHeading.click();
-  assert.equal(await needsHeading.locator('.ui-shell-count').innerText(),'2');
+  assert.equal(await needsHeading.locator('.ui-shell-count').innerText(),'4');
   const input=page.locator('.cv-composer-text');await input.fill('Unrelated Atlas draft');
   const ordinary=page.locator('.cv-request').filter({hasText:'Approve the test launch?'});await ordinary.waitFor();
   // The working status fills a reserved slot above pending requests: starting or stopping work never moves them.
@@ -43,6 +45,7 @@ async function until(read,predicate,label){const end=Date.now()+12000;do{const v
   assert.equal(await requestTop(),restingTop,'working status does not move the request');
   await atlasStatus('idle');await working.waitFor({state:'detached'});
   assert.equal(await requestTop(),restingTop,'idle status does not move the request');
+  const regularRefuseGlyph=await ordinary.getByRole('button',{name:'Refuse to answer',exact:true}).textContent();
   await ordinary.locator('textarea').fill('Synthetic ordinary answer');
   await control({fail_next:[{request:'POST /agents/atlas/priority'}]});
   await ordinary.getByRole('button',{name:'Submit answer',exact:true}).click();
@@ -53,9 +56,41 @@ async function until(read,predicate,label){const end=Date.now()+12000;do{const v
   assert.equal(await count('POST','/agents/atlas/priority'),2,'one failed and one explicit retry; no automatic replay');
   assert.equal(await input.inputValue(),'Unrelated Atlas draft','callback submission cannot overwrite composer draft');
 
-  const secure=page.locator('.cv-request').filter({hasText:'Provide this value in the protected form.'});
+  const cardRefusal=page.locator('[data-request-id="test-refuse-card"]');
+  const refuse=cardRefusal.getByRole('button',{name:'Refuse to answer',exact:true});
+  assert.equal(await refuse.textContent(),regularRefuseGlyph);
+  await control({fail_next:[{request:'POST /agents/atlas/callbacks/test-refuse-card/decline-credential'}]});
+  await refuse.click();
+  await cardRefusal.getByText(/Refusal was not confirmed/).waitFor();
+  assert.ok((await state()).callbacks.some(c=>c.id==='test-refuse-card'),'unconfirmed refusal stays pending');
+  await refuse.click();
+  await cardRefusal.waitFor({state:'detached'});
+
+  const dialogRefusal=page.locator('[data-request-id="test-refuse-dialog"]');
+  const dialog=page.getByRole('dialog',{name:'Protected credential request'});
+  await dialogRefusal.getByRole('button',{name:'Provide securely',exact:true}).click();
+  await dialog.getByRole('button',{name:'Close Protected credential request',exact:true}).click();
+  await dialog.waitFor({state:'hidden'});
+  await dialogRefusal.waitFor();
+  assert.equal(await count('POST','/agents/atlas/callbacks/test-refuse-dialog/decline-credential'),0,'close is not refusal');
+  await dialogRefusal.getByRole('button',{name:'Provide securely',exact:true}).click();
+  const discarded='SYNTHETIC_DISCARDED_CREDENTIAL';
+  await dialog.locator('input[type=password]').fill(discarded);
+  const sent=page.waitForRequest(r=>r.method()==='POST'&&r.url().endsWith('/test-refuse-dialog/decline-credential'));
+  await dialog.getByRole('button',{name:'Refuse to answer',exact:true}).click();
+  assert.equal((await sent).postData(),null,'refusal does not send the typed value or a placeholder');
+  await dialog.waitFor({state:'hidden'});
+  await dialogRefusal.waitFor({state:'detached'});
+  const refusals=(await state()).inbox.atlas.filter(message=>message.callback_id?.startsWith('test-refuse-'));
+  assert.equal(refusals.length,2);
+  assert.ok(refusals.every(message=>message.msg_type==='callback_response'));
+  assert.ok(!JSON.stringify(await state()).includes(discarded));
+  assert.ok(!await page.evaluate(value=>JSON.stringify({...localStorage}).includes(value),discarded));
+  assert.equal(await count('POST','/agents/atlas/priority'),2,'neither refusal uses credential submission');
+
+  const secure=page.locator('[data-request-id="test-protected"]');
   await secure.getByRole('button',{name:'Provide securely',exact:true}).click();
-  const dialog=page.getByRole('dialog',{name:'Protected credential request'});await dialog.waitFor();
+  await dialog.waitFor();
   const secret='SYNTHETIC_PROTECTED_VALUE';await dialog.locator('input[type=password]').fill(secret);
   await dialog.getByRole('button',{name:'Submit securely',exact:true}).click();await dialog.waitFor({state:'hidden'});
   await until(state,s=>!s.callbacks.some(c=>c.id==='test-protected'),'protected callback settles');
@@ -105,7 +140,7 @@ async function until(read,predicate,label){const end=Date.now()+12000;do{const v
   await page.locator('.cv-priority').click({position:{x:(await page.locator('.cv-priority').boundingBox()).width-4,y:6}});
   assert.equal(await priority.isChecked(),true,'label text turns priority back on');
   // The real request projection retains the approved short-height scroll boundary.
-  await control({callbacks});await page.setViewportSize({width:320,height:480});await page.reload();
+  await control({callbacks:callbacks.filter(callback=>!callback.id.startsWith('test-refuse-'))});await page.setViewportSize({width:320,height:480});await page.reload();
   await page.locator('[data-production-ui="opt-in"]').waitFor();await select('Atlas');
   await page.waitForFunction(()=>{
     const history=document.querySelector('.cv-transcript'),composer=document.querySelector('.cv-composer');
@@ -142,7 +177,7 @@ async function until(read,predicate,label){const end=Date.now()+12000;do{const v
     });throw new Error('Control not fully contained/hittable through actual transcript wheel: '+JSON.stringify(diagnostic));
   }
   await wheelToControl(page.locator('.cv-request').filter({hasText:'Approve the test launch?'}).getByRole('button',{name:'Submit answer',exact:true}));
-  await wheelToControl(page.locator('.cv-request').filter({hasText:'Provide this value in the protected form.'}).getByRole('button',{name:'Provide securely',exact:true}));
+  await wheelToControl(page.locator('[data-request-id="test-protected"]').getByRole('button',{name:'Provide securely',exact:true}));
   assert.equal(await page.locator('.ui-shell-conversation').evaluate(node=>node.scrollTop),0,'no parent scroll rescue');
   assert.deepEqual((await state()).unexpected,[]);assert.deepEqual(errors,[]);
   console.log('PASS production conversation transport: callback failure/retry, protected field isolation, create-once/send-only retry, unrelated drafts, working status above pending requests, clickable Priority toggle, one composer and compact request wheel containment');

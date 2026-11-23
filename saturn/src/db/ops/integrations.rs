@@ -231,7 +231,13 @@ pub(crate) async fn patch_watcher_metadata(
         config.insert("consecutive_errors".into(), serde_json::json!(0));
     }
     let ts = now();
-    let reseeded_next_fire_at = reenable.then_some(ts);
+    let reseeded_next_fire_at = if reenable
+        && !super::credentials::watcher_has_unaccepted_credentials(&mut *tx, id).await?
+    {
+        Some(ts)
+    } else {
+        None
+    };
     sqlx::query(
         "UPDATE integrations SET title = COALESCE(?, title), config = ?, \
          next_fire_at = COALESCE(?, next_fire_at), updated_at = ? WHERE id = ?",

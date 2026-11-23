@@ -397,6 +397,9 @@ async fn install_watcher_half(
     let mut config_value =
         serde_json::to_value(&cfg).map_err(|e| format!("Watcher config serialize: {}", e))?;
     config_value["catalog_origin"] = json!({"slug": catalog_slug, "watcher_delivery_version": 1});
+    if !collect_specs.is_empty() {
+        config_value["credential_collection_count"] = json!(collect_specs.len());
+    }
     let config_str = config_value.to_string();
     let integration = db::create_integration(
         ctx.pool,

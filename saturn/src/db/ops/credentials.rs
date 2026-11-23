@@ -16,8 +16,8 @@ fn row_to_credential(r: CredentialRow) -> Credential {
 
 /// Insert a new credential (caller must encrypt `encrypted_value` via
 /// `crate::credentials::encrypt` first). Errors on `(owner_user_id, name)` conflict.
-pub async fn create_credential(
-    pool: &SqlitePool,
+pub async fn create_credential<'e>(
+    executor: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
     owner_user_id: &str,
     name: &str,
     encrypted_value: Vec<u8>,
@@ -34,7 +34,7 @@ pub async fn create_credential(
     .bind(name)
     .bind(&encrypted_value)
     .bind(created_at)
-    .execute(pool)
+    .execute(executor)
     .await?;
     Ok(Credential {
         id,
@@ -196,6 +196,50 @@ pub async fn count_pending_mcp_credential_callbacks(
     .fetch_one(pool)
     .await?;
     Ok(row.0)
+}
+
+pub async fn mcp_credentials_ready(
+    conn: &mut sqlx::SqliteConnection,
+    integration_id: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM integrations i WHERE i.id = ? AND i.kind = 'mcp' \
+         AND NOT EXISTS (SELECT 1 FROM callbacks c WHERE c.purpose = 'mcp_credential' \
+           AND c.purpose_ref = i.id AND c.status != 'fulfilled') \
+         AND NOT EXISTS (SELECT 1 FROM json_each(i.config, '$.env_var_names') env \
+           WHERE NOT EXISTS (SELECT 1 FROM credentials cr \
+             WHERE cr.owner_user_id != 'system' AND cr.name = 'mcp:' || i.id || ':' || env.value)) \
+         AND (SELECT COUNT(DISTINCT cr.name) FROM credentials cr WHERE cr.owner_user_id != 'system' \
+              AND substr(cr.name, 1, length(i.id) + 5) = 'mcp:' || i.id || ':') \
+             >= (SELECT COUNT(*) FROM callbacks c WHERE c.purpose = 'mcp_credential' \
+                 AND c.purpose_ref = i.id))",
+    )
+    .bind(integration_id)
+    .fetch_one(conn)
+    .await
+}
+
+// Legacy callback payloads aren't reliable; owned, resolvable refs are.
+pub(super) const WATCHER_CREDENTIALS_INCOMPLETE: &str = "( \
+    EXISTS (SELECT 1 FROM callbacks c WHERE c.purpose = 'watcher_credential' \
+      AND c.purpose_ref = integrations.id AND c.status != 'fulfilled') \
+    OR (SELECT COUNT(DISTINCT ref.value ->> 'source_credential_name') \
+     FROM json_each(integrations.config, '$.credential_refs') ref \
+     WHERE substr(ref.value ->> 'source_credential_name', 1, length(integrations.id) + 9) \
+           = 'watcher:' || integrations.id || ':' \
+       AND EXISTS (SELECT 1 FROM credentials cr WHERE cr.owner_user_id != 'system' \
+           AND (cr.id = ref.value ->> 'source_credential_id' \
+                OR cr.name = ref.value ->> 'source_credential_name'))) \
+    < MAX(COALESCE(integrations.config ->> 'credential_collection_count', 0), \
+          (SELECT COUNT(*) FROM callbacks c \
+           WHERE c.purpose = 'watcher_credential' AND c.purpose_ref = integrations.id)))";
+
+pub async fn watcher_has_unaccepted_credentials<'e>(
+    executor: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
+    id: &str,
+) -> Result<bool, sqlx::Error> {
+    let sql = format!("SELECT EXISTS (SELECT 1 FROM integrations WHERE id = ? AND {WATCHER_CREDENTIALS_INCOMPLETE})");
+    sqlx::query_scalar(&sql).bind(id).fetch_one(executor).await
 }
 
 /// Delete a credential by id. Returns true if a row was deleted.

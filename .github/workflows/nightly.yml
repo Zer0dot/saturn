@@ -146,7 +146,7 @@ jobs:
           SITE: target/dx/saturn-app-client/release/web/public
         run: |
           status=0
-          for smoke in smoke conversation-smoke configuration-smoke; do
+          for smoke in smoke conversation-smoke configuration-smoke cassini-smoke; do
             python3 scripts/serve-ui-production-test.py --directory "$SITE" --port 8140 &
             server=$!
             timeout 30 bash -c 'until curl -sf http://127.0.0.1:8140/ >/dev/null; do sleep 0.5; done'

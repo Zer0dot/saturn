@@ -417,20 +417,28 @@ class Handler(SimpleHTTPRequestHandler):
                 if method in ("POST", "PUT"): data["settings"][route].update(body)
                 return self.json({})
             match = re.fullmatch(r"/agents/([^/]+)/(inbox|priority)", route)
-            if method == "POST" and match and match[1] in data["agents"]:
-                agent_id = match[1]
-                callback_id = body.get("callback_id")
+            decline = re.fullmatch(r"/agents/([^/]+)/callbacks/([^/]+)/decline-credential", route)
+            if method == "POST" and (match or decline) and (match or decline)[1] in data["agents"]:
+                agent_id = (match or decline)[1]
+                if decline and body:
+                    return self.json({"error": "refusal must not send a body"}, 400)
+                callback_id = decline[2] if decline else body.get("callback_id")
                 callback = next((c for c in data["callbacks"] if c["id"] == callback_id), None)
                 if callback_id and callback is None:
                     return self.json({"error": "callback_already_fulfilled"}, 409)
                 protected = callback and (callback.get("purpose") or "").endswith("_credential")
-                payload = "Question: protected request\n\nAnswer: [credential redacted]" if protected else body["payload"]
+                if decline and not protected:
+                    return self.json({"error": "not a credential request"}, 400)
+                if decline:
+                    payload = "Question: protected request\n\nAnswer: User declined to answer."
+                else:
+                    payload = "Question: protected request\n\nAnswer: [credential redacted]" if protected else body["payload"]
                 row = {"id": "message-" + str(len(data["requests"])), "sender": {"kind": "user", "id": data["user"]["id"]},
                        "msg_type": "callback_response" if callback_id else "standard", "payload": payload, "processed": False,
-                       "created_at": 3, "attachments": body.get("attachments", []), "callback_id": body.get("callback_id")}
+                       "created_at": 3, "attachments": body.get("attachments", []), "callback_id": callback_id}
                 data["inbox"].setdefault(agent_id, []).append(row)
-                if body.get("callback_id"):
-                    data["callbacks"] = [c for c in data["callbacks"] if c["id"] != body["callback_id"]]
+                if callback_id:
+                    data["callbacks"] = [c for c in data["callbacks"] if c["id"] != callback_id]
                 state.emit("message.sent", {"type": "message_sent", "id": row["id"],
                     "sender": row["sender"], "to": agent_id, "msg_type": row["msg_type"],
                     "urgency": "normal" if callback_id or match[2] == "inbox" else "priority",

@@ -476,6 +476,8 @@ pub struct Callback {
     pub kind: CallbackKind,
 }
 
+pub const DECLINED_CREDENTIAL_ANSWER: &str = "User declined to answer.";
+
 /// Closed set of `Callback::purpose` values carrying a credential plaintext
 /// back to Saturn. Every redaction surface routes through `parse` and the
 /// variant's methods — adding a variant fails the build until `as_str` and

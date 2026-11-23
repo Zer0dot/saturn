@@ -194,11 +194,11 @@ mod animation {
         fn static_light(&self) -> bool {
             self.media.matches()
                 || self.shell.as_ref().is_some_and(|shell| {
-                    shell
-                        .get_attribute("class")
-                        .unwrap_or_default()
-                        .split_whitespace()
-                        .any(|class| matches!(class, "ui-shell-start" | "ui-shell-reduced"))
+                    shell.get_attribute("class").is_some_and(|classes| {
+                        classes
+                            .split_whitespace()
+                            .any(|class| class == "ui-shell-reduced")
+                    })
                 })
         }
         fn schedule(&mut self) {
@@ -212,20 +212,17 @@ mod animation {
             }
         }
         fn refresh(&mut self) {
-            self.cancel();
             let static_light = self.static_light();
             self.paused = static_light
                 || web_sys::window()
                     .and_then(|w| w.document())
                     .is_none_or(|d| d.hidden());
-            let seconds = if static_light {
-                0.21
-            } else {
-                web_sys::window()
-                    .and_then(|w| w.performance())
-                    .map_or(0.0, |p| p.now() / 1000.0)
-            };
-            self.paint(seconds);
+            if self.paused {
+                self.cancel();
+            }
+            if static_light {
+                self.paint(0.21);
+            }
             self.schedule();
         }
         fn cancel(&mut self) {

@@ -483,7 +483,7 @@ fn protected_request_has_no_credential_input_or_value() {
     });
     assert!(html.contains("Provide securely"));
     assert!(html.contains("Protected credential request"));
-    assert!(!html.contains("Refuse to answer"));
+    assert!(html.contains("aria-label=\"Refuse to answer\""));
     assert!(!html.contains("Minimize request"));
     assert!(!html.contains("<input"));
     assert!(!html.contains("<textarea"));

@@ -7,7 +7,7 @@ use wasm_bindgen::JsCast;
 
 use super::question_answer::{
     can_answer_question, is_credential_purpose, submit_user_answer, BatchedQuestionForm,
-    QuestionAnswerControls, QuestionText, DECLINE_ANSWER,
+    QuestionAnswerControls, QuestionText, UserAnswer,
 };
 use crate::helpers::dom::{add_listener, ListenerHandle};
 use crate::models::{AskUserState, CurrentUserState, PendingSendsState, ToastState, UiState};
@@ -297,7 +297,7 @@ fn QuestionCard(
                                 agent_id.clone(),
                                 callback_id.clone(),
                                 is_credential,
-                                DECLINE_ANSWER.into(),
+                                UserAnswer::Decline,
                             )
                         },
                         "\u{00D7}"

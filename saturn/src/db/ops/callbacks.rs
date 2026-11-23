@@ -615,15 +615,15 @@ pub async fn create_callback_request_message(
 
 /// Persist the responder's answer on the callback row (all asker kinds);
 /// read surfaces use the column instead of joining through `messages`.
-pub async fn set_callback_response_payload(
-    pool: &SqlitePool,
+pub async fn set_callback_response_payload<'e>(
+    executor: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
     callback_id: &str,
     response_payload: &str,
 ) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE callbacks SET response_payload = ? WHERE id = ?")
         .bind(response_payload)
         .bind(callback_id)
-        .execute(pool)
+        .execute(executor)
         .await?;
     Ok(())
 }
@@ -650,17 +650,26 @@ pub async fn get_user_asked_callbacks(
 /// A winning claim also removes its linked, unprocessed reminder atomically.
 pub async fn fulfill_callback(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Error> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let claimed = claim_callback_answer(&mut tx, id).await?;
+    tx.commit().await?;
+    Ok(claimed)
+}
+
+pub async fn claim_callback_answer(
+    conn: &mut sqlx::SqliteConnection,
+    id: &str,
+) -> Result<bool, sqlx::Error> {
     let res =
         sqlx::query("UPDATE callbacks SET status = 'fulfilled', resolved_at = ? WHERE id = ? AND status = 'pending'")
             .bind(now())
             .bind(id)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
-    if res.rows_affected() == 1 {
-        retract_callback_reminder(&mut tx, id).await?;
+    let claimed = res.rows_affected() == 1;
+    if claimed {
+        retract_callback_reminder(conn, id).await?;
     }
-    tx.commit().await?;
-    Ok(res.rows_affected() == 1)
+    Ok(claimed)
 }
 
 /// Optional inbox publication for a callback answer.

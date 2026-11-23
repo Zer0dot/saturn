@@ -16,7 +16,7 @@ use markers::{pending_attachment_meta, resolve_markers, strip_marker};
 
 use crate::components::shell::question_answer::{
     can_answer_question, is_credential_purpose, submit_user_answer, BatchedQuestionForm,
-    QuestionAnswerControls, QuestionText, DECLINE_ANSWER,
+    QuestionAnswerControls, QuestionText, UserAnswer,
 };
 use crate::helpers::dom::{add_listener, revoke_object_urls, ListenerHandle};
 use crate::models::{
@@ -549,7 +549,7 @@ pub fn MessageInput(agent_id: String) -> Element {
                             dismiss_agent.clone(),
                             dismiss_cb.clone(),
                             is_cred,
-                            DECLINE_ANSWER.into(),
+                            UserAnswer::Decline,
                         ),
                         "\u{00D7}"
                     }

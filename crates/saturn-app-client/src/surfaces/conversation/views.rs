@@ -1076,10 +1076,12 @@ pub fn RequestView(request: HumanRequest, on_intent: EventHandler<ConversationIn
             id: request.id.clone(), "data-request-id": request.id.clone(), tabindex: "-1", aria_label: format!("Request from {}", request.agent_name),
             div { class: "cv-request-header",
                 h3 { if answered { "Answered" } else { "{request.agent_name} needs you" } }
-                if ordinary && !answered && !minimized {
+                if !answered && !minimized {
                     div { class: "cv-request-controls",
-                        button { r#type: "button", class: "cv-request-minimize", aria_label: "Minimize request", title: "Minimize request", disabled: blocked,
-                            onclick: move |_| on_intent.call(ConversationIntent::MinimizeRequest(minimize_id.clone())), "−" }
+                        if ordinary {
+                            button { r#type: "button", class: "cv-request-minimize", aria_label: "Minimize request", title: "Minimize request", disabled: blocked,
+                                onclick: move |_| on_intent.call(ConversationIntent::MinimizeRequest(minimize_id.clone())), "−" }
+                        }
                         button { r#type: "button", class: "cv-request-decline", aria_label: "Refuse to answer", title: "Refuse to answer", disabled: blocked,
                             onclick: move |_| on_intent.call(ConversationIntent::DeclineRequest(decline_id.clone())), "×" }
                     }

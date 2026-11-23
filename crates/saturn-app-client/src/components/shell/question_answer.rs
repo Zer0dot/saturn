@@ -472,6 +472,11 @@ fn surface_on_screen(root: &web_sys::Element) -> bool {
     rect_on_screen(r.left(), r.top(), r.right(), r.bottom(), w, h)
 }
 
+pub(crate) enum UserAnswer {
+    Submit(String),
+    Decline,
+}
+
 /// Fulfill an `ask_user` callback: sends `answer` as a priority message
 /// tagged with `callback_id`, with an optimistic bubble (masked for
 /// credentials) that rolls back on error. No-ops on empty answer or mid-send.
@@ -484,8 +489,12 @@ pub(crate) fn submit_user_answer(
     agent_id: String,
     callback_id: String,
     is_credential: bool,
-    answer: String,
+    answer: UserAnswer,
 ) {
+    let (answer, decline) = match answer {
+        UserAnswer::Submit(answer) => (answer, false),
+        UserAnswer::Decline => (DECLINE_ANSWER.into(), true),
+    };
     if answer.trim().is_empty() || sending() {
         return;
     }
@@ -499,7 +508,7 @@ pub(crate) fn submit_user_answer(
     // Never put a raw secret in the optimistic bubble; the finalized row is
     // reframed/redacted server-side, so the drain's unmatched-row fallback
     // (not text equality) releases this bubble.
-    let bubble = if is_credential {
+    let bubble = if is_credential && !decline {
         format!("\u{1F512} {}", "\u{2022}".repeat(8))
     } else {
         answer.clone()
@@ -509,9 +518,13 @@ pub(crate) fn submit_user_answer(
         .write()
         .push(agent_id.clone(), bubble, true, false);
     wasm_bindgen_futures::spawn_local(async move {
-        match crate::net::api::send_priority_message(&agent_id, &answer, &[], Some(&callback_id))
-            .await
-        {
+        let result = if is_credential && decline {
+            crate::net::api::decline_credential(&agent_id, &callback_id).await
+        } else {
+            crate::net::api::send_priority_message(&agent_id, &answer, &[], Some(&callback_id))
+                .await
+        };
+        match result {
             Ok(()) => ask_user.write().remove_pending(&callback_id),
             Err(e) => {
                 // Flip the bubble to an inline error rather than a transient toast alone.
@@ -585,7 +598,7 @@ pub(crate) fn QuestionAnswerControls(
                 agent_id.clone(),
                 callback_id.clone(),
                 is_credential,
-                answer,
+                UserAnswer::Submit(answer),
             );
         }
     };

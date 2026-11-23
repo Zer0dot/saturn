@@ -131,7 +131,7 @@ pub fn ShellFrame(
     let launcher_id = format!("{id}-launcher");
     let mut pointer = use_signal(|| None::<i32>);
     let class = format!(
-        "ui-shell ui-shell-{}{}{}{}",
+        "ui-shell ui-shell-{}{}{}{}{}",
         phase.class(),
         if sidebar.collapsed {
             " ui-shell-rail"
@@ -143,11 +143,12 @@ pub fn ShellFrame(
         } else {
             ""
         },
-        if reduced_motion || direct_create {
+        if reduced_motion {
             " ui-shell-reduced"
         } else {
             ""
-        }
+        },
+        if direct_create { " ui-shell-snap" } else { "" },
     );
     let style = format!(
         "--ui-shell-width:{}px;--ui-shell-reveal:{};--ui-shell-info-opacity:{};--ui-shell-inspector-width:{}px;",

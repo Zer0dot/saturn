@@ -177,6 +177,10 @@ pub fn routes() -> axum::Router<AppState> {
         .route("/agents/{id}/inbox", get(get_inbox).post(post_inbox))
         .route("/agents/{id}/outbox", get(get_outbox))
         .route("/agents/{id}/priority", post(post_priority))
+        .route(
+            "/agents/{id}/callbacks/{callback_id}/decline-credential",
+            post(decline_credential),
+        )
         .route("/agents/{id}/inbox/clear", post(clear_inbox))
         .route("/agents/{id}/inbox/{msg_id}", delete(delete_message))
 }
@@ -237,6 +241,42 @@ async fn post_priority(
     post_message_impl(state, user, id, body, db::Urgency::Priority).await
 }
 
+fn callback_already_resolved() -> Response {
+    error_response(
+        StatusCode::CONFLICT,
+        "callback_already_resolved",
+        "Callback is already resolved",
+    )
+}
+
+fn emit_callback_fulfilled(state: &AppState, callback: &db::Callback, answer: &str) {
+    events::emit(
+        &state.events,
+        SystemEvent::CallbackFulfilled {
+            id: callback.id.clone(),
+            response: answer.to_string(),
+            options: callback.options.clone().unwrap_or_default(),
+        },
+    );
+}
+
+async fn decline_credential(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path((id, callback_id)): Path<(String, String)>,
+) -> Response {
+    if let Err(resp) = require_live_agent(
+        &state.pool,
+        &id,
+        "Cannot answer callbacks for a terminated agent",
+    )
+    .await
+    {
+        return resp;
+    }
+    handle_callback_response(&state, &user, &id, None, &callback_id).await
+}
+
 /// Shared body for `POST /agents/{id}/inbox` and `/priority`; both create a
 /// Standard message — only urgency differs, and only the urgent path emits
 /// `PriorityMessage` interrupts.
@@ -266,7 +306,7 @@ async fn post_message_impl(
     }
 
     if let Some(ref cb_id) = body.callback_id {
-        return handle_callback_response(&state, &user, &id, &body, cb_id).await;
+        return handle_callback_response(&state, &user, &id, Some(&body), cb_id).await;
     }
 
     let atts = if body.attachments.is_empty() {
@@ -318,7 +358,7 @@ async fn handle_callback_response(
     state: &AppState,
     user: &User,
     agent_id: &str,
-    body: &MessagePayload,
+    body: Option<&MessagePayload>,
     callback_id: &str,
 ) -> Response {
     let callback = match db::get_callback(&state.pool, callback_id).await {
@@ -378,19 +418,36 @@ async fn handle_callback_response(
         .purpose
         .as_deref()
         .and_then(CredentialPurpose::parse);
+    let declined = body.is_none();
+    if declined && credential_purpose.is_none() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_callback",
+            "This callback is not a credential request",
+        );
+    }
+    let (payload, attachments) = body
+        .map(|body| (body.payload.as_str(), body.attachments.as_slice()))
+        .unwrap_or((db::DECLINED_CREDENTIAL_ANSWER, &[]));
+    let public_purpose = if declined {
+        None
+    } else {
+        callback.purpose.as_deref()
+    };
     let public_answer = credential_purpose
+        .filter(|_| !declined)
         .map(CredentialPurpose::agent_history_hint)
-        .unwrap_or(&body.payload);
+        .unwrap_or(payload);
     let sender = MessageSender::User(user.id.clone());
     let framed_payload = frame_ask_user_answer(
         callback.question.as_deref(),
         callback.options.as_deref(),
         callback.sub_questions.as_deref(),
         public_answer,
-        callback.purpose.as_deref(),
+        public_purpose,
     );
-    let atts = (!body.attachments.is_empty()).then_some(body.attachments.as_slice());
-    if callback.purpose.is_none() {
+    let atts = (!attachments.is_empty()).then_some(attachments);
+    if public_purpose.is_none() {
         let published = db::publish_callback_answer(
             &state.pool,
             callback_id,
@@ -421,7 +478,7 @@ async fn handle_callback_response(
                     agent_id = %agent_id,
                     message_id = %message.id,
                     callback_id = %callback_id,
-                    payload_preview = %callback_payload_log_preview(None, &body.payload),
+                    payload_preview = %callback_payload_log_preview(None, payload),
                     "User callback response received via HTTP API"
                 );
                 emit_message_sent(&state.events, &message);
@@ -448,7 +505,7 @@ async fn handle_callback_response(
     // the refusal instead, decided before anything is written.
     let refusal = if callback.purpose.as_deref() == Some(crate::tools::request_github_repo::PURPOSE)
     {
-        match github_grant::refused_approval(state, user, &body.payload).await {
+        match github_grant::refused_approval(state, user, payload).await {
             Ok(refusal) => refusal,
             Err(resp) => return resp,
         }
@@ -457,59 +514,37 @@ async fn handle_callback_response(
     };
     let public_answer = refusal.unwrap_or(public_answer);
     let _publication = crate::callback_delivery::UserAnswerGuard::new(agent_id);
-    // CAS-claim before side effects: racing POSTs can both pass the Pending
-    // check, but only one wins the UPDATE — the loser 409s; no double-enqueue.
-    match db::fulfill_callback(&state.pool, callback_id).await {
-        Ok(true) => {}
-        Ok(false) => {
-            return error_response(
-                StatusCode::CONFLICT,
-                "callback_already_resolved",
-                "Callback is already resolved",
-            )
-        }
-        Err(e) => return db_error(e),
-    }
-    // Persisted on the callback row so asked-questions reads backfill SSE-missed answers.
-    if let Err(e) = db::set_callback_response_payload(&state.pool, callback_id, public_answer).await
-    {
-        // Revert to pending so a retry re-claims cleanly (nothing delivered yet).
-        // A crash before this revert leaves it fulfilled-but-empty — accepted,
-        // since a transaction can't span the post-claim side effects.
-        let _ = db::reopen_callback(&state.pool, callback_id).await;
-        return db_error(e);
-    }
-    events::emit(
-        &state.events,
-        SystemEvent::CallbackFulfilled {
-            id: callback_id.to_string(),
-            response: public_answer.to_string(),
-            options: callback.options.clone().unwrap_or_default(),
-        },
-    );
-
-    // Credential callbacks encrypt+persist the answer, then run kind-specific work below.
-    let credential_outcome = match credential_purpose {
-        Some(CredentialPurpose::Integration) => {
-            credentials::handle_http_integration_credential(
-                state,
-                user,
-                agent_id,
-                &callback,
-                &body.payload,
+    let credential_outcome =
+        if let Some(purpose @ (CredentialPurpose::Mcp | CredentialPurpose::Watcher)) =
+            credential_purpose
+        {
+            credentials::handle_collected_env_credential(
+                state, user, agent_id, &callback, purpose, payload,
             )
             .await
-        }
-        Some(CredentialPurpose::Mcp) => {
-            credentials::handle_mcp_credential(state, user, agent_id, &callback, &body.payload)
+        } else {
+            // First response wins before any integration or grant side effects.
+            match db::fulfill_callback(&state.pool, callback_id).await {
+                Ok(true) => {}
+                Ok(false) => return callback_already_resolved(),
+                Err(e) => return db_error(e),
+            }
+            if let Err(e) =
+                db::set_callback_response_payload(&state.pool, callback_id, public_answer).await
+            {
+                let _ = db::reopen_callback(&state.pool, callback_id).await;
+                return db_error(e);
+            }
+            emit_callback_fulfilled(state, &callback, public_answer);
+            if credential_purpose == Some(CredentialPurpose::Integration) {
+                credentials::handle_http_integration_credential(
+                    state, user, agent_id, &callback, payload,
+                )
                 .await
-        }
-        Some(CredentialPurpose::Watcher) => {
-            credentials::handle_watcher_credential(state, user, agent_id, &callback, &body.payload)
-                .await
-        }
-        None => Ok(()),
-    };
+            } else {
+                Ok(())
+            }
+        };
     if let Err(resp) = credential_outcome {
         return resp;
     }
@@ -526,18 +561,12 @@ async fn handle_callback_response(
     // Same shape: records the per-agent private-host grant on approval.
     if callback.purpose.as_deref() == Some(crate::tools::request_private_host::PURPOSE) {
         if let Err(resp) =
-            private_host_grant::handle_private_host_grant(state, agent_id, &callback, &body.payload)
-                .await
+            private_host_grant::handle_private_host_grant(state, agent_id, &callback, payload).await
         {
             return resp;
         }
     }
 
-    let atts = if body.attachments.is_empty() {
-        None
-    } else {
-        Some(body.attachments.as_slice())
-    };
     // Frames with the original question so the agent can disambiguate a lost tool_call.
     let framed_payload = frame_ask_user_answer(
         callback.question.as_deref(),
@@ -573,7 +602,7 @@ async fn handle_callback_response(
                 agent_id = %agent_id,
                 message_id = %msg.id,
                 callback_id = %callback_id,
-                payload_preview = %callback_payload_log_preview(callback.purpose.as_deref(), &body.payload),
+                payload_preview = %callback_payload_log_preview(callback.purpose.as_deref(), payload),
                 "User callback response received via HTTP API"
             );
             emit_message_sent(&state.events, &msg);

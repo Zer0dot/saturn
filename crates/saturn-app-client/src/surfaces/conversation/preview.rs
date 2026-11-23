@@ -456,7 +456,7 @@ impl ConversationFixture {
             }
             ConversationIntent::DeclineRequest(id) => {
                 self.conversation.entries.retain(|entry| !matches!(entry, TranscriptEntry::Request(request)
-                    if request.id == id && request.eligible && matches!(request.content, RequestContent::Questions(_))
+                    if request.id == id && request.eligible
                     && matches!(request.state, RequestState::Pending | RequestState::Failed(_) | RequestState::Minimized)));
                 self.output = "Refusal preview · no runtime callback was submitted".into();
             }

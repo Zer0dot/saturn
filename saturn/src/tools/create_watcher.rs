@@ -251,11 +251,16 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         last_poll_duration_ms: None,
         http_poll: None,
     };
-    let config_str = match serde_json::to_string(&cfg) {
+    let mut config = match serde_json::to_value(&cfg) {
         Ok(s) => s,
         Err(e) => return ToolResult::Error(format!("Failed to serialize config: {}", e)),
     };
 
+    let pending_collects = collect_entries.len();
+    if pending_collects > 0 {
+        config["credential_collection_count"] = json!(pending_collects);
+    }
+    let config_str = config.to_string();
     let integration = match db::create_integration(
         ctx.pool,
         "watcher",
@@ -283,7 +288,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     // Seed next_fire_at only with no pending collects — polling before the
     // credentials exist would fail; the last fulfilled callback seeds it.
     let now_secs = chrono::Utc::now().timestamp();
-    let pending_collects = collect_entries.len();
     if pending_collects == 0 {
         if let Err(e) = db::set_integration_next_fire_at(ctx.pool, &integration.id, now_secs).await
         {

@@ -38,12 +38,10 @@ impl AnswerState {
             self.errors.get(id),
             can_grant,
         );
-        if !projection::protected(question) {
-            if submitting && self.declining.contains(id) {
-                request.state = RequestState::Declining;
-            } else if !submitting && pending.deferred.contains(id) {
-                request.state = RequestState::Minimized;
-            }
+        if submitting && self.declining.contains(id) {
+            request.state = RequestState::Declining;
+        } else if !submitting && !projection::protected(question) && pending.deferred.contains(id) {
+            request.state = RequestState::Minimized;
         }
         request
     }
@@ -56,7 +54,7 @@ fn answer_payload(
     can_grant: GithubCanGrant,
 ) -> Option<String> {
     if decline {
-        return (!projection::protected(question)).then(|| DECLINE_ANSWER.into());
+        return Some(DECLINE_ANSWER.into());
     }
     let withheld = withheld_options(question.purpose.as_deref(), &question.options, can_grant);
     if answers.len() != question.sub_questions.len().max(1)
@@ -170,17 +168,21 @@ impl Answers {
             return false;
         };
         let secure = projection::protected(&question);
-        if secure != secure_answers.is_some() {
+        if !decline && secure != secure_answers.is_some() {
             return false;
         }
-        let answers = secure_answers.unwrap_or_else(|| {
-            self.state
-                .peek()
-                .drafts
-                .get(&id)
-                .cloned()
-                .unwrap_or_default()
-        });
+        let answers = if decline {
+            Vec::new()
+        } else {
+            secure_answers.unwrap_or_else(|| {
+                self.state
+                    .peek()
+                    .drafts
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_default()
+            })
+        };
         let Some(payload) = answer_payload(&question, &answers, decline, self.can_grant.peek())
         else {
             return false;
@@ -198,7 +200,14 @@ impl Answers {
         spawn(async move {
             let Some(response) = super::dispatch::if_current(
                 || self.dispatch_current(&session, &question),
-                || api::send_priority_message(&question.agent_id, &payload, &[], Some(&id)),
+                || async {
+                    if decline && secure {
+                        api::decline_credential(&question.agent_id, &id).await
+                    } else {
+                        api::send_priority_message(&question.agent_id, &payload, &[], Some(&id))
+                            .await
+                    }
+                },
             )
             .await
             else {
@@ -271,8 +280,8 @@ impl Answers {
                         .iter()
                         .any(|question| question.callback_id == id)
                     {
-                        self.state.write().errors.insert(id, if secure { "Protected submission was not confirmed. Re-enter the value to retry.".into() }
-                            else if decline { "Refusal was not confirmed. Check whether another person resolved the request before retrying.".into() }
+                        self.state.write().errors.insert(id, if decline { "Refusal was not confirmed. Check whether another person resolved the request before retrying.".into() }
+                            else if secure { "Protected submission was not confirmed. Re-enter the value to retry.".into() }
                             else { "Answer was not confirmed. Check whether another person answered before retrying.".into() });
                     }
                 }
@@ -311,6 +320,7 @@ pub(super) fn SecureForm(question: PendingQuestion, answers: AnswersProps) -> El
     let mut values = use_signal(|| vec![String::new(); question.sub_questions.len().max(1)]);
     let id = question.callback_id.clone();
     let submitting = owner.pending.read().submitting.contains(&id);
+    let declining = submitting && owner.state.read().declining.contains(&id);
     let prompts = if question.sub_questions.is_empty() {
         vec![question.question.clone()]
     } else {
@@ -324,6 +334,13 @@ pub(super) fn SecureForm(question: PendingQuestion, answers: AnswersProps) -> El
     let can_submit = !submitting && values.read().iter().all(|value| !value.trim().is_empty());
     let mut close = owner;
     let submit = owner;
+    let decline_id = id.clone();
+    let on_decline = use_callback(move |_| {
+        if owner.decline(decline_id.clone()) {
+            let length = values.peek().len();
+            values.set(vec![String::new(); length]);
+        }
+    });
     let on_submit = use_callback(move |_| {
         if can_submit && submit.submit(id.clone(), Some(values.peek().clone())) {
             let length = values.peek().len();
@@ -348,8 +365,11 @@ pub(super) fn SecureForm(question: PendingQuestion, answers: AnswersProps) -> El
                 }
             }
             if let Some(error) = error { p { role: "alert", "{error}" } }
-            ActionButton { label: "Submit securely", disabled: !can_submit, busy: submitting,
+            ActionButton { label: "Submit securely", disabled: !can_submit, busy: submitting && !declining,
                 onclick: move |_| on_submit.call(())
+            }
+            ActionButton { label: "Refuse to answer", disabled: submitting, busy: declining,
+                onclick: move |_| on_decline.call(())
             }
         }
     }
@@ -465,7 +485,10 @@ mod tests {
         assert_eq!(batch[0]["answer"], "One");
         assert_eq!(batch[1]["answer"], "Two");
         question.purpose = Some("mcp_credential".into());
-        assert!(answer_payload(&question, &[], true, GithubCanGrant::default()).is_none());
+        assert_eq!(
+            answer_payload(&question, &answers, true, GithubCanGrant::default()).as_deref(),
+            Some(DECLINE_ANSWER)
+        );
     }
 
     #[test]
@@ -529,13 +552,12 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_control_presentation_never_applies_to_protected_requests() {
+    fn protected_request_can_decline_but_cannot_minimize() {
         let mut question = question();
-        question.purpose = Some("http_credential".into());
+        question.purpose = Some("integration_credential".into());
         let mut pending = AskUserState::default();
         pending.deferred.insert(question.callback_id.clone());
         let mut state = AnswerState::default();
-        state.declining.insert(question.callback_id.clone());
         assert!(
             state
                 .request(&question, &pending, GithubCanGrant::default())
@@ -548,6 +570,13 @@ mod tests {
                 .request(&question, &pending, GithubCanGrant::default())
                 .state
                 == RequestState::Submitting
+        );
+        state.declining.insert(question.callback_id.clone());
+        assert!(
+            state
+                .request(&question, &pending, GithubCanGrant::default())
+                .state
+                == RequestState::Declining
         );
     }
 }

@@ -1154,6 +1154,16 @@ One sender-scoped exception: without `callback_id`, user-sent priority to an idl
 
 ---
 
+### POST /agents/{id}/callbacks/{callback_id}/decline-credential
+
+No request body. Resolves a pending credential request (HTTP, MCP, or watcher) as declined, notifying the asking agent without submitting a credential. The callback must belong to the agent in the URL, and only its target user may decline a targeted request.
+
+**Response:** `Message` (201)
+
+**Status:** 201, 400 (`invalid_callback`, `wrong_agent`), 403 (`wrong_user`), 404 (`not_found`, `callback_not_found`), 409 (`agent_terminated`, `callback_already_resolved`), 500
+
+---
+
 ### DELETE /agents/{id}/inbox/{msg_id}
 
 Deletes an unprocessed message from the agent's inbox.

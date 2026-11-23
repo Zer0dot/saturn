@@ -47,7 +47,7 @@ pub async fn seed_if_credentials_ready(
     let Ok(cfg) = serde_json::from_value::<WatcherConfig>(integration.config.clone()) else {
         return Ok(false);
     };
-    if !cfg.enabled {
+    if !cfg.enabled || db::watcher_has_unaccepted_credentials(pool, watcher_integration_id).await? {
         return Ok(false);
     }
     for cref in &cfg.credential_refs {

@@ -56,6 +56,18 @@ pub async fn send_priority_message(
     .await
 }
 
+pub async fn decline_credential(agent_id: &str, callback_id: &str) -> Result<(), String> {
+    api_call_unit(
+        post(&format!(
+            "{BASE_URL}/agents/{agent_id}/callbacks/{callback_id}/decline-credential"
+        )),
+        None,
+        "decline_credential",
+        false,
+    )
+    .await
+}
+
 /// Response for `POST /agents/{id}/inbox/clear`. Per-row cascade matches
 /// single-delete: linked callback fails → asker notified → ephemeral askers
 /// auto-terminate.

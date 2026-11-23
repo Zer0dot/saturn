@@ -3,6 +3,7 @@
 @property --ui-shell-drawer-progress { syntax: '<number>'; inherits: true; initial-value: 0; }
 .saturn-ui .ui-shell {
     --ui-shell-drawer: 0px;
+    --ui-shell-orbit-bleed: 5px;
     --ui-shell-content-start: var(--ui-shell-width);
     --ui-shell-drawer-progress: 0;
     --ui-shell-drawer-target: min(var(--ui-shell-inspector-width,410px), max(0px, calc(100cqw - var(--ui-shell-width))));
@@ -70,6 +71,7 @@
 .saturn-ui .ui-shell-favorites-disclosure { flex: 0 0 9px; text-align: center; font-size: 12px; }
 .saturn-ui .ui-shell-favorites-count { margin-left: auto; font: inherit; color: inherit; background: transparent; padding: 0; }
 .saturn-ui .ui-shell-rail .ui-shell-favorites-heading { visibility: hidden; }
+.saturn-ui .ui-shell-rail .ui-shell-favorites-list { scrollbar-width: none; }
 .saturn-ui .ui-shell-favorites-list { max-height: min(40cqh,260px); overflow-y: auto; overflow-x: hidden; scrollbar-width: thin; scrollbar-color: #403c35 transparent; }
 .saturn-ui .ui-shell-favorite-row { display: flex; align-items: center; gap: 9px; height: 46px; width: 100%; padding: 0 5px; border-radius: 6px; text-align: left; overflow: hidden; }
 .saturn-ui .ui-shell-favorite-copy { display: flex; flex: 1; flex-direction: column; min-width: 0; line-height: 1.45; }
@@ -250,12 +252,12 @@
     .saturn-ui .ui-shell-resize { display: none; }
     .saturn-ui .ui-shell-header-actions { max-width: 100%; }
 }
-.saturn-ui .ui-shell-reduced { --ui-shell-motion-reduced: 1; }
-.saturn-ui .ui-shell-reduced, .saturn-ui .ui-shell-reduced * { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
-.saturn-ui .ui-shell-reduced .ui-shell-quote-resolved { opacity: 1 !important; filter: none !important; transform: none !important; }
-.saturn-ui .ui-shell-reduced .ui-shell-quote-noise { display: none; }
-.saturn-ui .ui-shell-reduced .ui-shell-planet-motion { display: none; }
-.saturn-ui .ui-shell-reduced .ui-shell-planet-still { display: block; }
+.saturn-ui :is(.ui-shell-reduced,.ui-shell-snap) { --ui-shell-motion-reduced: 1; }
+.saturn-ui :is(.ui-shell-reduced,.ui-shell-snap), .saturn-ui :is(.ui-shell-reduced,.ui-shell-snap) * { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+.saturn-ui :is(.ui-shell-reduced,.ui-shell-snap) .ui-shell-quote-resolved { opacity: 1 !important; filter: none !important; transform: none !important; }
+.saturn-ui :is(.ui-shell-reduced,.ui-shell-snap) .ui-shell-quote-noise { display: none; }
+.saturn-ui :is(.ui-shell-reduced,.ui-shell-snap) .ui-shell-planet-motion { display: none; }
+.saturn-ui :is(.ui-shell-reduced,.ui-shell-snap) .ui-shell-planet-still { display: block; }
 @media (prefers-reduced-motion:reduce) {
     .saturn-ui .ui-shell { --ui-shell-motion-reduced: 1; }
     .saturn-ui .ui-shell, .saturn-ui .ui-shell * { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
@@ -313,12 +315,16 @@
 .saturn-ui .ui-shell-start .ui-shell-sidebar { border-right-color: #222321; }
 .saturn-ui .ui-shell-start .ui-shell-agent-text strong { color: #b8b3aa; }
 .saturn-ui .ui-shell-start .ui-shell-avatar:not(.ui-shell-avatar-working) { background: #272725; color: #b8b3aa; }
-.saturn-ui .ui-shell-start :is(.ui-shell-exec-orbit,.ui-shell-orbit-moon) { animation: none; }
 
 @media (max-height:630px) {
     .saturn-ui .ui-shell-intro { bottom: calc(100% + 22px); }
     .saturn-ui .ui-shell-intro cite { margin-top: 12px; }
 }
+
+/* Keep row positions while the scrollports admit the orbit's side overhang. */
+.saturn-ui :is(.ui-shell-sidebar-scroll-frame,.ui-shell-favorites-scroll-frame,.ui-shell-branch-body) { margin-inline: calc(-1 * var(--ui-shell-orbit-bleed)); }
+.saturn-ui :is(.ui-shell-sidebar-scroll,.ui-shell-favorites-list,.ui-shell-branch-inner) { padding-inline: var(--ui-shell-orbit-bleed); }
+.saturn-ui .ui-shell-sidebar :is(.ui-shell-agent-row,.ui-shell-favorite-row):has(> .ui-shell-avatar-working) { overflow: visible; }
 
 /* Scroll-edge treatment shared by the rail, favorites and spawned lists. */
 .saturn-ui .ui-shell-scroll-boundary { position: relative; min-height: 0; }
@@ -377,7 +383,7 @@
     .saturn-ui .ui-switch-sheen { display: none; }
 } }
 @media (prefers-reduced-motion:reduce) { .saturn-ui .ui-switch-glass { display: none; } }
-.saturn-ui .ui-shell-reduced .ui-switch-glass { display: none; }
+.saturn-ui :is(.ui-shell-reduced,.ui-shell-snap) .ui-switch-glass { display: none; }
 
 /* #464 rail: Recent section + stuck agents under Needs you. Flat rows read like the tree: name only. */
 .saturn-ui :is(.ui-shell-recent-list,.ui-shell-needs-list) .ui-shell-agent-text > span { display: none; }

@@ -157,32 +157,103 @@ const event = status => ({ name: 'agent.status_changed', data: { type: 'agent_st
     assert.equal(await page.locator('.cv-working-ink').evaluate(e => getComputedStyle(e).backgroundImage), 'none');
     await page.emulateMedia({ forcedColors: 'none' });
     assert.equal(await page.getByRole('button', { name: /^(Prior glint|Trace rays|Across type|Loop)$/ }).count(), 0);
-    // Observe navigation teardown and the pre-existing static Start/app-reduced rules.
+    // The running sidebar survives navigation on the same document clock.
+    const fixture = await (await context.request.get(new URL('/__test/state', base).href)).json();
+    fixture.agents.atlas.status = 'executing';
+    for (let i = 1; i <= 4; i++) {
+      fixture.agents[`child-${i}`] = { ...fixture.agents.juniper, id: `child-${i}`, title: `Child ${i}`,
+        status: i === 1 ? 'executing' : 'idle', parent_id: 'atlas' };
+    }
+    await control({ agents: fixture.agents });
+    await page.evaluate(() => localStorage.setItem('saturn_ui_favorites:test-user', '["atlas"]'));
+    await page.reload();
+    await page.locator('.ui-shell-tree [data-agent-id="atlas"] .ui-shell-agent-row').first().click();
+    await page.locator('.cv-working-ink').waitFor();
     await page.evaluate(() => { window.cassiniDeparted = document.querySelector('.cv-cassini-planet radialGradient'); });
-    await page.locator('.ui-shell-agent-row').filter({ hasText: 'Juniper' }).first().click();
+    await page.locator('.ui-shell-tree .ui-shell-agent-row').filter({ hasText: 'Juniper' }).first().click();
     await page.locator('.cv-working').waitFor({ state: 'detached' });
     const departed = () => page.evaluate(() => window.cassiniDeparted.getAttribute('gradientTransform'));
     const oldLight = await departed(); await stableFrames('@departed', [oldLight], 'navigation unmount cancels departed status RAF');
-    await page.getByRole('button', { name: 'New chat', exact: true }).click();
-    await page.locator('.ui-shell-start').waitFor();
-    const avatarLight = () => page.locator('.ui-shell-avatar-working .cv-cassini-avatar radialGradient').first().getAttribute('gradientTransform');
-    await awaitLight(avatarLights, lit);
-    const startLight = await avatarLight(); await stableFrames(avatarLights, [lit, lit], 'Start keeps background Working avatars static');
-    await page.locator('.ui-shell-agent-row').filter({ hasText: 'Atlas' }).first().click();
-    await page.locator('.cv-working-ink').waitFor(); await moving(avatarLights);
-    assert.notEqual(await avatarLight(), startLight, 'chat resumes Working avatar');
+    await page.getByRole('button', { name: 'Collapse sidebar', exact: true }).click();
+    await page.waitForFunction(() => document.querySelector('.ui-shell-sidebar').getBoundingClientRect().width === 58);
+    const verifyEdges = rows => rows.evaluateAll(nodes => {
+      // Hit-test interior painted points nearest each horizontal tip, ignoring
+      // the SVG boxes (which need not fit inside the scroller themselves).
+      return nodes.map(row => {
+        const paths = [...row.querySelectorAll('.cv-cassini-avatar path[fill^="url"]')];
+        const tips = [];
+        for (const path of paths) {
+          path.style.pointerEvents = 'visiblePainted';
+          const bounds = path.getBBox(), matrix = path.getScreenCTM();
+          for (let x = bounds.x; x < bounds.x + bounds.width; x += 0.5) {
+            for (let y = bounds.y; y < bounds.y + bounds.height; y += 0.5) {
+              const point = new DOMPoint(x, y);
+              if (path.isPointInFill(point)) tips.push(point.matrixTransform(matrix));
+            }
+          }
+        }
+        tips.sort((a, b) => a.x - b.x);
+        const left = tips[0], right = tips.at(-1);
+        const painted = p => row.contains(document.elementFromPoint(p.x, p.y)) &&
+          document.elementFromPoint(p.x, p.y)?.closest('.cv-cassini-avatar') !== null;
+        const result = [painted(left), painted(right)];
+        for (const path of paths) path.style.removeProperty('pointer-events');
+        return { label: row.getAttribute('aria-label'), edges: result };
+      });
+    });
+    const workingRows = page.locator('.ui-shell-sidebar :is(.ui-shell-agent-row,.ui-shell-favorite-row):has(.ui-shell-avatar-working)');
+    await workingRows.filter({ hasText: 'Child 1' }).waitFor();
+    await page.locator('.ui-shell-favorite-row:has(.ui-shell-avatar-working)').waitFor();
+    for (const {label, edges} of await verifyEdges(workingRows)) assert.deepEqual(edges, [true, true], `${label}: both ring tips are painted`);
+    const treeRow = page.locator('.ui-shell-tree [data-agent-id="atlas"] .ui-shell-agent-row').first();
+    await treeRow.click();
+    await page.locator('.cv-working-ink').waitFor();
+    const samples = await page.evaluate(() => new Promise((resolve, reject) => {
+      const open = document.querySelector('.ui-shell-new');
+      const row = document.querySelector('.ui-shell-tree [data-agent-id="atlas"] .ui-shell-agent-row');
+      const lights = [...row.querySelectorAll('.cv-cassini-avatar radialGradient')];
+      let phase = '', count = 0;
+      const seen = {};
+      const timeout = setTimeout(() => reject(new Error('navigation frames stalled')), 3000);
+      const tick = time => {
+        try {
+          const values = lights.map(e => e.getAttribute('gradientTransform'));
+          if (lights.length !== 2 || !lights.every(e => e.isConnected) || values[0] !== values[1]) throw Error('split avatar lost its shared phase');
+          const [x, y] = values[0].match(/[-\d.]+/g).map(Number);
+          const actual = Math.atan2(y / 14, x / 43);
+          const expected = (time / 6000 + .09) * Math.PI * 2;
+          const delta = Math.atan2(Math.sin(actual - expected), Math.cos(actual - expected));
+          if (Math.abs(delta) > 0.12) throw Error(`avatar phase jumped or paused: ${delta}`);
+          const current = document.querySelector('.ui-shell').dataset.phase;
+          if (current !== phase) { phase = current; count = 0; }
+          seen[phase] = (seen[phase] || 0) + 1;
+          count++;
+          if (count === 5 && !seen.start) open.click();
+          if (phase === 'start' && count === 16) row.click();
+          if (phase === 'chat' && seen.start && count === 8) { clearTimeout(timeout); resolve(seen); return; }
+          requestAnimationFrame(tick);
+        } catch (error) { clearTimeout(timeout); reject(error); }
+      };
+      requestAnimationFrame(tick);
+    }));
+    assert.ok(samples.start >= 16 && samples.chat >= 8, 'continuous motion on Start and after returning');
+    await page.locator('.cv-working-ink').waitFor();
     await page.evaluate(() => document.querySelector('.ui-shell').classList.add('ui-shell-reduced'));
-    await awaitLight(statusLight, lit); const appReduced = await read();
-    await stableFrames(statusLight, [appReduced.light], 'app reduced motion is static');
+    await awaitLight(statusLight, lit);
+    await stableFrames(statusLight, [lit], 'app reduced motion is static');
     await page.evaluate(() => document.querySelector('.ui-shell').classList.remove('ui-shell-reduced'));
     await moving(statusLight);
     await page.getByRole('button', { name: 'New chat', exact: true }).click();
     await page.locator('.ui-shell-start').waitFor();
+    await moving(avatarLights);
+    await page.emulateMedia({ reducedMotion: 'reduce' });
     await awaitLight(avatarLights, lit);
-    await stableFrames(avatarLights, [lit, lit], 'return to Start cancels RAF again');
-    await page.locator('.ui-shell-agent-row').filter({ hasText: 'Atlas' }).first().click();
+    const onStart = await page.locator(avatarLights).count();
+    await stableFrames(avatarLights, Array(onStart).fill(lit), 'Start honors reduced motion');
+    await page.emulateMedia({ reducedMotion: 'no-preference' });
+    await treeRow.click();
     await page.locator('.cv-working-ink').waitFor();
-    console.log('PASS controlled visibility/reduced/forced-colors, idle and navigation teardown, Start→chat→Start gating');
+    console.log('PASS both rail edges, continuous Start→chat motion, and reduced motion');
 
     // Exercise the existing image/error fallback through the production REST projection.
     const state = await (await context.request.get(new URL('/__test/state', base).href)).json();

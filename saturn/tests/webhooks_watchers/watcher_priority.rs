@@ -299,8 +299,9 @@ async fn legacy_pair(pool: &SqlitePool, agent: &str) -> (String, String) {
     .await
     .unwrap();
     let mut config = watcher.config.clone();
-    config.as_object_mut().unwrap().remove("priority");
-    config.as_object_mut().unwrap().remove("catalog_origin");
+    for key in ["priority", "catalog_origin", "credential_collection_count"] {
+        config.as_object_mut().unwrap().remove(key);
+    }
     config["persistent"] = json!(false);
     config["enabled"] = json!(false);
     config["http_poll"]["cursor"] = json!("987654");
