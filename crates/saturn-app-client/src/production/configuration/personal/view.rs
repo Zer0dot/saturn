@@ -2,7 +2,7 @@ use dioxus::prelude::*;
 use saturn_app_client::ui::{ActionButton, ButtonTone};
 use wasm_bindgen::JsCast;
 
-use super::{Controller, CAP, IMPORT, NAME, PAUSE};
+use super::{Controller, CAP, IMPORT, NAME, PAUSE, SKILL, TOOL};
 use crate::{
     helpers::format::{connection_status_label, last_event_label},
     models::{ConnectionState, GraphState},
@@ -54,6 +54,7 @@ pub(super) fn runtime(mut controller: Controller) -> Element {
     let import = controller.clone();
     let import_confirm = controller.clone();
     let cap_pending = state.pending.contains(CAP);
+    let scout_controller = controller.clone();
     let api_base = crate::net::api::BASE_URL;
     rsx! {
         section { class: "settings-section", id: "settings-execution",
@@ -73,6 +74,26 @@ pub(super) fn runtime(mut controller: Controller) -> Element {
             }
             for id in [CAP, PAUSE] {
                 if let Some(error) = state.errors.get(id) { p { class: "ui-error", role: "alert", "{error}" } }
+            }
+        }
+        section { class: "settings-section", id: "settings-scouts",
+            h3 { "Scout review intervals" }
+            p { class: "ui-secondary", "Completed turns per agent between reviews. At least one turn must use a tool. Set 0 to disable." }
+            for (id, label, value, skill) in [(SKILL, "Skill Scout", state.skill_input.clone(), true), (TOOL, "Tool Scout", state.tool_input.clone(), false)] {
+                {
+                    let mut edit = scout_controller.clone();
+                    let save = scout_controller.clone();
+                    let pending = state.pending.contains(id);
+                    let disabled = state.scouts.is_none() || skill && state.scouts.is_some_and(|s| !s.skill_enabled);
+                    rsx! {
+                        label { r#for: id, "{label} turns" }
+                        input { id, class: "settings-input", r#type: "number", min: "0", step: "1", value, disabled: pending || disabled,
+                            oninput: move |event| { if edit.live() { let mut state = edit.state.write(); if skill {state.skill_input = event.value()} else {state.tool_input = event.value()} } } }
+                        ActionButton { label: format!("Save {label} turns"), busy: pending, disabled: disabled || state.unknown.contains(id), onclick: move |_| save.clone().save_scout(skill) }
+                        if skill && state.scouts.is_some_and(|s| !s.skill_enabled) { p { class: "ui-secondary", "Skill Scout is disabled in runtime configuration." } }
+                        if let Some(error) = state.errors.get(id) { p { class: "ui-error", role: "alert", "{error}" } }
+                    }
+                }
             }
         }
         section { class: "settings-section", id: "settings-backup",

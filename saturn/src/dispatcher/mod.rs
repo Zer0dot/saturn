@@ -663,7 +663,16 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
             next_workspace_retry = std::time::Instant::now() + Duration::from_secs(60);
             let pool = pool.clone();
             let workspace = config.workspace.clone();
+            let canvas = config.paths.canvas_id.clone();
+            let catalog_events = events.clone();
             workspace_retry_task = Some(tokio::spawn(async move {
+                crate::tools::tool_package::deliver_notices(&pool, &canvas, &catalog_events).await;
+                if let Err(e) = crate::tool_catalog::detach_inactive(&pool, &canvas).await {
+                    warn!(error = %e, "stale catalog pin cleanup failed");
+                }
+                if let Err(e) = crate::tool_catalog::reclaim(&pool).await {
+                    warn!(error = %e, "expired catalog reclamation failed");
+                }
                 if let Err(e) =
                     crate::lifecycle::retry_terminated_workspaces(&pool, &workspace).await
                 {

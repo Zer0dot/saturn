@@ -66,8 +66,10 @@ pub fn get_tool_definitions() -> Vec<Tool> {
         delete_skill::tool(),
         attach_skill::tool(),
         detach_skill::tool(),
+        super::recommend_skill::tool(),
     ];
     tools.extend(super::shell::definitions());
+    tools.extend(super::tool_package::definitions());
     tools
 }
 
@@ -126,6 +128,14 @@ pub fn builtin_tool_names() -> &'static [&'static str] {
         "delete_skill",
         "attach_skill",
         "detach_skill",
+        "recommend_skill",
+        "save_tool",
+        "browse_tools",
+        "use_tool",
+        "attach_tool",
+        "detach_tool",
+        "swap_tool",
+        "recommend_tool",
     ]
 }
 
@@ -133,9 +143,10 @@ pub fn builtin_tool_names() -> &'static [&'static str] {
 /// advertised, to keep the prompt-cache prefix stable — `execute_tool` is
 /// the safety net). Gates state-mutating tools plus ask_user.
 pub fn is_ephemeral_disabled(name: &str) -> bool {
-    matches!(
-        name,
-        "publish_app"
+    super::tool_package::is_curation(name)
+        || matches!(
+            name,
+            "publish_app"
             | "write_file"
             | "edit_file"
             | "ask_user"
@@ -174,7 +185,8 @@ pub fn is_ephemeral_disabled(name: &str) -> bool {
             | "delete_skill"
             | "attach_skill"
             | "detach_skill"
-    )
+            | "recommend_skill"
+        )
 }
 
 /// Whether `name` is denied given ephemeral status. Forks are denied gated
@@ -187,7 +199,7 @@ pub fn ephemeral_tool_denied(name: &str, is_ephemeral: bool, is_skill_scout: boo
     !(is_skill_scout
         && matches!(
             name,
-            "create_skill" | "update_skill" | "attach_skill" | "detach_skill"
+            "create_skill" | "update_skill" | "attach_skill" | "detach_skill" | "recommend_skill"
         ))
 }
 

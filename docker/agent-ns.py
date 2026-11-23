@@ -185,7 +185,7 @@ SKIP = {"data", "proc", "sys", "dev", "run", "tmp", "mnt", "media", "lost+found"
 # key; /root and the shadow files are the runtime's, not the agent's.
 SKIP_PATHS = {"app", "root"}
 SKIP_FILES = {"etc/shadow", "etc/shadow-", "etc/gshadow", "etc/gshadow-", "usr/local/bin/entrypoint.sh",
-              "usr/local/bin/agent-ns.py", "usr/local/bin/isolation-probe.py",
+              "usr/local/bin/agent-ns.py", "usr/local/bin/isolation-probe.py", "usr/local/libexec/saturn-tool-init",
               "usr/local/bin/saturn",
               "usr/local/bin/saturn-app-server", "usr/local/bin/caddy"}
 

@@ -114,7 +114,9 @@ pub fn repair_stringified_args(args: &Value) -> Option<Value> {
 pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, args: &Value) -> ToolResult {
     let repaired = repair_stringified_args(args);
     let args = repaired.as_ref().unwrap_or(args);
-    if ephemeral_tool_denied(name, ctx.ephemeral_parent_id.is_some(), ctx.is_skill_scout) {
+    if ephemeral_tool_denied(name, ctx.ephemeral_parent_id.is_some(), ctx.is_skill_scout)
+        && !super::tool_package::is_curation(name)
+    {
         return ToolResult::Error(format!(
             "Tool '{}' is unavailable to ephemeral forks. You're a one-turn responder, not a state-changer — write your answer as your reply and end your turn; it goes back to whoever asked. Read-only tools (read_file, bash, web_search, ask_agent, search_agents, etc.) remain available.",
             name
@@ -172,6 +174,9 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, args: &Value) -> To
         "delete_skill" => delete_skill::exec(ctx, args).await,
         "attach_skill" => attach_skill::exec(ctx, args).await,
         "detach_skill" => detach_skill::exec(ctx, args).await,
+        "recommend_skill" => super::recommend_skill::exec(ctx, args).await,
+        "save_tool" | "browse_tools" | "use_tool" | "attach_tool" | "detach_tool" | "swap_tool"
+        | "recommend_tool" => super::tool_package::exec(ctx, name, args).await,
         _ => {
             // MCP dispatch: `mcp_{integration}_{tool}` was injected per-turn;
             // namespace map holds (integration_id, original_name).

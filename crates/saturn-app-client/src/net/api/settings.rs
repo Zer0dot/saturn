@@ -148,6 +148,36 @@ pub async fn set_default_reasoning_effort(value: &str) -> Result<(), String> {
     .await
 }
 
+#[cfg(feature = "ui-production")]
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+pub struct ScoutIntervals {
+    pub skill_turns: u32,
+    pub tool_turns: u32,
+    pub skill_enabled: bool,
+}
+
+#[cfg(feature = "ui-production")]
+pub async fn fetch_scout_intervals() -> Result<ScoutIntervals, String> {
+    api_call(
+        get(&format!("{BASE_URL}/settings/scouts")),
+        None,
+        "fetch_scout_intervals",
+        false,
+    )
+    .await
+}
+
+#[cfg(feature = "ui-production")]
+pub async fn set_scout_interval(kind: &str, turns: u32) -> Result<(), String> {
+    api_call_unit(
+        put(&format!("{BASE_URL}/settings/scouts/{kind}")),
+        Some(&serde_json::json!({"turns":turns})),
+        "set_scout_interval",
+        true,
+    )
+    .await
+}
+
 /// Response for `GET /settings/dispatcher-cap`. `value` is the live cap
 /// (may be a boot-flag override); `config_default` the saturn.toml value.
 #[derive(Debug, Clone, PartialEq, Deserialize)]

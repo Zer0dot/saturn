@@ -135,7 +135,7 @@ async fn every_migration_upgrades_to_head_preserving_fixture_data() {
             match sql.get(&step) {
                 Some(migration) => {
                     sqlx::raw_sql(migration).execute(&pool).await.unwrap();
-                    if step != MODEL_TIER_MIGRATION_ID {
+                    if step < FIRST_SELF_RECORDING_SQL {
                         sqlx::query("INSERT INTO schema_migrations (id, applied_at) VALUES (?, 0)")
                             .bind(step)
                             .execute(&pool)
@@ -233,7 +233,7 @@ async fn model_tier_migration_crash_rolls_back_and_preserves_legacy_pins() {
         .await
         .unwrap();
     run_migrations(&pool).await.unwrap();
-    assert_eq!(max_applied(&pool).await, 33);
+    assert_eq!(max_applied(&pool).await, LATEST_MIGRATION_ID);
     run_migrations(&pool).await.unwrap();
     for alias in ["cheap", "normal", "powerful"] {
         let row: (String, Option<String>) =
@@ -261,4 +261,27 @@ async fn model_tier_migration_crash_rolls_back_and_preserves_legacy_pins() {
         .await
         .unwrap();
     }
+}
+
+#[tokio::test]
+async fn catalog_marker_failure_rolls_back_shapes_and_can_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = DatabaseConfig {
+        path: dir.path().join("ladder.db").to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let pool = create_pool(&cfg).await.unwrap();
+    run_migrations_through(&pool, 33).await.unwrap();
+    sqlx::query("CREATE TRIGGER fail_catalog BEFORE INSERT ON schema_migrations WHEN NEW.id=34 BEGIN SELECT RAISE(ABORT,'fixture'); END").execute(&pool).await.unwrap();
+    assert!(run_migrations(&pool).await.is_err());
+    pool.close().await;
+    let pool = create_pool(&cfg).await.unwrap();
+    assert_eq!(max_applied(&pool).await, 33);
+    let partial:i64=sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('tool_packages','tool_pins','tool_local_uses','tool_applied_notices','tool_pin_notices')").fetch_one(&pool).await.unwrap();
+    assert_eq!(partial, 0);
+    sqlx::query("DROP TRIGGER fail_catalog")
+        .execute(&pool)
+        .await
+        .unwrap();
+    run_migrations(&pool).await.unwrap();
 }

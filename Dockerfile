@@ -178,6 +178,8 @@ COPY docker/Caddyfile     /app/Caddyfile
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY docker/sqlite-temp.py /usr/local/bin/sqlite-temp.py
 COPY docker/agent-ns.py   /usr/local/bin/agent-ns.py
+COPY docker/tool-job.c /tmp/tool-job.c
+RUN mkdir -p /usr/local/libexec && cc -std=gnu11 -O2 -Wall -Wextra -Werror /tmp/tool-job.c -o /usr/local/libexec/saturn-tool-init && rm /tmp/tool-job.c
 COPY docker/tests/isolation_probe.py /usr/local/bin/isolation-probe.py
 RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/agent-ns.py
 

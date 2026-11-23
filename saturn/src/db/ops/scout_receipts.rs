@@ -1,4 +1,4 @@
-use crate::db::{AttachedBy, Skill};
+use crate::db::{AppendedHistoryRow, AttachedBy, Skill};
 use genai::chat::{ChatMessage, ChatRole, MessageContent};
 use sqlx::{Sqlite, SqlitePool, Transaction};
 
@@ -40,7 +40,7 @@ async fn receipt(
     action: &str,
     skill_name: &str,
     rationale: Option<&str>,
-) -> Result<(), sqlx::Error> {
+) -> Result<(ChatMessage, AppendedHistoryRow), sqlx::Error> {
     let detail = if let Some(rationale) = rationale {
         format!("[Skill scout] {action} `{skill_name}` — {rationale}")
     } else {
@@ -53,17 +53,53 @@ async fn receipt(
     };
     let json = serde_json::to_string(&message)
         .map_err(|e| sqlx::Error::Protocol(format!("receipt serialization failed: {e}")))?;
-    sqlx::query(
-        "INSERT INTO agent_history (id, agent_id, message_json, from_label, created_at)
-         VALUES (?, ?, ?, 'system', ?)",
+    let ts = now();
+    let seq = sqlx::query(
+        "INSERT INTO agent_history (id, agent_id, message_json, from_label, created_at, origin)
+         VALUES (?, ?, ?, 'system', ?, 'runtime')",
     )
     .bind(new_id())
     .bind(parent_id)
     .bind(json)
-    .bind(now())
+    .bind(ts)
     .execute(&mut **tx)
-    .await?;
-    Ok(())
+    .await?
+    .last_insert_rowid();
+    Ok((
+        message,
+        AppendedHistoryRow {
+            seq,
+            created_at: ts,
+            message_id: None,
+            msg_type: None,
+            origin: crate::history_projection::HistoryOrigin::Runtime,
+            task_labels: Default::default(),
+        },
+    ))
+}
+
+/// A passive recommendation: append a parent-visible receipt but never attach or wake.
+pub async fn scout_recommend_skill(
+    pool: &SqlitePool,
+    scout: &str,
+    parent: &str,
+    name: &str,
+    reason: &str,
+) -> Result<Option<(ChatMessage, AppendedHistoryRow)>, sqlx::Error> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    if !parent_if_live(&mut tx, scout, parent).await? {
+        return Ok(None);
+    }
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM skills WHERE name = ?)")
+        .bind(name)
+        .fetch_one(&mut *tx)
+        .await?;
+    if !exists {
+        return Err(sqlx::Error::RowNotFound);
+    }
+    let row = receipt(&mut tx, parent, "recommended", name, Some(reason)).await?;
+    tx.commit().await?;
+    Ok(Some(row))
 }
 
 pub async fn scout_is_live(

@@ -924,7 +924,7 @@ async fn a_fresh_store_has_the_canvas_registry_and_the_default_canvas() {
 
 #[tokio::test]
 async fn canvas_lifecycle_upgrades_preserve_previous_registry_rows() {
-    for previous in [2_i64, 3] {
+    for previous in [2_i64, 3, 4] {
         let dir = tempfile::tempdir().unwrap();
         let db = store(dir.path());
         let mut conn = store_options(&db, Duration::from_secs(5))
@@ -938,7 +938,12 @@ async fn canvas_lifecycle_upgrades_preserve_previous_registry_rows() {
         .execute(&mut *seed)
         .await
         .unwrap();
-        for (id, schema) in [(1, MIGRATION_1), (2, MIGRATION_2), (3, MIGRATION_3)] {
+        for (id, schema) in [
+            (1, MIGRATION_1),
+            (2, MIGRATION_2),
+            (3, MIGRATION_3),
+            (4, MIGRATION_4),
+        ] {
             if id > previous {
                 break;
             }
@@ -954,7 +959,7 @@ async fn canvas_lifecycle_upgrades_preserve_previous_registry_rows() {
                        INSERT INTO canvas_invites VALUES ('test-hash','live','alice',42,420,NULL,NULL,NULL);")
             .execute(&mut *seed).await.unwrap();
         let archived = "INSERT INTO retired_canvases VALUES ('retired',1,41,'alice',NULL)";
-        if previous == 3 {
+        if previous >= 3 {
             sqlx::query(archived).execute(&mut *seed).await.unwrap();
         }
         seed.commit().await.unwrap();
@@ -967,7 +972,13 @@ async fn canvas_lifecycle_upgrades_preserve_previous_registry_rows() {
                 .await
                 .unwrap();
         }
-        sqlx::raw_sql(MIGRATION_4)
+        if previous < 4 {
+            sqlx::raw_sql(MIGRATION_4)
+                .execute(&mut *pending)
+                .await
+                .unwrap();
+        }
+        sqlx::raw_sql(MIGRATION_5)
             .execute(&mut *pending)
             .await
             .unwrap();
@@ -995,7 +1006,7 @@ async fn canvas_lifecycle_upgrades_preserve_previous_registry_rows() {
         assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM canvas_invites WHERE token_hash='test-hash' AND canvas_id='live'")
             .fetch_one(&mut conn).await.unwrap(), 1);
         assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM retired_canvases WHERE id='retired' AND ordinal=1 AND quarantined_at IS NULL")
-            .fetch_one(&mut conn).await.unwrap(), i64::from(previous == 3));
+            .fetch_one(&mut conn).await.unwrap(), i64::from(previous >= 3));
         let pending_scan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
             "EXPLAIN QUERY PLAN SELECT id FROM retired_canvases
              WHERE quarantined_at IS NULL AND id > ? ORDER BY id LIMIT ?",

@@ -32,6 +32,7 @@ class ConfigurationFixtureTests(unittest.TestCase):
         self.skills = self.root / 'skills'
         self.store = self.root / 'state' / 'user.db'
         with sqlite3.connect(self.database) as db:
+            db.execute("CREATE TABLE schema_migrations (id INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)")
             for migration in sorted((ROOT / 'saturn/migrations').glob('*.sql')):
                 db.executescript(migration.read_text())
             # As the runtime leaves them: the canvas copy of the skills catalog

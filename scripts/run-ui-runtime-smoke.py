@@ -213,6 +213,7 @@ def main():
             'SATURN_TIERS__POWERFUL': 'mock',
             'SATURN_DISPATCHER__POLL_INTERVAL_MS': '50',
             'SATURN_SKILLS__SCOUT__ENABLED': 'false',
+            'SATURN_TOOLS__SCOUT_INTERVAL_TURNS': '0',
         }
         secrets_to_redact.extend([env['SATURN_SESSION__SECRET'], env['SATURN_CREDENTIALS__KEY']])
         options = []

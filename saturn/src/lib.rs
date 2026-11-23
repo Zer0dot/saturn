@@ -28,6 +28,7 @@ pub mod provider_keys;
 pub(crate) mod reasoning;
 pub mod scheduler;
 pub mod skills;
+pub mod tool_catalog;
 pub mod tools;
 pub mod trigger_fork;
 pub mod user_store_sync;

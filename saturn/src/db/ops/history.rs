@@ -208,6 +208,36 @@ pub async fn append_history_activity(
     })
 }
 
+pub(crate) async fn append_runtime_notice_on(
+    conn: &mut SqliteConnection,
+    agent_id: &str,
+    message: &ChatMessage,
+) -> Result<AppendedHistoryRow, sqlx::Error> {
+    let created_at = now();
+    let origin = HistoryOrigin::Runtime;
+    let json = serde_json::to_string(message)
+        .map_err(|e| sqlx::Error::Protocol(format!("ChatMessage serialization failed: {e}")))?;
+    let result = sqlx::query(
+        "INSERT INTO agent_history (id, agent_id, message_json, from_label, created_at, origin)
+         VALUES (?, ?, ?, 'system', ?, ?)",
+    )
+    .bind(new_id())
+    .bind(agent_id)
+    .bind(json)
+    .bind(created_at)
+    .bind(origin.as_str())
+    .execute(conn)
+    .await?;
+    Ok(AppendedHistoryRow {
+        seq: result.last_insert_rowid(),
+        created_at,
+        message_id: None,
+        msg_type: None,
+        origin,
+        task_labels: HashMap::new(),
+    })
+}
+
 /// Whether a history entry exists for a message id — makes append
 /// idempotent across executor retries.
 pub async fn has_history_for_message(

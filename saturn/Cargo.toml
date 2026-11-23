@@ -119,6 +119,7 @@ rmcp = { version = "1.6", features = ["client", "transport-child-process", "tran
 
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4"
+rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(unix)'.dependencies]
 # Direct `killpg` syscall: tokio's `kill_on_drop` reaps only the group leader,

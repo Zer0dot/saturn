@@ -7,6 +7,7 @@ use super::auth::CurrentUser;
 use super::{db_error, error_response, AppState};
 use crate::db;
 use crate::events::{self, SystemEvent};
+use crate::skills::scout;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -33,6 +34,11 @@ pub fn routes() -> axum::Router<AppState> {
             "/settings/reasoning-effort",
             get(get_reasoning_effort).post(post_reasoning_effort),
         )
+        .route("/settings/scouts", get(get_scout_intervals))
+        .route(
+            "/settings/scouts/{kind}",
+            axum::routing::put(put_scout_interval),
+        )
         .route(
             "/settings/dispatcher-cap",
             get(get_dispatcher_cap)
@@ -47,6 +53,29 @@ pub fn routes() -> axum::Router<AppState> {
             "/settings/model-context/{model}",
             delete(delete_model_context),
         )
+}
+
+async fn get_scout_intervals(State(state): State<AppState>) -> Response {
+    match scout::intervals(&state.pool, &state.config.skills, &state.config.tools).await {
+        Ok(intervals) => Json(intervals).into_response(),
+        Err(e) => db_error(e),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ScoutInterval {
+    turns: u32,
+}
+
+async fn put_scout_interval(
+    State(state): State<AppState>,
+    Path(kind): Path<scout::ScoutKind>,
+    Json(interval): Json<ScoutInterval>,
+) -> Response {
+    match scout::set_interval(&state.pool, kind, interval.turns).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => db_error(e),
+    }
 }
 
 /// System-prompt-change notice; shared so append + dedup checks can't drift.

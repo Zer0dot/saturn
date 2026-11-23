@@ -1,39 +1,15 @@
-//! Skill scout — a Hermes-style ephemeral fork that reviews a parent's
-//! recent work and curates its skill loadout (attach/detach/update, plus at
-//! most one create) on its behalf.
-//!
-//! `ScoutTracker`/`note_activity`/`tick` track an in-memory activity-gated
-//! fire counter (resets on restart). `spawn_scout_fork` creates the fork +
-//! a scout marker unlocking the curation tools, attributed to the PARENT.
+//! Independent, activity-gated Skill Scout and Tool Scout reviews. Each inherits
+//! a snapshot of one persistent agent and terminates via its own system callback.
 
 use crate::db::{self, Agent, MessageSender, MessageType, SqlitePool};
 use crate::events::{self, SystemEvent};
 use crate::InterruptMap;
 use genai::chat::{ChatMessage, ChatRole, MessageContent};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 use tracing::warn;
 
-/// Per-parent fire state, in-memory only (restart resets counters — fine for
-/// an opportunistic feature). Fields private; type public only for the alias.
-#[derive(Default)]
-pub struct ScoutState {
-    /// Completed turns since the last fire.
-    turns_since: u32,
-    /// Did the parent do substantive work (≥1 tool-using turn) since the
-    /// last fire? Gates firing so pure-chatter intervals don't spawn scouts.
-    did_work_since: bool,
-}
-
-/// Shared activity tracker, keyed by **persistent** agent id (forks excluded
-/// at call sites) so the map stays bounded by the live-agent count.
-pub type ScoutTracker = Arc<Mutex<HashMap<String, ScoutState>>>;
-
-/// Construct an empty tracker for the dispatcher to own and clone into executors.
-pub fn new_tracker() -> ScoutTracker {
-    Arc::new(Mutex::new(HashMap::new()))
-}
+mod cadence;
+pub use cadence::*;
 
 /// Raw model pick: per-agent override → canvas default, verbatim. Split
 /// from [`resolve_scout_model_value`] so a raw alias survives tier resolution.
@@ -90,34 +66,6 @@ pub async fn resolve_scout_overrides(
     let model = resolve_scout_model_value(model_override, default_model, tiers);
     let effort = resolve_scout_effort(effort_override, agent_effort.as_deref());
     (model, effort)
-}
-
-/// Record that `agent_id` did substantive work (≥1 tool call) this turn.
-/// Persistent agents only — fork ids are unique and would leak the map.
-pub fn note_activity(tracker: &ScoutTracker, agent_id: &str) {
-    if let Ok(mut map) = tracker.lock() {
-        map.entry(agent_id.to_string()).or_default().did_work_since = true;
-    }
-}
-
-/// Tick the per-agent counter at turn end; returns `true` when `interval`
-/// turns elapsed AND work happened since the last fire (resets both then).
-pub fn tick(tracker: &ScoutTracker, agent_id: &str, interval: u32) -> bool {
-    if interval == 0 {
-        return false;
-    }
-    let Ok(mut map) = tracker.lock() else {
-        return false;
-    };
-    let st = map.entry(agent_id.to_string()).or_default();
-    st.turns_since = st.turns_since.saturating_add(1);
-    if st.turns_since >= interval && st.did_work_since {
-        st.turns_since = 0;
-        st.did_work_since = false;
-        true
-    } else {
-        false
-    }
 }
 
 /// Compact "3d ago" / "5h ago" phrasing for the scout's usage table.
@@ -200,6 +148,7 @@ fn build_scout_brief(
          inherited above. You curate the agent's skill loadout (the skills pinned into its \
          system prompt) on its behalf:\n\
          - Evaluate EVERY existing attachment for continued value before considering new ones.\n\
+         - RECOMMEND a skill (`recommend_skill`) without attaching when it fits only the current task.\n\
          - ATTACH a catalog skill (`attach_skill`) only with affirmative evidence of repeated or \
          recurring use, or concrete likely-near-term reuse. Do not infer recurrence from the \
          agent's role/title or from one incidental or recently completed task. Do not reattach a \
@@ -230,11 +179,12 @@ fn build_scout_brief(
     )
 }
 
-/// Create + seed + wire a skill-scout fork for `parent`; terminates the
+/// Create + seed + wire a scout fork for `parent`; terminates the
 /// partial fork on post-creation failure to avoid an orphan. `model` and
 /// `reasoning_effort` are stored verbatim and resolved like any agent's.
 #[allow(clippy::too_many_arguments)]
 pub async fn spawn_scout_fork(
+    review: Review,
     pool: &SqlitePool,
     events: &broadcast::Sender<SystemEvent>,
     interrupt_map: &InterruptMap,
@@ -244,13 +194,17 @@ pub async fn spawn_scout_fork(
     reasoning_effort: Option<&str>,
     callback_ping_interval: u64,
 ) -> Result<String, String> {
+    if parent.ephemeral_parent_id.is_some() {
+        return Err("Scouts may only review persistent agents".into());
+    }
+    let kind = review.kind();
     let snapshot_rowid = db::get_latest_history_rowid(pool, &parent.id)
         .await
         .map_err(|e| format!("snapshot rowid read failed: {}", e))?;
 
     let fork = db::create_ephemeral_agent(
         pool,
-        &format!("skill-scout: {}", parent.title),
+        &format!("{}: {}", kind.purpose().replace('_', "-"), parent.title),
         parent.role.as_deref(),
         parent.parent_id.as_deref(),
         parent.system_prompt.as_deref(),
@@ -264,12 +218,14 @@ pub async fn spawn_scout_fork(
     .map_err(|e| format!("create_ephemeral_agent failed: {}", e))?;
 
     // Mark it a scout BEFORE dispatch so the create_skill carve-out is in place.
-    if let Err(e) = db::mark_skill_scout(pool, &fork.id).await {
-        cleanup(pool, events, workspace, interrupt_map, &fork.id).await;
-        return Err(format!("mark_skill_scout failed: {}", e));
+    if kind == ScoutKind::Skill {
+        if let Err(e) = db::mark_skill_scout(pool, &fork.id).await {
+            cleanup(pool, events, workspace, interrupt_map, &fork.id).await;
+            return Err(format!("mark_skill_scout failed: {}", e));
+        }
     }
 
-    let setup = setup_scout_fork(pool, events, parent, &fork, callback_ping_interval).await;
+    let setup = setup_scout_fork(pool, events, parent, &fork, review, callback_ping_interval).await;
     match setup {
         Ok(()) => Ok(fork.id),
         Err(err_msg) => {
@@ -300,13 +256,7 @@ async fn cleanup(
     }
 }
 
-async fn setup_scout_fork(
-    pool: &SqlitePool,
-    events: &broadcast::Sender<SystemEvent>,
-    parent: &Agent,
-    fork: &Agent,
-    callback_ping_interval: u64,
-) -> Result<(), String> {
+async fn skill_brief(pool: &SqlitePool, parent: &Agent) -> Result<String, String> {
     let existing: Vec<(String, String)> = db::list_skills(pool)
         .await
         .map_err(|e| format!("list_skills failed: {}", e))?
@@ -321,15 +271,68 @@ async fn setup_scout_fork(
         .await
         .map_err(|e| format!("list_recent_scout_detaches failed: {e}"))?;
     let now = chrono::Utc::now().timestamp();
+    Ok(build_scout_brief(
+        &parent.title,
+        &attached,
+        &existing,
+        &recent_detaches,
+        now,
+    ))
+}
+
+pub enum Review {
+    Skill,
+    Tool { pins: Vec<(String, String)> },
+}
+
+impl Review {
+    fn kind(&self) -> ScoutKind {
+        match self {
+            Self::Skill => ScoutKind::Skill,
+            Self::Tool { .. } => ScoutKind::Tool,
+        }
+    }
+}
+
+fn tool_brief(parent: &Agent, pins: &[(String, String)]) -> String {
+    let pins = if pins.is_empty() {
+        "(none)".into()
+    } else {
+        pins.iter()
+            .map(|(n, d)| format!("- {n} — {d}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    format!(
+        "[TOOL SCOUT for {parent}]\n\
+         Review this agent's recent work and its executable-tool pins, not its skills. Use `browse_tools` \
+         for relevant packages. Save a useful tried one-off with `save_tool`; try it before saving. \
+         Publish only a self-contained reusable directory, not private files, credentials or history. \
+         Save improvements under a new name with `forked_from`, never overwrite a package.\n\
+         A fit for the present task? `recommend_tool` without pinning. Ongoing value? `attach_tool`. \
+         Remove stale pins with `detach_tool`, or `swap_tool` to a better-fitting fork. Do nothing \
+         when the evidence is weak. Do not run packages merely to curate them.\n\
+         {ephemeral}\n\nCurrent tool pins:\n{pins}",
+        parent = parent.title, ephemeral = crate::fork_guidance::SCOUT_BRIEF_EPHEMERAL_LINE
+    )
+}
+
+async fn setup_scout_fork(
+    pool: &SqlitePool,
+    events: &broadcast::Sender<SystemEvent>,
+    parent: &Agent,
+    fork: &Agent,
+    review: Review,
+    callback_ping_interval: u64,
+) -> Result<(), String> {
+    let kind = review.kind();
+    let brief = match review {
+        Review::Skill => skill_brief(pool, parent).await?,
+        Review::Tool { pins } => tool_brief(parent, &pins),
+    };
     let marker = ChatMessage {
         role: ChatRole::System,
-        content: MessageContent::from_text(build_scout_brief(
-            &parent.title,
-            &attached,
-            &existing,
-            &recent_detaches,
-            now,
-        )),
+        content: MessageContent::from_text(brief),
         options: None,
     };
     db::append_history_message(pool, &fork.id, &marker, None, Some("system"))
@@ -347,8 +350,8 @@ async fn setup_scout_fork(
         None, // question
         None, // options
         None,
-        Some("skill_scout"), // purpose — surfaces in list_pending_callbacks
-        None,                // purpose_ref
+        Some(kind.purpose()), // purpose — surfaces in list_pending_callbacks
+        None,                 // purpose_ref
     )
     .await
     .map_err(|e| format!("create_callback failed: {}", e))?;
@@ -357,10 +360,10 @@ async fn setup_scout_fork(
         .await
         .map_err(|e| format!("set_agent_spawn_callback_id failed: {}", e))?;
 
-    let trigger = "Review the inherited history per your skill-scout brief above. Curate the \
-                   loadout (attach/detach/update; create at most one new skill), then close with \
-                   one line summarizing what you did."
-        .to_string();
+    let trigger = match kind {
+        ScoutKind::Skill => "Review the inherited history per your skill-scout brief above. Curate the loadout (attach/detach/update; create at most one new skill), then close with one line summarizing what you did.",
+        ScoutKind::Tool => "Review the inherited history per your tool-scout brief above. Curate executable tools only, then close with one status line.",
+    }.to_owned();
     let sender = MessageSender::System;
     let msg = db::create_message(
         pool,
@@ -409,13 +412,14 @@ async fn setup_scout_fork(
             attachments: Vec::new(),
         },
     );
-    // Observability: correlate with skill.created (same parent) for hit rate.
-    events::emit(
-        events,
-        SystemEvent::SkillScoutRan {
-            agent_id: parent.id.clone(),
-        },
-    );
+    if kind == ScoutKind::Skill {
+        events::emit(
+            events,
+            SystemEvent::SkillScoutRan {
+                agent_id: parent.id.clone(),
+            },
+        );
+    }
 
     Ok(())
 }
@@ -423,22 +427,6 @@ async fn setup_scout_fork(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn tick_fires_only_after_interval_and_with_work() {
-        let t = new_tracker();
-        // No work → never fires, even past the interval.
-        for _ in 0..5 {
-            assert!(!tick(&t, "a", 3));
-        }
-        // Test with a fresh agent so the interval/work gate is exercised cleanly.
-        note_activity(&t, "b");
-        assert!(!tick(&t, "b", 3)); // turns=1
-        assert!(!tick(&t, "b", 3)); // turns=2
-        assert!(tick(&t, "b", 3)); // turns=3 + work → fire
-                                   // Reset after fire: needs another interval + fresh work.
-        assert!(!tick(&t, "b", 3)); // turns=1, did_work reset → no
-    }
 
     #[test]
     fn pick_scout_model_prefers_override_verbatim() {
@@ -512,13 +500,6 @@ mod tests {
         );
         // Neither set → None on the fork row = global default at dispatch.
         assert_eq!(resolve_scout_effort(None, None), None);
-    }
-
-    #[test]
-    fn tick_interval_zero_never_fires() {
-        let t = new_tracker();
-        note_activity(&t, "a");
-        assert!(!tick(&t, "a", 0));
     }
 
     fn stub_attached(name: &str, by: crate::db::AttachedBy) -> crate::db::AttachedSkill {

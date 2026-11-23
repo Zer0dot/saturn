@@ -527,6 +527,12 @@ fn personal_controls() -> Vec<saturn_app_client::surfaces::settings::ControlDest
     }
     controls.extend([
         ControlDestination {
+            category: Category::Runtime,
+            id: "scouts",
+            label: "Scout review intervals",
+            keywords: "skill tool turns activation frequency",
+        },
+        ControlDestination {
             category: Category::General,
             id: "display",
             label: "Conversation display",

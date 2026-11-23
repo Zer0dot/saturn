@@ -908,6 +908,31 @@ pub async fn has_live_skill_scout(pool: &SqlitePool, parent_id: &str) -> Result<
     Ok(row.is_some())
 }
 
+/// The runtime-created spawn callback, not the title or inherited prompt, identifies
+/// a Tool Scout. No parent authority is conferred after either endpoint closes.
+pub async fn live_tool_scout_parent<'e>(
+    executor: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
+    scout_id: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT p.id FROM agents s JOIN agents p ON p.id = s.ephemeral_parent_id
+        JOIN callbacks c ON c.id = s.spawn_callback_id
+        WHERE s.id = ? AND s.is_skill_scout = 0 AND s.status IN ('idle', 'executing')
+        AND p.ephemeral_parent_id IS NULL AND p.status != 'terminated'
+        AND c.status = 'pending' AND c.to_agent = s.id AND c.sender_kind = 'system' AND c.purpose = 'tool_scout'")
+        .bind(scout_id).fetch_optional(executor).await
+}
+
+pub async fn has_live_tool_scout(pool: &SqlitePool, parent_id: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM agents s JOIN callbacks c ON c.id = s.spawn_callback_id
+        WHERE s.ephemeral_parent_id = ? AND s.status != 'terminated' AND c.to_agent = s.id
+        AND c.sender_kind = 'system' AND c.purpose = 'tool_scout')",
+    )
+    .bind(parent_id)
+    .fetch_one(pool)
+    .await
+}
+
 /// True iff the agent's shape is revival-compatible: ephemeral forks never
 /// are, and a missing agent returns `Ok(false)`.
 pub async fn is_revivable(pool: &SqlitePool, agent_id: &str) -> Result<bool, sqlx::Error> {

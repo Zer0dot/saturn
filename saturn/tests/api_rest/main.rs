@@ -26,5 +26,6 @@ mod open_auth;
 mod path_prefix;
 
 mod rtk;
+mod scout_intervals;
 mod stored_transcript;
 mod work;

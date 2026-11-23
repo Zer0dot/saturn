@@ -163,10 +163,20 @@ def main():
     image, container = f'saturn-isolation-{suffix}', f'saturn-isolation-{suffix}'
     with tempfile.TemporaryDirectory() as temp:
         dockerfile = Path(temp) / 'Dockerfile'
-        dockerfile.write_text(r'''FROM ubuntu:24.04
+        dockerfile.write_text(r'''FROM ubuntu:24.04 AS tool-job-build
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev linux-libc-dev && rm -r /var/lib/apt/lists/*
+COPY docker/tool-job.c docker/tests/tool-job-peer.c /tmp/
+RUN cc -I/tmp -std=gnu11 -O2 -Wall -Wextra -Werror /tmp/tool-job-peer.c -o /tmp/tool-job-peer-test \
+ && cc -std=gnu11 -O2 -Wall -Wextra -Werror /tmp/tool-job.c -o /tmp/saturn-tool-init
+
+FROM ubuntu:24.04
+# Like the production image, ship only runtime files; compiler packages would
+# be copied into every canvas worker root and exhaust the disposable volume.
 RUN apt-get update && apt-get install -y --no-install-recommends python3 git curl passwd util-linux slirp4netns procps ca-certificates && rm -r /var/lib/apt/lists/*
 RUN useradd --home-dir /data/workspace --shell /bin/bash agent && mkdir -p /app
 COPY docker/entrypoint.sh docker/agent-ns.py docker/sqlite-temp.py /usr/local/bin/
+COPY --from=tool-job-build /tmp/tool-job-peer-test /app/tool-job-peer-test
+COPY --from=tool-job-build /tmp/saturn-tool-init /usr/local/libexec/saturn-tool-init
 COPY docker/tests/isolation_probe.py /usr/local/bin/isolation-probe.py
 COPY docker/tests/canvas_roots_probe.py /usr/local/bin/canvas-roots-probe.py
 COPY docker/tests/two_runtime_probe.py /usr/local/bin/two-runtime-probe.py
@@ -195,6 +205,7 @@ ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
                     raise RuntimeError('required isolation startup failed or timed out')
                 time.sleep(1)
             run('exec', container, '/usr/bin/python3', '/usr/local/bin/isolation-probe.py')
+            run('exec', container, '/app/tool-job-peer-test')
             second_canvas(container)
             # One supervisor per container: the default root's stack owns it.
             run('exec', container, 'bash', '-ec',

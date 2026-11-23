@@ -42,6 +42,7 @@ idle_timeout_secs = 0
 
 [tools]
 search_default_limit = 10
+scout_interval_turns = 10           # Tool Scout fallback; 0 disables
 
 # Callback ping timing (seconds). This is both the minimum value for
 # agent-provided expected_wait_secs and the interval between repeat pings.

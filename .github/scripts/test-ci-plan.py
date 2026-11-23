@@ -711,13 +711,22 @@ class NativeBuilds(unittest.TestCase):
         self.assertEqual(Path(args[-1]).resolve(), ROOT.resolve())
         self.assertFalse(Path(args[args.index('-f') + 1]).resolve().is_relative_to(ROOT.resolve()))
         self.assertFalse(re.search(r'cargo|rustc|rustup', dockerfile, re.IGNORECASE))
-        copies = [line.split()[1:-1] for line in dockerfile.splitlines() if line.startswith(('COPY', 'ADD'))]
+        copies = [line.split() for line in dockerfile.splitlines() if line.startswith(('COPY', 'ADD'))]
         self.assertTrue(copies)
-        self.assertTrue(all(source.startswith('docker/') for sources in copies for source in sources), copies)
+        # Only these generated binaries may cross from the fixture's local build stage.
+        # All host-context sources remain inside docker/; no external image or mount.
+        staged = [words for words in copies if words[1].startswith('--from=')]
+        self.assertCountEqual(staged, [
+            ['COPY', '--from=tool-job-build', '/tmp/tool-job-peer-test', '/app/tool-job-peer-test'],
+            ['COPY', '--from=tool-job-build', '/tmp/saturn-tool-init', '/usr/local/libexec/saturn-tool-init'],
+        ])
+        self.assertTrue(all(source.startswith('docker/') for words in copies if words not in staged
+                            for source in words[1:-1]), copies)
         # The stub image has no Rust toolchain, and nothing else can reach the repo's sources:
         # every container runs that image, mounts only anonymous volumes or tmpfs, and is
         # given only host binaries from outside the repository; no argv names cargo.
-        self.assertEqual(dockerfile.splitlines()[0], 'FROM ubuntu:24.04')
+        self.assertEqual([line for line in dockerfile.splitlines() if line.startswith('FROM ')],
+                         ['FROM ubuntu:24.04 AS tool-job-build', 'FROM ubuntu:24.04'])
         self.assertFalse(re.search(r'rust|cargo', dockerfile, re.IGNORECASE))
         image = args[args.index('-t') + 1]
         for call in calls:

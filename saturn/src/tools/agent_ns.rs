@@ -66,6 +66,7 @@ pub struct AgentNs {
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
 struct NamespaceHandles {
+    root_ids: [u32; 2],
     user: File,
     mount: File,
     pid: File,
@@ -127,9 +128,13 @@ impl AgentNs {
             if process_start_time(pid)? != manifest.start_time {
                 return Err("stale isolation manifest".into());
             }
-            for (kind, core_id) in [("uid_map", uid), ("gid_map", gid)] {
+            let mut root_ids = [0; 2];
+            for (index, (kind, core_id)) in
+                [("uid_map", uid), ("gid_map", gid)].into_iter().enumerate()
+            {
                 let maps = std::fs::read_to_string(format!("/proc/{pid}/{kind}"))
                     .map_err(|e| format!("cannot inspect agent identity: {e}"))?;
+                root_ids[index] = mapped_root_identity(&maps)?;
                 if mapping_contains(&maps, core_id)? {
                     return Err(format!("agent {kind} includes core identity"));
                 }
@@ -156,6 +161,7 @@ impl AgentNs {
                 .open(format!("/proc/{pid}/root"))
                 .map_err(|e| format!("cannot pin worker kernel root: {e}"))?;
             let handles = NamespaceHandles {
+                root_ids,
                 user: open_namespace("user")?,
                 mount,
                 pid: open_namespace("pid")?,
@@ -285,6 +291,65 @@ impl AgentNs {
         argv.push(program.as_os_str().into());
         argv.extend_from_slice(args);
         argv
+    }
+
+    /// A package needs this worker's egress/identity, but must not enter its
+    /// PID, IPC or writable system mount namespace (in either direction).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn tool_job_command(
+        &self,
+        args: &[OsString],
+        inherited: Vec<std::os::fd::RawFd>,
+    ) -> Result<tokio::process::Command, String> {
+        let handles = self.handles.clone().ok_or("missing managed worker")?;
+        let mut cmd = tokio::process::Command::new("/usr/local/libexec/saturn-tool-init");
+        cmd.current_dir("/").env_clear().args(args);
+        // All inputs are prepared in the parent. Only async-signal-safe
+        // syscalls between fork and exec. No host env, terminal or ambient fds.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::setsid() < 0
+                    || libc::setns(handles.net.as_raw_fd(), libc::CLONE_NEWNET) < 0
+                    || libc::syscall(
+                        libc::SYS_close_range,
+                        3u32,
+                        u32::MAX,
+                        libc::CLOSE_RANGE_CLOEXEC,
+                    ) < 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                for fd in inherited.iter().copied() {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        Ok(cmd)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn worker_mountinfo(&self) -> Result<String, String> {
+        let info = std::fs::read_to_string(format!("/proc/{}/mountinfo", self.anchor_pid))
+            .map_err(|e| e.to_string())?;
+        if process_start_time(self.anchor_pid)? != self.start_time {
+            return Err("worker generation changed".into());
+        }
+        Ok(info)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn job_layout(&self) -> Result<(&Path, [u32; 2]), String> {
+        let handles = self.handles.as_ref().ok_or("missing managed worker")?;
+        let data = self
+            .root
+            .parent()
+            .and_then(Path::parent)
+            .filter(|data| data.join("agentroot/merged") == self.root && data.starts_with("/data"))
+            .ok_or("invalid managed worker layout")?;
+        Ok((data, handles.root_ids))
     }
 
     pub(crate) fn inherit_handles(&self, command: &mut tokio::process::Command) {

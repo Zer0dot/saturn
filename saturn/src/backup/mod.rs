@@ -327,7 +327,8 @@ async fn scrub_plaintext_secrets(
         // Pre-user-store copies of the moved tables hold the same secrets
         // (encrypted keys, GitHub credentials) and are dead weight elsewhere.
         let legacy: Vec<String> = sqlx::query_scalar(
-            "SELECT name FROM main.sqlite_master WHERE type = 'table' AND substr(name, 1, ?) = ?",
+            "SELECT name FROM main.sqlite_master WHERE type = 'table' AND substr(name, 1, ?) = ?
+             ORDER BY name GLOB 'legacy_p2_tool_pins*' DESC",
         )
         .bind(crate::db::user_store::LEGACY_PREFIX.len() as i64)
         .bind(crate::db::user_store::LEGACY_PREFIX)
@@ -401,6 +402,20 @@ async fn scrub_plaintext_secrets(
         )
         .execute(&mut *conn)
         .await?;
+        // Pins name a particular canvas/agent; a bundle of this canvas must
+        // not retain other canvases' agents or live invocation holds. The
+        // delete trigger gives newly unattached tools their final-detach window.
+        sqlx::query("DELETE FROM tool_pin_notices WHERE canvas != ?")
+            .bind(canvas_id)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("DELETE FROM tool_pins WHERE canvas != ?")
+            .bind(canvas_id)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("UPDATE tool_packages SET protected_until=0 WHERE protected_until!=0")
+            .execute(&mut *conn)
+            .await?;
         if user_snapshot.is_some() {
             scrub_obsolete_github_login(conn, "us").await?;
             // The bundle is one canvas: other canvases' registry rows and
@@ -1752,7 +1767,16 @@ mod tests {
         assert!(crate::db::retire_canvas(&pool, &retired.id, "bob")
             .await
             .unwrap());
+        sqlx::query("INSERT INTO tool_packages(name,revision,description,input_schema,requirements,idle_since,archive,protected_until)
+         VALUES('fixture','digest','example','{}','{}',0,X'11',42)").execute(&pool).await.unwrap();
         for canvas in [&mine, &other] {
+            sqlx::query("INSERT INTO tool_pin_notices(id,canvas,agent,body,created_at) VALUES(?,?,'owner','test',42)")
+                .bind(&canvas.id).bind(&canvas.id).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO tool_pins(canvas,agent,revision) VALUES(?,'owner','digest')")
+                .bind(&canvas.id)
+                .execute(&pool)
+                .await
+                .unwrap();
             sqlx::query(
                 "INSERT INTO us.canvas_invites (token_hash, canvas_id, created_by, created_at, expires_at) \
                  VALUES (?, ?, 'ada', 0, 1)",
@@ -1774,6 +1798,12 @@ mod tests {
         let Members { user, .. } = unpack_members(&bytes, out.path(), 64 * 1024 * 1024).unwrap();
         let snap = open_readonly(&user.expect("user.db member")).await.unwrap();
         for (sql, expected) in [
+            ("SELECT COUNT(*) FROM tool_pins", 1),
+            ("SELECT COUNT(*) FROM tool_pin_notices", 1),
+            (
+                "SELECT protected_until FROM tool_packages WHERE revision='digest'",
+                0,
+            ),
             ("SELECT COUNT(*) FROM canvas_invites", 0),
             ("SELECT COUNT(*) FROM key_verifier", 0),
             ("SELECT COUNT(*) FROM retired_canvases", 0),

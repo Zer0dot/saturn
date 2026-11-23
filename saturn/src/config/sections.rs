@@ -98,6 +98,9 @@ pub struct TiersConfig {
 /// Tool-specific configuration.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ToolsConfig {
+    /// Completed turns between Tool Scout reviews; 0 disables. Canvas settings override.
+    #[serde(default = "default_scout_interval_turns")]
+    pub scout_interval_turns: u32,
     /// Default limit for search_agents results.
     #[serde(default = "default_search_limit")]
     pub search_default_limit: i64,
@@ -1168,6 +1171,7 @@ impl Default for ToolsConfig {
     fn default() -> Self {
         Self {
             search_default_limit: default_search_limit(),
+            scout_interval_turns: default_scout_interval_turns(),
             bash: BashConfig::default(),
             read_file: ReadFileConfig::default(),
             web_search: WebSearchConfig::default(),

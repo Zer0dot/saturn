@@ -161,6 +161,77 @@ async fn bodies(server: &MockServer) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn activity_dispatches_two_independent_reviews_that_answer_and_terminate() {
+    use saturn::skills::scout::{set_interval, ScoutKind};
+    let (_dir, _server, provider, mut ctx, parent) = fixture().await;
+    ctx.skills_config.enabled = true;
+    for kind in [ScoutKind::Skill, ScoutKind::Tool] {
+        set_interval(&ctx.pool, kind, 1).await.unwrap();
+    }
+    create_test_message(&ctx.pool, &parent.id, "Work on the current task").await;
+    provider
+        .0
+        .lock()
+        .unwrap()
+        .push_back(("search_agents".into(), json!({"query":"synthetic"})));
+    execute(&ctx, &parent).await;
+    let reviews = db::list_ready_agents(&ctx.pool).await.unwrap();
+    assert_eq!(reviews.len(), 2);
+    assert_eq!(reviews.iter().filter(|r| r.agent.is_skill_scout).count(), 1);
+    assert_ne!(
+        reviews[0].agent.spawn_callback_id,
+        reviews[1].agent.spawn_callback_id
+    );
+    let before = serde_json::to_value(
+        db::get_history_messages(&ctx.pool, &parent.id)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    for r in reviews {
+        let fork = r.agent;
+        assert_eq!(
+            fork.ephemeral_parent_id.as_deref(),
+            Some(parent.id.as_str())
+        );
+        assert_eq!(
+            db::live_tool_scout_parent(&ctx.pool, &fork.id)
+                .await
+                .unwrap()
+                .is_some(),
+            !fork.is_skill_scout
+        );
+        execute(&ctx, &fork).await;
+        assert_eq!(
+            db::get_agent(&ctx.pool, &fork.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            db::AgentStatus::Terminated
+        );
+        assert!(db::live_tool_scout_parent(&ctx.pool, &fork.id)
+            .await
+            .unwrap()
+            .is_none());
+    }
+    // Neither fork's prose nor a third review becomes a parent delivery.
+    assert_eq!(
+        serde_json::to_value(
+            db::get_history_messages(&ctx.pool, &parent.id)
+                .await
+                .unwrap()
+        )
+        .unwrap(),
+        before
+    );
+    assert!(db::list_ready_agent_candidates(&ctx.pool)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
 async fn actual_requests_reference_initial_queued_agent_and_replayed_text_attachments() {
     let (directory, server, provider, mut context, agent) = fixture().await;
     let sender = create_test_agent(&context.pool, "Sender", None).await;
@@ -2129,6 +2200,28 @@ impl Respond for UsageLoop {
     }
 }
 
+async fn assert_usage_loop_completed<T>(
+    context: &ExecutorContext,
+    agent: &str,
+    message: &str,
+    remaining: &Mutex<VecDeque<T>>,
+) {
+    assert!(remaining.lock().unwrap().is_empty());
+    let history = db::get_history_messages(&context.pool, agent)
+        .await
+        .unwrap();
+    assert!(serde_json::to_string(&history)
+        .unwrap()
+        .contains("LOOP_DONE"));
+    assert!(
+        db::get_message(&context.pool, message)
+            .await
+            .unwrap()
+            .unwrap()
+            .processed
+    );
+}
+
 /// One Claude turn of ten growing tool rounds on a 400k window with
 /// `threshold`, starting from `start_ratio`; returns the summaries it needed
 /// and the ratio it ended with.
@@ -2173,15 +2266,18 @@ async fn usage_loop(
     context.context_config.compact_threshold = threshold;
     context.context_config.compact_tail_tokens = 2_000;
     context.token_ratio = saturn::context::calibration::TokenRatio::new(start_ratio);
-    create_test_message(&context.pool, &agent.id, "USAGE_LOOP").await;
+    let queued = create_test_message(&context.pool, &agent.id, "USAGE_LOOP").await;
     let ratio = context.token_ratio.clone();
     let (_sender, receiver) = tokio::sync::watch::channel(None);
     context
-        .execute(agent, receiver)
+        .execute(agent.clone(), receiver)
         .await
         .expect("the usage loop completes");
     let bodies = bodies(&server).await;
-    assert!(bodies.iter().any(|body| body.contains("toolu_9")));
+    assert_usage_loop_completed(&context, &agent.id, &queued.id, &provider.rounds).await;
+    if *provider.summaries.lock().unwrap() == 0 {
+        assert!(bodies.iter().any(|body| body.contains("toolu_9")));
+    }
     let summaries = *provider.summaries.lock().unwrap();
     (summaries, ratio.get())
 }
@@ -2317,15 +2413,18 @@ async fn openai_usage_loop(
         Some(ratio) => saturn::context::calibration::TokenRatio::new(ratio),
         None => saturn::context::calibration::TokenRatio::for_agent(&agent.id, model),
     };
-    create_test_message(&context.pool, &agent.id, "USAGE_LOOP").await;
+    let queued = create_test_message(&context.pool, &agent.id, "USAGE_LOOP").await;
     let ratio = context.token_ratio.clone();
     let (_sender, receiver) = tokio::sync::watch::channel(None);
     context
-        .execute(agent, receiver)
+        .execute(agent.clone(), receiver)
         .await
         .expect("the usage loop completes");
     let bodies = bodies(&server).await;
-    assert!(bodies.iter().any(|body| body.contains("call_9")));
+    assert_usage_loop_completed(&context, &agent.id, &queued.id, &provider.rounds).await;
+    if *provider.summaries.lock().unwrap() == 0 {
+        assert!(bodies.iter().any(|body| body.contains("call_9")));
+    }
     let summaries = *provider.summaries.lock().unwrap();
     let usage_requests = *provider.usage_requests.lock().unwrap();
     (summaries, ratio.get(), usage_requests)

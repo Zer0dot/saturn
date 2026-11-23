@@ -139,6 +139,23 @@ async fn asked_questions_query_covers_asker_kinds_and_excludes_other_agents() {
     )
     .await
     .unwrap();
+    // A tool review ends through a system callback, not a question or answer.
+    let review = fork_of(&pool, &agent_x.id, "tool-scout").await;
+    let cb = db::create_callback(
+        &pool,
+        &MessageSender::System,
+        Some(&review.id),
+        60,
+        None,
+        None,
+        None,
+        None,
+        Some("tool_scout"),
+        None,
+    )
+    .await
+    .unwrap();
+    db::fulfill_callback(&pool, &cb.id).await.unwrap();
     // Fork of a different agent — must be excluded.
     db::create_callback(
         &pool,
@@ -161,7 +178,7 @@ async fn asked_questions_query_covers_asker_kinds_and_excludes_other_agents() {
     assert_eq!(
         asked.len(),
         3,
-        "3 forks-of-x; the fork of agent-y is excluded"
+        "the three real asker kinds remain; internal reviews and other agents’ forks are excluded"
     );
     assert!(
         asked

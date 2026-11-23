@@ -16,6 +16,8 @@ use crate::{
 
 const NAME: &str = "account:display-name";
 const CAP: &str = "runtime:cap";
+const SKILL: &str = "runtime:skill-scout";
+const TOOL: &str = "runtime:tool-scout";
 const PAUSE: &str = "runtime:dispatcher";
 const IMPORT: &str = "runtime:import";
 
@@ -26,6 +28,9 @@ struct State {
     saved_name: String,
     cap: Option<api::DispatcherCapResponse>,
     cap_input: String,
+    scouts: Option<api::ScoutIntervals>,
+    skill_input: String,
+    tool_input: String,
     pending: BTreeSet<String>,
     errors: std::collections::BTreeMap<String, String>,
     unknown: BTreeSet<String>,
@@ -40,6 +45,8 @@ impl State {
         [
             (NAME, "Display name"),
             (CAP, "Concurrency cap"),
+            (SKILL, "Skill Scout interval"),
+            (TOOL, "Tool Scout interval"),
             (PAUSE, "Dispatcher"),
             (IMPORT, "Canvas import"),
         ]
@@ -53,6 +60,12 @@ impl State {
                     .cap
                     .as_ref()
                     .is_some_and(|cap| self.cap_input != cap.value.to_string()),
+                SKILL => self
+                    .scouts
+                    .is_some_and(|x| self.skill_input != x.skill_turns.to_string()),
+                TOOL => self
+                    .scouts
+                    .is_some_and(|x| self.tool_input != x.tool_turns.to_string()),
                 _ => false,
             },
             pending: self.pending.contains(id),
@@ -73,6 +86,18 @@ impl State {
                     .cap
                     .as_ref()
                     .map(|cap| cap.value.to_string())
+                    .unwrap_or_default()
+            }
+            SKILL => {
+                self.skill_input = self
+                    .scouts
+                    .map(|x| x.skill_turns.to_string())
+                    .unwrap_or_default()
+            }
+            TOOL => {
+                self.tool_input = self
+                    .scouts
+                    .map(|x| x.tool_turns.to_string())
                     .unwrap_or_default()
             }
             PAUSE | IMPORT => {}
@@ -193,7 +218,9 @@ pub(super) fn use_personal(
             }
             match command {
                 SectionGuardCommand::Discard(id) => state.write().reset(&id),
-                SectionGuardCommand::Reload(id) if [CAP, PAUSE].contains(&id.as_str()) => {
+                SectionGuardCommand::Reload(id)
+                    if [CAP, PAUSE, SKILL, TOOL].contains(&id.as_str()) =>
+                {
                     controller.load();
                     true
                 }

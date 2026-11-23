@@ -1194,6 +1194,7 @@ pub async fn get_asked_questions_for_agent(
     sqlx::query_as::<_, CallbackRow>(&format!(
         "{CALLBACK_SELECT_WITH_TARGET}
          WHERE a.ephemeral_parent_id = ?
+           AND NOT (c.sender_kind = 'system' AND c.purpose IS 'tool_scout')
          ORDER BY c.created_at DESC
          LIMIT ? OFFSET ?"
     ))

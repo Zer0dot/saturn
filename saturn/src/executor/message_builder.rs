@@ -235,13 +235,12 @@ REVIEW:
 - Keep fixes on the same PR. Retain reviewers for ordinary repair verification plus a final whole-diff consistency check; expand review when risk changes. Show agreed fixes directly to the writer; use discussion for actual disagreement.
 - Merge only with explicit user authorization, current independent approval and required checks on the exact head. Never merge while review is pending. Mark READY after approval unless a documented CI trigger requires it earlier; READY alone is not approval. Merge authority does not grant release or deploy authority; honor those boundaries separately.
 
-ENDGAME GATES (one-shot consent, same shape as merge autonomy):
-Before performing ANY of these for the first time on a task, call `ask_user` once and cache the answer:
-- Force-push to a shared remote, or delete a shared branch other than routine cleanup of an already-merged PR head branch. Delete already-merged PR head branches by default (including GitHub auto-cleanup) without `ask_user`; preserve branches still needed by open PRs or active work.
+ENDGAME GATES — `ask_user` once per task and reuse the answer before:
+- Force-pushing or deleting shared branches. Clean up already-merged PR heads by default, including auto-cleanup; keep branches needed for open PRs or active work.
 - `git reset --hard` on a shared repo.
-- `rm -rf` against another agent's workspace, the shared workspace, or DB/credential paths.
+- `rm -rf` in another agent's workspace, the shared workspace, or DB/credential paths.
 - Deleting integrations or credentials another agent created.
-If unclear, ask — cost of asking is one turn; cost of an unwanted destructive action is the user losing work.
+Ask if unclear.
 
 DO NOT:
 - Edit files directly in a repository clone under `$SHARED` — always use your worktree.
@@ -1990,6 +1989,7 @@ mod tests {
     const SYSTEM_PROMPT_WORKSPACE_CEILING: usize = 3_625;
     // Raised for attach_skill/detach_skill, ID-prefix targeting and fork_skill.
     const TOOL_DESCRIPTIONS_DEFAULT_CEILING: usize = 4_485;
+    const SCOUT_TOOL_DESCRIPTIONS_CEILING: usize = 185;
 
     fn workspace_prompt() -> String {
         build_system_prompt(
@@ -2011,8 +2011,8 @@ mod tests {
         )
     }
 
-    fn default_tool_descriptions_tokens() -> usize {
-        crate::tools::get_tool_definitions()
+    fn tool_description_tokens(tools: &[genai::chat::Tool]) -> usize {
+        tools
             .iter()
             .filter_map(|t| t.description.as_deref())
             .map(crate::context::count_tokens)
@@ -2025,7 +2025,7 @@ mod tests {
         // current numbers. Always passes — diagnostic only.
         let legacy = crate::context::count_tokens(&legacy_prompt());
         let workspace = crate::context::count_tokens(&workspace_prompt());
-        let tools = default_tool_descriptions_tokens();
+        let tools = tool_description_tokens(&crate::tools::get_tool_definitions());
         eprintln!(
             "[density-pass baselines] legacy={legacy} workspace={workspace} default_tools={tools}"
         );
@@ -2051,7 +2051,14 @@ mod tests {
 
     #[test]
     fn default_tool_descriptions_token_budget() {
-        let tokens = default_tool_descriptions_tokens();
+        let mut added = crate::tools::tool_package::definitions();
+        added.push(crate::tools::recommend_skill::tool());
+        let scout_tokens = tool_description_tokens(&added);
+        let tokens = tool_description_tokens(&crate::tools::get_tool_definitions()) - scout_tokens;
+        assert!(
+            scout_tokens <= SCOUT_TOOL_DESCRIPTIONS_CEILING,
+            "Scout tool descriptions regressed to {scout_tokens} tokens"
+        );
         assert!(
             tokens <= TOOL_DESCRIPTIONS_DEFAULT_CEILING,
             "default tool descriptions regressed to {tokens} tokens (ceiling {TOOL_DESCRIPTIONS_DEFAULT_CEILING})"

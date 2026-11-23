@@ -3,7 +3,7 @@
 //!
 //! It holds what belongs to the person rather than to one canvas — login
 //! (users, sessions), provider credentials (system keys, Claude/Codex OAuth,
-//! custom providers and models), GitHub identity, and the skills catalog.
+//! custom providers and models), GitHub identity, and the skill/tool catalogs.
 //! Those tables exist only in `us` once adopted, so the unqualified SQL in
 //! `db::ops` resolves to them unchanged. A pool opened without a user store
 //! (most unit tests) keeps every table in its one database.
@@ -22,7 +22,7 @@ pub const SCHEMA: &str = "us";
 
 /// Highest user-store migration this binary applies. A store recording a
 /// higher id was written by a newer binary and refuses to open.
-pub const LATEST_USER_STORE_MIGRATION_ID: i64 = 4;
+pub const LATEST_USER_STORE_MIGRATION_ID: i64 = 5;
 
 /// Prefix of a canvas table kept (renamed) after its rows were adopted.
 pub const LEGACY_PREFIX: &str = "legacy_p2_";
@@ -62,6 +62,9 @@ const MOVED: &[Moved] = &[
     moved("custom_providers", false, true),
     moved("custom_models", false, true),
     moved("skills", false, false),
+    moved("tool_packages", false, false),
+    moved("tool_pins", false, false),
+    moved("tool_pin_notices", false, false),
 ];
 
 /// Names of every table that lives in the user store.
@@ -396,6 +399,51 @@ CREATE TABLE canvas_import_receipts (
 );
 "#;
 
+const MIGRATION_5: &str = r#"
+CREATE TABLE tool_packages (
+    name TEXT NOT NULL PRIMARY KEY,
+    revision TEXT NOT NULL UNIQUE,
+    description TEXT NOT NULL,
+    input_schema TEXT NOT NULL,
+    requirements TEXT NOT NULL,
+    forked_from TEXT,
+    fork_revision TEXT,
+    idle_since INTEGER NOT NULL,
+    protected_until INTEGER NOT NULL DEFAULT 0,
+    archive BLOB
+);
+CREATE TABLE tool_pins (
+    canvas TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    revision TEXT NOT NULL REFERENCES tool_packages(revision),
+    PRIMARY KEY (canvas,agent,revision)
+);
+CREATE INDEX tool_pins_revision ON tool_pins(revision);
+CREATE TRIGGER tool_last_detach AFTER DELETE ON tool_pins
+WHEN NOT EXISTS (SELECT 1 FROM tool_pins WHERE revision=OLD.revision)
+BEGIN
+    UPDATE tool_packages SET idle_since=MAX(idle_since,unixepoch()) WHERE revision=OLD.revision;
+END;
+-- Only loadout metadata is queued here; recommendations and call data stay local.
+CREATE TABLE tool_pin_notices (
+    seq INTEGER PRIMARY KEY,
+    id TEXT NOT NULL UNIQUE,
+    canvas TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    body TEXT NOT NULL CHECK(length(CAST(body AS BLOB)) BETWEEN 1 AND 200),
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX tool_pin_notices_canvas ON tool_pin_notices(canvas,seq);
+CREATE TRIGGER tool_retired_canvas AFTER DELETE ON canvases
+BEGIN
+    DELETE FROM tool_pins WHERE canvas=OLD.id;
+    DELETE FROM tool_pin_notices WHERE canvas=OLD.id;
+END;
+CREATE TRIGGER tool_pin_retired BEFORE INSERT ON tool_pins
+WHEN EXISTS (SELECT 1 FROM retired_canvases WHERE id=NEW.canvas)
+BEGIN SELECT RAISE(ABORT,'canvas is retired'); END;
+"#;
+
 fn generation_triggers() -> String {
     let mut sql = String::new();
     for table in MOVED.iter().filter(|t| t.cached) {
@@ -481,6 +529,12 @@ async fn migrate_store_on(conn: &mut SqliteConnection) -> Result<(), UserStoreEr
             .execute(&mut *tx)
             .await?;
     }
+    if found < 5 {
+        sqlx::raw_sql(MIGRATION_5).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO schema_migrations VALUES (5,unixepoch())")
+            .execute(&mut *tx)
+            .await?;
+    }
     tx.commit().await?;
     Ok(())
 }
@@ -563,7 +617,7 @@ async fn copy_into_store(
             let shared: Vec<String> = columns(&mut tx, "main", &source)
                 .await?
                 .into_iter()
-                .filter(|c| store_cols.contains(c))
+                .filter(|c| store_cols.contains(c) && !(name == "tool_pin_notices" && c == "seq"))
                 .collect();
             let select: Vec<String> = shared
                 .iter()
@@ -578,7 +632,22 @@ async fn copy_into_store(
             let insert_cols: Vec<String> = shared.iter().map(|c| format!("\"{c}\"")).collect();
             // A user whose name another host user already has is added
             // afterwards under a free name; see `adopt_renamed_users`.
-            let filter = if name == "users" {
+            let filter = if name == "tool_pin_notices" {
+                // Preserve queue order but allocate fresh sequence numbers in
+                // the shared store. Delivery uses the stable UUID, never seq.
+                " AS src WHERE src.canvas=? AND EXISTS (SELECT 1 FROM main.agents a
+                 WHERE a.id=src.agent AND a.ephemeral_parent_id IS NULL)
+                 AND NOT EXISTS (SELECT 1 FROM us.retired_canvases r WHERE r.id=src.canvas)
+                 ORDER BY src.seq"
+            } else if name == "tool_pins" {
+                // Never restore foreign canvas agents, collide a name with a
+                // different revision, or revive a reclaimed package.
+                " AS src WHERE src.canvas=? AND EXISTS (
+                    SELECT 1 FROM main.agents a WHERE a.id=src.agent
+                    AND a.status!='terminated' AND a.ephemeral_parent_id IS NULL
+                 ) AND EXISTS (SELECT 1 FROM us.tool_packages p
+                    WHERE p.revision=src.revision AND p.archive IS NOT NULL)"
+            } else if name == "users" {
                 " AS src WHERE NOT EXISTS (SELECT 1 FROM us.users u \
                  WHERE u.display_name = src.display_name COLLATE NOCASE AND u.id != src.id)"
             } else {
@@ -590,7 +659,9 @@ async fn copy_into_store(
                 select.join(", "),
             );
             let mut query = sqlx::query(&sql);
-            if name == "skills" && shared.iter().any(|c| c == "created_by_canvas") {
+            if matches!(name, "tool_pins" | "tool_pin_notices")
+                || (name == "skills" && shared.iter().any(|c| c == "created_by_canvas"))
+            {
                 query = query.bind(canvas_id);
             }
             query.execute(&mut *tx).await?;
@@ -620,7 +691,7 @@ async fn copy_into_store(
                 .execute(&mut *tx)
                 .await?;
             }
-            if store_rows == 0 && live {
+            if store_rows == 0 && live && !matches!(name, "tool_pins" | "tool_pin_notices") {
                 copied.push(Copied {
                     table: name,
                     expected: count(&mut tx, &format!("main.\"{source}\"")).await?,
@@ -842,6 +913,7 @@ pub async fn open_with_keys(
     let pool = super::create_pool(database).await?;
     super::run_migrations(&pool).await?;
     let Some(store) = store else {
+        crate::tool_catalog::detach_inactive(&pool, canvas_id).await?;
         return Ok(pool);
     };
     pool.close().await;
@@ -854,7 +926,9 @@ pub async fn open_with_keys(
         result?;
     }
     adopt(database, store, canvas_id).await?;
-    Ok(create_attached_pool(database, store).await?)
+    let pool = create_attached_pool(database, store).await?;
+    crate::tool_catalog::detach_inactive(&pool, canvas_id).await?;
+    Ok(pool)
 }
 
 /// Whether this pool's connections have the user store attached.

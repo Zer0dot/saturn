@@ -855,7 +855,7 @@ Emitted when a skill is invoked. `caller_id` is the calling agent's id (agent-si
 }
 ```
 
-Emitted when a **skill scout** is dispatched for a persistent agent — an ephemeral fork that curates the agent's skill loadout on its behalf: attaching relevant catalog skills, detaching never-used ones, updating skills the agent owns, and authoring at most one new skill. The scout is accompanied by the usual fork-spawn events (`agent.spawned` + `callback.created` + `message.sent`). Its actions emit `skill.created` / `skill.updated` / `skill.attached` / `skill.detached` with the **same `agent_id`** (everything is attributed to the parent, not the fork); a scout that changes nothing emits only `skill_scout.ran`. The scout's closing one-line summary lands in the parent's history as a `[Skill scout]` system row.
+Emitted when a **skill scout** is dispatched for a persistent agent — an ephemeral fork that curates the agent's skill loadout on its behalf: attaching relevant catalog skills, detaching never-used ones, updating skills the agent owns, and authoring at most one new skill. The scout is accompanied by the usual fork-spawn events (`agent.spawned` + `callback.created` + `message.sent`). Its actions emit `skill.created` / `skill.updated` / `skill.attached` / `skill.detached` with the **same `agent_id`** (everything is attributed to the parent, not the fork); a scout that changes nothing emits only `skill_scout.ran`. The parent's history receives receipts for committed actions, not the scout's closing prose.
 
 ### skill.attached / skill.detached
 

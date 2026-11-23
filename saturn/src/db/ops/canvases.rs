@@ -235,6 +235,8 @@ pub async fn retire_canvas(
         return Ok(false);
     }
     for sql in [
+        "DELETE FROM us.tool_pins WHERE canvas = ?",
+        "DELETE FROM us.tool_pin_notices WHERE canvas = ?",
         "DELETE FROM us.canvas_invites WHERE canvas_id = ?",
         "DELETE FROM us.canvas_members WHERE canvas_id = ?",
         "DELETE FROM us.canvases WHERE id = ?",

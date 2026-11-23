@@ -58,6 +58,7 @@ async fn spawn_creates_marked_fork_inheriting_history_and_brief() {
     // Raw model alias must be stored verbatim on the fork so the dispatcher
     // resolves tier-or-alias at dispatch — must not be pre-resolved away.
     let scout_id = scout::spawn_scout_fork(
+        scout::Review::Skill,
         &pool,
         &events,
         &crate::common::empty_interrupt_map(),
@@ -127,6 +128,7 @@ async fn has_live_scout_clears_after_termination() {
     };
 
     let scout_id = scout::spawn_scout_fork(
+        scout::Review::Skill,
         &pool,
         &events,
         &crate::common::empty_interrupt_map(),
@@ -251,6 +253,7 @@ impl ReceiptHarness {
         };
         let interrupts = saturn::InterruptMap::default();
         let scout_id = scout::spawn_scout_fork(
+            scout::Review::Skill,
             &pool,
             &events,
             &interrupts,
@@ -825,4 +828,39 @@ async fn recent_use_and_residency_block_detach_but_old_use_is_not_immortal() {
         h.receipts().await,
         ["[Skill scout] detached `used` — Historical task ended"]
     );
+}
+
+#[tokio::test]
+async fn recommendation_is_passive_and_does_not_pin_or_fabricate_missing_skills() {
+    use saturn::tools::ToolResult;
+    use serde_json::json;
+    let h = ReceiptHarness::new().await;
+    let name = "verify-changes";
+    let args = json!({"name":name,"reason":"Use for this audit."});
+    assert!(matches!(
+        h.call(true, "recommend_skill", args.clone()).await,
+        ToolResult::Error(_)
+    ));
+    result_status(h.call(false,"create_skill", json!({"name":name,"description":"Verify a one-off change.","body":"Inspect the affected surface."})).await);
+    db::detach_skill(&h.pool, &h.parent.id, name).await.unwrap();
+    let mut rx = h.events.subscribe();
+    assert_eq!(
+        result_status(h.call(true, "recommend_skill", args.clone()).await)["status"],
+        "recommended"
+    );
+    assert!(
+        matches!(rx.recv().await.unwrap(), SystemEvent::AgentHistoryUpdated { agent_id, .. } if agent_id == h.parent.id)
+    );
+    assert!(db::get_skill_attachment(&h.pool, &h.parent.id, name)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        h.receipts().await,
+        ["[Skill scout] recommended `verify-changes` — Use for this audit."]
+    );
+    assert!(matches!(
+        h.call(false, "recommend_skill", args).await,
+        ToolResult::Error(_)
+    ));
 }

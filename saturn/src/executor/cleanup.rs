@@ -1,8 +1,9 @@
 use crate::context;
 use crate::db::{self, Agent};
 use crate::events::{self, SystemEvent};
+use crate::skills::scout::{self, Review, ScoutKind};
 use genai::chat::{ChatMessage, ChatRole};
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use super::setup::BatchItem;
 use super::streaming::TurnEnd;
@@ -132,58 +133,79 @@ impl ExecutorContext {
         }
 
         // After compaction so the scout snapshot reflects compacted history.
-        self.maybe_fire_skill_scout(agent).await;
+        self.maybe_fire_scouts(agent).await;
 
         Ok(())
     }
 
-    /// Activity-gated skill-scout fire; no-op unless enabled, due, and none live.
-    async fn maybe_fire_skill_scout(&self, agent: &Agent) {
-        if agent.ephemeral_parent_id.is_some() {
-            return; // no scout-of-fork
-        }
-        if !self.skills_config.enabled || !self.skills_config.scout.enabled {
-            return;
-        }
-        let interval = self.skills_config.scout.interval_turns;
-        if !crate::skills::scout::tick(&self.scout_tracker, &agent.id, interval) {
-            return;
-        }
-        match db::has_live_skill_scout(&self.pool, &agent.id).await {
-            Ok(true) => {
-                debug!(agent_id = %agent.id, "skill scout: one already live, skipping fire");
-                return;
-            }
-            Ok(false) => {}
-            Err(e) => {
-                warn!(agent_id = %agent.id, error = %e, "skill scout: live-check failed, skipping");
-                return;
+    async fn maybe_fire_scouts(&self, agent: &Agent) {
+        let intervals =
+            match scout::intervals(&self.pool, &self.skills_config, &self.tools_config).await {
+                Ok(intervals) => intervals,
+                Err(e) => {
+                    warn!(agent_id = %agent.id, error = %e, "reading scout intervals failed");
+                    return;
+                }
+            };
+        for kind in scout::tick(&self.scout_tracker, &agent.id, &intervals) {
+            if let Err(e) = self.fire_scout(agent, kind).await {
+                warn!(agent_id = %agent.id, ?kind, error = %e, "scout spawn failed");
             }
         }
-        let (model, reasoning_effort) = crate::skills::scout::resolve_scout_overrides(
-            &self.pool,
-            agent,
-            &self.skills_config.scout.default_model,
-            &self.resolved_tiers,
-        )
-        .await;
-        match crate::skills::scout::spawn_scout_fork(
+    }
+
+    async fn fire_scout(&self, agent: &Agent, kind: ScoutKind) -> Result<(), String> {
+        let (review, model, effort) = match kind {
+            ScoutKind::Skill => {
+                if db::has_live_skill_scout(&self.pool, &agent.id)
+                    .await
+                    .map_err(|e| e.to_string())?
+                {
+                    return Ok(());
+                }
+                let (model, effort) = scout::resolve_scout_overrides(
+                    &self.pool,
+                    agent,
+                    &self.skills_config.scout.default_model,
+                    &self.resolved_tiers,
+                )
+                .await;
+                (Review::Skill, model, effort)
+            }
+            ScoutKind::Tool => {
+                if db::has_live_tool_scout(&self.pool, &agent.id)
+                    .await
+                    .map_err(|e| e.to_string())?
+                {
+                    return Ok(());
+                }
+                let pins =
+                    crate::tool_catalog::pins(&self.pool, &self.skills_config.canvas_id, &agent.id)
+                        .await?
+                        .into_iter()
+                        .map(|pin| (pin.name, pin.description))
+                        .collect();
+                (
+                    Review::Tool { pins },
+                    self.resolved_tiers.cheap.clone(),
+                    agent.reasoning_effort.clone(),
+                )
+            }
+        };
+        let scout_id = scout::spawn_scout_fork(
+            review,
             &self.pool,
             &self.events,
             &self.interrupt_map,
             &self.workspace_config,
             agent,
-            Some(model.as_str()),
-            reasoning_effort.as_deref(),
+            Some(&model),
+            effort.as_deref(),
             self.tools_config.callback_ping_interval_secs,
         )
-        .await
-        {
-            Ok(scout_id) => {
-                info!(agent_id = %agent.id, scout_id = %scout_id, "skill scout dispatched")
-            }
-            Err(e) => warn!(agent_id = %agent.id, error = %e, "skill scout spawn failed"),
-        }
+        .await?;
+        info!(agent_id = %agent.id, %scout_id, ?kind, "scout dispatched");
+        Ok(())
     }
 
     /// Flush any buffered stream + reasoning content and emit AgentStreamEnd.

@@ -104,13 +104,66 @@ pub async fn exec_in_context(
         Ok(Some(node)) if node.kind == "http" => node,
         _ => return ToolResult::Error("integration_unavailable".into()),
     };
+    exec_current(
+        ctx,
+        &node,
+        args,
+        ctx.ephemeral_parent_id.unwrap_or(ctx.agent_id),
+        false,
+    )
+    .await
+}
+
+pub(crate) async fn exec_brokered(ctx: &ToolContext<'_>, name: &str, args: &Value) -> ToolResult {
+    let unavailable = || ToolResult::Error("integration_unavailable".into());
+    if ctx.ephemeral_parent_id.is_some() {
+        return unavailable();
+    }
+    let Some(node) = attached_http(ctx, name).await else {
+        return unavailable();
+    };
+    let _guard = artifact::lock_policy(&node.id).await;
+    let Some(current) = attached_http(ctx, name)
+        .await
+        .filter(|row| row.id == node.id)
+    else {
+        return unavailable();
+    };
+    exec_current(ctx, &current, args, ctx.agent_id, true).await
+}
+
+async fn attached_http(ctx: &ToolContext<'_>, name: &str) -> Option<Integration> {
+    let rows = db::get_integrations_for_agent(ctx.pool, ctx.agent_id)
+        .await
+        .ok()?;
+    let mut matches = rows.into_iter().filter(|row| {
+        row.kind == "http" && row.config.get("tool_name").and_then(Value::as_str) == Some(name)
+    });
+    matches.next().filter(|_| matches.next().is_none())
+}
+
+async fn exec_current(
+    ctx: &ToolContext<'_>,
+    node: &Integration,
+    args: &Value,
+    grant_owner: &str,
+    brokered: bool,
+) -> ToolResult {
     let mode = match artifact::mode(&node.config) {
         Ok(mode) => mode,
         Err(code) => return ToolResult::Error(code.into()),
     };
-    let grant_owner = ctx.ephemeral_parent_id.unwrap_or(ctx.agent_id);
     if mode == artifact::HttpResponseMode::Inline {
-        return exec_inner(&node, args, ctx.pool, grant_owner, ctx.credential_key, None).await;
+        return exec_inner(
+            node,
+            args,
+            ctx.pool,
+            grant_owner,
+            ctx.credential_key,
+            None,
+            brokered,
+        )
+        .await;
     }
     let workspace = match artifact::authorized_workspace(ctx, &node.config).await {
         Ok(path) => path,
@@ -120,16 +173,19 @@ pub async fn exec_in_context(
         return ToolResult::Error(code.into());
     }
     match exec_inner(
-        &node,
+        node,
         args,
         ctx.pool,
         ctx.agent_id,
         ctx.credential_key,
         Some((ctx, workspace)),
+        brokered,
     )
     .await
     {
-        ToolResult::Error(_) => ToolResult::Error("private_artifact_request_failed".into()),
+        ToolResult::Error(_) if !brokered => {
+            ToolResult::Error("private_artifact_request_failed".into())
+        }
         result => result,
     }
 }
@@ -159,7 +215,7 @@ pub async fn exec(
         Ok(_) => return ToolResult::Error("private_artifact_owner_context_required".into()),
         Err(code) => return ToolResult::Error(code.into()),
     }
-    exec_inner(&node, args, pool, agent_id, credential_key, None).await
+    exec_inner(&node, args, pool, agent_id, credential_key, None, false).await
 }
 
 async fn exec_inner(
@@ -169,6 +225,7 @@ async fn exec_inner(
     agent_id: &str,
     credential_key: &CredentialKey,
     private: Option<(&ToolContext<'_>, std::path::PathBuf)>,
+    brokered: bool,
 ) -> ToolResult {
     let url_template = match node.config.get("url").and_then(|v| v.as_str()) {
         Some(u) => u,
@@ -239,6 +296,9 @@ async fn exec_inner(
                 match lookup_name {
                     Some(name) => match db::get_encrypted_credential_by_name(pool, name).await {
                         Ok(Some(b)) => b,
+                        Ok(None) if brokered => {
+                            return ToolResult::Error("integration_credential_pending".into());
+                        }
                         Ok(None) => {
                             return ToolResult::Error(format!(
                                 "Integration '{}' references credential '{}' (catalog reuse), but \
@@ -254,6 +314,9 @@ async fn exec_inner(
                             ))
                         }
                     },
+                    None if brokered => {
+                        return ToolResult::Error("integration_credential_pending".into());
+                    }
                     None => {
                         // No credential set: FK blocks a dangling credential_id.
                         return ToolResult::Error(format!(
@@ -298,6 +361,10 @@ async fn exec_inner(
         url
     };
 
+    if brokered && credential_value.is_some() && !same_credential_origin(url_template, &url) {
+        return ToolResult::Error("integration_target_changed".into());
+    }
+
     let header_pairs: Vec<(String, String)> = node
         .config
         .get("headers")
@@ -317,8 +384,12 @@ async fn exec_inner(
     };
 
     let grants = super::ssrf_guard::agent_host_grants(pool, agent_id).await;
-    if let Some((ctx, workspace)) = private {
-        let limit = artifact::limit(&node.config).expect("private limit checked");
+    if private.is_some() || brokered {
+        let limit = if private.is_some() {
+            artifact::limit(&node.config).expect("private limit checked")
+        } else {
+            10_240
+        };
         let response = bounded_response(
             &url,
             method,
@@ -330,20 +401,34 @@ async fn exec_inner(
             Duration::from_secs(30),
             &grants,
             limit,
+            brokered,
         )
         .await;
-        return match response {
-            Ok((status, bytes)) => {
+        return match (response, private) {
+            (Ok((_, bytes)), _)
+                if brokered
+                    && credential_value.as_deref().is_some_and(|secret| {
+                        reflects_credential(&bytes, secret, header_auth_kind)
+                    }) =>
+            {
+                ToolResult::Error("integration_credential_in_response".into())
+            }
+            (Ok((status, bytes)), Some((ctx, workspace))) => {
                 match artifact::persist(ctx, workspace, node.id.clone(), status, bytes).await {
                     Ok(receipt) => ToolResult::Success(receipt),
+                    Err(code) if brokered => ToolResult::Error(code.into()),
                     Err(code) => ToolResult::Success(
                         json!({"response_mode":"private_artifact", "transport_complete":false, "error":code}),
                     ),
                 }
             }
-            Err(code) => ToolResult::Success(
+            (Ok((status, bytes)), None) => ToolResult::Success(json!({
+                "status": status, "body": String::from_utf8_lossy(&bytes)
+            })),
+            (Err(code), Some(_)) if !brokered => ToolResult::Success(
                 json!({"response_mode":"private_artifact", "transport_complete":false, "error":code}),
             ),
+            (Err(code), _) => ToolResult::Error(code.into()),
         };
     }
     match send_guarded_request(
@@ -361,6 +446,38 @@ async fn exec_inner(
     {
         Ok((status, body)) => ToolResult::Success(json!({ "status": status, "body": body })),
         Err(e) => ToolResult::Error(format!("Integration '{}' {}", node.title, e)),
+    }
+}
+
+fn same_credential_origin(template: &str, rendered: &str) -> bool {
+    match (url::Url::parse(template), url::Url::parse(rendered)) {
+        (Ok(template), Ok(rendered)) => {
+            template.origin() == rendered.origin()
+                && rendered.username().is_empty()
+                && rendered.password().is_none()
+        }
+        _ => false,
+    }
+}
+
+fn reflects_credential(bytes: &[u8], secret: &str, kind: AuthKind) -> bool {
+    use base64::Engine as _;
+    let includes = |value: &str| {
+        !value.is_empty()
+            && bytes
+                .windows(value.len())
+                .any(|slice| slice == value.as_bytes())
+    };
+    let encoded: String = url::form_urlencoded::byte_serialize(secret.as_bytes()).collect();
+    let json = serde_json::to_string(secret).unwrap_or_default();
+    includes(secret) || includes(&encoded) || includes(json.trim_matches('"')) || {
+        kind == AuthKind::Basic && {
+            let (user, password) = secret.split_once(':').unwrap_or((secret, ""));
+            includes(password)
+                || includes(
+                    &base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}")),
+                )
+        }
     }
 }
 
@@ -402,6 +519,7 @@ pub async fn send_guarded_request(
         body_is_json,
         timeout,
         grants,
+        false,
     )
     .await?;
     let status = resp.status().as_u16();
@@ -420,6 +538,7 @@ async fn send_guarded_response(
     body_is_json: bool,
     timeout: Duration,
     grants: &super::ssrf_guard::HostGrants,
+    brokered: bool,
 ) -> Result<reqwest::Response, String> {
     // SSRF guard on final URL — substitution can move host past create-time gates.
     let resolve_url = url.to_string();
@@ -433,7 +552,10 @@ async fn send_guarded_response(
     // No redirects: a 3xx to a private host would bypass the SSRF check above.
     // Pinning to the checked addresses closes the re-resolve gap between here
     // and connect.
-    let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    if brokered {
+        builder = builder.retry(reqwest::retry::never());
+    }
     let client = super::ssrf_guard::pin_resolution(builder, url, &addrs)
         .build()
         .map_err(|e| format!("HTTP client init failed: {}", e.without_url()))?;
@@ -490,6 +612,7 @@ async fn bounded_response(
     timeout: Duration,
     grants: &super::ssrf_guard::HostGrants,
     limit: u64,
+    brokered: bool,
 ) -> Result<(u16, Vec<u8>), &'static str> {
     tokio::time::timeout(timeout, async {
         let response = send_guarded_response(
@@ -502,6 +625,7 @@ async fn bounded_response(
             body_is_json,
             timeout,
             grants,
+            brokered,
         )
         .await
         .map_err(|_| "request_failed")?;

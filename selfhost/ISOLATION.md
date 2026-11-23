@@ -38,6 +38,24 @@ These controls do **not** promise availability under CPU/memory/PID/storage
 exhaustion, malicious kernels/hypervisors, compromised trusted code, or an
 operator deliberately sharing trusted files/secrets with agents.
 
+### Catalog package invocations
+
+A tool job requires a managed per-agent workspace. It uses the caller's worker
+network, workspace, shared directory, uploads and authorized host shares, but
+not the canvas-wide HOME or another agent's directory. Read-only grants remain
+read-only; the job refuses a workspace mount that differs from the worker's. The package and baseline system programs are
+read-only; a dependency installed only in the writable worker overlay is not
+a job dependency. The job has private PID, user, mount and IPC namespaces.
+Its mapped UID/GID can write workspace files but has no capabilities. Only
+stdio and the per-invocation action stream survive exec. A job-local relay
+checks the kernel sender PID on each chunk: possession of a transferred socket
+is not authority to originate an action from outside the job. Closing the host's
+control stream or exiting the entrypoint destroys the whole PID namespace.
+
+Writable shared files and deliberately exposed network services remain shared;
+the boundary does not make a package's output trusted or hide data its caller
+explicitly gives it. No package runs natively when isolation is unavailable.
+
 ## Running development and sharing files
 
 `./dev.sh` and `./run.sh` launch the whole stack using the packaged VM launcher.

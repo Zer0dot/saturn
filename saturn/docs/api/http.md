@@ -1233,7 +1233,7 @@ Unified user-scoped callback list — supersedes `/callbacks/pending` + `/callba
 
 ### GET /agents/{id}/asked-questions
 
-Every question asked OF the agent — callbacks whose responder is an ephemeral fork of `{id}` — across all asker kinds (agent / user / system). Canvas-shared (any authed viewer, no per-user scoping), so the visualizer's "Asked" tab can rehydrate on refresh rather than relying on forward-only SSE.
+Every question asked OF the agent — callbacks whose responder is an ephemeral fork of `{id}` — across all asker kinds (agent / user / system). Internal Tool Scout reviews are not asks and are excluded. Canvas-shared (any authed viewer, no per-user scoping), so the visualizer's "Asked" tab can rehydrate on refresh rather than relying on forward-only SSE.
 
 **Query params:** `limit` (optional, default 50, max 500) / `offset` (optional, default 0).
 
@@ -2259,6 +2259,14 @@ Emitted on (deprecated) `POST /settings/reasoning-effort`, alongside `settings.t
 The maximum number of agents executing concurrently. Stored in the `settings` table; the live value is held in an atomic shared with the dispatcher loop, so writes apply on the very next tick — no restart needed.
 
 Boot resolution: the `--max-concurrent <n>` CLI flag > stored setting > `saturn.toml [dispatcher] max_concurrent` (default 5). The flag is a per-launch override and is never persisted — a later POST replaces it live (and persists), and a restart without the flag reverts to the stored setting.
+
+### GET /settings/scouts
+
+Returns `{skill_turns, tool_turns, skill_enabled}` for this canvas. Each interval counts completed turns per persistent agent and requires tool activity since the last review. `0` disables that scout. `skill_enabled` reflects the `[skills]` and `[skills.scout]` master switches.
+
+### PUT /settings/scouts/{kind}
+
+`kind`: `skill` or `tool`. Body: `{ "turns": 10 }` (unsigned 32-bit integer). Persists only that scout’s interval on this canvas; applies at the next completed turn. Returns 204. Without an override the intervals come from `[skills.scout] interval_turns` and `[tools] scout_interval_turns`, respectively.
 
 ### GET /settings/dispatcher-cap
 

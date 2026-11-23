@@ -19,7 +19,7 @@ impl Controller {
         let mut state = self.state.write();
         // A poll admitted before this write cannot overwrite its canonical ACK.
         // Invalidate the entire joined read, including delayed dispatcher/status.
-        if matches!(id, CAP | PAUSE) {
+        if matches!(id, CAP | PAUSE | SKILL | TOOL) {
             state.generation += 1;
             state.loading = false;
         }
@@ -51,7 +51,7 @@ impl Controller {
                 .peek()
                 .pending
                 .iter()
-                .any(|id| matches!(id.as_str(), CAP | PAUSE))
+                .any(|id| matches!(id.as_str(), CAP | PAUSE | SKILL | TOOL))
         {
             return;
         }
@@ -65,27 +65,24 @@ impl Controller {
             if !self.live() {
                 return;
             }
-            let (cap, status, stats) = futures_util::future::join3(
+            let (cap, status, stats, scouts) = futures_util::future::join4(
                 api::fetch_dispatcher_cap(),
                 api::fetch_dispatcher_status(),
                 api::fetch_canvas_rtk_savings(),
+                api::fetch_scout_intervals(),
             )
             .await;
             if !self.live() || self.state.peek().generation != generation {
                 return;
             }
-            let dirty = self
-                .state
-                .peek()
-                .targets()
-                .iter()
-                .any(|target| target.id == CAP && target.dirty);
+            let targets = self.state.peek().targets();
+            let dirty = |id| targets.iter().any(|t| t.id == id && t.dirty);
             let mut state = self.state.write();
             state.loading = false;
             if !state.pending.contains(CAP) {
                 match cap {
                     Ok(cap) => {
-                        if !dirty {
+                        if !dirty(CAP) {
                             state.cap_input = cap.value.to_string();
                         }
                         state.cap = Some(cap);
@@ -95,6 +92,26 @@ impl Controller {
                     Err(error) => {
                         state.errors.insert(CAP.into(), error);
                     }
+                }
+            }
+            match scouts {
+                Ok(intervals) => {
+                    if !dirty(SKILL) {
+                        state.skill_input = intervals.skill_turns.to_string();
+                    }
+                    if !dirty(TOOL) {
+                        state.tool_input = intervals.tool_turns.to_string();
+                    }
+                    state.scouts = Some(intervals);
+                    for id in [SKILL, TOOL] {
+                        state.unknown.remove(id);
+                        if !dirty(id) {
+                            state.errors.remove(id);
+                        }
+                    }
+                }
+                Err(error) => {
+                    state.errors.insert(SKILL.into(), error);
                 }
             }
             state.stats = stats.ok();
@@ -153,6 +170,48 @@ impl Controller {
                 }
                 Err(error) => self.finish(NAME, Err(rename_error(error))),
             }
+        });
+    }
+
+    pub(super) fn save_scout(mut self, skill: bool) {
+        let (id, kind, input) = if skill {
+            (SKILL, "skill", self.state.peek().skill_input.clone())
+        } else {
+            (TOOL, "tool", self.state.peek().tool_input.clone())
+        };
+        let Ok(turns) = input.trim().parse::<u32>() else {
+            self.state.write().errors.insert(
+                id.into(),
+                "Enter a nonnegative whole number of turns.".into(),
+            );
+            return;
+        };
+        if !self.begin(id) {
+            return;
+        }
+        spawn(async move {
+            if !self.live() {
+                return;
+            }
+            let result = api::set_scout_interval(kind, turns).await;
+            if !self.live() {
+                return;
+            }
+            if result.is_ok() {
+                let mut state = self.state.write();
+                if let Some(scouts) = state.scouts.as_mut() {
+                    if skill {
+                        scouts.skill_turns = turns;
+                        state.skill_input = turns.to_string();
+                    } else {
+                        scouts.tool_turns = turns;
+                        state.tool_input = turns.to_string();
+                    }
+                }
+            } else {
+                self.state.write().unknown.insert(id.into());
+            }
+            self.finish(id, result);
         });
     }
 

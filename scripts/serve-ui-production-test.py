@@ -93,6 +93,7 @@ def seed():
                                                    "efforts": {"cheap": None, "normal": "high", "powerful": "xhigh"}},
                          "/settings/models/default": {"tier": "normal"},
                          "/settings/reasoning-effort": {"value": "medium"},
+                         "/settings/scouts": {"skill_turns": 10, "tool_turns": 10, "skill_enabled": True},
                          "/settings/dispatcher-cap": {"value": 4, "config_default": 4},
                          "/settings/model-context": {}},
             "models": copy.deepcopy(MODELS), "sse_total": 0,
