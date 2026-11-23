@@ -136,11 +136,65 @@ pub fn stage_netcfg(dir: &Path, script: &str) -> Result<std::path::PathBuf> {
     Ok(path)
 }
 
+#[cfg(target_os = "linux")]
+pub fn stage_custody(dir: &Path, record: &str) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    let parent = dir
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("missing boot directory parent"))?;
+    fs::create_dir_all(parent)?;
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            check_custody_dir(dir)?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    write_private(&dir.join("canvas-custody"), record.as_bytes())
+}
+
+#[cfg(target_os = "linux")]
+fn check_custody_dir(dir: &Path) -> Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+
+    match fs::symlink_metadata(dir) {
+        Ok(meta)
+            if meta.is_dir()
+                && meta.uid() == unsafe { libc::geteuid() }
+                && meta.mode() & 0o777 == 0o700 =>
+        {
+            Ok(true)
+        }
+        Ok(_) => bail!("unsafe boot custody staging directory"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn cleanup_custody(dir: &Path) -> Result<()> {
+    if check_custody_dir(dir)? {
+        for name in [ENV_FILE_NAME, crate::netcfg::SCRIPT_NAME, "canvas-custody"] {
+            match fs::remove_file(dir.join(name)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        fs::remove_dir(dir)?;
+    }
+    Ok(())
+}
+
 /// Delete the staged boot-share files once boot has reached health; best-effort —
 /// a fresh `up` rewrites them, and the guest already unmounted its copy.
 pub fn cleanup(dir: &Path) {
     let _ = fs::remove_file(dir.join(ENV_FILE_NAME));
     let _ = fs::remove_file(dir.join(crate::netcfg::SCRIPT_NAME));
+    #[cfg(target_os = "linux")]
+    if dir.join("canvas-custody").exists() {
+        let _ = cleanup_custody(dir);
+    }
 }
 
 #[cfg(unix)]
@@ -167,6 +221,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
         .write(true)
         .create(true)
         .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW)
         .mode(0o600)
         .open(path)?;
     // create() honors mode only on first creation; force it on a reused file.

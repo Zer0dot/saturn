@@ -35,21 +35,41 @@ use the current UI for features not yet mapped there.
 
 Merging source does not change an already-published or locally cached image.
 After a release containing this change is published, existing installations
-can fetch it using the normal update flow (respect any custom image pin):
-
-```sh
-saturn down
-saturn update
-saturn up
-```
+can fetch it with `saturn down` and `saturn update` (respect any custom image
+pin). On Linux, if your installation still uses `data.img`, follow the one-time
+migration below before `saturn up`, even if you only use the Default canvas.
 
 This does not change the default UI or opt users into the new interface.
 
+### One-time Linux data migration and canvas recovery
+
+Stop the old VM and disable any service that can restart it. Install the updated
+launcher and tenant image together, preserving the same data and config paths.
+Run `saturn -V` and verify that **both** the launcher and cached image report the
+same new release before migrating. `saturn update` can succeed at pulling the
+image while warning that the launcher update failed.
+
+```sh
+saturn recover-canvas-data
+saturn up
+```
+
+The recovery command refuses an image open for writing. It copies the stopped
+`data.img` to a separate sparse `data-locked.img`; the original is not changed.
+Keep `data.img` as an offline backup. Do not boot it with an old launcher after
+adoption: the two copies no longer share updates. Keep the new image's xattrs
+when making offline backups. Use an ext4, XFS, or Btrfs filesystem on a disk
+owned exclusively by one host. Shared storage, remote block devices (such as
+an iSCSI LUN), and parallel writable mounts are unsupported.
+
+Subsequent Linux boots reuse the locked image and recover child canvases after a
+whole-VM stop or crash, including host power loss with intact storage. Recovery
+does not apply to unknown supervisor records, hosted volumes, or macOS.
+
 ### Data volume size (`--size`)
 
-Agent state lives on a sparse ext4 image (`~/.saturn/data.img`, 8 GiB by
-default — apparent size only; host blocks are consumed as written). Grow it
-with:
+Agent state lives on a sparse ext4 image (`~/.saturn/data-locked.img` on Linux,
+`data.img` on macOS; 8 GiB by default, apparent size only). Grow it with:
 
 ```sh
 saturn up --size 32        # GiB; env: SATURN_DATA_SIZE_GIB

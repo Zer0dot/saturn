@@ -74,7 +74,7 @@ class LoopbackConnection(http.client.HTTPConnection):
 
 
 class Client:
-    def __init__(self, origin, *, connect_port=None, deadline=None, stopped=lambda: False):
+    def __init__(self, origin, *, connect_port=None, deadline=None, stopped=lambda: False, canvas=False):
         url = urlsplit(origin)
         require(url.scheme == 'http' and url.hostname == '127.0.0.1' and url.port and
                 url.path == '' and not url.query and not url.fragment and
@@ -85,6 +85,9 @@ class Client:
         self.connect_port, self.deadline = connect_port or self.port, deadline
         self.host = url.netloc
         self.cookie_attributes = {}
+        self.cookie_names = ('saturn_user', 'saturn_operator')
+        if canvas:
+            self.cookie_names += ('saturn_canvas_operator',)
         self.stopped, self._active = stopped, None
 
     def interrupt(self):
@@ -142,7 +145,7 @@ class Client:
             for key, value in response.getheaders():
                 if key.lower() == 'set-cookie':
                     cookie = SimpleCookie(); cookie.load(value)
-                    for name in ('saturn_user', 'saturn_operator'):
+                    for name in self.cookie_names:
                         if name in cookie:
                             self.cookies[name] = cookie[name].coded_value
                             self.cookie_attributes[name] = {

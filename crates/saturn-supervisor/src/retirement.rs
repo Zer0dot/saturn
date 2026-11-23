@@ -1,7 +1,7 @@
 //! Durable filesystem side of retirement. An unresolved launch remains fenced
-//! until the original manager verifies stop, or its keeper records kernel-
-//! proved extinction of that exact generation. A local process scan cannot
-//! see peers in other PID namespaces that share the volume.
+//! until its manager or keeper proves extinction, or the packaged launcher
+//! passes custody of an exclusively held disk to a new Linux VM. A local
+//! process scan cannot see peers in PID namespaces sharing the volume.
 
 use std::ffi::{CStr, CString};
 use std::fs::{self, File};
@@ -17,14 +17,96 @@ const DIRECTORY: libc::c_int = libc::O_DIRECTORY | libc::O_RDONLY;
 const PRIVATE: u32 = 0o700;
 const CANVAS_BASE_MODE: u32 = 0o755;
 const MANAGED: &str = "managed-v1:";
+const MANAGED_DISK: &str = "managed-v2:";
+const DISK_GENERATION: &str = "canvas-manager-generation-v2:";
+const SNAPSHOT_ADOPTED: &CStr = c".legacy-snapshot-adopted";
+
+#[derive(Debug, PartialEq, Eq)]
+struct BootProof {
+    volume: String,
+    boot: String,
+    legacy: bool,
+}
+
+fn nonce(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+impl BootProof {
+    #[cfg(target_os = "linux")]
+    fn load(base: &Path, canvas: &File) -> io::Result<Option<Self>> {
+        use std::os::unix::fs::FileTypeExt;
+
+        if base != Path::new("/data/canvases") {
+            return Ok(None);
+        }
+        let run = File::open("/run")?;
+        let Some(file) = optional(open_at(&run, c"saturn-canvas-custody", libc::O_RDONLY, 0))?
+        else {
+            return Ok(None);
+        };
+        check_record(&file)?;
+        let data = File::open("/data")?;
+        let disk = fs::symlink_metadata("/dev/vda")?;
+        if euid() != 0
+            || !disk.file_type().is_block_device()
+            || data.metadata()?.dev() != disk.rdev()
+            || mount_id(canvas)? != mount_id(&data)?
+            || mount_id(&file)? != mount_id(&run)?
+        {
+            return Err(invalid("canvas custody is not on the packaged boot disk"));
+        }
+        let mut value = String::new();
+        file.take(90).read_to_string(&mut value)?;
+        Self::parse(&value).map(Some)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn parse(value: &str) -> io::Result<Self> {
+        let mut fields = value.split(':');
+        match (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) {
+            (Some("v1"), Some(kind @ ("fresh" | "legacy")), Some(volume), Some(boot), None)
+                if nonce(volume) && nonce(boot) =>
+            {
+                Ok(Self {
+                    volume: volume.into(),
+                    boot: boot.into(),
+                    legacy: kind == "legacy",
+                })
+            }
+            _ => Err(invalid("invalid canvas boot custody record")),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn generation_record(&self) -> String {
+        format!("{DISK_GENERATION}{}:{}", self.volume, self.boot)
+    }
+
+    fn matches_generation(&self, record: &str, different_boot: bool) -> bool {
+        let Some((volume, boot)) = record
+            .strip_prefix(DISK_GENERATION)
+            .and_then(|v| v.split_once(':'))
+        else {
+            return false;
+        };
+        self.volume == volume && nonce(boot) && (!different_boot || self.boot != boot)
+    }
+}
+
 const GENERATION_RECORD: &str = "canvas-manager-generation-v1";
 
 fn generation_name(generation: &str, state: &str) -> io::Result<CString> {
-    if generation.len() != 32
-        || !generation
-            .bytes()
-            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-    {
+    if !nonce(generation) {
         return Err(invalid("invalid canvas manager generation"));
     }
     CString::new(format!(".generation-{generation}.{state}")).map_err(io::Error::other)
@@ -35,6 +117,7 @@ pub(crate) struct Retirement {
     records: File,
     _owner: File,
     generation: Option<String>,
+    boot: Option<BootProof>,
 }
 
 impl Retirement {
@@ -51,22 +134,83 @@ impl Retirement {
             records,
             _owner: owner,
             generation: None,
+            boot: None,
         })
     }
 
     pub(crate) fn begin(&self, id: &str) -> io::Result<()> {
         let id = canvas_id(id)?;
         self.require_stopped(&id)?;
-        let value = self
-            .generation
-            .as_ref()
-            .map(|generation| format!("{MANAGED}{generation}"));
+        let value = self.generation.as_ref().map(|generation| {
+            let prefix = if self.boot.is_some() {
+                MANAGED_DISK
+            } else {
+                MANAGED
+            };
+            format!("{prefix}{generation}")
+        });
         self.record(&id, value.as_deref().unwrap_or("active").as_bytes())
     }
 
     #[cfg(target_os = "linux")]
     pub(crate) fn managed(&mut self, generation: String) {
         self.generation = Some(generation);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn open_managed(path: &Path) -> io::Result<Self> {
+        let mut ownership = Self::open(path)?;
+        ownership.boot = BootProof::load(path, &ownership.base)?;
+        ownership.recover_legacy_once()?;
+        Ok(ownership)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn recover_legacy_once(&self) -> io::Result<()> {
+        let Some(boot) = self.boot.as_ref().filter(|b| b.legacy) else {
+            return Ok(());
+        };
+        if let Some(existing) = self.read_record(SNAPSHOT_ADOPTED)? {
+            return if existing == boot.volume {
+                Ok(())
+            } else {
+                Err(invalid("legacy canvas snapshot belongs to another image"))
+            };
+        }
+        // Only the offline v1 snapshot can supply the old running records.
+        for entry in fs::read_dir(format!("/proc/self/fd/{}", self.records.as_raw_fd()))? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(generation) = name
+                .to_str()
+                .and_then(|s| s.strip_prefix(".generation-"))
+                .and_then(|s| s.strip_suffix(".running"))
+                .filter(|id| nonce(id))
+            else {
+                continue;
+            };
+            let running = generation_name(generation, "running")?;
+            let drained = generation_name(generation, "drained")?;
+            if matches!(self.read_record(&running), Ok(Some(value)) if value == GENERATION_RECORD)
+                && matches!(self.read_record(&drained), Ok(None))
+            {
+                let snapshot = generation_name(generation, "snapshot")?;
+                match self.read_record(&snapshot) {
+                    Ok(None) => self.record(&snapshot, boot.volume.as_bytes())?,
+                    Ok(Some(volume)) if volume == boot.volume => {}
+                    _ => continue,
+                }
+            }
+        }
+        self.records.sync_all()?;
+        self.record(SNAPSHOT_ADOPTED, boot.volume.as_bytes())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn generation_record(&self) -> String {
+        self.boot
+            .as_ref()
+            .map_or_else(|| GENERATION_RECORD.into(), BootProof::generation_record)
     }
 
     /// Reserve the generation durably before it can publish launch markers.
@@ -79,7 +223,7 @@ impl Retirement {
         }
         self.record(
             &generation_name(generation, "running")?,
-            GENERATION_RECORD.as_bytes(),
+            self.generation_record().as_bytes(),
         )
     }
 
@@ -89,7 +233,7 @@ impl Retirement {
     pub(crate) fn record_drained(&self, generation: &str) -> io::Result<()> {
         let running = generation_name(generation, "running")?;
         let drained = generation_name(generation, "drained")?;
-        if self.read_record(&running)?.as_deref() != Some(GENERATION_RECORD) {
+        if self.read_record(&running)?.as_deref() != Some(&self.generation_record()) {
             return Err(invalid("canvas manager generation reservation not found"));
         }
         rename_noreplace(&self.records, &running, &self.records, &drained)?;
@@ -153,17 +297,51 @@ impl Retirement {
         let Some(record) = self.read_record(id)? else {
             return Ok(());
         };
-        if let Some(generation) = record.strip_prefix(MANAGED) {
-            if self.generation.as_deref() != Some(generation)
-                && self
-                    .read_record(&generation_name(generation, "drained")?)?
-                    .as_deref()
-                    == Some(GENERATION_RECORD)
-            {
-                return unlink(&self.records, id);
+        let verified = if let Some(generation) = record.strip_prefix(MANAGED) {
+            if self.generation.as_deref() == Some(generation) {
+                false
+            } else {
+                let running = self.read_record(&generation_name(generation, "running")?)?;
+                let drained = self.read_record(&generation_name(generation, "drained")?)?;
+                match (running.as_deref(), drained.as_deref()) {
+                    (None, Some(GENERATION_RECORD)) => true,
+                    (Some(GENERATION_RECORD), None) => self.snapshot_stopped(generation)?,
+                    _ => false,
+                }
             }
+        } else if let (Some(boot), Some(generation)) =
+            (&self.boot, record.strip_prefix(MANAGED_DISK))
+        {
+            if self.generation.as_deref() == Some(generation) {
+                false
+            } else {
+                let running = self.read_record(&generation_name(generation, "running")?)?;
+                let drained = self.read_record(&generation_name(generation, "drained")?)?;
+                match (running, drained) {
+                    (Some(record), None) => boot.matches_generation(&record, true),
+                    (None, Some(record)) => boot.matches_generation(&record, false),
+                    _ => false,
+                }
+            }
+        } else {
+            false
+        };
+        if verified {
+            return unlink(&self.records, id);
         }
         Err(invalid("previous canvas launch has no verified stop"))
+    }
+
+    fn snapshot_stopped(&self, generation: &str) -> io::Result<bool> {
+        let Some(boot) = self.boot.as_ref().filter(|boot| boot.legacy) else {
+            return Ok(false);
+        };
+        let volume = Some(boot.volume.as_str());
+        Ok(self.read_record(SNAPSHOT_ADOPTED)?.as_deref() == volume
+            && self
+                .read_record(&generation_name(generation, "snapshot")?)?
+                .as_deref()
+                == volume)
     }
 
     fn paths(&self, id: &CStr) -> io::Result<(std::path::PathBuf, std::path::PathBuf)> {
@@ -684,6 +862,102 @@ mod tests {
             .quarantine_after_check("clean", stopped_fixture)
             .unwrap();
         assert!(base.join(".retired/clean").is_dir());
+    }
+
+    fn boot(volume: char, boot: char, legacy: bool) -> BootProof {
+        BootProof::parse(&format!(
+            "v1:{}:{}:{}",
+            if legacy { "legacy" } else { "fresh" },
+            volume.to_string().repeat(32),
+            boot.to_string().repeat(32)
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn only_another_locked_vm_boot_for_the_same_image_recovers_undrained_launches() {
+        let fixture = Fixture::new();
+        let base = fixture.0.join("canvases");
+        let generation = "0123456789abcdef0123456789abcdef";
+        let mut initial = reopen(&base);
+        initial.boot = Some(boot('a', 'b', false));
+        initial.reserve_generation(generation).unwrap();
+        initial.managed(generation.into());
+        initial.begin("child").unwrap();
+        initial.begin("retiring").unwrap();
+        fs::create_dir(base.join("retiring")).unwrap();
+        fs::write(base.join("retiring/sentinel"), b"saved").unwrap();
+        drop(initial);
+
+        for witness in [
+            None,
+            Some(boot('a', 'b', false)),
+            Some(boot('c', 'd', false)),
+        ] {
+            let mut replacement = reopen(&base);
+            replacement.boot = witness;
+            assert!(replacement.begin("child").is_err());
+            assert!(replacement
+                .quarantine_after_check("retiring", stopped_fixture)
+                .is_err());
+        }
+        let mut next = reopen(&base);
+        next.boot = Some(boot('a', 'd', false));
+        next.begin("child").unwrap();
+        next.quarantine_after_check("retiring", stopped_fixture)
+            .unwrap();
+        assert_eq!(
+            fs::read(base.join(".retired/retiring/sentinel")).unwrap(),
+            b"saved"
+        );
+    }
+
+    #[test]
+    fn legacy_snapshot_attests_only_exact_v1_reservations_once() {
+        let fixture = Fixture::new();
+        let base = fixture.0.join("canvases");
+        let mut old = reopen(&base);
+        let generation = "0123456789abcdef0123456789abcdef";
+        old.reserve_generation(generation).unwrap();
+        old.managed(generation.into());
+        old.begin("valid").unwrap();
+        old.record(c"malformed", b"managed-v1:???").unwrap();
+        old.record(c"unknown", b"active").unwrap();
+        drop(old);
+        let mut adopted = reopen(&base);
+        adopted.boot = Some(boot('a', 'b', true));
+        adopted.recover_legacy_once().unwrap();
+        assert!(adopted
+            .read_record(&generation_name(generation, "running").unwrap())
+            .unwrap()
+            .is_some());
+        assert!(adopted
+            .read_record(&generation_name(generation, "drained").unwrap())
+            .unwrap()
+            .is_none());
+        drop(adopted);
+        let mut hosted = reopen(&base);
+        assert!(hosted.begin("valid").is_err());
+        hosted.boot = Some(boot('c', 'd', true));
+        assert!(hosted.begin("valid").is_err());
+        drop(hosted);
+        let mut adopted = reopen(&base);
+        adopted.boot = Some(boot('a', 'd', true));
+        adopted.begin("valid").unwrap();
+        assert!(adopted.begin("malformed").is_err());
+        assert!(adopted.begin("unknown").is_err());
+        let later = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        adopted
+            .record(
+                &generation_name(later, "running").unwrap(),
+                GENERATION_RECORD.as_bytes(),
+            )
+            .unwrap();
+        adopted
+            .record(c"later", format!("{MANAGED}{later}").as_bytes())
+            .unwrap();
+        adopted.recover_legacy_once().unwrap();
+        assert!(adopted.begin("later").is_err());
     }
 
     #[tokio::test]

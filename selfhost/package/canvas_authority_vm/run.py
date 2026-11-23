@@ -43,7 +43,18 @@ class Failed(Exception):
 
 
 def capacity_output(args):
-    return subprocess.check_output(args, stderr=subprocess.DEVNULL, timeout=60).decode().strip()
+    # Walking the preloaded SDKs can take over a minute on a cold runner.
+    command = "sdk_du" if "/usr/bin/du" in args else {"docker": "docker_info", "findmnt": "findmnt"}.get(args[0], "unknown")
+    try:
+        return subprocess.check_output(
+            args, stderr=subprocess.DEVNULL, timeout=180 if command == "sdk_du" else 60,
+        ).decode().strip()
+    except subprocess.TimeoutExpired:
+        raise Failed(f"capacity_{command}_timeout") from None
+    except subprocess.CalledProcessError:
+        raise Failed(f"capacity_{command}_failed") from None
+    except (OSError, UnicodeError):
+        raise Failed(f"capacity_{command}_unavailable") from None
 
 
 def hosted_capacity_host():

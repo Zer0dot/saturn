@@ -82,7 +82,22 @@ pub fn is_alive(pid: i32) -> bool {
     }
     // SAFETY: kill with signal 0 has no memory effects; it only probes existence.
     let rc = unsafe { libc::kill(pid, 0) };
-    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    if rc != 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| {
+            stat.rsplit_once(')')
+                .and_then(|(_, fields)| fields.split_whitespace().next())
+                .map(str::to_owned)
+        })
+        .is_some_and(|state| matches!(state.as_str(), "Z" | "X"))
+    {
+        return false;
+    }
+    true
 }
 
 /// Stop the VM process and **wait until it's actually gone** before returning, so
@@ -98,7 +113,10 @@ pub fn terminate(pid: i32) -> Result<()> {
     }
     // Didn't honor SIGTERM — force it and give the port a moment to release.
     signal(pid, libc::SIGKILL);
-    wait_gone(pid, Duration::from_secs(3));
+    anyhow::ensure!(
+        wait_gone(pid, Duration::from_secs(3)),
+        "process {pid} did not stop after SIGKILL"
+    );
     Ok(())
 }
 

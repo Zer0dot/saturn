@@ -27,7 +27,7 @@
 use std::ffi::CString;
 use std::io::{Read, Write};
 use std::os::raw::c_char;
-use std::os::unix::io::{AsRawFd, RawFd};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -150,21 +150,22 @@ pub fn boot(spec: &VmSpec, pid_file: &Path, log_file: &Path) -> Result<()> {
     // HOST loopback. The host->guest forward rides the backend (passt -t /
     // gvproxy expose), not krun_set_port_map (-ENOTSUP with a net device).
     let mut mac = crate::netcfg::GUEST_MAC;
-    match &spec.net {
+    let _passt_stream = match &spec.net {
         NetSpec::Passt(passt) => {
             // Spawn passt host-side, connect to its control socket ourselves,
             // and hand libkrun the pre-connected fd.
-            let net_fd = spawn_passt_and_connect(passt, &spec.port_maps)?;
+            let stream = spawn_passt_and_connect(passt, &spec.port_maps)?;
             checked("krun_add_net_unixstream", unsafe {
                 krun_sys::krun_add_net_unixstream(
                     ctx,
                     std::ptr::null(),
-                    net_fd,
+                    stream.as_raw_fd(),
                     mac.as_mut_ptr(),
                     crate::netcfg::COMPAT_NET_FEATURES,
                     0,
                 )
             })?;
+            Some(stream)
         }
         NetSpec::Gvproxy(gvproxy) => {
             // Spawn gvproxy host-side and expose the forward over its API; the
@@ -183,8 +184,9 @@ pub fn boot(spec: &VmSpec, pid_file: &Path, log_file: &Path) -> Result<()> {
                 )
             })?;
             keepalive.push(vfkit_sock);
+            None
         }
-    }
+    };
 
     // envp: exactly ONE harmless sentinel, NULL-terminated. libkrun serializes
     // krun_set_exec's envp onto the world-readable guest kernel cmdline, so the
@@ -252,12 +254,9 @@ pub fn boot(spec: &VmSpec, pid_file: &Path, log_file: &Path) -> Result<()> {
 ///
 /// The fd is handed to libkrun pre-connected (not the socket path): the
 /// path-variant failed device activation with a vcpu `BadActivate` panic; the
-/// pre-connected fd + `COMPAT_NET_FEATURES` is what activates. We `mem::forget`
-/// the `UnixStream` so the fd is not closed on drop — it must survive the fork
-/// into the VM child (inherited across `fork`; there is no `exec`, so CLOEXEC is
-/// irrelevant). passt is recorded to its pidfile so `down` can stop it; it is
-/// orphaned to init when `up` exits, so it is not a child we reap.
-fn spawn_passt_and_connect(passt: &PasstSpec, port_maps: &[PortMap]) -> Result<RawFd> {
+/// pre-connected fd + `COMPAT_NET_FEATURES` is what activates. The fork keeps
+/// the stream in the VM child; the launcher drops its copy on return.
+fn spawn_passt_and_connect(passt: &PasstSpec, port_maps: &[PortMap]) -> Result<UnixStream> {
     // Stale socket from a prior boot would make passt fail to bind; clear it.
     let _ = std::fs::remove_file(&passt.sock);
     if let Some(parent) = passt.sock.parent() {
@@ -304,11 +303,7 @@ fn spawn_passt_and_connect(passt: &PasstSpec, port_maps: &[PortMap]) -> Result<R
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    let conn =
-        conn.with_context(|| format!("connecting to passt socket {}", passt.sock.display()))?;
-    let fd = conn.as_raw_fd();
-    std::mem::forget(conn);
-    Ok(fd)
+    conn.with_context(|| format!("connecting to passt socket {}", passt.sock.display()))
 }
 
 /// Spawn gvproxy host-side and expose the host->guest forward over its API.

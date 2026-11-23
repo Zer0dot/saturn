@@ -1,6 +1,7 @@
 import copy
 import hashlib
 import json
+import subprocess
 import os
 from pathlib import Path
 import tempfile
@@ -120,9 +121,17 @@ class CapacityAdmissionTests(unittest.TestCase):
 
     def test_capacity_tool_output_is_bounded_and_does_not_stream_errors(self):
         with patch('run.subprocess.check_output', return_value=b'123\n') as process:
-            self.assertEqual(capacity_output(['du']), '123')
-        self.assertEqual(process.call_args.kwargs['timeout'], 60)
+            self.assertEqual(capacity_output(['findmnt']), '123')
+            self.assertEqual(process.call_args.kwargs['timeout'], 60)
+            self.assertEqual(capacity_output(['/usr/bin/sudo', '/usr/bin/du']), '123')
+            self.assertEqual(process.call_args.kwargs['timeout'], 180)
         self.assertIsNotNone(process.call_args.kwargs['stderr'])
+
+    def test_capacity_timeout_reports_only_the_named_probe(self):
+        args = ["/usr/bin/sudo", "/usr/bin/du", "/sensitive/fixture/path"]
+        with patch('run.subprocess.check_output', side_effect=subprocess.TimeoutExpired(args, 180)):
+            with self.assertRaisesRegex(Failed, '^capacity_sdk_du_timeout$'):
+                capacity_output(args)
 
     def test_snapshot_measures_allocated_sdk_bytes_and_actual_backings(self):
         calls = []

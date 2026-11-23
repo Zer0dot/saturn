@@ -11,6 +11,8 @@ mod config;
 mod disk;
 mod health;
 mod image;
+#[cfg(target_os = "linux")]
+mod image_custody;
 #[cfg(feature = "libkrun")]
 mod libkrun;
 mod mounts;
@@ -114,6 +116,9 @@ enum Command {
     Tailnet,
     /// Stop the microVM.
     Down,
+    /// Adopt a stopped older installation without modifying its original image.
+    #[cfg(target_os = "linux")]
+    RecoverCanvasData,
     /// Show running state, paths, and what's provisioned.
     Status,
     /// Tail the guest console log.
@@ -217,6 +222,12 @@ fn main() -> Result<()> {
             tailnet::run(origin, cfg.port, &secrets.operator_token, &cfg.run_dir)
         }
         Command::Down => commands::down(&cfg),
+        #[cfg(target_os = "linux")]
+        Command::RecoverCanvasData => {
+            image_custody::adopt(&cfg.data_dir)?;
+            println!("Recovered data image ready. Keep the original data.img offline; start with the updated launcher.");
+            Ok(())
+        }
         Command::Status => commands::status(&cfg),
         Command::Logs { lines, follow } => commands::logs(&cfg, lines, follow),
         Command::Update => commands::update(&cfg),

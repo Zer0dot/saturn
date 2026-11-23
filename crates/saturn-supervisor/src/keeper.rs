@@ -29,7 +29,7 @@ pub struct Ownership(pub(crate) Retirement);
 /// The caller must ensure no other thread or concurrent process-wide signal
 /// handler exists and that the keeper owns no children on entry.
 pub unsafe fn run(base: &Path, start: impl Fn(Ownership) -> i32) -> io::Result<i32> {
-    let ownership = Retirement::open(base)?;
+    let ownership = Retirement::open_managed(base)?;
     let signals = Signals::new()?;
     // SAFETY: this single-threaded process owns no prior child, and its comm
     // string is terminated. Check all facilities before authorizing launches.

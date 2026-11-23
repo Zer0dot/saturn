@@ -6,6 +6,7 @@
 //! a real ext4 it controls. Resizes run host-side on the unmounted image
 //! (e2fsck + resize2fs) and are grow-only — shrink requests are refused.
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -25,12 +26,7 @@ const BOOTENV_IMAGE_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
 /// and matches `size_gib` when given. Grow-only: a request below the current
 /// size is refused, never applied. `None` leaves an existing image untouched.
 pub fn ensure_ext4(path: &Path, size_gib: Option<u64>) -> Result<()> {
-    let requested = size_gib
-        .map(|g| {
-            g.checked_mul(GIB)
-                .with_context(|| format!("data size {g} GiB overflows"))
-        })
-        .transpose()?;
+    let requested = requested_bytes(size_gib)?;
     if path.exists() {
         return match requested {
             Some(bytes) => grow_to(path, bytes, &host_tools()),
@@ -46,6 +42,25 @@ pub fn ensure_ext4(path: &Path, size_gib: Option<u64>) -> Result<()> {
         requested.unwrap_or(DEFAULT_DATA_IMAGE_BYTES),
         &host_tool("mkfs.ext4", "SATURN_MKFS_EXT4"),
     )
+}
+
+fn requested_bytes(size_gib: Option<u64>) -> Result<Option<u64>> {
+    size_gib
+        .map(|g| {
+            g.checked_mul(GIB)
+                .with_context(|| format!("data size {g} GiB overflows"))
+        })
+        .transpose()
+}
+
+#[cfg(target_os = "linux")]
+pub fn resize_locked(file: &File, size_gib: Option<u64>) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    if let Some(bytes) = requested_bytes(size_gib)? {
+        let path = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+        resize(&path, bytes, &host_tools(), Some(file))?;
+    }
+    Ok(())
 }
 
 /// The e2fsprogs binaries a resize needs, resolved for a live run.
@@ -78,7 +93,15 @@ fn host_tool(bin: &str, env_key: &str) -> PathBuf {
 /// Grow image + filesystem to exactly `bytes`. Never shrinks and never deletes
 /// on failure: unlike first-run provisioning, the image holds user data.
 fn grow_to(path: &Path, bytes: u64, tools: &Tools) -> Result<()> {
-    let current = std::fs::metadata(path)
+    resize(path, bytes, tools, None)
+}
+
+fn resize(path: &Path, bytes: u64, tools: &Tools, guard: Option<&File>) -> Result<()> {
+    let metadata = || match guard {
+        Some(file) => file.metadata(),
+        None => std::fs::metadata(path),
+    };
+    let current = metadata()
         .with_context(|| format!("reading {}", path.display()))?
         .len();
     if bytes == current {
@@ -94,12 +117,16 @@ fn grow_to(path: &Path, bytes: u64, tools: &Tools) -> Result<()> {
         );
     }
     // resize2fs refuses an unchecked filesystem; must precede the resize.
-    run_fsck(&tools.e2fsck, path)?;
-    set_image_len(path, bytes)?;
-    if let Err(e) = run_resize(&tools.resize2fs, path) {
+    run_fsck(&tools.e2fsck, path, guard)?;
+    let set_len = |bytes| match guard {
+        Some(file) => file.set_len(bytes).context("sizing the locked data image"),
+        None => set_image_len(path, bytes),
+    };
+    set_len(bytes)?;
+    if let Err(e) = run_resize(&tools.resize2fs, path, guard) {
         // Restore file len == fs size so the next run re-enters this grow path
         // instead of no-opping on an image whose fs never grew.
-        let _ = set_image_len(path, current);
+        let _ = set_len(current);
         return Err(e);
     }
     Ok(())
@@ -116,8 +143,27 @@ fn set_image_len(path: &Path, bytes: u64) -> Result<()> {
 
 /// `e2fsck -f -p`: forced non-interactive check. Preen exits 0 (clean), 1
 /// (fixed), 2 (fixed, reboot advised — moot offline); higher left real damage.
-fn run_fsck(e2fsck: &Path, image: &Path) -> Result<()> {
-    let status = Command::new(e2fsck)
+fn disk_tool(bin: &Path, guard: Option<&File>) -> Command {
+    use std::os::{fd::AsRawFd, unix::process::CommandExt};
+
+    let mut command = Command::new(bin);
+    if let Some(guard) = guard {
+        let fd = guard.as_raw_fd();
+        // Keep the image lock through exec, even if the launcher is killed.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    command
+}
+
+fn run_fsck(e2fsck: &Path, image: &Path, guard: Option<&File>) -> Result<()> {
+    let status = disk_tool(e2fsck, guard)
         .args(["-f", "-p"])
         .arg(image)
         .status()
@@ -139,8 +185,8 @@ fn run_fsck(e2fsck: &Path, image: &Path) -> Result<()> {
 }
 
 /// `resize2fs` with no size argument grows the fs to the extended file length.
-fn run_resize(resize2fs: &Path, image: &Path) -> Result<()> {
-    let status = Command::new(resize2fs)
+fn run_resize(resize2fs: &Path, image: &Path, guard: Option<&File>) -> Result<()> {
+    let status = disk_tool(resize2fs, guard)
         .arg(image)
         .status()
         .with_context(|| {

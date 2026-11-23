@@ -130,6 +130,8 @@ pub fn passt_args(sock: &str, forwards: &[PortMap]) -> Vec<String> {
         "--map-guest-addr".to_string(),
         "none".to_string(),
     ];
+    // A lost VMM must release the forwarded port, even without `down`.
+    args.push("--one-off".into());
     // Two specs on the same host port (e.g. loopback + a 127.0.0.0/8 bind) only
     // warn-and-bind-both on passt >= 2025_09 (the pinned build); older passt
     // rejects the second spec outright.

@@ -466,7 +466,10 @@ fn guest_init_script(
          {mount_boot} || exit 1; \
          . {boot_dir}/{env_file} || exit 1; \
          python3 {boot_dir}/{netcfg} 2>/dev/null || true; \
-         {umount_boot} || exit 1; ",
+         {copy_custody}{umount_boot} || exit 1; ",
+        copy_custody = if matches!(boot_env, BootEnv::Share(_)) {
+            "(umask 077; cat /run/saturn-boot/canvas-custody > /run/saturn-canvas-custody) || exit 1; "
+        } else { "" },
         umount_boot = umount(boot_dir),
     ));
     for (i, disk) in disks.iter().enumerate() {
@@ -714,22 +717,41 @@ pub fn up(cfg: &Config) -> Result<()> {
     check_source_trust(cfg)?;
     warn_on_version_skew(cfg);
 
-    // First run creates the /data ext4 image; later runs reuse it (persistent)
-    // and `--size` can grow it in place before boot.
+    #[cfg(target_os = "linux")]
+    anyhow::ensure!(cfg.image_dir.join("usr/local/share/saturn-canvas-custody-v1").is_file(),
+        "tenant image does not support Linux data custody — install the paired image with `saturn update`");
+    #[cfg(target_os = "linux")]
+    let data = crate::image_custody::boot(&cfg.data_dir, cfg.data_size_gib)?;
+    #[cfg(not(target_os = "linux"))]
     crate::disk::ensure_ext4(&cfg.data_image(), cfg.data_size_gib)?;
 
-    // Preserve the previous boot's console before libkrun truncates it.
     rotate_prev_log(&cfg.log_file());
 
-    let spec = build_vm_spec(cfg, &secrets, &cfg.image_dir);
+    let mut spec = build_vm_spec(cfg, &secrets, &cfg.image_dir);
     check_cmdline_budget(&spec)?;
-    // Stage the plaintext boot env, then boot. Any failure between staging and
-    // health leaves secrets on disk, so scrub on every error exit from here on.
+    let boot_dir = match &mut spec.boot_env {
+        BootEnv::Share(share) => {
+            #[cfg(target_os = "linux")]
+            {
+                let boot = crate::image_custody::nonce()?;
+                let path = data.stage_path(&cfg.run_dir)?;
+                if let Err(err) = crate::bootenv::stage_custody(&path, &data.boot_record(&boot)) {
+                    let _ = crate::bootenv::cleanup_custody(&path);
+                    return Err(err);
+                }
+                spec.disks[0].image = data.attach_path();
+                share.host = path;
+            }
+            share.host.clone()
+        }
+        BootEnv::Block(_) => cfg.boot_dir(),
+    };
     let boot_env_image = cfg.boot_env_image();
-    if let Err(e) = stage_and_boot(cfg, &spec, &rt) {
-        scrub_boot_secrets(&cfg.boot_dir(), &boot_env_image);
+    if let Err(e) = stage_and_boot(&boot_dir, &spec, &rt) {
+        scrub_boot_secrets(&boot_dir, &boot_env_image);
         return Err(e);
     }
+    // The forked Linux VM inherited the lock descriptor; never unlock it here.
 
     if let Some(w) = bind_exposure_warning(cfg.bind, cfg.port) {
         eprintln!("{w}");
@@ -738,7 +760,7 @@ pub fn up(cfg: &Config) -> Result<()> {
     // Remove the staged env AND (macOS) the block image once the guest has read
     // them, on the healthy and the timed-out path alike.
     let healthy = await_health_then_cleanup(
-        &cfg.boot_dir(),
+        &boot_dir,
         || {
             health::wait_healthy(
                 cfg.bind,
@@ -750,6 +772,8 @@ pub fn up(cfg: &Config) -> Result<()> {
         },
         |dir| scrub_boot_secrets(dir, &boot_env_image),
     );
+    #[cfg(target_os = "linux")]
+    drop(data);
     if healthy {
         // The browser opener was already forked (before the user-namespace switch)
         // and is waiting on this same health signal — nothing to launch here.
@@ -767,17 +791,14 @@ pub fn up(cfg: &Config) -> Result<()> {
 /// boot the VM. Split out of `up` so its caller can scrub the staged secrets on
 /// ANY error here — every step from the first `stage` onward has written or is
 /// about to write plaintext to the run dir.
-fn stage_and_boot(cfg: &Config, spec: &VmSpec, rt: &impl Runtime) -> Result<()> {
+fn stage_and_boot(boot_dir: &Path, spec: &VmSpec, rt: &impl Runtime) -> Result<()> {
     // The guest sources this over its boot-env carrier, never off the cmdline.
-    crate::bootenv::stage(&cfg.boot_dir(), &spec.env)?;
-    crate::bootenv::stage_netcfg(
-        &cfg.boot_dir(),
-        &crate::netcfg::guest_script(spec.net.backend()),
-    )?;
+    crate::bootenv::stage(boot_dir, &spec.env)?;
+    crate::bootenv::stage_netcfg(boot_dir, &crate::netcfg::guest_script(spec.net.backend()))?;
     // macOS carries the staged env over a virtio-block image (HVF attaches only
     // the root virtio-fs tag), built fresh from the staging dir each boot.
     if let BootEnv::Block(disk) = &spec.boot_env {
-        crate::disk::build_bootenv_image(&cfg.boot_dir(), &disk.image)?;
+        crate::disk::build_bootenv_image(boot_dir, &disk.image)?;
     }
     for m in &spec.mounts {
         eprintln!("{}", mount_warning(m));
@@ -1144,6 +1165,12 @@ fn nuke_with_shutdown(
         );
     }
     shutdown()?;
+    #[cfg(target_os = "linux")]
+    let custody = crate::image_custody::lock_for_removal(&cfg.data_dir)?;
+    #[cfg(target_os = "linux")]
+    if let Some((_, image)) = &custody {
+        crate::image_custody::cleanup_for_removal(&cfg.run_dir, image.as_ref())?;
+    }
     if cfg.secrets_file.exists() {
         fs::remove_file(&cfg.secrets_file)?;
         println!("removed {}", cfg.secrets_file.display());
