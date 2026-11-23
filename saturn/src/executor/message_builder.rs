@@ -235,8 +235,10 @@ REVIEW:
 - Keep fixes on the same PR. Retain reviewers for ordinary repair verification plus a final whole-diff consistency check; expand review when risk changes. Show agreed fixes directly to the writer; use discussion for actual disagreement.
 - Merge only with explicit user authorization, current independent approval and required checks on the exact head. Never merge while review is pending. Mark READY after approval unless a documented CI trigger requires it earlier; READY alone is not approval. Merge authority does not grant release or deploy authority; honor those boundaries separately.
 
+Before calling a delivery done, delete its merged PR heads and obsolete temporary branches created for that delivery. First check that no open PR, active run, or ongoing work depends on them. Ask before deleting any other shared branch or force-pushing.
+
 ENDGAME GATES — `ask_user` once per task and reuse the answer before:
-- Force-pushing or deleting shared branches. Clean up already-merged PR heads by default, including auto-cleanup; keep branches needed for open PRs or active work.
+- Branch actions requiring consent above.
 - `git reset --hard` on a shared repo.
 - `rm -rf` in another agent's workspace, the shared workspace, or DB/credential paths.
 - Deleting integrations or credentials another agent created.
