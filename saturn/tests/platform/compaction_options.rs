@@ -772,6 +772,44 @@ fn discovered_windows_fund_the_output_ceiling_without_gutting_history() {
     }
 }
 
+fn normal_answer_sse() -> String {
+    let message_start = serde_json::json!({
+        "type": "message_start",
+        "message": {
+            "id": "normal-turn", "type": "message", "role": "assistant",
+            "model": MODEL, "content": [], "stop_reason": null,
+            "stop_sequence": null,
+            "usage": {"input_tokens": 12, "output_tokens": 1}
+        }
+    });
+    let block_start = serde_json::json!({
+        "type":"content_block_start", "index":0,
+        "content_block":{"type":"text", "text":""}
+    });
+    let block_delta = serde_json::json!({
+        "type":"content_block_delta", "index":0,
+        "delta":{"type":"text_delta", "text":"normal answer"}
+    });
+    let block_stop = serde_json::json!({"type":"content_block_stop", "index":0});
+    let message_delta = serde_json::json!({
+        "type":"message_delta",
+        "delta":{"stop_reason":"end_turn", "stop_sequence":null},
+        "usage":{"output_tokens":2}
+    });
+    let message_stop = serde_json::json!({"type":"message_stop"});
+    [
+        ("message_start", message_start),
+        ("content_block_start", block_start),
+        ("content_block_delta", block_delta),
+        ("content_block_stop", block_stop),
+        ("message_delta", message_delta),
+        ("message_stop", message_stop),
+    ]
+    .into_iter()
+    .map(|(event, data)| format!("event: {event}\ndata: {data}\n\n"))
+    .collect()
+}
+
 #[derive(Clone)]
 struct RacingSummaryResponder {
     attempts: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
@@ -787,45 +825,10 @@ impl wiremock::Respond for RacingSummaryResponder {
         self.started.send(attempt).unwrap();
         let parsed: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
         if parsed["stream"] == true {
-            let message_start = serde_json::json!({
-                "type": "message_start",
-                "message": {
-                    "id": "normal-turn", "type": "message", "role": "assistant",
-                    "model": MODEL, "content": [], "stop_reason": null,
-                    "stop_sequence": null,
-                    "usage": {"input_tokens": 12, "output_tokens": 1}
-                }
-            });
-            let block_start = serde_json::json!({
-                "type":"content_block_start", "index":0,
-                "content_block":{"type":"text", "text":""}
-            });
-            let block_delta = serde_json::json!({
-                "type":"content_block_delta", "index":0,
-                "delta":{"type":"text_delta", "text":"normal answer"}
-            });
-            let block_stop = serde_json::json!({"type":"content_block_stop", "index":0});
-            let message_delta = serde_json::json!({
-                "type":"message_delta",
-                "delta":{"stop_reason":"end_turn", "stop_sequence":null},
-                "usage":{"output_tokens":2}
-            });
-            let message_stop = serde_json::json!({"type":"message_stop"});
-            let sse = [
-                ("message_start", message_start),
-                ("content_block_start", block_start),
-                ("content_block_delta", block_delta),
-                ("content_block_stop", block_stop),
-                ("message_delta", message_delta),
-                ("message_stop", message_stop),
-            ]
-            .into_iter()
-            .map(|(event, data)| format!("event: {event}\ndata: {data}\n\n"))
-            .collect::<String>();
             return ResponseTemplate::new(200)
                 .set_delay(std::time::Duration::from_millis(100))
                 .insert_header("content-type", "text/event-stream")
-                .set_body_string(sse);
+                .set_body_string(normal_answer_sse());
         }
         let seen_append = body.contains("APPENDED-DURING-COMPACTION");
         let seen_edit = body.contains("EDITED-SAME-ROW-COUNT");
@@ -1247,114 +1250,366 @@ async fn executor_retries_incompatible_edit_before_its_normal_provider_request()
     );
 }
 
+struct GatedSummaryProvider {
+    endpoint: String,
+    requests: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    started: tokio::sync::oneshot::Receiver<tokio::sync::oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl GatedSummaryProvider {
+    async fn start() -> Self {
+        use axum::response::IntoResponse;
+        use std::sync::{Arc, Mutex};
+        use tokio::sync::oneshot;
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let (started_tx, started) = oneshot::channel();
+        let first_summary = Arc::new(Mutex::new(Some(started_tx)));
+        let router = axum::Router::new().fallback({
+            let requests = requests.clone();
+            move |axum::Json(body): axum::Json<Value>| {
+                let stream = body["stream"] == true;
+                requests.lock().unwrap().push(body);
+                let gate = if stream {
+                    None
+                } else {
+                    first_summary.lock().unwrap().take()
+                };
+                async move {
+                    if stream {
+                        return ([("content-type", "text/event-stream")], normal_answer_sse())
+                            .into_response();
+                    }
+                    if let Some(gate) = gate {
+                        let (release, wait) = oneshot::channel();
+                        let _ = gate.send(release);
+                        let _ = wait.await;
+                    }
+                    axum::Json(summary_body()).into_response()
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        Self {
+            endpoint,
+            requests,
+            started,
+            task,
+        }
+    }
+
+    async fn wait_for_summary(
+        &mut self,
+        turn: impl std::future::Future,
+    ) -> tokio::sync::oneshot::Sender<()> {
+        tokio::time::timeout(crate::common::WAIT_DEADLINE, async {
+            tokio::select! {
+                release = &mut self.started => release.expect("fake provider started the summary"),
+                _ = turn => panic!("turn ended without requesting a summary"),
+            }
+        })
+        .await
+        .expect("turn did not request a summary before the deadline")
+    }
+}
+
+impl Drop for GatedSummaryProvider {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 #[tokio::test]
-async fn priority_during_mid_turn_compaction_prevents_the_old_turn_request() {
-    use axum::http::Method;
+async fn priority_during_pre_turn_compaction_preserves_the_summary_for_the_next_turn() {
+    priority_during_compaction_runs_next(false).await;
+}
+
+#[tokio::test]
+async fn priority_during_mid_turn_compaction_preserves_the_summary_for_the_next_turn() {
+    priority_during_compaction_runs_next(true).await;
+}
+
+async fn priority_during_compaction_runs_next(mid_turn: bool) {
+    use axum::http::{Method, StatusCode};
+    use saturn::interrupt::InterruptCause;
     use tower::ServiceExt;
 
-    let (server, mut started, attempts) = racing_server().await;
+    const URGENT: &str = "urgent next turn";
+    let mut provider = GatedSummaryProvider::start().await;
     let (app, state) =
         crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
     let cookie = crate::common::make_test_cookie(&app, "priority-editor")
         .await
         .unwrap();
-    let agent = crate::common::create_test_agent(&state.pool, "priority-compact", None).await;
-    // Same 30KB aggregate as the prior single part, but normal-sized parts
-    // must reach the threshold to exercise the mid-turn interruption race.
-    for _ in 0..5 {
+    let pool = &state.pool;
+    let agent = crate::common::create_test_agent(pool, "priority-compact", None).await;
+    let agent_id = &agent.id;
+    // Keep the threshold above the standing tool schemas after compaction.
+    for _ in 0..32 {
         db::append_history_message(
-            &state.pool,
-            &agent.id,
-            &genai::chat::ChatMessage::user("lorem ".repeat(1_000)),
+            pool,
+            agent_id,
+            &genai::chat::ChatMessage::user("word! ".repeat(1_000)),
             None,
             Some("user"),
         )
         .await
         .unwrap();
     }
-    let history = db::get_history_messages(&state.pool, &agent.id)
-        .await
-        .unwrap();
+    let history = db::get_history_messages(pool, agent_id).await.unwrap();
     let history_tokens = saturn::context::count_history_tokens(&history);
-    let original =
-        crate::common::create_test_message(&state.pool, &agent.id, "current ordinary turn").await;
-    sqlx::query("UPDATE agents SET status = 'executing' WHERE id = ?")
-        .bind(&agent.id)
-        .execute(&state.pool)
+    let ordinary =
+        crate::common::create_test_message(pool, agent_id, "current ordinary turn").await;
+    let claim = db::claim_idle_agent_messages(pool, agent_id, |_, _, _| String::new())
         .await
+        .unwrap()
         .unwrap();
-
     let mut ctx = executor_for(
-        state.pool.clone(),
+        pool.clone(),
         MODEL,
         saturn::config::ContextConfig {
-            max_tokens: 100_000,
-            compact_threshold: history_tokens + 1,
+            max_tokens: 300_000,
+            // For the mid-turn case, the existing history fits, but the
+            // current input and standing prompt push it over the trigger.
+            compact_threshold: history_tokens + usize::from(mid_turn),
             compact_tail_tokens: 1_000,
         },
     );
-    ctx.client = client_for(format!("{}/", server.uri()));
+    ctx.client = client_for(provider.endpoint.clone());
     ctx.interrupt_map = state.interrupt_map.clone();
     ctx.events = state.events.clone();
     ctx.provider_keys.write().unwrap().set(
         saturn::provider_keys::ProviderName::Anthropic,
         "test-key".into(),
     );
+    let mut events = state.events.subscribe();
     let (interrupt_tx, interrupt_rx) = tokio::sync::watch::channel(None);
+    let observed = interrupt_rx.clone();
     state
         .interrupt_map
         .lock()
         .unwrap()
-        .insert(agent.id.clone(), interrupt_tx.into());
-    let turn = tokio::spawn({
-        let pool = state.pool.clone();
-        let agent_id = agent.id.clone();
-        async move {
-            let result = ctx.execute(agent, interrupt_rx).await;
-            db::transition_turn_end_to_idle(&pool, &agent_id)
-                .await
-                .unwrap();
-            result
-        }
-    });
+        .insert(agent_id.clone(), interrupt_tx.into());
+    let turn = ctx.execute_claimed(agent.clone(), interrupt_rx, claim);
+    tokio::pin!(turn);
 
-    assert_eq!(started.recv().await, Some(1), "mid-turn summarizer started");
+    let release = provider.wait_for_summary(&mut turn).await;
+    let entries = db::get_history_entries(pool, agent_id, 100, 0, db::HistoryOrder::Asc)
+        .await
+        .unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .any(|row| row["message_id"] == ordinary.id.as_str()),
+        mid_turn,
+        "the ordinary message is persisted before summarizing only in mid-turn compaction"
+    );
     let response = app
         .oneshot(crate::common::json_req(
             Method::POST,
-            &format!("/api/v1/agents/{}/priority", original.to_agent),
+            &format!("/api/v1/agents/{agent_id}/priority"),
             &cookie,
-            &serde_json::json!({"payload":"urgent next turn"}),
+            &serde_json::json!({"payload": URGENT}),
         ))
         .await
         .unwrap();
-    assert_eq!(response.status(), axum::http::StatusCode::CREATED);
+    assert_eq!(response.status(), StatusCode::CREATED);
     let priority_id = crate::common::body_json(response).await["id"]
         .as_str()
         .unwrap()
         .to_string();
-    turn.await
+    assert_eq!(*observed.borrow(), Some(InterruptCause::PriorityMessage));
+    // Give the turn a poll with priority latched while the provider is still
+    // blocked. The response and the control signal cannot race each other.
+    assert!(futures::poll!(&mut turn).is_pending());
+    release.send(()).unwrap();
+    tokio::time::timeout(crate::common::WAIT_DEADLINE, turn)
+        .await
         .unwrap()
-        .expect("priority interrupt ends normally");
+        .expect("priority ends the old turn normally after the summary commits");
 
+    let entries = db::get_history_entries(pool, agent_id, 100, 0, db::HistoryOrder::Asc)
+        .await
+        .unwrap();
     assert_eq!(
-        attempts.lock().unwrap().len(),
+        entries
+            .iter()
+            .filter(|row| row["origin"] == "compaction")
+            .count(),
+        1
+    );
+    let compacted = db::get_history_messages(pool, agent_id).await.unwrap();
+    assert_eq!(
+        drain_compaction_events(&mut events),
+        [
+            "started".to_string(),
+            format!("completed:{}", persisted_summary_len(&compacted))
+        ]
+    );
+    assert_eq!(
+        provider.requests.lock().unwrap().len(),
         1,
-        "summary may commit, but no stale ordinary provider request follows"
+        "no stale ordinary provider request"
     );
+    let ordinary = db::get_message(pool, &ordinary.id).await.unwrap().unwrap();
+    assert_eq!(
+        ordinary.processed, mid_turn,
+        "only the mid-turn ordinary input was delivered; pre-turn work remains queued"
+    );
+    let priority = db::get_message(pool, &priority_id).await.unwrap().unwrap();
+    assert_eq!(priority.urgency, db::Urgency::Priority);
+    assert!(!priority.processed, "priority is queued for the next turn");
+
+    assert!(db::transition_turn_end_to_idle(pool, agent_id)
+        .await
+        .unwrap());
+    let claim = db::claim_idle_agent_messages(pool, agent_id, |_, _, _| String::new())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim.messages().len(), 1);
+    assert_eq!(claim.messages()[0].id, priority_id);
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    state
+        .interrupt_map
+        .lock()
+        .unwrap()
+        .insert(agent_id.clone(), tx.into());
+    tokio::time::timeout(
+        crate::common::WAIT_DEADLINE,
+        ctx.execute_claimed(agent.clone(), rx, claim),
+    )
+    .await
+    .unwrap()
+    .expect("the next turn answers the priority message");
+
     assert!(
-        db::get_message(&state.pool, &original.id)
+        db::get_message(pool, &priority_id)
             .await
             .unwrap()
             .unwrap()
             .processed
     );
+    let processed = std::iter::from_fn(|| events.try_recv().ok())
+        .filter(
+            |event| matches!(event, SystemEvent::MessageProcessed { id, .. } if id == &priority_id),
+        )
+        .count();
+    assert_eq!(processed, 1);
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(
+        requests.len(),
+        2,
+        "exactly one summary and one streamed turn"
+    );
+    assert_eq!(requests[1]["stream"], true);
+    assert_eq!(
+        requests[1]["messages"].to_string().matches(URGENT).count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn operator_stop_cancels_summary_while_priority_is_latched() {
+    use saturn::interrupt::{signal, InterruptCause};
+
+    let pool = test_pool().await;
+    let agent_id = agent_with_history(&pool).await;
+    let before = db::get_history_entries(&pool, &agent_id, 100, 0, db::HistoryOrder::Asc)
+        .await
+        .unwrap();
+    let mut provider = GatedSummaryProvider::start().await;
+    let mut ctx = executor_for(pool.clone(), MODEL, context_config());
+    ctx.client = client_for(provider.endpoint.clone());
+    let (tx, mut rx) = tokio::sync::watch::channel(None);
+    ctx.interrupt_map
+        .lock()
+        .unwrap()
+        .insert(agent_id.clone(), tx.into());
+    let compact = ctx.compact(&agent_id, 50_000, Some(&mut rx));
+    tokio::pin!(compact);
+
+    let blocked = provider.wait_for_summary(&mut compact).await;
+    signal(
+        &ctx.interrupt_map,
+        &agent_id,
+        InterruptCause::PriorityMessage,
+    );
     assert!(
-        !db::get_message(&state.pool, &priority_id)
+        futures::poll!(&mut compact).is_pending(),
+        "priority cannot end compaction"
+    );
+    signal(&ctx.interrupt_map, &agent_id, InterruptCause::OperatorStop);
+    let error = tokio::time::timeout(crate::common::WAIT_DEADLINE, compact)
+        .await
+        .expect("operator stop must end compaction without waiting for the provider")
+        .expect_err("operator stop cannot commit a summary");
+    assert!(matches!(
+        error,
+        CompactionError::Interrupted {
+            cause: InterruptCause::OperatorStop
+        }
+    ));
+    assert_eq!(
+        db::get_history_entries(&pool, &agent_id, 100, 0, db::HistoryOrder::Asc)
             .await
-            .unwrap()
-            .unwrap()
-            .processed
+            .unwrap(),
+        before
+    );
+    drop(blocked);
+}
+
+#[tokio::test]
+async fn stop_at_post_turn_cleanup_does_not_acknowledge_the_answered_message_twice() {
+    use saturn::interrupt::InterruptCause;
+
+    let pool = test_pool().await;
+    let agent = crate::common::create_test_agent(&pool, "stop-at-ack", None).await;
+    let message = crate::common::create_test_message(&pool, &agent.id, "answer once").await;
+    let claim = db::claim_idle_agent_messages(&pool, &agent.id, |_, _, _| String::new())
+        .await
+        .unwrap()
+        .unwrap();
+    let provider = GatedSummaryProvider::start().await;
+    let mut ctx = executor_for(pool.clone(), MODEL, context_config());
+    ctx.client = client_for(provider.endpoint.clone());
+    let (events, mut rx) = broadcast::channel(128);
+    ctx.events = events;
+    ctx.provider_keys.write().unwrap().set(
+        saturn::provider_keys::ProviderName::Anthropic,
+        "test-key".into(),
+    );
+    let (stop, interrupt_rx) = tokio::sync::watch::channel(None);
+    // The single fixture connection signals as the non-cancellable ACK is written.
+    pool.acquire()
+        .await
+        .unwrap()
+        .lock_handle()
+        .await
+        .unwrap()
+        .set_update_hook(move |row| {
+            if row.table == "messages" {
+                stop.send_replace(Some(InterruptCause::OperatorStop));
+            }
+        });
+    ctx.execute_claimed(agent, interrupt_rx, claim)
+        .await
+        .unwrap();
+    let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    assert!(events.iter().any(
+        |ev| matches!(ev, SystemEvent::AgentInterrupted { cause, .. } if cause == "operator_stop")
+    ));
+    assert_eq!(
+        events
+            .iter()
+            .filter(
+                |ev| matches!(ev, SystemEvent::MessageProcessed { id, .. } if *id == message.id)
+            )
+            .count(),
+        1
     );
 }
 
@@ -2515,7 +2770,9 @@ async fn summary_retries_use_the_same_request_and_stop_on_the_fourth_failure() {
         }
     }).mount(&server).await;
     let ctx = executor_against(pool.clone(), &server).await;
-    let result = ctx.compact(&agent_id, 50_000, None).await;
+    let (_tx, mut rx) =
+        tokio::sync::watch::channel(Some(saturn::interrupt::InterruptCause::PriorityMessage));
+    let result = ctx.compact(&agent_id, 50_000, Some(&mut rx)).await;
     assert!(matches!(result, Err(CompactionError::Llm(_))));
     assert_eq!(count.load(Ordering::SeqCst), 4);
     let requests = server.received_requests().await.unwrap();

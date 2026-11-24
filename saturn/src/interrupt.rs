@@ -225,6 +225,10 @@ fn signal_entry(agent_id: &str, entry: &InterruptEntry, cause: InterruptCause) {
         if current.is_some_and(|c| c.is_terminal()) && !cause.is_terminal() {
             return false;
         }
+        // A deferred priority must not let a superseded model commit a summary.
+        if *current == Some(InterruptCause::ModelChanged) && cause.is_silent_merge() {
+            return false;
+        }
         // No-op if unchanged; watch::send only notifies on actual modification.
         if *current == Some(cause) {
             return false;
@@ -267,6 +271,16 @@ mod tests {
             signal(&map, "agent", ModelChanged);
             assert_eq!(*rx.borrow_and_update(), Some(terminal));
         }
+    }
+
+    #[test]
+    fn priority_cannot_mask_a_model_change() {
+        let map: crate::InterruptMap = Default::default();
+        let (tx, rx) = watch::channel(None);
+        map.lock().unwrap().insert("agent".into(), tx.into());
+        signal(&map, "agent", ModelChanged);
+        signal(&map, "agent", PriorityMessage);
+        assert_eq!(*rx.borrow(), Some(ModelChanged));
     }
 
     #[tokio::test]

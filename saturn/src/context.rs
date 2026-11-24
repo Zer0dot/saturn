@@ -7,6 +7,7 @@ mod working_history;
 use crate::config::ContextConfig;
 use crate::db;
 use crate::events::{self, SystemEvent};
+use crate::executor::llm_retry::{retry_operation, RetryError, RetryScope};
 use crate::util::truncate;
 use genai::chat::{ChatMessage, ChatRequest, ChatRole};
 use genai::Client;
@@ -278,23 +279,19 @@ pub(crate) async fn compact_history_with_reconciliation(
     input_budget: Option<usize>,
     archive: Option<ingress::Archive<'_>>,
     chat_options: &genai::chat::ChatOptions,
-    mut interrupt_rx: Option<&mut watch::Receiver<Option<InterruptCause>>>,
+    interrupt_rx: Option<&mut watch::Receiver<Option<InterruptCause>>>,
     interrupt_map: Option<&crate::InterruptMap>,
     retry: &mut crate::executor::llm_retry::RetryState,
 ) -> Result<(Vec<ChatMessage>, usize), CompactionError> {
     let (_sender, mut fallback_rx) = watch::channel(None);
-    let interrupt_rx = interrupt_rx.get_or_insert(&mut fallback_rx);
-    if let Some(cause) = compaction_interrupt(interrupt_rx) {
+    let interrupt_rx = interrupt_rx.unwrap_or(&mut fallback_rx);
+    let scope = RetryScope::Compaction;
+    if let Some(cause) = scope.interrupt(*interrupt_rx.borrow()) {
         return Err(CompactionError::Interrupted { cause });
     }
-    let snapshot = crate::executor::llm_retry::retry_operation(
-        pool,
-        events,
-        agent_id,
-        retry,
-        interrupt_rx,
-        || db::get_history_snapshot(pool, agent_id),
-    )
+    let snapshot = retry_operation(pool, events, agent_id, retry, interrupt_rx, scope, || {
+        db::get_history_snapshot(pool, agent_id)
+    })
     .await?
     .ok_or(CompactionError::AgentMissing)?;
     let mut bounded_history = snapshot.messages.clone();
@@ -306,6 +303,7 @@ pub(crate) async fn compact_history_with_reconciliation(
         archive,
         retry,
         interrupt_rx,
+        scope,
     )
     .await?;
     let aggregate_projected = ingress::bound_messages(
@@ -435,7 +433,7 @@ pub(crate) async fn compact_history_with_reconciliation(
     } else {
         count_history_tokens(messages)
     };
-    if let Some(cause) = compaction_interrupt(interrupt_rx) {
+    if let Some(cause) = scope.interrupt(*interrupt_rx.borrow()) {
         return Err(CompactionError::Interrupted { cause });
     }
     if let Some(budget) = input_budget {
@@ -447,8 +445,8 @@ pub(crate) async fn compact_history_with_reconciliation(
         }
     }
     ingress::check_request(messages, &[], input_budget.unwrap_or(200_000))?;
-    let mut summary_text = crate::executor::llm_retry::retry_operation(
-        pool, events, agent_id, retry, interrupt_rx,
+    let mut summary_text = retry_operation(
+        pool, events, agent_id, retry, interrupt_rx, scope,
         || async {
             let (summary, stop_reason) = if pretail.is_empty() {
                 (Some("Recent working history retained. tool#/result# are historical records; output bodies omitted; never replay automatically.".to_string()), None)
@@ -495,7 +493,7 @@ pub(crate) async fn compact_history_with_reconciliation(
         Some(map) => crate::interrupt::lock_finalization(map, agent_id).await,
         None => None,
     };
-    if let Some(cause) = compaction_interrupt(interrupt_rx) {
+    if let Some(cause) = scope.interrupt(*interrupt_rx.borrow()) {
         return Err(CompactionError::Interrupted { cause });
     }
     let mode = if aggregate_projected || split == history.len() {
@@ -531,17 +529,13 @@ pub(crate) async fn compact_history_with_reconciliation(
         },
     })?;
     drop(_finalization);
-    let mut new_history = crate::executor::llm_retry::retry_operation(
-        pool,
-        events,
-        agent_id,
-        retry,
-        interrupt_rx,
-        || db::get_history_snapshot(pool, agent_id),
-    )
-    .await?
-    .ok_or(CompactionError::AgentMissing)?
-    .messages;
+    let mut new_history =
+        retry_operation(pool, events, agent_id, retry, interrupt_rx, scope, || {
+            db::get_history_snapshot(pool, agent_id)
+        })
+        .await?
+        .ok_or(CompactionError::AgentMissing)?
+        .messages;
     new_history = reference_history_with_retry(
         pool,
         events,
@@ -550,6 +544,7 @@ pub(crate) async fn compact_history_with_reconciliation(
         archive,
         retry,
         interrupt_rx,
+        scope,
     )
     .await?;
     ingress::bound_messages(&mut new_history, input_budget.unwrap_or(200_000), archive)?;
@@ -589,8 +584,9 @@ pub(crate) async fn reference_history_with_retry(
     archive: Option<ingress::Archive<'_>>,
     retry: &mut crate::executor::llm_retry::RetryState,
     interrupt_rx: &mut watch::Receiver<Option<InterruptCause>>,
-) -> Result<Vec<ChatMessage>, CompactionError> {
-    crate::executor::llm_retry::retry_operation(pool, events, agent_id, retry, interrupt_rx, || {
+    scope: RetryScope,
+) -> Result<Vec<ChatMessage>, RetryError<CompactionError>> {
+    retry_operation(pool, events, agent_id, retry, interrupt_rx, scope, || {
         let mut projected = messages.to_vec();
         async move {
             ingress::reference_automatic_history(pool, agent_id, &mut projected, archive).await?;
@@ -598,7 +594,6 @@ pub(crate) async fn reference_history_with_retry(
         }
     })
     .await
-    .map_err(Into::into)
 }
 
 /// Compact history, hiding append-only reconciliation metadata from direct callers.
@@ -768,15 +763,6 @@ fn emit_attempt_finished(events: &broadcast::Sender<SystemEvent>, agent_id: &str
             summary_len: 0,
         },
     );
-}
-
-fn compaction_interrupt(
-    rx: &mut watch::Receiver<Option<InterruptCause>>,
-) -> Option<InterruptCause> {
-    match *rx.borrow_and_update() {
-        Some(InterruptCause::PriorityMessage) | None => None,
-        cause => cause,
-    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1027,5 +1013,32 @@ mod tests {
             !rendered.contains("SIGNATURE-BLOB-SENTINEL"),
             "signature leaked into the summarizer prompt: {rendered}"
         );
+    }
+
+    #[tokio::test]
+    async fn priority_during_turn_history_projection_never_requires_truncation() {
+        let pool = SqlitePool::connect_lazy("sqlite::memory:").unwrap();
+        let (events, _) = broadcast::channel(1);
+        let (_tx, mut rx) = watch::channel(Some(InterruptCause::PriorityMessage));
+        let result = reference_history_with_retry(
+            &pool,
+            &events,
+            "agent",
+            &[],
+            None,
+            &mut Default::default(),
+            &mut rx,
+            RetryScope::Turn,
+        )
+        .await
+        .map_err(crate::executor::ExecutorError::from);
+        let error = result.unwrap_err();
+        assert_eq!(crate::dispatcher::halt_message_for_error(&error), None);
+        assert!(matches!(
+            error,
+            crate::executor::ExecutorError::Interrupted {
+                cause: InterruptCause::PriorityMessage
+            }
+        ));
     }
 }

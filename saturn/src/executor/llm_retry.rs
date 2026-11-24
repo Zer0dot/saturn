@@ -163,12 +163,37 @@ pub enum RetryError<E> {
     Interrupted(InterruptCause),
 }
 
-pub async fn retry_operation<T, E, F, Fut>(
+/// Compaction leaves priority latched for the next ordinary turn checkpoint.
+#[derive(Clone, Copy)]
+pub(crate) enum RetryScope {
+    Turn,
+    Compaction,
+}
+
+impl RetryScope {
+    pub(crate) fn interrupt(self, signal: Option<InterruptCause>) -> Option<InterruptCause> {
+        match (self, signal) {
+            (Self::Compaction, Some(InterruptCause::PriorityMessage)) => None,
+            (_, cause) => cause,
+        }
+    }
+
+    async fn wait(self, rx: &mut watch::Receiver<Option<InterruptCause>>) -> InterruptCause {
+        rx.wait_for(|signal| self.interrupt(*signal).is_some())
+            .await
+            .ok()
+            .and_then(|value| *value)
+            .unwrap_or(InterruptCause::Terminated)
+    }
+}
+
+pub(crate) async fn retry_operation<T, E, F, Fut>(
     pool: &SqlitePool,
     events: &broadcast::Sender<SystemEvent>,
     agent_id: &str,
     state: &mut RetryState,
     interrupt_rx: &mut watch::Receiver<Option<InterruptCause>>,
+    scope: RetryScope,
     mut operation: F,
 ) -> Result<T, RetryError<E>>
 where
@@ -177,14 +202,12 @@ where
     Fut: std::future::Future<Output = Result<T, E>>,
 {
     loop {
-        if let Some(cause) = latched_interrupt(interrupt_rx) {
+        if let Some(cause) = scope.interrupt(latched_interrupt(interrupt_rx)) {
             return Err(RetryError::Interrupted(cause));
         }
         let result = tokio::select! {
             biased;
-            signal = interrupt_rx.wait_for(|cause| cause.is_some()) => {
-                return Err(RetryError::Interrupted(signal.ok().and_then(|value| *value).unwrap_or(InterruptCause::Terminated)));
-            }
+            cause = scope.wait(interrupt_rx) => return Err(RetryError::Interrupted(cause)),
             result = operation() => result,
         };
         match result {
@@ -196,7 +219,9 @@ where
                 return Ok(value);
             }
             Err(error) => {
-                match failure_backoff(pool, events, agent_id, error, state, interrupt_rx).await {
+                match failure_backoff(pool, events, agent_id, error, state, interrupt_rx, scope)
+                    .await
+                {
                     Ok(None) => {}
                     Ok(Some(cause)) => return Err(RetryError::Interrupted(cause)),
                     Err(error) => return Err(RetryError::Failed(error)),
@@ -222,19 +247,21 @@ pub async fn llm_failure_backoff(
         ExecutorError::Llm(err),
         state,
         interrupt_rx,
+        RetryScope::Turn,
     )
     .await
 }
 
-pub async fn failure_backoff<E: std::fmt::Display>(
+pub(crate) async fn failure_backoff<E: std::fmt::Display>(
     pool: &SqlitePool,
     events_tx: &broadcast::Sender<SystemEvent>,
     agent_id: &str,
     err: E,
     state: &mut RetryState,
     interrupt_rx: &mut watch::Receiver<Option<InterruptCause>>,
+    scope: RetryScope,
 ) -> Result<Option<InterruptCause>, E> {
-    if let Some(cause) = latched_interrupt(interrupt_rx) {
+    if let Some(cause) = scope.interrupt(latched_interrupt(interrupt_rx)) {
         return Ok(Some(cause));
     }
     if state.attempt >= MAX_AUTOMATIC_RETRIES {
@@ -246,23 +273,22 @@ pub async fn failure_backoff<E: std::fmt::Display>(
         state.entered_reconnecting = true;
     }
     warn!(agent_id, attempt = state.attempt, error = %err, "Call failed; retrying after backoff");
-    Ok(backoff_wait(state, interrupt_rx).await)
+    Ok(backoff_wait(state, interrupt_rx, scope).await)
 }
 
 /// Jittered backoff sleep racing the interrupt channel; `Some(cause)` =
 /// interrupted. `wait_for` checks the CURRENT value before waiting, so a
 /// latched interrupt and one arriving mid-sleep take the same single path.
-pub async fn backoff_wait(
+async fn backoff_wait(
     state: &mut RetryState,
     interrupt_rx: &mut watch::Receiver<Option<InterruptCause>>,
+    scope: RetryScope,
 ) -> Option<InterruptCause> {
     let delay = backoff_delay(state.attempt);
     state.attempt += 1;
     tokio::select! {
         biased;
-        res = interrupt_rx.wait_for(|c| c.is_some()) => {
-            Some(res.ok().and_then(|value| *value).unwrap_or(InterruptCause::Terminated))
-        }
+        cause = scope.wait(interrupt_rx) => Some(cause),
         _ = tokio::time::sleep(delay) => None,
     }
 }
@@ -510,6 +536,7 @@ mod tests {
             "truncated stream",
             &mut state,
             &mut irx,
+            RetryScope::Turn,
         )
         .await
         .unwrap_err();
@@ -528,14 +555,22 @@ mod tests {
         let (_itx, mut irx) = watch::channel(None);
         let mut state = RetryState::default();
         let mut reads = 0;
-        let result = retry_operation(&pool, &tx, &agent.id, &mut state, &mut irx, || {
-            reads += 1;
-            std::future::ready(if reads < 4 {
-                Err(sqlx::Error::PoolTimedOut)
-            } else {
-                Ok(42)
-            })
-        })
+        let result = retry_operation(
+            &pool,
+            &tx,
+            &agent.id,
+            &mut state,
+            &mut irx,
+            RetryScope::Turn,
+            || {
+                reads += 1;
+                std::future::ready(if reads < 4 {
+                    Err(sqlx::Error::PoolTimedOut)
+                } else {
+                    Ok(42)
+                })
+            },
+        )
         .await;
         assert!(matches!(result, Ok(42)));
         assert_eq!(reads, 4);
@@ -565,11 +600,19 @@ mod tests {
         ] {
             let (_tx, mut rx) = watch::channel(Some(cause));
             let mut state = RetryState::default();
-            let result = retry_operation(&pool, &events, "unused", &mut state, &mut rx, || async {
-                panic!("latched control dispatched operation");
-                #[allow(unreachable_code)]
-                Ok::<_, sqlx::Error>(())
-            })
+            let result = retry_operation(
+                &pool,
+                &events,
+                "unused",
+                &mut state,
+                &mut rx,
+                RetryScope::Turn,
+                || async {
+                    panic!("latched control dispatched operation");
+                    #[allow(unreachable_code)]
+                    Ok::<_, sqlx::Error>(())
+                },
+            )
             .await;
             assert!(matches!(result, Err(RetryError::Interrupted(value)) if value == cause));
             assert_eq!(state.attempt, 0);

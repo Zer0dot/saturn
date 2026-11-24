@@ -245,6 +245,7 @@ impl ExecutorContext {
             agent_id,
             retry,
             interrupt_rx,
+            llm_retry::RetryScope::Turn,
             operation,
         )
         .await
@@ -397,6 +398,7 @@ impl ExecutorContext {
             Some(self.archive()),
             retry,
             interrupt_rx,
+            llm_retry::RetryScope::Turn,
         )
         .await?;
         self.normalize_history_for_provider(&agent.id, &mut history);
@@ -443,6 +445,11 @@ impl ExecutorContext {
             }
             Err(error) => return Err(error),
         };
+
+        // Yield deferred priority before resolving credentials for a stale turn.
+        if let Some(cause) = llm_retry::latched_interrupt(interrupt_rx) {
+            return Err(ExecutorError::Interrupted { cause });
+        }
 
         // Re-resolved every turn so connect/disconnect takes effect immediately.
         let github = self.resolve_github_access(&agent.id).await;

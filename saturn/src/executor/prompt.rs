@@ -80,6 +80,7 @@ impl ExecutorContext {
             Some(self.archive()),
             retry,
             interrupt_rx,
+            super::llm_retry::RetryScope::Turn,
         )
         .await?;
         self.normalize_history_for_provider(&agent.id, &mut messages);

@@ -267,6 +267,7 @@ impl ExecutorContext {
                         },
                         retry,
                         interrupt_rx,
+                        super::llm_retry::RetryScope::Turn,
                     )
                     .await?
                 }
@@ -280,6 +281,7 @@ impl ExecutorContext {
                         },
                         retry,
                         interrupt_rx,
+                        super::llm_retry::RetryScope::Turn,
                     )
                     .await?
                 }

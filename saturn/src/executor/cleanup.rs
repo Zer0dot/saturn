@@ -95,6 +95,27 @@ impl ExecutorContext {
             return Ok(());
         }
 
+        match self.compact_after_turn(agent, interrupt_rx, retry).await {
+            // The outer interrupt handler consumes the batch; it is already ACKed.
+            Err(ExecutorError::Interrupted { cause }) => {
+                self.emit_interrupt_notice(&agent.id, cause).await
+            }
+            Err(error) => Err(error),
+            Ok(()) => {
+                if super::llm_retry::latched_interrupt(interrupt_rx).is_none() {
+                    self.maybe_fire_scouts(agent).await;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    async fn compact_after_turn(
+        &self,
+        agent: &Agent,
+        interrupt_rx: &mut tokio::sync::watch::Receiver<Option<crate::interrupt::InterruptCause>>,
+        retry: &mut super::llm_retry::RetryState,
+    ) -> Result<(), ExecutorError> {
         // Compact now so the next message doesn't wait.
         let mut history = self
             .retry_read(&agent.id, retry, interrupt_rx, || {
@@ -109,6 +130,7 @@ impl ExecutorContext {
             Some(self.archive()),
             retry,
             interrupt_rx,
+            super::llm_retry::RetryScope::Turn,
         )
         .await?;
         self.normalize_history_for_provider(&agent.id, &mut history);
@@ -131,9 +153,6 @@ impl ExecutorContext {
                 Err(error) => return Err(ExecutorError::Compaction(error)),
             }
         }
-
-        // After compaction so the scout snapshot reflects compacted history.
-        self.maybe_fire_scouts(agent).await;
 
         Ok(())
     }
