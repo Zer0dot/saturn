@@ -1,4 +1,5 @@
 //! Production conversation adapter inside the existing authenticated App tree.
+mod accepted;
 mod actions;
 mod answers;
 mod asks;
@@ -44,6 +45,7 @@ pub(super) fn use_conversation(
     slash_skills: Signal<Option<(String, Vec<SlashCommand>)>>,
 ) -> ConversationAdapter {
     let mut flow = use_signal(Flow::default);
+    let mut accepted = use_signal(accepted::Accepted::default);
     let mut ui = use_context::<Signal<UiState>>();
     let mut drafts = use_context::<Signal<DraftsState>>();
     let graph = use_context::<Signal<GraphState>>();
@@ -62,6 +64,7 @@ pub(super) fn use_conversation(
     if flow.peek().session.user != identity || flow.peek().new_key.is_empty() {
         let previous = flow.peek().session.user.clone();
         flow.write().sync_user(identity);
+        accepted.set(accepted::Accepted::default());
         answer_state.set(AnswerState::default());
         preview.set(None);
         clipboard.write().reset();
@@ -80,6 +83,8 @@ pub(super) fn use_conversation(
     }
     let actions = Actions {
         flow,
+        accepted,
+        history: use_context(),
         drafts,
         ui,
         graph,
@@ -403,7 +408,8 @@ pub(super) fn use_conversation(
         .get(&key)
         .copied()
         .unwrap_or_default();
-    let busy = flow.read().busy(&key) || flow.read().busy(&format!("ask:{key}"));
+    let chat_busy = flow.read().busy(&key);
+    let busy = chat_busy || flow.read().busy(&format!("ask:{key}"));
     let waiting = flow.read().waiting.contains(&key);
     let agent_working = graph.read().nodes.get(&key).is_some_and(|node| {
         matches!(
@@ -422,7 +428,9 @@ pub(super) fn use_conversation(
         id: "production-composer".into(),
         text: draft.text,
         attachments: draft.files.iter().map(actions::draft_attachment).collect(),
-        phase: if busy {
+        phase: if chat_busy && draft.is_priority && operation == Operation::Sending {
+            ComposerPhase::Delivering
+        } else if busy {
             ComposerPhase::Submitting
         } else if waiting {
             ComposerPhase::WaitingUploads

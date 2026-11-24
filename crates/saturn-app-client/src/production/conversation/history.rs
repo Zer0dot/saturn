@@ -591,6 +591,24 @@ pub(super) fn use_history(actions: Actions) -> History {
             );
         }
     });
+    let receipt_view = history.view;
+    let mut accepted = actions.accepted;
+    use_effect(move || {
+        let view = receipt_view.read();
+        let revision = stream.read().rewind_revision(&view.id);
+        let ledger = view.queue_ledgers.get(&view.id);
+        let retired = |message: &InboxMessage| {
+            ledger.is_some_and(|ledger| !ledger.accepts(&message.id))
+                || view
+                    .snapshot
+                    .entries
+                    .iter()
+                    .any(|row| row.message_id.as_deref() == Some(&message.id))
+        };
+        if accepted.read().needs_retire(&view.id, revision, retired) {
+            accepted.write().retire(&view.id, revision, retired);
+        }
+    });
     let handoff_history = history.clone();
     use_effect(move || {
         let view = handoff_history.view.read();
@@ -785,6 +803,15 @@ fn display(
             .get(id)
             .map(|node| node.title.clone())
     });
+    if queue_session_current {
+        let revision = history.stream.read().rewind_revision(&view.id);
+        project_accepted(
+            &view,
+            me,
+            history.actions.accepted.read().rows(&view.id, revision),
+            &mut entries,
+        );
+    }
     ConversationDisplay {
         older_cursor: view.older_cursor(),
         working: false,
@@ -812,6 +839,23 @@ fn display(
                 unseen: view.unseen,
             }
         },
+    }
+}
+
+fn project_accepted(
+    view: &View,
+    me: &str,
+    receipts: &[InboxMessage],
+    entries: &mut Vec<TranscriptEntry>,
+) {
+    let ledger = view.queue_ledgers.get(&view.id);
+    for message in receipts {
+        if super::accepted::owned(message, me)
+            && ledger.is_none_or(|ledger| ledger.accepts(&message.id))
+            && !entries.iter().any(|entry| entry.id() == message.id)
+        {
+            entries.push(super::accepted::own_message(message, me));
+        }
     }
 }
 
@@ -851,10 +895,7 @@ fn project_inbox(
         if place == Placement::Hidden {
             continue;
         }
-        let own = message
-            .sender
-            .as_ref()
-            .is_some_and(|sender| sender.kind == "user" && sender.id.as_deref() == Some(me));
+        let own = super::accepted::owned(message, me);
         let human = HumanMessage {
             id: message.id.clone(),
             sender_id: if own {
@@ -873,6 +914,10 @@ fn project_inbox(
             can_edit: false,
         };
         if place == Placement::Queue {
+            if own && message.msg_type == crate::models::MessageType::CallbackResponse {
+                // SSE omits callback ID/purpose; only the validated receipt may echo it.
+                continue;
+            }
             if !super::queue::visible_to(
                 message
                     .sender
@@ -1757,6 +1802,55 @@ mod inbox_projection_tests {
                     .all(|file| matches!(file.state, AttachmentState::Ready)));
             }
         }
+    }
+
+    #[test]
+    fn ordinary_receipt_bridges_processed_inbox_until_canonical_history() {
+        let mut answer = message("answer", json!({"kind":"user", "id":"u"}), "normal");
+        answer.msg_type = crate::models::MessageType::CallbackResponse;
+        let normal = message("normal", json!({"kind":"user", "id":"u"}), "normal");
+        let mut view = View {
+            id: "agent".into(),
+            inbox: vec![answer.clone(), normal],
+            ..Default::default()
+        };
+        let mut entries = vec![];
+        let queue = project_inbox(&view, "u", true, &mut entries, |_| None);
+        assert_eq!(
+            queue
+                .iter()
+                .map(|row| row.message.id.as_str())
+                .collect::<Vec<_>>(),
+            ["normal"]
+        );
+        assert!(
+            entries.is_empty(),
+            "an uncorrelated callback never echoes its body"
+        );
+        assert!(project_inbox(&view, "other", true, &mut entries, |_| None).is_empty());
+        assert!(entries.is_empty());
+
+        view.inbox[0].processed = true;
+        project_accepted(&view, "u", std::slice::from_ref(&answer), &mut entries);
+        project_accepted(&view, "u", std::slice::from_ref(&answer), &mut entries);
+        assert_eq!(entries.len(), 1);
+        let TranscriptEntry::Human(canonical) = &mut entries[0] else {
+            panic!("expected human receipt");
+        };
+        canonical.text = "canonical body".into();
+        project_accepted(&view, "u", std::slice::from_ref(&answer), &mut entries);
+        assert!(
+            matches!(&entries[..], [TranscriptEntry::Human(message)] if message.text == "canonical body")
+        );
+        entries.clear();
+        project_accepted(&view, "other", std::slice::from_ref(&answer), &mut entries);
+        assert!(entries.is_empty());
+        view.queue_ledgers
+            .entry(view.id.clone())
+            .or_default()
+            .remove(answer.id.clone());
+        project_accepted(&view, "u", &[answer], &mut entries);
+        assert!(entries.is_empty());
     }
 
     #[test]

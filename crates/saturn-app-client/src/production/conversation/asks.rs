@@ -1231,6 +1231,8 @@ mod skill_entry_tests {
     fn root() -> Element {
         let actions = Actions {
             flow: use_signal(Default::default),
+            accepted: use_signal(Default::default),
+            history: use_signal(Default::default),
             drafts: use_signal(Default::default),
             ui: use_signal(Default::default),
             graph: use_signal(Default::default),

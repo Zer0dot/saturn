@@ -1612,3 +1612,47 @@ fn agent_error_notice_falls_back_and_flags_lossy_retry() {
     assert!(!html.contains("<button"));
     assert!(render(lossy).contains(">Retry (drops old history)</button>"));
 }
+
+#[test]
+fn priority_delivery_keeps_send_label_and_lock_without_busy_chrome() {
+    let html = render(|| {
+        let mut display = composer();
+        display.agent_working = true;
+        display.priority = true;
+        display.phase = ComposerPhase::Delivering;
+        rsx! { Composer { display, on_intent: |_| {}, on_attachments: |_| {} } }
+    });
+    let button = html
+        .split("class=\"cv-send\"")
+        .nth(1)
+        .unwrap()
+        .split('>')
+        .next()
+        .unwrap();
+    assert!(button.contains("aria-label=\"Send\"") && button.contains("title=\"Send\""));
+    assert!(button.contains("disabled=true") && button.contains("aria-busy=\"false\""));
+    assert!(!html.contains("Sending…"));
+}
+
+#[test]
+fn ordinary_delivering_answer_keeps_submit_disabled_without_spinner() {
+    let html = render(|| {
+        rsx! {
+            RequestView {
+                request: HumanRequest {
+                    id:"ordinary".into(), agent_name:"Atlas".into(), eligible:true,
+                    content:RequestContent::Questions(vec![QuestionDisplay {
+                        prompt:"Question".into(), options:vec![], draft:"Answer".into(), withheld:vec![],
+                    }]), state:RequestState::Delivering,
+                }, on_intent: |_| {},
+            }
+        }
+    });
+    assert!(
+        html.contains("<fieldset class=\"cv-question\" disabled"),
+        "{html}"
+    );
+    assert!(html.contains("Submit answer"));
+    assert!(!html.contains("Submitting answer…"));
+    assert!(!html.contains("aria-busy=\"true\""));
+}

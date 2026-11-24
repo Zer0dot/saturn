@@ -23,6 +23,8 @@ pub(super) type UploadFiles = HashMap<(String, usize), UploadJob>;
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Actions {
     pub flow: Signal<Flow>,
+    pub accepted: Signal<super::accepted::Accepted>,
+    pub history: Signal<crate::models::HistoryStreamState>,
     pub drafts: Signal<DraftsState>,
     pub ui: Signal<UiState>,
     pub graph: Signal<GraphState>,
@@ -50,6 +52,27 @@ impl Actions {
     pub fn ticket_current(&self, ticket: &Ticket) -> bool {
         self.session_current(&ticket.session)
             && self.flow.try_peek().is_ok_and(|flow| flow.current(ticket))
+    }
+
+    pub fn accept(
+        mut self,
+        session: &Session,
+        agent: &str,
+        callback: Option<&str>,
+        rewind: u64,
+        receipt: Option<api::AcceptedMessage>,
+    ) {
+        if rewind == self.rewind_revision(agent) {
+            if let (Some(user), Some(receipt)) = (&session.user, receipt) {
+                self.accepted
+                    .write()
+                    .record(user, agent, callback, rewind, receipt);
+            }
+        }
+    }
+
+    pub fn rewind_revision(&self, agent: &str) -> u64 {
+        self.history.peek().rewind_revision(agent)
     }
 
     pub fn live(&self) -> bool {
@@ -332,13 +355,16 @@ impl Actions {
                 self.cancel_dispatch(&ticket);
                 return;
             }
+            let rewind = self.rewind_revision(&ticket.key);
             let Some(result) = super::dispatch::if_current(
                 || self.ticket_current(&ticket) && self.live() && self.send_capable(&ticket.key),
                 || async {
                     if priority {
-                        api::send_priority_message(&ticket.key, &payload, &paths, None).await
+                        api::send_priority_with_receipt(&ticket.key, &payload, &paths, None).await
                     } else {
-                        api::send_message(&ticket.key, &payload, &paths).await
+                        api::send_message(&ticket.key, &payload, &paths)
+                            .await
+                            .map(|()| None)
                     }
                 },
             )
@@ -351,7 +377,8 @@ impl Actions {
                 return;
             }
             match result {
-                Ok(()) => {
+                Ok(receipt) => {
+                    self.accept(&ticket.session, &ticket.key, None, rewind, receipt);
                     let removed = self.drafts.write().clear_chat(&ticket.key);
                     revoke(&removed);
                     self.uploads

@@ -279,6 +279,7 @@ impl ComposerDisplay {
 pub enum ComposerPhase {
     Ready,
     WaitingUploads,
+    Delivering,
     Submitting,
 }
 
@@ -457,6 +458,7 @@ impl QuestionDisplay {
 pub enum RequestState {
     Pending,
     Minimized,
+    Delivering,
     Submitting,
     Declining,
     Failed(String),

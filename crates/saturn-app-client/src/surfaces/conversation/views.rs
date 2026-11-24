@@ -691,7 +691,7 @@ pub fn Composer(
             if !display.attachments.is_empty() {
                 div { class: "cv-attachments", aria_label: "Draft attachments",
                     for attachment in &display.attachments {
-                        DraftAttachment { attachment: attachment.clone(), readonly: display.readonly || display.phase == ComposerPhase::Submitting, on_intent }
+                        DraftAttachment { attachment: attachment.clone(), readonly: display.readonly || matches!(display.phase, ComposerPhase::Submitting | ComposerPhase::Delivering), on_intent }
                     }
                 }
             }
@@ -773,7 +773,7 @@ pub fn Composer(
                     } else {
                         button { r#type: "button", class: "cv-send",
                             aria_label: if display.phase == ComposerPhase::Submitting { "Sending…" } else if is_ask { "Ask" } else if display.agent_working && !display.priority { "Queue" } else { "Send" },
-                            title: if is_ask { "Ask without interrupting" } else if display.agent_working { "Queue" } else { "Send" },
+                            title: if is_ask { "Ask without interrupting" } else if display.agent_working && !display.priority { "Queue" } else { "Send" },
                             disabled: !can_submit, aria_busy: (display.phase == ComposerPhase::Submitting).to_string(),
                             onclick: move |_| on_intent.call(ComposerIntent::Submit),
                             svg { view_box: "0 0 24 24", fill: "none", "aria-hidden": "true",
@@ -1061,7 +1061,10 @@ pub fn RequestView(request: HumanRequest, on_intent: EventHandler<ConversationIn
     let blocked = !request.eligible
         || matches!(
             request.state,
-            RequestState::Submitting | RequestState::Declining | RequestState::Resolved { .. }
+            RequestState::Delivering
+                | RequestState::Submitting
+                | RequestState::Declining
+                | RequestState::Resolved { .. }
         );
     let answered = matches!(request.state, RequestState::Resolved { .. });
     let minimized = request.state == RequestState::Minimized;

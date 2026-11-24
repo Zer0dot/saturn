@@ -433,7 +433,9 @@ class Handler(SimpleHTTPRequestHandler):
                     payload = "Question: protected request\n\nAnswer: User declined to answer."
                 else:
                     payload = "Question: protected request\n\nAnswer: [credential redacted]" if protected else body["payload"]
+                urgency = "normal" if callback_id or match[2] == "inbox" else "priority"
                 row = {"id": "message-" + str(len(data["requests"])), "sender": {"kind": "user", "id": data["user"]["id"]},
+                       "to_agent": agent_id, "urgency": urgency,
                        "msg_type": "callback_response" if callback_id else "standard", "payload": payload, "processed": False,
                        "created_at": 3, "attachments": body.get("attachments", []), "callback_id": callback_id}
                 data["inbox"].setdefault(agent_id, []).append(row)
@@ -441,10 +443,10 @@ class Handler(SimpleHTTPRequestHandler):
                     data["callbacks"] = [c for c in data["callbacks"] if c["id"] != callback_id]
                 state.emit("message.sent", {"type": "message_sent", "id": row["id"],
                     "sender": row["sender"], "to": agent_id, "msg_type": row["msg_type"],
-                    "urgency": "normal" if callback_id or match[2] == "inbox" else "priority",
+                    "urgency": urgency,
                     "payload": payload, "created_at": row["created_at"], "workstream": None,
                     "attachments": row["attachments"]})
-                return self.json({"id": row["id"]})
+                return self.json(row, 201)
             match = re.fullmatch(r"/agents/([^/]+)", route)
             if method == "PUT" and match and match[1] in data["agents"]:
                 data["agents"][match[1]].update(body)

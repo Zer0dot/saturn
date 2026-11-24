@@ -40,6 +40,8 @@ impl AnswerState {
         );
         if submitting && self.declining.contains(id) {
             request.state = RequestState::Declining;
+        } else if submitting && question.purpose.is_none() {
+            request.state = RequestState::Delivering;
         } else if !submitting && !projection::protected(question) && pending.deferred.contains(id) {
             request.state = RequestState::Minimized;
         }
@@ -195,17 +197,28 @@ impl Answers {
         if decline {
             self.state.write().declining.insert(id.clone());
         }
-        // No pending bubble here: the server's redacted/canonical row is the only
-        // transcript source for callback answers. Especially never push credential data.
+        let ordinary = !decline && question.purpose.is_none();
         spawn(async move {
+            let rewind = self.actions.rewind_revision(&question.agent_id);
             let Some(response) = super::dispatch::if_current(
                 || self.dispatch_current(&session, &question),
                 || async {
                     if decline && secure {
-                        api::decline_credential(&question.agent_id, &id).await
+                        api::decline_credential(&question.agent_id, &id)
+                            .await
+                            .map(|()| None)
+                    } else if ordinary {
+                        api::send_priority_with_receipt(
+                            &question.agent_id,
+                            &payload,
+                            &[],
+                            Some(&id),
+                        )
+                        .await
                     } else {
                         api::send_priority_message(&question.agent_id, &payload, &[], Some(&id))
                             .await
+                            .map(|()| None)
                     }
                 },
             )
@@ -230,7 +243,16 @@ impl Answers {
                 return;
             }
             match response {
-                Ok(()) => {
+                Ok(receipt) => {
+                    if ordinary {
+                        self.actions.accept(
+                            &session,
+                            &question.agent_id,
+                            Some(&id),
+                            rewind,
+                            receipt,
+                        );
+                    }
                     self.pending.write().remove_pending(&id);
                     self.state.write().drafts.remove(&id);
                     self.state.write().errors.remove(&id);
@@ -526,6 +548,8 @@ mod tests {
         );
         assert!(pending.claim_submit(&question.callback_id));
         assert!(!pending.claim_submit(&question.callback_id));
+        let delivering = state.request(&question, &pending, GithubCanGrant::default());
+        assert!(delivering.state == RequestState::Delivering && !delivering.can_submit());
         state.declining.insert(question.callback_id.clone());
         assert!(
             state

@@ -58,7 +58,8 @@ class TransportTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(agent["id"], "created-1")
         self.assertEqual(self.request("/api/v1/agents/created-1/inbox", "POST", {"payload": "Test message"})[0], 503)
-        self.assertEqual(self.request("/api/v1/agents/created-1/inbox", "POST", {"payload": "Test message"})[0], 200)
+        status, receipt = self.request("/api/v1/agents/created-1/inbox", "POST", {"payload": "Test message"})
+        self.assertEqual((status, receipt["to_agent"], receipt["urgency"]), (201, "created-1", "normal"))
         snapshot = self.server.state.snapshot()
         self.assertEqual(snapshot["created"], 1)
         self.assertEqual(len(snapshot["inbox"]["created-1"]), 1)
@@ -85,7 +86,9 @@ class TransportTest(unittest.TestCase):
     def test_callback_first_answer_wins_and_credential_canonical_row_is_redacted(self):
         self.request("/__test/control", "POST", {"callbacks": [{"id": "secret-ask", "purpose": "mcp_credential"}]})
         body = {"callback_id": "secret-ask", "payload": "SYNTHETIC_TEST_VALUE"}
-        self.assertEqual(self.request("/api/v1/agents/atlas/priority", "POST", body)[0], 200)
+        status, receipt = self.request("/api/v1/agents/atlas/priority", "POST", body)
+        self.assertEqual((status, receipt["callback_id"]), (201, "secret-ask"))
+        self.assertIn("credential redacted", receipt["payload"])
         self.assertEqual(self.request("/api/v1/agents/atlas/priority", "POST", body)[0], 409)
         _, inbox = self.request("/api/v1/agents/atlas/inbox")
         self.assertEqual(inbox[0]["msg_type"], "callback_response")

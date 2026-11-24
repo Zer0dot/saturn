@@ -1,6 +1,6 @@
 use serde::Deserialize;
 
-use super::{api_call, api_call_unit, delete, get, post, BASE_URL};
+use super::{api_call, api_call_unit, api_send, delete, get, post, BASE_URL};
 use crate::models::InboxMessage;
 
 pub async fn fetch_inbox(agent_id: &str) -> Result<Vec<InboxMessage>, String> {
@@ -40,6 +40,41 @@ pub async fn send_priority_message(
     attachments: &[String],
     callback_id: Option<&str>,
 ) -> Result<(), String> {
+    post_priority_message(agent_id, payload, attachments, callback_id)
+        .await
+        .map(|_| ())
+}
+
+#[cfg(feature = "ui-production")]
+#[derive(Deserialize)]
+pub struct AcceptedMessage {
+    pub to_agent: String,
+    #[serde(flatten)]
+    pub message: InboxMessage,
+}
+
+#[cfg(feature = "ui-production")]
+pub async fn send_priority_with_receipt(
+    agent_id: &str,
+    payload: &str,
+    attachments: &[String],
+    callback_id: Option<&str>,
+) -> Result<Option<AcceptedMessage>, String> {
+    Ok(
+        post_priority_message(agent_id, payload, attachments, callback_id)
+            .await?
+            .json()
+            .await
+            .ok(),
+    )
+}
+
+async fn post_priority_message(
+    agent_id: &str,
+    payload: &str,
+    attachments: &[String],
+    callback_id: Option<&str>,
+) -> Result<gloo_net::http::Response, String> {
     let mut body = serde_json::json!({ "payload": payload });
     if !attachments.is_empty() {
         body["attachments"] = serde_json::json!(attachments);
@@ -47,7 +82,7 @@ pub async fn send_priority_message(
     if let Some(cid) = callback_id {
         body["callback_id"] = serde_json::json!(cid);
     }
-    api_call_unit(
+    api_send(
         post(&format!("{BASE_URL}/agents/{agent_id}/priority")),
         Some(&body),
         "send_priority",

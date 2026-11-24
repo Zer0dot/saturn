@@ -27,6 +27,8 @@ pub struct HistoryStreamState {
     user_id: Option<String>,
     pub buffers: HashMap<String, Vec<HistoryEntry>>,
     pub invalidations: HashMap<String, u64>,
+    #[cfg(feature = "ui-production")]
+    rewind_revisions: HashMap<String, u64>,
     /// User rows evicted or invalidated before any drain: kept as reconcile
     /// evidence (never re-merged) so their pending bubbles can still release.
     pub lost_fresh: HashMap<String, Vec<HistoryEntry>>,
@@ -120,6 +122,25 @@ impl HistoryStreamState {
     /// Non-destructive peek — used to check whether a drain is worth scheduling.
     pub fn has_pending(&self, agent_id: &str) -> bool {
         self.buffers.get(agent_id).is_some_and(|v| !v.is_empty())
+    }
+
+    #[cfg(feature = "ui-production")]
+    pub fn rewind_revision(&self, agent_id: &str) -> u64 {
+        self.rewind_revisions
+            .get(agent_id)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub fn rewind(&mut self, agent_id: &str) {
+        #[cfg(feature = "ui-production")]
+        {
+            *self
+                .rewind_revisions
+                .entry(agent_id.to_owned())
+                .or_default() += 1;
+        }
+        self.invalidate(agent_id);
     }
 
     /// Marks an agent's cached history stale: clears queued SSE entries (would

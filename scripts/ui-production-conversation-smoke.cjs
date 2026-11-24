@@ -51,8 +51,29 @@ async function until(read,predicate,label){const end=Date.now()+12000;do{const v
   await ordinary.getByRole('button',{name:'Submit answer',exact:true}).click();
   await ordinary.getByText(/Answer was not confirmed/).waitFor();
   assert.equal(await ordinary.locator('textarea').inputValue(),'Synthetic ordinary answer','answer failure retains draft');
-  await ordinary.getByRole('button',{name:'Submit answer',exact:true}).click();
+  const answerRoute='**/agents/atlas/priority';
+  let receiveRetry;
+  const heldRetry=new Promise(resolve=>{receiveRetry=resolve;});
+  await page.route(answerRoute,route=>receiveRetry(route),{times:1});
+  const submit=ordinary.getByRole('button',{name:'Submit answer',exact:true});
+  await submit.click();
+  const retry=await heldRetry;
+  const published=await retry.fetch();
+  assert.ok(published.ok());
+  const accepted=await published.json();
+  assert.equal(await submit.isDisabled(),true,'held answer still prevents a second submit');
+  assert.equal(await ordinary.getByText('Submitting answer…',{exact:true}).count(),0);
+  await retry.fulfill({response:published});
   await ordinary.waitFor({state:'hidden'});
+  const answerBubble=page.locator(`.cv-transcript [data-message-id="${accepted.id}"]`);
+  await answerBubble.getByText('Synthetic ordinary answer',{exact:true}).waitFor();
+  assert.equal(await page.locator('.cv-queue').count(),0,'accepted answers never enter the queue');
+  await control({events:[{name:'agent.history_updated',data:{type:'agent_history_updated',agent_id:'atlas',entry:{
+   role:'user',from:'user:test-user:Test operator',origin:'user',seq:3,
+   created_at:4,message_id:accepted.id,content:'Canonical ordinary answer',
+  }}}]});
+  await answerBubble.getByText('Canonical ordinary answer',{exact:true}).waitFor();
+  assert.equal(await answerBubble.count(),1,'history replaces the accepted reply by id');
   assert.equal(await count('POST','/agents/atlas/priority'),2,'one failed and one explicit retry; no automatic replay');
   assert.equal(await input.inputValue(),'Unrelated Atlas draft','callback submission cannot overwrite composer draft');
 
@@ -101,6 +122,7 @@ async function until(read,predicate,label){const end=Date.now()+12000;do{const v
   await needsHeading.click();
   assert.equal(await needsHeading.locator('.ui-shell-count').count(),0,'collapsed zero stays badge-free');
   assert.ok(!(await page.locator('.cv-transcript').innerText()).includes(secret),'credential not placed in transcript');
+  assert.equal(await page.locator('.cv-transcript').getByText(/credential redacted/i).count(),0,'protected receipt not projected before history');
   assert.ok(!await page.evaluate(value=>JSON.stringify({...localStorage}).includes(value),secret),'credential not persisted');
   assert.ok(!JSON.stringify(await state()).includes(secret),'credential not logged by test transport/control evidence');
 
@@ -139,6 +161,28 @@ async function until(read,predicate,label){const end=Date.now()+12000;do{const v
   assert.equal(await priority.isChecked(),false,'priority stays off after sending');
   await page.locator('.cv-priority').click({position:{x:(await page.locator('.cv-priority').boundingBox()).width-4,y:6}});
   assert.equal(await priority.isChecked(),true,'label text turns priority back on');
+  let receivePriority;
+  const heldPriority=new Promise(resolve=>{receivePriority=resolve;});
+  await page.route(answerRoute,route=>receivePriority(route),{times:1});
+  await input.fill('Synthetic rewound send');
+  await page.locator('.cv-send').click();
+  const priorityPost=await heldPriority;
+  const lateResponse=await priorityPost.fetch();
+  const lateReceipt=await lateResponse.json();
+  const lateBubble=page.locator(`.cv-transcript [data-message-id="${lateReceipt.id}"]`);
+  await control({events:[
+   {name:'agent.history_updated',data:{type:'agent_history_updated',agent_id:'atlas',entry:{
+    origin:'user',role:'user',from:'user:test-user:Test operator',seq:4,
+    created_at:5,message_id:lateReceipt.id,content:'Synthetic rewound send',
+   }}},
+   {name:'message.processed',data:{type:'message_processed',agent_id:'atlas',id:lateReceipt.id}},
+  ]});
+  await lateBubble.waitFor();
+  await control({events:[{name:'agent.history_reverted',data:{type:'history_reverted',agent_id:'atlas'}}]});
+  await lateBubble.waitFor({state:'detached'});
+  await priorityPost.fulfill({response:lateResponse});
+  await until(()=>input.inputValue(),v=>v==='','late success still clears captured draft');
+  assert.equal(await lateBubble.count(),0,'an old 201 never resurrects rewound history');
   // The real request projection retains the approved short-height scroll boundary.
   await control({callbacks:callbacks.filter(callback=>!callback.id.startsWith('test-refuse-'))});await page.setViewportSize({width:320,height:480});await page.reload();
   await page.locator('[data-production-ui="opt-in"]').waitFor();await select('Atlas');

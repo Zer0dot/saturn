@@ -630,7 +630,7 @@ pub(super) fn handle_history_reverted(ctx: SseSignals, agent_id: String) {
     let SseSignals {
         mut history_stream, ..
     } = ctx;
-    history_stream.write().invalidate(&agent_id);
+    history_stream.write().rewind(&agent_id);
 }
 
 /// Clear every compaction ring. Compaction is one LLM call and only its
