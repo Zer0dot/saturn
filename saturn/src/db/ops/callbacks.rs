@@ -971,6 +971,21 @@ pub struct InboundPendingObligation {
     pub question: Option<String>,
 }
 
+pub(crate) async fn owned_pending_callback_ids_by_prefix(
+    pool: &SqlitePool,
+    owner: &str,
+    prefix: &str,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM callbacks WHERE to_agent = ?1 AND status = 'pending'
+         AND substr(id, 1, length(?2)) = ?2 LIMIT 2",
+    )
+    .bind(owner)
+    .bind(prefix)
+    .fetch_all(pool)
+    .await
+}
+
 pub async fn list_inbound_pending_obligations(
     pool: &SqlitePool,
     to_agent: &str,

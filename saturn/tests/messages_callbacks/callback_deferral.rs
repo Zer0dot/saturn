@@ -27,6 +27,7 @@ async fn run_tool(pool: &sqlx::SqlitePool, agent_id: &str, name: &str, args: &Va
     let injected_integrations = Vec::new();
     let mcp_namespace_map: HashMap<String, (String, String)> = HashMap::new();
 
+    let agent = db::get_agent(pool, agent_id).await.unwrap().unwrap();
     let ctx = ToolContext {
         pool,
         agent_id,
@@ -50,7 +51,7 @@ async fn run_tool(pool: &sqlx::SqlitePool, agent_id: &str, name: &str, args: &Va
         mcp: &mcp,
         demos: saturn::api::demos::DemoRegistry::default(),
         mcp_namespace_map: &mcp_namespace_map,
-        ephemeral_parent_id: None,
+        ephemeral_parent_id: agent.ephemeral_parent_id.as_deref(),
         is_skill_scout: false,
         interrupt_map: &interrupt_map,
         sync_parked: &sync_parked,
@@ -413,4 +414,136 @@ async fn failed_reminder_retraction_rolls_back_deadline_update() {
         .unwrap();
     assert!(inbound[0].reminder_deferred_until.is_none());
     assert!(db::get_message(&pool, &queued.id).await.unwrap().is_some());
+}
+
+async fn seed_callback(
+    pool: &db::SqlitePool,
+    prefix: &str,
+    asker: &str,
+    owner: &str,
+    status: &str,
+) -> String {
+    let id = format!("{prefix}-0000-4000-8000-000000000000");
+    sqlx::query("INSERT INTO callbacks (id,sender_kind,sender_id,to_agent,status,created_at) VALUES (?, 'agent', ?, ?, ?, 0)")
+        .bind(&id).bind(asker).bind(owner).bind(status).execute(pool).await.unwrap();
+    id
+}
+
+#[tokio::test]
+async fn only_owned_pending_callbacks_compete_for_short_answers_and_deferrals() {
+    let pool = test_pool().await;
+    let asker = create_test_agent(&pool, "asker", None).await.id;
+    let owner = create_test_agent(&pool, "owner", None).await.id;
+    let mine = seed_callback(&pool, "abcd1111", &asker, &owner, "pending").await;
+    let other = seed_callback(&pool, "abcd2222", &asker, &owner, "pending").await;
+    let foreign = seed_callback(&pool, "abcd3333", &owner, &asker, "pending").await;
+    let terminal = seed_callback(&pool, "abcd4444", &asker, &owner, "fulfilled").await;
+    for (reference, expected) in [
+        ("abcd", "Ambiguous"),
+        ("abcd3", "No pending"),
+        ("abcd4", "No pending"),
+        ("ffff", "No pending"),
+        ("abc", "Invalid"),
+        ("abc%", "Invalid"),
+        ("abcd-1111", "Invalid"),
+    ] {
+        for tool in ["send_message", "defer_callback_reminders"] {
+            let args = json!({"callback_id":reference, "payload":"wrong", "defer_for_secs":60});
+            assert!(
+                matches!(run_tool(&pool, &owner, tool, &args).await, ToolResult::Error(msg) if msg.contains(expected)),
+                "{tool}: {reference}"
+            );
+        }
+    }
+    for (reference, diagnostic) in [
+        (&foreign[..], "not responsible"),
+        (&terminal[..], "already Fulfilled"),
+        ("abcd1111-0000-4000-8000-000000000001", "Callback not found"),
+    ] {
+        let args = json!({"callback_id":reference,"payload":"wrong"});
+        assert!(
+            matches!(run_tool(&pool, &owner, "send_message", &args).await, ToolResult::Error(msg) if msg.contains(diagnostic))
+        );
+    }
+    let statuses: Vec<(String, Option<i64>)> =
+        sqlx::query_as("SELECT status, reminder_deferred_until FROM callbacks ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        statuses,
+        [
+            ("pending".into(), None),
+            ("pending".into(), None),
+            ("pending".into(), None),
+            ("fulfilled".into(), None)
+        ]
+    );
+    let deferred = success(
+        run_tool(
+            &pool,
+            &owner,
+            "defer_callback_reminders",
+            &json!({"callback_id":"ABCD1111-0","defer_for_secs":60}),
+        )
+        .await,
+    );
+    assert_eq!(deferred["callback_id"], mine);
+    assert!(deferred["reminder_deferred_until"].is_i64());
+    let sent = success(
+        run_tool(
+            &pool,
+            &owner,
+            "send_message",
+            &json!({"callback_id":"abcd2","payload":"received"}),
+        )
+        .await,
+    );
+    assert_eq!(sent["callback_id"], other);
+    let sent = success(
+        run_tool(
+            &pool,
+            &owner,
+            "send_message",
+            &json!({"callback_id":"AbCd","payload":"finished"}),
+        )
+        .await,
+    );
+    assert_eq!(sent["callback_id"], mine);
+    let inbox = db::get_agent_inbox(&pool, &asker, false).await.unwrap();
+    assert_eq!(inbox.len(), 2);
+    assert!(inbox
+        .iter()
+        .any(|msg| msg.payload == "finished" && msg.callback_id.as_ref() == Some(&mine)));
+}
+
+#[tokio::test]
+async fn fork_cannot_answer_its_bound_ask_by_prefix() {
+    let pool = test_pool().await;
+    let parent = create_test_agent(&pool, "parent", None).await.id;
+    let fork = db::create_ephemeral_agent(
+        &pool, "fork", None, None, None, None, None, None, &parent, None,
+    )
+    .await
+    .unwrap()
+    .id;
+    let bound = seed_callback(&pool, "abcd1111", &parent, &fork, "pending").await;
+    db::set_agent_spawn_callback_id(&pool, &fork, &bound)
+        .await
+        .unwrap();
+    assert!(
+        matches!(run_tool(&pool, &fork, "send_message", &json!({"callback_id":"abcd","payload":"early"})).await, ToolResult::Error(msg) if msg.contains("forked to answer"))
+    );
+    assert_eq!(
+        db::get_callback(&pool, &bound)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        db::CallbackStatus::Pending
+    );
+    assert!(db::get_agent_inbox(&pool, &parent, false)
+        .await
+        .unwrap()
+        .is_empty());
 }

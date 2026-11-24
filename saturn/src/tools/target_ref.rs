@@ -24,6 +24,42 @@ fn id_prefix(reference: &str) -> Option<String> {
         .then_some(lower)
 }
 
+pub(super) const CALLBACK_ID_HELP: &str = "Full callback ID or a unique prefix of your pending inbound callbacks (at least 4 hex digits; keep UUID hyphens).";
+
+fn short_callback_prefix(reference: &str) -> bool {
+    (MIN_ID_PREFIX_LEN..36).contains(&reference.len())
+        && reference.bytes().enumerate().all(|(i, byte)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
+}
+
+pub(super) async fn resolve_callback_id(
+    pool: &SqlitePool,
+    owner: &str,
+    reference: &str,
+) -> Result<String, String> {
+    // Full IDs retain the exact lookup's ownership and terminal diagnostics.
+    if reference.len() == 36 {
+        return Ok(reference.to_owned());
+    }
+    if !short_callback_prefix(reference) {
+        return Err(format!("Invalid callback ID. {CALLBACK_ID_HELP}"));
+    }
+    let mut ids =
+        db::owned_pending_callback_ids_by_prefix(pool, owner, &reference.to_ascii_lowercase())
+            .await
+            .map_err(|err| format!("DB error: {err}"))?;
+    match ids.len() {
+        0 => Err("No pending inbound callback matches that prefix".into()),
+        1 => Ok(ids.remove(0)),
+        _ => Err("Ambiguous callback prefix; use more characters or the full ID".into()),
+    }
+}
+
 /// Caller-facing hint for an unresolved reference.
 pub(super) fn not_found_hint(reference: &str) -> &'static str {
     if reference.trim().len() < MIN_ID_PREFIX_LEN {
@@ -119,6 +155,19 @@ pub(super) async fn resolve_user(
 mod tests {
     use super::*;
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    proptest::proptest! {
+        #[test]
+        fn callback_prefix_is_a_literal_slice_of_a_uuid(bytes in proptest::array::uniform16(proptest::prelude::any::<u8>()), end in 0..=36usize) {
+            let full = uuid::Uuid::from_bytes(bytes).to_string();
+            let prefix = &full[..end];
+            proptest::prop_assert_eq!(short_callback_prefix(prefix), (4..36).contains(&end));
+            if end > 0 {
+                let invalid = format!("{}%", &full[..end-1]);
+                proptest::prop_assert!(!short_callback_prefix(&invalid));
+            }
+        }
+    }
 
     async fn pool() -> SqlitePool {
         let pool = SqlitePoolOptions::new()

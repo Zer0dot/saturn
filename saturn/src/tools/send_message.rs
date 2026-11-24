@@ -52,7 +52,7 @@ pub fn tool() -> Tool {
                 },
                 "callback_id": {
                     "type": "string",
-                    "description": "When responding to a CallbackRequest, include the callback_id from that request. The recipient is derived automatically."
+                    "description": target_ref::CALLBACK_ID_HELP
                 },
                 "attachments": {
                     "type": "array",
@@ -135,21 +135,23 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     // Explicit workstream overrides the sender's auto-tag.
     let workstream = explicit_workstream.map(String::from).or(sender_workstream);
 
-    // Answering an ask: the callback record names the asker, so `to_agent` is
-    // ignored. Ephemeral forks never take this path — their turn's output IS
-    // the answer, harvested by the executor.
+    // An answer always goes to the recorded asker, irrespective of `to_agent`.
     if let Some(cb_id) = callback_id {
+        let cb_id = match target_ref::resolve_callback_id(ctx.pool, ctx.agent_id, cb_id).await {
+            Ok(id) => id,
+            Err(err) => return ToolResult::Error(err),
+        };
         let spawn_callback = match db::get_agent(ctx.pool, ctx.agent_id).await {
             Ok(Some(a)) => a.spawn_callback_id,
             Ok(None) => None,
             Err(e) => return ToolResult::Error(format!("DB error: {}", e)),
         };
         if let Some(rejection) =
-            reject_fork_answer(ctx.ephemeral_parent_id, spawn_callback.as_deref(), cb_id)
+            reject_fork_answer(ctx.ephemeral_parent_id, spawn_callback.as_deref(), &cb_id)
         {
             return rejection;
         }
-        return answer_ask(ctx, cb_id, payload, &attachments, workstream.as_deref()).await;
+        return answer_ask(ctx, &cb_id, payload, &attachments, workstream.as_deref()).await;
     }
 
     let (to_id, msg_type, urgency, expected_wait) = {
