@@ -194,7 +194,7 @@ pub fn Conversation(
                     p { class: "cv-empty", "Start a conversation" }
                 }
                 for (index, entry) in display.entries.iter().enumerate() {
-                    div { key: "{entry.id()}", class: if matches!(entry, TranscriptEntry::Human(_) | TranscriptEntry::Assistant { .. }) { "cv-entry cv-message-entry" } else if matches!(entry, TranscriptEntry::Ask(_)) { "cv-entry cv-ask-entry" } else { "cv-entry" }, "data-entry-id": entry.id(),
+                    div { key: "{entry.id()}", class: if matches!(entry, TranscriptEntry::Human(_) | TranscriptEntry::LocalHuman { .. } | TranscriptEntry::Assistant { .. }) { "cv-entry cv-message-entry" } else if matches!(entry, TranscriptEntry::Ask(_)) { "cv-entry cv-ask-entry" } else { "cv-entry" }, "data-entry-id": entry.id(),
                         if index == request_tail {
                             WorkingStatus { working: display.working }
                         }
@@ -204,6 +204,18 @@ pub fn Conversation(
                                     copy_request: Some(MessageCopyRequest { conversation_id: display.id.clone(), message_id: message.id.clone(), text: message.text.clone() }),
                                     copy_feedback: copy_feedback.clone(), on_copy, fork: can_fork,
                                     recorded_date: display.recorded_dates.get(entry.id()).cloned(),
+                                }
+                            },
+                            TranscriptEntry::LocalHuman { message, unconfirmed } => {
+                                let id = message.id.clone();
+                                rsx! {
+                                    HumanMessageView { message: message.clone(), viewer_id: display.viewer_id.clone(), mode: EditMode::RewindRerun, on_intent }
+                                    if *unconfirmed {
+                                        div { class: "cv-failed-send",
+                                            Feedback { state: FeedbackState::Error("Delivery not confirmed. Check the conversation before retrying.".into()) }
+                                            ActionButton { label: "Dismiss", onclick: move |_| on_intent.call(ConversationIntent::DismissFailedSend(id.clone())) }
+                                        }
+                                    }
                                 }
                             },
                             TranscriptEntry::Assistant { id, text, streaming, attachments } => rsx! {

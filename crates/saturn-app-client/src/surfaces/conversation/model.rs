@@ -64,6 +64,10 @@ pub enum ScrollState {
 #[derive(Clone, PartialEq)]
 pub enum TranscriptEntry {
     Human(HumanMessage),
+    LocalHuman {
+        message: HumanMessage,
+        unconfirmed: bool,
+    },
     Assistant {
         id: String,
         text: String,
@@ -83,7 +87,7 @@ pub enum TranscriptEntry {
 impl TranscriptEntry {
     pub fn id(&self) -> &str {
         match self {
-            Self::Human(message) => &message.id,
+            Self::Human(message) | Self::LocalHuman { message, .. } => &message.id,
             Self::Assistant { id, .. } | Self::FailedSend { id, .. } => id,
             Self::Activity(block) => &block.id,
             Self::Ask(ask) => &ask.id,

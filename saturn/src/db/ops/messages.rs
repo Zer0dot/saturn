@@ -1,5 +1,5 @@
 use crate::db::models::*;
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 use std::str::FromStr;
 use tracing::warn;
 
@@ -71,7 +71,36 @@ pub async fn create_message<'e, E>(
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
-    let id = new_id();
+    insert_message(
+        executor,
+        new_id(),
+        sender,
+        to_agent,
+        msg_type,
+        urgency,
+        workstream,
+        payload,
+        callback_id,
+        attachments,
+    )
+    .await
+}
+
+pub(super) async fn insert_message<'e, E>(
+    executor: E,
+    id: String,
+    sender: &MessageSender,
+    to_agent: &str,
+    msg_type: MessageType,
+    urgency: Urgency,
+    workstream: Option<&str>,
+    payload: &str,
+    callback_id: Option<&str>,
+    attachments: Option<&[String]>,
+) -> Result<Message, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
     let ts = now();
     let attachments_json = attachments.map(|a| serde_json::to_string(a).unwrap());
 
@@ -106,6 +135,83 @@ where
         created_at: ts,
         attachments: attachments.map(|a| a.to_vec()),
     })
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ReservedMessageError {
+    #[error("Reservation is not eligible")]
+    Invalid,
+    #[error("Reserved message ID already exists")]
+    Collision,
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+}
+
+pub(crate) async fn is_active_message_recipient<'e, E>(
+    executor: E,
+    recipient: &str,
+) -> Result<bool, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM agents WHERE id = ? AND status != 'terminated')",
+    )
+    .bind(recipient)
+    .fetch_one(executor)
+    .await
+}
+
+// The caller holds BEGIN IMMEDIATE through the subsequent INSERT.
+pub(super) async fn check_reserved_insert(
+    conn: &mut SqliteConnection,
+    recipient: &str,
+    message_id: &str,
+) -> Result<(), ReservedMessageError> {
+    if !is_active_message_recipient(&mut *conn, recipient).await? {
+        return Err(ReservedMessageError::Invalid);
+    }
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM messages WHERE id = ?)")
+        .bind(message_id)
+        .fetch_one(conn)
+        .await?;
+    if exists {
+        return Err(ReservedMessageError::Collision);
+    }
+    Ok(())
+}
+
+pub(crate) async fn create_reserved_priority_message(
+    pool: &SqlitePool,
+    message_id: String,
+    sender: &MessageSender,
+    recipient: &str,
+    payload: &str,
+    attachments: Option<&[String]>,
+    interrupt_map: &crate::InterruptMap,
+) -> Result<Message, ReservedMessageError> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    check_reserved_insert(&mut tx, recipient, &message_id).await?;
+    crate::interrupt::signal(
+        interrupt_map,
+        recipient,
+        crate::interrupt::InterruptCause::PriorityMessage,
+    );
+    let message = insert_message(
+        &mut *tx,
+        message_id,
+        sender,
+        recipient,
+        MessageType::Standard,
+        Urgency::Priority,
+        None,
+        payload,
+        None,
+        attachments,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(message)
 }
 
 /// Like `create_message`, but inserts only while the recipient exists and is

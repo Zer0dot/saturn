@@ -1128,6 +1128,26 @@ history are not changed. Ambiguous copied identities are rejected before stoppin
 
 ---
 
+### POST /agents/{id}/priority/reservations
+
+Reserve a server-generated UUIDv4 for a client echo before sending a priority message.
+Send `{}` for a standard priority message or `{ "callback_id": "string" }` for a pending
+ordinary `ask_user` question from this agent that the caller may answer. The agent must
+be live and the callback must have no special purpose. Credential requests, declines,
+and grants are not eligible.
+
+**Response:** `201 { "message_id": "string" }`. No message is created, no event is emitted,
+and no agent is interrupted by this request.
+
+Each reservation binds the current user, canvas, agent, and exact callback (or its absence).
+Reservations expire after 30 seconds or a runtime restart. Up to 16 pending per user and
+256 per canvas are kept in memory.
+
+**Status:** 201, 400 (`reservation_invalid`), 409 (`reservation_collision`),
+429 (`reservation_capacity`), 500. The normal session and canvas access checks apply.
+
+---
+
 ### POST /agents/{id}/priority
 
 **Request:**
@@ -1135,16 +1155,23 @@ history are not changed. Ambiguous copied identities are rejected before stoppin
 {
   "payload": "string",
   "attachments": ["string"],    // optional, file paths from POST /files
-  "callback_id": "string"       // optional, fulfills an ask_user callback
+  "callback_id": "string",      // optional, fulfills an ask_user callback
+  "reservation_id": "string"    // optional, message_id from /priority/reservations
 }
 ```
 
 - `attachments` (optional): same semantics as POST inbox (see above).
 - `callback_id` (optional): same semantics as POST inbox — fulfills an `ask_user` callback, creating a `callback_response` message instead of an urgent standard one.
 
+- `reservation_id` (optional): sends using the reserved ID as the persisted message `id` and
+  `message.sent` ID. Only this endpoint accepts it. A matching reservation is consumed once,
+  even if delivery fails; it is not an idempotency key or a delivery receipt. Current access,
+  agent, and callback eligibility are rechecked. Invalid or colliding IDs are rejected before
+  interrupting the agent or changing the callback; there is no unreserved fallback.
+
 **Response:** `Message` (201)
 
-**Status:** 201, 400 (`invalid_attachment`, `invalid_callback`, `wrong_agent`), 403 (`wrong_user`), 404 (`not_found`, `callback_not_found`), 409 (`agent_terminated`, `callback_already_resolved`), 500
+**Status:** 201, 400 (`invalid_attachment`, `invalid_callback`, `wrong_agent`, `reservation_invalid`), 403 (`wrong_user`), 404 (`not_found`, `callback_not_found`), 409 (`agent_terminated`, `callback_already_resolved`, `reservation_collision`), 500
 
 **Behavior:** Without `callback_id`: creates a `standard` message with `urgency: "priority"` and signals the agent's interrupt channel — identical to POST inbox except for the urgency. With `callback_id`: validates and fulfills the callback, creates a `callback_response` message, and signals the asker's interrupt channel — answers get urgent treatment on both the inbox and priority endpoints. If the callback has a `target_user_id`, only that user can fulfill it (others get 403 `wrong_user`). In both cases, emits `message.sent` with the authenticated user's `MessageSender`.
 

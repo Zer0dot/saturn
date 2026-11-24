@@ -40,6 +40,8 @@ fn is_duplicate_file(
 /// One agent's chat-composer draft.
 #[derive(Clone, PartialEq)]
 pub struct ChatDraft {
+    #[cfg(feature = "ui-production")]
+    pub revision: u64,
     pub text: String,
     pub files: Vec<PendingFile>,
     pub next_file_id: usize,
@@ -51,6 +53,8 @@ pub struct ChatDraft {
 impl Default for ChatDraft {
     fn default() -> Self {
         Self {
+            #[cfg(feature = "ui-production")]
+            revision: 0,
             text: String::new(),
             files: Vec::new(),
             next_file_id: 0,
@@ -73,6 +77,8 @@ pub enum FileAdd {
 /// caller's job — methods return removed files so state stays web_sys-free.
 #[derive(Clone, PartialEq, Default)]
 pub struct DraftsState {
+    #[cfg(feature = "ui-production")]
+    next_chat_revision: u64,
     pub chat: HashMap<String, ChatDraft>,
     pub ask: HashMap<String, String>,
 }
@@ -100,7 +106,20 @@ impl DraftsState {
     }
 
     pub fn chat_mut(&mut self, id: &str) -> &mut ChatDraft {
-        self.chat.entry(id.to_string()).or_default()
+        let draft = self.chat.entry(id.to_string()).or_default();
+        #[cfg(feature = "ui-production")]
+        {
+            self.next_chat_revision = self.next_chat_revision.wrapping_add(1);
+            draft.revision = self.next_chat_revision;
+        }
+        draft
+    }
+
+    #[cfg(feature = "ui-production")]
+    fn bump_existing_chat(&mut self, id: &str) {
+        if self.chat.contains_key(id) {
+            self.chat_mut(id);
+        }
     }
 
     pub fn ask_text(&self, id: &str) -> &str {
@@ -176,6 +195,8 @@ impl DraftsState {
         };
         file.status = status;
         file.uploaded_path = path;
+        #[cfg(feature = "ui-production")]
+        self.bump_existing_chat(id);
         true
     }
 
@@ -183,6 +204,8 @@ impl DraftsState {
         let draft = self.chat.get_mut(id)?;
         let idx = draft.files.iter().position(|f| f.local_id == local_id)?;
         let file = draft.files.remove(idx);
+        #[cfg(feature = "ui-production")]
+        self.bump_existing_chat(id);
         self.prune_if_default(id);
         Some(file)
     }
@@ -199,6 +222,8 @@ impl DraftsState {
             }
             None => Vec::new(),
         };
+        #[cfg(feature = "ui-production")]
+        self.bump_existing_chat(id);
         self.prune_if_default(id);
         files
     }
@@ -257,7 +282,12 @@ impl DraftsState {
             })
             .collect();
         let ask = ask.into_iter().filter(|(_, t)| !t.is_empty()).collect();
-        Self { chat, ask }
+        Self {
+            #[cfg(feature = "ui-production")]
+            next_chat_revision: 0,
+            chat,
+            ask,
+        }
     }
 }
 

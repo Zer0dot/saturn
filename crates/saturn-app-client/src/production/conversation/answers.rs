@@ -7,7 +7,10 @@ use saturn_app_client::surfaces::conversation::{
 };
 use saturn_app_client::ui::{ActionButton, DialogFrame};
 
-use super::{actions::Actions, projection};
+use super::{
+    actions::{Actions, Delivery, ReservedSend},
+    projection,
+};
 use crate::components::shell::question_answer::{
     build_batched_answer_payload, is_withheld, withheld_options, DECLINE_ANSWER,
 };
@@ -198,42 +201,66 @@ impl Answers {
             self.state.write().declining.insert(id.clone());
         }
         let ordinary = !decline && question.purpose.is_none();
+        let mut actions = self.actions;
+        let serial = if ordinary {
+            let serial = actions.flow.write().serial();
+            let text = answers.join("\n\n");
+            actions.begin_echo(
+                serial,
+                &session,
+                &question.agent_id,
+                Some(&id),
+                text,
+                Vec::new(),
+            );
+            Some(serial)
+        } else {
+            None
+        };
         spawn(async move {
-            let rewind = self.actions.rewind_revision(&question.agent_id);
-            let Some(response) = super::dispatch::if_current(
-                || self.dispatch_current(&session, &question),
-                || async {
-                    if decline && secure {
-                        api::decline_credential(&question.agent_id, &id)
-                            .await
-                            .map(|()| None)
-                    } else if ordinary {
-                        api::send_priority_with_receipt(
-                            &question.agent_id,
-                            &payload,
-                            &[],
-                            Some(&id),
-                        )
-                        .await
-                    } else {
-                        api::send_priority_message(&question.agent_id, &payload, &[], Some(&id))
-                            .await
-                            .map(|()| None)
+            let delivery = if let Some(serial) = serial {
+                self.actions
+                    .reserved_delivery(
+                        serial,
+                        ReservedSend {
+                            agent: &question.agent_id,
+                            payload: &payload,
+                            attachments: &[],
+                            callback: Some(&id),
+                        },
+                        &session,
+                        || self.dispatch_current(&session, &question),
+                    )
+                    .await
+            } else {
+                let response = super::dispatch::if_current(
+                    || self.dispatch_current(&session, &question),
+                    || async {
+                        if decline && secure {
+                            api::decline_credential(&question.agent_id, &id).await
+                        } else {
+                            api::send_priority_message(&question.agent_id, &payload, &[], Some(&id))
+                                .await
+                        }
+                    },
+                )
+                .await;
+                let Some(response) = response else {
+                    if self.actions.session_current(&session) {
+                        if let Ok(mut pending) = self.pending.try_write() {
+                            pending.release_submit(&id);
+                        }
+                        if let Ok(mut state) = self.state.try_write() {
+                            state.declining.remove(&id);
+                        }
                     }
-                },
-            )
-            .await
-            else {
-                if !self.actions.session_current(&session) {
                     return;
+                };
+                if response.is_ok() {
+                    Delivery::Accepted
+                } else {
+                    Delivery::Unconfirmed
                 }
-                if let Ok(mut pending) = self.pending.try_write() {
-                    pending.release_submit(&id);
-                }
-                if let Ok(mut state) = self.state.try_write() {
-                    state.declining.remove(&id);
-                }
-                return;
             };
             if !self.actions.session_current(&session)
                 || !self.actions.live()
@@ -242,17 +269,8 @@ impl Answers {
             {
                 return;
             }
-            match response {
-                Ok(receipt) => {
-                    if ordinary {
-                        self.actions.accept(
-                            &session,
-                            &question.agent_id,
-                            Some(&id),
-                            rewind,
-                            receipt,
-                        );
-                    }
+            match delivery {
+                Delivery::Accepted => {
                     self.pending.write().remove_pending(&id);
                     self.state.write().drafts.remove(&id);
                     self.state.write().errors.remove(&id);
@@ -261,7 +279,7 @@ impl Answers {
                         self.state.write().secure = None;
                     }
                 }
-                Err(_) => {
+                Delivery::Rejected | Delivery::Unconfirmed | Delivery::UnconfirmedAfterRewind => {
                     self.pending.write().release_submit(&id);
                     self.state.write().declining.remove(&id);
                     // Reconcile first-answer-wins from the canonical pending route. Its
@@ -304,6 +322,7 @@ impl Answers {
                     {
                         self.state.write().errors.insert(id, if decline { "Refusal was not confirmed. Check whether another person resolved the request before retrying.".into() }
                             else if secure { "Protected submission was not confirmed. Re-enter the value to retry.".into() }
+                            else if delivery == Delivery::Rejected { "Answer could not be submitted. Check whether another person answered before retrying.".into() }
                             else { "Answer was not confirmed. Check whether another person answered before retrying.".into() });
                     }
                 }

@@ -5,6 +5,7 @@ use dioxus::prelude::*;
 use saturn_app_client::surfaces::conversation::*;
 
 use super::actions::Actions;
+use super::echo::{Echo, Evidence};
 use super::flow::{ReadIdentity, Session};
 
 use super::queue::QueueLedger;
@@ -609,6 +610,41 @@ pub(super) fn use_history(actions: Actions) -> History {
             accepted.write().retire(&view.id, revision, retired);
         }
     });
+    let mut echoes = actions.echoes;
+    use_effect(move || {
+        let view = receipt_view.read();
+        let stream = stream.read();
+        let revision = stream.rewind_revision(&view.id);
+        let stale = echoes
+            .read()
+            .stale(|agent, rewind| stream.rewind_revision(agent) != rewind);
+        let Some(session) = &view.session else { return };
+        if !actions.session_current(session) {
+            return;
+        }
+        let updated: Vec<_> = echoes
+            .read()
+            .for_agent(&view.id)
+            .filter(|(_, echo)| &echo.session == session)
+            .filter_map(|(serial, echo)| {
+                let next = echo_evidence(&view, echo, revision)?;
+                echo.needs_observation(&next).then_some((serial, next))
+            })
+            .collect();
+        if !updated.is_empty() || !stale.is_empty() {
+            let mut echoes = echoes.write();
+            for serial in stale {
+                echoes.remove(serial);
+            }
+            for (serial, evidence) in updated {
+                if let Some(revision) = echoes.observe(serial, evidence) {
+                    if !actions.flow.peek().busy(&view.id) {
+                        actions.clear_owned_draft(&view.id, revision);
+                    }
+                }
+            }
+        }
+    });
     let handoff_history = history.clone();
     use_effect(move || {
         let view = handoff_history.view.read();
@@ -811,6 +847,22 @@ fn display(
             history.actions.accepted.read().rows(&view.id, revision),
             &mut entries,
         );
+        if let Some(session) = &view.session {
+            for (_, echo) in history.actions.echoes.read().for_agent(&view.id) {
+                if &echo.session != session
+                    || echo.rewind != revision
+                    || echo
+                        .reserved()
+                        .is_some_and(|id| entries.iter().any(|entry| entry.id() == id))
+                {
+                    continue;
+                }
+                let evidence = echo_evidence(&view, echo, revision);
+                if let Some(entry) = echo.entry(evidence.as_ref()) {
+                    entries.push(entry);
+                }
+            }
+        }
     }
     ConversationDisplay {
         older_cursor: view.older_cursor(),
@@ -840,6 +892,35 @@ fn display(
             }
         },
     }
+}
+
+fn echo_evidence(view: &View, echo: &Echo, revision: u64) -> Option<Evidence> {
+    // A rewind suppresses the speculative row immediately, but is not delivery
+    // evidence; an unrelated rewind must not clear a draft after a failed send.
+    if echo.rewind != revision {
+        return None;
+    }
+    let id = echo.reserved()?;
+    if view
+        .queue_ledgers
+        .get(&view.id)
+        .is_some_and(|ledger| !ledger.accepts(id))
+    {
+        return Some(Evidence::Removed);
+    }
+    if view
+        .snapshot
+        .entries
+        .iter()
+        .any(|row| echo.history_matches(row))
+    {
+        return Some(Evidence::History);
+    }
+    view.inbox
+        .iter()
+        .find(|row| echo.inbox_matches(row))
+        .cloned()
+        .map(Evidence::Inbox)
 }
 
 fn project_accepted(

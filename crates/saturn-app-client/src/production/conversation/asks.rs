@@ -1232,6 +1232,8 @@ mod skill_entry_tests {
         let actions = Actions {
             flow: use_signal(Default::default),
             accepted: use_signal(Default::default),
+            echoes: use_signal(Default::default),
+            inbox: use_signal(Default::default),
             history: use_signal(Default::default),
             drafts: use_signal(Default::default),
             ui: use_signal(Default::default),

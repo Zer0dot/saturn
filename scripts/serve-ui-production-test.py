@@ -12,6 +12,7 @@ import queue
 import re
 import threading
 import time
+import uuid
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -416,6 +417,17 @@ class Handler(SimpleHTTPRequestHandler):
             if method in ("POST", "PUT", "DELETE") and route in data["settings"]:
                 if method in ("POST", "PUT"): data["settings"][route].update(body)
                 return self.json({})
+            reservation = re.fullmatch(r"/agents/([^/]+)/priority/reservations", route)
+            if method == "POST" and reservation and reservation[1] in data["agents"]:
+                callback_id = body.get("callback_id")
+                if "callback_id" in body and not isinstance(callback_id, str):
+                    return self.json({"code": "reservation_invalid"}, 422)
+                callback = next((c for c in data["callbacks"] if c["id"] == callback_id), None)
+                if callback_id and (callback is None or callback.get("purpose") is not None):
+                    return self.json({"code": "reservation_invalid"}, 409)
+                message_id = str(uuid.uuid4())
+                data.setdefault("reservations", {})[message_id] = (data["user"]["id"], reservation[1], callback_id)
+                return self.json({"message_id": message_id}, 201)
             match = re.fullmatch(r"/agents/([^/]+)/(inbox|priority)", route)
             decline = re.fullmatch(r"/agents/([^/]+)/callbacks/([^/]+)/decline-credential", route)
             if method == "POST" and (match or decline) and (match or decline)[1] in data["agents"]:
@@ -423,6 +435,12 @@ class Handler(SimpleHTTPRequestHandler):
                 if decline and body:
                     return self.json({"error": "refusal must not send a body"}, 400)
                 callback_id = decline[2] if decline else body.get("callback_id")
+                reserved = body.get("reservation_id")
+                if reserved is not None:
+                    leases = data.get("reservations", {})
+                    if decline or match[2] != "priority" or leases.get(reserved) != (data["user"]["id"], agent_id, callback_id):
+                        return self.json({"code": "reservation_invalid"}, 409)
+                    del leases[reserved]
                 callback = next((c for c in data["callbacks"] if c["id"] == callback_id), None)
                 if callback_id and callback is None:
                     return self.json({"error": "callback_already_fulfilled"}, 409)
@@ -434,7 +452,7 @@ class Handler(SimpleHTTPRequestHandler):
                 else:
                     payload = "Question: protected request\n\nAnswer: [credential redacted]" if protected else body["payload"]
                 urgency = "normal" if callback_id or match[2] == "inbox" else "priority"
-                row = {"id": "message-" + str(len(data["requests"])), "sender": {"kind": "user", "id": data["user"]["id"]},
+                row = {"id": reserved or "message-" + str(len(data["requests"])), "sender": {"kind": "user", "id": data["user"]["id"]},
                        "to_agent": agent_id, "urgency": urgency,
                        "msg_type": "callback_response" if callback_id else "standard", "payload": payload, "processed": False,
                        "created_at": 3, "attachments": body.get("attachments", []), "callback_id": callback_id}

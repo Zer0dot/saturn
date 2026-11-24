@@ -7,11 +7,26 @@ use saturn_app_client::surfaces::conversation::*;
 use super::flow::{Flow, Session, Ticket};
 use crate::helpers::files::upload_url;
 use crate::models::{
-    AgentNode, AgentStatus, CurrentUserState, DraftsState, FileAdd, GraphState, ModelsState,
-    ProviderKeysState, UiState, UploadStatus,
+    AgentNode, AgentStatus, CurrentUserState, DraftsState, FileAdd, GraphState, InboxStreamState,
+    ModelsState, ProviderKeysState, UiState, UploadStatus,
 };
 use crate::net::api;
 use crate::production::contract::{CreateCommitted, CreateOptions, CreateTarget};
+
+#[derive(PartialEq, Eq)]
+pub(super) enum Delivery {
+    Accepted,
+    Rejected,
+    Unconfirmed,
+    UnconfirmedAfterRewind,
+}
+
+pub(super) struct ReservedSend<'a> {
+    pub agent: &'a str,
+    pub payload: &'a str,
+    pub attachments: &'a [String],
+    pub callback: Option<&'a str>,
+}
 
 #[derive(Clone)]
 pub(super) struct UploadJob {
@@ -24,7 +39,9 @@ pub(super) type UploadFiles = HashMap<(String, usize), UploadJob>;
 pub(super) struct Actions {
     pub flow: Signal<Flow>,
     pub accepted: Signal<super::accepted::Accepted>,
+    pub echoes: Signal<super::echo::Echoes>,
     pub history: Signal<crate::models::HistoryStreamState>,
+    pub inbox: Signal<InboxStreamState>,
     pub drafts: Signal<DraftsState>,
     pub ui: Signal<UiState>,
     pub graph: Signal<GraphState>,
@@ -68,6 +85,152 @@ impl Actions {
                     .write()
                     .record(user, agent, callback, rewind, receipt);
             }
+        }
+    }
+
+    pub fn begin_echo(
+        mut self,
+        serial: u64,
+        session: &Session,
+        agent: &str,
+        callback: Option<&str>,
+        text: String,
+        attachments: Vec<AttachmentDisplay>,
+    ) {
+        let rewind = self.rewind_revision(agent);
+        self.echoes.write().begin(
+            serial,
+            session.clone(),
+            agent,
+            rewind,
+            callback,
+            text,
+            attachments,
+        );
+    }
+
+    pub async fn reserved_delivery(
+        mut self,
+        serial: u64,
+        send: ReservedSend<'_>,
+        session: &Session,
+        current: impl Fn() -> bool,
+    ) -> Delivery {
+        let ReservedSend {
+            agent,
+            payload,
+            attachments,
+            callback,
+        } = send;
+        let Some(rewind) = self.echoes.peek().get(serial).map(|echo| echo.rewind) else {
+            return Delivery::Rejected;
+        };
+        let eligible = || current() && self.rewind_revision(agent) == rewind;
+        let reserved =
+            super::dispatch::if_current(eligible, || api::reserve_priority(agent, callback)).await;
+        let Some(Ok(reserved)) = reserved else {
+            if self.session_current(session) {
+                self.echoes.write().finish(serial, false, false);
+            }
+            return Delivery::Rejected;
+        };
+        if !eligible() || !self.echoes.write().bind(serial, reserved.clone()) {
+            if self.session_current(session) {
+                self.echoes.write().finish(serial, false, false);
+            }
+            return Delivery::Rejected;
+        }
+        let result =
+            api::send_reserved_priority(agent, payload, attachments, callback, &reserved).await;
+        if !self.session_current(session) {
+            return Delivery::Rejected;
+        }
+        // A definitive server rejection (notably a UUID collision) wins
+        // over a same-ID row that may actually belong to another delivery.
+        if matches!(result, api::ReservedResult::Rejected) {
+            self.echoes.write().remove(serial);
+            return Delivery::Rejected;
+        }
+        let receipt = match result {
+            api::ReservedResult::Accepted(ref receipt) => {
+                self.echoes.peek().get(serial).is_some_and(|echo| {
+                    receipt.to_agent == agent
+                        && receipt.message.callback_id.as_deref() == callback
+                        && echo.inbox_matches(&receipt.message)
+                })
+            }
+            _ => false,
+        };
+        // SSE may have arrived before the selected conversation's effects run
+        // (or while another conversation is selected). Sample its owned buffers
+        // synchronously before deciding that a lost response is unconfirmed.
+        let rewound = self.rewind_revision(agent) != rewind;
+        if !rewound {
+            let evidence = {
+                let echoes = self.echoes.peek();
+                let history = self.history.peek();
+                let inbox = self.inbox.peek();
+                echoes.get(serial).and_then(|echo| {
+                    if history
+                        .buffers
+                        .get(agent)
+                        .into_iter()
+                        .flatten()
+                        .chain(
+                            history
+                                .cache
+                                .peek(agent)
+                                .into_iter()
+                                .flat_map(|snapshot| &snapshot.entries),
+                        )
+                        .any(|row| echo.history_matches(row))
+                    {
+                        Some(super::echo::Evidence::History)
+                    } else {
+                        inbox
+                            .new_messages
+                            .get(agent)
+                            .into_iter()
+                            .flatten()
+                            .find(|row| echo.inbox_matches(row))
+                            .cloned()
+                            .map(super::echo::Evidence::Inbox)
+                    }
+                })
+            };
+            if let Some(evidence) = evidence {
+                self.echoes.write().observe(serial, evidence);
+            }
+        }
+        let observed = self
+            .echoes
+            .peek()
+            .get(serial)
+            .is_some_and(|echo| echo.confirmed());
+        let uncertain = !receipt && !observed;
+        if receipt {
+            if let api::ReservedResult::Accepted(message) = result {
+                self.accept(session, agent, callback, rewind, Some(*message));
+            }
+        }
+        let mut echoes = self.echoes.write();
+        let represented = !rewound
+            && echoes
+                .get(serial)
+                .is_some_and(|echo| echo.has_visible_echo());
+        if rewound {
+            echoes.remove(serial);
+        } else {
+            echoes.finish(serial, uncertain, observed && !receipt);
+        }
+        if receipt || observed {
+            Delivery::Accepted
+        } else if uncertain && represented {
+            Delivery::Unconfirmed
+        } else if uncertain {
+            Delivery::UnconfirmedAfterRewind
+        } else {
+            Delivery::Rejected
         }
     }
 
@@ -125,6 +288,7 @@ impl Actions {
 
     fn cancel_dispatch(mut self, ticket: &Ticket) {
         if self.ticket_current(ticket) && self.live() {
+            self.echoes.write().finish(ticket.serial, false, false);
             self.flow.write().finish(
                 ticket,
                 Some(
@@ -253,6 +417,16 @@ impl Actions {
         // deterministic markers; the canonical file paths never become browser URLs here.
         let (payload, paths) = super::markers::resolve_markers(&draft.text, &draft.files);
         let priority = draft.is_priority;
+        if priority && !create {
+            self.begin_echo(
+                ticket.serial,
+                &ticket.session,
+                &ticket.key,
+                None,
+                payload.clone(),
+                echo_attachments(&paths),
+            );
+        }
         spawn(async move {
             if create {
                 let (create_target, options) =
@@ -355,42 +529,88 @@ impl Actions {
                 self.cancel_dispatch(&ticket);
                 return;
             }
-            let rewind = self.rewind_revision(&ticket.key);
-            let Some(result) = super::dispatch::if_current(
-                || self.ticket_current(&ticket) && self.live() && self.send_capable(&ticket.key),
-                || async {
-                    if priority {
-                        api::send_priority_with_receipt(&ticket.key, &payload, &paths, None).await
-                    } else {
-                        api::send_message(&ticket.key, &payload, &paths)
-                            .await
-                            .map(|()| None)
-                    }
-                },
-            )
-            .await
-            else {
-                self.cancel_dispatch(&ticket);
-                return;
+            if priority && create {
+                self.begin_echo(
+                    ticket.serial,
+                    &ticket.session,
+                    &ticket.key,
+                    None,
+                    payload.clone(),
+                    echo_attachments(&paths),
+                );
+            }
+            let current =
+                || self.ticket_current(&ticket) && self.live() && self.send_capable(&ticket.key);
+            let delivery = if priority {
+                self.reserved_delivery(
+                    ticket.serial,
+                    ReservedSend {
+                        agent: &ticket.key,
+                        payload: &payload,
+                        attachments: &paths,
+                        callback: None,
+                    },
+                    &ticket.session,
+                    current,
+                )
+                .await
+            } else {
+                let Some(result) = super::dispatch::if_current(current, || {
+                    api::send_message(&ticket.key, &payload, &paths)
+                })
+                .await
+                else {
+                    self.cancel_dispatch(&ticket);
+                    return;
+                };
+                if result.is_ok() {
+                    Delivery::Accepted
+                } else {
+                    Delivery::Unconfirmed
+                }
             };
             if !self.ticket_current(&ticket) || !self.live() {
                 return;
             }
-            match result {
-                Ok(receipt) => {
-                    self.accept(&ticket.session, &ticket.key, None, rewind, receipt);
-                    let removed = self.drafts.write().clear_chat(&ticket.key);
-                    revoke(&removed);
-                    self.uploads
-                        .write()
-                        .retain(|(owner, _), _| owner != &ticket.key);
+            match delivery {
+                Delivery::Accepted => {
+                    self.clear_owned_draft(&ticket.key, draft.revision);
                     self.flow.write().finish(&ticket, None, false);
                 }
-                Err(_) => {
+                Delivery::Unconfirmed if priority => {
+                    // The in-conversation echo carries the ambiguity; don't leave a stale
+                    // composer error if canonical evidence later resolves it.
+                    self.echoes
+                        .write()
+                        .track_restored_draft(ticket.serial, draft.revision);
+                    self.flow.write().finish(&ticket, None, false);
+                }
+                Delivery::Unconfirmed | Delivery::UnconfirmedAfterRewind => {
                     self.flow.write().finish(&ticket, Some("Send was not confirmed. Agent and draft kept. Check history before retrying; retry only sends to this agent.".into()), false);
+                }
+                Delivery::Rejected => {
+                    self.flow.write().finish(
+                        &ticket,
+                        Some("Message could not be sent. Draft kept; you can retry.".into()),
+                        false,
+                    );
                 }
             }
         });
+    }
+
+    pub(super) fn clear_owned_draft(mut self, agent: &str, revision: u64) {
+        let owned = self
+            .drafts
+            .peek()
+            .chat
+            .get(agent)
+            .is_some_and(|draft| draft.revision == revision);
+        if owned {
+            let removed = self.drafts.write().clear_chat(agent);
+            revoke(&removed);
+            self.uploads.write().retain(|(owner, _), _| owner != agent);
+        }
     }
 
     pub fn upload(mut self, key: String, file: web_sys::File) {
@@ -536,4 +756,11 @@ pub(super) fn draft_attachment(file: &crate::models::PendingFile) -> AttachmentD
                 .map(|path| upload_url(path))
         }),
     }
+}
+
+fn echo_attachments(paths: &[String]) -> Vec<AttachmentDisplay> {
+    paths
+        .iter()
+        .map(|path| super::projection::uploaded_attachment(path, ""))
+        .collect()
 }

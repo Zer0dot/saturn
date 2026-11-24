@@ -6,15 +6,18 @@ use super::{
 use crate::db::{self, CallbackStatus, CredentialPurpose, MessageSender, MessageType, User};
 use crate::events::{self, SystemEvent};
 use crate::util::truncate;
+use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
-use axum::Json;
+use axum::{Extension, Json};
+use reservations::{ReservationRequest, Reservations};
 
 mod credentials;
 mod github_grant;
 mod private_host_grant;
+mod reservations;
 
 #[derive(serde::Deserialize)]
 pub struct InboxQuery {
@@ -40,6 +43,8 @@ pub struct MessagePayload {
     #[serde(default)]
     attachments: Vec<String>,
     callback_id: Option<String>,
+    #[serde(default, deserialize_with = "reservations::deserialize_present_string")]
+    reservation_id: Option<String>,
 }
 
 /// Bad uploads-dir config → 500; bad client paths → 400.
@@ -174,9 +179,11 @@ pub(crate) fn emit_message_sent(
 
 pub fn routes() -> axum::Router<AppState> {
     axum::Router::new()
+        .route("/agents/{id}/priority", post(post_priority))
+        .route("/agents/{id}/priority/reservations", post(reserve_priority))
+        .route_layer(Extension(Reservations::default()))
         .route("/agents/{id}/inbox", get(get_inbox).post(post_inbox))
         .route("/agents/{id}/outbox", get(get_outbox))
-        .route("/agents/{id}/priority", post(post_priority))
         .route(
             "/agents/{id}/callbacks/{callback_id}/decline-credential",
             post(decline_credential),
@@ -229,16 +236,36 @@ async fn post_inbox(
     Path(id): Path<String>,
     Json(body): Json<MessagePayload>,
 ) -> Response {
-    post_message_impl(state, user, id, body, db::Urgency::Normal).await
+    if body.reservation_id.is_some() {
+        return reservations::invalid();
+    }
+    post_message_impl(state, user, id, body, db::Urgency::Normal, None).await
+}
+
+async fn reserve_priority(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Extension(reservations): Extension<Reservations>,
+    Path(id): Path<String>,
+    Json(body): Json<ReservationRequest>,
+) -> Response {
+    reservations.issue(&state, user.id, id, body).await
 }
 
 async fn post_priority(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
+    Extension(reservations): Extension<Reservations>,
     Path(id): Path<String>,
-    Json(body): Json<MessagePayload>,
+    Json(mut body): Json<MessagePayload>,
 ) -> Response {
-    post_message_impl(state, user, id, body, db::Urgency::Priority).await
+    let reservation_id = body.reservation_id.take();
+    if let Some(message_id) = &reservation_id {
+        if !reservations.claim(message_id, &user.id, &id, body.callback_id.as_deref()) {
+            return reservations::invalid();
+        }
+    }
+    post_message_impl(state, user, id, body, db::Urgency::Priority, reservation_id).await
 }
 
 fn callback_already_resolved() -> Response {
@@ -264,7 +291,13 @@ async fn decline_credential(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
     Path((id, callback_id)): Path<(String, String)>,
+    body: Bytes,
 ) -> Response {
+    if serde_json::from_slice::<serde_json::Value>(&body)
+        .is_ok_and(|body| body.get("reservation_id").is_some())
+    {
+        return reservations::invalid();
+    }
     if let Err(resp) = require_live_agent(
         &state.pool,
         &id,
@@ -274,7 +307,7 @@ async fn decline_credential(
     {
         return resp;
     }
-    handle_callback_response(&state, &user, &id, None, &callback_id).await
+    handle_callback_response(&state, &user, &id, None, &callback_id, None).await
 }
 
 /// Shared body for `POST /agents/{id}/inbox` and `/priority`; both create a
@@ -286,15 +319,18 @@ async fn post_message_impl(
     id: String,
     body: MessagePayload,
     urgency: db::Urgency,
+    reservation_id: Option<String>,
 ) -> Response {
-    if let Err(resp) = require_live_agent(
-        &state.pool,
-        &id,
-        "Cannot send messages to a terminated agent",
-    )
-    .await
-    {
-        return resp;
+    if reservation_id.is_none() {
+        if let Err(resp) = require_live_agent(
+            &state.pool,
+            &id,
+            "Cannot send messages to a terminated agent",
+        )
+        .await
+        {
+            return resp;
+        }
     }
 
     if !body.attachments.is_empty() {
@@ -306,7 +342,8 @@ async fn post_message_impl(
     }
 
     if let Some(ref cb_id) = body.callback_id {
-        return handle_callback_response(&state, &user, &id, Some(&body), cb_id).await;
+        return handle_callback_response(&state, &user, &id, Some(&body), cb_id, reservation_id)
+            .await;
     }
 
     let atts = if body.attachments.is_empty() {
@@ -315,28 +352,42 @@ async fn post_message_impl(
         Some(body.attachments.as_slice())
     };
     let sender = MessageSender::User(user.id.clone());
-    // Signal BEFORE creating the message — create-first risks the dispatcher
-    // installing the interrupt channel before the signal fires, aborting it (idle = no-op).
-    if urgency.is_priority() {
-        crate::interrupt::signal(
-            &state.interrupt_map,
+    let delivered = if let Some(message_id) = reservation_id {
+        db::create_reserved_priority_message(
+            &state.pool,
+            message_id,
+            &sender,
             &id,
-            crate::interrupt::InterruptCause::PriorityMessage,
-        );
-    }
-    match db::create_message(
-        &state.pool,
-        &sender,
-        &id,
-        MessageType::Standard,
-        urgency,
-        None,
-        &body.payload,
-        None,
-        atts,
-    )
-    .await
-    {
+            &body.payload,
+            atts,
+            &state.interrupt_map,
+        )
+        .await
+        .map_err(reservations::delivery_error)
+    } else {
+        // A published row could dispatch a turn before we signal it.
+        if urgency.is_priority() {
+            crate::interrupt::signal(
+                &state.interrupt_map,
+                &id,
+                crate::interrupt::InterruptCause::PriorityMessage,
+            );
+        }
+        db::create_message(
+            &state.pool,
+            &sender,
+            &id,
+            MessageType::Standard,
+            urgency,
+            None,
+            &body.payload,
+            None,
+            atts,
+        )
+        .await
+        .map_err(db_error)
+    };
+    match delivered {
         Ok(msg) => {
             tracing::info!(
                 target: "saturn::api",
@@ -349,7 +400,7 @@ async fn post_message_impl(
             emit_message_sent(&state.events, &msg);
             (StatusCode::CREATED, Json(msg)).into_response()
         }
-        Err(e) => db_error(e),
+        Err(response) => response,
     }
 }
 
@@ -360,9 +411,16 @@ async fn handle_callback_response(
     agent_id: &str,
     body: Option<&MessagePayload>,
     callback_id: &str,
+    reservation_id: Option<String>,
 ) -> Response {
-    let callback = match db::get_callback(&state.pool, callback_id).await {
+    let selected = if reservation_id.is_some() {
+        db::get_reservable_callback(&state.pool, callback_id, agent_id, &user.id).await
+    } else {
+        db::get_callback(&state.pool, callback_id).await
+    };
+    let callback = match selected {
         Ok(Some(cb)) => cb,
+        Ok(None) if reservation_id.is_some() => return reservations::invalid(),
         Ok(None) => {
             return error_response(
                 StatusCode::NOT_FOUND,
@@ -448,21 +506,36 @@ async fn handle_callback_response(
     );
     let atts = (!attachments.is_empty()).then_some(attachments);
     if public_purpose.is_none() {
-        let published = db::publish_callback_answer(
-            &state.pool,
-            callback_id,
-            public_answer,
-            Some(db::CallbackInboxDelivery {
-                sender: &sender,
-                recipient: agent_id,
-                payload: &framed_payload,
-                workstream: None,
-                attachments: atts,
-            }),
-            &state.interrupt_map,
-            None,
-        )
-        .await;
+        let delivery = db::CallbackInboxDelivery {
+            sender: &sender,
+            recipient: agent_id,
+            payload: &framed_payload,
+            workstream: None,
+            attachments: atts,
+        };
+        let published = if let Some(message_id) = reservation_id {
+            db::publish_reserved_callback_answer(
+                &state.pool,
+                callback_id,
+                public_answer,
+                delivery,
+                &state.interrupt_map,
+                message_id,
+            )
+            .await
+            .map_err(reservations::delivery_error)
+        } else {
+            db::publish_callback_answer(
+                &state.pool,
+                callback_id,
+                public_answer,
+                Some(delivery),
+                &state.interrupt_map,
+                None,
+            )
+            .await
+            .map_err(db_error)
+        };
         return match published {
             Ok(Some(db::CallbackAnswerPublication::Inbox(message))) => {
                 events::emit(
@@ -497,7 +570,7 @@ async fn handle_callback_response(
                 "not_found",
                 "Agent is no longer active",
             ),
-            Err(error) => db_error(error),
+            Err(response) => response,
         };
     }
     // The guard spans hooks, not a SQLite or interrupt mutex.

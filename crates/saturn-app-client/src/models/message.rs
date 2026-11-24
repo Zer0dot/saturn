@@ -104,6 +104,7 @@ impl InboxMessage {
 #[serde(rename_all = "snake_case")]
 pub enum HistorySourceType {
     Standard,
+    CallbackResponse,
     #[serde(other)]
     Other,
 }

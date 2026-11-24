@@ -8,6 +8,7 @@ mod compacted;
 mod controls;
 mod detail;
 mod dispatch;
+mod echo;
 mod files;
 mod flow;
 mod handoff;
@@ -46,6 +47,7 @@ pub(super) fn use_conversation(
 ) -> ConversationAdapter {
     let mut flow = use_signal(Flow::default);
     let mut accepted = use_signal(accepted::Accepted::default);
+    let mut echoes = use_signal(echo::Echoes::default);
     let mut ui = use_context::<Signal<UiState>>();
     let mut drafts = use_context::<Signal<DraftsState>>();
     let graph = use_context::<Signal<GraphState>>();
@@ -65,6 +67,7 @@ pub(super) fn use_conversation(
         let previous = flow.peek().session.user.clone();
         flow.write().sync_user(identity);
         accepted.set(accepted::Accepted::default());
+        echoes.set(echo::Echoes::default());
         answer_state.set(AnswerState::default());
         preview.set(None);
         clipboard.write().reset();
@@ -84,7 +87,9 @@ pub(super) fn use_conversation(
     let actions = Actions {
         flow,
         accepted,
+        echoes,
         history: use_context(),
+        inbox: use_context(),
         drafts,
         ui,
         graph,
@@ -220,7 +225,11 @@ pub(super) fn use_conversation(
             | ConversationIntent::ForkFrom(_)
             | ConversationIntent::ClearQueue
             | ConversationIntent::RemoveQueued(_)) => on_controls.call(intent),
-            ConversationIntent::DismissFailedSend(_) => {}
+            ConversationIntent::DismissFailedSend(id) => {
+                if let Some(agent) = ui.peek().selected_node.as_deref() {
+                    echoes.write().dismiss(agent, &id);
+                }
+            }
             ConversationIntent::AnswerDraft {
                 request_id,
                 question,
@@ -422,13 +431,20 @@ pub(super) fn use_conversation(
             matches!(node.status, AgentStatus::Terminated) || node.id.starts_with("local-")
         })
     });
+    // While the echo owns the outgoing snapshot, present a cleared composer;
+    // the underlying draft stays locked until acceptance or a real failure.
+    let echoed = chat_busy && draft.is_priority && operation == Operation::Sending;
     let display = ComposerDisplay {
         height_owner: format!("{}:{key}", flow.peek().session.revision),
         manual_height: draft.manual_height,
         id: "production-composer".into(),
-        text: draft.text,
-        attachments: draft.files.iter().map(actions::draft_attachment).collect(),
-        phase: if chat_busy && draft.is_priority && operation == Operation::Sending {
+        text: if echoed { String::new() } else { draft.text },
+        attachments: if echoed {
+            Vec::new()
+        } else {
+            draft.files.iter().map(actions::draft_attachment).collect()
+        },
+        phase: if echoed {
             ComposerPhase::Delivering
         } else if busy {
             ComposerPhase::Submitting

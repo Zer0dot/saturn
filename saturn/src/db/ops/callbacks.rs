@@ -1,9 +1,10 @@
 use crate::db::models::*;
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 use std::str::FromStr;
 use tracing::warn;
 
 use super::agents::{row_to_agent, AGENT_COLUMNS_A};
+use super::messages::{self, ReservedMessageError};
 use super::{new_id, now};
 
 /// Classifies callback kind by precedence: purpose set→Credential, system
@@ -698,22 +699,73 @@ pub async fn publish_callback_answer(
     sync_parked: Option<&crate::skills::sync_wait::SyncParked>,
 ) -> Result<Option<CallbackAnswerPublication>, sqlx::Error> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let publication = publish_callback_answer_in_transaction(
+        &mut tx,
+        callback_id,
+        answer,
+        delivery,
+        interrupt_map,
+        sync_parked,
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(publication)
+}
+
+pub(crate) async fn publish_reserved_callback_answer(
+    pool: &SqlitePool,
+    callback_id: &str,
+    answer: &str,
+    delivery: CallbackInboxDelivery<'_>,
+    interrupt_map: &crate::InterruptMap,
+    message_id: String,
+) -> Result<Option<CallbackAnswerPublication>, ReservedMessageError> {
+    let MessageSender::User(user_id) = delivery.sender else {
+        return Err(ReservedMessageError::Invalid);
+    };
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    if get_reservable_callback(&mut *tx, callback_id, delivery.recipient, user_id)
+        .await?
+        .is_none()
+    {
+        return Err(ReservedMessageError::Invalid);
+    }
+    messages::check_reserved_insert(&mut tx, delivery.recipient, &message_id).await?;
+    let publication = publish_callback_answer_in_transaction(
+        &mut tx,
+        callback_id,
+        answer,
+        Some(delivery),
+        interrupt_map,
+        None,
+        Some(message_id),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(publication)
+}
+
+async fn publish_callback_answer_in_transaction(
+    conn: &mut SqliteConnection,
+    callback_id: &str,
+    answer: &str,
+    delivery: Option<CallbackInboxDelivery<'_>>,
+    interrupt_map: &crate::InterruptMap,
+    sync_parked: Option<&crate::skills::sync_wait::SyncParked>,
+    reserved_id: Option<String>,
+) -> Result<Option<CallbackAnswerPublication>, sqlx::Error> {
     let result = sqlx::query("UPDATE callbacks SET status = 'fulfilled', resolved_at = ?, response_payload = ? WHERE id = ? AND status = 'pending'")
-        .bind(now()).bind(answer).bind(callback_id).execute(&mut *tx).await?;
+        .bind(now()).bind(answer).bind(callback_id).execute(&mut *conn).await?;
     if result.rows_affected() == 0 {
-        tx.commit().await?;
         return Ok(None);
     }
     #[cfg(test)]
     test_hooks::pause_publication(callback_id).await;
-    retract_callback_reminder(&mut tx, callback_id).await?;
+    retract_callback_reminder(conn, callback_id).await?;
     let message = if let Some(delivery) = delivery {
-        let active: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM agents WHERE id = ? AND status != 'terminated')",
-        )
-        .bind(delivery.recipient)
-        .fetch_one(&mut *tx)
-        .await?;
+        let active = reserved_id.is_some()
+            || messages::is_active_message_recipient(&mut *conn, delivery.recipient).await?;
         // Select direct transport only after all potentially delayed state reads.
         if sync_parked.is_some_and(|set| crate::skills::sync_wait::is_awaited(set, callback_id)) {
             CallbackAnswerPublication::Direct
@@ -724,8 +776,9 @@ pub async fn publish_callback_answer(
                 crate::interrupt::InterruptCause::PriorityMessage,
             );
             CallbackAnswerPublication::Inbox(
-                super::messages::create_message(
-                    &mut *tx,
+                messages::insert_message(
+                    conn,
+                    reserved_id.unwrap_or_else(new_id),
                     delivery.sender,
                     delivery.recipient,
                     MessageType::CallbackResponse,
@@ -743,7 +796,6 @@ pub async fn publish_callback_answer(
     } else {
         CallbackAnswerPublication::Direct
     };
-    tx.commit().await?;
     Ok(Some(message))
 }
 
@@ -829,6 +881,32 @@ where
     .fetch_optional(pool)
     .await
     .map(|opt| opt.map(row_to_callback))
+}
+
+pub(crate) async fn get_reservable_callback<'e, E>(
+    executor: E,
+    id: &str,
+    agent: &str,
+    user: &str,
+) -> Result<Option<Callback>, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    sqlx::query_as::<_, CallbackRow>(&format!(
+        "SELECT {CALLBACK_COLUMNS} FROM callbacks WHERE id = ?
+         AND status = 'pending' AND purpose IS NULL AND to_agent IS NULL
+         AND sender_kind = 'agent' AND sender_id = ?
+         AND (target_user_id IS NULL OR target_user_id = ?)"
+    ))
+    .bind(id)
+    .bind(agent)
+    .bind(user)
+    .fetch_optional(executor)
+    .await
+    .map(|row| {
+        row.map(row_to_callback)
+            .filter(|cb| cb.kind == CallbackKind::Ask)
+    })
 }
 
 /// Callbacks this agent awaits; blocks termination while pending.

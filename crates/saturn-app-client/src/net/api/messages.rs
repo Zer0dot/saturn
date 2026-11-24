@@ -54,19 +54,95 @@ pub struct AcceptedMessage {
 }
 
 #[cfg(feature = "ui-production")]
-pub async fn send_priority_with_receipt(
-    agent_id: &str,
+#[derive(Deserialize)]
+struct Reservation {
+    pub message_id: String,
+}
+
+#[cfg(feature = "ui-production")]
+pub async fn reserve_priority(agent: &str, callback: Option<&str>) -> Result<String, String> {
+    let body = callback.map_or_else(
+        || serde_json::json!({}),
+        |id| serde_json::json!({"callback_id": id}),
+    );
+    let Reservation { message_id } = api_call(
+        post(&format!("{BASE_URL}/agents/{agent}/priority/reservations")),
+        Some(&body),
+        "reserve_priority",
+        false,
+    )
+    .await?;
+    if !valid_reservation_id(&message_id) {
+        return Err("Invalid message reservation".into());
+    }
+    Ok(message_id)
+}
+
+#[cfg(feature = "ui-production")]
+fn valid_reservation_id(id: &str) -> bool {
+    id.len() == 36
+        && id
+            .as_bytes()
+            .iter()
+            .copied()
+            .enumerate()
+            .all(|(i, byte)| match i {
+                8 | 13 | 18 | 23 => byte == b'-',
+                14 => byte == b'4',
+                19 => matches!(byte, b'8' | b'9' | b'a' | b'b'),
+                _ => byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase(),
+            })
+}
+
+#[cfg(feature = "ui-production")]
+pub enum ReservedResult {
+    Accepted(Box<AcceptedMessage>),
+    Rejected,
+    Unconfirmed,
+}
+
+#[cfg(feature = "ui-production")]
+pub async fn send_reserved_priority(
+    agent: &str,
+    payload: &str,
+    attachments: &[String],
+    callback: Option<&str>,
+    reservation: &str,
+) -> ReservedResult {
+    let mut body = priority_body(payload, attachments, callback);
+    body["reservation_id"] = serde_json::json!(reservation);
+    let Ok(request) = post(&format!("{BASE_URL}/agents/{agent}/priority")).json(&body) else {
+        return ReservedResult::Rejected;
+    };
+    let Ok(response) = request.send().await else {
+        return ReservedResult::Unconfirmed;
+    };
+    match response.status() {
+        201 => response
+            .json()
+            .await
+            .map_or(ReservedResult::Unconfirmed, |receipt| {
+                ReservedResult::Accepted(Box::new(receipt))
+            }),
+        // HTTP timeout and gateway/server failures cannot prove non-delivery.
+        status if (400..500).contains(&status) && status != 408 => ReservedResult::Rejected,
+        _ => ReservedResult::Unconfirmed,
+    }
+}
+
+fn priority_body(
     payload: &str,
     attachments: &[String],
     callback_id: Option<&str>,
-) -> Result<Option<AcceptedMessage>, String> {
-    Ok(
-        post_priority_message(agent_id, payload, attachments, callback_id)
-            .await?
-            .json()
-            .await
-            .ok(),
-    )
+) -> serde_json::Value {
+    let mut body = serde_json::json!({ "payload": payload });
+    if !attachments.is_empty() {
+        body["attachments"] = serde_json::json!(attachments);
+    }
+    if let Some(cid) = callback_id {
+        body["callback_id"] = serde_json::json!(cid);
+    }
+    body
 }
 
 async fn post_priority_message(
@@ -75,13 +151,7 @@ async fn post_priority_message(
     attachments: &[String],
     callback_id: Option<&str>,
 ) -> Result<gloo_net::http::Response, String> {
-    let mut body = serde_json::json!({ "payload": payload });
-    if !attachments.is_empty() {
-        body["attachments"] = serde_json::json!(attachments);
-    }
-    if let Some(cid) = callback_id {
-        body["callback_id"] = serde_json::json!(cid);
-    }
+    let body = priority_body(payload, attachments, callback_id);
     api_send(
         post(&format!("{BASE_URL}/agents/{agent_id}/priority")),
         Some(&body),

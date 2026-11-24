@@ -24,6 +24,7 @@ mod name_admission;
 #[cfg(not(feature = "hosted"))]
 mod open_auth;
 mod path_prefix;
+mod priority_reservations;
 
 mod rtk;
 mod scout_intervals;

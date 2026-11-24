@@ -47,20 +47,40 @@ async function until(read,predicate,label){const end=Date.now()+12000;do{const v
   assert.equal(await requestTop(),restingTop,'idle status does not move the request');
   const regularRefuseGlyph=await ordinary.getByRole('button',{name:'Refuse to answer',exact:true}).textContent();
   await ordinary.locator('textarea').fill('Synthetic ordinary answer');
-  await control({fail_next:[{request:'POST /agents/atlas/priority'}]});
+  await control({fail_next:[{request:'POST /agents/atlas/priority',status:422}]});
   await ordinary.getByRole('button',{name:'Submit answer',exact:true}).click();
-  await ordinary.getByText(/Answer was not confirmed/).waitFor();
+  await ordinary.getByText(/Answer could not be submitted/).waitFor();
   assert.equal(await ordinary.locator('textarea').inputValue(),'Synthetic ordinary answer','answer failure retains draft');
   const answerRoute='**/agents/atlas/priority';
+  const reserveRoute='**/agents/atlas/priority/reservations';
+  const hold=async pattern=>{
+   let receive;const held=new Promise(resolve=>{receive=resolve;});
+   await page.route(pattern,route=>receive(route),{times:1});return {held};
+  };
+  const localEcho=text=>page.locator('.cv-human[data-message-id^="local-delivery-"]').filter({hasText:text});
+  const assertLocalEcho=async text=>{
+   const row=localEcho(text);await row.waitFor();assert.equal(await row.count(),1);
+   assert.equal(await row.getByRole('button',{name:/Edit|Fork|Copy/}).count(),0,'local render ID has no mutation or copy actions');
+   assert.equal(await page.locator('.cv-queue').count(),0,'echo is never in queue');
+  };
   let receiveRetry;
   const heldRetry=new Promise(resolve=>{receiveRetry=resolve;});
   await page.route(answerRoute,route=>receiveRetry(route),{times:1});
+  const answerReservation=await hold(reserveRoute);
   const submit=ordinary.getByRole('button',{name:'Submit answer',exact:true});
   await submit.click();
+  const reservation=await answerReservation.held;
+  await assertLocalEcho('Synthetic ordinary answer');
+  assert.equal(await count('POST','/agents/atlas/priority'),1,'answer echo precedes actual POST');
+  assert.deepEqual(reservation.request().postDataJSON(),{callback_id:'test-question'});
+  await reservation.continue();
   const retry=await heldRetry;
   const published=await retry.fetch();
   assert.ok(published.ok());
   const accepted=await published.json();
+  assert.equal(retry.request().postDataJSON().reservation_id,accepted.id,'reservation is bound before answer POST');
+  await page.locator(`[data-message-id="${accepted.id}"]`).waitFor();
+  assert.equal(await localEcho('Synthetic ordinary answer').count(),0,'SSE adopts the reserved row before the response');
   assert.equal(await submit.isDisabled(),true,'held answer still prevents a second submit');
   assert.equal(await ordinary.getByText('Submitting answer…',{exact:true}).count(),0);
   await retry.fulfill({response:published});
@@ -69,7 +89,7 @@ async function until(read,predicate,label){const end=Date.now()+12000;do{const v
   await answerBubble.getByText('Synthetic ordinary answer',{exact:true}).waitFor();
   assert.equal(await page.locator('.cv-queue').count(),0,'accepted answers never enter the queue');
   await control({events:[{name:'agent.history_updated',data:{type:'agent_history_updated',agent_id:'atlas',entry:{
-   role:'user',from:'user:test-user:Test operator',origin:'user',seq:3,
+   role:'user',from:'user:test-user:Test operator',origin:'user',msg_type:'callback_response',seq:3,
    created_at:4,message_id:accepted.id,content:'Canonical ordinary answer',
   }}}]});
   await answerBubble.getByText('Canonical ordinary answer',{exact:true}).waitFor();
@@ -125,18 +145,20 @@ async function until(read,predicate,label){const end=Date.now()+12000;do{const v
   assert.equal(await page.locator('.cv-transcript').getByText(/credential redacted/i).count(),0,'protected receipt not projected before history');
   assert.ok(!await page.evaluate(value=>JSON.stringify({...localStorage}).includes(value),secret),'credential not persisted');
   assert.ok(!JSON.stringify(await state()).includes(secret),'credential not logged by test transport/control evidence');
+  assert.equal(await count('POST','/agents/atlas/priority/reservations'),2,'protected answers and refusals never reserve or echo');
 
   // New-chat first submit creates once; a failed send retains the real UUID.
   await page.getByRole('button',{name:'New chat',exact:true}).click();
   await input.fill('Synthetic first message');
-  await control({fail_next:[{request:'POST /agents/created-1/priority'}],delays:{'POST /agents':150}});
+  await control({fail_next:[{request:'POST /agents/created-1/priority',status:422}],delays:{'POST /agents':150}});
   await page.locator('.cv-send').dblclick();
-  await page.getByText(/Send was not confirmed\. Agent and draft kept/).waitFor();
+  await page.getByText(/Message could not be sent\. Draft kept/).waitFor();
   assert.equal((await state()).created,1);
   assert.equal(await input.inputValue(),'Synthetic first message');
   await page.locator('.cv-send').click();
   await until(()=>count('POST','/agents/created-1/priority'),n=>n===2,'retry sends to retained UUID');
-  await until(()=>input.inputValue(),v=>v==='','confirmed retry clears only captured draft');
+  await until(()=>input.isEditable(),Boolean,'confirmed retry unlocks the composer');
+  assert.equal(await input.inputValue(),'','confirmed retry clears only captured draft');
   assert.equal((await state()).created,1,'send retry never creates another agent');
   assert.equal((await state()).inbox['created-1'].length,1,'one confirmed synthetic message');
   assert.equal(await page.locator('.cv-composer-text').count(),1);
@@ -172,7 +194,7 @@ async function until(read,predicate,label){const end=Date.now()+12000;do{const v
   const lateBubble=page.locator(`.cv-transcript [data-message-id="${lateReceipt.id}"]`);
   await control({events:[
    {name:'agent.history_updated',data:{type:'agent_history_updated',agent_id:'atlas',entry:{
-    origin:'user',role:'user',from:'user:test-user:Test operator',seq:4,
+    origin:'user',role:'user',from:'user:test-user:Test operator',msg_type:'standard',seq:4,
     created_at:5,message_id:lateReceipt.id,content:'Synthetic rewound send',
    }}},
    {name:'message.processed',data:{type:'message_processed',agent_id:'atlas',id:lateReceipt.id}},
@@ -181,8 +203,101 @@ async function until(read,predicate,label){const end=Date.now()+12000;do{const v
   await control({events:[{name:'agent.history_reverted',data:{type:'history_reverted',agent_id:'atlas'}}]});
   await lateBubble.waitFor({state:'detached'});
   await priorityPost.fulfill({response:lateResponse});
-  await until(()=>input.inputValue(),v=>v==='','late success still clears captured draft');
+  await until(()=>input.isEditable(),Boolean,'late success unlocks composer');
+  assert.equal(await input.inputValue(),'','late success still clears captured draft');
   assert.equal(await lateBubble.count(),0,'an old 201 never resurrects rewound history');
+  const priorityReserve=await hold(reserveRoute), lostPost=await hold(answerRoute);
+  const lostText='Synthetic history-first lost response';
+  await input.fill(lostText);await page.locator('.cv-send').click();
+  const reservedSend=await priorityReserve.held;
+  const lostEcho=localEcho(lostText);await lostEcho.waitFor();
+  assert.equal(await input.inputValue(),'','composer visually clears while the captured draft is locked');
+  assert.equal(await input.isEditable(),false);
+  await reservedSend.continue();
+  const lost=await lostPost.held;
+  const reservedId=lost.request().postDataJSON().reservation_id;
+  const historyFirst=page.locator(`.cv-transcript [data-message-id="${reservedId}"]`);
+  // Emulate successful commit/history publication when the POST response and
+  // message.sent are both lost. Identical text from another ID cannot adopt it.
+  const asHistory=(id,seq)=>({name:'agent.history_updated',data:{type:'agent_history_updated',agent_id:'atlas',entry:{
+    origin:'user',role:'user',from:'user:test-user:Test operator',msg_type:'standard',seq,
+    created_at:seq,message_id:id,content:lostText,
+  }}});
+  await control({events:[asHistory('unrelated-equal-text',5)]});
+  await page.locator('[data-message-id="unrelated-equal-text"]').waitFor();
+  assert.equal(await lostEcho.count(),1,'equal text is not accepted as identity');
+  await control({events:[asHistory(reservedId,6)]});
+  await historyFirst.waitFor();
+  assert.equal(await lostEcho.count(),0,'exact history adopts echo before response');
+  await lost.abort('connectionreset');
+  await until(()=>input.isEditable(),Boolean,'lost response with canonical delivery unlocks composer');
+  assert.equal(await input.inputValue(),'','known canonical delivery clears its own draft');
+  assert.equal(await historyFirst.count(),1);
+  assert.equal(await page.getByText(/Delivery not confirmed/).count(),0);
+
+  const lostWithoutEvidence=await hold(answerRoute);
+  const uncertain='Synthetic transport loss without evidence';
+  await input.fill(uncertain);await page.locator('.cv-send').click();
+  const timeout=await lostWithoutEvidence.held;await localEcho(uncertain).waitFor();
+  await timeout.abort('connectionreset');
+  await page.getByText(/Delivery not confirmed/).waitFor();
+  assert.equal(await input.inputValue(),uncertain,'unconfirmed delivery restores draft without replaying');
+  await page.getByRole('button',{name:'Dismiss',exact:true}).click();
+  await localEcho(uncertain).waitFor({state:'detached'});
+  for (const editAfterLoss of [false,true]) {
+   const staleText=`Synthetic loss before canonical ${editAfterLoss?'edited':'untouched'}`;
+   const lostFirst=await hold(answerRoute);
+   await input.fill(staleText);await page.locator('.cv-send').click();
+   const post=await lostFirst.held;const id=post.request().postDataJSON().reservation_id;
+   await localEcho(staleText).waitFor();await post.abort('connectionreset');
+   await page.getByText(/Delivery not confirmed/).waitFor();
+   assert.equal(await input.inputValue(),staleText);
+   if(editAfterLoss) {
+    await input.fill('intervening draft edit');
+    await input.fill(staleText); // An edit away and back is not the old draft ownership.
+   }
+   const event=asHistory(id,editAfterLoss?8:7);event.data.entry.content=staleText;
+   await control({events:[event]});
+   await page.locator(`[data-message-id="${id}"]`).waitFor();
+   await localEcho(staleText).waitFor({state:'detached'});
+   if(editAfterLoss) assert.equal(await input.inputValue(),staleText,'late confirmation does not clear an ABA-edited draft');
+   else await until(()=>input.inputValue(),v=>v==='','late confirmation clears the unchanged restored draft');
+  }
+
+  const conflicting=await hold(answerRoute);
+  const rejectedText='Synthetic draft with colliding reserved ID';
+  await input.fill(rejectedText);await page.locator('.cv-send').click();
+  const conflict=await conflicting.held;const conflictId=conflict.request().postDataJSON().reservation_id;
+  const existing=asHistory(conflictId,9);existing.data.entry.content='Existing canonical message from the same sender';
+  await control({events:[existing]});
+  const existingBubble=page.locator(`[data-message-id="${conflictId}"]`);
+  await existingBubble.waitFor();
+  await conflict.fulfill({status:409,contentType:'application/json',body:JSON.stringify({code:'reservation_collision',error:'Reserved message ID already exists'})});
+  await page.getByText(/Message could not be sent/).waitFor();
+  assert.equal(await input.inputValue(),rejectedText,'explicit 409 owns the outcome even after seeing the conflicting ID');
+  assert.equal(await existingBubble.count(),1,'conflicting canonical message remains visible');
+
+  const heldRewindReservation=await hold(reserveRoute);
+  const noWrite='Synthetic rewind before reservation completes';
+  await input.fill(noWrite);await page.locator('.cv-send').click();
+  const abandoned=await heldRewindReservation.held;await localEcho(noWrite).waitFor();
+  const beforeRewindPost=await count('POST','/agents/atlas/priority');
+  await control({events:[{name:'agent.history_reverted',data:{type:'history_reverted',agent_id:'atlas'}}]});
+  await localEcho(noWrite).waitFor({state:'detached'});
+  await abandoned.continue();
+  await until(()=>input.isEditable(),Boolean,'rewind abandons only its unclaimed reservation');
+  assert.equal(await input.inputValue(),noWrite);
+  assert.equal(await count('POST','/agents/atlas/priority'),beforeRewindPost,'no final POST after rewind overtakes reservation');
+
+  const restFirst=await hold(answerRoute);
+  await input.fill('Synthetic REST-first confirmation');await page.locator('.cv-send').click();
+  const restRoute=await restFirst.held;const restId=restRoute.request().postDataJSON().reservation_id;
+  const restRow={id:restId,sender:{kind:'user',id:'test-user'},to_agent:'atlas',msg_type:'standard',urgency:'priority',payload:'Synthetic REST-first confirmation',processed:false,created_at:7,attachments:[],callback_id:null};
+  await restRoute.fulfill({status:201,contentType:'application/json',body:JSON.stringify(restRow)});
+  const restBubble=page.locator(`.cv-human[data-message-id="${restId}"]`);
+  await restBubble.waitFor();assert.equal(await localEcho(restRow.payload).count(),0);
+  await control({events:[{name:'message.sent',data:{type:'message_sent',...restRow,to:'atlas'}}]});
+  await until(()=>restBubble.count(),n=>n===1,'late SSE preserves exact receipt identity');
   // The real request projection retains the approved short-height scroll boundary.
   await control({callbacks:callbacks.filter(callback=>!callback.id.startsWith('test-refuse-'))});await page.setViewportSize({width:320,height:480});await page.reload();
   await page.locator('[data-production-ui="opt-in"]').waitFor();await select('Atlas');
@@ -224,6 +339,6 @@ async function until(read,predicate,label){const end=Date.now()+12000;do{const v
   await wheelToControl(page.locator('[data-request-id="test-protected"]').getByRole('button',{name:'Provide securely',exact:true}));
   assert.equal(await page.locator('.ui-shell-conversation').evaluate(node=>node.scrollTop),0,'no parent scroll rescue');
   assert.deepEqual((await state()).unexpected,[]);assert.deepEqual(errors,[]);
-  console.log('PASS production conversation transport: callback failure/retry, protected field isolation, create-once/send-only retry, unrelated drafts, working status above pending requests, clickable Priority toggle, one composer and compact request wheel containment');
+  console.log('PASS production conversation transport: pre-acceptance echoes, exact publication order, rewind fencing, lost acknowledgments, callback retry, protection, normal queue, and compact layout');
  }finally{await context.close();await browser.close();}
 })().catch(e=>{console.error(e);process.exit(1);});
