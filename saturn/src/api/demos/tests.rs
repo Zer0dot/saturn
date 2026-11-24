@@ -29,7 +29,22 @@ fn local_target_for(registry: &DemoRegistry, agent_id: &str, port: u16) -> Strin
 
 async fn fixture_app() -> (u16, tokio::task::JoinHandle<()>) {
     let app = Router::new()
-        .route("/", get(|| async { Html("<link rel=\"stylesheet\" href=\"/style.css\"><h1 id=\"app\">App fixture</h1><img id=\"image\" src=\"/pixel.svg\"><script src=\"/app.js\"></script>") }))
+        .route("/", get(|| async { Html(r##"
+            <link rel="stylesheet" href="/style.css">
+            <h1 id="app">App fixture</h1><img id="image" src="/pixel.svg">
+            <nav>
+                <a id="fragment-link" href="#l2"><span>Line 2</span></a>
+                <a id="other-path-link" href="/health#l2">Other document</a>
+                <a id="external-link" href="https://example.invalid/#l2">External document</a>
+                <a id="parent-link" href="#l2" target="_parent">Parent</a>
+                <a id="top-link" href="#l2" target="_top">Top window</a>
+                <a id="blank-link" href="#l2" target="_blank">New window</a>
+                <a id="ping-link" href="#l2" ping="/health">Tracked link</a>
+                <a id="download-link" href="#l2" download>Download</a>
+            </nav>
+            <div style="height:120vh"></div><h2 id="l2">Line 2 target</h2>
+            <script src="/app.js"></script>
+        "##) }))
         .route("/style.css", get(|| async { ([("content-type", "text/css")], "h1{color:rgb(12,34,56)}") }))
         .route("/pixel.svg", get(|| async { ([("content-type", "image/svg+xml")], "<svg xmlns='http://www.w3.org/2000/svg' width='2' height='2'><rect width='2' height='2' fill='red'/></svg>") }))
         .route("/app.js", get(|| async { ([("content-type", "text/javascript")], include_str!("fixture-app.js")) }))

@@ -9,7 +9,7 @@ use std::path::PathBuf;
 pub fn tool() -> Tool {
     Tool::new("publish_app")
         .with_description(
-            "Private human-only opaque preview: relative assets/fetch/SSE/WS; no cookies/storage/SW/navigation/external URLs.",
+            "Private human-only opaque preview: relative assets/fetch/SSE/WS and in-frame fragment links; no cookies/storage/SW/document navigation/external URLs.",
         )
         .with_schema(json!({
             "type": "object", "additionalProperties": false,
@@ -83,7 +83,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                 "id": id,
                 "viewer_path": format!("{}/demos/{id}/view", ctx.api.api_base()),
                 "markdown": format!("[Open isolated app preview]({}/demos/{id}/view)", ctx.api.api_base()),
-                "limitations": "Private human-authenticated preview only; no public sharing toggle. App-relative HTTP/SSE/WS only; no cookies/storage/SW/navigation. Shared agent network domain, not strong per-agent listener isolation."
+                "limitations": "Private human-authenticated preview only; no public sharing toggle. App-relative HTTP/SSE/WS and in-frame fragment links only; no cookies/storage/SW/document navigation. Shared agent network domain, not strong per-agent listener isolation."
             }))
         }
         Err(error) => ToolResult::Error(format!("App publication failed: {error}")),

@@ -96,7 +96,19 @@
     documentRoot.querySelectorAll('[srcset]').forEach(node => node.removeAttribute('srcset'));
     for (const node of documentRoot.querySelectorAll('style')) node.textContent = await css(node.textContent, '/', 0);
     for (const node of documentRoot.querySelectorAll('[style]')) node.setAttribute('style', await css(node.getAttribute('style'), '/', 0));
-    documentRoot.querySelectorAll('a[href],area[href]').forEach(node => { node.removeAttribute('href'); node.title = 'Navigation is not supported in isolated previews'; });
+    documentRoot.querySelectorAll('a[href],area[href]').forEach(node => {
+      const href = node.getAttribute('href');
+      const target = node.getAttribute('target')?.toLowerCase();
+      if (node instanceof HTMLAnchorElement && href.startsWith('#') && (!target || target === '_self') &&
+          !['download', 'ping', 'attributionsrc'].some(attr => node.hasAttribute(attr))) {
+        // Bare hashes resolve against the viewer URL, not the srcdoc URL.
+        node.setAttribute('href', 'about:srcdoc' + href);
+        node.setAttribute('target', '_self');
+      } else {
+        node.removeAttribute('href');
+        node.title = 'Only same-document fragment links are supported in isolated previews';
+      }
+    });
     const policy = "default-src 'none'; script-src 'unsafe-inline' blob: data:; style-src 'unsafe-inline' blob: data:; img-src blob: data:; media-src blob: data:; font-src blob: data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
     const script = shim.replaceAll('</script', '<\\/script');
     const frame = document.createElement('iframe');

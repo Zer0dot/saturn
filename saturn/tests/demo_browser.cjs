@@ -1,4 +1,4 @@
-/* Real Chromium proof of supported opaque-preview transport. Requires `npm install playwright`
+/* Real Chromium proof of supported opaque-preview behavior. Requires `npm install playwright`
  * and `npx playwright install chromium`. Run from runtime root: node tests/demo_browser.cjs.
  * Local fixture tests HTTP transport, NOT namespace isolation; packaged-worker gates are separate.
  */
@@ -116,6 +116,26 @@ const {chromium} = require('playwright');
       assert.ok(!(await context.cookies(origin)).some(cookie => cookie.name === 'app_cookie'), 'App Set-Cookie must never create trusted cookies');
       assert.equal(await frame.evaluate(async target => { try { await fetch(target, {credentials: 'include'}); return 'unsafe'; } catch (_) { return 'blocked'; } }, origin + '/api/v1/agents'), 'blocked', 'Shim cannot ask parent for management destinations');
       assert.equal(await page.evaluate(async () => (await fetch('/api/v1/agents')).status), 200, 'Human parent remains authorized');
+      // A native fragment click must scroll this document, not reload the viewer in the frame.
+      const originalDocument = await frame.evaluateHandle(() => document);
+      const navigationRequests = [];
+      const recordNavigation = request => { if (request.isNavigationRequest()) navigationRequests.push(request.url()); };
+      context.on('request', recordNavigation);
+      await context.route('https://example.invalid/**', route => route.abort());
+      await frame.locator('#fragment-link span').click();
+      await frame.waitForFunction(() => location.hash === '#l2' && document.querySelector(':target')?.id === 'l2', undefined, {timeout: 5000});
+      assert.equal(await frame.evaluate(() => document.scrollingElement.scrollTop > 0), true, 'Fragment must scroll within the preview');
+      for (const id of ['other-path-link', 'external-link', 'parent-link', 'top-link', 'blank-link', 'ping-link', 'download-link']) {
+        const link = frame.locator('#' + id);
+        assert.equal(await link.getAttribute('href'), null, `${id} must be inert`);
+        await link.click();
+      }
+      assert.equal(await frame.evaluate(original => document === original && location.href === 'about:srcdoc#l2', originalDocument), true, 'Only same-document navigation is allowed');
+      await originalDocument.dispose();
+      assert.equal(page.url(), origin + viewerPath, 'Viewer must not navigate');
+      assert.equal(context.pages().length, 1, 'Links must not open another window');
+      assert.deepEqual(navigationRequests, [], 'Links must not issue a document request');
+      context.off('request', recordNavigation);
       // Genuine opaque native fetch, not the shim: no identity/capability bridge or CORS read is available.
       await page.goto(origin + '/health');
       const denied = await page.evaluate(target => new Promise(resolve => {
