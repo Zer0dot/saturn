@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Parent-only post-network readiness diagnostics."""
 import importlib.util
+import errno
 import io
 import mmap
 import os
@@ -44,17 +45,17 @@ class BaseCompletion(unittest.TestCase):
                 stamp = root / 'base.imageid'
                 stamp.write_text('old identity')
                 events = []
-                real_remove = ns.shutil.rmtree
+                real_remove = ns.remove_tree
                 def synced(fd):
                     self.assertTrue(ns.stat.S_ISDIR(os.fstat(fd).st_mode))
                     self.assertFalse(stamp.exists())
                     events.append('invalidate')
                     if fail:
                         raise OSError(5, 'injected invalidation failure')
-                def removed(path, **kwargs):
+                def removed(path):
                     self.assertEqual(events[0], 'invalidate')
                     events.append('delete')
-                    real_remove(path, **kwargs)
+                    real_remove(path)
                 with ExitStack() as stack:
                     for name, value in [('ROOT', root), ('BASE', base), ('UPPER', upper), ('WORK', work), ('STAMP', stamp)]:
                         stack.enter_context(mock.patch.object(ns, name, str(value)))
@@ -65,8 +66,8 @@ class BaseCompletion(unittest.TestCase):
                     stack.enter_context(mock.patch.object(ns, 'log'))
                     stack.enter_context(mock.patch.object(ns.os, 'fsync', side_effect=synced))
                     stack.enter_context(mock.patch.object(ns.os, 'listdir', return_value=[]))
+                    deleted = stack.enter_context(mock.patch.object(ns, 'remove_tree', side_effect=removed))
                     stack.enter_context(mock.patch.object(ns.subprocess, 'run', return_value=mock.Mock(returncode=0)))
-                    deleted = stack.enter_context(mock.patch.object(ns.shutil, 'rmtree', side_effect=removed))
                     if fail:
                         with self.assertRaises(OSError):
                             ns.build_base(1001, 1001)
@@ -205,6 +206,14 @@ class AptCacheRepair(unittest.TestCase):
         with self.assertRaises(OSError):
             ns.prepare_worker_apt()
         self.assertTrue(empty.exists())
+
+    def test_removed_apt_directories_are_restored_or_skipped_not_fatal(self):
+        # A post-freeze error wipes the whole agent layer, so benign removals must not raise.
+        shutil.rmtree(self.root / 'etc/apt')
+        shutil.rmtree(self.lists)
+        ns.prepare_worker_apt()
+        self.assertEqual(self.conf.read_text(), ns.APT_CONFIG)
+        self.assertFalse(self.lists.exists())
 
     def test_list_scan_is_bounded_even_when_entries_are_not_indices(self):
         ns.prepare_worker_apt()
@@ -470,6 +479,61 @@ class ParentProgress(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'parent_stage=' + stage):
                     ns.wait_ready(status, 123, 25, progress)
             self.assertIn('parent_stage=' + stage, progress.failure_detail())
+
+    def test_failure_after_the_freeze_is_a_corrupt_layer_but_earlier_failures_fail_closed(self):
+        progress = ns.ReadinessProgress((True, False), 1920)
+        status = bytearray(ns.STATUS_SIZE)
+        ns.worker_stage(status, 'executable-sanity')
+        ns.freeze_worker_diagnostic(status)
+        ns.worker_error(status, OSError(errno.ENOENT, 'agent-private-path'))
+        self.assertEqual(ns.wait_ready(status, 123, 1920, progress), b'b')
+        self.assertIn('worker diagnostic stage=executable-sanity errno=0 exit=-1', self.messages())
+        self.assertIn('parent_stage=readiness-received', self.messages())
+        for stage, frozen in (('close-worker-fds', 0), ('private-mounts', 1)):
+            with self.subTest(stage=stage, frozen=frozen):
+                status = bytearray(ns.STATUS_SIZE)
+                ns.worker_stage(status, stage)
+                ns.worker_error(status, OSError(errno.EACCES, 'agent-private-path'))
+                status[2] = frozen
+                with self.assertRaisesRegex(RuntimeError, 'parent_stage=readiness-rejected'):
+                    ns.wait_ready(status, 123, 1920, ns.ReadinessProgress((True, False), 1920))
+        self.assertNotIn('agent-private-path', self.messages())
+
+    def test_a_healthy_frozen_worker_keeps_its_layer(self):
+        # Every successful boot ends frozen at executable-sanity; only 'e' may wipe.
+        for result in (b'x', b'f'):
+            for progress in (None, ns.ReadinessProgress((True, False), 1920)):
+                with self.subTest(result=result, progress=progress is not None):
+                    status = bytearray(ns.STATUS_SIZE)
+                    ns.worker_stage(status, 'executable-sanity')
+                    ns.freeze_worker_diagnostic(status)
+                    status[0] = result[0]
+                    self.assertEqual(ns.wait_ready(status, 123, 1920, progress), result)
+
+    def test_rejected_or_exited_worker_logs_its_stage_on_a_separate_line(self):
+        gate_spec = importlib.util.spec_from_file_location(
+            'gate', Path(__file__).parents[2] / 'selfhost/package/verify-boot-readiness.py')
+        gate = importlib.util.module_from_spec(gate_spec)
+        gate_spec.loader.exec_module(gate)
+        for stage, failure in (('private-mounts', 'readiness-rejected'), ('private-ipc', 'worker-exited')):
+            status = bytearray(ns.STATUS_SIZE)
+            ns.worker_stage(status, stage)
+            ns.worker_error(status, OSError(errno.ENOENT, 'agent-private-path'))
+            if failure == 'worker-exited':
+                status[0] = 0
+            progress = ns.ReadinessProgress((True, False), 25)
+            with mock.patch('builtins.open', mock.mock_open(read_data='123 (not logged) Z 0')):
+                with self.assertRaisesRegex(RuntimeError, 'parent_stage=' + failure):
+                    ns.wait_ready(status, 123, 25, progress)
+            self.assertNotIn('stage=' + stage, progress.failure_detail())
+        lines = ['[agent-ns] ' + call.args[0] for call in self.logged.call_args_list]
+        self.assertIn('[agent-ns] worker diagnostic stage=private-mounts errno=2 exit=-1', lines)
+        self.assertIn('[agent-ns] worker diagnostic stage=private-ipc errno=2 exit=-1', lines)
+        readiness = [line for line in lines if 'post-network readiness' in line]
+        self.assertTrue(readiness)
+        for line in readiness:
+            self.assertTrue(gate.STAGE.fullmatch(line), line)
+        self.assertNotIn('agent-private-path', self.messages())
 
     def test_actual_child_cannot_rewrite_parent_progress(self):
         progress = ns.ReadinessProgress((True, True), 1920)

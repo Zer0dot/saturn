@@ -13,6 +13,8 @@ import subprocess
 import sys
 import json
 import ctypes
+import re
+import shutil
 import mmap
 import struct
 from contextlib import ExitStack
@@ -28,6 +30,18 @@ SCRIPT = Path(__file__).resolve().parent.parent / "agent-ns.py"
 spec = importlib.util.spec_from_file_location("agent_ns", SCRIPT)
 ns = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ns)
+REAL_RUN = subprocess.run
+
+
+def deep_chain(path, depth=1500):
+    """Nest `d` directories past Python's recursion limit under path."""
+    current = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    for _ in range(depth):
+        os.mkdir("d", dir_fd=current)
+        child = os.open("d", os.O_RDONLY | os.O_DIRECTORY, dir_fd=current)
+        os.close(current)
+        current = child
+    os.close(current)
 
 
 def load_with_env(**env):
@@ -400,6 +414,12 @@ class SanitizeRoot(unittest.TestCase):
             self.assertTrue(os.path.isdir(os.path.join(self.tmp.name, d)), d)
         self.assertTrue(os.path.exists(ns.STAMP))
 
+    def test_keeps_the_heal_budget_across_restarts(self):
+        budget = Path(self.tmp.name) / os.path.basename(ns.HEALS)
+        budget.write_text("1800000000")
+        ns.sanitize_root()
+        self.assertEqual(budget.read_text(), "1800000000")
+
     def test_drops_unexpected_entries(self):
         stray = os.path.join(self.tmp.name, "stray")
         Path(stray).write_text("junk")
@@ -574,7 +594,7 @@ class WorkerDiagnostics(unittest.TestCase):
         self.assertEqual(ns.worker_diagnostic(status), "stage=executable-sanity errno=0 exit=-1")
         source = inspect.getsource(ns.anchor)
         freeze = source.index('freeze_worker_diagnostic(status)')
-        self.assertLess(freeze, source.index('subprocess.run(["/bin/true"])'))
+        self.assertLess(freeze, source.index('toolchain_healthy()'))
         self.assertLess(freeze, source.index('reinstall_pending(pkgs)'))
         self.assertNotIn('worker_stage(', source[freeze:])
 
@@ -664,14 +684,15 @@ class WorkerBoundary(unittest.TestCase):
             stack.enter_context(mock.patch.object(ns, "isolate_worker_mounts", side_effect=record("worker-mounts")))
             stack.enter_context(mock.patch.object(ns, "mount_private_ipc", side_effect=record("worker-ipc")))
             stack.enter_context(mock.patch.object(ns.os, "chdir"))
-            stack.enter_context(mock.patch.object(ns.subprocess, "run", side_effect=lambda *args: events.append("exec") or SimpleNamespace(returncode=0)))
+            stack.enter_context(mock.patch.object(ns.subprocess, "run", side_effect=lambda argv, **_: events.append(("exec", argv)) or SimpleNamespace(returncode=0)))
             stack.enter_context(mock.patch.object(ns, "prepare_worker_apt", side_effect=apt_prepare))
             stack.enter_context(mock.patch.object(ns, "reinstall_pending", side_effect=StopBeforePackage))
             with self.assertRaises(StopBeforePackage):
                 ns.anchor(1000, 1000, 7, 8, status)
         self.assertEqual(events, ["setsid", "stdio", "close-fds", "pivot", "groups", "gid", "uid",
                                   ("unshare", ns.CLONE_NEWUSER | ns.CLONE_NEWPID | ns.CLONE_NEWNET | ns.CLONE_NEWIPC),
-                                  "go", "go", "worker-mounts", "worker-ipc", "close-fds", "exec", "apt-prepare"])
+                                  "go", "go", "worker-mounts", "worker-ipc", "close-fds",
+                                  *(("exec", argv) for argv in ns.TOOLCHAIN_PROBES), "apt-prepare"])
         self.assertEqual(ns.WORKER_NS_FLAGS & ns.CLONE_NEWNS, 0)
         source = inspect.getsource(ns.main)
         sequence = source[source.index('init_pid = struct.unpack'):]
@@ -1785,8 +1806,9 @@ class SupervisorShutdownEntry(unittest.TestCase):
                     elif mode.startswith('return'):
                         returns = [node.body[-2:] for node in ast.walk(main.body[-1])
                                    if isinstance(node, ast.If) and node.body and isinstance(node.body[-1], ast.Return)]
-                        self.assertEqual(len(returns), 3)
+                        self.assertEqual(len(returns), 4)
                         body = returns[int(mode[-1])]
+                        expected = 1 if mode == 'return0' else ns.ANCHOR_RESTART_EXIT
                     elif mode == 'error':
                         body = ast.parse("raise OSError('fixture-secret')").body
                     else:
@@ -1811,7 +1833,7 @@ class SupervisorShutdownEntry(unittest.TestCase):
                     try:
                         if mode.startswith('return'):
                             self.assertEqual(scope['transaction'](resources.go_w, resources.ready_r, resources.init,
-                                                                  resources.anchor, resources.slirp, mapping), 1)
+                                                                  resources.anchor, resources.slirp, mapping), expected)
                         elif mode == 'base':
                             with self.assertRaises(KeyboardInterrupt):
                                 scope['transaction'](resources.go_w, resources.ready_r, resources.init,
@@ -1843,7 +1865,7 @@ class SupervisorShutdownEntry(unittest.TestCase):
                         self.entry_scenario('signal', point, stop, repeat)
 
     def test_normal_return_and_all_exception_exits_commit_before_first_late_stop(self):
-        for mode in ('return0', 'return1', 'return2', 'error', 'base'):
+        for mode in ('return0', 'return1', 'return2', 'return3', 'error', 'base'):
             for stop in (signal.SIGTERM, signal.SIGINT):
                 for point in ('function', 'premask'):
                     with self.subTest(path=mode, stop=stop.name, point=point):
@@ -1870,7 +1892,10 @@ class SupervisorShutdownEntry(unittest.TestCase):
                                 body = ast.parse('wait_proc_helper(outer_anchor, 120); effect_after_stop()').body
                             else:
                                 main = ast.parse(inspect.getsource(ns.main)).body[0]
-                                body = [next(node for node in main.body[-1].body if isinstance(node, ast.While))]
+                                statements = main.body[-1].body
+                                loop = next(i for i, node in enumerate(statements) if isinstance(node, ast.While))
+                                self.assertEqual(statements[loop - 1].targets[0].id, 'watchdog')
+                                body = statements[loop - 1:loop + 1]
                             scope = self.production_adapter(body, received, stop)
                             scope.update(block_r=block_r, worker_pid=resources.worker)
                             effect = mock.Mock()
@@ -2180,6 +2205,723 @@ class DomainSetupTransaction(unittest.TestCase):
 
     def test_actual_child_resets_supervisor_handlers_and_mask_before_anchor_execution(self):
         self.scenario('child-reset')
+
+
+class AnchorStop(Exception):
+    pass
+
+
+def run_anchor_through_sanity(run):
+    """Drive the real anchor() to its toolchain check, with run as subprocess.run."""
+    status = bytearray(ns.STATUS_SIZE)
+    def stop(code):
+        raise AnchorStop(code)
+    with ExitStack() as stack:
+        for name in ("private_stdio", "close_fds_except", "pivot_worker_root", "read_exact",
+                     "isolate_worker_mounts", "mount_private_ipc"):
+            stack.enter_context(mock.patch.object(ns, name))
+        for name in ("setsid", "setgroups", "setgid", "setuid", "write", "close", "chdir"):
+            stack.enter_context(mock.patch.object(ns.os, name))
+        stack.enter_context(mock.patch.object(ns.os, "fork", return_value=0))
+        stack.enter_context(mock.patch.dict(ns.os.environ))
+        stack.enter_context(mock.patch("builtins.open", mock.mock_open(read_data="")))
+        stack.enter_context(mock.patch.object(ns.ctypes, "CDLL",
+                                              return_value=SimpleNamespace(unshare=mock.Mock(return_value=0))))
+        stack.enter_context(mock.patch.object(ns.subprocess, "run", side_effect=run))
+        stack.enter_context(mock.patch.object(ns.os, "_exit", side_effect=stop))
+        stack.enter_context(mock.patch.object(ns, "prepare_worker_apt", side_effect=AnchorStop("healthy")))
+        try:
+            ns.anchor(1000, 1000, 7, 8, status)
+        except AnchorStop as stopped:
+            return status, stopped.args[0]
+    raise AssertionError("anchor neither failed its toolchain nor reached package setup")
+
+
+class ToolchainSanity(unittest.TestCase):
+    def test_exec_error_at_sanity_marks_a_corrupt_layer_for_the_wipe(self):
+        # The incident: exec of a deleted /bin/true raised instead of exiting.
+        status, code = run_anchor_through_sanity(mock.Mock(side_effect=FileNotFoundError(errno.ENOENT, "x")))
+        self.assertEqual((bytes(status[:1]), code), (b"b", 13))
+        self.assertEqual(ns.wait_ready(status, 123, 1), b"b")
+
+    def test_any_failing_or_hung_launcher_is_a_corrupt_layer(self):
+        failures = {"exit": lambda argv: SimpleNamespace(returncode=1),
+                    "timeout": lambda argv: (_ for _ in ()).throw(subprocess.TimeoutExpired(argv, 1)),
+                    "exec": lambda argv: (_ for _ in ()).throw(PermissionError(errno.EACCES, "x"))}
+        for broken in ns.TOOLCHAIN_PROBES:
+            for kind, fail in failures.items():
+                with self.subTest(probe=broken, failure=kind):
+                    def run(argv, **kwargs):
+                        self.assertEqual(kwargs, {"timeout": ns.PROBE_TIMEOUT_SECS})
+                        return fail(argv) if argv == broken else SimpleNamespace(returncode=0)
+                    status, code = run_anchor_through_sanity(run)
+                    self.assertEqual((bytes(status[:1]), code), (b"b", 13))
+
+    def test_healthy_toolchain_runs_every_launcher_then_continues_to_packages(self):
+        calls = []
+        status, stopped = run_anchor_through_sanity(lambda argv, **_: calls.append(argv) or SimpleNamespace(returncode=0))
+        self.assertEqual(stopped, "healthy")
+        self.assertEqual(status[0], 0)
+        self.assertEqual(calls, list(ns.TOOLCHAIN_PROBES))
+
+    def test_probes_cover_the_launchers_the_runtime_execs_in_the_worker(self):
+        runtime = (SCRIPT.parents[1] / "saturn/src/tools/agent_ns.rs").read_text()
+        for launcher in ("/usr/bin/env", "/bin/bash"):
+            self.assertIn(f'Path::new("{launcher}")', runtime)
+            self.assertIn(launcher, [argv[0] for argv in ns.TOOLCHAIN_PROBES])
+        self.assertIn(("/bin/bash", "-c", "true"), ns.TOOLCHAIN_PROBES)
+
+    def test_real_missing_failing_or_hung_executables_are_unhealthy_not_errors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cases = (((sys.executable, "-c", "pass"),), True), \
+                (((sys.executable, "-c", "pass"), (os.path.join(directory, "missing"),)), False), \
+                (((sys.executable, "-c", "raise SystemExit(3)"),), False), \
+                (((sys.executable, "-c", "import time; time.sleep(30)"),), False)
+            for probes, healthy in cases:
+                with self.subTest(probes=probes), mock.patch.object(ns, "TOOLCHAIN_PROBES", probes), \
+                        mock.patch.object(ns, "PROBE_TIMEOUT_SECS", 0.5):
+                    started = time.monotonic()
+                    self.assertIs(ns.toolchain_healthy(), healthy)
+                    self.assertLess(time.monotonic() - started, 10)
+
+
+class ProtectedScrub(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.base, self.upper = self.root / "base", self.root / "upper"
+        self.base.mkdir()
+        self.upper.mkdir()
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(mock.patch.object(ns, "BASE", str(self.base)))
+        stack.enter_context(mock.patch.object(ns, "UPPER", str(self.upper)))
+        self.logged = stack.enter_context(mock.patch.object(ns, "log"))
+
+    def messages(self):
+        return "\n".join(call.args[0] for call in self.logged.call_args_list)
+
+    def files(self, layer, *paths, text="x"):
+        for path in paths:
+            (layer / path).parent.mkdir(parents=True, exist_ok=True)
+            (layer / path).write_text(text)
+
+    def link(self, layer, path, target):
+        (layer / path).parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(target, layer / path)
+
+    def whiteout(self, path, layer=None):
+        target = (layer or self.upper) / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        os.mknod(target, stat.S_IFCHR | 0o600, 0)
+
+    def opaque(self, path, layer=None):
+        target = (layer or self.upper) / path
+        target.mkdir(parents=True, exist_ok=True)
+        os.setxattr(target, "user.overlay.opaque", b"y")
+
+    def merged_usr_base(self):
+        for name in ("bin", "sbin", "lib", "lib64"):
+            self.link(self.base, name, f"usr/{name}")
+        self.files(self.base, "usr/bin/true", "usr/bin/env", "usr/bin/bash", "usr/bin/sh",
+                   "usr/sbin/nologin", "usr/lib/x86_64-linux-gnu/libc.so.6",
+                   "usr/lib64/ld-linux-x86-64.so.2", "usr/include/stdio.h", "usr/games/sl", "etc/hostname")
+
+    def lookup(self, parts):
+        base_visible = True
+        for depth in range(1, len(parts) + 1):
+            upper, base = self.upper.joinpath(*parts[:depth]), self.base.joinpath(*parts[:depth])
+            last = depth == len(parts)
+            if os.path.lexists(upper):
+                info = os.lstat(upper)
+                if stat.S_ISCHR(info.st_mode) and info.st_rdev == 0:
+                    return None
+                if last:
+                    return upper
+                if not stat.S_ISDIR(info.st_mode):
+                    return None
+                try:
+                    base_visible = base_visible and os.getxattr(upper, "user.overlay.opaque") != b"y"
+                except OSError:
+                    pass
+            elif not base_visible or not os.path.lexists(base):
+                return None
+            elif last:
+                return base
+        return None
+
+    def resolve(self, path):
+        """The layer file an overlay of upper on base shows at an absolute path."""
+        parts, done = [part for part in path.split("/") if part], []
+        for _ in range(64):
+            if not parts:
+                return self.lookup(done) if done else None
+            found = self.lookup(done + [parts[0]])
+            if found is None:
+                return None
+            if found.is_symlink():
+                target = os.readlink(found)
+                parts = [part for part in target.split("/") if part] + parts[1:]
+                if target.startswith("/"):
+                    done = []
+            else:
+                done.append(parts.pop(0))
+        raise AssertionError("symlink loop")
+
+    def test_incident_layout_recovers_every_runtime_launcher(self):
+        self.merged_usr_base()
+        for name in ("bin", "lib", "lib64", "include", "games"):
+            self.whiteout(f"usr/{name}")
+        self.whiteout("etc/hostname")
+        self.files(self.upper, "usr/local/bin/agent-tool")
+        launchers = [argv[0] for argv in ns.TOOLCHAIN_PROBES]
+        self.assertEqual([self.resolve(path) for path in launchers], [None] * len(launchers))
+        self.assertEqual(ns.scrub_protected_deletions(), 5)
+        for path in launchers:
+            self.assertEqual(self.resolve(path), self.base / "usr/bin" / os.path.basename(path))
+        self.assertEqual(self.resolve("/lib64/ld-linux-x86-64.so.2"), self.base / "usr/lib64/ld-linux-x86-64.so.2")
+        self.assertEqual(self.resolve("/usr/include/stdio.h"), self.base / "usr/include/stdio.h")
+        self.assertTrue((self.upper / "usr/local/bin/agent-tool").is_file())
+        self.assertTrue(ns.is_whiteout(os.lstat(self.upper / "etc/hostname")), "only system roots revert")
+        self.assertIn("reverted 5 agent deletions under protected system roots", self.messages())
+
+    def test_incident_boot_reaches_readiness_after_the_scrub(self):
+        self.merged_usr_base()
+        for name in ("bin", "lib", "lib64"):
+            self.whiteout(f"usr/{name}")
+        def run(argv, **_):
+            if self.resolve(argv[0]) is None:
+                raise FileNotFoundError(errno.ENOENT, "missing")
+            return SimpleNamespace(returncode=0)
+        status, code = run_anchor_through_sanity(run)
+        self.assertEqual((bytes(status[:1]), code), (b"b", 13))
+        ns.scrub_protected_deletions()
+        status, stopped = run_anchor_through_sanity(run)
+        self.assertEqual((status[0], stopped), (0, "healthy"))
+
+    def test_opaque_markers_are_stripped_only_over_base_directories(self):
+        self.files(self.base, "usr/lib/libc.so.6", "usr/lib/python3/os.py")
+        self.opaque("usr/lib")
+        self.opaque("usr/lib/python3")
+        self.opaque("usr/agent-dir")
+        self.files(self.upper, "usr/lib/agent.so")
+        self.assertIsNone(self.resolve("/usr/lib/libc.so.6"))
+        self.assertEqual(ns.scrub_protected_deletions(), 2)
+        for path in ("usr/lib", "usr/lib/python3"):
+            with self.assertRaises(OSError) as error:
+                os.getxattr(self.upper / path, "user.overlay.opaque")
+            self.assertEqual(error.exception.errno, errno.ENODATA)
+        self.assertEqual(os.getxattr(self.upper / "usr/agent-dir", "user.overlay.opaque"), b"y")
+        self.assertEqual(self.resolve("/usr/lib/libc.so.6"), self.base / "usr/lib/libc.so.6")
+        self.assertEqual(self.resolve("/usr/lib/python3/os.py"), self.base / "usr/lib/python3/os.py")
+        self.assertEqual(self.resolve("/usr/lib/agent.so"), self.upper / "usr/lib/agent.so")
+
+    def test_installs_and_upgrades_are_kept(self):
+        self.files(self.base, "usr/bin/true", "usr/share/doc/pkg/README", text="base")
+        self.files(self.upper, "usr/bin/true", "usr/bin/new-tool", text="agent")
+        self.link(self.upper, "usr/share/doc/pkg", "other-pkg")
+        self.whiteout("usr/share/doc/agent-only")
+        self.assertEqual(ns.scrub_protected_deletions(), 0)
+        self.assertEqual((self.upper / "usr/bin/true").read_text(), "agent")
+        self.assertTrue((self.upper / "usr/bin/new-tool").is_file())
+        self.assertEqual(os.readlink(self.upper / "usr/share/doc/pkg"), "other-pkg")
+        self.assertTrue(ns.is_whiteout(os.lstat(self.upper / "usr/share/doc/agent-only")))
+        self.logged.assert_not_called()
+
+    def test_top_level_entries_standing_in_for_base_entries_are_removed(self):
+        self.merged_usr_base()
+        self.files(self.upper, "bin/planted")
+        self.link(self.upper, "lib64", "/elsewhere")
+        self.link(self.upper, "lib", "usr/lib")
+        self.whiteout("sbin")
+        self.link(self.upper, "libx32", "usr/libx32")
+        self.assertEqual(ns.scrub_protected_deletions(), 3)
+        for name in ("bin", "lib64", "sbin"):
+            self.assertFalse(os.path.lexists(self.upper / name), name)
+        self.assertEqual(os.readlink(self.upper / "lib"), "usr/lib")
+        self.assertEqual(os.readlink(self.upper / "libx32"), "usr/libx32", "not in base: an install")
+        self.files(self.base, "usr/libexec/x")
+        self.files(self.upper, "usr")
+        self.assertEqual(ns.scrub_protected_deletions(), 1)
+        self.assertEqual(self.resolve("/usr/libexec/x"), self.base / "usr/libexec/x")
+
+    def test_symlinks_in_the_agent_layer_are_never_followed(self):
+        self.merged_usr_base()
+        with tempfile.TemporaryDirectory() as directory:
+            outside = Path(directory)
+            self.whiteout("bin", layer=outside)
+            self.whiteout("lib", layer=outside)
+            self.opaque("include", layer=outside)
+            def intact():
+                self.assertTrue(ns.is_whiteout(os.lstat(outside / "bin")))
+                self.assertTrue(ns.is_whiteout(os.lstat(outside / "lib")))
+                self.assertEqual(os.getxattr(outside / "include", "user.overlay.opaque"), b"y")
+            self.link(self.upper, "usr", str(outside))
+            self.assertEqual(ns.scrub_protected_deletions(), 1)
+            self.assertFalse(os.path.lexists(self.upper / "usr"))
+            intact()
+            (self.upper / "usr").mkdir()
+            self.link(self.upper, "usr/lib", str(outside))
+            self.link(self.upper, "usr/include", str(outside / "include"))
+            self.assertEqual(ns.scrub_protected_deletions(), 0)
+            self.assertEqual(os.readlink(self.upper / "usr/lib"), str(outside))
+            intact()
+            shutil.rmtree(self.upper)
+            os.symlink(outside, self.upper)
+            self.assertEqual(ns.scrub_protected_deletions(), 0)
+            self.assertIn(f"protected system scrub failed errno={errno.ENOTDIR}", self.messages())
+            intact()
+
+    def test_scrub_is_bounded_and_its_failures_never_stop_boot(self):
+        self.merged_usr_base()
+        for name in ("bin", "lib", "lib64"):
+            self.whiteout(f"usr/{name}")
+        with mock.patch.object(ns, "SCRUB_MAX_ENTRIES", 1):
+            self.assertEqual(ns.scrub_protected_deletions(), 1)
+        self.assertIn("protected system scrub stopped early: entry limit reached", self.messages())
+        self.files(self.base, "usr/share/a/b/c")
+        self.whiteout("usr/share/a/b/c")
+        with mock.patch.object(ns, "SCRUB_MAX_DEPTH", 1):
+            ns.scrub_protected_deletions()
+        self.assertIn("protected system scrub stopped early: depth limit reached", self.messages())
+        self.assertTrue(ns.is_whiteout(os.lstat(self.upper / "usr/share/a/b/c")))
+        shutil.rmtree(self.base)
+        self.assertEqual(ns.scrub_protected_deletions(), 0)
+        self.assertIn(f"protected system scrub failed errno={errno.ENOENT}", self.messages())
+
+    def test_an_entry_swapped_during_the_walk_stops_the_scrub(self):
+        (self.upper / "usr").mkdir()
+        (self.base / "usr").mkdir()
+        directory = os.open(self.upper, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with self.assertRaises(ns.ScrubStopped):
+                ns.open_dir_at("usr", directory, os.lstat(self.base / "usr"))
+        finally:
+            os.close(directory)
+
+    def test_an_agent_tree_deeper_than_the_recursion_limit_is_removed(self):
+        # The pin: recursive rmtree raised RecursionError and failed every boot.
+        self.merged_usr_base()
+        self.addCleanup(REAL_RUN, ["rm", "-rf", "--", str(self.root)])
+        (self.upper / "sbin").mkdir()
+        deep_chain(self.upper / "sbin")
+        self.whiteout("usr/bin")
+        self.assertEqual(ns.scrub_protected_deletions(), 2)
+        self.assertFalse(os.path.lexists(self.upper / "sbin"))
+        self.assertEqual(self.resolve("/bin/true"), self.base / "usr/bin/true")
+        self.assertNotIn("failed", self.messages())
+
+    def test_unexpected_errors_never_escape_the_scrub(self):
+        self.merged_usr_base()
+        self.files(self.upper, "bin/planted")
+        with mock.patch.object(ns, "remove_upper_entry", side_effect=RecursionError):
+            self.assertEqual(ns.scrub_protected_deletions(), 0)
+        self.assertIn("protected system scrub failed: RecursionError", self.messages())
+
+    def test_a_directory_over_a_base_file_is_an_install_not_a_scrub_failure(self):
+        self.merged_usr_base()
+        self.files(self.base, "usr/lib/tool", "usr/lib/link-target")
+        self.link(self.base, "usr/lib/alias", "link-target")
+        for name in ("tool", "alias"):
+            self.files(self.upper, f"usr/lib/{name}/agent-file")
+        self.whiteout("usr/bin")
+        self.whiteout("usr/lib/x86_64-linux-gnu")
+        self.assertEqual(ns.scrub_protected_deletions(), 2)
+        self.assertNotIn("failed", self.messages())
+        for name in ("tool", "alias"):
+            self.assertTrue((self.upper / f"usr/lib/{name}/agent-file").is_file())
+        self.assertEqual(self.resolve("/usr/bin/env"), self.base / "usr/bin/env")
+
+    def test_opaque_strip_io_errors_are_reported_but_missing_markers_are_not(self):
+        self.files(self.base, "usr/lib/libc.so.6")
+        self.opaque("usr/lib")
+        for number, logged in ((errno.ENODATA, False), (errno.EIO, True)):
+            with self.subTest(errno=number):
+                self.logged.reset_mock()
+                with mock.patch.object(ns.os, "removexattr", side_effect=OSError(number, "x")):
+                    ns.scrub_protected_deletions()
+                self.assertIs(f"protected system scrub failed errno={number}" in self.messages(), logged)
+
+    def test_only_a_zero_device_is_a_whiteout(self):
+        for mode, device, whiteout in ((stat.S_IFCHR, 0, True), (stat.S_IFCHR, os.makedev(1, 3), False),
+                                       (stat.S_IFBLK, 0, False), (stat.S_IFREG, 0, False)):
+            with self.subTest(mode=mode, device=device):
+                info = SimpleNamespace(st_mode=mode | 0o600, st_rdev=device)
+                self.assertIs(ns.is_whiteout(info), whiteout)
+
+    def test_main_scrubs_after_the_base_and_before_mounting_the_overlay(self):
+        source = inspect.getsource(ns.main)
+        scrub = source.index("scrub_protected_deletions()")
+        self.assertLess(source.index("build_base(uid, gid)"), scrub)
+        self.assertLess(source.index("os.lchown(d, uid, gid)"), scrub)
+        self.assertLess(scrub, source.index("worker_mounts(uid, gid)"))
+
+
+class DiscardAgentLayer(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        for name in ("upper/usr/bin", "work/work", "merged"):
+            (self.root / name).mkdir(parents=True)
+        (self.root / "pending-packages").write_text("sl")
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        for name in ("UPPER", "WORK", "MERGED", "PENDING"):
+            stack.enter_context(mock.patch.object(ns, name, str(self.root / name.lower().replace("pending", "pending-packages"))))
+        self.logged = stack.enter_context(mock.patch.object(ns, "log"))
+        self.events = []
+
+    def umount(self, argv, **kwargs):
+        if argv[0] != "/usr/bin/umount":
+            return REAL_RUN(argv, **kwargs)
+        self.assertTrue((self.root / "upper").is_dir(), "layer deleted under a mounted overlay")
+        self.events.append(("run", argv, kwargs))
+
+    def test_a_layer_deeper_than_the_recursion_limit_is_wiped(self):
+        self.addCleanup(REAL_RUN, ["rm", "-rf", "--", str(self.root)])
+        (self.root / "upper/root").mkdir()
+        deep_chain(self.root / "upper/root")
+        with mock.patch.object(ns, "record_agent_packages"), \
+                mock.patch.object(ns.subprocess, "run", side_effect=self.umount):
+            ns.discard_agent_layer()
+        self.assertFalse((self.root / "upper").exists())
+        self.assertFalse((self.root / "work").exists())
+
+    def test_wipe_records_installs_unmounts_then_deletes_only_the_layers(self):
+        with mock.patch.object(ns, "record_agent_packages", side_effect=lambda: self.events.append("record")), \
+                mock.patch.object(ns.subprocess, "run", side_effect=self.umount):
+            ns.discard_agent_layer()
+        self.assertEqual(self.events, ["record", ("run", ["/usr/bin/umount", "--recursive", ns.MERGED], {"check": True})])
+        self.assertFalse((self.root / "upper").exists())
+        self.assertFalse((self.root / "work").exists())
+        self.assertEqual((self.root / "pending-packages").read_text(), "sl")
+
+    def test_unrecordable_installs_do_not_block_the_wipe(self):
+        with mock.patch.object(ns, "record_agent_packages", side_effect=OSError("agent-private")), \
+                mock.patch.object(ns.subprocess, "run", side_effect=self.umount):
+            ns.discard_agent_layer()
+        self.assertFalse((self.root / "upper").exists())
+        self.assertNotIn("agent-private", str(self.logged.call_args_list))
+
+    def test_failed_unmount_keeps_the_layers(self):
+        failure = subprocess.CalledProcessError(32, ["umount"])
+        with mock.patch.object(ns, "record_agent_packages"), \
+                mock.patch.object(ns.subprocess, "run", side_effect=failure):
+            with self.assertRaises(subprocess.CalledProcessError):
+                ns.discard_agent_layer()
+        self.assertTrue((self.root / "upper/usr/bin").is_dir())
+
+    def test_boot_corrupt_layer_branch_discards_and_retries(self):
+        main = ast.parse(inspect.getsource(ns.main)).body[0]
+        branch = next(node for node in ast.walk(main) if isinstance(node, ast.If)
+                      and ast.unparse(node.test) == "status == b'b'")
+        body = ast.unparse(branch)
+        self.assertIn("discard_agent_layer()", body)
+        self.assertLess(body.index("wait_proc_helper(outer_anchor"), body.index("discard_agent_layer()"))
+        self.assertEqual(ast.unparse(branch.body[-1]), "return 1")
+
+
+class AgentPackageRecording(unittest.TestCase):
+    STATUS = "Package: base-pkg\nStatus: install ok installed\n"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        for name in ("UPPER", "BASE"):
+            (self.root / name.lower() / "var/lib/dpkg").mkdir(parents=True)
+            stack.enter_context(mock.patch.object(ns, name, str(self.root / name.lower())))
+        for name in ("PENDING", "ATTEMPTS"):
+            stack.enter_context(mock.patch.object(ns, name, str(self.root / name.lower())))
+        (self.root / "base/var/lib/dpkg/status").write_text(self.STATUS)
+        self.logged = stack.enter_context(mock.patch.object(ns, "log"))
+        self.queried = []
+        self.real_pkg_set = ns.pkg_set
+        stack.enter_context(mock.patch.object(ns, "pkg_set", side_effect=self.pkg_set))
+
+    def pkg_set(self, admindir):
+        # Opening anything but a core-owned regular copy could block forever.
+        status = os.path.join(admindir, "status")
+        self.assertTrue(stat.S_ISREG(os.lstat(status).st_mode), status)
+        self.assertFalse(os.path.realpath(admindir).startswith(str(self.root)), admindir)
+        self.queried.append(Path(status).read_text())
+        return {"base-pkg"} | ({"agent-pkg"} if "agent-pkg" in self.queried[-1] else set())
+
+    def test_a_regular_status_is_copied_and_its_installs_are_queued(self):
+        (self.root / "upper/var/lib/dpkg/status").write_text(self.STATUS + "\nPackage: agent-pkg\n")
+        ns.record_agent_packages()
+        self.assertEqual(len(self.queried), 2)
+        self.assertEqual((self.root / "pending").read_text(), "agent-pkg")
+
+    def test_a_fifo_or_device_status_is_never_opened_by_dpkg(self):
+        status = self.root / "upper/var/lib/dpkg/status"
+        os.mkfifo(status)
+        started = time.monotonic()
+        ns.record_agent_packages()
+        self.assertLess(time.monotonic() - started, 5)
+        status.unlink()
+        os.symlink("/dev/zero", status)
+        ns.record_agent_packages()
+        self.assertEqual(self.queried, [])
+        self.assertFalse((self.root / "pending").exists())
+        self.assertIn("cannot read a package database", str(self.logged.call_args_list))
+
+    def test_a_linked_database_is_not_read_through(self):
+        other = self.root / "other-canvas"
+        (other / "dpkg").mkdir(parents=True)
+        (other / "dpkg/status").write_text(self.STATUS + "\nPackage: agent-pkg\n")
+        shutil.rmtree(self.root / "upper/var/lib/dpkg")
+        os.symlink(other / "dpkg", self.root / "upper/var/lib/dpkg")
+        ns.record_agent_packages()
+        self.assertEqual(self.queried, [])
+        self.assertFalse((self.root / "pending").exists())
+
+    def test_no_agent_database_records_nothing_quietly(self):
+        ns.record_agent_packages()
+        self.assertEqual(self.queried, [])
+        self.logged.assert_not_called()
+
+    def test_a_hung_query_reads_as_unreadable(self):
+        with mock.patch.object(ns.subprocess, "run", side_effect=subprocess.TimeoutExpired("dpkg-query", 1)) as run:
+            self.assertIsNone(self.real_pkg_set(str(self.root / "base/var/lib/dpkg")))
+        self.assertEqual(run.call_args.kwargs["timeout"], ns.DPKG_TIMEOUT_SECS)
+
+
+class HealBudget(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(mock.patch.object(ns, "ROOT", str(self.root)))
+        stack.enter_context(mock.patch.object(ns, "HEALS", str(self.root / "heal-times")))
+
+    def test_at_most_the_limit_per_window_persisting_across_restarts(self):
+        now = 1_800_000_000
+        for offset in range(ns.HEAL_LIMIT):
+            self.assertTrue(ns.claim_heal(now + offset))
+        self.assertFalse(ns.claim_heal(now + ns.HEAL_LIMIT))
+        self.assertFalse(ns.claim_heal(now + ns.HEAL_WINDOW_SECS - 1))
+        self.assertTrue(ns.claim_heal(now + ns.HEAL_WINDOW_SECS))
+        self.assertTrue(stat.S_ISREG(os.lstat(self.root / "heal-times").st_mode))
+        self.assertEqual(sorted(os.listdir(self.root)), ["heal-times"])
+
+    def test_corrupt_or_future_records_do_not_wedge_healing(self):
+        (self.root / "heal-times").write_bytes(b"garbage \xff -5 " + b"9" * 30)
+        self.assertTrue(ns.claim_heal(1_800_000_000))
+        (self.root / "heal-times").write_text("\n".join(["1900000000"] * 5))
+        self.assertTrue(ns.claim_heal(1_800_000_000))
+
+    def test_a_planted_link_is_neither_followed_nor_written(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "target"
+            target.write_text("keep")
+            os.symlink(target, self.root / "heal-times")
+            with self.assertRaises(OSError) as error:
+                ns.claim_heal(1_800_000_000)
+            self.assertEqual(error.exception.errno, errno.ELOOP)
+            self.assertEqual(target.read_text(), "keep")
+
+
+class LiveWatchdog(unittest.TestCase):
+    def setUp(self):
+        self.clock = [1000.0]
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(mock.patch.object(ns.time, "monotonic", side_effect=lambda: self.clock[0]))
+        self.claim = stack.enter_context(mock.patch.object(ns, "claim_heal", return_value=True))
+        self.logged = stack.enter_context(mock.patch.object(ns, "log"))
+
+    def verdicts(self, results):
+        probe = mock.Mock(side_effect=results)
+        watchdog = ns.ToolchainWatchdog(probe)
+        self.clock[0] += ns.WATCHDOG_INTERVAL_SECS - 1
+        self.assertFalse(watchdog.heal_due())
+        probe.assert_not_called()
+        out = []
+        for _ in results:
+            self.clock[0] += ns.WATCHDOG_INTERVAL_SECS
+            out.append(watchdog.heal_due())
+        return out
+
+    def test_a_single_blip_does_not_heal_but_two_consecutive_failures_do(self):
+        self.assertEqual(self.verdicts([False, True, False, False]), [False, False, False, True])
+        self.claim.assert_called_once()
+
+    def test_inconclusive_probes_neither_count_nor_reset(self):
+        self.assertEqual(self.verdicts([False, None, False]), [False, False, True])
+        self.assertEqual(self.verdicts([None, None, None]), [False, False, False])
+
+    def test_heal_limit_keeps_the_broken_sandbox_up_and_logs_each_probe(self):
+        self.claim.return_value = False
+        self.assertEqual(self.verdicts([False, False, False]), [False, False, False])
+        limit = [call for call in self.logged.call_args_list if "heal limit of 3 per hour reached" in call.args[0]]
+        self.assertEqual(len(limit), 2)
+
+    def test_an_unrecordable_heal_is_refused(self):
+        self.claim.side_effect = OSError(errno.ENOSPC, "full")
+        self.assertEqual(self.verdicts([False, False]), [False, False])
+        self.assertIn(f"cannot record a heal errno={errno.ENOSPC}", str(self.logged.call_args_list))
+
+    def test_ready_loop_heals_then_asks_the_supervisor_for_a_fresh_start(self):
+        main = ast.parse(inspect.getsource(ns.main)).body[0]
+        statements = main.body[-1].body
+        loop = next(index for index, node in enumerate(statements) if isinstance(node, ast.While))
+        function = ast.parse("def ready_loop():\n    init_pid = 4242").body[0]
+        function.body += statements[loop - 1:loop + 1]
+        verdicts = iter([False, False, True])
+        class Watchdog:
+            def __init__(self, probe):
+                self.probe = probe
+            def heal_due(self):
+                self.probe()
+                return next(verdicts)
+        heal = mock.Mock()
+        probe = mock.Mock(return_value=True)
+        scope = dict(vars(ns), ToolchainWatchdog=Watchdog, heal_worker_domain=heal,
+                     probe_worker_toolchain=probe,
+                     reap_owned_child=mock.Mock(side_effect=[None] * 3 + [AssertionError("loop never healed")]),
+                     slirp={"process": SimpleNamespace(poll=lambda: None)}, shutdown={"committed": False},
+                     init_process={"pidfd": 3}, outer_anchor={"pid": 7},
+                     time=SimpleNamespace(sleep=mock.Mock(), monotonic=time.monotonic), log=mock.Mock())
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[function], type_ignores=[])), "<ready-loop>", "exec"), scope)
+        self.assertEqual(scope["ready_loop"](), ns.ANCHOR_RESTART_EXIT)
+        heal.assert_called_once_with(scope["init_process"], scope["outer_anchor"])
+        self.assertTrue(scope["shutdown"]["committed"])
+        scope["log"].assert_called_with("worker toolchain broken; rebuilding sandbox")
+        probe.assert_called_with(4242, scope["init_process"])
+        self.assertEqual(probe.call_count, 3)
+
+    def test_heal_unpublishes_and_kills_the_worker_before_discarding_its_layer(self):
+        events = []
+        init, outer = {"pidfd": 3}, {"pid": 7}
+        with mock.patch.object(ns, "drop_pid_file", side_effect=lambda: events.append("unpublish")), \
+                mock.patch.object(ns, "release_worker_process", side_effect=lambda owner: events.append(("kill", owner))), \
+                mock.patch.object(ns, "wait_proc_helper", side_effect=lambda owner, timeout: events.append(("reap", owner, timeout))), \
+                mock.patch.object(ns, "discard_agent_layer", side_effect=lambda: events.append("discard")):
+            ns.heal_worker_domain(init, outer)
+        self.assertEqual(events, ["unpublish", ("kill", init), ("reap", outer, ns.PROC_REAP_TIMEOUT_SECS), "discard"])
+
+
+class WorkerProbe(unittest.TestCase):
+    def worker(self):
+        pid = os.fork()
+        if pid == 0:
+            time.sleep(60)
+            os._exit(0)
+        def reap():
+            try:
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+            except (ProcessLookupError, ChildProcessError):
+                pass
+        self.addCleanup(reap)
+        pidfd = os.pidfd_open(pid, 0)
+        self.addCleanup(lambda: os.close(pidfd) if pidfd is not None else None)
+        return pid, {"pidfd": pidfd, "verified": True, "start_time": ns.start_time(pid)}
+
+    def test_probe_enters_pinned_worker_namespaces_and_trusts_only_exit_status(self):
+        pid, owner = self.worker()
+        everything = len(ns.TOOLCHAIN_PROBES)
+        for results, expected in (([0] * everything, True), ([0, 127], False), ([126], False),
+                                  ([None, 127], False), ([0, 1, 0, 0], None), ([None, 0, 0, 0], None),
+                                  ([0, 0, -9, 0], None)):
+            calls = []
+            def run(argv, fds):
+                for fd in fds:
+                    os.fstat(fd)
+                calls.append((argv, list(fds)))
+                return results[len(calls) - 1]
+            with mock.patch.object(ns, "run_bounded", side_effect=run):
+                self.assertIs(ns.probe_worker_toolchain(pid, owner), expected)
+            self.assertEqual(len(calls), len(results), results)
+            for (argv, fds), probe in zip(calls, ns.TOOLCHAIN_PROBES):
+                root, user, mnt, pid_ns, net, ipc = (f"/proc/self/fd/{fd}" for fd in fds)
+                self.assertEqual(argv, ["/usr/bin/nsenter", f"--user={user}", f"--mount={mnt}", f"--pid={pid_ns}",
+                                        f"--net={net}", f"--ipc={ipc}", f"--root={root}", f"--wd={root}",
+                                        "--setuid", "0", "--setgid", "0", "--", *probe])
+                for fd in fds:
+                    with self.assertRaises(OSError):
+                        os.fstat(fd)
+
+    def test_unverified_dead_or_reused_worker_is_inconclusive_and_never_probed(self):
+        pid, owner = self.worker()
+        with mock.patch.object(ns, "run_bounded") as run:
+            for change in ({"verified": False}, {"start_time": owner["start_time"] + 1}, {"pidfd": None}):
+                with self.subTest(change=change):
+                    self.assertIsNone(ns.probe_worker_toolchain(pid, {**owner, **change}))
+            os.kill(pid, signal.SIGKILL)
+            select.select([owner["pidfd"]], [], [], 5)
+            self.assertIsNone(ns.probe_worker_toolchain(pid, owner))
+            os.waitpid(pid, 0)
+            self.assertIsNone(ns.probe_worker_toolchain(pid, owner))
+            run.assert_not_called()
+
+    def test_run_bounded_reports_exit_status_and_kills_a_hung_probe_session(self):
+        self.assertEqual(ns.run_bounded([sys.executable, "-c", "print('ignored')"], []), 0)
+        self.assertEqual(ns.run_bounded([sys.executable, "-c", "raise SystemExit(3)"], []), 3)
+        read, write = os.pipe()
+        self.addCleanup(os.close, read)
+        script = ("import os, time\n"
+                  "if os.fork() == 0:\n"
+                  f"    os.write({write}, str(os.getpid()).encode())\n"
+                  "    time.sleep(60)\n"
+                  "time.sleep(60)\n")
+        started = time.monotonic()
+        try:
+            self.assertIsNone(ns.run_bounded([sys.executable, "-c", script], [write], timeout=1))
+        finally:
+            os.close(write)
+        self.assertLess(time.monotonic() - started, 10)
+        grandchild = int(os.read(read, 32))
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                with open(f"/proc/{grandchild}/stat") as file:
+                    if file.read().rsplit(")", 1)[1].split()[0] == "Z":
+                        break
+            except (FileNotFoundError, ProcessLookupError):
+                break
+            self.assertLess(time.monotonic(), deadline, "probe descendant survived the timeout")
+            time.sleep(0.02)
+
+
+class AnchorSupervisor(unittest.TestCase):
+    def supervise(self, codes):
+        text = (SCRIPT.parent / "entrypoint.sh").read_text()
+        function = re.search(r"^anchor_supervisor\(\) \{\n.*?^\}\n", text, re.M | re.S).group(0)
+        restart = re.search(r"^ANCHOR_RESTART_CODE=([0-9]+)$", text, re.M).group(1)
+        self.assertEqual(int(restart), ns.ANCHOR_RESTART_EXIT)
+        with tempfile.TemporaryDirectory() as directory:
+            runs = Path(directory) / "runs"
+            fake = Path(directory) / "agent-ns.py"
+            fake.write_text(f"#!{sys.executable}\nimport sys\nfrom pathlib import Path\n"
+                            f"runs = Path({str(runs)!r})\n"
+                            "count = len(runs.read_text().split()) if runs.exists() else 0\n"
+                            "runs.write_text('run\\n' * (count + 1))\n"
+                            f"codes = {codes!r}\n"
+                            "sys.exit(codes[count] if count < len(codes) else 1)\n")
+            fake.chmod(0o755)
+            script = ("set -euo pipefail\nsleep() { :; }\n" + f"ANCHOR_RESTART_CODE={restart}\n"
+                      + function.replace("/usr/local/bin/agent-ns.py", str(fake)) + "anchor_supervisor\n")
+            result = subprocess.run([shutil.which("bash"), "-c", script], capture_output=True, text=True, timeout=60)
+            return result, len(runs.read_text().split()) if runs.exists() else 0
+
+    def test_boot_failures_spend_three_attempts(self):
+        result, runs = self.supervise([1, 1, 1, 1])
+        self.assertEqual((result.returncode, runs), (1, 3))
+        self.assertIn("attempt 3/3", result.stderr)
+
+    def test_an_anchor_that_reached_ready_resets_the_attempt_budget(self):
+        result, runs = self.supervise([1, 75, 1, 1, 75, 75, 1, 1, 1])
+        self.assertEqual((result.returncode, runs), (1, 9))
+        self.assertEqual(result.stderr.count("restarting after readiness"), 3)
+        self.assertIn("attempt 3/3", result.stderr)
 
 
 if __name__ == "__main__":

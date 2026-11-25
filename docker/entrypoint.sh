@@ -93,14 +93,24 @@ export SATURN_TOOLS__BASH__WORKING_DIR="$R/workspace"
 export SATURN_TOOLS__BASH__NAMESPACE_PID_FILE="$NS_PID_FILE"
 export SATURN_TOOLS__BASH__NAMESPACE_ROOT="$R/agentroot/merged"
 
+# agent-ns.py exits with this after its domain reached ready (e.g. a heal).
+ANCHOR_RESTART_CODE=75
 anchor_supervisor() {
   CHILD_PID=""
   trap '[[ -z "$CHILD_PID" ]] || kill -TERM "$CHILD_PID" 2>/dev/null; wait "$CHILD_PID" 2>/dev/null; exit 0' TERM INT
-  for tries in 1 2 3; do
+  local tries=0 status
+  while (( tries < 3 )); do
+    status=0
     /usr/local/bin/agent-ns.py &
     CHILD_PID=$!
-    wait "$CHILD_PID" || true
-    echo "[entrypoint] isolated worker exited; attempt $tries/3" >&2
+    wait "$CHILD_PID" || status=$?
+    if [[ "$status" == "$ANCHOR_RESTART_CODE" ]]; then
+      tries=0
+      echo "[entrypoint] isolated worker restarting after readiness" >&2
+    else
+      tries=$((tries + 1))
+      echo "[entrypoint] isolated worker exited; attempt $tries/3" >&2
+    fi
     sleep 1
   done
   return 1

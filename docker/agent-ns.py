@@ -157,7 +157,24 @@ BASE, UPPER, WORK, MERGED = (f"{ROOT}/{d}" for d in ("base", "upper", "work", "m
 STAMP = f"{ROOT}/base.imageid"
 PENDING = f"{ROOT}/pending-packages"
 ATTEMPTS = f"{ROOT}/pending-attempts"
+HEALS = f"{ROOT}/heal-times"
 MAX_REINSTALL_ATTEMPTS = 3
+# Base-image system trees whose deletion by an agent is reverted at boot.
+PROTECTED_ROOTS = ("usr", "bin", "sbin", "lib", "lib32", "lib64", "libx32")
+OPAQUE_XATTRS = ("trusted.overlay.opaque", "user.overlay.opaque")
+SCRUB_MAX_ENTRIES, SCRUB_MAX_DEPTH = 1_000_000, 64
+# What the runtime execs inside the worker: env, then bash -c.
+TOOLCHAIN_PROBES = (("/bin/true",), ("/usr/bin/env", "/bin/true"),
+                    ("/bin/bash", "-c", "true"), ("/bin/sh", "-c", "true"))
+PROBE_TIMEOUT_SECS = 30
+# nsenter's exit when exec of the probe fails; any other non-zero is ambiguous.
+PROBE_EXEC_FAILED = (126, 127)
+WATCHDOG_INTERVAL_SECS, WATCHDOG_FAILURES = 60, 2
+# Bounds watchdog heals; boot-time wipes stay unbounded so boot never bricks.
+HEAL_LIMIT, HEAL_WINDOW_SECS = 3, 3600
+DPKG_TIMEOUT_SECS, DPKG_STATUS_LIMIT = 120, 64 * 2**20
+# Shared with entrypoint.sh: the domain reached ready, so restart it afresh.
+ANCHOR_RESTART_EXIT = 75
 # The base copy is most of the image; a volume that cannot hold it plus the DB
 # should decline rather than run itself out of space mid-copy.
 MIN_FREE_BYTES = 2 * 1024**3
@@ -352,14 +369,55 @@ def pkg_set(admindir):
     Failing open either way is wrong: an unreadable base would make every
     package look agent-installed, an unreadable upper would lose them all.
     """
-    out = subprocess.run(
-        ["dpkg-query", "--admindir", admindir, "-f", "${db:Status-Abbrev}\t${Package}\n", "-W"],
-        capture_output=True,
-        text=True,
-    )
+    try:
+        out = subprocess.run(
+            ["dpkg-query", "--admindir", admindir, "-f", "${db:Status-Abbrev}\t${Package}\n", "-W"],
+            capture_output=True,
+            text=True,
+            timeout=DPKG_TIMEOUT_SECS,
+        )
+    except subprocess.TimeoutExpired:
+        return None
     if out.returncode:
         return None
     return parse_pkg_lines(out.stdout)
+
+
+def copy_dpkg_status(root, destination):
+    """Copy root's dpkg status into a new admindir; False when it has none.
+
+    Read without following links and only as a bounded regular file: dpkg-query
+    on the agent's own path would block on a FIFO or read another tree.
+    """
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open(root, flags | os.O_DIRECTORY)
+    try:
+        for part in ("var", "lib", "dpkg"):
+            try:
+                child = os.open(part, flags | os.O_DIRECTORY, dir_fd=fd)
+            except FileNotFoundError:
+                return False
+            os.close(fd)
+            fd = child
+        try:
+            status = os.open("status", flags | os.O_NONBLOCK, dir_fd=fd)
+        except FileNotFoundError:
+            return False
+    finally:
+        os.close(fd)
+    try:
+        info = os.fstat(status)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > DPKG_STATUS_LIMIT:
+            raise OSError(errno.EINVAL, "dpkg status is not a bounded regular file")
+        os.mkdir(destination, 0o700)
+        with open(os.path.join(destination, "status"), "wb") as copy:
+            while chunk := os.read(status, 2**20):
+                copy.write(chunk)
+                if copy.tell() > DPKG_STATUS_LIMIT:
+                    raise OSError(errno.EFBIG, "dpkg status grew past its limit")
+    finally:
+        os.close(status)
+    return True
 
 
 def parse_pkg_lines(text):
@@ -383,10 +441,15 @@ def record_agent_packages():
     dpkg database would shadow the new one, leaving dpkg describing the old
     image's package set while the libraries beneath it changed.
     """
-    upper_db = f"{UPPER}/var/lib/dpkg"
-    if not os.path.exists(f"{upper_db}/status"):
-        return
-    have, base = pkg_set(upper_db), pkg_set(f"{BASE}/var/lib/dpkg")
+    with tempfile.TemporaryDirectory(prefix="saturn-dpkg-") as scratch:
+        upper_db, base_db = (os.path.join(scratch, name) for name in ("upper", "base"))
+        try:
+            if not copy_dpkg_status(UPPER, upper_db):
+                return
+            copied = copy_dpkg_status(BASE, base_db)
+        except OSError:
+            copied = False
+        have, base = (pkg_set(upper_db), pkg_set(base_db)) if copied else (None, None)
     if have is None or base is None:
         log("cannot read a package database -- not recording for reinstall")
         return
@@ -448,6 +511,8 @@ def prepare_worker_apt():
     # Only called after pivot, namespace isolation, FD closure and diagnostic
     # freeze: these paths and any apt hook remain in the untrusted worker.
     content = APT_CONFIG
+    # A removed apt dir is benign agent state; refusing it would wipe the layer.
+    os.makedirs(os.path.dirname(APT_CONF), mode=0o755, exist_ok=True)
     directory = os.open(os.path.dirname(APT_CONF), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     temporary = None
     published = False
@@ -490,7 +555,10 @@ def prepare_worker_apt():
         if temporary is not None:
             os.unlink(temporary, dir_fd=directory)
         os.close(directory)
-    directory = os.open(APT_LISTS, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        directory = os.open(APT_LISTS, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return
     try:
         removed = False
         with os.scandir(directory) as entries:
@@ -552,7 +620,7 @@ def sanitize_root():
     """
     expect_dir = {"base", "upper", "work", "merged"}
     expect_file = {
-        os.path.basename(p) for p in (STAMP, PENDING, ATTEMPTS)
+        os.path.basename(p) for p in (STAMP, PENDING, ATTEMPTS, HEALS)
     }
     for name in os.listdir(ROOT):
         path = f"{ROOT}/{name}"
@@ -704,7 +772,10 @@ def build_base(uid, gid):
     # The upper goes with the base it was built against; what the agent
     # installed comes back via the recorded list, on a coherent dpkg state.
     for path in (BASE, UPPER, WORK):
-        shutil.rmtree(path, ignore_errors=True)
+        try:
+            remove_tree(path)
+        except OSError:
+            pass
     log("building agent base rootfs (takes about a minute)")
     os.makedirs(BASE, exist_ok=True)
     # Sealed while root copies and then chowns -R through it. `cp -a` recreates
@@ -752,6 +823,152 @@ def build_base(uid, gid):
     publish_base_stamp(want)
     log("agent base rootfs ready")
     return True
+
+
+class ScrubStopped(Exception):
+    """A fixed reason the protected-root scrub ended early."""
+
+
+def is_whiteout(info):
+    return stat.S_ISCHR(info.st_mode) and info.st_rdev == 0
+
+
+def lstat_at(name, directory):
+    try:
+        return os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
+def open_dir_at(name, directory, expected=None):
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory)
+    if expected is not None:
+        info = os.fstat(fd)
+        if (info.st_dev, info.st_ino) != (expected.st_dev, expected.st_ino):
+            os.close(fd)
+            raise ScrubStopped("an entry changed during the scrub")
+    return fd
+
+
+def strip_opaque(fd):
+    stripped = False
+    for name in OPAQUE_XATTRS:
+        try:
+            os.removexattr(fd, name)
+            stripped = True
+        except OSError as error:
+            if error.errno not in (errno.ENODATA, errno.ENOTSUP, errno.EPERM):
+                raise
+    return stripped
+
+
+def remove_tree(path, fds=()):
+    """Delete a tree of any depth without following links inside it.
+
+    Agent-built trees can nest past Python's recursion limit, which
+    shutil.rmtree would hit; GNU rm walks them iteratively.
+    """
+    done = subprocess.run(["rm", "-rf", "--one-file-system", "--", path], pass_fds=fds,
+                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if done.returncode or os.path.lexists(path):
+        raise OSError(errno.EIO, "cannot remove an agent tree")
+
+
+def remove_upper_entry(name, directory, info):
+    if stat.S_ISDIR(info.st_mode):
+        remove_tree(f"/proc/self/fd/{directory}/{name}", (directory,))
+    else:
+        os.unlink(name, dir_fd=directory)
+
+
+def scrub_tree(upper, base, depth, walk):
+    """Revert deletions inside one upper directory that base also holds."""
+    if depth > SCRUB_MAX_DEPTH:
+        raise ScrubStopped("depth limit reached")
+    walk["reverted"] += strip_opaque(upper)
+    with os.scandir(upper) as entries:
+        for entry in entries:
+            walk["entries"] -= 1
+            if walk["entries"] < 0:
+                raise ScrubStopped("entry limit reached")
+            scrub_entry(upper, base, entry.name, depth, walk)
+
+
+def scrub_entry(upper, base, name, depth, walk):
+    mine, original = lstat_at(name, upper), lstat_at(name, base)
+    if mine is None or original is None:
+        return
+    if is_whiteout(mine):
+        os.unlink(name, dir_fd=upper)
+        walk["reverted"] += 1
+        return
+    # Any other replacement is an install or upgrade, and is kept.
+    if not (stat.S_ISDIR(mine.st_mode) and stat.S_ISDIR(original.st_mode)):
+        return
+    child = open_dir_at(name, upper, mine)
+    try:
+        child_base = open_dir_at(name, base)
+        try:
+            scrub_tree(child, child_base, depth + 1, walk)
+        finally:
+            os.close(child_base)
+    finally:
+        os.close(child)
+
+
+def scrub_protected_deletions():
+    """Revert agent deletions of base system files before the overlay mounts.
+
+    Whiteouts and opaque markers over base entries go, as does any top-level
+    entry standing in for a base one. Installs and upgraded files stay.
+    """
+    upper = base = None
+    walk = {"entries": SCRUB_MAX_ENTRIES, "reverted": 0}
+    try:
+        upper = os.open(UPPER, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        base = os.open(BASE, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        for name in PROTECTED_ROOTS:
+            mine, original = lstat_at(name, upper), lstat_at(name, base)
+            if mine is None or original is None:
+                continue
+            if stat.S_ISLNK(original.st_mode):
+                same = (stat.S_ISLNK(mine.st_mode)
+                        and os.readlink(name, dir_fd=upper) == os.readlink(name, dir_fd=base))
+                if not same:
+                    remove_upper_entry(name, upper, mine)
+                    walk["reverted"] += 1
+            elif stat.S_ISDIR(original.st_mode) and not stat.S_ISDIR(mine.st_mode):
+                remove_upper_entry(name, upper, mine)
+                walk["reverted"] += 1
+            else:
+                scrub_entry(upper, base, name, 0, walk)
+    except ScrubStopped as stopped:
+        log(f"protected system scrub stopped early: {stopped}")
+    except OSError as error:
+        log(f"protected system scrub failed errno={error.errno or 0}")
+    except Exception as error:
+        log(f"protected system scrub failed: {type(error).__name__}")
+    finally:
+        for fd in (upper, base):
+            if fd is not None:
+                os.close(fd)
+    if walk["reverted"]:
+        log(f"reverted {walk['reverted']} agent deletions under protected system roots")
+    return walk["reverted"]
+
+
+def discard_agent_layer():
+    """Release the worker tree, then delete the agent's upper and work layers."""
+    # Its installs come back through the reinstall list on the fresh layer.
+    try:
+        record_agent_packages()
+    except Exception:
+        log("cannot record agent packages before discarding the agent layer")
+    # The staging namespace owns these mounts; release the entire tree before
+    # discarding a layer underneath overlayfs.
+    subprocess.run(["/usr/bin/umount", "--recursive", MERGED], check=True)
+    for path in (UPPER, WORK):
+        remove_tree(path)
 
 
 
@@ -892,6 +1109,12 @@ def observe_worker_exit(status, wait_status):
     status[3] = 1
 
 
+def failed_after_freeze(status):
+    stage = status[1]
+    return (status[0] == ord("e") and status[2] == 1 and stage < len(WORKER_STAGES)
+            and WORKER_STAGES[stage] in ("executable-sanity", "package-reinstall"))
+
+
 def worker_diagnostic(status):
     stage_id = status[1]
     stage = WORKER_STAGES[stage_id] if stage_id < len(WORKER_STAGES) else "unknown"
@@ -995,6 +1218,8 @@ def wait_ready(status, pid, timeout, progress=None):
             "the active worker operation is not observable")
     def failure(stage, message):
         if progress is not None:
+            if stage != "timeout":
+                log("worker diagnostic " + worker_diagnostic(status))
             return progress.fail(stage)
         return RuntimeError(message + "; " + worker_diagnostic(status))
     while status[0] == 0:
@@ -1007,6 +1232,11 @@ def wait_ready(status, pid, timeout, progress=None):
             progress.poll()
         time.sleep(0.05)
     result = bytes(status[:1])
+    if failed_after_freeze(status):
+        # Only agent-controlled code ran after the freeze, so a forged error
+        # can request no more than the wipe the worker could do itself.
+        log("worker diagnostic " + worker_diagnostic(status))
+        result = b"b"
     if result not in (b"x", b"f", b"b"):
         raise failure("readiness-rejected", "worker setup failed")
     if progress is not None:
@@ -1481,6 +1711,17 @@ def read_exact(fd, count, timeout=120):
     return data
 
 
+def toolchain_healthy():
+    """Whether every executable the runtime launches in the worker still runs."""
+    for argv in TOOLCHAIN_PROBES:
+        try:
+            if subprocess.run(argv, timeout=PROBE_TIMEOUT_SECS).returncode:
+                return False
+        except (OSError, subprocess.SubprocessError):
+            return False
+    return True
+
+
 def anchor(uid, gid, ready_w, go_r, status):
     # /dev/tty is safe only with no inherited core controlling terminal.
     worker_stage(status, "detach-session")
@@ -1537,7 +1778,7 @@ def anchor(uid, gid, ready_w, go_r, status):
     os.environ["HOME"] = "/root"
     worker_stage(status, "executable-sanity")
     freeze_worker_diagnostic(status)
-    if subprocess.run(["/bin/true"]).returncode:
+    if not toolchain_healthy():
         status[0] = ord("b")
         os._exit(13)
     prepare_worker_apt()
@@ -1585,6 +1826,135 @@ def publish_manifest(pid):
         if os.path.exists(tmp):
             os.unlink(tmp)
 
+
+
+def run_bounded(argv, fds, timeout=PROBE_TIMEOUT_SECS):
+    """argv's exit code, or None past the timeout, when its session is killed."""
+    with hold_shutdown_signals() as previous:
+        process = subprocess.Popen(
+            argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin"}, pass_fds=fds, start_new_session=True,
+            preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK, previous))
+    try:
+        return process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None
+    finally:
+        if process.returncode is None:
+            # The unreaped leader keeps its group id from being reused.
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+
+
+def probe_worker_toolchain(pid, ownership):
+    """Run the toolchain probes in the live worker; None when inconclusive.
+
+    Only the exit status of the core's nsenter is trusted, never worker output.
+    """
+    fds = []
+    try:
+        for suffix in ("root", "ns/user", "ns/mnt", "ns/pid", "ns/net", "ns/ipc"):
+            flags = os.O_DIRECTORY if suffix == "root" else 0
+            fds.append(os.open(f"/proc/{pid}/{suffix}", os.O_RDONLY | os.O_CLOEXEC | flags))
+        process = ownership["pidfd"]
+        if (process is None or not ownership["verified"] or start_time(pid) != ownership.get("start_time")
+                or select.select([process], [], [], 0)[0]):
+            return None
+        root, user, mnt, pid_ns, net, ipc = (f"/proc/self/fd/{fd}" for fd in fds)
+        enter = ["/usr/bin/nsenter", f"--user={user}", f"--mount={mnt}", f"--pid={pid_ns}",
+                 f"--net={net}", f"--ipc={ipc}", f"--root={root}", f"--wd={root}",
+                 "--setuid", "0", "--setgid", "0", "--"]
+        # Load, a kill or an nsenter fault must not wipe a healthy layer.
+        verdict = True
+        for argv in TOOLCHAIN_PROBES:
+            code = run_bounded([*enter, *argv], fds)
+            if code in PROBE_EXEC_FAILED:
+                return False
+            if code != 0:
+                verdict = None
+        return verdict
+    except (OSError, ValueError, IndexError):
+        return None
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
+def claim_heal(now):
+    """Record a heal now, unless HEAL_LIMIT already ran within the window."""
+    directory = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    temporary = None
+    try:
+        recent = []
+        try:
+            fd = os.open(os.path.basename(HEALS), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                         dir_fd=directory)
+        except FileNotFoundError:
+            pass
+        else:
+            try:
+                info = os.fstat(fd)
+                if stat.S_ISREG(info.st_mode) and info.st_size <= 4096:
+                    for token in os.read(fd, 4097).split():
+                        if token.isdigit() and 0 <= now - int(token) < HEAL_WINDOW_SECS:
+                            recent.append(int(token))
+            finally:
+                os.close(fd)
+        if len(recent) >= HEAL_LIMIT:
+            return False
+        recent.append(int(now))
+        fd, temporary = tempfile.mkstemp(prefix=".heal-times-", dir=ROOT)
+        with os.fdopen(fd, "w") as file:
+            file.write("\n".join(str(moment) for moment in recent))
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, HEALS)
+        temporary = None
+        os.fsync(directory)
+        return True
+    finally:
+        if temporary is not None:
+            os.unlink(temporary)
+        os.close(directory)
+
+
+class ToolchainWatchdog:
+    """Probes a ready worker; asks for a heal after consecutive failures."""
+
+    def __init__(self, probe):
+        self.probe = probe
+        self.next_probe = time.monotonic() + WATCHDOG_INTERVAL_SECS
+        self.failures = 0
+
+    def heal_due(self):
+        if time.monotonic() < self.next_probe:
+            return False
+        healthy = self.probe()
+        self.next_probe = time.monotonic() + WATCHDOG_INTERVAL_SECS
+        if healthy is None:
+            return False
+        self.failures = 0 if healthy else self.failures + 1
+        if self.failures < WATCHDOG_FAILURES:
+            return False
+        try:
+            if claim_heal(time.time()):
+                return True
+        except OSError as error:
+            log(f"worker toolchain broken; cannot record a heal errno={error.errno or 0}; sandbox left as is")
+            return False
+        log(f"worker toolchain broken; heal limit of {HEAL_LIMIT} per hour reached; sandbox left as is")
+        return False
+
+
+def heal_worker_domain(init_process, outer_anchor):
+    """Kill the ready worker, then discard its agent layer."""
+    drop_pid_file()
+    release_worker_process(init_process)
+    wait_proc_helper(outer_anchor, PROC_REAP_TIMEOUT_SECS)
+    discard_agent_layer()
 
 
 def cleanup_worker_domain(go_w, ready_r, init_process, outer_anchor, slirp, readiness, setup=None):
@@ -1645,6 +2015,7 @@ def main():
     for d in (UPPER, WORK, MERGED):
         os.makedirs(d, exist_ok=True)
         os.lchown(d, uid, gid)
+    scrub_protected_deletions()
     worker_mounts(uid, gid)
     pending = pending_restore_snapshot()
     progress = None
@@ -1710,14 +2081,11 @@ def main():
         status = wait_ready(readiness, pid, APT_TIMEOUT_SECS * 2 + 120, progress)
         if status == b"b":
             log(str(progress.fail("readiness-rejected")))
+            log("worker sandbox failed its toolchain checks; discarding the agent layer")
             wait_proc_helper(outer_anchor, PROC_REAP_TIMEOUT_SECS)
             pid = None
             init_pid = None
-            # The staging namespace now owns these mounts; release the entire
-            # tree before discarding a corrupt layer underneath overlayfs.
-            subprocess.run(["/usr/bin/umount", "--recursive", MERGED], check=True)
-            for path in (UPPER, WORK):
-                shutil.rmtree(path)
+            discard_agent_layer()
             shutdown["committed"] = True
             return 1
         if status == b"f":
@@ -1727,16 +2095,24 @@ def main():
         publish_manifest(init_pid)
         progress.emit("ready")
         log("isolated agent domain ready")
+        watchdog = ToolchainWatchdog(lambda: probe_worker_toolchain(init_pid, init_process))
         while True:
             wait_status = reap_owned_child(outer_anchor, os.WNOHANG)
             if wait_status is not None:
                 pid = None
                 init_pid = None
                 shutdown["committed"] = True
-                return 1
+                return ANCHOR_RESTART_EXIT
             if slirp["process"].poll() is not None:
                 shutdown["committed"] = True
-                return 1
+                return ANCHOR_RESTART_EXIT
+            if watchdog.heal_due():
+                log("worker toolchain broken; rebuilding sandbox")
+                heal_worker_domain(init_process, outer_anchor)
+                pid = None
+                init_pid = None
+                shutdown["committed"] = True
+                return ANCHOR_RESTART_EXIT
             time.sleep(0.2)
     except BaseException as error:
         shutdown["committed"] = True
