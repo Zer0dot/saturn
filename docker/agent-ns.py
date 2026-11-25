@@ -488,16 +488,32 @@ def reinstall_pending(pkgs=None):
     if not pkgs:
         return True
     log(f"reinstalling {len(pkgs)} agent packages")
+    deadline = time.monotonic() + 2 * APT_TIMEOUT_SECS
+
+    def apt(*argv, **kwargs):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(argv, 0)
+        return subprocess.run(argv, timeout=min(remaining, APT_TIMEOUT_SECS), **kwargs)
+
+    def install(names):
+        return apt("/usr/bin/apt-get", "install", "-y", "--no-install-recommends",
+                   "--", *names).returncode
+
     # Only the install decides the outcome: a flaky index refresh must not burn
     # an attempt when the packages themselves went in fine.
     try:
-        subprocess.run(
-            ["/usr/bin/apt-get", "update", "-qq"], timeout=APT_TIMEOUT_SECS
-        )
-        rc = subprocess.run(
-            ["/usr/bin/apt-get", "install", "-y", "--no-install-recommends", "--", *pkgs],
-            timeout=APT_TIMEOUT_SECS,
-        ).returncode
+        refreshed = apt("/usr/bin/apt-get", "update", "-qq").returncode == 0
+        rc = install(pkgs)
+        # One name from a source the wipe removed must not sink the whole set.
+        # Only a refreshed index knows more than the installed packages.
+        if rc and refreshed:
+            names = apt("/usr/bin/apt-cache", "pkgnames", capture_output=True, text=True)
+            known = set(names.stdout.split()) if names.returncode == 0 else set()
+            available = [p for p in pkgs if p in known]
+            if available and len(available) < len(pkgs):
+                log(f"skipping {len(pkgs) - len(available)} packages no apt source provides")
+                rc = install(available)
     except subprocess.TimeoutExpired:
         log("reinstall timed out")
         return False

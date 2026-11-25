@@ -376,6 +376,76 @@ class AttemptBudget(unittest.TestCase):
         self.assertFalse(os.path.exists(ns.ATTEMPTS))
 
 
+class ReinstallPending(unittest.TestCase):
+    """Fake apt: installs fail while any name lacks a configured source."""
+
+    def run_reinstall(self, pkgs, index, update_rc=0, pkgnames_rc=0):
+        installs = []
+
+        def fake(argv, **kwargs):
+            if argv[:2] == ("/usr/bin/apt-get", "update"):
+                return SimpleNamespace(returncode=update_rc)
+            if argv[:2] == ("/usr/bin/apt-cache", "pkgnames"):
+                return SimpleNamespace(returncode=pkgnames_rc, stdout="\n".join(index))
+            names = list(argv[argv.index("--") + 1:])
+            installs.append(names)
+            return SimpleNamespace(returncode=0 if set(names) <= set(index) else 100)
+
+        with mock.patch.object(ns.subprocess, "run", side_effect=fake), \
+                mock.patch.object(ns, "log"):
+            ok = ns.reinstall_pending(pkgs)
+        return ok, installs
+
+    def test_unavailable_names_are_skipped_and_the_rest_install(self):
+        ok, installs = self.run_reinstall(
+            ["ffmpeg", "tailscale", "docker.io"], ["ffmpeg", "docker.io", "sl"])
+        self.assertTrue(ok)
+        self.assertEqual(installs, [["ffmpeg", "tailscale", "docker.io"],
+                                    ["ffmpeg", "docker.io"]])
+
+    def test_a_failed_refresh_never_filters_against_installed_names(self):
+        ok, installs = self.run_reinstall(["ffmpeg", "tailscale"], ["ffmpeg"], update_rc=100)
+        self.assertFalse(ok)
+        self.assertEqual(installs, [["ffmpeg", "tailscale"]])
+
+    def test_unreadable_index_keeps_the_failure(self):
+        ok, installs = self.run_reinstall(["ffmpeg", "tailscale"], ["ffmpeg"], pkgnames_rc=1)
+        self.assertFalse(ok)
+        self.assertEqual(len(installs), 1)
+
+    def test_nothing_available_keeps_the_failure(self):
+        ok, installs = self.run_reinstall(["tailscale"], ["ffmpeg"])
+        self.assertFalse(ok)
+        self.assertEqual(len(installs), 1)
+
+    def test_a_failure_with_every_name_known_is_not_retried(self):
+        def fake(argv, **kwargs):
+            if argv[:2] == ("/usr/bin/apt-cache", "pkgnames"):
+                return SimpleNamespace(returncode=0, stdout="ffmpeg")
+            return SimpleNamespace(returncode=100 if "install" in argv else 0)
+
+        with mock.patch.object(ns.subprocess, "run", side_effect=fake) as run, \
+                mock.patch.object(ns, "log"):
+            self.assertFalse(ns.reinstall_pending(["ffmpeg"]))
+        self.assertEqual(sum("install" in c.args[0] for c in run.call_args_list), 1)
+
+    def test_retries_share_one_bounded_apt_budget(self):
+        clock = [0.0]
+
+        def fake(argv, timeout, **kwargs):
+            self.assertLessEqual(timeout, ns.APT_TIMEOUT_SECS)
+            clock[0] += ns.APT_TIMEOUT_SECS
+            if argv[:2] == ("/usr/bin/apt-cache", "pkgnames"):
+                return SimpleNamespace(returncode=0, stdout="ffmpeg")
+            return SimpleNamespace(returncode=100 if "install" in argv else 0)
+
+        with mock.patch.object(ns.subprocess, "run", side_effect=fake) as run, \
+                mock.patch.object(ns.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(ns, "log"):
+            self.assertFalse(ns.reinstall_pending(["ffmpeg", "tailscale"]))
+        self.assertEqual(len(run.call_args_list), 2)
+
+
 class SanitizeRoot(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
