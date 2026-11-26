@@ -38,7 +38,7 @@ anyhow = "1"
 tempfile = "3"
 # Pinned to the runtime's version: the mock's whole job is to satisfy this
 # exact client, and a bump has already silently broken parallel tool calls.
-genai = { git = "https://github.com/Zer0dot/rust-genai.git", rev = "c508eb6400dcacf5e1f086fe1a61ae5740f4f91f" }
+genai = { git = "https://github.com/Zer0dot/rust-genai.git", rev = "da3c040ee6c6dfdd2014c783d7ecdff5b2cae8ec" }
 futures = "0.3"
 
 [[bin]]

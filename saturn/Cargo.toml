@@ -21,7 +21,7 @@ fuzzing = []
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net", "process", "fs"] }
 
 # LLM client
-genai = { git = "https://github.com/Zer0dot/rust-genai.git", rev = "c508eb6400dcacf5e1f086fe1a61ae5740f4f91f" }
+genai = { git = "https://github.com/Zer0dot/rust-genai.git", rev = "da3c040ee6c6dfdd2014c783d7ecdff5b2cae8ec" }
 
 # Database
 sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite"] }

@@ -8,6 +8,7 @@ pub mod llm_retry;
 mod message_builder;
 mod png;
 mod prompt;
+pub(crate) mod prompt_cache;
 mod setup;
 mod streaming;
 mod webp;

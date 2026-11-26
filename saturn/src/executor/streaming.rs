@@ -18,9 +18,8 @@ use tracing::{debug, info, warn};
 use super::message_builder::build_tool_results_message;
 use super::utilities::{
     args_fingerprint, cap_tool_response, check_failed_call_cap, check_send_message_dup_cap,
-    ensure_trailing_user, interrupted_tool_result_payload, is_refusal_stop, is_truncated_stop,
-    normalize_replayed_reasoning, partial_turn_to_save, record_tool_outcome, redact_tool_args,
-    with_tail_cache_breakpoint, TURN_MAX_OUTPUT_TOKENS,
+    interrupted_tool_result_payload, is_refusal_stop, is_truncated_stop, partial_turn_to_save,
+    prepare_request_messages, record_tool_outcome, redact_tool_args, TURN_MAX_OUTPUT_TOKENS,
 };
 use super::{ExecutorContext, ExecutorError};
 
@@ -427,6 +426,17 @@ impl ExecutorContext {
                 }
                 Some(Ok(ChatStreamEvent::End(end))) => {
                     self.flush_and_end_stream(&agent.id, &mut chunk_buffer, &mut reasoning_buffer);
+                    if let Some(usage) = &end.captured_usage {
+                        let cache = super::prompt_cache::CacheUsage::from_usage(usage);
+                        info!(
+                            agent_id = %agent.id,
+                            model = %self.model,
+                            prompt_tokens = ?usage.prompt_tokens,
+                            cache_read_tokens = ?cache.read_tokens,
+                            cache_write_tokens = ?cache.write_tokens,
+                            "Provider prompt cache usage"
+                        );
+                    }
                     if let Some(real) = end
                         .captured_usage
                         .as_ref()
@@ -698,21 +708,15 @@ impl ExecutorContext {
                     .unwrap_or_else(|e| e.into_inner());
                 crate::config::resolve_dispatch_provider(&overrides, self.model.as_str())
             };
-            // Fresh ChatRequest each iteration; cache breakpoint marks the
-            // last message so the prefix (tools+system+history) caches —
-            // set on the clone, never persistent `messages`, or markers
-            // accumulate across rounds. genai maps this per-provider.
-            // Reasoning normalize + trailing-role guard run on the clone too —
-            // DB history keeps reasoning and never sees the synthetic turn.
-            let mut chat_req = ChatRequest::new(with_tail_cache_breakpoint(ensure_trailing_user(
-                normalize_replayed_reasoning(
-                    messages.clone(),
-                    dispatch_provider,
-                    self.model.as_str(),
-                ),
-            )))
+            let mut chat_req = ChatRequest::new(prepare_request_messages(
+                messages.clone(),
+                dispatch_provider,
+                self.model.as_str(),
+            ))
             .with_tools(request_tools.defs.clone());
-            let mut options = self.chat_options(TURN_MAX_OUTPUT_TOKENS);
+            let identity = agent.ephemeral_parent_id.as_deref().unwrap_or(&agent.id);
+            let mut options =
+                self.cache_affinity(self.chat_options(TURN_MAX_OUTPUT_TOKENS), identity);
             // The provider's own prompt size calibrates the counted budgets
             // on adapters that report all of it (context::calibration).
             if context::calibration::calibrates_from_usage(self.model.as_str()) {
@@ -1139,38 +1143,20 @@ mod tests {
         );
     }
 
-    /// Source-grep pin: the outgoing request chain must nest
-    /// breakpoint(trailing_user(normalize_replayed_reasoning(…)))
-    /// — normalize first so the guard sees the final tail (the strip arm can
-    /// drop a reasoning-only assistant), breakpoint outermost so the cache
-    /// marker lands on the true last message. Reordering silently reopens the
-    /// assistant-prefill 400. Also pins the `dispatch_provider` argument —
-    /// passing `None` compiles and re-breaks the DeepSeek/Moonshot echo.
     #[test]
-    fn chat_request_chain_guards_trailing_role_in_order() {
-        let src = code_src();
-        assert!(
-            src.contains("with_tail_cache_breakpoint(ensure_trailing_user("),
-            "trailing-role guard must sit inside the cache-breakpoint wrapper"
-        );
-        let guard = src
-            .find("ensure_trailing_user(")
-            .expect("guard must be in the chat_req chain");
-        let norm = src
-            .find("normalize_replayed_reasoning(")
-            .expect("normalize must be in the chat_req chain");
-        assert!(
-            guard < norm,
-            "guard wraps normalize: normalize runs first, guard sees its output"
-        );
-        // Format-stable argument pin: `None` or a hardcoded model compiles
-        // fine but silently re-breaks the DeepSeek/Moonshot echo.
-        let call_window = &src[norm..norm + 200];
-        assert!(
-            call_window.contains("dispatch_provider")
-                && call_window.contains("self.model.as_str()"),
-            "normalize must receive dispatch_provider and self.model, got: {call_window}"
-        );
+    fn request_projection_guards_trailing_role_before_marking_cache() {
+        use genai::chat::{ChatMessage, ChatRole, ContentPart, MessageContent};
+        let messages = vec![
+            ChatMessage::system("standing"),
+            ChatMessage::user("question"),
+            ChatMessage::assistant(MessageContent::from_parts(vec![
+                ContentPart::ReasoningContent("private reasoning".into()),
+            ])),
+        ];
+        let projected = super::prepare_request_messages(messages, None, "claude-opus-4-8");
+        let last = projected.last().unwrap();
+        assert_eq!(last.role, ChatRole::User);
+        assert!(last.options.as_ref().unwrap().cache_control.is_some());
     }
 
     /// Source-grep pin: the mid-turn compaction rebuild must re-run history

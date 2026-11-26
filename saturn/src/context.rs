@@ -383,10 +383,11 @@ pub(crate) async fn compact_history_with_reconciliation(
 
     let archive_reference =
         (user_prompt != full_prompt).then(|| user_prompt.lines().next().unwrap_or("").to_owned());
-    let mut chat_req = ChatRequest::new(vec![
-        ChatMessage::system(system_prompt),
-        ChatMessage::user(user_prompt.clone()),
-    ]);
+    let mut chat_req =
+        ChatRequest::new(crate::executor::prompt_cache::with_cache_breakpoints(vec![
+            ChatMessage::system(system_prompt),
+            ChatMessage::user(user_prompt.clone()),
+        ]));
     let mut chat_options = chat_options.clone();
     let messages = &chat_req.messages;
 
@@ -887,15 +888,18 @@ mod tests {
             oauth["system"][0],
             serde_json::json!({"type":"text", "text":crate::claude_oauth::SYSTEM_PREFIX})
         );
-        assert_eq!(oauth["system"][1]["text"], byok["system"]);
-        assert!(byok["system"]
-            .as_str()
-            .unwrap()
-            .starts_with("You are a context compaction system."));
-        assert!(!byok["system"]
-            .as_str()
-            .unwrap()
-            .contains(crate::claude_oauth::SYSTEM_PREFIX));
+        assert_eq!(oauth["system"][1], byok["system"][0]);
+        let system = byok["system"][0]["text"].as_str().unwrap();
+        assert!(system.starts_with("You are a context compaction system."));
+        for request in [&oauth, &byok] {
+            let system = request["system"].as_array().unwrap().last().unwrap();
+            assert_eq!(system["cache_control"]["type"], "ephemeral");
+            let content = request["messages"][0]["content"].as_array().unwrap();
+            assert_eq!(
+                content.last().unwrap()["cache_control"]["type"],
+                "ephemeral"
+            );
+        }
     }
 
     #[test]

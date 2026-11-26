@@ -2,8 +2,7 @@ use crate::config::ContextConfig;
 use crate::db;
 use crate::events::{self, SystemEvent};
 use genai::chat::{
-    CacheControl, ChatMessage, ChatOptions, ChatRole, ContentPart, MessageContent, ToolCall,
-    ToolResponse,
+    ChatMessage, ChatOptions, ChatRole, ContentPart, MessageContent, ToolCall, ToolResponse,
 };
 use std::collections::HashMap;
 use tokio::sync::broadcast;
@@ -131,16 +130,14 @@ fn anthropic_effort_keyword(effort: &str) -> Option<&'static str> {
     }
 }
 
-/// Marks a single rolling prompt-cache breakpoint on the last message so the
-/// whole prefix (tools+system+history) is cached; next call reads the prefix
-/// and writes only the delta. One marker/request stays under Anthropic's
-/// 4-breakpoint limit. No-op on empty input. Provider-agnostic: genai maps
-/// `CacheControl` per provider.
-pub(super) fn with_tail_cache_breakpoint(mut messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
-    if let Some(last) = messages.last_mut() {
-        last.options = Some(CacheControl::Ephemeral.into());
-    }
-    messages
+pub(super) fn prepare_request_messages(
+    messages: Vec<ChatMessage>,
+    provider: Option<crate::provider_keys::ProviderName>,
+    model: &str,
+) -> Vec<ChatMessage> {
+    super::prompt_cache::with_cache_breakpoints(ensure_trailing_user(normalize_replayed_reasoning(
+        messages, provider, model,
+    )))
 }
 
 /// Per-tool-response char cap so one chatty response can't blow the round's
@@ -445,6 +442,17 @@ impl ExecutorContext {
         Ok((history, projected))
     }
 
+    pub(super) fn cache_affinity(&self, options: ChatOptions, identity: &str) -> ChatOptions {
+        let overrides = self
+            .models_overrides
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let endpoint = overrides
+            .get(self.model.as_str())
+            .and_then(|entry| entry.endpoint.as_deref());
+        super::prompt_cache::with_affinity(options, self.model.as_str(), endpoint, identity)
+    }
+
     /// Provider shim at a given effort; shared by both builders below.
     fn provider_options(&self, effort: &str) -> ChatOptions {
         let dispatch_provider = {
@@ -530,7 +538,7 @@ impl ExecutorContext {
         let mut attempt = 0;
         let outcome = loop {
             attempt += 1;
-            let options = self.compaction_chat_options();
+            let options = self.cache_affinity(self.compaction_chat_options(), agent_id);
             let result = crate::context::compact_history_with_reconciliation(
                 &self.pool,
                 agent_id,
@@ -1133,7 +1141,7 @@ mod tests {
     use super::*;
     use crate::context;
     use crate::provider_keys::ProviderName;
-    use genai::chat::MessageContent;
+    use genai::chat::{CacheControl, MessageContent};
 
     #[test]
     fn off_plus_moonshot_sends_thinking_disabled_body() {
@@ -2144,46 +2152,6 @@ mod tests {
         // Non-silent causes never save here — the framing-notice path owns them.
         assert!(partial_turn_to_save(OperatorStop, "partial", "").is_none());
         assert!(partial_turn_to_save(Terminated, "partial", "").is_none());
-    }
-
-    #[test]
-    fn tail_cache_breakpoint_marks_only_the_last_message() {
-        let msgs = vec![
-            ChatMessage::system("sys"),
-            ChatMessage::user("u1"),
-            ChatMessage::assistant("a1"),
-        ];
-        let marked = with_tail_cache_breakpoint(msgs);
-        // Exactly one cache_control marker, on the final message.
-        let with_cc: Vec<usize> = marked
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| {
-                m.options
-                    .as_ref()
-                    .and_then(|o| o.cache_control.clone())
-                    .is_some()
-            })
-            .map(|(i, _)| i)
-            .collect();
-        assert_eq!(
-            with_cc,
-            vec![2],
-            "only the last message gets the breakpoint"
-        );
-        assert!(matches!(
-            marked[2]
-                .options
-                .as_ref()
-                .and_then(|o| o.cache_control.clone()),
-            Some(CacheControl::Ephemeral)
-        ));
-    }
-
-    #[test]
-    fn tail_cache_breakpoint_handles_empty() {
-        // No panic, no marker, on an empty message list.
-        assert!(with_tail_cache_breakpoint(Vec::new()).is_empty());
     }
 
     #[test]
