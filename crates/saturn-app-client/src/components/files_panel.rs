@@ -9,7 +9,7 @@ use crate::helpers::camera_anim::animate_camera_to;
 use crate::helpers::dom::{add_listener, ListenerHandle};
 use crate::helpers::format::{relative_time, truncate_text};
 use crate::models::{
-    AgentPanelWidth, Camera, FileRef, FilesState, GraphState, NodePositions, UiState,
+    AgentPanelWidth, Camera, CameraState, FileRef, FilesState, GraphState, NodePositions, UiState,
 };
 use crate::net::api::BASE_URL;
 
@@ -154,6 +154,7 @@ pub fn FilesPanel() -> Element {
 #[component]
 fn FileRow(file: FileRef) -> Element {
     let mut ui = use_context::<Signal<UiState>>();
+    let cam = use_context::<Signal<CameraState>>();
     let graph = use_context::<Signal<GraphState>>();
     let positions = use_context::<Signal<NodePositions>>();
     let panel_width = use_context::<Signal<AgentPanelWidth>>();
@@ -192,7 +193,7 @@ fn FileRow(file: FileRef) -> Element {
         let target = {
             let mut ui_w = ui.write();
             // Never zoom out below 1× for the jump.
-            let zoom = ui_w.camera.zoom.max(1.0);
+            let zoom = cam.peek().camera.zoom.max(1.0);
             let target = Camera {
                 x: (vw - panel_w) / 2.0 - nx * zoom,
                 y: vh / 2.0 - ny * zoom,
@@ -207,7 +208,7 @@ fn FileRow(file: FileRef) -> Element {
             target
         };
         // `ui` guard dropped above so the helper can take its own write guard.
-        animate_camera_to(ui, target, 250.0);
+        animate_camera_to(cam, target, 250.0);
     };
 
     rsx! {

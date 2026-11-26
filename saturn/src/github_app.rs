@@ -9,6 +9,7 @@
 
 use crate::config::GithubConfig;
 use crate::credentials::CredentialKey;
+use reqwest::Method;
 use serde::Deserialize;
 use sqlx::SqlitePool;
 use std::collections::HashMap;
@@ -160,6 +161,19 @@ struct ConversionOwner {
     login: String,
 }
 
+/// A GitHub REST request with the standard Accept/User-Agent headers.
+fn gh_req(
+    method: Method,
+    url: impl reqwest::IntoUrl,
+    timeout_secs: u64,
+) -> reqwest::RequestBuilder {
+    reqwest::Client::new()
+        .request(method, url)
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", "saturn")
+        .timeout(Duration::from_secs(timeout_secs))
+}
+
 /// Exchange a single-use manifest `code` for the new App's credentials.
 /// `code` IS the auth — unauthenticated POST, no App JWT.
 ///
@@ -168,11 +182,7 @@ struct ConversionOwner {
 /// the code in the URL) nor the response body.
 pub async fn exchange_manifest_code(api_base: &str, code: &str) -> Result<CapturedApp, String> {
     let url = format!("{api_base}/app-manifests/{code}/conversions");
-    let resp = reqwest::Client::new()
-        .post(&url)
-        .header("Accept", "application/vnd.github+json")
-        .header("User-Agent", "saturn")
-        .timeout(Duration::from_secs(15))
+    let resp = gh_req(Method::POST, &url, 15)
         .send()
         .await
         .map_err(|_| "manifest conversion request failed".to_string())?;
@@ -402,13 +412,7 @@ pub async fn mint_installation_token(
     }
 
     let resp = send_jwt_authed(creds, now, |jwt| {
-        reqwest::Client::new()
-            .post(&url)
-            .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "saturn")
-            .bearer_auth(jwt)
-            .json(&body)
-            .timeout(Duration::from_secs(15))
+        gh_req(Method::POST, &url, 15).bearer_auth(jwt).json(&body)
     })
     .await?;
 
@@ -458,12 +462,7 @@ pub async fn fetch_installation(
 ) -> Result<InstallationMeta, String> {
     let url = format!("{}/app/installations/{}", creds.api_base, installation_id);
     let resp = send_jwt_authed(creds, now, |jwt| {
-        reqwest::Client::new()
-            .get(&url)
-            .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "saturn")
-            .bearer_auth(jwt)
-            .timeout(Duration::from_secs(15))
+        gh_req(Method::GET, &url, 15).bearer_auth(jwt)
     })
     .await?;
     if !resp.status().is_success() {
@@ -492,12 +491,8 @@ pub async fn fetch_installation(
 
 async fn fetch_bot_user_id(creds: &AppCreds, jwt: &str, bot_login: &str) -> Option<i64> {
     let url = format!("{}/users/{}", creds.api_base, bot_login);
-    let resp = reqwest::Client::new()
-        .get(&url)
-        .header("Accept", "application/vnd.github+json")
-        .header("User-Agent", "saturn")
+    let resp = gh_req(Method::GET, &url, 15)
         .bearer_auth(jwt)
-        .timeout(Duration::from_secs(15))
         .send()
         .await
         .ok()?;
@@ -872,7 +867,6 @@ pub async fn list_installation_repositories(
     now: i64,
 ) -> Result<Vec<RepoInfo>, String> {
     let (token, _) = mint_installation_token(creds, installation_id, None, now).await?;
-    let client = reqwest::Client::new();
     let mut out = Vec::new();
     // 50-page cap guards runaway pagination; `truncated` flags a silent cutoff.
     let mut truncated = true;
@@ -881,12 +875,8 @@ pub async fn list_installation_repositories(
             "{}/installation/repositories?per_page=100&page={}",
             creds.api_base, page
         );
-        let resp = client
-            .get(&url)
-            .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "saturn")
+        let resp = gh_req(Method::GET, &url, 15)
             .bearer_auth(&token)
-            .timeout(Duration::from_secs(15))
             .send()
             .await
             .map_err(|e| format!("request failed: {e}"))?;
@@ -954,12 +944,7 @@ struct AppOwner {
 /// other failure is `Indeterminate` so callers never act on a transient error.
 pub async fn fetch_app(creds: &AppCreds, now: i64) -> AppProbe {
     let resp = send_jwt_authed(creds, now, |jwt| {
-        reqwest::Client::new()
-            .get(format!("{}/app", creds.api_base))
-            .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "saturn")
-            .bearer_auth(jwt)
-            .timeout(Duration::from_secs(10))
+        gh_req(Method::GET, format!("{}/app", creds.api_base), 10).bearer_auth(jwt)
     })
     .await;
     let resp = match resp {
@@ -1011,12 +996,8 @@ struct PatUserResp {
 /// failure is `Indeterminate` so callers never act on a transient error.
 /// SECURITY: the token is never logged; errors carry status only.
 pub async fn fetch_pat_user(api_base: &str, token: &str) -> PatProbe {
-    let resp = reqwest::Client::new()
-        .get(format!("{api_base}/user"))
-        .header("Accept", "application/vnd.github+json")
-        .header("User-Agent", "saturn")
+    let resp = gh_req(Method::GET, format!("{api_base}/user"), 10)
         .bearer_auth(token)
-        .timeout(Duration::from_secs(10))
         .send()
         .await;
     let resp = match resp {
@@ -1073,12 +1054,7 @@ pub async fn list_app_installations(
             creds.api_base, page
         );
         let resp = send_jwt_authed(creds, now, |jwt| {
-            reqwest::Client::new()
-                .get(&url)
-                .header("Accept", "application/vnd.github+json")
-                .header("User-Agent", "saturn")
-                .bearer_auth(jwt)
-                .timeout(Duration::from_secs(10))
+            gh_req(Method::GET, &url, 10).bearer_auth(jwt)
         })
         .await?;
         if !resp.status().is_success() {
@@ -1111,15 +1087,12 @@ pub async fn delete_installation(
     now: i64,
 ) -> Result<(), String> {
     let resp = send_jwt_authed(creds, now, |jwt| {
-        reqwest::Client::new()
-            .delete(format!(
-                "{}/app/installations/{}",
-                creds.api_base, installation_id
-            ))
-            .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "saturn")
-            .bearer_auth(jwt)
-            .timeout(Duration::from_secs(10))
+        gh_req(
+            Method::DELETE,
+            format!("{}/app/installations/{}", creds.api_base, installation_id),
+            10,
+        )
+        .bearer_auth(jwt)
     })
     .await?;
     let status = resp.status();

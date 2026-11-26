@@ -9,7 +9,7 @@ const {withResponse, withResponses, withEvent} = require('./ui-observe-response.
 module.exports.runManagementConfiguration = async ({page, api, check, until, settings, open, category, close, output}) => {
   const precreate = () => page.locator('#production-precreate-dialog');
   const management = () => settings().locator('#settings-agent-management');
-  // #512: management results are expiring notices in the shared stack; the old
+  // Management results are expiring notices in the shared stack; the old
   // dismiss-only status panel must never reappear.
   const results = () => page.locator('[data-toast-host] [data-toast-id]');
   const resultText = async () => (await results().allInnerTexts()).join('\n');
@@ -29,7 +29,7 @@ module.exports.runManagementConfiguration = async ({page, api, check, until, set
     await page.locator('body').focus(); await page.keyboard.press('c');
     await precreate().waitFor({state:'visible'});
   };
-  // Manage agents is a list plus inspector (#468): each agent's list row carries
+  // Manage agents is a list plus inspector: each agent's list row carries
   // its status and bulk checkbox; its actions render only in the selected
   // agent's inspector.
   const listRow = id => management().locator(`[id="settings-agents-row-${id}"]`);
@@ -216,7 +216,7 @@ module.exports.runManagementConfiguration = async ({page, api, check, until, set
         try{
           const mobile=await touch.newPage();await mobile.goto(page.url());await mobile.locator('[data-production-ui="opt-in"]').waitFor();
           await mobile.locator(`.ui-shell-agent-row[data-agent-id="${id}"]`).first().click();
-          // #443 hides the idle pencil everywhere; on touch the whole picture is the target.
+          // Hides the idle pencil everywhere; on touch the whole picture is the target.
           const edit=mobile.locator('.ui-shell-header-avatar-edit');
           const target=await edit.evaluate(node=>{const box=element=>{const {x,y,width,height}=element.getBoundingClientRect();return {x,y,width,height};};return {edit:box(node),avatar:box(node.parentElement)};});
           assert.deepEqual(target.edit,target.avatar,'touch target covers the whole picture');

@@ -511,6 +511,68 @@ class Manifest(unittest.TestCase):
             Path(ns.PID_FILE).write_text(json.dumps(record))
             self.assertFalse(ns.anchor_alive())
 
+    def test_check_ready_demands_a_live_worker_behind_a_root_private_manifest(self):
+        real_fstat = os.fstat
+        def as_root(fd):
+            info = list(real_fstat(fd))
+            info[stat.ST_UID] = 0
+            return os.stat_result(info)
+        isolated = lambda path: path.replace("/self/", "/core/")
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(ns, "PID_FILE", f"{tmp}/manifest"), \
+                mock.patch.object(ns.os, "readlink", side_effect=isolated):
+            ns.publish_manifest(os.getpid())
+            self.assertTrue(ns.anchor_alive())
+            self.assertFalse(ns.anchor_alive(private=True), "manifest is not root-owned")
+            with mock.patch.object(ns.os, "fstat", side_effect=as_root):
+                self.assertTrue(ns.anchor_alive(private=True))
+                os.chmod(ns.PID_FILE, 0o644)
+                self.assertFalse(ns.anchor_alive(private=True))
+                os.rename(ns.PID_FILE, f"{tmp}/real")
+                os.chmod(f"{tmp}/real", 0o600)
+                os.symlink(f"{tmp}/real", ns.PID_FILE)
+                self.assertFalse(ns.anchor_alive(private=True))
+                self.assertFalse(ns.anchor_alive(), "a linked manifest is never followed")
+
+    def test_check_ready_cli_exits_nonzero_without_a_manifest(self):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("SATURN_")}
+        env["SATURN_TOOLS__BASH__NAMESPACE_PID_FILE"] = f"/run/saturn-check-ready-{os.getpid()}.pid"
+        result = subprocess.run([sys.executable, str(SCRIPT), "--check-ready"], env=env,
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+
+    def test_atomic_write_replaces_links_without_following_and_leaves_no_temp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            victim = Path(tmp, "victim")
+            victim.write_text("untouched")
+            os.symlink(victim, Path(tmp, "state"))
+            directory = ns.open_dir(tmp)
+            try:
+                ns.atomic_write(directory, "state", "fresh")
+            finally:
+                os.close(directory)
+            self.assertEqual(victim.read_text(), "untouched")
+            self.assertFalse(Path(tmp, "state").is_symlink())
+            self.assertEqual(Path(tmp, "state").read_text(), "fresh")
+            self.assertEqual(stat.S_IMODE(os.stat(Path(tmp, "state")).st_mode), 0o600)
+            self.assertEqual(sorted(os.listdir(tmp)), ["state", "victim"])
+
+    def test_atomic_write_rollback_unpublishes_on_late_directory_sync_failure(self):
+        real_fsync = os.fsync
+        def failing(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError(errno.EIO, "injected")
+            real_fsync(fd)
+        for rollback in (False, True):
+            with self.subTest(rollback=rollback), tempfile.TemporaryDirectory() as tmp:
+                directory = ns.open_dir(tmp)
+                try:
+                    with mock.patch.object(ns.os, "fsync", side_effect=failing), \
+                            self.assertRaises(OSError):
+                        ns.atomic_write(directory, "stamp", "x", rollback=rollback)
+                finally:
+                    os.close(directory)
+                self.assertEqual(os.listdir(tmp), [] if rollback else ["stamp"])
+
     def test_old_pid_only_manifest_and_broken_json_fail_closed(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(ns, "PID_FILE", f"{tmp}/manifest"):
             for body in (str(os.getpid()), "{", "{}"):

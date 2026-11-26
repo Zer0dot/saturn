@@ -54,15 +54,7 @@ pub(super) fn handle_agent_spawned(
         let placement = positions.write().rekey_for_broadcast(&local_id, &id);
         if let Some((x, y, pinned)) = placement {
             if should_rebroadcast_draft_placement(peer) {
-                crate::net::ws::send_message(
-                    &ws_socket,
-                    &crate::net::ws::ClientMessage::PositionUpdate {
-                        node_id: id.clone(),
-                        x,
-                        y,
-                        pinned,
-                    },
-                );
+                crate::net::ws::send_position_update(&ws_socket, id.clone(), x, y, pinned);
             }
         }
         ui.write().rekey_node(&local_id, &id);
@@ -107,15 +99,7 @@ pub(super) fn handle_agent_spawned(
         };
         if let Some((x, y)) = seed {
             if should_broadcast_spawn_seed(positions.peek().authoritative, peer) {
-                crate::net::ws::send_message(
-                    &ws_socket,
-                    &crate::net::ws::ClientMessage::PositionUpdate {
-                        node_id: id,
-                        x,
-                        y,
-                        pinned: false,
-                    },
-                );
+                crate::net::ws::send_position_update(&ws_socket, id, x, y, false);
             }
         }
     }
@@ -357,8 +341,6 @@ fn sweep_action(node: Option<&AgentNode>, selected: bool, now_ms: f64) -> SweepA
 
 /// One linger-sweep attempt; performs the removal when it's due.
 fn sweep_step(ctx: SseSignals, id: &str) -> SweepAction {
-    let mut sim = ctx.sim;
-    let mut workstreams = ctx.workstreams;
     let selected = ctx.ui.peek().selected_node.as_deref() == Some(id);
     let action = sweep_action(
         ctx.graph.peek().nodes.get(id),
@@ -369,11 +351,7 @@ fn sweep_step(ctx: SseSignals, id: &str) -> SweepAction {
         SweepAction::Remove => {
             crate::trace!("[status] linger sweep id={} (remove node)", id);
             // Workstream is normally already taken at grey-out; defensive.
-            if let Some(ws_id) = crate::helpers::removal::drop_node_state(ctx.removal(), id, false)
-            {
-                workstreams.write().decrement(&ws_id);
-            }
-            sim.write().running = true;
+            crate::helpers::removal::drop_node_and_wake(ctx.removal(), id, false);
         }
         SweepAction::Defer => {
             crate::trace!("[status] linger sweep id={} deferred", id);

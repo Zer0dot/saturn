@@ -7,7 +7,6 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use dioxus::prelude::*;
-use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 
 use attachments::AttachmentChip;
@@ -143,8 +142,9 @@ pub fn MessageInput(agent_id: String) -> Element {
 
     let mut aid = use_signal(|| agent_id.clone());
     let mut resizing = use_signal(|| false);
-    let mut resize_start = use_signal(|| (0.0_f64, 0.0_f64)); // (mouse_y, height)
-                                                              // Re-expands takeover over a typed draft (banner trigger); restored on defer.
+    // (mouse_y, height)
+    let mut resize_start = use_signal(|| (0.0_f64, 0.0_f64));
+    // Banner re-expands the takeover over a typed draft; restored on defer.
     let mut force_open = use_signal(|| false);
     // Blocks double-submit across the takeover's answer/dismiss/defer controls.
     let mut sending_answer = use_signal(|| false);
@@ -206,7 +206,7 @@ pub fn MessageInput(agent_id: String) -> Element {
         }
         let id = textarea_id_for_effect.clone();
         // Defer to after Dioxus commits the new value into the DOM.
-        let cb = Closure::once(move || {
+        crate::helpers::dom::next_frame(move || {
             if let Some(ta) = web_sys::window()
                 .and_then(|w| w.document())
                 .and_then(|d| d.get_element_by_id(&id))
@@ -220,10 +220,6 @@ pub fn MessageInput(agent_id: String) -> Element {
                 let _ = style.set_property("height", &format!("{clamped}px"));
             }
         });
-        if let Some(win) = web_sys::window() {
-            let _ = win.request_animation_frame(cb.as_ref().unchecked_ref());
-        }
-        cb.forget();
     });
 
     let open_file_picker = move |_| {
@@ -335,7 +331,7 @@ pub fn MessageInput(agent_id: String) -> Element {
                 u.focus_composer = None;
             }
             let ta_id = format!("textarea-{current}");
-            let cb = Closure::once(move || {
+            crate::helpers::dom::next_frame(move || {
                 if let Some(ta) = web_sys::window()
                     .and_then(|w| w.document())
                     .and_then(|d| d.get_element_by_id(&ta_id))
@@ -344,10 +340,6 @@ pub fn MessageInput(agent_id: String) -> Element {
                     let _ = ta.focus();
                 }
             });
-            if let Some(win) = web_sys::window() {
-                let _ = win.request_animation_frame(cb.as_ref().unchecked_ref());
-            }
-            cb.forget();
         });
     }
 
@@ -907,7 +899,7 @@ fn commit_draft_name(
 
 /// rAF-deferred focus of the draft-name entry once it mounts.
 fn focus_draft_name(input_id: String) {
-    let cb = Closure::once(move || {
+    crate::helpers::dom::next_frame(move || {
         if let Some(input) = web_sys::window()
             .and_then(|w| w.document())
             .and_then(|d| d.get_element_by_id(&input_id))
@@ -916,10 +908,6 @@ fn focus_draft_name(input_id: String) {
             let _ = input.focus();
         }
     });
-    if let Some(win) = web_sys::window() {
-        let _ = win.request_animation_frame(cb.as_ref().unchecked_ref());
-    }
-    cb.forget();
 }
 
 #[cfg(test)]

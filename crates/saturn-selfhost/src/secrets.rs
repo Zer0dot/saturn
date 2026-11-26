@@ -1,6 +1,7 @@
 //! Independent boot/operator secrets persisted outside guest-visible mounts.
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -83,13 +84,15 @@ impl Secrets {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("creating secrets dir {}", parent.display()))?;
-            set_mode(parent, 0o700)?;
+            // Follows a symlinked config dir: users may relocate it deliberately.
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+                .with_context(|| format!("restricting secrets dir {}", parent.display()))?;
         }
         let body = format!(
             "{SESSION_KEY}={}\n{CREDENTIALS_KEY}={}\n{OPERATOR_KEY}={}\n",
             self.session_secret, self.credentials_key, self.operator_token
         );
-        write_private(path, body.as_bytes())
+        crate::fsutil::write_private_atomic(path, body.as_bytes())
     }
 
     /// As `KEY=value` env pairs for guest injection.
@@ -114,48 +117,6 @@ fn random_hex32() -> Result<String> {
     // platform RNG, which we surface rather than fall back to anything weaker.
     getrandom::fill(&mut buf).map_err(|e| anyhow::anyhow!("OS RNG unavailable: {e}"))?;
     Ok(hex::encode(buf))
-}
-
-#[cfg(unix)]
-fn set_mode(path: &Path, mode: u32) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))
-        .with_context(|| format!("setting mode {mode:o} on {}", path.display()))
-}
-
-#[cfg(not(unix))]
-fn set_mode(_path: &Path, _mode: u32) -> Result<()> {
-    Ok(())
-}
-
-/// Write `bytes` to `path` with no window where the file is readable by anyone
-/// but the owner, and no torn file on a mid-write crash: create a sibling temp
-/// `0600` *at creation* (not chmod-after, which leaves a umask-readable gap),
-/// write, then atomically rename over the target.
-#[cfg(unix)]
-pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::fs::OpenOptions;
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-
-    let tmp = path.with_extension("env.tmp");
-    // Clear any temp a previous crash left behind so create_new can't trip on it.
-    let _ = fs::remove_file(&tmp);
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
-        .with_context(|| format!("creating secrets temp {}", tmp.display()))?;
-    f.write_all(bytes)
-        .with_context(|| format!("writing secrets temp {}", tmp.display()))?;
-    f.sync_all().ok();
-    fs::rename(&tmp, path).with_context(|| format!("installing secrets file {}", path.display()))
-}
-
-#[cfg(not(unix))]
-pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    fs::write(path, bytes).with_context(|| format!("writing secrets file {}", path.display()))
 }
 
 #[cfg(test)]
@@ -217,7 +178,7 @@ mod tests {
     #[test]
     fn persist_replaces_existing_atomically() {
         // `update` will re-persist over an existing file; the rename must swap it
-        // wholesale and leave no `.env.tmp` behind.
+        // wholesale and leave no temp behind.
         let dir = scratch();
         let path = dir.join("secrets.env");
         Secrets::generate().unwrap().persist(&path).unwrap();
@@ -225,7 +186,7 @@ mod tests {
         second.persist(&path).unwrap();
         assert_eq!(Secrets::load(&path).unwrap(), second);
         assert!(
-            !path.with_extension("env.tmp").exists(),
+            !crate::fsutil::temp_path(&path).exists(),
             "temp must not linger"
         );
     }

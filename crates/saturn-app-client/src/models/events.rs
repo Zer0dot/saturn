@@ -1,3 +1,5 @@
+use std::marker::PhantomData;
+
 use serde::Deserialize;
 
 use super::HistoryEntry;
@@ -19,14 +21,30 @@ pub struct SubQuestion {
     pub options: Vec<String>,
 }
 
-/// Monotonic sequencing for async Codex status reads. Every read takes a new
-/// ticket; only the newest ticket may write. This prevents a request that read
-/// the old healthy row just before `codex.auth_invalidated` from landing after
-/// the event and reopening authenticated UI actions.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct CodexStatusRequestRevision(u64);
+/// Monotonic sequencing for async sign-in status reads. Every read takes a new
+/// ticket; only the newest ticket may write, so a request that read the old
+/// healthy row just before `*.auth_invalidated` cannot land after the event
+/// and reopen authenticated UI actions. The epoch counts invalidations.
+pub struct StatusRequestRevision<S>(u64, u64, PhantomData<fn() -> S>);
 
-impl CodexStatusRequestRevision {
+impl<S> Clone for StatusRequestRevision<S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<S> Copy for StatusRequestRevision<S> {}
+impl<S> Default for StatusRequestRevision<S> {
+    fn default() -> Self {
+        Self(0, 0, PhantomData)
+    }
+}
+impl<S> PartialEq for StatusRequestRevision<S> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0 && self.1 == other.1
+    }
+}
+
+impl<S> StatusRequestRevision<S> {
     pub fn begin(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(1);
         self.0
@@ -35,50 +53,50 @@ impl CodexStatusRequestRevision {
     pub fn is_current(self, ticket: u64) -> bool {
         self.0 == ticket
     }
-}
 
-/// Fail closed on an authoritative `codex.auth_invalidated`: a mounted view
-/// keeps the account's plan/model readout, but every authenticated action
-/// (Refresh models) closes at once instead of discovering the lapse as a 409
-/// on click. `None` (hosted build, or never loaded) stays `None` — there is
-/// nothing to close.
-pub fn codex_status_after_auth_invalidation(
-    status: Option<super::CodexStatus>,
-) -> Option<super::CodexStatus> {
-    status.map(|s| super::CodexStatus {
-        needs_relogin: true,
-        ..s
-    })
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ClaudeStatusRequestRevision(u64, u64);
-
-impl ClaudeStatusRequestRevision {
     pub fn invalidate(&mut self) {
         self.begin();
         self.1 = self.1.wrapping_add(1);
     }
+
     pub fn invalidation_epoch(self) -> u64 {
         self.1
     }
+}
 
-    pub fn begin(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(1);
-        self.0
+pub type CodexStatusRequestRevision = StatusRequestRevision<super::CodexStatus>;
+pub type ClaudeStatusRequestRevision = StatusRequestRevision<super::ClaudeStatus>;
+
+pub trait SignInStatus {
+    fn mark_needs_relogin(&mut self);
+    fn is_authenticated(&self) -> bool;
+}
+
+impl SignInStatus for super::CodexStatus {
+    fn mark_needs_relogin(&mut self) {
+        self.needs_relogin = true;
     }
-
-    pub fn is_current(self, ticket: u64) -> bool {
-        self.0 == ticket
+    fn is_authenticated(&self) -> bool {
+        self.connected && !self.needs_relogin
     }
 }
 
-pub fn claude_status_after_auth_invalidation(
-    status: Option<super::ClaudeStatus>,
-) -> Option<super::ClaudeStatus> {
-    status.map(|s| super::ClaudeStatus {
-        needs_relogin: true,
-        ..s
+impl SignInStatus for super::ClaudeStatus {
+    fn mark_needs_relogin(&mut self) {
+        self.needs_relogin = true;
+    }
+    fn is_authenticated(&self) -> bool {
+        self.connected && !self.needs_relogin
+    }
+}
+
+/// Fail closed on an authoritative `*.auth_invalidated`: a mounted view keeps
+/// the account's plan/model readout, but every authenticated action closes at
+/// once instead of surfacing the lapse as a 409. `None` stays `None`.
+pub fn status_after_auth_invalidation<S: SignInStatus>(status: Option<S>) -> Option<S> {
+    status.map(|mut s| {
+        s.mark_needs_relogin();
+        s
     })
 }
 
@@ -531,7 +549,7 @@ mod tests {
             models: vec!["gpt-5.5".to_string()],
             ..Default::default()
         };
-        let after = codex_status_after_auth_invalidation(Some(before.clone())).unwrap();
+        let after = status_after_auth_invalidation(Some(before.clone())).unwrap();
         assert!(after.needs_relogin, "authenticated actions must close");
         assert!(after.connected, "the credential row still exists");
         assert_eq!(after.plan, before.plan);
@@ -540,14 +558,17 @@ mod tests {
 
     #[test]
     fn codex_invalidation_is_idempotent_and_never_invents_a_status() {
-        let once = codex_status_after_auth_invalidation(Some(super::super::CodexStatus {
+        let once = status_after_auth_invalidation(Some(super::super::CodexStatus {
             connected: true,
             needs_relogin: true,
             ..Default::default()
         }));
-        let twice = codex_status_after_auth_invalidation(once.clone());
+        let twice = status_after_auth_invalidation(once.clone());
         assert_eq!(once, twice);
-        assert_eq!(codex_status_after_auth_invalidation(None), None);
+        assert_eq!(
+            status_after_auth_invalidation::<super::super::CodexStatus>(None),
+            None
+        );
     }
 
     #[test]
@@ -918,8 +939,8 @@ mod claude_auth_tests {
     }
     #[test]
     fn event_closes_authenticated_controls_without_advertising_absent_route() {
-        assert!(claude_status_after_auth_invalidation(None).is_none());
-        let value = claude_status_after_auth_invalidation(Some(super::super::ClaudeStatus {
+        assert!(status_after_auth_invalidation::<super::super::ClaudeStatus>(None).is_none());
+        let value = status_after_auth_invalidation(Some(super::super::ClaudeStatus {
             connected: true,
             models: vec!["anthropic::claude-test".into()],
             ..Default::default()

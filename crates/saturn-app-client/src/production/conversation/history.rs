@@ -401,6 +401,7 @@ pub(super) fn use_history(actions: Actions) -> History {
     let canonical_inputs = use_canonical_inputs(view, identity);
     let canonical = use_memo(move || canonical_inputs.read().project());
     let live = use_selected_stream(identity, streaming, stream);
+    let agent_text = use_memo(move || streaming.read().streams.get(&identity.read().0).cloned());
     let mut history = History {
         view,
         handoff,
@@ -648,18 +649,15 @@ pub(super) fn use_history(actions: Actions) -> History {
     let handoff_history = history.clone();
     use_effect(move || {
         let view = handoff_history.view.read();
-        let stream = streaming.read();
+        let agent_text = agent_text.read();
         let epoch = handoff_history.stream.read().epoch(&view.id);
         let selected = handoff_history.actions.ui.read().selected_node.clone();
-        let identity =
-            (streaming.read().streams.contains_key(&view.id) || view.loaded).then(|| {
-                ReadIdentity {
-                    agent: view.id.clone(),
-                    session: epoch.session,
-                    revision: epoch.revision,
-                    generation: view.generation,
-                }
-            });
+        let identity = (agent_text.is_some() || view.loaded).then(|| ReadIdentity {
+            agent: view.id.clone(),
+            session: epoch.session,
+            revision: epoch.revision,
+            generation: view.generation,
+        });
         let valid = selected.as_deref() == Some(view.id.as_str())
             && view.epoch == Some(epoch)
             && view.error.is_none()
@@ -694,7 +692,7 @@ pub(super) fn use_history(actions: Actions) -> History {
         let mut next = handoff.peek().clone();
         let expire = next.observe(
             if valid { identity } else { None },
-            stream.streams.get(&view.id).map(String::as_str),
+            agent_text.as_deref(),
             sequence,
             canonical_present,
         );

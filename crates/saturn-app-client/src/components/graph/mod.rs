@@ -19,8 +19,8 @@ use dioxus::prelude::*;
 
 use crate::helpers::color::user_color;
 use crate::models::{
-    AskUserState, AskedEdgesState, BoxSelectState, CurrentUserState, GraphState, NodePositions,
-    PointerState, PresenceState, SimState, UiState,
+    AskUserState, AskedEdgesState, BoxSelectState, CameraState, CurrentUserState, GraphState,
+    NodePositions, PointerState, PresenceState, SimState, UiState,
 };
 use node::NODE_RADIUS;
 
@@ -31,6 +31,7 @@ pub fn GraphLayer() -> Element {
     let positions = use_context::<Signal<NodePositions>>();
     let pointer = use_context::<Signal<PointerState>>();
     let ui = use_context::<Signal<UiState>>();
+    let cam = use_context::<Signal<CameraState>>();
     let sim = use_context::<Signal<SimState>>();
     let ask_user = use_context::<Signal<AskUserState>>();
     let asked_edges = use_context::<Signal<AskedEdgesState>>();
@@ -73,7 +74,6 @@ pub fn GraphLayer() -> Element {
     let selected = ui_read.selected_node.clone();
     // creating_node or restoring_agent arms click-to-place → ghost shows for both.
     let placing = ui_read.creating_node.is_some() || ui_read.restoring_agent.is_some();
-    let camera = ui_read.camera.clone();
     let dragging_node = ui_read.dragging_node.clone();
     drop(ui_read);
 
@@ -108,7 +108,7 @@ pub fn GraphLayer() -> Element {
         };
         let (vw, vh) = viewport_size();
         let (ax, ay) = ghost_screen_anchor(lx, ly, vw, vh);
-        camera.screen_to_world(ax, ay)
+        cam.read().camera.screen_to_world(ax, ay)
     } else {
         (0.0, 0.0)
     };

@@ -1,6 +1,6 @@
 //! `list_common_integrations` agent tool.
 //!
-//! Returns the curated MCP-integration catalog; the agent picks a slug to
+//! Returns the curated integration catalog; the agent picks a slug to
 //! pass to `install_common_integration`, avoiding manual-setup guesswork.
 
 use super::mcp_catalog::{catalog, WatcherCredentialStrategy};
@@ -63,19 +63,11 @@ pub async fn exec(_ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         // Env-var names only — never values — so the agent knows what to ask for.
         let mut halves: Vec<&'static str> = Vec::new();
         let mut env_vars: Vec<String> = Vec::new();
-        if let Some(mcp) = entry.mcp.as_ref() {
-            halves.push("mcp");
-            for c in &mcp.env_credentials {
-                env_vars.push(c.name.clone());
-            }
-        }
         if let Some(watcher) = entry.watcher.as_ref() {
             halves.push("watcher");
-            // ReuseFromCompanionMcp needs no new prompts; Collect prompts independently.
-            if let WatcherCredentialStrategy::Collect { specs } = &watcher.credential_strategy {
-                for c in specs {
-                    env_vars.push(c.name.clone());
-                }
+            let WatcherCredentialStrategy::Collect { specs } = &watcher.credential_strategy;
+            for c in specs {
+                env_vars.push(c.name.clone());
             }
         }
 

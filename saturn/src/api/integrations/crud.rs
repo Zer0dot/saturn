@@ -8,7 +8,7 @@ use crate::api::{db_error, error_response, AppState};
 use crate::db;
 use crate::events::{self, IntegrationActor, SystemEvent};
 use crate::tools;
-use crate::tools::ssrf_guard::validate_url_for_ssrf;
+use crate::tools::ssrf_guard::validate_url_for_ssrf_async;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -41,7 +41,7 @@ pub(super) async fn create_integration(
             // SSRF guard: reject non-public hosts (metadata/loopback/RFC1918/link-local)
             // unless the user approved this agent for the host.
             let grants = tools::ssrf_guard::agent_host_grants(&state.pool, &agent_id).await;
-            if let Err(reason) = validate_url_for_ssrf(&url, &grants) {
+            if let Err(reason) = validate_url_for_ssrf_async(&url, &grants).await {
                 return error_response(
                     StatusCode::BAD_REQUEST,
                     "invalid_url",
@@ -155,37 +155,26 @@ pub(super) async fn create_integration(
         }
     };
 
-    let row = match db::create_integration(
+    let row = match tools::integration_auth::create_attached_integration(
         &state.pool,
-        kind,
-        kind, // node_type mirrors kind
-        &name,
-        &config_json,
-        true, // discoverable
-        "self_only",
-        "user",
-        &user.id,
+        &state.events,
+        db::NewAttachedIntegration {
+            kind,
+            title: &name,
+            config: &config_json,
+            created_by_kind: "user",
+            created_by_id: &user.id,
+            agent_id: &agent_id,
+            next_fire_at: None,
+            webhook_token: None,
+        },
+        IntegrationActor::User(user.id.clone()),
     )
     .await
     {
         Ok(r) => r,
         Err(e) => return db_error(e),
     };
-
-    // Links integration to agent so it shows in GET /agents/{id}/integrations.
-    if let Err(e) = db::create_agent_integration(&state.pool, &agent_id, &row.id).await {
-        return db_error(e);
-    }
-
-    events::emit(
-        &state.events,
-        SystemEvent::IntegrationCreated {
-            id: row.id.clone(),
-            agent_id: agent_id.clone(),
-            kind: kind.to_string(),
-            by: IntegrationActor::User(user.id.clone()),
-        },
-    );
 
     let envelope = match build_envelope(&state, &agent_id, &row).await {
         Ok(env) => env,
@@ -397,7 +386,7 @@ async fn apply_config_patch(
                 // SSRF guard on update (mirrors the agent-tool gate) — blocks
                 // PUTting a metadata IP via REST.
                 let grants = tools::ssrf_guard::agent_host_grants(pool, agent_id).await;
-                if let Err(reason) = validate_url_for_ssrf(v, &grants) {
+                if let Err(reason) = validate_url_for_ssrf_async(v, &grants).await {
                     return Err(error_response(
                         StatusCode::BAD_REQUEST,
                         "invalid_url",

@@ -8,7 +8,7 @@ mod fork;
 mod import;
 mod read;
 
-use super::{error_response, AppState};
+use super::{db_error, error_response, AppState};
 use crate::db::Skill;
 use crate::skills;
 use axum::http::StatusCode;
@@ -114,32 +114,24 @@ struct SkillDetail {
     files: Vec<SupportingFileEntry>,
 }
 
-async fn enforce_size_cap(state: &AppState, name: &str) -> Result<(), Response> {
-    let root = skills_root(state);
+/// 413 when `actual` bytes exceed the per-skill cap.
+fn size_cap_error(state: &AppState, name: &str, actual: u64) -> Option<Response> {
     let cap = state.config.skills.max_skill_size_bytes;
-    let actual = match skills::storage::skill_total_size(&root, name) {
-        Ok(s) => s,
-        Err(e) => return Err(storage_error(e)),
-    };
-    if actual > cap {
-        return Err(error_response(
+    (actual > cap).then(|| {
+        error_response(
             StatusCode::PAYLOAD_TOO_LARGE,
             "skill_too_large",
-            &format!(
-                "Skill `{}` is {} bytes, exceeds max_skill_size_bytes={}",
-                name, actual, cap
-            ),
-        ));
-    }
-    Ok(())
+            &format!("Skill `{name}` is {actual} bytes, exceeds max_skill_size_bytes={cap}"),
+        )
+    })
 }
 
-fn db_error(e: sqlx::Error) -> Response {
-    error_response(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "db_error",
-        &format!("Database error: {}", e),
-    )
+/// [`size_cap_error`] over the skill as written to disk.
+fn on_disk_size_error(state: &AppState, name: &str) -> Option<Response> {
+    match skills::storage::skill_total_size(&skills_root(state), name) {
+        Ok(actual) => size_cap_error(state, name, actual),
+        Err(e) => Some(storage_error(e)),
+    }
 }
 
 fn storage_error(e: skills::storage::StorageError) -> Response {

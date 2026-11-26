@@ -55,23 +55,21 @@ pub fn render_default_system_prompt(workspace_mode: bool, uploads_dir: &str) -> 
         avatar_transform: None,
     };
 
-    if workspace_mode {
-        message_builder::build_system_prompt(
-            &agent,
+    let (workspace, shared) = if workspace_mode {
+        (
             Some(Path::new("/workspace/agents/preview")),
             Some(Path::new("/workspace/shared")),
-            &github_auth::GithubAccess::Unavailable,
-            uploads_dir,
         )
     } else {
-        message_builder::build_system_prompt(
-            &agent,
-            None,
-            None,
-            &github_auth::GithubAccess::Unavailable,
-            uploads_dir,
-        )
-    }
+        (None, None)
+    };
+    message_builder::build_system_prompt(
+        &agent,
+        workspace,
+        shared,
+        &github_auth::GithubAccess::Unavailable,
+        uploads_dir,
+    )
 }
 
 use crate::config::{ContextConfig, ResolvedTiers, ToolsConfig};
@@ -298,31 +296,38 @@ impl ExecutorContext {
         {
             Err(ExecutorError::Interrupted { cause }) => {
                 self.emit_interrupt_notice(&agent.id, cause).await?;
-                if matches!(
-                    cause,
-                    crate::interrupt::InterruptCause::OperatorStop
-                        | crate::interrupt::InterruptCause::Terminated
-                ) {
-                    let ids = match ids {
-                        Some(ids) => ids,
-                        None => db::get_next_message_batch(
-                            &self.pool,
-                            &agent.id,
-                            agent.workstream.as_deref(),
-                        )
-                        .await?
-                        .into_iter()
-                        .map(|message| message.id)
-                        .collect(),
-                    };
-                    self.consume_messages(&agent.id, &ids).await?;
-                }
+                self.consume_if_stopped(&agent, cause, ids).await?;
                 self.settle_fork_ask(&agent, &TurnEnd::Interrupted(cause))
                     .await?;
                 Ok(())
             }
             other => other,
         }
+    }
+
+    /// Stop and termination consume the accepted (else next) batch unanswered.
+    async fn consume_if_stopped(
+        &self,
+        agent: &Agent,
+        cause: crate::interrupt::InterruptCause,
+        ids: Option<Vec<String>>,
+    ) -> Result<(), ExecutorError> {
+        if !matches!(
+            cause,
+            crate::interrupt::InterruptCause::OperatorStop
+                | crate::interrupt::InterruptCause::Terminated
+        ) {
+            return Ok(());
+        }
+        let ids = match ids {
+            Some(ids) => ids,
+            None => db::get_next_message_batch(&self.pool, &agent.id, agent.workstream.as_deref())
+                .await?
+                .into_iter()
+                .map(|message| message.id)
+                .collect(),
+        };
+        self.consume_messages(&agent.id, &ids).await
     }
 
     async fn execute_batch_inner(
@@ -338,25 +343,8 @@ impl ExecutorContext {
         );
         let queued_control = { *interrupt_rx.borrow() };
         if let Some(cause) = queued_control {
-            if matches!(
-                cause,
-                crate::interrupt::InterruptCause::OperatorStop
-                    | crate::interrupt::InterruptCause::Terminated
-            ) {
-                let stopped = match accepted {
-                    Some(messages) => messages,
-                    None => {
-                        db::get_next_message_batch(
-                            &self.pool,
-                            &agent.id,
-                            agent.workstream.as_deref(),
-                        )
-                        .await?
-                    }
-                };
-                let ids: Vec<String> = stopped.into_iter().map(|message| message.id).collect();
-                self.consume_messages(&agent.id, &ids).await?;
-            }
+            let ids = accepted.map(|messages| messages.into_iter().map(|m| m.id).collect());
+            self.consume_if_stopped(agent, cause, ids).await?;
             self.emit_interrupt_notice(&agent.id, cause).await?;
             let mut end = TurnEnd::Interrupted(cause);
             self.settle_fork_ask(agent, &end).await?;
@@ -385,53 +373,40 @@ impl ExecutorContext {
         })
         .await?;
 
-        let mut history = self
-            .retry_read(&agent.id, retry, interrupt_rx, || {
-                db::get_history_messages(&self.pool, &agent.id)
-            })
+        let (history, aggregate_projected) = self
+            .load_provider_history(&agent.id, false, retry, interrupt_rx)
             .await?;
-        history = crate::context::reference_history_with_retry(
-            &self.pool,
-            &self.events,
-            &agent.id,
-            &history,
-            Some(self.archive()),
-            retry,
-            interrupt_rx,
-            llm_retry::RetryScope::Turn,
-        )
-        .await?;
-        self.normalize_history_for_provider(&agent.id, &mut history);
-        let aggregate_projected = self.bound_context(&mut history)?;
         let token_count = context::count_history_tokens(&history).max(if aggregate_projected {
-            self.compaction_trigger()
+            self.compaction_trigger(self.input_budget())
         } else {
             0
         });
         let history = match self
-            .pre_turn_compaction_with_retry(
-                &agent.id,
-                history,
-                token_count,
-                Some(interrupt_rx),
-                retry,
-            )
+            .pre_turn_compaction_with_retry(&agent.id, token_count, Some(interrupt_rx), retry)
             .await
         {
-            Ok(history) => history,
+            Ok(None) => history,
+            Ok(Some(compacted)) => {
+                self.provider_history(&agent.id, &compacted, retry, interrupt_rx)
+                    .await?
+            }
             // The in-turn guard will try bounded model-request recovery after
             // compaction; the authoritative history is not truncated.
             Err(ExecutorError::Compaction(context::CompactionError::SummaryInputTooLarge {
                 ..
             })) => {
-                self.reload_bounded_history(&agent.id, retry, interrupt_rx)
+                self.load_provider_history(&agent.id, true, retry, interrupt_rx)
                     .await?
+                    .0
             }
             Err(ExecutorError::InterruptedDuringCompaction { cause }) => {
                 let history = self
                     .retry_read(&agent.id, retry, interrupt_rx, || {
                         db::get_history_messages(&self.pool, &agent.id)
                     })
+                    .await?;
+                let history = self
+                    .provider_history(&agent.id, &history, retry, interrupt_rx)
                     .await?;
                 let github = self.resolve_github_access(&agent.id).await;
                 self.build_message_history(agent, &batch, history, &github, retry, interrupt_rx)

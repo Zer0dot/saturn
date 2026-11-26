@@ -842,9 +842,7 @@ fn scrub_boot_secrets(boot_dir: &Path, image: &Path) {
     let _ = fs::remove_file(image);
 }
 
-/// A rootfs we can boot: the dir exists and isn't empty. A partial/interrupted
-/// pull leaves `remove_dir_all`+recreate behind, so "non-empty" is a sufficient
-/// signal that a prior unpack completed.
+/// Whether any rootfs tree exists, sealed or not; boot trust uses the seal.
 fn is_rootfs_present(image_dir: &Path) -> bool {
     fs::read_dir(image_dir)
         .map(|mut d| d.next().is_some())
@@ -1020,8 +1018,8 @@ fn rotate_prev_log(path: &Path) {
     let _ = fs::rename(path, path.with_extension("log.1"));
 }
 
-/// Re-pull the image to the latest published bytes (rootfs swapped, `/data`
-/// volume untouched — it's a host dir, not part of the rootfs).
+/// Re-pull the image to the latest published bytes; the `/data` image is not
+/// part of the rootfs and stays untouched.
 pub fn update(cfg: &Config) -> Result<()> {
     // The re-pull deletes the rootfs the running guest is served from over
     // virtiofs — updating under a live VM would yank its root filesystem.
@@ -1179,9 +1177,7 @@ fn nuke_with_shutdown(
     // the run dir; nuke targets a different dir, so purge them explicitly.
     scrub_boot_secrets(&cfg.boot_dir(), &cfg.boot_env_image());
     if cfg.data_dir.exists() {
-        // Under libkrun-direct virtiofs the guest writes through as the host
-        // user (no subuid mapping), so a plain recursive remove suffices. The
-        // error arm is a safety net for stray permission quirks.
+        // Guest data lives in host-owned image files, so a plain remove suffices.
         match fs::remove_dir_all(&cfg.data_dir) {
             Ok(()) => println!("removed {}", cfg.data_dir.display()),
             Err(e) => println!("could not fully remove {} ({e})", cfg.data_dir.display()),

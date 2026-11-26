@@ -126,7 +126,7 @@ pub struct HttpIntegrationConfig {
     /// When set, resolves the credential by name instead of the `credential_id`
     /// FK — used when this integration reuses a credential collected by a
     /// sibling. If both are set, lookup-by-name wins.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_lookup_name: Option<String>,
 }
 

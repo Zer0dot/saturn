@@ -392,7 +392,7 @@ async fn post_tier_models(
             _ => t.powerful_alias.clone(),
         };
         let effort = after.efforts.get(tier).cloned().flatten();
-        // Explicitly posted tiers always emit (pre-#463 behavior).
+        // Explicitly posted tiers always emit.
         let posted = body.model(tier).is_some() || efforts.get(tier).is_some();
         let changed = alias(&before) != alias(&after)
             || before.efforts.get(tier).cloned().flatten() != effort;
@@ -423,9 +423,9 @@ async fn post_tier_models(
     StatusCode::NO_CONTENT.into_response()
 }
 
-/// Legacy clients refresh their effort display only on
-/// `settings.reasoning_effort_updated`; emit it whenever another route moves
-/// the default-tier effort alias (`GET /settings/reasoning-effort`).
+/// Effort displays refresh on `settings.reasoning_effort_updated`; emit it
+/// whenever another route moves the default-tier effort
+/// (`GET /settings/reasoning-effort`).
 pub(super) fn emit_legacy_effort_if_changed(state: &AppState, before: &str, user_id: &str) {
     let after = state
         .tiers
@@ -552,8 +552,8 @@ async fn post_default_tier(
     StatusCode::NO_CONTENT.into_response()
 }
 
-/// Deprecated alias for the default tier's effort; a non-adjustable default
-/// tier model reads as `"off"` so legacy clients keep a string value.
+/// The default tier's effort; a non-adjustable default tier model reads as
+/// `"off"` so the value is always a string.
 async fn get_reasoning_effort(State(state): State<AppState>) -> Response {
     let snap = state.tiers.read().expect("tiers RwLock poisoned").clone();
     let value = if snap.reasoning_effort.is_empty() {
@@ -569,7 +569,7 @@ struct PostReasoningEffortRequest {
     value: String,
 }
 
-/// Deprecated alias: writes the default tier's effort, validated against the
+/// Writes the default tier's effort, validated against the
 /// default tier's model like `POST /settings/tier-models`.
 async fn post_reasoning_effort(
     State(state): State<AppState>,

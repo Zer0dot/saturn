@@ -1,5 +1,7 @@
 use dioxus::prelude::*;
 
+use super::SettingsSection;
+
 use crate::helpers::format::{connection_dot_color, connection_status_label, last_event_label};
 use crate::models::{Action, ConnectionState, GraphState, Keymap, UiState};
 
@@ -27,12 +29,8 @@ pub fn ConnectionSection() -> Element {
     let nodes_hint = keymap.read().binding(Action::ToggleNodesSidebar).display();
 
     rsx! {
-        div {
-            class: "p-4 flex flex-col gap-3",
-            h4 {
-                class: "text-xs font-semibold uppercase tracking-wide text-gray-400",
-                "Connection"
-            }
+        SettingsSection {
+            title: "Connection",
             button {
                 class: "flex items-center justify-between text-xs font-mono w-full hover:opacity-80 transition-opacity",
                 title: "Toggle nodes panel ({nodes_hint})",

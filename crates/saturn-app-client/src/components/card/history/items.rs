@@ -178,7 +178,7 @@ fn tool_name_from_fields(part: &Value, fields: &[&str]) -> Option<String> {
     })
 }
 
-/// Extract the tool function name from a tool call or tool response entry's content.
+/// Tool function name from a call or response entry.
 fn extract_tool_name(content: &Value) -> String {
     if let Some(n) = get_tool_call(content).and_then(|v| tool_name_from_fields(v, CALL_NAME_FIELDS))
     {
@@ -369,7 +369,7 @@ pub(super) fn optimistic_sender(sender_info: &SenderInfo) -> (String, String) {
     )
 }
 
-/// Display-level item, may merge multiple history entries (e.g. tool call + response).
+/// Display row; may merge entries (tool call + response).
 #[derive(Clone, PartialEq)]
 pub(super) enum DisplayItem {
     UserMsg {
@@ -507,16 +507,14 @@ fn build_display_items_raw(
                 let ts_i64 = entry.created_at as i64;
                 let is_call = entry.role == "Assistant";
                 if is_call {
-                    // Leading text before a tool call ("thinking out loud") is emitted
-                    // first as a chat bubble, or it would be silently dropped.
+                    // Text before a tool call becomes a bubble first or it is dropped.
                     if let Some(text_content) = extract_text_parts(&entry.content) {
                         let mut text_entry = entry.clone();
                         text_entry.content = text_content;
                         items.push(DisplayItem::AssistantMsg(text_entry));
                     }
 
-                    // Parallel tool calls: one Assistant entry may carry N ToolCall parts,
-                    // paired with the Tool entry's N ToolResponse parts by call_id.
+                    // One Assistant entry may carry N calls; pair by call_id.
                     let calls = iter_tool_calls(&entry.content);
                     let next = entries.get(i + 1);
                     let has_result = next.is_some_and(|n| n.role == "Tool");

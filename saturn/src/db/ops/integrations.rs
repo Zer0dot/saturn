@@ -73,30 +73,114 @@ pub async fn create_integration(
     .execute(pool)
     .await?;
 
-    let parsed_config = match serde_json::from_str(config) {
-        Ok(v) => v,
-        Err(e) => {
-            tracing::warn!(
-                integration_id = %id,
-                error = %e,
-                "Integration created with unparseable config JSON; returning empty object"
-            );
-            serde_json::Value::default()
-        }
-    };
-
     Ok(Integration {
+        config: parse_new_config(&id, config),
         id,
         kind: kind.to_string(),
         node_type: node_type.to_string(),
         title: title.to_string(),
-        config: parsed_config,
         discoverable,
         scope: scope.to_string(),
         created_by_kind: created_by_kind.to_string(),
         created_by_id: created_by_id.to_string(),
         credential_id: None,
         next_fire_at: None,
+        last_fire_at: None,
+        created_at: ts,
+        updated_at: ts,
+    })
+}
+
+fn parse_new_config(id: &str, config: &str) -> serde_json::Value {
+    serde_json::from_str(config).unwrap_or_else(|e| {
+        tracing::warn!(
+            integration_id = %id,
+            error = %e,
+            "Integration created with unparseable config JSON; returning empty object"
+        );
+        serde_json::Value::default()
+    })
+}
+
+/// A discoverable `self_only` integration plus its first agent attachment.
+pub struct NewAttachedIntegration<'a> {
+    /// Also stored as `node_type`.
+    pub kind: &'a str,
+    pub title: &'a str,
+    pub config: &'a str,
+    pub created_by_kind: &'a str,
+    pub created_by_id: &'a str,
+    pub agent_id: &'a str,
+    pub next_fire_at: Option<i64>,
+    pub webhook_token: Option<&'a str>,
+}
+
+impl<'a> NewAttachedIntegration<'a> {
+    /// Created by `agent_id` and attached to it.
+    pub fn by_agent(kind: &'a str, title: &'a str, config: &'a str, agent_id: &'a str) -> Self {
+        Self {
+            kind,
+            title,
+            config,
+            created_by_kind: "agent",
+            created_by_id: agent_id,
+            agent_id,
+            next_fire_at: None,
+            webhook_token: None,
+        }
+    }
+}
+
+/// Inserts the row and its attachment in one transaction, so no integration
+/// is ever left unattached by a failed second write.
+pub async fn create_attached_integration(
+    pool: &SqlitePool,
+    new: &NewAttachedIntegration<'_>,
+) -> Result<Integration, sqlx::Error> {
+    let id = new_id();
+    let ts = now();
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO integrations (id, kind, node_type, title, config, discoverable, scope, created_by_kind, created_by_id, credential_id, next_fire_at, last_fire_at, webhook_token, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 1, 'self_only', ?, ?, NULL, ?, NULL, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(new.kind)
+    .bind(new.kind)
+    .bind(new.title)
+    .bind(new.config)
+    .bind(new.created_by_kind)
+    .bind(new.created_by_id)
+    .bind(new.next_fire_at)
+    .bind(new.webhook_token)
+    .bind(ts)
+    .bind(ts)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO agent_integrations (id, agent_id, integration_id, created_at)
+         VALUES (?, ?, ?, ?)",
+    )
+    .bind(new_id())
+    .bind(new.agent_id)
+    .bind(&id)
+    .bind(ts)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    Ok(Integration {
+        config: parse_new_config(&id, new.config),
+        id,
+        kind: new.kind.to_string(),
+        node_type: new.kind.to_string(),
+        title: new.title.to_string(),
+        discoverable: true,
+        scope: "self_only".to_string(),
+        created_by_kind: new.created_by_kind.to_string(),
+        created_by_id: new.created_by_id.to_string(),
+        credential_id: None,
+        next_fire_at: new.next_fire_at,
         last_fire_at: None,
         created_at: ts,
         updated_at: ts,

@@ -621,7 +621,7 @@ fn switch_fallback_veil_is_opaque_at_full_cover_and_keeps_the_prefixed_test() {
     assert!(!css.contains("or (-webkit-backdrop-filter"));
 }
 
-/// #548 for every tone: idle and armed lay out the same two overlaid labels
+/// For every tone: idle and armed lay out the same two overlaid labels
 /// (only their opacity changes), so arming never changes the width. The
 /// default tone stays Danger.
 #[test]

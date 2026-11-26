@@ -134,7 +134,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     // create-benign-then-edit-malicious against internal/metadata IPs.
     if let Some(u) = new_url {
         let grants = super::ssrf_guard::agent_host_grants(ctx.pool, ctx.agent_id).await;
-        if let Err(reason) = super::ssrf_guard::validate_url_for_ssrf(u, &grants) {
+        if let Err(reason) = super::ssrf_guard::validate_url_for_ssrf_async(u, &grants).await {
             return ToolResult::Error(format!("URL rejected: {}", reason));
         }
     }

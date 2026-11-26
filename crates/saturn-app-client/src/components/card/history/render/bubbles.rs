@@ -6,6 +6,66 @@ use crate::components::card::history::items::extract_reasoning;
 use crate::helpers::format::relative_time;
 use crate::models::HistoryEntry;
 
+#[derive(Clone, Copy, PartialEq)]
+pub(in crate::components::card::history) enum BubbleAlign {
+    Start,
+    End,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(in crate::components::card::history) enum BubbleTone {
+    Mine,
+    Other,
+}
+
+/// Aligned chat bubble chrome; `accent` is an inline style, `dim` fades it.
+#[component]
+pub(in crate::components::card::history) fn BubbleShell(
+    align: BubbleAlign,
+    tone: BubbleTone,
+    #[props(default)] accent: Option<String>,
+    #[props(default)] dim: bool,
+    children: Element,
+) -> Element {
+    let justify = match align {
+        BubbleAlign::Start => "flex justify-start",
+        BubbleAlign::End => "flex justify-end",
+    };
+    let (rounded, bg) = match tone {
+        BubbleTone::Mine => ("rounded-tr-sm", "bg-blue-900/40 border border-blue-800/50"),
+        BubbleTone::Other => ("rounded-tl-sm", "bg-gray-800/50 border border-gray-700/50"),
+    };
+    let dim = if dim { " opacity-60" } else { "" };
+    rsx! {
+        div {
+            class: "{justify}",
+            div {
+                class: "max-w-[85%] px-3 py-2 rounded-2xl {rounded} {bg} text-xs{dim}",
+                style: accent,
+                {children}
+            }
+        }
+    }
+}
+
+#[component]
+fn ThinkingDisclosure(text: String, open: bool) -> Element {
+    rsx! {
+        details {
+            open,
+            class: "mb-1.5",
+            summary {
+                class: "cursor-pointer select-none text-[10px] font-semibold uppercase tracking-wider text-gray-500 hover:text-gray-300",
+                "Thinking"
+            }
+            div {
+                class: "mt-1 pl-2 border-l-2 border-gray-700 text-[11px] text-gray-400 whitespace-pre-wrap break-words",
+                "{text}"
+            }
+        }
+    }
+}
+
 /// Live LLM streaming preview bubble. `reasoning` carries the separate
 /// `agent.reasoning_chunk` stream, shown auto-expanded until finalize hands
 /// off to `ChatBubbleAssistant`'s collapsed disclosure.
@@ -18,27 +78,13 @@ pub(in crate::components::card::history) fn StreamingPreview(
     let reasoning = reasoning.filter(|r| !r.trim().is_empty());
     rsx! {
         div {
-        div {
-            class: "flex justify-start",
-            div {
-                class: "max-w-[85%] px-3 py-2 rounded-2xl rounded-tl-sm bg-gray-800/50 border border-gray-700/50 text-xs",
+            BubbleShell { align: BubbleAlign::Start, tone: BubbleTone::Other,
                 div {
                     class: "flex items-center gap-2 mb-1",
                     span { class: "text-good animate-pulse text-xs", "●" }
                 }
                 if let Some(r) = reasoning {
-                    details {
-                        open: !has_text,
-                        class: "mb-1.5",
-                        summary {
-                            class: "cursor-pointer select-none text-[10px] font-semibold uppercase tracking-wider text-gray-500 hover:text-gray-300",
-                            "Thinking"
-                        }
-                        div {
-                            class: "mt-1 pl-2 border-l-2 border-gray-700 text-[11px] text-gray-400 whitespace-pre-wrap break-words",
-                            "{r}"
-                        }
-                    }
+                    ThinkingDisclosure { text: r, open: !has_text }
                 }
                 if has_text {
                     div {
@@ -47,7 +93,6 @@ pub(in crate::components::card::history) fn StreamingPreview(
                     }
                 }
             }
-        }
         // Matches the finalized row's reserved action-row height so the
         // streaming→finalized swap doesn't shift the list.
         div { class: "h-4" }
@@ -66,44 +111,39 @@ pub(in crate::components::card::history) fn ChatBubbleHuman(
     let _ = tick; // prop change forces re-render so relative_time recomputes
     let time_str = relative_time(entry.created_at);
 
-    // Current user: right-aligned blue; others: left-aligned gray.
-    let (justify, bg, border_side, rounded, time_align) = if is_me {
+    let (align, tone, border_side, time_align) = if is_me {
         (
-            "flex justify-end",
-            "bg-blue-900/40 border border-blue-800/50",
+            BubbleAlign::End,
+            BubbleTone::Mine,
             "border-right",
-            "rounded-tr-sm",
             "text-right",
         )
     } else {
         (
-            "flex justify-start",
-            "bg-gray-800/50 border border-gray-700/50",
+            BubbleAlign::Start,
+            BubbleTone::Other,
             "border-left",
-            "rounded-tl-sm",
             "text-left",
         )
     };
 
     rsx! {
-        div {
-            class: "{justify}",
+        BubbleShell {
+            align,
+            tone,
+            accent: format!("{border_side}: 3px solid {sender_color};"),
             div {
-                class: "max-w-[85%] px-3 py-2 rounded-2xl {rounded} {bg} text-xs",
-                style: "{border_side}: 3px solid {sender_color};",
-                div {
-                    class: "text-[10px] font-medium mb-0.5",
-                    style: "color: {sender_color};",
-                    "{sender_name}"
-                }
-                div {
-                    class: "text-gray-200 break-words",
-                    {render_content(&entry.content, "User", entry.seq)}
-                }
-                div {
-                    class: "{time_align} mt-1",
-                    span { class: "text-gray-500 text-[10px]", "{time_str}" }
-                }
+                class: "text-[10px] font-medium mb-0.5",
+                style: "color: {sender_color};",
+                "{sender_name}"
+            }
+            div {
+                class: "text-gray-200 break-words",
+                {render_content(&entry.content, "User", entry.seq)}
+            }
+            div {
+                class: "{time_align} mt-1",
+                span { class: "text-gray-500 text-[10px]", "{time_str}" }
             }
         }
     }
@@ -118,37 +158,23 @@ pub(in crate::components::card::history) fn ChatBubbleAssistant(
     let _ = tick; // prop change forces re-render so relative_time recomputes
     let time_str = relative_time(entry.created_at);
     rsx! {
-        div {
-            class: "flex justify-start",
+        BubbleShell { align: BubbleAlign::Start, tone: BubbleTone::Other,
+            if !agent_title.is_empty() {
+                div {
+                    class: "text-[10px] font-semibold text-sky mb-0.5",
+                    "{agent_title}"
+                }
+            }
+            if let Some(reasoning) = extract_reasoning(&entry.content) {
+                ThinkingDisclosure { text: reasoning, open: false }
+            }
             div {
-                class: "max-w-[85%] px-3 py-2 rounded-2xl rounded-tl-sm bg-gray-800/50 border border-gray-700/50 text-xs",
-                if !agent_title.is_empty() {
-                    div {
-                        class: "text-[10px] font-semibold text-sky mb-0.5",
-                        "{agent_title}"
-                    }
-                }
-                if let Some(reasoning) = extract_reasoning(&entry.content) {
-                    details {
-                        class: "mb-1.5",
-                        summary {
-                            class: "cursor-pointer select-none text-[10px] font-semibold uppercase tracking-wider text-gray-500 hover:text-gray-300",
-                            "Thinking"
-                        }
-                        div {
-                            class: "mt-1 pl-2 border-l-2 border-gray-700 text-[11px] text-gray-400 whitespace-pre-wrap break-words",
-                            "{reasoning}"
-                        }
-                    }
-                }
-                div {
-                    class: "text-gray-300 break-words",
-                    {render_content(&entry.content, "Assistant", entry.seq)}
-                }
-                div {
-                    class: "mt-1",
-                    span { class: "text-gray-500 text-[10px]", "{time_str}" }
-                }
+                class: "text-gray-300 break-words",
+                {render_content(&entry.content, "Assistant", entry.seq)}
+            }
+            div {
+                class: "mt-1",
+                span { class: "text-gray-500 text-[10px]", "{time_str}" }
             }
         }
     }

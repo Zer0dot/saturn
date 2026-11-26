@@ -89,6 +89,50 @@ pub struct SseSignals {
 }
 
 impl SseSignals {
+    /// Gathers every handler signal from the providers installed by `App`.
+    pub fn from_context() -> Self {
+        Self {
+            graph: use_context::<Signal<GraphState>>(),
+            positions: use_context::<Signal<NodePositions>>(),
+            sim: use_context::<Signal<SimState>>(),
+            conn: use_context::<Signal<ConnectionState>>(),
+            dispatcher: use_context::<Signal<DispatcherState>>(),
+            workstreams: use_context::<Signal<WorkstreamState>>(),
+            ui: use_context::<Signal<UiState>>(),
+            particles: use_context::<Signal<ParticleState>>(),
+            history_stream: use_context::<Signal<HistoryStreamState>>(),
+            inbox_stream: use_context::<Signal<InboxStreamState>>(),
+            streaming: use_context::<Signal<StreamingState>>(),
+            ask_user: use_context::<Signal<AskUserState>>(),
+            asked_edges: use_context::<Signal<AskedEdgesState>>(),
+            asked_questions: use_context::<Signal<AskedQuestionsState>>(),
+            files: use_context::<Signal<FilesState>>(),
+            github_auth: use_context::<Signal<GithubAuthState>>(),
+            github_pat: use_context::<Signal<GithubPatState>>(),
+            github_can_grant: use_context::<GithubGrantStatus>(),
+            toasts: use_context::<Signal<ToastState>>(),
+            users: use_context::<Signal<UsersState>>(),
+            current_user: use_context::<Signal<CurrentUserState>>(),
+            integrations: use_context::<Signal<IntegrationsState>>(),
+            provider_keys: use_context::<Signal<ProviderKeysState>>(),
+            tier_models: use_context::<Signal<TierModelsState>>(),
+            models_registry: use_context::<Signal<ModelsState>>(),
+            codex_status: use_context::<Signal<Option<CodexStatus>>>(),
+            codex_status_revision: use_context::<Signal<CodexStatusRequestRevision>>(),
+            claude_status: use_context::<Signal<Option<ClaudeStatus>>>(),
+            claude_status_revision: use_context::<Signal<ClaudeStatusRequestRevision>>(),
+            model_context: use_context::<Signal<ModelContextState>>(),
+            web_search: use_context::<Signal<WebSearchState>>(),
+            presence: use_context::<Signal<PresenceState>>(),
+            ws_socket: use_context::<Signal<Option<web_sys::WebSocket>>>(),
+            drafts: use_context::<Signal<DraftsState>>(),
+            host_grants_rev: use_context::<Signal<HostGrantsRevision>>(),
+            skill_loadout_rev: use_context::<Signal<SkillLoadoutRevision>>(),
+            work: use_context::<Signal<WorkState>>(),
+            recent_sends: use_context::<Signal<RecentSendsState>>(),
+        }
+    }
+
     /// The slice of signals the shared node-removal path touches.
     pub(super) fn removal(&self) -> crate::helpers::removal::RemovalCtx {
         crate::helpers::removal::RemovalCtx {
@@ -217,8 +261,16 @@ pub fn connect_sse(ctx: SseSignals) {
         // The invalidation event is not replayed. If it landed while SSE was
         // disconnected, this authoritative status read closes a mounted
         // Settings view before its next Refresh click.
-        refetch_codex_status(codex_reconnect, codex_revision_reconnect);
-        refetch_claude_status(claude_reconnect, claude_revision_reconnect);
+        refetch_status(
+            codex_reconnect,
+            codex_revision_reconnect,
+            crate::net::api::fetch_codex_status,
+        );
+        refetch_status(
+            claude_reconnect,
+            claude_revision_reconnect,
+            crate::net::api::fetch_claude_status,
+        );
         // Dispatcher pause is in-memory-only Saturn-side and can flip during a
         // disconnect; refetch on every (re)connect instead of trusting stale SSE.
         wasm_bindgen_futures::spawn_local(async move {
@@ -336,11 +388,7 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
             avatar_path,
         ),
         SseEvent::AgentTerminated { id, reason } => {
-            let mut work = ctx.work;
-            let mut w = work.write();
-            w.graph.remove_agent(&id);
-            w.invalidate();
-            drop(w);
+            work_drop_agent(ctx, &id);
             handle_agent_terminated(ctx, id, reason)
         }
         SseEvent::AgentRestored {
@@ -426,10 +474,7 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
         SseEvent::AgentUpdated { id, title } => handle_agent_updated(ctx, id, title),
         SseEvent::AgentStatusChanged { id, status } => {
             if status == "terminated" {
-                let mut work = ctx.work;
-                let mut w = work.write();
-                w.graph.remove_agent(&id);
-                w.invalidate();
+                work_drop_agent(ctx, &id);
             }
             handle_status_changed(ctx, id, status)
         }
@@ -627,7 +672,7 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
         SseEvent::ModelsUpdated { .. } => handle_models_updated(ctx),
         SseEvent::CodexAuthInvalidated {} => handle_codex_auth_invalidated(ctx),
         SseEvent::HostGrantGranted { .. } | SseEvent::HostGrantRevoked { .. } => {
-            bump_host_grants(ctx)
+            bump_rev(ctx.host_grants_rev, |r| r.0 = r.0.wrapping_add(1))
         }
         SseEvent::ModelContextUpdated { .. } => handle_model_context_updated(ctx),
         SseEvent::WebSearchUpdated { .. } => handle_web_search_updated(ctx),
@@ -652,27 +697,25 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
         | SseEvent::SkillUpdated { .. }
         | SseEvent::SkillDeleted { .. }
         | SseEvent::SkillAttached { .. }
-        | SseEvent::SkillDetached { .. } => bump_skill_loadout(ctx),
+        | SseEvent::SkillDetached { .. } => {
+            bump_rev(ctx.skill_loadout_rev, |r| r.0 = r.0.wrapping_add(1))
+        }
     }
 }
 /// Loadouts live behind a `use_resource` in the LOADOUT tab; bumping the
 /// revision is the whole refresh mechanism (mirrors host grants).
-fn bump_skill_loadout(ctx: SseSignals) {
-    let mut rev = ctx.skill_loadout_rev;
-    let updated = rev.try_write().map(|mut r| {
-        r.0 = r.0.wrapping_add(1);
-    });
-    let _ = updated;
+/// Resources key on the revision; bumping it is the whole refresh.
+fn bump_rev<T: 'static>(mut rev: Signal<T>, bump: impl FnOnce(&mut T)) {
+    if let Ok(mut r) = rev.try_write() {
+        bump(&mut r);
+    }
 }
 
-/// Grants live behind a `use_resource` in Settings, not a context signal —
-/// bumping the revision is the whole refresh mechanism.
-fn bump_host_grants(ctx: SseSignals) {
-    let mut rev = ctx.host_grants_rev;
-    let updated = rev.try_write().map(|mut r| {
-        r.0 = r.0.wrapping_add(1);
-    });
-    let _ = updated;
+fn work_drop_agent(ctx: SseSignals, id: &str) {
+    let mut work = ctx.work;
+    let mut w = work.write();
+    w.graph.remove_agent(id);
+    w.invalidate();
 }
 
 fn schedule_reconnect(ctx: SseSignals) {

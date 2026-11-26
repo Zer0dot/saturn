@@ -1119,7 +1119,7 @@ def running_stack(env, path):
         try:
             process.wait(90)
         except subprocess.TimeoutExpired:
-            # A stack that outlives its SIGTERM (#532): show what is still running and why.
+            # A stack that outlives its SIGTERM: show what is still running and why.
             pids = map(int, filter(str.isdigit, os.listdir('/proc')))
             print('stack still running after SIGTERM', sup.described(pids), flush=True)
             print(path.read_text(errors='replace')[-6000:], flush=True)

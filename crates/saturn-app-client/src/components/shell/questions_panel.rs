@@ -6,14 +6,14 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 
 use super::question_answer::{
-    can_answer_question, is_credential_purpose, submit_user_answer, BatchedQuestionForm,
-    QuestionAnswerControls, QuestionText, UserAnswer,
+    is_credential_purpose, submit_user_answer, BatchedQuestionForm, QuestionAnswerControls,
+    QuestionText, UserAnswer,
 };
+use super::QUESTIONS_PANEL_ANCHOR_ID;
 use crate::helpers::dom::{add_listener, ListenerHandle};
 use crate::models::{AskUserState, CurrentUserState, PendingSendsState, ToastState, UiState};
 
 const PANEL_ID: &str = "questions-panel";
-const ANCHOR_ID: &str = "questions-panel-anchor";
 
 /// Dropdown panel below the toolbar badge with pending `ask_user` reply UI.
 ///
@@ -54,7 +54,7 @@ pub fn QuestionsPanel() -> Element {
         // Restores focus to the anchor only on programmatic close; clicks already moved it.
         if let Some(active) = doc.active_element() {
             if matches!(active.closest(&format!("#{PANEL_ID}")), Ok(Some(_))) {
-                if let Some(anchor) = doc.get_element_by_id(ANCHOR_ID) {
+                if let Some(anchor) = doc.get_element_by_id(QUESTIONS_PANEL_ANCHOR_ID) {
                     if let Ok(anchor_html) = anchor.dyn_into::<web_sys::HtmlElement>() {
                         let _ = anchor_html.focus();
                     }
@@ -212,7 +212,6 @@ fn QuestionsContent(font_scale: f64) -> Element {
                         question: question.question.clone(),
                         options: question.options.clone(),
                         sub_questions: question.sub_questions.clone(),
-                        target_user: question.target_user.clone(),
                         purpose: question.purpose.clone(),
                     }
                 }
@@ -229,18 +228,14 @@ fn QuestionCard(
     question: String,
     options: Vec<String>,
     sub_questions: Vec<crate::models::SubQuestion>,
-    target_user: Option<String>,
     purpose: Option<String>,
 ) -> Element {
     let ask_user = use_context::<Signal<AskUserState>>();
     let mut ui = use_context::<Signal<UiState>>();
-    let current_user = use_context::<Signal<CurrentUserState>>();
     let toasts = use_context::<Signal<ToastState>>();
     let pending_sends = use_context::<Signal<PendingSendsState>>();
     let sending = use_signal(|| false);
 
-    let my_id = current_user.read().user.as_ref().map(|u| u.id.clone());
-    let can_answer = can_answer_question(&target_user, my_id.as_deref());
     let is_credential = is_credential_purpose(&purpose);
     let is_batch = sub_questions.len() > 1;
 
@@ -281,27 +276,25 @@ fn QuestionCard(
                         "\u{1F512}"
                     }
                 }
-                if can_answer {
-                    button {
-                        class: "ml-auto text-gray-500 hover:text-gray-200 text-sm leading-none px-1 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed",
-                        title: "Dismiss (sends \"User declined to answer.\")",
-                        disabled: sending(),
-                        onclick: {
-                            let agent_id = agent_id.clone();
-                            let callback_id = callback_id.clone();
-                            move |_| submit_user_answer(
-                                ask_user,
-                                pending_sends,
-                                toasts,
-                                sending,
-                                agent_id.clone(),
-                                callback_id.clone(),
-                                is_credential,
-                                UserAnswer::Decline,
-                            )
-                        },
-                        "\u{00D7}"
-                    }
+                button {
+                    class: "ml-auto text-gray-500 hover:text-gray-200 text-sm leading-none px-1 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed",
+                    title: "Dismiss (sends \"User declined to answer.\")",
+                    disabled: sending(),
+                    onclick: {
+                        let agent_id = agent_id.clone();
+                        let callback_id = callback_id.clone();
+                        move |_| submit_user_answer(
+                            ask_user,
+                            pending_sends,
+                            toasts,
+                            sending,
+                            agent_id.clone(),
+                            callback_id.clone(),
+                            is_credential,
+                            UserAnswer::Decline,
+                        )
+                    },
+                    "\u{00D7}"
                 }
             }
 
@@ -313,23 +306,21 @@ fn QuestionCard(
                 }
             }
 
-            if can_answer {
-                if is_batch {
-                    BatchedQuestionForm {
-                        agent_id: agent_id.clone(),
-                        callback_id: callback_id.clone(),
-                        sub_questions: sub_questions.clone(),
-                        sending,
-                    }
-                } else {
-                    QuestionAnswerControls {
-                        agent_id: agent_id.clone(),
-                        callback_id: callback_id.clone(),
-                        options: options.clone(),
-                        is_credential,
-                        sending,
-                        purpose: purpose.clone(),
-                    }
+            if is_batch {
+                BatchedQuestionForm {
+                    agent_id: agent_id.clone(),
+                    callback_id: callback_id.clone(),
+                    sub_questions: sub_questions.clone(),
+                    sending,
+                }
+            } else {
+                QuestionAnswerControls {
+                    agent_id: agent_id.clone(),
+                    callback_id: callback_id.clone(),
+                    options: options.clone(),
+                    is_credential,
+                    sending,
+                    purpose: purpose.clone(),
                 }
             }
         }
@@ -365,7 +356,6 @@ mod tests {
                 question: "Which color?".to_string(),
                 options: vec!["Gold".to_string(), "Blue".to_string()],
                 sub_questions: vec![],
-                target_user: Some("alice".to_string()),
                 purpose: None,
             }
         }

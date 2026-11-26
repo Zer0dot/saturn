@@ -1,18 +1,29 @@
-//! Model tiers ladder (#463): three fixed rows (Cheap, Normal, Powerful) with
+//! Model tiers ladder: three fixed rows (Cheap, Normal, Powerful) with
 //! a model popover, a constant-width effort segment and a Default radio.
 //! Edits are drafts until Apply; the Apply/Discard slot is always reserved.
 use super::{FormStatus, ProviderIntent};
 use dioxus::prelude::*;
 
-/// Canonical effort order and display labels.
+/// Canonical effort order and labels; xhigh and max are Anthropic-only
+/// (the runtime clamps them to high elsewhere).
 pub const EFFORTS: [(&str, &str); 6] = [
     ("off", "Off"),
     ("low", "Low"),
     ("medium", "Medium"),
     ("high", "High"),
-    ("xhigh", "X-High"),
+    ("xhigh", "XHigh"),
     ("max", "Max"),
 ];
+pub const fn effort_ids() -> [&'static str; 6] {
+    let mut ids = [""; 6];
+    let mut i = 0;
+    while i < 6 {
+        ids[i] = EFFORTS[i].0;
+        i += 1;
+    }
+    ids
+}
+
 pub const TIERS: [(&str, &str); 3] = [
     ("cheap", "Cheap"),
     ("normal", "Normal"),
@@ -299,4 +310,18 @@ fn move_option_selected(pop: &str) {
         "requestAnimationFrame(()=>{{const p=document.getElementById({pop:?});\
          (p?.querySelector('[aria-selected=true]')||p?.querySelector('[role=option]'))?.focus();}})"
     ));
+}
+
+#[cfg(test)]
+mod effort_table_tests {
+    use super::*;
+
+    #[test]
+    fn effort_ids_follow_table_order_and_xhigh_label_is_unhyphenated() {
+        assert_eq!(
+            effort_ids(),
+            ["off", "low", "medium", "high", "xhigh", "max"]
+        );
+        assert_eq!(effort_label("xhigh"), "XHigh");
+    }
 }

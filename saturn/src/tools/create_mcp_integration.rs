@@ -5,10 +5,13 @@
 //! `supervisor.register`s (→ `connected`, tools `mcp_{name}_{tool}`, or
 //! `error`). Zero-credential servers register immediately.
 
-use super::{integration_auth::request_integration_credential, ToolContext, ToolResult};
+use super::{
+    integration_auth::{create_attached_integration, request_integration_credential},
+    ToolContext, ToolResult,
+};
 use crate::api::integrations::{CredentialStatus, McpServerKind, McpStatus};
 use crate::db;
-use crate::events::{self, IntegrationActor, SystemEvent};
+use crate::events::IntegrationActor;
 use crate::mcp::McpServerSpec;
 use genai::chat::Tool;
 use serde_json::{json, Value};
@@ -24,7 +27,7 @@ const MCP_TOOL_PREFIX: &str = "mcp_";
 
 /// Env vars the agent cannot supply — each can hijack the MCP child (`PATH`
 /// lookup, `LD_LIBRARY_PATH`/`NODE_OPTIONS`/`PYTHONPATH` injection, `HOME`
-/// redirect). These bypass the runuser env scrub; catalog installs skip this.
+/// redirect). These bypass the runuser env scrub.
 const MCP_ENV_KEY_DENYLIST: &[&str] = &[
     "PATH",
     "HOME",
@@ -54,6 +57,46 @@ pub(crate) fn validate_mcp_env_key(name: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Parses `env_credentials` into `(name, prompt)` pairs, rejecting reserved,
+/// non-portable, or duplicate names.
+fn parse_env_credentials(args: &Value) -> Result<Vec<(String, String)>, String> {
+    let arr = match args.get("env_credentials") {
+        Some(Value::Array(arr)) => arr,
+        Some(_) => return Err("env_credentials must be an array".into()),
+        None => return Ok(Vec::new()),
+    };
+    if arr.len() > MAX_ENV_CREDENTIALS {
+        return Err(format!(
+            "env_credentials has {} entries, max is {}",
+            arr.len(),
+            MAX_ENV_CREDENTIALS
+        ));
+    }
+    let mut parsed: Vec<(String, String)> = Vec::with_capacity(arr.len());
+    for (i, entry) in arr.iter().enumerate() {
+        let env_name = match entry.get("name").and_then(|v| v.as_str()) {
+            Some(n) if !n.is_empty() => n.to_string(),
+            _ => return Err(format!("env_credentials[{}].name is missing or empty", i)),
+        };
+        validate_mcp_env_key(&env_name)
+            .map_err(|msg| format!("env_credentials[{}]: {}", i, msg))?;
+        super::create_watcher::validate_env_var_name(&env_name)
+            .map_err(|e| format!("env_credentials[{}].name {} (got '{}')", i, e, env_name))?;
+        let prompt = match entry.get("prompt").and_then(|v| v.as_str()) {
+            Some(p) if !p.is_empty() => p.to_string(),
+            _ => return Err(format!("env_credentials[{}].prompt is missing or empty", i)),
+        };
+        if parsed.iter().any(|(seen, _)| *seen == env_name) {
+            return Err(format!(
+                "env_credentials contains duplicate name '{}'",
+                env_name
+            ));
+        }
+        parsed.push((env_name, prompt));
+    }
+    Ok(parsed)
 }
 
 /// Verifies the agent-supplied command canonicalizes to an allowlist entry:
@@ -193,72 +236,14 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         })
         .unwrap_or_default();
 
-    // Catalog installs skip this check (they call db::create_integration directly).
     if let Err(msg) = validate_mcp_command(&command, &ctx.mcp_config.command_allowlist) {
         return ToolResult::Error(msg);
     }
 
-    let env_credentials: Vec<(String, String)> = match args.get("env_credentials") {
-        Some(Value::Array(arr)) => {
-            if arr.len() > MAX_ENV_CREDENTIALS {
-                return ToolResult::Error(format!(
-                    "env_credentials has {} entries, max is {}",
-                    arr.len(),
-                    MAX_ENV_CREDENTIALS
-                ));
-            }
-            let mut parsed = Vec::with_capacity(arr.len());
-            for (i, entry) in arr.iter().enumerate() {
-                let env_name = match entry.get("name").and_then(|v| v.as_str()) {
-                    Some(n) if !n.is_empty() => n.to_string(),
-                    _ => {
-                        return ToolResult::Error(format!(
-                            "env_credentials[{}].name is missing or empty",
-                            i
-                        ))
-                    }
-                };
-                // Loose POSIX-ish check; a typo only breaks the server's auth, not Saturn.
-                if !env_name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
-                {
-                    return ToolResult::Error(format!(
-                        "env_credentials[{}].name must be alphanumeric + underscore (got '{}')",
-                        i, env_name
-                    ));
-                }
-                // Reject names that would override host-critical env vars.
-                if let Err(msg) = validate_mcp_env_key(&env_name) {
-                    return ToolResult::Error(format!("env_credentials[{}]: {}", i, msg));
-                }
-                let prompt = match entry.get("prompt").and_then(|v| v.as_str()) {
-                    Some(p) if !p.is_empty() => p.to_string(),
-                    _ => {
-                        return ToolResult::Error(format!(
-                            "env_credentials[{}].prompt is missing or empty",
-                            i
-                        ))
-                    }
-                };
-                parsed.push((env_name, prompt));
-            }
-            parsed
-        }
-        Some(_) => return ToolResult::Error("env_credentials must be an array".into()),
-        None => Vec::new(),
+    let env_credentials = match parse_env_credentials(args) {
+        Ok(parsed) => parsed,
+        Err(msg) => return ToolResult::Error(msg),
     };
-
-    // Reject duplicate env_var names (would overwrite earlier credentials).
-    let mut seen = std::collections::HashSet::new();
-    for (env_name, _) in &env_credentials {
-        if !seen.insert(env_name.as_str()) {
-            return ToolResult::Error(format!(
-                "env_credentials contains duplicate name '{}'",
-                env_name
-            ));
-        }
-    }
 
     // Name collision check, per-agent, kind='mcp' only.
     let existing = match db::get_integrations_for_agent(ctx.pool, ctx.agent_id).await {
@@ -330,39 +315,17 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         Err(e) => return ToolResult::Error(format!("Failed to serialize config: {}", e)),
     };
 
-    let integration = match db::create_integration(
+    let integration = match create_attached_integration(
         ctx.pool,
-        "mcp",
-        "mcp",
-        name,
-        &config_str,
-        true, // discoverable
-        "self_only",
-        "agent",
-        ctx.agent_id,
+        ctx.events,
+        db::NewAttachedIntegration::by_agent("mcp", name, &config_str, ctx.agent_id),
+        IntegrationActor::Agent(ctx.agent_id.to_string()),
     )
     .await
     {
         Ok(i) => i,
         Err(e) => return ToolResult::Error(format!("Failed to create integration row: {}", e)),
     };
-
-    if let Err(e) = db::create_agent_integration(ctx.pool, ctx.agent_id, &integration.id).await {
-        return ToolResult::Error(format!(
-            "Integration row created but failed to attach to agent: {}",
-            e
-        ));
-    }
-
-    events::emit(
-        ctx.events,
-        SystemEvent::IntegrationCreated {
-            id: integration.id.clone(),
-            agent_id: ctx.agent_id.to_string(),
-            kind: "mcp".to_string(),
-            by: IntegrationActor::Agent(ctx.agent_id.to_string()),
-        },
-    );
 
     if env_credentials.is_empty() {
         let spec = McpServerSpec {
@@ -479,6 +442,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn env_credentials_use_the_watcher_name_rule() {
+        let parse = |name: &str| {
+            parse_env_credentials(&json!({"env_credentials": [{"name": name, "prompt": "p"}]}))
+        };
+        assert_eq!(
+            parse("TG_TOKEN").unwrap(),
+            vec![("TG_TOKEN".into(), "p".into())]
+        );
+        assert!(parse("1TOKEN").unwrap_err().contains("start with a letter"));
+        assert!(parse(&"X".repeat(65))
+            .unwrap_err()
+            .contains("64 characters"));
+        assert!(parse("NODE_OPTIONS").unwrap_err().contains("reserved"));
+    }
+
+    #[test]
     fn validate_mcp_env_key_rejects_PATH() {
         let err = validate_mcp_env_key("PATH").unwrap_err();
         assert!(err.contains("reserved"));
@@ -590,7 +569,7 @@ mod tests {
 
     #[test]
     fn validate_mcp_command_rejects_with_empty_allowlist() {
-        // Empty allowlist = closed canvas; catalog installs skip this validator.
+        // Empty allowlist = closed canvas.
         if std::fs::canonicalize("/usr/bin/echo").is_err() {
             eprintln!("skipping: /usr/bin/echo not present on this host");
             return;

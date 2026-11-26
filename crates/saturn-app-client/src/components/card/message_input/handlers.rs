@@ -1,5 +1,4 @@
 use dioxus::prelude::*;
-use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 
 use super::attachments::is_image_mime;
@@ -139,7 +138,7 @@ fn insert_text_at_cursor(mut drafts: Signal<DraftsState>, aid: &str, text_to_ins
     // Restore cursor position after Dioxus re-renders the textarea
     let ta_id = format!("textarea-{aid}");
     let new_pos = new_cursor_chars as u32;
-    let cb = Closure::once(move || {
+    crate::helpers::dom::next_frame(move || {
         if let Some(ta) = web_sys::window()
             .and_then(|w| w.document())
             .and_then(|d| d.get_element_by_id(&ta_id))
@@ -149,10 +148,6 @@ fn insert_text_at_cursor(mut drafts: Signal<DraftsState>, aid: &str, text_to_ins
             let _ = ta.focus();
         }
     });
-    let _ = web_sys::window()
-        .unwrap()
-        .request_animation_frame(cb.as_ref().unchecked_ref());
-    cb.forget();
 }
 
 #[cfg(test)]

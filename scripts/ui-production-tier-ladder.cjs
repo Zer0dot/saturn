@@ -1,4 +1,4 @@
-// #463 Models & providers + Model tiers ladder on the REAL opt-in App against
+// Models & providers + Model tiers ladder on the REAL opt-in App against
 // the deterministic loopback test server. Usage: UI_PRODUCTION_URL=… [SHOTS=dir] node …
 const assert=require('node:assert/strict');
 const{chromium}=require('playwright-core');

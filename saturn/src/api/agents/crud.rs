@@ -1,6 +1,6 @@
 use super::validate::{invalid_reasoning_effort_error, unknown_model_error};
 use super::ListAgentsQuery;
-use crate::api::{db_error, error_response, require_live_agent, AppState};
+use crate::api::{db_error, error_response, require_agent, require_live_agent, AppState};
 use crate::db::{self, AgentStatus};
 use crate::events::{self, SystemEvent};
 use axum::extract::{Path, Query, State};
@@ -424,10 +424,9 @@ pub(super) async fn list_agents(
 }
 
 pub(super) async fn get_agent(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    match db::get_agent(&state.pool, &id).await {
-        Ok(Some(agent)) => Json(agent).into_response(),
-        Ok(None) => error_response(StatusCode::NOT_FOUND, "not_found", "Agent not found"),
-        Err(e) => db_error(e),
+    match require_agent(&state.pool, &id).await {
+        Ok(agent) => Json(agent).into_response(),
+        Err(resp) => resp,
     }
 }
 
@@ -588,10 +587,9 @@ pub(super) async fn retry_agent_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Response {
-    let agent = match db::get_agent(&state.pool, &id).await {
-        Ok(Some(a)) => a,
-        Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found", "Agent not found"),
-        Err(e) => return db_error(e),
+    let agent = match require_agent(&state.pool, &id).await {
+        Ok(agent) => agent,
+        Err(resp) => return resp,
     };
 
     // Ephemeral forks are terminated on LLM error (spawn callback failed),
@@ -708,10 +706,9 @@ pub(super) async fn restore_agent_handler(
     Path(id): Path<String>,
 ) -> Response {
     let _workspace_guard = crate::workspace::lock_agent_workspace(&id).await;
-    let agent = match db::get_agent(&state.pool, &id).await {
-        Ok(Some(a)) => a,
-        Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found", "Agent not found"),
-        Err(e) => return db_error(e),
+    let agent = match require_agent(&state.pool, &id).await {
+        Ok(agent) => agent,
+        Err(resp) => return resp,
     };
 
     // Ephemeral forks answer one question and die — never revivable.
@@ -792,10 +789,9 @@ pub(super) async fn restore_agent_handler(
         Err(e) => return db_error(e),
     }
 
-    let agent = match db::get_agent(&state.pool, &id).await {
-        Ok(Some(agent)) => agent,
-        Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found", "Agent not found"),
-        Err(error) => return db_error(error),
+    let agent = match require_agent(&state.pool, &id).await {
+        Ok(agent) => agent,
+        Err(resp) => return resp,
     };
 
     // Workspace was removed on termination; recreate empty for file tools.
@@ -1166,6 +1162,19 @@ pub(super) struct RevertAgentRequest {
     from_seq: i64,
 }
 
+async fn require_revert_target(pool: &sqlx::SqlitePool, id: &str) -> Result<(), Response> {
+    crate::api::require_live_persistent_agent(
+        pool,
+        id,
+        "revert_target",
+        "Agent not found",
+        "Cannot revert a terminated agent — restore it first",
+        "Cannot revert an ephemeral fork",
+    )
+    .await
+    .map(|_| ())
+}
+
 /// Wait for an interrupted turn to finish persisting (status leaves
 /// Executing/Reconnecting). False on timeout — the turn is stuck in a
 /// long tool call the interrupt can't reach yet.
@@ -1175,8 +1184,8 @@ async fn wait_for_turn_settled(
 ) -> Result<bool, sqlx::Error> {
     for _ in 0..100 {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        match db::get_agent(pool, agent_id).await? {
-            Some(a) if matches!(a.status, AgentStatus::Executing | AgentStatus::Reconnecting) => {}
+        match db::get_agent_status(pool, agent_id).await? {
+            Some(AgentStatus::Executing | AgentStatus::Reconnecting) => {}
             _ => return Ok(true),
         }
     }
@@ -1200,16 +1209,7 @@ pub(super) async fn revert_agent_handler(
             "from_seq must be a positive history seq",
         );
     }
-    if let Err(resp) = crate::api::require_live_persistent_agent(
-        &state.pool,
-        &id,
-        "revert_target",
-        "Agent not found",
-        "Cannot revert a terminated agent — restore it first",
-        "Cannot revert an ephemeral fork",
-    )
-    .await
-    {
+    if let Err(resp) = require_revert_target(&state.pool, &id).await {
         return resp;
     }
 
@@ -1238,16 +1238,7 @@ pub(super) async fn rewind_owned_message_handler(
     crate::api::auth::CurrentUser(user): crate::api::auth::CurrentUser,
     Path((id, message_id)): Path<(String, String)>,
 ) -> Response {
-    if let Err(response) = crate::api::require_live_persistent_agent(
-        &state.pool,
-        &id,
-        "revert_target",
-        "Agent not found",
-        "Cannot revert a terminated agent — restore it first",
-        "Cannot revert an ephemeral fork",
-    )
-    .await
-    {
+    if let Err(response) = require_revert_target(&state.pool, &id).await {
         return response;
     }
     let (anchor_id, seq) =
@@ -1355,17 +1346,15 @@ async fn reset_history(
             Ok(o) => inbox_cleared += o.deleted,
             Err(e) => return db_error(e),
         }
-        match db::get_agent(&state.pool, &id).await {
-            Ok(Some(a)) if a.status == AgentStatus::Terminated => {
+        match db::get_agent_status(&state.pool, &id).await {
+            Ok(Some(AgentStatus::Terminated)) => {
                 return error_response(
                     StatusCode::BAD_REQUEST,
                     "revert_target_terminated",
                     "Agent terminated mid-revert",
                 );
             }
-            Ok(Some(a))
-                if matches!(a.status, AgentStatus::Executing | AgentStatus::Reconnecting) =>
-            {
+            Ok(Some(AgentStatus::Executing | AgentStatus::Reconnecting)) => {
                 // A dispatcher tick grabbed a message between settle + clear.
                 crate::interrupt::signal(
                     &state.interrupt_map,
@@ -1459,11 +1448,9 @@ pub(super) async fn terminate_agent(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Response {
-    match db::get_agent(&state.pool, &id).await {
-        Ok(Some(_)) => {}
-        Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found", "Agent not found"),
-        Err(e) => return db_error(e),
-    };
+    if let Err(resp) = require_agent(&state.pool, &id).await {
+        return resp;
+    }
 
     let outcome = match crate::lifecycle::terminate(
         &state.pool,

@@ -9,7 +9,7 @@ use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 
 use crate::config::WorkspaceConfig;
-use crate::db::{self, CallbackStatus, MessageSender, MessageType, SqlitePool};
+use crate::db::{self, CallbackStatus, MessageSender, SqlitePool};
 use crate::events::{self, SystemEvent};
 use crate::skills::sync_wait::SyncParked;
 use crate::InterruptMap;
@@ -198,20 +198,7 @@ pub async fn answer_callback(
             let delivered = match published {
                 db::CallbackAnswerPublication::Direct => Delivered::SyncSkill,
                 db::CallbackAnswerPublication::Inbox(message) => {
-                    events::emit(
-                        ctx.events,
-                        SystemEvent::MessageSent {
-                            id: message.id.clone(),
-                            sender,
-                            to: asker_id.clone(),
-                            msg_type: MessageType::CallbackResponse.as_str().to_string(),
-                            urgency: db::Urgency::Normal.as_str().to_string(),
-                            payload: message.payload,
-                            created_at: message.created_at,
-                            workstream: workstream.map(str::to_string),
-                            attachments: attachments.map(<[String]>::to_vec).unwrap_or_default(),
-                        },
-                    );
+                    events::emit_message_sent(ctx.events, &message);
                     Delivered::Inbox {
                         message_id: message.id,
                     }

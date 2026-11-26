@@ -840,17 +840,16 @@ pub async fn distinct_agent_model_pins(pool: &SqlitePool) -> Result<Vec<String>,
     .await
 }
 
-/// Ids of executing agents pinned to a model of the `managed_by` provider.
-/// Their in-flight turn re-resolves auth per tool round, so removing the
-/// provider under them would finish the turn on the adapter's fallback key.
-pub async fn agents_executing_on_models(
+/// Model ids of the `managed_by` provider's catalog; empty when signed out.
+pub async fn managed_model_ids(
     pool: &SqlitePool,
     managed_by: &str,
 ) -> Result<Vec<String>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT a.id FROM agents a WHERE a.status = 'executing' AND a.model IN (\
-           SELECT p.wire_protocol || '::' || m.model_id FROM custom_models m \
-           JOIN custom_providers p ON m.provider_id = p.id WHERE p.managed_by = ?)",
+        "SELECT model_id FROM custom_models WHERE provider_id = (\
+           SELECT id FROM custom_providers WHERE managed_by = ? \
+           ORDER BY created_at, rowid LIMIT 1) \
+         ORDER BY created_at",
     )
     .bind(managed_by)
     .fetch_all(pool)

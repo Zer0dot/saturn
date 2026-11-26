@@ -1,7 +1,9 @@
 use dioxus::prelude::*;
 
 use crate::helpers::color::node_fill;
-use crate::models::{AgentStatus, BoxSelectState, NodePositions, PointerState, UiState};
+use crate::models::{
+    AgentStatus, BoxSelectState, CameraState, NodePositions, PointerState, UiState,
+};
 
 /// Node visible radius, tuned for legibility and click precision; crosshair/
 /// pulse/focus geometry below scales in lockstep.
@@ -37,6 +39,7 @@ pub fn NodeCircle(
     avatar: Option<(String, bool)>,
 ) -> Element {
     let mut ui = use_context::<Signal<UiState>>();
+    let mut cam = use_context::<Signal<CameraState>>();
     let mut positions = use_context::<Signal<NodePositions>>();
     let mut pointer = use_context::<Signal<PointerState>>();
     let mut box_select = use_context::<Signal<BoxSelectState>>();
@@ -321,11 +324,11 @@ pub fn NodeCircle(
                 cursor: "pointer",
                 onclick: move |evt| {
                     evt.stop_propagation();
-                    let ui_r = ui.read();
-                    let dx = evt.page_coordinates().x - ui_r.mouse_down_x;
-                    let dy = evt.page_coordinates().y - ui_r.mouse_down_y;
+                    let cam_r = cam.read();
+                    let dx = evt.page_coordinates().x - cam_r.mouse_down_x;
+                    let dy = evt.page_coordinates().y - cam_r.mouse_down_y;
                     let dist = (dx * dx + dy * dy).sqrt();
-                    drop(ui_r);
+                    drop(cam_r);
                     if dist < 5.0 {
                         let mut ui_w = ui.write();
                         ui_w.selected_node = Some(node_id_click.clone());
@@ -366,11 +369,14 @@ pub fn NodeCircle(
                         }
                     }
                     let coords = evt.page_coordinates();
+                    {
+                        let mut cam_w = cam.write();
+                        cam_w.mouse_down_x = coords.x;
+                        cam_w.mouse_down_y = coords.y;
+                    }
                     let mut ui_w = ui.write();
                     ui_w.dragging_node = Some(node_id_down.clone());
                     ui_w.pinned_node = Some(node_id_down.clone());
-                    ui_w.mouse_down_x = coords.x;
-                    ui_w.mouse_down_y = coords.y;
                     drop(ui_w);
                     // Canvas-frame coords: event target is the node, not the canvas.
                     let client = evt.client_coordinates();

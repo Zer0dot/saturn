@@ -1,5 +1,6 @@
+use crate::context::ingress::RequestTools;
 use crate::db::{self, Agent};
-use genai::chat::{ChatMessage, Tool};
+use genai::chat::ChatMessage;
 use sha2::Digest;
 use tracing::warn;
 
@@ -12,6 +13,7 @@ impl ExecutorContext {
     /// Step 3: assemble prompt+history+batch; each message is its own FIFO
     /// turn. Also returns how many batch items were newly appended — zero
     /// means every item was already persisted by a prior partial attempt.
+    /// `history` must already be referenced and provider-normalized.
     pub(super) async fn build_message_history(
         &self,
         agent: &Agent,
@@ -72,19 +74,6 @@ impl ExecutorContext {
         let mut messages = vec![ChatMessage::system(standing.render(None))];
         messages.extend(history);
 
-        messages = crate::context::reference_history_with_retry(
-            &self.pool,
-            &self.events,
-            &agent.id,
-            &messages,
-            Some(self.archive()),
-            retry,
-            interrupt_rx,
-            super::llm_retry::RetryScope::Turn,
-        )
-        .await?;
-        self.normalize_history_for_provider(&agent.id, &mut messages);
-
         // Skip messages a prior partial attempt persisted; loaded history has them.
         let to_append = self
             .retry_read(&agent.id, retry, interrupt_rx, || {
@@ -105,7 +94,7 @@ impl ExecutorContext {
                 &self.uploads_dir,
                 &[],
                 &[],
-            )?;
+            );
             self.history_append_and_emit(
                 &agent.id,
                 &user_msg_stripped,
@@ -164,19 +153,16 @@ impl StandingInstructions {
         prompt
     }
 
-    pub(super) fn check_mandatory(&self, tools: &[Tool], budget: usize) -> std::io::Result<()> {
-        crate::context::ingress::check_request(&[ChatMessage::system(self.render(Some(("", ""))))], tools, budget)
-            .map_err(|error| std::io::Error::other(format!("mandatory standing instructions/tool schemas cannot fit: {error}; select a larger context or reduce tools, then retry")))
-    }
-
+    /// Installs the fullest standing prompt that fits. Mandatory overflow is
+    /// an error; outside `recover`, a full prompt that overflows is `Ok(false)`.
     pub(super) fn install(
         &self,
         messages: &mut [ChatMessage],
-        tools: &[Tool],
+        tools: &RequestTools,
         budget: usize,
         executor: &ExecutorContext,
         recover: bool,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<bool> {
         // Leave space for a bounded history receipt only in the last-resort
         // projection. Full instructions are always tried unchanged first.
         let mandatory = self.render(Some(("", "")));
@@ -193,10 +179,10 @@ impl StandingInstructions {
         let full = self.render(None);
         if check(&full, limit).is_ok() {
             messages[0] = ChatMessage::system(full);
-            return Ok(());
+            return Ok(true);
         }
         if !recover {
-            return check(&full, limit);
+            return Ok(false);
         }
         let mut excerpt_budget = budget;
         loop {
@@ -213,14 +199,14 @@ impl StandingInstructions {
                 executor,
             )?;
             let candidate = self.render(Some((&settings, &agent)));
-            if check(&candidate, limit).is_ok() {
-                messages[0] = ChatMessage::system(candidate);
-                return Ok(());
+            match check(&candidate, limit) {
+                Ok(()) => {
+                    messages[0] = ChatMessage::system(candidate);
+                    return Ok(true);
+                }
+                Err(error) if excerpt_budget <= 256 => return Err(error),
+                Err(_) => excerpt_budget /= 2,
             }
-            if excerpt_budget <= 256 {
-                return check(&candidate, limit);
-            }
-            excerpt_budget /= 2;
         }
     }
 

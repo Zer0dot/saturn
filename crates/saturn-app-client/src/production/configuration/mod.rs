@@ -601,7 +601,6 @@ mod refresh_tests {
             let mut ui = UI.with(|slot| slot.borrow().unwrap());
             ui.write().typewriter_rate_cps += 1.0;
             ui.write().agent_panel_font_scale += 0.1;
-            ui.write().camera.zoom += 0.1;
         });
         dom.render_immediate(&mut NoOpMutations);
         assert_eq!(REFRESHES.with(Cell::get), 1);

@@ -1,5 +1,7 @@
 use dioxus::prelude::*;
 
+use super::SettingsSection;
+
 use crate::models::{CurrentUserState, ToastKind, ToastState, UsersState};
 
 // Lets users with a collision fallback name (`user-<8hex>`) pick a real one.
@@ -89,16 +91,8 @@ pub fn DisplayNameSection() -> Element {
     };
 
     rsx! {
-        div {
-            class: "p-4 flex flex-col gap-3",
-            h4 {
-                class: "text-xs font-semibold uppercase tracking-wide text-gray-400",
-                "Display Name"
-            }
-            p {
-                class: "text-xs text-gray-500",
-                "What other users on this canvas see. Agents may reference you by this name."
-            }
+        SettingsSection {
+            title: "Display Name", description: "What other users on this canvas see. Agents may reference you by this name.",
             div {
                 class: "flex gap-2",
                 input {

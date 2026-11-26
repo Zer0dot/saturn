@@ -402,3 +402,51 @@ async fn deregister_drops_handle_so_subsequent_call_tool_errors() {
         .expect_err("deregistered integration must not be callable");
     assert!(err.to_string().contains("not registered"));
 }
+
+/// Regression: deleting an MCP integration must stop its supervised child.
+#[tokio::test]
+async fn deleting_mcp_integration_deregisters_its_child() {
+    use axum::http::{Method, StatusCode};
+    use tower::ServiceExt;
+
+    let (app, state) =
+        crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
+    let cookie = crate::common::make_test_cookie(&app, "mcp-owner")
+        .await
+        .unwrap();
+    let agent = crate::common::create_test_agent(&state.pool, "owner", None).await;
+    let row = saturn::db::create_integration(
+        &state.pool,
+        "mcp",
+        "mcp",
+        "fake",
+        &json!({"command": "unused", "args": []}).to_string(),
+        true,
+        "self_only",
+        "agent",
+        &agent.id,
+    )
+    .await
+    .unwrap();
+    saturn::db::create_agent_integration(&state.pool, &agent.id, &row.id)
+        .await
+        .unwrap();
+    state
+        .mcp
+        .register_with_transport(spec(&row.id), spawn_fake_server(Default::default()))
+        .await
+        .unwrap();
+    assert_eq!(state.mcp.registered_count().await, 1);
+
+    let response = app
+        .oneshot(crate::common::req(
+            Method::DELETE,
+            &format!("/api/v1/integrations/{}", row.id),
+            &cookie,
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(state.mcp.registered_count().await, 0);
+}

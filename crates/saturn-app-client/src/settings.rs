@@ -1,4 +1,4 @@
-//! Persisted UI/dev/sim settings: localStorage keys + backing serde shapes.
+//! Persisted UI/sim settings: localStorage keys + backing serde shapes.
 
 use crate::models::SimParams;
 
@@ -10,7 +10,6 @@ pub fn chat_width(value: u32) -> u32 {
     value.clamp(CHAT_WIDTH_MIN, CHAT_WIDTH_MAX)
 }
 
-pub const DEV_SETTINGS_KEY: &str = "saturn_dev_settings";
 pub const SIM_SETTINGS_KEY: &str = "saturn_settings_sim";
 pub const UI_SETTINGS_KEY: &str = "saturn_settings_ui";
 pub const KEYMAP_SETTINGS_KEY: &str = "saturn_settings_keymap";
@@ -22,18 +21,6 @@ const DRAFTS_KEY: &str = "saturn_drafts_v1";
 /// Drafts are keyed by agent id, so each canvas keeps its own.
 pub fn drafts_key() -> std::borrow::Cow<'static, str> {
     saturn_app_client::canvas::scoped_key(DRAFTS_KEY)
-}
-
-#[derive(serde::Serialize, serde::Deserialize, Default)]
-pub struct DevSettings {
-    #[serde(default)]
-    pub sim_params: Option<SimParams>,
-    #[serde(default)]
-    pub font_scale: Option<f64>,
-    #[serde(default)]
-    pub sidebar_open: Option<bool>,
-    #[serde(default)]
-    pub agent_panel_open: Option<bool>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]

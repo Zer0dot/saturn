@@ -21,15 +21,7 @@ pub fn CardHeader(
     let mut ui = use_context::<Signal<UiState>>();
     let ws_socket = use_context::<Signal<Option<web_sys::WebSocket>>>();
     let drafts = use_context::<Signal<DraftsState>>();
-    let removal = crate::helpers::removal::RemovalCtx {
-        graph,
-        positions,
-        workstreams: use_context::<Signal<crate::models::WorkstreamState>>(),
-        particles: use_context::<Signal<crate::models::ParticleState>>(),
-        sim: use_context::<Signal<crate::models::SimState>>(),
-        ui,
-        drafts,
-    };
+    let removal = crate::helpers::removal::RemovalCtx::use_ctx();
     let save_signals = crate::components::card::config::SaveSignals {
         graph,
         ui,
@@ -406,22 +398,18 @@ pub fn CardHeader(
                                             return;
                                         }
                                         wasm_bindgen_futures::spawn_local(async move {
-                                            let result = api::terminate_agent(&id).await;
-                                            if crate::helpers::removal::delete_confirms_removal(
-                                                &result,
-                                            ) {
-                                                crate::trace!(
-                                                    "[status] header-delete id={} (optimistic remove)",
-                                                    id
-                                                );
-                                                crate::helpers::removal::remove_agent_node(
-                                                    removal,
-                                                    &id,
-                                                    is_ephemeral,
-                                                    js_sys::Date::now(),
-                                                );
-                                            } else if let Err(e) = result {
-                                                report_api_error(&mut toasts, "Delete agent", e);
+                                            let result = crate::helpers::removal::delete_and_remove(
+                                                removal,
+                                                &id,
+                                                is_ephemeral,
+                                            )
+                                            .await;
+                                            if let Err(e) = result {
+                                                if !crate::helpers::removal::delete_confirms_removal(
+                                                    &Err(e.clone()),
+                                                ) {
+                                                    report_api_error(&mut toasts, "Delete agent", e);
+                                                }
                                             }
                                         });
                                     },
@@ -550,7 +538,7 @@ fn duplicate_busy(in_flight: &std::collections::HashSet<String>, agent_id: &str)
 /// wait a frame). `preventScroll` avoids a scroll-shift + snap-back while
 /// the drawer is mid-slide.
 fn focus_and_select(input_id: String) {
-    let cb = wasm_bindgen::closure::Closure::once(move || {
+    crate::helpers::dom::next_frame(move || {
         if let Some(el) = web_sys::window()
             .and_then(|w| w.document())
             .and_then(|d| d.get_element_by_id(&input_id))
@@ -563,10 +551,6 @@ fn focus_and_select(input_id: String) {
             }
         }
     });
-    if let Some(win) = web_sys::window() {
-        let _ = win.request_animation_frame(cb.as_ref().unchecked_ref());
-    }
-    cb.forget();
 }
 
 #[cfg(test)]

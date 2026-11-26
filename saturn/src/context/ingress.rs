@@ -24,6 +24,36 @@ impl<'a> Archive<'a> {
     }
 }
 
+/// Tool schemas with their request cost, measured once per definition set.
+pub(crate) struct RequestTools {
+    pub(crate) defs: Vec<Tool>,
+    tokens: usize,
+    bytes: usize,
+}
+
+impl RequestTools {
+    /// No tools; `bytes` is the serialized empty array `[]`.
+    pub(crate) const NONE: Self = Self {
+        defs: Vec::new(),
+        tokens: 0,
+        bytes: 2,
+    };
+
+    pub(crate) fn tokens(&self) -> usize {
+        self.tokens
+    }
+
+    pub(crate) fn new(defs: Vec<Tool>) -> std::io::Result<Self> {
+        let bytes = serde_json::to_vec(&defs)?.len();
+        let tokens = super::count_tools_def_tokens(&defs);
+        Ok(Self {
+            defs,
+            tokens,
+            bytes,
+        })
+    }
+}
+
 const MAX_INSERT_BYTES: usize = 64 * 1024;
 // Finite application safety bound, not a provider window claim. Trusted
 // instructions can use the selected model's real token budget; untrusted
@@ -287,7 +317,7 @@ pub(crate) fn bound_messages(
     // recovery must archive the complete authoritative input, not that partial
     // projection, so no original can become unlocatable.
     let original = messages.clone();
-    match bound_request(messages, &[], input_budget, archive) {
+    match bound_request(messages, &RequestTools::NONE, input_budget, archive) {
         Ok(()) => return Ok(false),
         Err(error) if original.iter().any(crate::reasoning::has_private_state) => {
             *messages = original;
@@ -328,14 +358,14 @@ pub(crate) fn bound_messages(
     projected.push(ChatMessage::user(genai::chat::MessageContent::from_parts(
         parts,
     )));
-    check_request_bytes(&projected, &[], input_budget)?;
+    check_request_bytes(&projected, &RequestTools::NONE, input_budget)?;
     *messages = projected;
     Ok(true)
 }
 
 pub(crate) fn bound_request(
     messages: &mut [ChatMessage],
-    tools: &[Tool],
+    tools: &RequestTools,
     input_budget: usize,
     archive: Option<Archive<'_>>,
 ) -> std::io::Result<()> {
@@ -345,7 +375,7 @@ pub(crate) fn bound_request(
         .cloned()
         .collect::<Vec<_>>();
     check_request_bytes(&standing, tools, input_budget).map_err(|_| std::io::Error::other("standing instructions and tool schemas exceed the selected context application byte bound; reduce mandatory instructions or tool schemas, then retry"))?;
-    let tokens = super::count_history_tokens(&standing) + super::count_tools_def_tokens(tools);
+    let tokens = super::count_history_tokens(&standing) + tools.tokens;
     if tokens > input_budget {
         return Err(std::io::Error::other(format!("standing instructions and tool schemas require {tokens} tokens, but the selected model input budget is {input_budget}; select a larger context or reduce instructions/tools, then retry")));
     }
@@ -393,7 +423,7 @@ pub(crate) fn bound_request(
 
 pub(crate) fn recover_request(
     messages: &mut Vec<ChatMessage>,
-    tools: &[Tool],
+    tools: &RequestTools,
     input_budget: usize,
     archive: Archive<'_>,
 ) -> std::io::Result<()> {
@@ -443,11 +473,11 @@ pub(crate) fn recover_request(
 
 pub(crate) fn check_request_bytes(
     messages: &[ChatMessage],
-    tools: &[Tool],
+    tools: &RequestTools,
     input_budget: usize,
 ) -> std::io::Result<()> {
     let limit = request_text_limit(input_budget);
-    let mut bytes = serde_json::to_vec(tools)?.len();
+    let mut bytes = tools.bytes;
     for message in messages {
         for part in message.content.parts() {
             if !matches!(part, ContentPart::Binary(_)) {
@@ -469,7 +499,7 @@ pub(crate) fn check_request_bytes(
 
 pub(crate) fn check_request(
     messages: &[ChatMessage],
-    tools: &[Tool],
+    tools: &RequestTools,
     input_budget: usize,
 ) -> std::io::Result<()> {
     check_request_accounting(messages, tools, input_budget).map(|_| ())
@@ -477,11 +507,11 @@ pub(crate) fn check_request(
 
 pub(crate) fn check_request_accounting(
     messages: &[ChatMessage],
-    tools: &[Tool],
+    tools: &RequestTools,
     input_budget: usize,
 ) -> std::io::Result<super::RequestAccounting> {
     check_request_bytes(messages, tools, input_budget)?;
-    let accounting = super::request_accounting(messages, tools);
+    let accounting = super::request_accounting(messages, tools.tokens);
     let tokens = accounting.total_tokens();
     if tokens > input_budget {
         return Err(std::io::Error::other(format!("request exceeds selected model input budget ({tokens} tokens, {input_budget} available); no provider request sent")));
@@ -532,13 +562,13 @@ mod tests {
             ChatMessage::user("hello 世界"),
         ];
         let tokens = super::super::count_history_tokens(&messages);
-        let accounting = check_request_accounting(&messages, &[], tokens).unwrap();
+        let accounting = check_request_accounting(&messages, &RequestTools::NONE, tokens).unwrap();
         assert_eq!(accounting.history_tokens, tokens);
         assert_eq!(accounting.total_tokens(), tokens);
         assert_eq!(accounting.native_tool_tokens, 0);
-        assert!(check_request(&messages, &[], tokens - 1).is_err());
+        assert!(check_request(&messages, &RequestTools::NONE, tokens - 1).is_err());
         let oversized = vec![ChatMessage::user("x".repeat(1024 * 1024 + 1))];
-        assert!(check_request(&oversized, &[], 1)
+        assert!(check_request(&oversized, &RequestTools::NONE, 1)
             .unwrap_err()
             .to_string()
             .contains("byte"));
@@ -561,7 +591,7 @@ mod tests {
             genai::chat::MessageContent::from_parts(vec![block]),
         )];
         let original = serde_json::to_value(&messages).unwrap();
-        assert!(bound_request(&mut messages, &[], 1024, None).is_err());
+        assert!(bound_request(&mut messages, &RequestTools::NONE, 1024, None).is_err());
         assert_eq!(serde_json::to_value(&messages).unwrap(), original);
     }
 
@@ -574,7 +604,7 @@ mod tests {
             ]),
         )];
         let original = serde_json::to_value(&messages).unwrap();
-        bound_request(&mut messages, &[], 1024, None).unwrap();
+        bound_request(&mut messages, &RequestTools::NONE, 1024, None).unwrap();
         assert_eq!(serde_json::to_value(&messages).unwrap(), original);
     }
 
@@ -604,12 +634,18 @@ mod tests {
         assert!(archived_files(archive.path()).is_empty());
         // The last resort must not halt the agent: it projects a bounded
         // record that never carries the opaque state, readable or replayed.
-        recover_request(&mut messages, &[], 4096, Archive::Workspace(archive.path())).unwrap();
+        recover_request(
+            &mut messages,
+            &RequestTools::NONE,
+            4096,
+            Archive::Workspace(archive.path()),
+        )
+        .unwrap();
         assert_eq!(messages.len(), 2);
         assert!(!messages.iter().any(crate::reasoning::has_private_state));
         let request = serde_json::to_string(&messages).unwrap();
         assert!(request.contains("latest"), "{request}");
-        assert!(check_request(&messages, &[], 4096).is_ok());
+        assert!(check_request(&messages, &RequestTools::NONE, 4096).is_ok());
         let archived = archived_files(archive.path());
         assert!(!archived.is_empty());
         for text in archived
@@ -681,12 +717,12 @@ mod tests {
         let original = compaction_source(&messages[1..]).unwrap();
         recover_request(
             &mut messages,
-            &[],
+            &RequestTools::NONE,
             5_000,
             Archive::Workspace(archive.path()),
         )
         .unwrap();
-        check_request(&messages, &[], 5_000).unwrap();
+        check_request(&messages, &RequestTools::NONE, 5_000).unwrap();
         assert_eq!(messages[0].content.parts()[0].as_text(), Some(policy));
         assert!(messages[1].content.parts().iter().any(
             |part| serde_json::to_value(part).unwrap() == serde_json::to_value(&media).unwrap()
@@ -718,7 +754,7 @@ mod tests {
         assert!(excerpt.contains("Bounded context excerpt"));
         assert!(serde_json::to_string(excerpt).unwrap().len() <= 50_000);
         assert_eq!(archived_files(uploads.path()), vec![original.as_bytes()]);
-        check_request(&messages, &[], 200_000).unwrap();
+        check_request(&messages, &RequestTools::NONE, 200_000).unwrap();
         bound_messages(
             &mut messages,
             200_000,
@@ -776,12 +812,12 @@ mod tests {
     #[test]
     fn aggregate_bytes_and_selected_provider_budget_fail_closed() {
         let messages = vec![ChatMessage::user("a".repeat(40_000)); 30];
-        assert!(check_request_bytes(&messages, &[], 200_000)
+        assert!(check_request_bytes(&messages, &RequestTools::NONE, 200_000)
             .unwrap_err()
             .to_string()
             .contains("byte application ingress bound"));
         let messages = vec![ChatMessage::user("one two three four ".repeat(500))];
-        assert!(check_request(&messages, &[], 100)
+        assert!(check_request(&messages, &RequestTools::NONE, 100)
             .unwrap_err()
             .to_string()
             .contains("selected model input budget"));

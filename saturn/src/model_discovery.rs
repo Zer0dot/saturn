@@ -387,6 +387,31 @@ fn gemma_major_version(name: &str) -> Option<u32> {
         .ok()
 }
 
+fn discovery_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| format!("http client build failed: {e}"))
+}
+
+/// Send one models request; non-2xx or an undecodable body is an error.
+async fn fetch_page<T: serde::de::DeserializeOwned>(
+    req: reqwest::RequestBuilder,
+) -> Result<T, String> {
+    // reqwest errors carry the URL at most — never request headers/key.
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("models request failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("models API returned {}", resp.status()));
+    }
+    resp.json()
+        .await
+        .map_err(|e| format!("models response malformed: {e}"))
+}
+
 /// Fetch the full model list from `base_url`, following `after_id`/`has_more`
 /// pagination to exhaustion. Any failed page fails the whole fetch, so a
 /// partial or malformed response can never replace the persisted set.
@@ -394,11 +419,7 @@ pub async fn fetch_anthropic_models(
     base_url: &str,
     api_key: &str,
 ) -> Result<DiscoveredModels, String> {
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| format!("http client build failed: {e}"))?;
+    let client = discovery_client()?;
 
     let mut out: DiscoveredModels = Vec::new();
     let mut after_id: Option<String> = None;
@@ -411,18 +432,7 @@ pub async fn fetch_anthropic_models(
         if let Some(ref id) = after_id {
             req = req.query(&[("after_id", id.as_str())]);
         }
-        // reqwest errors carry the URL at most — never request headers/key.
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| format!("models request failed: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("models API returned {}", resp.status()));
-        }
-        let page: Page = resp
-            .json()
-            .await
-            .map_err(|e| format!("models response malformed: {e}"))?;
+        let page: Page = fetch_page(req).await?;
         let cursor = page
             .last_id
             .clone()
@@ -450,11 +460,7 @@ pub async fn fetch_gemini_models(
     base_url: &str,
     api_key: &str,
 ) -> Result<DiscoveredModels, String> {
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| format!("http client build failed: {e}"))?;
+    let client = discovery_client()?;
 
     let mut out: DiscoveredModels = Vec::new();
     let mut page_token: Option<String> = None;
@@ -467,17 +473,7 @@ pub async fn fetch_gemini_models(
         if let Some(ref token) = page_token {
             req = req.query(&[("pageToken", token.as_str())]);
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| format!("models request failed: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("models API returned {}", resp.status()));
-        }
-        let page: GeminiPage = resp
-            .json()
-            .await
-            .map_err(|e| format!("models response malformed: {e}"))?;
+        let page: GeminiPage = fetch_page(req).await?;
         for m in page.models {
             // Only the `models/` collection is dispatchable as a plain id;
             // `tunedModels/…` would mint an id that resolves to nothing.
@@ -508,25 +504,8 @@ pub async fn fetch_deepseek_models(
     base_url: &str,
     api_key: &str,
 ) -> Result<DiscoveredModels, String> {
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| format!("http client build failed: {e}"))?;
-
-    let resp = client
-        .get(base_url)
-        .bearer_auth(api_key)
-        .send()
-        .await
-        .map_err(|e| format!("models request failed: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("models API returned {}", resp.status()));
-    }
-    let page: DeepSeekPage = resp
-        .json()
-        .await
-        .map_err(|e| format!("models response malformed: {e}"))?;
+    let req = discovery_client()?.get(base_url).bearer_auth(api_key);
+    let page: DeepSeekPage = fetch_page(req).await?;
     let mut out: DiscoveredModels = Vec::new();
     for m in page.data {
         let model = m.into_discovered();
@@ -645,26 +624,9 @@ pub async fn fetch_openai_models(
     base_url: &str,
     api_key: &str,
 ) -> Result<DiscoveredModels, String> {
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| format!("http client build failed: {e}"))?;
-
     // Key rides the header, never the URL: logged URLs would leak it.
-    let resp = client
-        .get(base_url)
-        .bearer_auth(api_key)
-        .send()
-        .await
-        .map_err(|e| format!("models request failed: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("models API returned {}", resp.status()));
-    }
-    let page: OpenAiPage = resp
-        .json()
-        .await
-        .map_err(|e| format!("models response malformed: {e}"))?;
+    let req = discovery_client()?.get(base_url).bearer_auth(api_key);
+    let page: OpenAiPage = fetch_page(req).await?;
 
     let mut out: DiscoveredModels = Vec::new();
     for m in page.data {
@@ -714,18 +676,17 @@ static COMMIT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Held across a provider's fetch so a stale result can't land after a
 /// fresher one; per-provider so one slow fetch can't stall a sibling.
-fn refresh_lock(provider: ProviderName) -> &'static tokio::sync::Mutex<()> {
+fn refresh_lock(provider: ProviderName) -> Option<&'static tokio::sync::Mutex<()>> {
     static ANTHROPIC: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     static GEMINI: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     static OPENAI: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     static DEEPSEEK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    static OTHER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     match provider {
-        ProviderName::Anthropic => &ANTHROPIC,
-        ProviderName::Gemini => &GEMINI,
-        ProviderName::OpenAI => &OPENAI,
-        ProviderName::DeepSeek => &DEEPSEEK,
-        _ => &OTHER,
+        ProviderName::Anthropic => Some(&ANTHROPIC),
+        ProviderName::Gemini => Some(&GEMINI),
+        ProviderName::OpenAI => Some(&OPENAI),
+        ProviderName::DeepSeek => Some(&DEEPSEEK),
+        _ => None,
     }
 }
 
@@ -741,7 +702,10 @@ pub async fn refresh_provider_models(
     store: &Arc<RwLock<DiscoveredModels>>,
     events: &broadcast::Sender<SystemEvent>,
 ) -> Result<bool, String> {
-    let _serialized = refresh_lock(provider).lock().await;
+    let _serialized = match refresh_lock(provider) {
+        Some(lock) => Some(lock.lock().await),
+        None => None,
+    };
     let fetch = match provider {
         ProviderName::Anthropic => fetch_anthropic_models(base_url, api_key).await,
         ProviderName::Gemini => fetch_gemini_models(base_url, api_key).await,

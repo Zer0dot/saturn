@@ -228,7 +228,7 @@ pub async fn replay_existing_integrations(
             .get("status")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        if status == "pending_credentials" {
+        if status == status::PENDING_CREDENTIALS {
             info!(
                 integration_id = %int_id,
                 "mcp replay: skipping integration awaiting credential collection"

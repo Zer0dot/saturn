@@ -9,7 +9,8 @@ use crate::history_projection::HistoryOrigin;
 use genai::chat::ChatMessage;
 use std::collections::HashMap;
 
-/// Identity of a freshly inserted history row: `seq` is the SQLite rowid (authoritative per-agent insertion order exposed to clients), `created_at` the persisted timestamp. SSE emits use these, not re-stamped values, so the event matches a later REST fetch of the same row.
+/// Identity of an inserted history row; `seq` is the rowid clients order by.
+/// SSE emits reuse these so events match a later REST fetch.
 #[derive(Debug, Clone)]
 pub struct AppendedHistoryRow {
     pub seq: i64,
@@ -133,7 +134,7 @@ pub enum HistoryCommitError {
     AgentMissing,
 }
 
-/// Append a ChatMessage to an agent's history as structured JSON; returns the inserted row's identity.
+/// Append a ChatMessage to an agent's history; returns the inserted row identity.
 pub async fn append_history_message(
     pool: &SqlitePool,
     agent_id: &str,
@@ -542,7 +543,7 @@ pub async fn get_history_messages(
     Ok(out)
 }
 
-/// Raw history entries for API exposure: ChatMessage JSON + `created_at`, `seq` (rowid), and `from` (when labeled) injected. Ordered by rowid — `created_at` is second-precision, so same-second ties would otherwise sort arbitrarily.
+/// Raw history entries for the API, ordered by rowid (`created_at` ties by second).
 pub async fn get_history_entries(
     pool: &SqlitePool,
     agent_id: &str,
@@ -788,22 +789,6 @@ async fn revert_history_from_anchor(
     }
 }
 
-/// Delete an agent's own history rows with `seq >= from_seq`; returns the
-/// count deleted. Child-fork snapshots above the cutoff are not remapped —
-/// their `rowid <= snapshot` reads just yield the surviving rows.
-pub async fn revert_history_from_seq(
-    pool: &SqlitePool,
-    agent_id: &str,
-    from_seq: i64,
-) -> Result<u64, sqlx::Error> {
-    let res = sqlx::query("DELETE FROM agent_history WHERE agent_id = ? AND rowid >= ?")
-        .bind(agent_id)
-        .bind(from_seq)
-        .execute(pool)
-        .await?;
-    Ok(res.rows_affected())
-}
-
 /// Replace all history for an agent with a single compacted summary.
 /// Fresh rowid on purpose: `seq` is never reused (clients dedup on it);
 /// live fork snapshots are remapped to the summary row.
@@ -896,7 +881,7 @@ pub async fn replace_history_prefix_with_summary(
     .fetch_all(&mut *tx)
     .await?;
 
-    // Summary inserted first, so rowid order (what the public history endpoint sorts by) already reads summary-then-tail. Still pin its `created_at` before the earliest tail row so timestamp-based views stay coherent; fall back to now() only when the tail is empty.
+    // Rowid order already reads summary-then-tail; pin `created_at` before the tail too.
     let summary_ts = tail_rows
         .iter()
         .map(|(_, _, _, _, _, ts, _)| *ts)

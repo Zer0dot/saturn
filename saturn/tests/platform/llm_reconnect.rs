@@ -130,7 +130,6 @@ async fn transport_failure_enters_reconnecting_and_retries() {
         &tx,
         &agent.id,
         transport_error().await,
-        false,
         &mut state,
         &mut irx,
     )
@@ -168,7 +167,6 @@ async fn connect_failures_stop_after_three_retries() {
         &tx,
         &agent.id,
         transport_error().await,
-        false,
         &mut state,
         &mut irx,
     )
@@ -196,7 +194,6 @@ async fn billed_transport_failures_are_bounded() {
         &tx,
         &agent.id,
         transport_error().await,
-        true,
         &mut state,
         &mut irx,
     )
@@ -227,7 +224,6 @@ async fn post_connect_transport_is_billed_even_without_progress() {
         &tx,
         &agent.id,
         mid_body_cut_error().await,
-        false,
         &mut state,
         &mut irx,
     )
@@ -256,7 +252,6 @@ async fn server_budget_exhaustion_becomes_fatal() {
         &tx,
         &agent.id,
         overloaded_stream_error(),
-        false,
         &mut state,
         &mut irx,
     )
@@ -278,7 +273,7 @@ async fn authentication_errors_enter_reconnecting_instead_of_halting_immediately
     let err = genai::Error::RequiresApiKey {
         model_iden: genai::ModelIden::new(genai::adapter::AdapterKind::Anthropic, "claude-test"),
     };
-    let res = llm_failure_backoff(&pool, &tx, &agent.id, err, false, &mut state, &mut irx).await;
+    let res = llm_failure_backoff(&pool, &tx, &agent.id, err, &mut state, &mut irx).await;
     assert!(res.unwrap().is_none());
     assert!(state.entered_reconnecting);
     assert_eq!(state.attempt, 1);
@@ -316,7 +311,6 @@ async fn latched_interrupt_short_circuits_backoff_wait() {
             &tx,
             &agent.id,
             transport_error().await,
-            false,
             &mut state,
             &mut irx,
         ),
@@ -348,7 +342,7 @@ async fn live_interrupt_during_backoff_sleep_wakes_immediately() {
             ..Default::default()
         };
         let mut irx = irx;
-        llm_failure_backoff(&pool, &tx, &agent_id, err, false, &mut state, &mut irx).await
+        llm_failure_backoff(&pool, &tx, &agent_id, err, &mut state, &mut irx).await
     });
 
     // Let the backoff register its sleep + watch before signaling.
@@ -1199,13 +1193,14 @@ async fn accepted_model_put_supersedes_recovered_old_fatal_response() {
         .unwrap();
     assert_eq!(response.status(), axum::http::StatusCode::OK);
     assert!(
-        saturn::dispatcher::finalize_terminal_outcome(
+        saturn::dispatcher::finalize_terminal_outcome_with_binding(
             &state.pool,
             &state.events,
             &state.config.workspace,
             &state.interrupt_map,
             &agent.id,
             Some("old"),
+            None,
             false,
             &old_error,
         )
@@ -1344,7 +1339,6 @@ async fn terminal_stop_beats_model_put_and_old_fatal_boundary() {
         &events,
         &agent.id,
         fatal,
-        false,
         &mut retry,
         &mut interrupt_rx,
     )
@@ -1760,13 +1754,14 @@ async fn post_turn_summary_exhaustion_surfaces_without_replaying_the_completed_t
         assert_eq!(answers.len(), 1);
         assert_eq!(answers[0].content.first_text(), Some(answer.as_str()));
         assert_eq!(
-            saturn::dispatcher::finalize_terminal_outcome(
+            saturn::dispatcher::finalize_terminal_outcome_with_binding(
                 &state.pool,
                 &state.events,
                 &state.config.workspace,
                 &state.interrupt_map,
                 &agent.id,
                 agent.model.as_deref(),
+                None,
                 false,
                 &error,
             )
@@ -1818,13 +1813,14 @@ async fn exhausted_accepted_batch_database_read_halts_instead_of_resetting_the_b
         .unwrap_err();
     assert!(matches!(error, ExecutorError::Database(_)), "{error:?}");
     assert_eq!(
-        saturn::dispatcher::finalize_terminal_outcome(
+        saturn::dispatcher::finalize_terminal_outcome_with_binding(
             &state.pool,
             &state.events,
             &state.config.workspace,
             &state.interrupt_map,
             &agent.id,
             agent.model.as_deref(),
+            None,
             false,
             &error,
         )

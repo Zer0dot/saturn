@@ -146,6 +146,36 @@ pub fn send_message(ws: &Signal<Option<web_sys::WebSocket>>, msg: &ClientMessage
     }
 }
 
+/// Broadcast one node placement.
+pub fn send_position_update(
+    ws: &Signal<Option<web_sys::WebSocket>>,
+    node_id: String,
+    x: f64,
+    y: f64,
+    pinned: bool,
+) {
+    send_message(
+        ws,
+        &ClientMessage::PositionUpdate {
+            node_id,
+            x,
+            y,
+            pinned,
+        },
+    );
+}
+
+/// Broadcast many placements sharing one `pinned` flag.
+pub fn send_positions(
+    ws: &Signal<Option<web_sys::WebSocket>>,
+    moved: impl IntoIterator<Item = (String, f64, f64)>,
+    pinned: bool,
+) {
+    for (node_id, x, y) in moved {
+        send_position_update(ws, node_id, x, y, pinned);
+    }
+}
+
 fn do_connect(
     ctx: WsSignals,
     mut ws_signal: Signal<Option<web_sys::WebSocket>>,

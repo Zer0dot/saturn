@@ -5,8 +5,8 @@ use crate::components::graph::{
 };
 use crate::models::{
     contains_center, drag_exceeds_threshold, menu_side, normalize_rect, AgentNode, AgentStatus,
-    BoxMenuAnchor, BoxSelectState, GraphState, NodePositions, PointerState, Position, RestoreDraft,
-    SimState, ToastKind, ToastState, UiState,
+    BoxMenuAnchor, BoxSelectState, CameraState, GraphState, NodePositions, PointerState, Position,
+    RestoreDraft, SimState, ToastKind, ToastState, UiState,
 };
 use crate::net::ws;
 
@@ -14,23 +14,25 @@ use crate::net::ws;
 #[component]
 pub fn Canvas() -> Element {
     let mut ui = use_context::<Signal<UiState>>();
-    let mut graph = use_context::<Signal<GraphState>>();
+    let mut cam = use_context::<Signal<CameraState>>();
+    let graph = use_context::<Signal<GraphState>>();
     let mut positions = use_context::<Signal<NodePositions>>();
     let mut pointer = use_context::<Signal<PointerState>>();
     let mut sim = use_context::<Signal<SimState>>();
     let mut box_select = use_context::<Signal<BoxSelectState>>();
+    let removal = crate::helpers::removal::RemovalCtx::use_ctx();
     let toasts = use_context::<Signal<ToastState>>();
     let ws_socket = use_context::<Signal<Option<web_sys::WebSocket>>>();
     let mut last_cursor_send = use_signal(|| 0.0f64);
     let mut last_position_send = use_signal(|| 0.0f64);
 
-    let camera = ui.read().camera.clone();
+    let camera = cam.read().camera.clone();
     let transform = format!(
         "translate({},{}) scale({})",
         camera.x, camera.y, camera.zoom
     );
     let box_dragging = box_select.read().drag.is_some();
-    let cur = cursor(&ui.read(), box_dragging);
+    let cur = cursor(&ui.read(), cam.read().panning, box_dragging);
 
     // Marquee in screen space (no viewBox: svg user units == element coords).
     let marquee = box_select.read().drag.map(|(a, b)| normalize_rect(a, b));
@@ -73,10 +75,13 @@ pub fn Canvas() -> Element {
                             .unwrap_or((el.x, el.y));
                         box_select.write().drag = Some((seed, seed));
                     }
+                    {
+                        let mut cam_w = cam.write();
+                        cam_w.panning = !evt.modifiers().shift();
+                        cam_w.mouse_down_x = coords.x;
+                        cam_w.mouse_down_y = coords.y;
+                    }
                     let mut ui_w = ui.write();
-                    ui_w.panning = !evt.modifiers().shift();
-                    ui_w.mouse_down_x = coords.x;
-                    ui_w.mouse_down_y = coords.y;
                     if close_questions { ui_w.questions_panel_open = false; }
                     if close_files { ui_w.files_panel_open = false; }
                     drop(ui_w);
@@ -109,11 +114,13 @@ pub fn Canvas() -> Element {
                 }
 
                 let ui_read = ui.read();
-                let panning = ui_read.panning;
+                let (panning, zoom) = {
+                    let c = cam.read();
+                    (c.panning, c.camera.zoom)
+                };
                 let dragging = ui_read.dragging_node.clone();
                 // Both placement modes (new-agent + restore) drive the ghost preview.
                 let creating = ui_read.creating_node.is_some() || ui_read.restoring_agent.is_some();
-                let zoom = ui_read.camera.zoom;
                 drop(ui_read);
                 let (last_x, last_y) = {
                     let p = pointer.peek();
@@ -127,14 +134,14 @@ pub fn Canvas() -> Element {
                 } else if panning {
                     let dx = mx - last_x;
                     let dy = my - last_y;
-                    let mut ui_w = ui.write();
-                    ui_w.camera.x += dx;
-                    ui_w.camera.y += dy;
+                    let mut cam_w = cam.write();
+                    cam_w.camera.x += dx;
+                    cam_w.camera.y += dy;
                     // Mirror pan onto parallax tracker so backdrop follows; zoom doesn't.
-                    ui_w.parallax_pan.0 += dx;
-                    ui_w.parallax_pan.1 += dy;
-                    ui_w.camera_anim_id = None;
-                    drop(ui_w);
+                    cam_w.parallax_pan.0 += dx;
+                    cam_w.parallax_pan.1 += dy;
+                    cam_w.camera_anim_id = None;
+                    drop(cam_w);
                     let mut p = pointer.write();
                     p.last_mouse_x = mx;
                     p.last_mouse_y = my;
@@ -166,17 +173,7 @@ pub fn Canvas() -> Element {
                         let now = js_sys::Date::now();
                         if now - last_position_send() >= 33.0 {
                             last_position_send.set(now);
-                            for (id, x, y) in moved {
-                                ws::send_message(
-                                    &ws_socket,
-                                    &ws::ClientMessage::PositionUpdate {
-                                        node_id: id,
-                                        x,
-                                        y,
-                                        pinned: true,
-                                    },
-                                );
-                            }
+                            ws::send_positions(&ws_socket, moved, true);
                         }
                     } else {
                         let is_agent = graph.read().nodes.contains_key(&node_id);
@@ -195,15 +192,7 @@ pub fn Canvas() -> Element {
                         let now = js_sys::Date::now();
                         if now - last_position_send() >= 33.0 {
                             last_position_send.set(now);
-                            ws::send_message(
-                                &ws_socket,
-                                &ws::ClientMessage::PositionUpdate {
-                                    node_id,
-                                    x: nx,
-                                    y: ny,
-                                    pinned: true,
-                                },
-                            );
+                            ws::send_position_update(&ws_socket, node_id, nx, ny, true);
                         }
                     }
                     let mut p = pointer.write();
@@ -220,8 +209,8 @@ pub fn Canvas() -> Element {
                 if !panning && !creating {
                     let now = js_sys::Date::now();
                     if now - last_cursor_send() >= 33.0 {
-                        let cam = ui.read().camera.clone();
-                        let (wx, wy) = cam.screen_to_world(mx, my);
+                        let camera = cam.peek().camera.clone();
+                        let (wx, wy) = camera.screen_to_world(mx, my);
                         ws::send_message(
                             &ws_socket,
                             &ws::ClientMessage::Cursor { x: wx, y: wy },
@@ -243,10 +232,10 @@ pub fn Canvas() -> Element {
                         .unwrap_or(current);
                     let mut ids = std::collections::HashSet::new();
                     if drag_exceeds_threshold(start, end) {
-                        let cam = ui.read().camera.clone();
+                        let camera = cam.peek().camera.clone();
                         let rect = normalize_rect(
-                            cam.screen_to_world(start.0, start.1),
-                            cam.screen_to_world(end.0, end.1),
+                            camera.screen_to_world(start.0, start.1),
+                            camera.screen_to_world(end.0, end.1),
                         );
                         let graph_r = graph.read();
                         let pos_r = positions.read();
@@ -284,7 +273,7 @@ pub fn Canvas() -> Element {
                 // reclaimed). `agent.restored` SSE echo is idempotent against this node.
                 if let Some(draft) = ui_w.restoring_agent.take() {
                     let el = evt.element_coordinates();
-                    let (wx, wy) = ui_w.camera.screen_to_world(el.x, el.y);
+                    let (wx, wy) = cam.peek().camera.screen_to_world(el.x, el.y);
                     drop(ui_w);
 
                     let RestoreDraft { id, title, role } = draft;
@@ -292,40 +281,18 @@ pub fn Canvas() -> Element {
                     node.status = AgentStatus::Idle;
                     // A greyed node may still be on canvas — carry its avatar
                     // over; off-canvas nodes get it from the restored payload.
-                    let mut g = graph.write();
-                    node.avatar_path = g.nodes.get(&id).and_then(|n| n.avatar_path.clone());
-                    g.nodes.insert(id.clone(), node);
-                    drop(g);
-                    positions.write().insert(
-                        id.clone(),
-                        Position { x: wx, y: wy, pinned: true, ..Default::default() },
-                    );
-                    sim.write().running = true;
-                    {
-                        let mut ui_w2 = ui.write();
-                        ui_w2.card_mut(&id).tab = Some("chat".to_string());
-                        ui_w2.selected_node = Some(id.clone());
-                        ui_w2.agent_panel_open = true;
-                    }
+                    node.avatar_path = graph
+                        .peek()
+                        .nodes
+                        .get(&id)
+                        .and_then(|n| n.avatar_path.clone());
+                    place_and_open(graph, positions, sim, ui, node, wx, wy, false);
 
-                    let mut graph_c = graph;
-                    let mut positions_c = positions;
-                    let mut ui_c = ui;
                     let mut toasts_c = toasts;
                     wasm_bindgen_futures::spawn_local(async move {
                         if let Err(e) = crate::net::api::restore_agent(&id).await {
                             // Roll back — the agent stays terminated server-side.
-                            graph_c.write().remove_node(&id);
-                            positions_c.write().positions.remove(&id);
-                            {
-                                let mut ui_w = ui_c.write();
-                                // Undo optimistic panel-open: drop card, deselect, close.
-                                ui_w.cards.remove(&id);
-                                if ui_w.selected_node.as_deref() == Some(id.as_str()) {
-                                    ui_w.selected_node = None;
-                                    ui_w.agent_panel_open = false;
-                                }
-                            }
+                            crate::helpers::removal::rollback_restore(removal, &id);
                             let msg = crate::net::api::restore_error_message(&e);
                             toasts_c.write().push(ToastKind::Error, msg);
                         }
@@ -336,7 +303,7 @@ pub fn Canvas() -> Element {
                 // Node creation from sidebar drag (agents only).
                 if let Some(_node_type_id) = ui_w.creating_node.take() {
                     let el = evt.element_coordinates();
-                    let (wx, wy) = ui_w.camera.screen_to_world(el.x, el.y);
+                    let (wx, wy) = cam.peek().camera.screen_to_world(el.x, el.y);
                     let num = ui_w.next_node_number;
                     ui_w.next_node_number += 1;
                     drop(ui_w);
@@ -344,22 +311,8 @@ pub fn Canvas() -> Element {
                     let local_id = format!("local-{num}");
 
                     // Empty title: agent isn't created in Saturn until named.
-                    let node = AgentNode::new(
-                        local_id.clone(), String::new(), None, None, None,
-                    );
-                    graph.write().nodes.insert(local_id.clone(), node);
-                    positions.write().insert(
-                        local_id.clone(),
-                        Position { x: wx, y: wy, pinned: true, ..Default::default() },
-                    );
-                    sim.write().running = true;
-                    // Open the panel on Chat with the name editor focused — same
-                    // end state as NodesPanel creation; composer greyed until named.
-                    let mut ui_w2 = ui.write();
-                    ui_w2.card_mut(&local_id).tab = Some("chat".to_string());
-                    ui_w2.focus_name_edit = Some(local_id.clone());
-                    ui_w2.selected_node = Some(local_id);
-                    ui_w2.agent_panel_open = true;
+                    let node = AgentNode::new(local_id, String::new(), None, None, None);
+                    place_and_open(graph, positions, sim, ui, node, wx, wy, true);
                 } else if ui_w.dragging_node.is_some() {
                     let node_id = ui_w.dragging_node.take().unwrap();
                     // SimLoop broadcasts settle-diff once the sim reaches equilibrium.
@@ -383,17 +336,7 @@ pub fn Canvas() -> Element {
                             vec![(node_id, pos.x, pos.y)]
                         }
                     };
-                    for (id, x, y) in released {
-                        ws::send_message(
-                            &ws_socket,
-                            &ws::ClientMessage::PositionUpdate {
-                                node_id: id,
-                                x,
-                                y,
-                                pinned: false,
-                            },
-                        );
-                    }
+                    ws::send_positions(&ws_socket, released, false);
                     // Wake the sim so forces settle after the drag.
                     sim.write().running = true;
 
@@ -406,8 +349,8 @@ pub fn Canvas() -> Element {
                         );
                     });
                 } else {
-                    ui_w.panning = false;
                     drop(ui_w);
+                    cam.write().panning = false;
                 }
             },
 
@@ -418,8 +361,8 @@ pub fn Canvas() -> Element {
                 if box_select.peek().drag.is_some() {
                     box_select.write().drag = None;
                 }
+                cam.write().panning = false;
                 let mut ui_w = ui.write();
-                ui_w.panning = false;
                 let drag_id = ui_w.dragging_node.take();
                 // Cancel consumes the settle baseline: a stale snapshot would
                 // turn the next unmoved click into a release + settle-diff of
@@ -438,17 +381,7 @@ pub fn Canvas() -> Element {
                     if let Some(group_ids) = group {
                         if moved {
                             let released = positions.write().release_group(&group_ids);
-                            for (node_id, x, y) in released {
-                                ws::send_message(
-                                    &ws_socket,
-                                    &ws::ClientMessage::PositionUpdate {
-                                        node_id,
-                                        x,
-                                        y,
-                                        pinned: false,
-                                    },
-                                );
-                            }
+                            ws::send_positions(&ws_socket, released, false);
                         }
                     } else if let Some(pos) = positions.write().positions.get_mut(&id) {
                         pos.vx = 0.0;
@@ -468,14 +401,14 @@ pub fn Canvas() -> Element {
                 let mx = coords.x;
                 let my = coords.y;
 
-                let mut ui_w = ui.write();
-                let old_zoom = ui_w.camera.zoom;
+                let mut cam_w = cam.write();
+                let old_zoom = cam_w.camera.zoom;
                 let new_zoom = clamp_zoom(old_zoom * zoom_factor);
 
-                ui_w.camera.x = mx - (mx - ui_w.camera.x) * (new_zoom / old_zoom);
-                ui_w.camera.y = my - (my - ui_w.camera.y) * (new_zoom / old_zoom);
-                ui_w.camera.zoom = new_zoom;
-                ui_w.camera_anim_id = None;
+                cam_w.camera.x = mx - (mx - cam_w.camera.x) * (new_zoom / old_zoom);
+                cam_w.camera.y = my - (my - cam_w.camera.y) * (new_zoom / old_zoom);
+                cam_w.camera.zoom = new_zoom;
+                cam_w.camera_anim_id = None;
             },
 
             // Backdrop layers: starfield parallaxes slower than ring band for depth.
@@ -507,10 +440,10 @@ pub fn Canvas() -> Element {
     }
 }
 
-fn cursor(ui: &UiState, box_dragging: bool) -> &'static str {
+fn cursor(ui: &UiState, panning: bool, box_dragging: bool) -> &'static str {
     if box_dragging || ui.creating_node.is_some() || ui.restoring_agent.is_some() {
         "crosshair"
-    } else if ui.dragging_node.is_some() || ui.panning {
+    } else if ui.dragging_node.is_some() || panning {
         "grabbing"
     } else {
         "grab"
@@ -521,6 +454,39 @@ fn cursor(ui: &UiState, box_dragging: bool) -> &'static str {
 /// the in-canvas cap replacing native page-zoom.
 fn clamp_zoom(z: f64) -> f64 {
     z.clamp(0.5, 5.0)
+}
+
+/// Inserts a pinned agent at world (wx, wy) and opens its chat panel.
+#[allow(clippy::too_many_arguments)]
+fn place_and_open(
+    mut graph: Signal<GraphState>,
+    mut positions: Signal<NodePositions>,
+    mut sim: Signal<SimState>,
+    mut ui: Signal<UiState>,
+    node: AgentNode,
+    wx: f64,
+    wy: f64,
+    focus_name: bool,
+) {
+    let id = node.id.clone();
+    graph.write().nodes.insert(id.clone(), node);
+    positions.write().insert(
+        id.clone(),
+        Position {
+            x: wx,
+            y: wy,
+            pinned: true,
+            ..Default::default()
+        },
+    );
+    sim.write().running = true;
+    let mut ui_w = ui.write();
+    ui_w.card_mut(&id).tab = Some("chat".to_string());
+    if focus_name {
+        ui_w.focus_name_edit = Some(id.clone());
+    }
+    ui_w.selected_node = Some(id);
+    ui_w.agent_panel_open = true;
 }
 
 /// A box-selected drag handle moves the whole selection; else solo drag.

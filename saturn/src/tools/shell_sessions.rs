@@ -144,20 +144,11 @@ impl Session {
         )
         .await
         {
-            Ok(message) => events::emit(
+            Ok(message) => events::emit_message_sent_with_payload(
                 &self.events,
-                SystemEvent::MessageSent {
-                    id: message.id,
-                    sender: db::MessageSender::System,
-                    to: self.owner.clone(),
-                    msg_type: "system".into(),
-                    urgency: "normal".into(),
-                    // Runtime output may contain secrets. Never project it canvas-wide.
-                    payload: "Shell process completed (owner-private output)".into(),
-                    created_at: message.created_at,
-                    workstream: None,
-                    attachments: vec![],
-                },
+                &message,
+                // Runtime output may contain secrets. Never project it canvas-wide.
+                "Shell process completed (owner-private output)".into(),
             ),
             Err(error) => {
                 self.pushed.store(false, Ordering::SeqCst);
@@ -171,13 +162,13 @@ impl Session {
             "exit_code":out.exit_code,"error":out.error,"output_bytes":self.bytes.load(Ordering::SeqCst),
             "artifact":self.artifact.path().join("output")})
     }
-    pub fn snapshot(&self) -> String {
+    pub fn snapshot(&self) -> serde_json::Value {
         let out = self.output.lock().unwrap();
         serde_json::json!({"handle":self.id,"running":!self.done.load(Ordering::SeqCst),
             "exit_code":out.exit_code,"error":out.error,"stdout":String::from_utf8_lossy(&out.stdout),
             "stderr":String::from_utf8_lossy(&out.stderr),"output_bytes":self.bytes.load(Ordering::SeqCst),
             "artifact":self.artifact.path().join("output"),
-            "note":"Completion is pushed to your inbox. Do not poll. Long-lived commands must run in the foreground and retain their handle."}).to_string()
+            "note":"Completion is pushed to your inbox. Do not poll. Long-lived commands must run in the foreground and retain their handle."})
     }
     pub async fn wait(&self, duration: Duration) {
         let notified = self.finished.notified();
@@ -215,7 +206,7 @@ impl Session {
             exit_code: code,
         })
     }
-    pub async fn read(&self, offset: u64) -> Result<String, String> {
+    pub async fn read(&self, offset: u64) -> Result<serde_json::Value, String> {
         use tokio::io::AsyncSeekExt;
         let mut file = tokio::fs::File::open(self.artifact.path().join("output"))
             .await
@@ -227,8 +218,7 @@ impl Session {
         let count = file.read(&mut bytes).await.map_err(|e| e.to_string())?;
         Ok(
             serde_json::json!({"handle":self.id,"offset":offset,"next_offset":offset+count as u64,
-            "output":String::from_utf8_lossy(&bytes[..count]),"state":self.status()})
-            .to_string(),
+            "output":String::from_utf8_lossy(&bytes[..count]),"state":self.status()}),
         )
     }
     pub async fn close_stdin(&self) {

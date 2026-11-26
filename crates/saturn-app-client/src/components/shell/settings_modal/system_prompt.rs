@@ -1,5 +1,7 @@
 use dioxus::prelude::*;
 
+use super::SettingsSection;
+
 #[cfg(test)]
 mod tests;
 
@@ -72,16 +74,8 @@ pub fn SystemPromptSection(on_close: EventHandler) -> Element {
     let save_text = if saving() { "Saving..." } else { "Save" };
 
     rsx! {
-        div {
-            class: "p-4 flex flex-col gap-3",
-            h4 {
-                class: "text-xs font-semibold uppercase tracking-wide text-gray-400",
-                "System Prompt Addendum"
-            }
-            p {
-                class: "text-xs text-gray-500",
-                "Text appended to every agent's system prompt. Read fresh each turn."
-            }
+        SettingsSection {
+            title: "System Prompt Addendum", description: "Text appended to every agent's system prompt. Read fresh each turn.",
             fieldset {
                 disabled: !loaded() || saving(),
                 LabeledTextarea {

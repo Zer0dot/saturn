@@ -2,6 +2,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use dioxus::prelude::*;
+
+use super::SettingsSection;
 use wasm_bindgen::JsCast;
 
 use crate::helpers::dom::{add_listener_with_capture, ListenerHandle};
@@ -81,16 +83,8 @@ pub fn KeyboardSection() -> Element {
     });
 
     rsx! {
-        div {
-            class: "p-4 flex flex-col gap-3",
-            h4 {
-                class: "text-xs font-semibold uppercase tracking-wide text-gray-400",
-                "Keyboard Shortcuts"
-            }
-            p {
-                class: "text-xs text-gray-500",
-                "Click a shortcut to rebind. Press the new key; Esc cancels."
-            }
+        SettingsSection {
+            title: "Keyboard Shortcuts", description: "Click a shortcut to rebind. Press the new key; Esc cancels.",
             for action in Action::ALL {
                 div {
                     class: "flex items-center justify-between gap-3",

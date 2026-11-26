@@ -1,5 +1,7 @@
 use dioxus::prelude::*;
 
+use super::SettingsSection;
+
 use crate::models::UiState;
 
 /// Canvas display toggles — minimap, hotkey hints, and coordinate/zoom readout
@@ -13,12 +15,8 @@ pub fn DisplaySection() -> Element {
     let show_xyzoom = ui.read().show_xyzoom;
 
     rsx! {
-        div {
-            class: "p-4 flex flex-col gap-3",
-            h4 {
-                class: "text-xs font-semibold uppercase tracking-wide text-gray-400",
-                "Display"
-            }
+        SettingsSection {
+            title: "Display",
             div {
                 class: "flex flex-col gap-2",
                 DisplayToggle {

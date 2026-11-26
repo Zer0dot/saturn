@@ -182,3 +182,66 @@ async fn uninstall_teardown_keeps_credential_referenced_elsewhere() {
         "credential still referenced by a third integration must survive teardown"
     );
 }
+
+/// Regression: uninstall must drop queued watcher fires, like other deletes.
+#[tokio::test]
+async fn uninstall_purges_pending_trigger_messages() {
+    use saturn::tools::{execute_tool, ToolContext, ToolResult};
+
+    let pool = test_pool().await;
+    let agent = create_test_agent(&pool, "alice", None).await;
+    let watcher = seed_integration(
+        &pool,
+        &agent.id,
+        "watcher",
+        "tg-watcher",
+        json!({"credential_refs": []}),
+    )
+    .await;
+    let queued = crate::common::create_test_message(
+        &pool,
+        &agent.id,
+        &format!("[trigger:watcher:{watcher}] fired"),
+    )
+    .await;
+
+    let config = saturn::config::Config::default();
+    let ctx = ToolContext {
+        pool: &pool,
+        agent_id: &agent.id,
+        config: &config.tools,
+        workspace: &config.workspace,
+        limits: &config.limits,
+        skills: &config.skills,
+        mcp_config: &config.mcp,
+        api: &config.api,
+        events: &tokio::sync::broadcast::channel(32).0,
+        sandbox: &Default::default(),
+        protected_paths: &Default::default(),
+        uploads_dir: ".",
+        injected_integrations: &[],
+        resolved_tiers: &config.resolve_tiers().unwrap(),
+        workspace_dir: None,
+        shared_dir: None,
+        github: None,
+        github_config: &config.github,
+        credential_key: &saturn::credentials::CredentialKey::from_secret("synthetic-test-key"),
+        mcp: &saturn::mcp::McpSupervisor::new(pool.clone(), Default::default()),
+        demos: Default::default(),
+        mcp_namespace_map: &std::collections::HashMap::new(),
+        ephemeral_parent_id: None,
+        is_skill_scout: false,
+        interrupt_map: &Default::default(),
+        sync_parked: &saturn::skills::sync_wait::new_parked(),
+        watcher_runtime: &saturn::watcher::WatcherRuntime::new(),
+    };
+    let result = execute_tool(
+        &ctx,
+        "uninstall_common_integration",
+        &json!({"name_prefix": "tg"}),
+    )
+    .await;
+
+    assert!(matches!(result, ToolResult::Success(_)));
+    assert!(db::get_message(&pool, &queued.id).await.unwrap().is_none());
+}

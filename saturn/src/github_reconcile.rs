@@ -32,19 +32,63 @@ pub struct ReconcileSnapshot {
     pub fetched_at: i64,
 }
 
-/// Process-lifetime snapshot cache. The lock is held across the reconcile
-/// pass so a concurrent status burst collapses to one GitHub round-trip
-/// (same single-flight pattern as `GithubTokenCache::get_or_mint`).
-#[derive(Clone, Default)]
-pub struct ReconcileCache {
-    inner: Arc<Mutex<Option<ReconcileSnapshot>>>,
+/// A cached snapshot stamped with its fetch time.
+pub trait Stamped: Clone {
+    fn fetched_at(&self) -> i64;
 }
 
-impl ReconcileCache {
+impl Stamped for ReconcileSnapshot {
+    fn fetched_at(&self) -> i64 {
+        self.fetched_at
+    }
+}
+
+impl Stamped for PatSnapshot {
+    fn fetched_at(&self) -> i64 {
+        self.fetched_at
+    }
+}
+
+/// Process-lifetime snapshot cache. The lock is held across the refresh
+/// so a concurrent status burst collapses to one GitHub round-trip
+/// (same single-flight pattern as `GithubTokenCache::get_or_mint`).
+#[derive(Clone, Default)]
+pub struct TtlCache<T> {
+    inner: Arc<Mutex<Option<T>>>,
+}
+
+impl<T: Stamped + Default> TtlCache<T> {
     pub fn new() -> Self {
         Self::default()
     }
 
+    async fn get_or_refresh<F>(&self, force: bool, now: i64, refresh: F) -> T
+    where
+        F: std::future::Future<Output = T>,
+    {
+        let mut guard = self.inner.lock().await;
+        if !force {
+            if let Some(s) = guard.as_ref() {
+                if now - s.fetched_at() < RECONCILE_TTL_SECS {
+                    return s.clone();
+                }
+            }
+        }
+        let snap = refresh.await;
+        *guard = Some(snap.clone());
+        snap
+    }
+
+    /// Drop the snapshot; mutating routes call this so the next status is live.
+    pub async fn invalidate(&self) {
+        *self.inner.lock().await = None;
+    }
+}
+
+pub type ReconcileCache = TtlCache<ReconcileSnapshot>;
+pub type PatReconcileCache = TtlCache<PatSnapshot>;
+
+impl ReconcileCache {
     /// Cached snapshot within TTL unless `force`; else run one live pass.
     pub async fn get(
         &self,
@@ -66,22 +110,8 @@ impl ReconcileCache {
         force: bool,
         now: i64,
     ) -> ReconcileSnapshot {
-        let mut guard = self.inner.lock().await;
-        if !force {
-            if let Some(s) = guard.as_ref() {
-                if now - s.fetched_at < RECONCILE_TTL_SECS {
-                    return s.clone();
-                }
-            }
-        }
-        let snap = reconcile_once(pool, creds, events, now).await;
-        *guard = Some(snap.clone());
-        snap
-    }
-
-    /// Drop the snapshot; mutating routes call this so the next status is live.
-    pub async fn invalidate(&self) {
-        *self.inner.lock().await = None;
+        self.get_or_refresh(force, now, reconcile_once(pool, creds, events, now))
+            .await
     }
 }
 
@@ -98,18 +128,7 @@ pub struct PatSnapshot {
     pub fetched_at: i64,
 }
 
-/// Process-lifetime PAT-probe cache, mirroring [`ReconcileCache`]'s TTL +
-/// single-flight semantics.
-#[derive(Clone, Default)]
-pub struct PatReconcileCache {
-    inner: Arc<Mutex<Option<PatSnapshot>>>,
-}
-
 impl PatReconcileCache {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Cached snapshot within TTL unless `force`; else run one live probe.
     pub async fn get(
         &self,
@@ -131,22 +150,8 @@ impl PatReconcileCache {
         force: bool,
         now: i64,
     ) -> PatSnapshot {
-        let mut guard = self.inner.lock().await;
-        if !force {
-            if let Some(s) = guard.as_ref() {
-                if now - s.fetched_at < RECONCILE_TTL_SECS {
-                    return s.clone();
-                }
-            }
-        }
-        let snap = pat_probe_once(pool, api_base, token, now).await;
-        *guard = Some(snap.clone());
-        snap
-    }
-
-    /// Drop the snapshot; mutating routes call this so the next status is live.
-    pub async fn invalidate(&self) {
-        *self.inner.lock().await = None;
+        self.get_or_refresh(force, now, pat_probe_once(pool, api_base, token, now))
+            .await
     }
 }
 

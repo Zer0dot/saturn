@@ -145,7 +145,7 @@ fn require_non_empty(field: &str, value: &str) -> Result<(), Response> {
 /// Requires https (loopback relaxed under SSRF test-bypass env); blocks
 /// private/loopback/link-local/6PN. Unboxed Err is heavy either way (allowed).
 #[allow(clippy::result_large_err)]
-fn validate_base_url(raw: &str) -> Result<(), Response> {
+async fn validate_base_url(raw: &str) -> Result<(), Response> {
     let allow_insecure = std::env::var_os(ssrf_guard::TEST_BYPASS_ENV).is_some();
     if !allow_insecure && !raw.starts_with("https://") {
         return Err(error_response(
@@ -156,7 +156,9 @@ fn validate_base_url(raw: &str) -> Result<(), Response> {
     }
     // No grants here: provider base_urls are canvas-wide, not agent-scoped, so
     // a per-agent private-host approval must not widen them.
-    if let Err(e) = ssrf_guard::validate_url_for_ssrf(raw, &ssrf_guard::HostGrants::none()) {
+    if let Err(e) =
+        ssrf_guard::validate_url_for_ssrf_async(raw, &ssrf_guard::HostGrants::none()).await
+    {
         return Err(error_response(
             StatusCode::BAD_REQUEST,
             "ssrf_blocked",
@@ -210,6 +212,28 @@ pub(crate) async fn rebuild_overrides(
     }
     *guard = map;
     Ok(())
+}
+
+/// Which managed sign-in owns an override entry, live or tombstoned.
+fn managed_owner(entry: &crate::config::ModelOverride) -> Option<&'static str> {
+    let codex = crate::config::normalize_base_url(crate::codex_oauth::BASE_URL);
+    (entry.endpoint.as_deref() == Some(codex.as_str())).then_some(super::auth_codex::MANAGED_BY)
+}
+
+/// Every override-map name `managed_by` owns, tombstones included: the set a
+/// sign-out interrupts, whatever routed the turn there.
+pub(super) fn managed_model_names(
+    state: &AppState,
+    managed_by: &str,
+) -> std::collections::HashSet<String> {
+    state
+        .models_overrides
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|(_, entry)| managed_owner(entry) == Some(managed_by))
+        .map(|(name, _)| name.clone())
+        .collect()
 }
 
 fn emit_models_updated(state: &AppState) {
@@ -274,7 +298,7 @@ async fn create_provider(
     if let Err(resp) = validate_wire_protocol(&body.wire_protocol) {
         return resp;
     }
-    if let Err(resp) = validate_base_url(body.base_url.trim()) {
+    if let Err(resp) = validate_base_url(body.base_url.trim()).await {
         return resp;
     }
     if let Err(resp) = require_non_empty("api_key", &body.api_key) {
@@ -328,7 +352,7 @@ async fn update_provider(
     if let Err(resp) = validate_wire_protocol(&body.wire_protocol) {
         return resp;
     }
-    if let Err(resp) = validate_base_url(body.base_url.trim()) {
+    if let Err(resp) = validate_base_url(body.base_url.trim()).await {
         return resp;
     }
     let api_key = body
@@ -492,7 +516,7 @@ async fn test_provider(
     CurrentUser(_user): CurrentUser,
     Json(body): Json<TestRequest>,
 ) -> Response {
-    if let Err(resp) = validate_base_url(body.base_url.trim()) {
+    if let Err(resp) = validate_base_url(body.base_url.trim()).await {
         return resp;
     }
     let client = match reqwest::Client::builder()

@@ -5,21 +5,9 @@
 //! returning a compromised thread to the blocking pool. No arbitrary subprocess
 //! or agent callback may run in this narrowly mediated interval.
 
-#[cfg(target_os = "linux")]
-use std::collections::HashMap;
 use std::path::Path;
 #[cfg(target_os = "linux")]
-use std::sync::{OnceLock, RwLock};
-
-/// Cache of resolved `(uid, gid)` (or `None` when unresolvable) per user name.
-#[cfg(target_os = "linux")]
-type IdCache = RwLock<HashMap<String, Option<(u32, u32)>>>;
-
-#[cfg(target_os = "linux")]
-fn id_cache() -> &'static IdCache {
-    static CACHE: OnceLock<IdCache> = OnceLock::new();
-    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
-}
+use std::sync::OnceLock;
 
 /// Whether this process runs as root (euid 0); computed once.
 #[cfg(target_os = "linux")]
@@ -29,38 +17,10 @@ fn is_root() -> bool {
     *IS_ROOT.get_or_init(|| unsafe { libc::geteuid() } == 0)
 }
 
-/// Resolve `user` to `(uid, gid)` via `id -u` / `id -g`, memoized per name.
-/// Mirrors workspace.rs's shell-out chown (no nss crate). `None` on failure.
+/// Resolve `user` to its passwd `(uid, gid)`; `None` when unknown.
 #[cfg(target_os = "linux")]
 pub(crate) fn resolve_agent_ids(user: &str) -> Option<(u32, u32)> {
-    if let Some(cached) = id_cache().read().ok().and_then(|m| m.get(user).copied()) {
-        return cached;
-    }
-    let resolved = resolve_agent_ids_uncached(user);
-    if let Ok(mut m) = id_cache().write() {
-        m.insert(user.to_string(), resolved);
-    }
-    resolved
-}
-
-#[cfg(target_os = "linux")]
-fn resolve_agent_ids_uncached(user: &str) -> Option<(u32, u32)> {
-    let run = |flag: &str| -> Option<u32> {
-        let out = std::process::Command::new("/usr/bin/id")
-            .arg(flag)
-            .arg(user)
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        String::from_utf8(out.stdout)
-            .ok()?
-            .trim()
-            .parse::<u32>()
-            .ok()
-    };
-    Some((run("-u")?, run("-g")?))
+    super::agent_ns::passwd_entry(user).map(|entry| (entry.uid, entry.gid))
 }
 
 /// Restores the thread's fsuid/fsgid on drop; blocking threads are pooled so
@@ -190,10 +150,7 @@ where
         let (uid, gid) =
             resolve_agent_ids(user).ok_or("cannot resolve agent filesystem identity")?;
         tokio::task::spawn_blocking(move || {
-            let _domain = FilesystemDomain::enter(&namespace)?;
-            let _identity = switch_fs_identity(uid, gid)?;
-            let _groups = SupplementaryGroups::clear()?;
-            let _capabilities = EffectiveCapabilities::clear()?;
+            let _entered = ManagedFsDomain::enter(&namespace, uid, gid)?;
             Ok(f())
         })
         .await
@@ -218,10 +175,7 @@ pub(crate) fn with_agent_fs_blocking<T>(
             .as_deref()
             .ok_or("missing agent filesystem identity")?;
         let (uid, gid) = resolve_agent_ids(user).ok_or("unknown agent filesystem identity")?;
-        let _domain = FilesystemDomain::enter(&namespace)?;
-        let _identity = switch_fs_identity(uid, gid)?;
-        let _groups = SupplementaryGroups::clear()?;
-        let _capabilities = EffectiveCapabilities::clear()?;
+        let _entered = ManagedFsDomain::enter(&namespace, uid, gid)?;
         return Ok(operation());
     }
     #[cfg(target_os = "linux")]
@@ -556,6 +510,32 @@ impl Drop for EffectiveCapabilities {
         if Self::write(&self.0).is_err() || Self::read().ok().as_ref() != Some(&self.0) {
             std::process::abort();
         }
+    }
+}
+
+/// Worker filesystem view under the agent fs identity, without groups or
+/// effective capabilities. Fields drop in declaration order: reverse of entry.
+#[cfg(target_os = "linux")]
+struct ManagedFsDomain {
+    _capabilities: EffectiveCapabilities,
+    _groups: SupplementaryGroups,
+    _identity: FsIdGuard,
+    _domain: FilesystemDomain,
+}
+
+#[cfg(target_os = "linux")]
+impl ManagedFsDomain {
+    fn enter(namespace: &super::agent_ns::AgentNs, uid: u32, gid: u32) -> Result<Self, String> {
+        let domain = FilesystemDomain::enter(namespace)?;
+        let identity = switch_fs_identity(uid, gid)?;
+        let groups = SupplementaryGroups::clear()?;
+        let capabilities = EffectiveCapabilities::clear()?;
+        Ok(Self {
+            _capabilities: capabilities,
+            _groups: groups,
+            _identity: identity,
+            _domain: domain,
+        })
     }
 }
 

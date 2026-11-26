@@ -5,9 +5,9 @@
 //! `[trigger:webhook:<id>]` + optional `context_prefix`. Token stored plaintext
 //! at rest (filesystem-protected `data/`, same as `github_connection.access_token`).
 
-use super::{ToolContext, ToolResult};
+use super::{integration_auth::create_attached_integration, ToolContext, ToolResult};
 use crate::db;
-use crate::events::{self, IntegrationActor, SystemEvent};
+use crate::events::IntegrationActor;
 use genai::chat::Tool;
 use rand::RngCore;
 use serde_json::{json, Value};
@@ -94,46 +94,20 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         Err(e) => return ToolResult::Error(format!("Failed to serialize config: {}", e)),
     };
 
-    let integration = match db::create_integration(
+    let integration = match create_attached_integration(
         ctx.pool,
-        "webhook",
-        "webhook",
-        name,
-        &config_str,
-        true,
-        "self_only",
-        "agent",
-        ctx.agent_id,
+        ctx.events,
+        db::NewAttachedIntegration {
+            webhook_token: Some(&token),
+            ..db::NewAttachedIntegration::by_agent("webhook", name, &config_str, ctx.agent_id)
+        },
+        IntegrationActor::Agent(ctx.agent_id.to_string()),
     )
     .await
     {
         Ok(i) => i,
         Err(e) => return ToolResult::Error(format!("Failed to create webhook: {}", e)),
     };
-
-    if let Err(e) = db::set_webhook_token(ctx.pool, &integration.id, &token).await {
-        return ToolResult::Error(format!(
-            "Webhook row created but failed to seed token: {}",
-            e
-        ));
-    }
-
-    if let Err(e) = db::create_agent_integration(ctx.pool, ctx.agent_id, &integration.id).await {
-        return ToolResult::Error(format!(
-            "Webhook row created but failed to attach to agent: {}",
-            e
-        ));
-    }
-
-    events::emit(
-        ctx.events,
-        SystemEvent::IntegrationCreated {
-            id: integration.id.clone(),
-            agent_id: ctx.agent_id.to_string(),
-            kind: "webhook".to_string(),
-            by: IntegrationActor::Agent(ctx.agent_id.to_string()),
-        },
-    );
 
     info!(
         agent_id = %ctx.agent_id,

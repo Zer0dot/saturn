@@ -65,18 +65,55 @@ pub struct RestoreDraft {
     pub role: Option<String>,
 }
 
+/// Split out of `UiState` so pan writes (every mousemove) don't re-render
+/// the many `UiState` subscribers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CameraState {
+    pub camera: Camera,
+    pub panning: bool,
+    pub mouse_down_x: f64,
+    pub mouse_down_y: f64,
+    /// `Some(id)` while `animate_camera_to` runs; each rAF tick bails if the
+    /// id no longer matches. Direct camera writes must clear it.
+    pub camera_anim_id: Option<u64>,
+    /// Backdrop parallax tracker: follows camera pan/fit/jump but not
+    /// zoom-around-cursor, so rings/stars hold still while zooming.
+    pub parallax_pan: (f64, f64),
+}
+
+impl CameraState {
+    /// Programmatic camera write: syncs parallax and cancels any tween.
+    pub fn jump_to(&mut self, camera: Camera) {
+        self.parallax_pan = (camera.x, camera.y);
+        self.camera = camera;
+        self.camera_anim_id = None;
+    }
+}
+
+impl Default for CameraState {
+    fn default() -> Self {
+        Self {
+            camera: Camera {
+                x: 500.0,
+                y: 350.0,
+                zoom: 1.0,
+            },
+            panning: false,
+            mouse_down_x: 0.0,
+            mouse_down_y: 0.0,
+            camera_anim_id: None,
+            parallax_pan: (500.0, 350.0),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct UiState {
     pub selected_node: Option<String>,
     pub cards: HashMap<String, CardState>,
-    pub camera: Camera,
     pub dev_panel_open: bool,
     pub dragging_node: Option<String>,
     pub pinned_node: Option<String>,
-    pub panning: bool,
-    pub mouse_down_x: f64,
-    pub mouse_down_y: f64,
-
     pub sidebar_open: bool,
     pub creating_node: Option<&'static str>,
     /// Set while a terminated agent is armed for restore-placement (see
@@ -115,11 +152,6 @@ pub struct UiState {
     /// True between drag-end and the first sim-settle (or the 3s safety
     /// timeout) — whichever fires first runs the diff-and-broadcast.
     pub pending_settle_broadcast: bool,
-    /// Generation counter for in-flight camera animations. `Some(id)` while
-    /// `animate_camera_to` runs; it re-reads this each rAF and bails if the
-    /// value no longer matches. Any direct camera write must clear this to
-    /// `None` or the next animation tick overwrites it.
-    pub camera_anim_id: Option<u64>,
 
     /// Master toggle for the per-character typewriter rendering of the LLM
     /// streaming preview bubble. When false, falls back to snap-on-chunk.
@@ -156,13 +188,6 @@ pub struct UiState {
     /// buttons live in Settings, modals render at the toolbar root. Transient.
     pub confirm_stop_all: bool,
     pub confirm_clear_all: bool,
-
-    /// Parallax tracker for the viewport-anchored backdrop (ring band +
-    /// starfield). Mirrors `camera.{x,y}` on pan but NOT on zoom-around-cursor
-    /// (so rings/stars don't shift when zooming); programmatic camera moves
-    /// (fit-to-viewport, launcher, animate_camera_to) sync it so "pan to L" and
-    /// "snap to L via F" give the same offset. Defaults to match initial camera.
-    pub parallax_pan: (f64, f64),
 }
 
 impl Default for UiState {
@@ -170,18 +195,9 @@ impl Default for UiState {
         Self {
             selected_node: None,
             cards: HashMap::new(),
-            // Center camera so (0,0) world sits mid-viewport by default
-            camera: Camera {
-                x: 500.0,
-                y: 350.0,
-                zoom: 1.0,
-            },
             dev_panel_open: false,
             dragging_node: None,
             pinned_node: None,
-            panning: false,
-            mouse_down_x: 0.0,
-            mouse_down_y: 0.0,
             sidebar_open: true,
             creating_node: None,
             restoring_agent: None,
@@ -197,7 +213,6 @@ impl Default for UiState {
             scroll_target: None,
             drag_snapshot: None,
             pending_settle_broadcast: false,
-            camera_anim_id: None,
             typewriter_enabled: true,
             typewriter_rate_cps: 90.0,
             typewriter_drain_multiplier: 3.0,
@@ -208,7 +223,6 @@ impl Default for UiState {
             settings_modal_open: false,
             confirm_stop_all: false,
             confirm_clear_all: false,
-            parallax_pan: (500.0, 350.0),
         }
     }
 }
@@ -449,5 +463,23 @@ mod tests {
         );
 
         assert_eq!(state.get("agent-a").map(|position| position.top), Some(560));
+    }
+
+    #[test]
+    fn jump_to_syncs_parallax_and_cancels_animation() {
+        let mut state = CameraState {
+            camera_anim_id: Some(3),
+            ..Default::default()
+        };
+        state.camera.zoom = 2.0;
+        let target = Camera {
+            x: 10.0,
+            y: 20.0,
+            zoom: 1.5,
+        };
+        state.jump_to(target.clone());
+        assert_eq!(state.camera, target);
+        assert_eq!(state.parallax_pan, (10.0, 20.0));
+        assert_eq!(state.camera_anim_id, None);
     }
 }

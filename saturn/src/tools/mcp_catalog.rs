@@ -1,13 +1,12 @@
-//! Curated catalog of integration setups (MCP + paired watcher) so agents
-//! don't guess npm package names and burn turns on handshake failures.
-//! Entries ship outbound + inbound as a unit for a working send+receive loop.
-//! `npm_package` is verified as of `verified_at`; on failure, fix the entry —
-//! don't fall back to manual `create_mcp_integration` (same guessing problem).
+//! Curated catalog of integration setups (watcher + HTTP tool) so agents
+//! don't guess endpoints and burn turns on failed setups. Entries ship
+//! outbound + inbound as a unit for a working send+receive loop, verified as
+//! of `verified_at`; on failure, fix the entry rather than hand-building one.
 
 use crate::api::integrations::{HttpPollConfig, WatcherRequest};
 use serde::{Deserialize, Serialize};
 
-/// A catalog entry; each half (`mcp`/`http_integration`/`watcher`) is optional.
+/// A catalog entry; each half (`http_integration`/`watcher`) is optional.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CatalogEntry {
     /// URL-safe id for `install_common_integration`; default integration name.
@@ -20,9 +19,7 @@ pub struct CatalogEntry {
     pub tags: Vec<String>,
     /// ISO date the entry was last verified to handshake-OK.
     pub verified_at: String,
-    /// Outbound half via a verified-working MCP server package.
-    pub mcp: Option<McpCatalogPart>,
-    /// Outbound half via plain HTTP when an MCP layer adds nothing;
+    /// Outbound half via plain HTTP;
     /// credentials may reuse the companion watcher's (one ask_user total).
     pub http_integration: Option<HttpCatalogPart>,
     /// Inbound half: watcher that polls for events and fires the agent.
@@ -31,20 +28,6 @@ pub struct CatalogEntry {
     /// step the user must perform (e.g. Telegram's owner-claim message).
     #[serde(default)]
     pub post_install_note: Option<String>,
-}
-
-/// MCP-server portion; mirrors the shape `create_mcp_integration` consumes.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct McpCatalogPart {
-    /// npm package name; kept separate from `args` for verification hooks.
-    pub npm_package: String,
-    /// Spawn command (typically `npx`).
-    pub command: String,
-    /// Spawn args (typically `["-y", "<npm_package>"]`).
-    pub args: Vec<String>,
-    /// Required env vars; `name` becomes a credential at
-    /// `mcp:<integration_id>:<name>`, `prompt` shown via redacted ask_user.
-    pub env_credentials: Vec<EnvCredentialSpec>,
 }
 
 /// Watcher portion of a catalog entry.
@@ -73,9 +56,6 @@ pub struct WatcherCatalogPart {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WatcherCredentialStrategy {
-    /// Reuse the companion MCP's credentials; pairs are
-    /// `(watcher_env_var, mcp_env_var)` (names may differ).
-    ReuseFromCompanionMcp { pairs: Vec<(String, String)> },
     /// Watcher collects its own credentials via ask_user at install time.
     Collect { specs: Vec<EnvCredentialSpec> },
 }
@@ -105,12 +85,8 @@ pub struct HttpCatalogPart {
 pub enum HttpCredentialStrategy {
     /// Unauthenticated — nothing to substitute.
     None,
-    /// Reuse the companion MCP's credential: `mcp:<mcp_id>:<env_var>`.
-    ReuseFromCompanionMcp { mcp_env_var: String },
     /// Reuse the companion watcher's credential: `watcher:<watcher_id>:<env_var>`.
     ReuseFromCompanionWatcher { watcher_env_var: String },
-    /// Independently collect via ask_user at install time.
-    Collect { spec: EnvCredentialSpec },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,7 +128,6 @@ fn telegram_entry() -> CatalogEntry {
             .into(),
         tags: vec!["chat".into(), "messaging".into()],
         verified_at: "2026-05-03".into(),
-        mcp: None,
         watcher: Some(WatcherCatalogPart {
             persistent: true,
             priority: true,
@@ -333,9 +308,8 @@ mod tests {
     }
 
     #[test]
-    fn telegram_entry_uses_watcher_plus_http_no_mcp() {
+    fn telegram_entry_uses_watcher_plus_http() {
         let entry = find_by_slug("telegram").unwrap();
-        assert!(entry.mcp.is_none(), "telegram must NOT include an MCP half");
         assert!(
             entry.watcher.is_some(),
             "telegram must include watcher half"
@@ -350,14 +324,10 @@ mod tests {
     fn telegram_watcher_collects_bot_token_directly() {
         let entry = find_by_slug("telegram").unwrap();
         let watcher = entry.watcher.unwrap();
-        match watcher.credential_strategy {
-            WatcherCredentialStrategy::Collect { specs } => {
-                assert_eq!(specs.len(), 1);
-                assert_eq!(specs[0].name, "TELEGRAM_BOT_TOKEN");
-                assert!(specs[0].prompt.to_lowercase().contains("bot token"));
-            }
-            _ => panic!("telegram watcher should Collect (it owns credential collection)"),
-        }
+        let WatcherCredentialStrategy::Collect { specs } = watcher.credential_strategy;
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].name, "TELEGRAM_BOT_TOKEN");
+        assert!(specs[0].prompt.to_lowercase().contains("bot token"));
     }
 
     #[test]
@@ -686,93 +656,32 @@ mod tests {
     }
 
     #[test]
-    fn watcher_reuse_strategy_validates_against_companion_mcp() {
-        // ReuseFromCompanionMcp pairs must name only env vars the companion
-        // MCP actually declares, or install fails referencing a nonexistent credential.
-        for entry in catalog() {
-            let Some(watcher) = entry.watcher.as_ref() else {
-                continue;
-            };
-            let WatcherCredentialStrategy::ReuseFromCompanionMcp { pairs } =
-                &watcher.credential_strategy
-            else {
-                continue;
-            };
-            let mcp = entry
-                .mcp
-                .as_ref()
-                .expect("ReuseFromCompanionMcp requires the entry to also have an MCP half");
-            let declared: Vec<&str> = mcp
-                .env_credentials
-                .iter()
-                .map(|c| c.name.as_str())
-                .collect();
-            for (_watcher_var, mcp_var) in pairs {
-                assert!(
-                    declared.contains(&mcp_var.as_str()),
-                    "catalog entry '{}': watcher reuses '{}' but companion MCP doesn't \
-                     declare it (declares: {:?})",
-                    entry.slug,
-                    mcp_var,
-                    declared
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn http_reuse_strategy_validates_against_companion_halves() {
-        // ReuseFromCompanionWatcher/Mcp env vars must be declared by the
-        // companion's Collect specs (or its own reuse pairs) — catches
-        // mistyped env var names at the data level.
+    fn http_reuse_strategy_validates_against_companion_watcher() {
+        // ReuseFromCompanionWatcher env vars must be declared by the watcher's
+        // Collect specs — catches mistyped env var names at the data level.
         for entry in catalog() {
             let Some(http) = entry.http_integration.as_ref() else {
                 continue;
             };
-            match &http.credential_strategy {
-                HttpCredentialStrategy::ReuseFromCompanionMcp { mcp_env_var } => {
-                    let mcp = entry
-                        .mcp
-                        .as_ref()
-                        .expect("ReuseFromCompanionMcp on http requires entry.mcp to be Some");
-                    let declared: Vec<&str> = mcp
-                        .env_credentials
-                        .iter()
-                        .map(|c| c.name.as_str())
-                        .collect();
-                    assert!(
-                        declared.contains(&mcp_env_var.as_str()),
-                        "catalog entry '{}': http reuses '{}' from MCP but MCP doesn't \
-                         declare it (declares: {:?})",
-                        entry.slug,
-                        mcp_env_var,
-                        declared
-                    );
-                }
-                HttpCredentialStrategy::ReuseFromCompanionWatcher { watcher_env_var } => {
-                    let watcher = entry.watcher.as_ref().expect(
-                        "ReuseFromCompanionWatcher on http requires entry.watcher to be Some",
-                    );
-                    // Collect declares env vars directly; ReuseFromCompanionMcp via pairs.
-                    let declared: Vec<&str> = match &watcher.credential_strategy {
-                        WatcherCredentialStrategy::Collect { specs } => {
-                            specs.iter().map(|s| s.name.as_str()).collect()
-                        }
-                        WatcherCredentialStrategy::ReuseFromCompanionMcp { pairs } => {
-                            pairs.iter().map(|(w, _)| w.as_str()).collect()
-                        }
-                    };
-                    assert!(
-                        declared.contains(&watcher_env_var.as_str()),
-                        "catalog entry '{}': http reuses '{}' from watcher but watcher \
-                         doesn't declare it (declares: {:?})",
-                        entry.slug,
-                        watcher_env_var,
-                        declared
-                    );
-                }
-                HttpCredentialStrategy::None | HttpCredentialStrategy::Collect { .. } => {}
-            }
+            let HttpCredentialStrategy::ReuseFromCompanionWatcher { watcher_env_var } =
+                &http.credential_strategy
+            else {
+                continue;
+            };
+            let watcher = entry
+                .watcher
+                .as_ref()
+                .expect("ReuseFromCompanionWatcher on http requires entry.watcher to be Some");
+            let WatcherCredentialStrategy::Collect { specs } = &watcher.credential_strategy;
+            let declared: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
+            assert!(
+                declared.contains(&watcher_env_var.as_str()),
+                "catalog entry '{}': http reuses '{}' from watcher but watcher \
+                 doesn't declare it (declares: {:?})",
+                entry.slug,
+                watcher_env_var,
+                declared
+            );
         }
     }
 

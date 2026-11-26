@@ -5,10 +5,13 @@
 //! encrypted) or `env_credentials_to_reuse` (decrypted at poll time). Agent
 //! never sees plaintext — any leak path exposes it in the LLM trace.
 
-use super::{integration_auth::request_integration_credential, ToolContext, ToolResult};
+use super::{
+    integration_auth::{create_attached_integration, request_integration_credential},
+    ToolContext, ToolResult,
+};
 use crate::api::integrations::{CredentialRef, WatcherConfig};
 use crate::db;
-use crate::events::{self, IntegrationActor, SystemEvent};
+use crate::events::IntegrationActor;
 use genai::chat::Tool;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -261,52 +264,23 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         config["credential_collection_count"] = json!(pending_collects);
     }
     let config_str = config.to_string();
-    let integration = match db::create_integration(
+    // Seed next_fire_at only with no pending collects — polling before the
+    // credentials exist would fail; the last fulfilled callback seeds it.
+    let now_secs = chrono::Utc::now().timestamp();
+    let integration = match create_attached_integration(
         ctx.pool,
-        "watcher",
-        "watcher",
-        name,
-        &config_str,
-        true,
-        "self_only",
-        "agent",
-        ctx.agent_id,
+        ctx.events,
+        db::NewAttachedIntegration {
+            next_fire_at: (pending_collects == 0).then_some(now_secs),
+            ..db::NewAttachedIntegration::by_agent("watcher", name, &config_str, ctx.agent_id)
+        },
+        IntegrationActor::Agent(ctx.agent_id.to_string()),
     )
     .await
     {
         Ok(i) => i,
         Err(e) => return ToolResult::Error(format!("Failed to create watcher: {}", e)),
     };
-
-    if let Err(e) = db::create_agent_integration(ctx.pool, ctx.agent_id, &integration.id).await {
-        return ToolResult::Error(format!(
-            "Watcher row created but failed to attach to agent: {}",
-            e
-        ));
-    }
-
-    // Seed next_fire_at only with no pending collects — polling before the
-    // credentials exist would fail; the last fulfilled callback seeds it.
-    let now_secs = chrono::Utc::now().timestamp();
-    if pending_collects == 0 {
-        if let Err(e) = db::set_integration_next_fire_at(ctx.pool, &integration.id, now_secs).await
-        {
-            return ToolResult::Error(format!(
-                "Watcher row created but failed to seed next_fire_at: {}",
-                e
-            ));
-        }
-    }
-
-    events::emit(
-        ctx.events,
-        SystemEvent::IntegrationCreated {
-            id: integration.id.clone(),
-            agent_id: ctx.agent_id.to_string(),
-            kind: "watcher".to_string(),
-            by: IntegrationActor::Agent(ctx.agent_id.to_string()),
-        },
-    );
 
     // Spawn one ask_user callback per collect entry.
     let agent_title = match db::get_agent(ctx.pool, ctx.agent_id).await {
@@ -651,7 +625,7 @@ fn persistent_from_args(args: &Value) -> bool {
 }
 
 /// Env var names must be POSIX-portable: `[A-Za-z_][A-Za-z0-9_]*`, ≤64 chars.
-fn validate_env_var_name(s: &str) -> Result<(), &'static str> {
+pub(crate) fn validate_env_var_name(s: &str) -> Result<(), &'static str> {
     if s.is_empty() {
         return Err("must not be empty");
     }

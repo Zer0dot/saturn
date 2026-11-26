@@ -9,7 +9,6 @@ pub struct ModelEntry {
     /// `POST /agents` / `POST /settings/tier-models` accept.
     pub id: String,
     /// Fully-resolved genai model string (server resolves at dispatch time).
-    #[allow(dead_code)]
     pub genai_name: String,
     /// BYOK slot that backs this entry; same string set as `/provider-keys`.
     pub provider: String,

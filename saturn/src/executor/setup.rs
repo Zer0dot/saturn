@@ -150,26 +150,26 @@ impl ExecutorContext {
     ) -> Result<Vec<ChatMessage>, ExecutorError> {
         self.pre_turn_compaction_with_retry(
             agent_id,
-            history,
             token_count,
             interrupt_rx,
             &mut super::llm_retry::RetryState::default(),
         )
         .await
+        .map(|compacted| compacted.unwrap_or(history))
     }
 
+    /// `None` when under threshold: the caller keeps its history.
     pub(super) async fn pre_turn_compaction_with_retry(
         &self,
         agent_id: &str,
-        history: Vec<ChatMessage>,
         token_count: usize,
         interrupt_rx: Option<
             &mut tokio::sync::watch::Receiver<Option<crate::interrupt::InterruptCause>>,
         >,
         retry: &mut super::llm_retry::RetryState,
-    ) -> Result<Vec<ChatMessage>, ExecutorError> {
-        if token_count < self.compaction_trigger() {
-            return Ok(history);
+    ) -> Result<Option<Vec<ChatMessage>>, ExecutorError> {
+        if token_count < self.compaction_trigger(self.input_budget()) {
+            return Ok(None);
         }
 
         info!(agent_id = %agent_id, tokens = token_count, "History exceeds threshold, compacting");
@@ -181,7 +181,7 @@ impl ExecutorContext {
                 info!(agent_id = %agent_id, "Compaction successful");
                 // Prompt prefix already busting — refresh frozen SKILLS section for free.
                 crate::skills::prompt_cache::invalidate(&self.skills_prompt_cache, agent_id);
-                Ok(compacted)
+                Ok(Some(compacted))
             }
             Err(context::CompactionError::Interrupted { cause }) => {
                 Err(ExecutorError::InterruptedDuringCompaction { cause })

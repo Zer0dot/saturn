@@ -121,23 +121,13 @@ pub(super) async fn finish_delete(
     agent_id: String,
     by: IntegrationActor,
 ) {
-    tools::integration_auth::reap_unreferenced_credentials_for_integration(&state.pool, row).await;
-    if row.kind == "watcher" {
-        state.watcher.cancel(&row.id);
-    }
-    if matches!(row.kind.as_str(), "watcher" | "schedule" | "webhook") {
-        tools::integration_auth::purge_pending_trigger_messages(&state.pool, &row.kind, &row.id)
-            .await;
-    }
-    events::emit(
-        &state.events,
-        SystemEvent::IntegrationDeleted {
-            id: row.id.clone(),
-            agent_id,
-            kind: row.kind.clone(),
-            by,
-        },
-    );
+    let handles = tools::integration_auth::TeardownHandles {
+        pool: &state.pool,
+        events: &state.events,
+        watcher: &state.watcher,
+        mcp: &state.mcp,
+    };
+    tools::integration_auth::teardown_deleted_integration(&handles, row, agent_id, by, true).await;
 }
 
 async fn find(state: &AppState, id: &str) -> Result<db::Integration, Response> {

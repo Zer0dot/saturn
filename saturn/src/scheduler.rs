@@ -273,20 +273,7 @@ async fn fire_as_urgent_system(
         .await
         {
             Ok(msg) => {
-                events::emit(
-                    events,
-                    SystemEvent::MessageSent {
-                        id: msg.id,
-                        sender: sender.clone(),
-                        to: target.id.clone(),
-                        msg_type: MessageType::System.as_str().to_string(),
-                        urgency: db::Urgency::Priority.as_str().to_string(),
-                        payload: msg.payload,
-                        created_at: msg.created_at,
-                        workstream: None,
-                        attachments: vec![],
-                    },
-                );
+                events::emit_message_sent(events, &msg);
                 crate::interrupt::signal(
                     interrupt_map,
                     &target.id,

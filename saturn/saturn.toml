@@ -110,7 +110,7 @@ sync_timeout_secs = 3600            # wedged-fork backstop, floored at bash max_
 sync_poll_interval_ms = 500         # how often a blocking use_skill polls its fork for completion
 
 [skills.scout]
-# Skill-scout meta-agent (Phase 4). Periodically forks each agent and asks
+# Skill-scout meta-agent. Periodically forks each agent and asks
 # whether recent work warrants capturing as a skill. Cheap-tier by default
 # because the scout fires often; per-agent override via the
 # agents.skill_scout_model column when populated.

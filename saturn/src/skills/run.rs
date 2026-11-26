@@ -188,20 +188,7 @@ pub async fn spawn_skill_fork(
             to: fork.id.clone(),
         },
     );
-    events::emit(
-        events,
-        SystemEvent::MessageSent {
-            id: msg.id.clone(),
-            sender: p.asker.clone(),
-            to: fork.id.clone(),
-            workstream: p.workstream.map(|s| s.to_string()),
-            msg_type: MessageType::CallbackRequest.as_str().to_string(),
-            urgency: "normal".to_string(),
-            payload: msg.payload.clone(),
-            created_at: msg.created_at,
-            attachments: Vec::new(),
-        },
-    );
+    events::emit_message_sent(events, &msg);
     events::emit(
         events,
         SystemEvent::SkillInvoked {

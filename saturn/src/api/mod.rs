@@ -18,6 +18,7 @@ mod members;
 pub mod integrations;
 mod messages;
 mod models;
+pub(crate) mod oauth_common;
 mod operator;
 mod provider_keys;
 mod rtk;
@@ -157,6 +158,19 @@ fn db_error(e: sqlx::Error) -> Response {
         "db_error",
         "Internal database error",
     )
+}
+
+/// Loads an agent or the canonical 404/500 response.
+async fn require_agent(pool: &SqlitePool, id: &str) -> Result<crate::db::Agent, Response> {
+    match crate::db::get_agent(pool, id).await {
+        Ok(Some(agent)) => Ok(agent),
+        Ok(None) => Err(error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "Agent not found",
+        )),
+        Err(e) => Err(db_error(e)),
+    }
 }
 
 /// Upper bound for `limit` on paginated queries — caps rows per response.

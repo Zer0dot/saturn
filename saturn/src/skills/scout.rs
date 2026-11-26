@@ -398,20 +398,7 @@ async fn setup_scout_fork(
             to: fork.id.clone(),
         },
     );
-    events::emit(
-        events,
-        SystemEvent::MessageSent {
-            id: msg.id.clone(),
-            sender,
-            to: fork.id.clone(),
-            workstream: None,
-            msg_type: MessageType::CallbackRequest.as_str().to_string(),
-            urgency: "normal".to_string(),
-            payload: trigger,
-            created_at: msg.created_at,
-            attachments: Vec::new(),
-        },
-    );
+    events::emit_message_sent(events, &msg);
     if kind == ScoutKind::Skill {
         events::emit(
             events,

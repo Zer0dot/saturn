@@ -31,6 +31,7 @@ The JSON payload always includes a `type` field (snake_case version of the event
 | Event | Key Fields | Trigger |
 |-------|------------|---------|
 | `agent.spawned` | id, parent_id, title, role, ephemeral_parent_id, avatar_path | Agent created (root init or spawn_agent tool). `ephemeral_parent_id` is set on ephemeral forks created via `ask_agent` / `POST /agents/{id}/ask` — visualizer renders these as orbital satellites of that target. `avatar_path` is non-null only when the spawn carries an avatar (duplicate/continue). |
+| `agent.updated` | id, title | `PUT /agents/{id}` changed a user-visible field (title, role, prompt, model, tier, effort, scout settings, idle timeout or avatar). Refetch the agent for the new values. |
 | `agent.terminated` | id, reason | Agent terminated (auto-expiry or API terminate) |
 | `agent.restored` | id, title, role, avatar_path | Terminated persistent agent brought back to idle via `POST /agents/{id}/restore` |
 | `agent.status_changed` | id, status | Agent transitions: idle/executing/reconnecting/errored/terminated |
@@ -89,10 +90,11 @@ The JSON payload always includes a `type` field (snake_case version of the event
 | `provider_key.updated` | provider, kind, set_by_user_id | BYOK provider API key set (`kind="set"`) or removed (`kind="removed"`) via `POST/DELETE /provider-keys`. Value NEVER in payload. |
 | `host_grant.granted` | agent_id, host | The user approved a `request_private_host` callback, giving that agent reach to a non-public host. Carries the host only — the approved addresses stay out of a payload that fans out to every subscriber. |
 | `host_grant.revoked` | agent_id, host | Reach to a private host withdrawn via `DELETE /agents/{id}/host-grants`. Takes effect on the agent's next request; there is no cache to invalidate. |
+| `codex.auth_invalidated` | — | Codex token refresh was authoritatively rejected (400/401); the credential is latched `needs_relogin`. Reconnect before authenticated actions. |
 | `models.updated` | provider | `GET /models` may have shifted — fires alongside `provider_key.updated` on every BYOK set/remove, and (providers `anthropic` / `gemini` / `openai`) after any discovery refresh that changed that provider's model set — background (startup, key POST) or `POST /provider-keys/{provider}/discover`. `provider` names the slot that mutated. Visualizer refetches `/models` (or updates client-side entries with matching `provider`). |
 | `settings.tier_models_updated` | tier, model, set_by_user_id | Per-tier model was set (`model` = model string as POSTed) or reverted to `saturn.toml` default (`model = null`) via `POST/DELETE /settings/tier-models`, or re-pointed by the tier self-heal after a provider-key / custom-provider mutation (see http.md). Per-key delta — one event per modified tier. `set_by_user_id` is the acting user for direct POST/DELETE sets, and always `"system"` for heal re-points (clients surface system-attributed changes as a notice). |
 | `settings.default_tier_updated` | tier, set_by_user_id | Default-tier selector changed via `POST /settings/models/default`. `tier` is one of `cheap`/`normal`/`powerful`. |
-| `settings.reasoning_effort_updated` | value, set_by_user_id | Default tier's effort (legacy alias) changed — via `POST /settings/reasoning-effort`, or `POST`/`DELETE /settings/tier-models` / `POST /settings/models/default` when they move it, or a tier self-heal (`set_by_user_id: "system"`). `value` is one of `off`/`low`/`medium`/`high`/`xhigh`/`max` (`off` when the default tier model is not adjustable). |
+| `settings.reasoning_effort_updated` | value, set_by_user_id | Default tier's effort changed — via `POST /settings/reasoning-effort`, or `POST`/`DELETE /settings/tier-models` / `POST /settings/models/default` when they move it, or a tier self-heal (`set_by_user_id: "system"`). `value` is one of `off`/`low`/`medium`/`high`/`xhigh`/`max` (`off` when the default tier model is not adjustable). |
 | `settings.dispatcher_cap_updated` | value, set_by_user_id | Dispatcher concurrency cap set (POST) or reverted to the `saturn.toml` default (DELETE) via `/settings/dispatcher-cap`. `value` is the post-mutation effective cap either way. |
 | `settings.model_context_updated` | model, override, set_by_user_id | Per-model context override set (`override` = stored sparse object) or removed (`override = null`) via `POST/DELETE /settings/model-context`. `model` is the resolved concrete key. Visualizer refetches `GET /settings/model-context`. |
 | `web_search.updated` | provider, kind, selected, set_by_user_id | Web-search key set/removed (`kind="key_set"`/`"key_removed"`) or provider selected (`kind="provider_selected"`) via `/web-search`. `selected` = post-mutation effective provider (`null` when none keyed). Value NEVER in payload. |
@@ -118,6 +120,14 @@ The JSON payload always includes a `type` field (snake_case version of the event
 persistent history source and orbital target. The fork's `parent_id` mirrors that target's parent,
 not the asker, preserving byte-identical system prompts for caching. Identify the asker through the
 matching `callback.created`, `agent.ask_agent`, or `user.ask_agent` event.
+
+### agent.updated
+
+```json
+{ "type": "agent_updated", "id": "uuid", "title": "string" }
+```
+
+Carries only `id` and the current `title`; clients refetch for other fields.
 
 ### agent.terminated
 

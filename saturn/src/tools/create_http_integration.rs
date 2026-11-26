@@ -6,13 +6,17 @@
 
 use super::{
     http_integration::private_artifact as artifact,
-    integration_auth::request_integration_credential, ToolContext, ToolResult,
+    integration_auth::{create_attached_integration, request_integration_credential},
+    ToolContext, ToolResult,
 };
-use crate::api::integrations::{http_credential_status, CredentialStatus, HttpAuthKind};
+use crate::api::integrations::{
+    http_credential_status, HttpAuthKind, HttpIntegrationConfig, HttpResponseMode,
+};
 use crate::db;
-use crate::events::{self, IntegrationActor, SystemEvent};
+use crate::events::IntegrationActor;
 use genai::chat::Tool;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use tracing::info;
 
 pub fn tool() -> Tool {
@@ -87,7 +91,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     // unless the user approved this agent for the host; {{placeholder}} host
     // templating intentionally fails DNS (SSRF vector).
     let grants = super::ssrf_guard::agent_host_grants(ctx.pool, ctx.agent_id).await;
-    if let Err(reason) = super::ssrf_guard::validate_url_for_ssrf(url, &grants) {
+    if let Err(reason) = super::ssrf_guard::validate_url_for_ssrf_async(url, &grants).await {
         return ToolResult::Error(format!("URL rejected: {}", reason));
     }
     let method = match args.get("method").and_then(|v| v.as_str()) {
@@ -108,15 +112,16 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         Some(k) => k.to_lowercase(),
         None => return ToolResult::Error("Missing 'auth_kind'".into()),
     };
-    if !matches!(
-        auth_kind.as_str(),
-        "none" | "bearer" | "bot" | "api_key" | "basic"
-    ) {
-        return ToolResult::Error(format!(
-            "Invalid 'auth_kind': {}. Must be one of none, bearer, bot, api_key, basic",
-            auth_kind
-        ));
-    }
+    // url_inline is catalog-only: agents cannot template credentials into URLs.
+    let auth_kind_enum = match serde_json::from_value(Value::String(auth_kind.clone())) {
+        Ok(HttpAuthKind::UrlInline) | Err(_) => {
+            return ToolResult::Error(format!(
+                "Invalid 'auth_kind': {}. Must be one of none, bearer, bot, api_key, basic",
+                auth_kind
+            ))
+        }
+        Ok(kind) => kind,
+    };
     let tool_name = match args.get("tool_name").and_then(|v| v.as_str()) {
         Some(n) => n,
         None => return ToolResult::Error("Missing 'tool_name'".into()),
@@ -133,38 +138,40 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         return ToolResult::Error(msg);
     }
 
-    let headers_json = args.get("headers").cloned().unwrap_or_else(|| json!({}));
+    let headers: HashMap<String, String> = match args.get("headers") {
+        None | Some(Value::Null) => HashMap::new(),
+        Some(value) => match serde_json::from_value(value.clone()) {
+            Ok(headers) => headers,
+            Err(_) => {
+                return ToolResult::Error(
+                    "Invalid 'headers': must be an object of string values".into(),
+                )
+            }
+        },
+    };
     // Auth headers (Authorization/Cookie/Host/Proxy-*) barred — use the credential flow.
-    if let Some(obj) = headers_json.as_object() {
-        if let Err(msg) = super::ssrf_guard::validate_header_names(obj.keys().map(String::as_str)) {
-            return ToolResult::Error(msg);
-        }
+    if let Err(msg) = super::ssrf_guard::validate_header_names(headers.keys().map(String::as_str)) {
+        return ToolResult::Error(msg);
     }
 
-    // Mirrors API-side HttpIntegrationConfig so visualizer reads both entry points alike.
-    let auth_kind_enum = match auth_kind.as_str() {
-        "none" => HttpAuthKind::None,
-        "bearer" => HttpAuthKind::Bearer,
-        "bot" => HttpAuthKind::Bot,
-        "api_key" => HttpAuthKind::ApiKey,
-        "basic" => HttpAuthKind::Basic,
-        _ => unreachable!("auth_kind validated above"),
+    let typed = HttpIntegrationConfig {
+        url: url.to_string(),
+        method: method.clone(),
+        headers,
+        body_schema,
+        auth_kind: auth_kind_enum,
+        credential_status: http_credential_status(auth_kind_enum),
+        tool_name: tool_name.to_string(),
+        tool_description: tool_description.to_string(),
+        response_mode: HttpResponseMode::Inline,
+        max_response_bytes: artifact::MAX_RESPONSE_BYTES,
+        artifact_owner_id: None,
+        credential_lookup_name: None,
     };
-    let credential_status = match http_credential_status(auth_kind_enum) {
-        CredentialStatus::Set => "set",
-        CredentialStatus::Missing => "missing",
-        CredentialStatus::NotApplicable => "n_a",
+    let mut config = match serde_json::to_value(&typed) {
+        Ok(v) => v,
+        Err(e) => return ToolResult::Error(format!("Failed to serialize config: {}", e)),
     };
-    let mut config = json!({
-        "url": url,
-        "method": method,
-        "headers": headers_json,
-        "body_schema": body_schema,
-        "auth_kind": auth_kind,
-        "credential_status": credential_status,
-        "tool_name": tool_name,
-        "tool_description": tool_description,
-    });
     let response_mode = match args.get("response_mode") {
         None => None,
         Some(value) => match serde_json::from_value(value.clone()) {
@@ -189,39 +196,17 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         Err(e) => return ToolResult::Error(format!("Failed to serialize config: {}", e)),
     };
 
-    let integration = match db::create_integration(
+    let integration = match create_attached_integration(
         ctx.pool,
-        "http",
-        "http",
-        name,
-        &config_str,
-        true, // discoverable
-        "self_only",
-        "agent",
-        ctx.agent_id,
+        ctx.events,
+        db::NewAttachedIntegration::by_agent("http", name, &config_str, ctx.agent_id),
+        IntegrationActor::Agent(ctx.agent_id.to_string()),
     )
     .await
     {
         Ok(i) => i,
         Err(e) => return ToolResult::Error(format!("Failed to create integration: {}", e)),
     };
-
-    if let Err(e) = db::create_agent_integration(ctx.pool, ctx.agent_id, &integration.id).await {
-        return ToolResult::Error(format!(
-            "Integration row created but failed to link to agent: {}",
-            e
-        ));
-    }
-
-    events::emit(
-        ctx.events,
-        SystemEvent::IntegrationCreated {
-            id: integration.id.clone(),
-            agent_id: ctx.agent_id.to_string(),
-            kind: "http".to_string(),
-            by: IntegrationActor::Agent(ctx.agent_id.to_string()),
-        },
-    );
 
     if auth_kind == "none" {
         info!(

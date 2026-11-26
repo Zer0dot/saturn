@@ -584,7 +584,7 @@ async fn status_not_configured_reports_configured_false() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let body = body_json(resp).await;
-    assert_eq!(body["configured"], serde_json::Value::Bool(false));
+    assert_eq!(body["provisioned"], serde_json::Value::Bool(false));
     assert_eq!(body["connected"], serde_json::Value::Bool(false));
     assert!(body.get("account_login").is_none());
 }
@@ -602,7 +602,7 @@ async fn status_configured_but_disconnected() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let body = body_json(resp).await;
-    assert_eq!(body["configured"], serde_json::Value::Bool(true));
+    assert_eq!(body["provisioned"], serde_json::Value::Bool(true));
     assert_eq!(body["connected"], serde_json::Value::Bool(false));
 }
 
@@ -671,9 +671,8 @@ async fn status_reports_key_error_when_stored_key_unreadable() {
     assert_eq!(resp.status(), StatusCode::OK);
     let body = body_json(resp).await;
     assert_eq!(body["key_error"], serde_json::Value::Bool(true));
-    // Hard-stopped: not "provisioned", not "configured" — no config fallback.
+    // Hard-stopped: not provisioned — no config fallback.
     assert_eq!(body["provisioned"], serde_json::Value::Bool(false));
-    assert_eq!(body["configured"], serde_json::Value::Bool(false));
 }
 
 /// `/repositories` must reject with `github_key_error` (503) when the stored
@@ -1880,7 +1879,6 @@ async fn status_unprovisioned_reports_no_url_configured_field() {
     let body = body_json(resp).await;
     assert!(body.get("url_configured").is_none());
     assert_eq!(body["provisioned"], serde_json::Value::Bool(false));
-    assert_eq!(body["configured"], serde_json::Value::Bool(false));
 }
 
 #[tokio::test]

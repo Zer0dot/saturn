@@ -27,7 +27,7 @@
 //   runNext16Management({page, context, api, check, until, agent, output, awaitProcessed})
 // Optional: apiOk, providerRequestLog (absolute JSONL path) | providerRequests,
 // skillFixture {name}, sendToAgent. Everything else falls back internally.
-// #314 provider-input proof is MANDATORY: without a readable request log the
+// Provider-input proof is MANDATORY: without a readable request log the
 // check fails closed with code HARNESS_UNAVAILABLE (fork history alone is
 // supplementary and never makes the final check green).
 // Cleanup: await cleanupNext16Management({page, context}, created) in finally;
@@ -158,7 +158,7 @@ async function runNext16Management(input = {}) {
     await until(() => target.locator('.cv-transcript').getAttribute('id'),
       value => value === `production-history-${id}`, `agent ${id} selected in-app`);
   }
-  // Loadout sections are disclosures (#487): a closed body is inert and
+  // Loadout sections are disclosures: a closed body is inert and
   // collapsed, so its controls take no input and its text is not rendered.
   // Open state is page-global and survives agent switches until a reload.
   async function openSection(target, slug) {
@@ -202,7 +202,7 @@ async function runNext16Management(input = {}) {
     await openCategory(target, 'Manage agents');
     await target.locator('#settings-agent-management').waitFor({state: 'visible'});
   }
-  // Manage agents is a list plus inspector (#468): an agent's actions render only
+  // Manage agents is a list plus inspector: an agent's actions render only
   // in the inspector of the selected list row. Below 820 px the inspector replaces
   // the list once a row is chosen, and its Back control returns to the list.
   // Navigation uses keyboard activation so a notice floating over the top of the
@@ -285,7 +285,7 @@ async function runNext16Management(input = {}) {
           .catch(error => record(`restore host agent: ${error.message}`));
       }
     }
-    // #512: management results expire in the shared stack; a lingering panel is a regression.
+    // Management results expire in the shared stack; a lingering panel is a regression.
     if (await managementStatus(page).count()) record('a permanent management status panel remains in teardown');
     if (await settingsDialog(page).count()) record('settings dialog still open after teardown');
     if (await drawer(page).getAttribute('data-open') === 'true') record('loadout drawer still open after teardown');
@@ -351,7 +351,7 @@ async function runNext16Management(input = {}) {
     .filter(entry => ['POST', 'PUT', 'PATCH', 'DELETE'].includes(entry.method) && entry.path === path);
 
   // ---- management status overlay -----------------------------------------
-  // #512 removed the dismiss-only `.production-management-feedback` panel (it was
+  // The shared stack replaced the dismiss-only `.production-management-feedback` panel (it was
   // a fixed bottom-right overlay that intercepted clicks). Every
   // management result is now an expiring notice in the shared top-right stack, so
   // this guard only proves the old panel never comes back.
@@ -1062,7 +1062,7 @@ async function runNext16Management(input = {}) {
           assert.deepEqual(retryIds, eligible, 'retry ids are exactly the eligible set, once each');
           assert.equal(writesTo(recorder, retryPath(ids.healthy)).length, 0, 'healthy agent is never retried');
           assert.equal(writesTo(recorder, retryPath(ids.running)).length, 0, 'running agent is never retried');
-          // Per-agent outcomes are `<id>: <result>` lines of one expiring notice (#512).
+          // Per-agent outcomes are `<id>: <result>` lines of one expiring notice.
           const notices = () => page.locator('[data-toast-host] [data-toast-id] span.flex-1').allTextContents();
           const outcome = (text, id) => text.join('\n').split('\n').some(line => line.startsWith(`${id}: Retry failed`));
           const feedback = await until(notices, text => outcome(text, ids.a),

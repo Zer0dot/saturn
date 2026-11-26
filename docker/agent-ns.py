@@ -247,6 +247,59 @@ def log(msg):
     print(f"[agent-ns] {msg}", flush=True)
 
 
+def open_dir(path):
+    return os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+
+
+def atomic_write(directory, name, data, mode=0o600, rollback=False):
+    """Durably replace name in the directory fd, never following a link.
+
+    rollback unlinks name again if anything fails after it was published.
+    """
+    if isinstance(data, str):
+        data = data.encode()
+    temporary = f".{name}.{os.urandom(8).hex()}.tmp"
+    published = False
+    try:
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     mode, dir_fd=directory)
+        try:
+            os.fchmod(fd, mode)
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+        temporary = None
+        published = True
+        os.fsync(directory)
+    except BaseException:
+        if published and rollback:
+            try:
+                os.unlink(name, dir_fd=directory)
+                os.fsync(directory)
+            except OSError:
+                pass
+        raise
+    finally:
+        if temporary is not None:
+            try:
+                os.unlink(temporary, dir_fd=directory)
+            except FileNotFoundError:
+                pass
+
+
+def write_state(path, data):
+    """atomic_write for a root-owned state file named by path."""
+    directory = open_dir(os.path.dirname(path))
+    try:
+        atomic_write(directory, os.path.basename(path), data)
+    finally:
+        os.close(directory)
+
+
 
 def log_core_credentials():
     # Kernel/OS numbers only, before any worker-controlled code or stdio change.
@@ -465,8 +518,7 @@ def record_agent_packages():
         pass
     if not extras:
         return
-    with open(PENDING, "w") as fh:
-        fh.write("\n".join(sorted(extras)))
+    write_state(PENDING, "\n".join(sorted(extras)))
     # A new list earns a fresh budget; inheriting the old count could drop it
     # after a single failure.
     try:
@@ -529,9 +581,7 @@ def prepare_worker_apt():
     content = APT_CONFIG
     # A removed apt dir is benign agent state; refusing it would wipe the layer.
     os.makedirs(os.path.dirname(APT_CONF), mode=0o755, exist_ok=True)
-    directory = os.open(os.path.dirname(APT_CONF), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    temporary = None
-    published = False
+    directory = open_dir(os.path.dirname(APT_CONF))
     try:
         current = None
         try:
@@ -548,31 +598,11 @@ def prepare_worker_apt():
             finally:
                 os.close(fd)
         if current != content.encode():
-            fd, path = tempfile.mkstemp(prefix=".saturn-apt-", dir=os.path.dirname(APT_CONF))
-            temporary = os.path.basename(path)
-            with os.fdopen(fd, "w") as file:
-                os.fchmod(file.fileno(), 0o644)
-                file.write(content)
-                file.flush()
-                os.fsync(file.fileno())
-            os.replace(temporary, os.path.basename(APT_CONF), src_dir_fd=directory, dst_dir_fd=directory)
-            temporary = None
-            published = True
-            os.fsync(directory)
-    except BaseException:
-        if published:
-            try:
-                os.unlink(os.path.basename(APT_CONF), dir_fd=directory)
-                os.fsync(directory)
-            except OSError:
-                pass
-        raise
+            atomic_write(directory, os.path.basename(APT_CONF), content, mode=0o644, rollback=True)
     finally:
-        if temporary is not None:
-            os.unlink(temporary, dir_fd=directory)
         os.close(directory)
     try:
-        directory = os.open(APT_LISTS, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        directory = open_dir(APT_LISTS)
     except FileNotFoundError:
         return
     try:
@@ -604,28 +634,26 @@ def drop_pending():
             pass
 
 
+def reinstall_attempts():
+    """Recorded failed reinstalls; an absent or corrupt counter reads as 0."""
+    try:
+        with open(ATTEMPTS) as fh:
+            return int(fh.read().strip())
+    except (OSError, ValueError):
+        return 0
+
+
 def reinstall_exhausted():
     """True once the recorded list has failed too often to keep retrying.
 
     Without a cap a package withdrawn upstream would make every future boot
     pay a doomed apt run before the namespace is published.
     """
-    try:
-        with open(ATTEMPTS) as fh:
-            return int(fh.read().strip()) >= MAX_REINSTALL_ATTEMPTS
-    except (OSError, ValueError):
-        return False
+    return reinstall_attempts() >= MAX_REINSTALL_ATTEMPTS
 
 
 def note_reinstall_failure():
-    attempts = 0
-    try:
-        with open(ATTEMPTS) as fh:
-            attempts = int(fh.read().strip())
-    except (OSError, ValueError):
-        pass
-    with open(ATTEMPTS, "w") as fh:
-        fh.write(str(attempts + 1))
+    write_state(ATTEMPTS, str(reinstall_attempts() + 1))
 
 
 def sanitize_root():
@@ -717,7 +745,7 @@ def enough_space():
 
 
 def invalidate_base_stamp():
-    directory = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    directory = open_dir(ROOT)
     try:
         try:
             os.unlink(STAMP)
@@ -739,32 +767,12 @@ def sync_base_filesystem(directory):
 
 
 def publish_base_stamp(identity):
-    directory = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    temporary = None
-    published = False
+    directory = open_dir(ROOT)
     try:
         # A durable completion marker must never name a partly durable base.
         sync_base_filesystem(directory)
-        fd, temporary = tempfile.mkstemp(prefix=".base-imageid-", dir=ROOT)
-        with os.fdopen(fd, "w") as file:
-            file.write(identity)
-            file.flush()
-            os.fsync(file.fileno())
-        os.replace(temporary, STAMP)
-        temporary = None
-        published = True
-        os.fsync(directory)
-    except BaseException:
-        if published:
-            try:
-                os.unlink(STAMP)
-                os.fsync(directory)
-            except OSError:
-                pass
-        raise
+        atomic_write(directory, os.path.basename(STAMP), identity, rollback=True)
     finally:
-        if temporary is not None:
-            os.unlink(temporary)
         os.close(directory)
 
 
@@ -941,8 +949,8 @@ def scrub_protected_deletions():
     upper = base = None
     walk = {"entries": SCRUB_MAX_ENTRIES, "reverted": 0}
     try:
-        upper = os.open(UPPER, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        base = os.open(BASE, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        upper = open_dir(UPPER)
+        base = open_dir(BASE)
         for name in PROTECTED_ROOTS:
             mine, original = lstat_at(name, upper), lstat_at(name, base)
             if mine is None or original is None:
@@ -1153,7 +1161,7 @@ def run_anchor_child(uid, gid, ready_w, go_r, status):
 def pending_restore_snapshot():
     directory = fd = None
     try:
-        directory = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        directory = open_dir(ROOT)
         info = os.fstat(directory)
         if info.st_uid != 0 or info.st_mode & 0o022:
             return False, False
@@ -1814,9 +1822,16 @@ def start_time(pid):
         return int(fh.read().rsplit(")", 1)[1].split()[19])
 
 
-def anchor_alive():
+def anchor_alive(private=False):
+    """Whether PID_FILE names a live isolated worker; private also demands a
+    root-owned 0600 regular manifest."""
     try:
-        with open(PID_FILE) as fh:
+        fd = os.open(PID_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(fd) as fh:
+            info = os.fstat(fh.fileno())
+            if private and not (stat.S_ISREG(info.st_mode) and info.st_uid == 0
+                                and stat.S_IMODE(info.st_mode) == 0o600):
+                return False
             record = json.load(fh)
         pid = record["pid"]
         return (record["version"] == 1 and record["root"] == MERGED
@@ -1830,17 +1845,7 @@ def anchor_alive():
 
 def publish_manifest(pid):
     record = {"version": 1, "pid": pid, "start_time": start_time(pid), "root": MERGED}
-    fd, tmp = tempfile.mkstemp(prefix=".saturn-agent-ns-", dir=os.path.dirname(PID_FILE))
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w") as fh:
-            json.dump(record, fh)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, PID_FILE)
-    finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
+    write_state(PID_FILE, json.dumps(record))
 
 
 
@@ -1901,8 +1906,7 @@ def probe_worker_toolchain(pid, ownership):
 
 def claim_heal(now):
     """Record a heal now, unless HEAL_LIMIT already ran within the window."""
-    directory = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    temporary = None
+    directory = open_dir(ROOT)
     try:
         recent = []
         try:
@@ -1922,18 +1926,9 @@ def claim_heal(now):
         if len(recent) >= HEAL_LIMIT:
             return False
         recent.append(int(now))
-        fd, temporary = tempfile.mkstemp(prefix=".heal-times-", dir=ROOT)
-        with os.fdopen(fd, "w") as file:
-            file.write("\n".join(str(moment) for moment in recent))
-            file.flush()
-            os.fsync(file.fileno())
-        os.replace(temporary, HEALS)
-        temporary = None
-        os.fsync(directory)
+        atomic_write(directory, os.path.basename(HEALS), "\n".join(str(moment) for moment in recent))
         return True
     finally:
-        if temporary is not None:
-            os.unlink(temporary)
         os.close(directory)
 
 
@@ -2151,6 +2146,8 @@ def drop_pid_file():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--check-ready"]:
+        sys.exit(0 if anchor_alive(private=True) else 1)
     if sys.argv[1:] == ["--layout"]:
         # The entrypoint derives every exported path from these lines.
         try:

@@ -4,9 +4,7 @@
 //! integration row too. Auth: creator or currently-attached only.
 
 use super::{ToolContext, ToolResult};
-use crate::tools::integration_auth::{
-    delete_integration_generic, purge_pending_trigger_messages, DeleteCopy,
-};
+use crate::tools::integration_auth::{delete_integration_generic, DeleteCopy};
 use genai::chat::Tool;
 use serde_json::{json, Map, Value};
 
@@ -39,13 +37,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         note_deleted_last: "Schedule deleted (you were the last agent attached).",
         note_deleted_creator_orphan: "Schedule deleted (you were the creator; you weren't attached but no one else was either).",
         detach_extra: Map::new(),
+        reap_credentials: false,
     };
-    delete_integration_generic(ctx, args, "schedule", &copy, |integration| {
-        let pool = ctx.pool;
-        async move {
-            purge_pending_trigger_messages(pool, "schedule", &integration.id).await;
-            Map::new()
-        }
-    })
-    .await
+    delete_integration_generic(ctx, args, "schedule", &copy, |_| async { Map::new() }).await
 }

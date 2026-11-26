@@ -283,20 +283,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                     },
                 );
             }
-            events::emit(
-                ctx.events,
-                SystemEvent::MessageSent {
-                    id: msg.id.clone(),
-                    sender,
-                    to: to_id.clone(),
-                    msg_type: msg_type.as_str().to_string(),
-                    urgency: urgency.as_str().to_string(),
-                    payload: msg.payload.clone(),
-                    created_at: msg.created_at,
-                    workstream: workstream.clone(),
-                    attachments: attachments.clone(),
-                },
-            );
+            events::emit_message_sent(ctx.events, &msg);
             let mut response = json!({"status": "sent", "message_id": msg.id});
             if let Some(callback_id) = msg.callback_id.as_ref() {
                 response["callback_id"] = json!(callback_id);

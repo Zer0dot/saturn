@@ -1,10 +1,10 @@
-use crate::models::{AgentNode, AgentStatus, Edge, EdgeKey, Position, SimParams, SimState};
+use crate::models::{AgentNode, AgentStatus, Edge, EdgeKey, Position, SimCache, SimParams};
 use std::collections::HashMap;
 
 /// Pixels from parent center to each fork's orbit ring.
 pub const ORBIT_RADIUS: f64 = 45.0;
 
-/// Radians added to `SimState.orbit_angle` per frame (~6s revolution at 60 FPS).
+/// Radians added to `SimCache.orbit_angle` per frame (~6s revolution at 60 FPS).
 pub const ORBIT_ANGULAR_VEL_PER_TICK: f64 = std::f64::consts::TAU / (60.0 * 6.0);
 
 /// Node-node repulsion (inverse-square falloff). Operates over agent ids only.
@@ -104,7 +104,7 @@ pub fn apply_springs(
 /// Positions each live fork at a rotating offset from its parent, siblings spaced
 /// evenly by id rank. Terminated forks freeze; parent-less skip. Call every frame.
 pub fn update_orbits(
-    state: &mut SimState,
+    state: &mut SimCache,
     nodes: &HashMap<String, AgentNode>,
     positions: &mut HashMap<String, Position>,
 ) {

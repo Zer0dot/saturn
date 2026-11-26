@@ -1,4 +1,4 @@
-use super::{db_error, enforce_enabled, skills_root, storage_error, SkillSummary};
+use super::{db_error, enforce_enabled, size_cap_error, skills_root, storage_error, SkillSummary};
 use crate::api::{error_response, AppState};
 use crate::db;
 use crate::events::{self, SystemEvent};
@@ -99,29 +99,6 @@ fn prepare_import(
         sidecar,
         files,
     })
-}
-
-#[allow(clippy::result_large_err)]
-fn enforce_prepared_size_cap(state: &AppState, import: &PreparedImport) -> Result<(), Response> {
-    let mut final_files = BTreeMap::new();
-    for (path, content) in &import.files {
-        final_files.insert(path, content);
-    }
-    let actual: u64 = final_files.values().fold(0_u64, |total, content| {
-        total.saturating_add(content.len() as u64)
-    });
-    let cap = state.config.skills.max_skill_size_bytes;
-    if actual > cap {
-        return Err(error_response(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "skill_too_large",
-            &format!(
-                "Skill `{}` is {actual} bytes, exceeds max_skill_size_bytes={cap}",
-                import.name
-            ),
-        ));
-    }
-    Ok(())
 }
 
 fn multipart_error(message: impl std::fmt::Display) -> Response {
@@ -256,7 +233,11 @@ pub(super) async fn import_skill(
         Ok(prepared) => prepared,
         Err(response) => return response,
     };
-    if let Err(response) = enforce_prepared_size_cap(&state, &prepared) {
+    let final_files: BTreeMap<_, _> = prepared.files.iter().map(|(p, c)| (p, c)).collect();
+    let total = final_files.values().fold(0_u64, |total, content| {
+        total.saturating_add(content.len() as u64)
+    });
+    if let Some(response) = size_cap_error(&state, &prepared.name, total) {
         return response;
     }
 

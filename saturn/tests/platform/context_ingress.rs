@@ -1355,13 +1355,14 @@ async fn compaction_archive_failure_halts_once_and_retry_keeps_history_intact() 
         error,
         saturn::executor::ExecutorError::Compaction(saturn::context::CompactionError::Ingress(_))
     ));
-    saturn::dispatcher::finalize_terminal_outcome(
+    saturn::dispatcher::finalize_terminal_outcome_with_binding(
         &state.pool,
         &state.events,
         &state.config.workspace,
         &state.interrupt_map,
         &agent.id,
         agent.model.as_deref(),
+        None,
         false,
         &error,
     )
@@ -1907,13 +1908,14 @@ async fn compaction_noncapacity_failures_never_trigger_destructive_retry_or_ack(
             },
             "expected {failure}, got {error:?}"
         );
-        saturn::dispatcher::finalize_terminal_outcome(
+        saturn::dispatcher::finalize_terminal_outcome_with_binding(
             &state.pool,
             &state.events,
             &state.config.workspace,
             &state.interrupt_map,
             &agent.id,
             agent.model.as_deref(),
+            None,
             false,
             &error,
         )

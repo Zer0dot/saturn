@@ -32,7 +32,7 @@ use authz::{
 /// grafting their installation onto the victim's session). Signed (tamper-proof).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StateCookie {
-    /// 128-bit random nonce; echoed via GitHub's `?state=` param.
+    /// Random nonce; echoed via GitHub's `?state=` param.
     nonce: String,
     /// `user.id` of the session that initiated this OAuth flow.
     uid: String,
@@ -110,6 +110,83 @@ pub fn public_routes() -> Router<AppState> {
         .route("/auth/github/app/callback", get(app_callback))
 }
 
+/// GitHub config whose post-auth redirect follows the request origin.
+fn origin_config(state: &AppState, headers: &HeaderMap) -> crate::config::GithubConfig {
+    let mut cfg = state.config.github.clone();
+    cfg.post_auth_redirect = resolve_post_auth_redirect(
+        cfg.post_auth_redirect.as_deref(),
+        super::operator::request_origin(state, headers).as_deref(),
+    );
+    cfg
+}
+
+/// Mints the signed CSRF state cookie bound to `uid` and this session;
+/// returns the jar carrying it and the nonce GitHub echoes back.
+#[allow(clippy::result_large_err)]
+fn mint_state(
+    jar: SignedCookieJar,
+    uid: &str,
+    headers: &HeaderMap,
+) -> Result<(SignedCookieJar, String), Response> {
+    let state_cookie = StateCookie {
+        nonce: super::oauth_common::random_token(),
+        uid: uid.to_string(),
+        session: session_binding(headers),
+    };
+    let cookie_value = serde_json::to_string(&state_cookie).map_err(|e| {
+        tracing::error!("Failed to serialize GitHub state cookie: {}", e);
+        error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "Failed to mint state",
+        )
+    })?;
+    let cookie = Cookie::build((STATE_COOKIE_NAME, cookie_value))
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .path("/")
+        .build();
+    Ok((jar.add(cookie), state_cookie.nonce))
+}
+
+/// Checks the echoed `state_param` against the state cookie, then that the
+/// completing session is the initiating one. `Err` is the redirect error label.
+async fn verify_state(
+    state: &AppState,
+    headers: &HeaderMap,
+    cookie_raw: &str,
+    state_param: &str,
+) -> Result<db::User, &'static str> {
+    let state_cookie: StateCookie = serde_json::from_str(cookie_raw).map_err(|e| {
+        tracing::warn!("GitHub state cookie failed to parse: {}", e);
+        "invalid_state"
+    })?;
+    if state_cookie.nonce != state_param {
+        return Err("invalid_state");
+    }
+    // Public routes (no require_auth) — session resolved manually so a
+    // failure redirects with an error code instead of the middleware's 401.
+    let acting_user = match super::auth::session_user(state, headers).await {
+        Ok(Some(u)) => u,
+        Ok(None) => return Err("session_lost"),
+        Err(e) => {
+            tracing::error!("GitHub callback: session lookup failed: {}", e);
+            return Err("db_error");
+        }
+    };
+    // Otherwise attacker B could lure victim A into grafting B's
+    // installation or App onto A's session.
+    if state_cookie.uid != acting_user.id || state_cookie.session != session_binding(headers) {
+        tracing::warn!(
+            "GitHub OAuth state/session uid mismatch (initiator={}, callback session={})",
+            state_cookie.uid,
+            acting_user.id
+        );
+        return Err("session_mismatch");
+    }
+    Ok(acting_user)
+}
+
 fn default_canvas(state: &AppState) -> bool {
     state.config.github.canvas_id == db::DEFAULT_CANVAS_ID
 }
@@ -134,11 +211,7 @@ async fn app_new(
     }
     // Manifest URLs (app_url + setup/callback) follow the request origin;
     // provisioning from a browser always registers the origin it came in on.
-    let mut cfg = state.config.github.clone();
-    cfg.post_auth_redirect = resolve_post_auth_redirect(
-        cfg.post_auth_redirect.as_deref(),
-        super::operator::request_origin(&state, &headers).as_deref(),
-    );
+    let mut cfg = origin_config(&state, &headers);
     cfg.callback_url = resolve_callback_url(
         cfg.callback_url.as_deref(),
         super::operator::request_origin(&state, &headers).as_deref(),
@@ -187,21 +260,9 @@ async fn app_new(
         None => None,
     };
 
-    let state_cookie = StateCookie {
-        nonce: random_nonce(),
-        uid: acting_user.id.clone(),
-        session: session_binding(&headers),
-    };
-    let cookie_value = match serde_json::to_string(&state_cookie) {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::error!("Failed to serialize manifest state cookie: {}", e);
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal_error",
-                "Failed to mint state",
-            );
-        }
+    let (jar, nonce) = match mint_state(jar, &acting_user.id, &headers) {
+        Ok(minted) => minted,
+        Err(refused) => return refused,
     };
 
     let manifest = github_app::build_app_manifest(install_callback, app_url);
@@ -212,14 +273,8 @@ async fn app_new(
         ),
         None => format!("{}/settings/apps/new", cfg.github_base),
     };
-    let body = render_manifest_form(&target, &manifest.to_string(), &state_cookie.nonce);
-
-    let cookie = Cookie::build((STATE_COOKIE_NAME, cookie_value))
-        .http_only(true)
-        .same_site(SameSite::Lax)
-        .path("/")
-        .build();
-    (jar.add(cookie), Html(body)).into_response()
+    let body = render_manifest_form(&target, &manifest.to_string(), &nonce);
+    (jar, Html(body)).into_response()
 }
 
 #[derive(Deserialize)]
@@ -228,8 +283,6 @@ struct AppCallbackQuery {
     code: Option<String>,
     state: Option<String>,
     error: Option<String>,
-    #[allow(dead_code)]
-    error_description: Option<String>,
 }
 
 /// `GET /auth/github/app/callback` — public manifest redirect target.
@@ -244,57 +297,50 @@ async fn app_callback(
 ) -> Response {
     // Config wins; else derive the redirect origin from the request so self-host
     // lands back on the same host:port instead of a hardcoded dev port.
-    let mut cfg = state.config.github.clone();
-    cfg.post_auth_redirect = resolve_post_auth_redirect(
-        cfg.post_auth_redirect.as_deref(),
-        super::operator::request_origin(&state, &headers).as_deref(),
-    );
-    let cfg = &cfg;
+    let cfg = &origin_config(&state, &headers);
     let removal = Cookie::build((STATE_COOKIE_NAME, "")).path("/").build();
 
     // User declined; don't reflect attacker-controlled error_description in response.
     if q.error.is_some() {
-        return app_callback_redirect(jar.remove(removal), cfg, "error", Some("provision_denied"));
+        return auth_redirect(
+            "err",
+            jar.remove(removal),
+            cfg,
+            "error",
+            Some("provision_denied"),
+        );
     }
 
     // CSRF: nonce is required here (echoed, unlike the install Setup-URL);
     // uid binding blocks cross-session App grafting.
     let Some(state_param) = q.state else {
-        return app_callback_redirect(jar.remove(removal), cfg, "error", Some("invalid_state"));
+        return auth_redirect(
+            "err",
+            jar.remove(removal),
+            cfg,
+            "error",
+            Some("invalid_state"),
+        );
     };
     let Some(state_cookie_raw) = jar.get(STATE_COOKIE_NAME) else {
-        return app_callback_redirect(jar.remove(removal), cfg, "error", Some("invalid_state"));
+        return auth_redirect(
+            "err",
+            jar.remove(removal),
+            cfg,
+            "error",
+            Some("invalid_state"),
+        );
     };
-    let state_cookie: StateCookie = match serde_json::from_str(state_cookie_raw.value()) {
-        Ok(s) => s,
-        Err(_) => {
-            return app_callback_redirect(jar.remove(removal), cfg, "error", Some("invalid_state"))
-        }
+    let acting_user = match verify_state(&state, &headers, state_cookie_raw.value(), &state_param)
+        .await
+    {
+        Ok(u) => u,
+        Err(label) => return auth_redirect("err", jar.remove(removal), cfg, "error", Some(label)),
     };
-    if state_cookie.nonce != state_param {
-        return app_callback_redirect(jar.remove(removal), cfg, "error", Some("invalid_state"));
-    }
-
-    // Public route (no require_auth) — session resolved manually so a
-    // failure redirects with an error code instead of the middleware's 401.
-    let acting_user = match super::auth::session_user(&state, &headers).await {
-        Ok(Some(u)) => u,
-        Ok(None) => {
-            return app_callback_redirect(jar.remove(removal), cfg, "error", Some("session_lost"))
-        }
-        Err(e) => {
-            tracing::error!("GitHub app callback: session lookup failed: {}", e);
-            return app_callback_redirect(jar.remove(removal), cfg, "error", Some("db_error"));
-        }
-    };
-    if state_cookie.uid != acting_user.id || state_cookie.session != session_binding(&headers) {
-        tracing::warn!("GitHub manifest state/session uid mismatch");
-        return app_callback_redirect(jar.remove(removal), cfg, "error", Some("session_mismatch"));
-    }
     let jar = jar.remove(removal);
 
     let Some(code) = q.code else {
-        return app_callback_redirect(jar, cfg, "error", Some("missing_code"));
+        return auth_redirect("err", jar, cfg, "error", Some("missing_code"));
     };
 
     // Re-check provisioning after auth (race/double-submit); never overwrite existing App.
@@ -302,7 +348,7 @@ async fn app_callback(
         github_app::resolve_app_credentials(&state.pool, cfg, &state.credential_key).await,
         github_app::Resolve::NotProvisioned
     ) {
-        return app_callback_redirect(jar, cfg, "error", Some("already_provisioned"));
+        return auth_redirect("err", jar, cfg, "error", Some("already_provisioned"));
     }
 
     // Exchange server-side; error is status-only (no code/body), safe to log.
@@ -310,7 +356,7 @@ async fn app_callback(
         Ok(c) => c,
         Err(e) => {
             tracing::error!("GitHub manifest conversion failed: {e}");
-            return app_callback_redirect(jar, cfg, "error", Some("conversion_failed"));
+            return auth_redirect("err", jar, cfg, "error", Some("conversion_failed"));
         }
     };
 
@@ -324,7 +370,7 @@ async fn app_callback(
     .await
     {
         tracing::error!("Failed to store provisioned GitHub App: {e}");
-        return app_callback_redirect(jar, cfg, "error", Some("db_error"));
+        return auth_redirect("err", jar, cfg, "error", Some("db_error"));
     }
 
     state.github_reconcile.invalidate().await;
@@ -342,8 +388,11 @@ async fn app_callback(
     (jar, Redirect::to(&install_start)).into_response()
 }
 
-/// Redirect after manifest flow; uses `err` not `code` (the secret conversion code here).
-fn app_callback_redirect(
+/// Redirect to the visualizer with `?github_auth=<status>&<err_key>=<label>`,
+/// preserving existing params. The manifest flow uses `err`: its `code` param
+/// is the secret conversion code.
+fn auth_redirect(
+    err_key: &str,
     jar: SignedCookieJar,
     cfg: &crate::config::GithubConfig,
     status: &str,
@@ -354,7 +403,7 @@ fn app_callback_redirect(
         Ok(mut u) => {
             u.query_pairs_mut().append_pair("github_auth", status);
             if let Some(l) = err_label {
-                u.query_pairs_mut().append_pair("err", l);
+                u.query_pairs_mut().append_pair(err_key, l);
             }
             u.to_string()
         }
@@ -412,28 +461,16 @@ async fn start(
         };
 
     let app_slug = creds.slug.as_str();
-    let state_cookie = StateCookie {
-        nonce: random_nonce(),
-        uid: acting_user.id.clone(),
-        session: session_binding(&headers),
-    };
-    let cookie_value = match serde_json::to_string(&state_cookie) {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::error!("Failed to serialize OAuth state cookie: {}", e);
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal_error",
-                "Failed to mint state",
-            );
-        }
+    let (jar, nonce) = match mint_state(jar, &acting_user.id, &headers) {
+        Ok(minted) => minted,
+        Err(refused) => return refused,
     };
 
     // Install page has no redirect_uri; only the nonce roundtrips via URL —
     // uid stays cookie-side so it can't be forged from a crafted link.
     let install_url = match url::Url::parse_with_params(
         &format!("{}/apps/{}/installations/new", cfg.github_base, app_slug),
-        &[("state", state_cookie.nonce.as_str())],
+        &[("state", nonce.as_str())],
     ) {
         Ok(u) => u.to_string(),
         Err(e) => {
@@ -446,20 +483,12 @@ async fn start(
         }
     };
 
-    let cookie = Cookie::build((STATE_COOKIE_NAME, cookie_value))
-        .http_only(true)
-        .same_site(SameSite::Lax)
-        .path("/")
-        .build();
-
-    (jar.add(cookie), Redirect::to(&install_url)).into_response()
+    (jar, Redirect::to(&install_url)).into_response()
 }
 
 #[derive(Deserialize)]
 struct CallbackQuery {
     installation_id: Option<String>,
-    #[allow(dead_code)]
-    setup_action: Option<String>,
     state: Option<String>,
     error: Option<String>,
     error_description: Option<String>,
@@ -472,12 +501,7 @@ async fn callback(
     Query(q): Query<CallbackQuery>,
 ) -> Response {
     // Redirect origin follows the request; config is the fallback.
-    let mut cfg = state.config.github.clone();
-    cfg.post_auth_redirect = resolve_post_auth_redirect(
-        cfg.post_auth_redirect.as_deref(),
-        super::operator::request_origin(&state, &headers).as_deref(),
-    );
-    let cfg = &cfg;
+    let cfg = &origin_config(&state, &headers);
 
     // Missing creds → plain JSON error; every other path below redirects to
     // the visualizer with a toast instead.
@@ -500,11 +524,18 @@ async fn callback(
     if let Some(err) = q.error {
         let desc = q.error_description.unwrap_or_default();
         tracing::warn!("GitHub App install denied: {} ({})", err, desc);
-        return callback_redirect(jar.remove(removal), cfg, "error", Some("install_denied"));
+        return auth_redirect(
+            "code",
+            jar.remove(removal),
+            cfg,
+            "error",
+            Some("install_denied"),
+        );
     }
 
     let Some(installation_id_raw) = q.installation_id else {
-        return callback_redirect(
+        return auth_redirect(
+            "code",
             jar.remove(removal),
             cfg,
             "error",
@@ -512,54 +543,31 @@ async fn callback(
         );
     };
     let Some(installation_id) = installation_id_raw.parse::<i64>().ok() else {
-        return callback_redirect(jar.remove(removal), cfg, "error", Some("bad_installation"));
+        return auth_redirect(
+            "code",
+            jar.remove(removal),
+            cfg,
+            "error",
+            Some("bad_installation"),
+        );
     };
     // Missing echoes complete through human-protected reconciliation, not here.
     let Some(state_param) = q.state else {
-        return callback_redirect(jar.remove(removal), cfg, "pending", None);
+        return auth_redirect("code", jar.remove(removal), cfg, "pending", None);
     };
 
     // No state cookie = the install started on github.com, not here (the
     // Setup URL redirect). Not a CSRF failure — land neutrally and let
     // reconcile adopt the installation from GitHub's authenticated list.
     let Some(state_cookie_raw) = jar.get(STATE_COOKIE_NAME) else {
-        return callback_redirect(jar.remove(removal), cfg, "pending", None);
+        return auth_redirect("code", jar.remove(removal), cfg, "pending", None);
     };
-    let state_cookie: StateCookie = match serde_json::from_str(state_cookie_raw.value()) {
-        Ok(s) => s,
-        Err(e) => {
-            // Old-format (bare nonce) cookies fail to parse; treated as invalid_state.
-            tracing::warn!("GitHub state cookie failed to parse: {}", e);
-            return callback_redirect(jar.remove(removal), cfg, "error", Some("invalid_state"));
-        }
+    let acting_user = match verify_state(&state, &headers, state_cookie_raw.value(), &state_param)
+        .await
+    {
+        Ok(u) => u,
+        Err(label) => return auth_redirect("code", jar.remove(removal), cfg, "error", Some(label)),
     };
-    if state_cookie.nonce != state_param {
-        return callback_redirect(jar.remove(removal), cfg, "error", Some("invalid_state"));
-    }
-
-    // Public route (no require_auth) — session resolved manually; any problem
-    // redirects to the visualizer with code=session_lost instead of a 401.
-    let acting_user = match super::auth::session_user(&state, &headers).await {
-        Ok(Some(u)) => u,
-        Ok(None) => {
-            return callback_redirect(jar.remove(removal), cfg, "error", Some("session_lost"));
-        }
-        Err(e) => {
-            tracing::error!("GitHub callback: session lookup failed: {}", e);
-            return callback_redirect(jar.remove(removal), cfg, "error", Some("db_error"));
-        }
-    };
-
-    // Completing session must match the initiating one — otherwise attacker
-    // B could lure victim A into grafting B's installation onto the shared row.
-    if state_cookie.uid != acting_user.id || state_cookie.session != session_binding(&headers) {
-        tracing::warn!(
-            "GitHub OAuth state/session uid mismatch (initiator={}, callback session={})",
-            state_cookie.uid,
-            acting_user.id
-        );
-        return callback_redirect(jar.remove(removal), cfg, "error", Some("session_mismatch"));
-    }
 
     // All verified — clear the state cookie now so every remaining exit path removes it.
     let jar = jar.remove(removal);
@@ -570,11 +578,11 @@ async fn callback(
     match authorize_github(&state, &acting_user, GithubAction::Install, scope).await {
         Ok(Decision::Allow) => {}
         Ok(Decision::Deny(reason)) => {
-            return callback_redirect(jar, cfg, "error", Some(reason.code()));
+            return auth_redirect("code", jar, cfg, "error", Some(reason.code()));
         }
         Err(e) => {
             tracing::error!("GitHub callback: authorization failed: {}", e);
-            return callback_redirect(jar, cfg, "error", Some("db_error"));
+            return auth_redirect("code", jar, cfg, "error", Some("db_error"));
         }
     }
 
@@ -584,7 +592,7 @@ async fn callback(
         Ok(m) => m,
         Err(e) => {
             tracing::error!("Failed to fetch GitHub installation: {}", e);
-            return callback_redirect(jar, cfg, "error", Some("installation_fetch_failed"));
+            return auth_redirect("code", jar, cfg, "error", Some("installation_fetch_failed"));
         }
     };
 
@@ -605,7 +613,7 @@ async fn callback(
         Ok(c) => c,
         Err(e) => {
             tracing::error!("Failed to save GitHub installation: {}", e);
-            return callback_redirect(jar, cfg, "error", Some("db_error"));
+            return auth_redirect("code", jar, cfg, "error", Some("db_error"));
         }
     };
 
@@ -618,35 +626,11 @@ async fn callback(
         },
     );
 
-    callback_redirect(jar, cfg, "success", None)
-}
-
-/// Redirect to the visualizer with the auth outcome in query params (for a
-/// toast): appends `?github_auth=success|error&code=<code>`, preserving existing params.
-fn callback_redirect(
-    jar: SignedCookieJar,
-    cfg: &crate::config::GithubConfig,
-    status: &str,
-    error_code: Option<&str>,
-) -> Response {
-    let base = cfg.post_auth_redirect.as_deref().unwrap_or("/");
-    let url = match url::Url::parse(base) {
-        Ok(mut u) => {
-            u.query_pairs_mut().append_pair("github_auth", status);
-            if let Some(c) = error_code {
-                u.query_pairs_mut().append_pair("code", c);
-            }
-            u.to_string()
-        }
-        Err(_) => base.to_string(),
-    };
-    (jar, Redirect::to(&url)).into_response()
+    auth_redirect("code", jar, cfg, "success", None)
 }
 
 #[derive(serde::Serialize)]
 struct StatusResponse {
-    /// Legacy alias for `provisioned` (older clients read this).
-    configured: bool,
     /// True when App credentials resolve (DB registration or config).
     provisioned: bool,
     /// `"manifest"` | `"config"` — App provenance; set even in `key_error`
@@ -833,7 +817,6 @@ async fn status(
 
     match db::get_github_installation(&state.pool).await {
         Ok(None) => Json(StatusResponse {
-            configured: provisioned,
             provisioned,
             source,
             owner_login,
@@ -868,7 +851,6 @@ async fn status(
                 None => None,
             };
             Json(StatusResponse {
-                configured: provisioned,
                 provisioned,
                 source,
                 owner_login,
@@ -1453,18 +1435,6 @@ async fn resolve_creds_or_error(
             "GitHub App is not configured on this server",
         )),
     }
-}
-
-fn random_nonce() -> String {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let id = uuid::Uuid::new_v4();
-    let mut h = Sha256::new();
-    h.update(nanos.to_le_bytes());
-    h.update(id.as_bytes());
-    hex::encode(&h.finalize()[..16])
 }
 
 #[cfg(test)]

@@ -630,8 +630,7 @@ pub struct SkillsConfig {
     pub canvas_id: String,
 }
 
-/// Skill-scout configuration; the shape is locked ahead of implementation
-/// so saturn.toml stays forward-compatible.
+/// Skill-scout configuration, stored under `[skills.scout]`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct SkillsScoutConfig {
     /// Master switch for the meta-extraction agent. When false, no scout

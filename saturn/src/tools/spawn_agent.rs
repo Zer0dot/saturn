@@ -341,7 +341,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         .and_then(|v| v.as_u64())
         .unwrap_or(ping_interval)
         .max(ping_interval);
-    let sender = db::MessageSender::Agent(ctx.agent_id.to_string());
     let (callback, msg) = match write_spawn_task(
         ctx.pool,
         ctx.agent_id,
@@ -370,25 +369,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             },
         );
     }
-    events::emit(
-        ctx.events,
-        SystemEvent::MessageSent {
-            id: msg.id,
-            sender: sender.clone(),
-            to: agent.id.clone(),
-            msg_type: if request_callback {
-                "callback_request"
-            } else {
-                "standard"
-            }
-            .to_string(),
-            urgency: "normal".to_string(),
-            payload: msg.payload,
-            created_at: msg.created_at,
-            workstream: sender_workstream.clone(),
-            attachments: vec![],
-        },
-    );
+    events::emit_message_sent(ctx.events, &msg);
 
     let mut response = json!({
         "status": "spawned",

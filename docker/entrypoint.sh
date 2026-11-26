@@ -133,21 +133,7 @@ trap 'shutdown; exit 0' INT TERM
 # Readiness includes all namespaces, mounts and egress, never only process liveness.
 READY=0
 for ((i=0; i<2000; i++)); do
-  if python3 - <<'CHECK' 2>/dev/null
-import json, os, stat
-path = os.environ["SATURN_TOOLS__BASH__NAMESPACE_PID_FILE"]
-st = os.lstat(path)
-assert stat.S_ISREG(st.st_mode) and st.st_uid == 0 and stat.S_IMODE(st.st_mode) == 0o600
-with open(path) as f:
-    r = json.load(f)
-assert r["version"] == 1 and r["root"] == os.environ["SATURN_TOOLS__BASH__NAMESPACE_ROOT"]
-pid = r["pid"]
-with open(f"/proc/{pid}/stat") as f:
-    assert int(f.read().rsplit(")", 1)[1].split()[19]) == r["start_time"]
-for kind in ("user", "mnt", "pid", "net"):
-    assert os.readlink(f"/proc/{pid}/ns/{kind}") != os.readlink(f"/proc/self/ns/{kind}")
-CHECK
-  then
+  if /usr/bin/python3 /usr/local/bin/agent-ns.py --check-ready 2>/dev/null; then
     READY=1
     break
   fi

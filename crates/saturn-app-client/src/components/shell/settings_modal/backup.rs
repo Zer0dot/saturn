@@ -1,4 +1,6 @@
 use dioxus::prelude::*;
+
+use super::SettingsSection;
 use wasm_bindgen::JsCast;
 
 use crate::models::{ToastKind, ToastState};
@@ -66,18 +68,11 @@ pub fn BackupSection() -> Element {
     };
 
     rsx! {
-        div {
-            class: "p-4 flex flex-col gap-3",
-            h4 {
-                class: "text-xs font-semibold uppercase tracking-wide text-gray-400",
-                "Canvas Backup"
-            }
-            p {
-                class: "text-xs text-gray-500",
-                "Download your whole canvas as a file, or restore one. The file keeps your \
+        SettingsSection {
+            title: "Canvas Backup",
+            description: "Download your whole canvas as a file, or restore one. The file keeps your \
                  agents, integrations, and saved API keys; GitHub and webhook tokens are \
-                 stripped — reconnect those after importing."
-            }
+                 stripped — reconnect those after importing.",
             div {
                 class: "flex items-center gap-2",
                 a {

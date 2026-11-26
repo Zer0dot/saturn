@@ -3,16 +3,17 @@
 
 use dioxus::prelude::*;
 
-use crate::models::UiState;
+use crate::models::{CameraState, UiState};
 
 #[component]
 pub fn CameraHud() -> Element {
     let ui = use_context::<Signal<UiState>>();
+    let camera = use_context::<Signal<CameraState>>();
     // Hidden unless the user opts in from Settings.
     if !ui.read().show_xyzoom {
         return rsx! {};
     }
-    let cam = ui.read().camera.clone();
+    let cam = camera.read().camera.clone();
 
     // Viewport-center world coords, not top-left; 1000×700 is pre-paint fallback.
     let (canvas_w, canvas_h) = web_sys::window()

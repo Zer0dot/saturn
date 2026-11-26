@@ -63,7 +63,7 @@ chacha20poly1305 = "0.10"
 # transitively; declared here for direct use in `create_inbound_webhook`.
 rand = "0.8"
 
-# Cron parsing for the persistent scheduler (Stream 4b).
+# Cron parsing for the persistent scheduler.
 cron = "0.12"
 
 # IANA timezone database for `get_timezone` tool — DST-aware offset computation.
@@ -96,15 +96,15 @@ mime_guess = "2"
 config = "0.14"
 
 # Skill system: YAML frontmatter deserialization. `serde_yaml` (dtolnay) is
-# officially deprecated (0.9.34+deprecated, repo archived 2024-03-25);
+# officially deprecated (0.9.34+deprecated, repo archived);
 # `serde_norway` is the clean hard-fork continuation with drop-in serde-derive
-# API. Re-evaluate against `saphyr-serde` in ~6 months. Verified 2026-05-27.
+# API. Re-evaluate against `saphyr-serde` in ~6 months.
 serde_norway = "0.9"
 
 # Skill system: archive pack/unpack for `POST /skills/import` and
 # `GET /skills/{name}/export`. flate2 + tar handle .tar.gz; zip handles .zip
-# uploads from browser-side packagers. All actively maintained per crates.io
-# 2026-05-27. Pinning zip to 8.x (9.x is pre-release as of this commit).
+# uploads from browser-side packagers. All actively maintained.
+# Pinning zip to 8.x (9.x is pre-release).
 flate2 = "1"
 tar = "0.4"
 zip = { version = "8", default-features = false, features = ["deflate"] }
@@ -112,7 +112,7 @@ zip = { version = "8", default-features = false, features = ["deflate"] }
 # `api/skills.rs` (base64 inputs in `POST /skills` request body).
 base64 = "0.22"
 
-# Model Context Protocol client — Stream 5. `transport-child-process` for the
+# Model Context Protocol client. `transport-child-process` for the
 # stdio runtime model; `transport-io` covers the in-process duplex transport
 # used by the fake-server tests.
 rmcp = { version = "1.6", features = ["client", "transport-child-process", "transport-io"] }

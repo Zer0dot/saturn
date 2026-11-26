@@ -5,6 +5,8 @@
 //! `Modal`/`Corner` float with no target; `Anchored` pins beside
 //! `target_dom_id` with a rAF-polled hole tracking pan/resize/scroll.
 
+#![cfg_attr(not(feature = "ui-gallery"), allow(dead_code))]
+
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 

@@ -9,7 +9,9 @@ use dioxus::prelude::*;
 use crate::components::agent_panel::{drawer_inset, viewport_width};
 use crate::helpers::camera_anim::animate_camera_to;
 use crate::helpers::color::node_fill;
-use crate::models::{AgentPanelWidth, AgentStatus, Camera, GraphState, NodePositions, UiState};
+use crate::models::{
+    AgentPanelWidth, AgentStatus, Camera, CameraState, GraphState, NodePositions, UiState,
+};
 
 const THUMB_W: f64 = 160.0;
 const THUMB_H: f64 = 120.0;
@@ -19,6 +21,7 @@ const THUMB_MARGIN: f64 = 16.0;
 #[component]
 pub fn Thumbnail() -> Element {
     let ui = use_context::<Signal<UiState>>();
+    let cam_state = use_context::<Signal<CameraState>>();
     let graph = use_context::<Signal<GraphState>>();
     let positions = use_context::<Signal<NodePositions>>();
     let panel_width = use_context::<Signal<AgentPanelWidth>>();
@@ -29,7 +32,7 @@ pub fn Thumbnail() -> Element {
     }
 
     let ui_r = ui.read();
-    let cam = ui_r.camera.clone();
+    let cam = cam_state.read().camera.clone();
     let g = graph.read();
     // Slides left by drawer width while showing; `right` transition matches it.
     let right_px = THUMB_MARGIN + drawer_inset(&ui_r, &g, panel_width.read().0, viewport_width());
@@ -113,13 +116,13 @@ pub fn Thumbnail() -> Element {
     let on_pan_click = move |evt: Event<MouseData>| {
         let coords = evt.element_coordinates();
         let (wx, wy) = thumb_to_world(coords.x, coords.y);
-        let zoom = ui.read().camera.zoom;
+        let zoom = cam_state.peek().camera.zoom;
         let target = Camera {
             x: canvas_w / 2.0 - wx * zoom,
             y: canvas_h / 2.0 - wy * zoom,
             zoom,
         };
-        animate_camera_to(ui, target, 300.0);
+        animate_camera_to(cam_state, target, 300.0);
     };
 
     rsx! {

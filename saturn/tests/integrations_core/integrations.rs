@@ -6,7 +6,11 @@ use tower::ServiceExt;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use crate::common::{body_json, make_test_cookie, test_app_authed, test_app_with_events};
+use crate::common::{
+    body_json, create_test_agent, make_test_cookie, test_app_authed, test_app_with_events,
+    test_pool,
+};
+use saturn::db;
 
 /// Seed an http integration carrying a `credential_lookup_name` for tests.
 async fn seed_http_with_lookup_name(
@@ -929,4 +933,36 @@ async fn watcher_delete_cancels(route: &str) {
         "REST DELETE must cancel the in-flight poll; pid {} survived",
         pid
     );
+}
+
+#[tokio::test]
+async fn create_attached_integration_attaches_and_seeds_runtime_columns() {
+    let pool = test_pool().await;
+    let agent = create_test_agent(&pool, "owner", None).await;
+    let new = db::NewAttachedIntegration {
+        next_fire_at: Some(42),
+        webhook_token: Some("tok-attached"),
+        ..db::NewAttachedIntegration::by_agent("webhook", "hook", "{}", &agent.id)
+    };
+    let row = db::create_attached_integration(&pool, &new).await.unwrap();
+
+    let attached = db::get_integrations_for_agent(&pool, &agent.id)
+        .await
+        .unwrap();
+    assert_eq!(attached.len(), 1);
+    assert_eq!(attached[0].id, row.id);
+    assert_eq!(attached[0].next_fire_at, Some(42));
+    let by_token = db::get_webhook_integration_by_token(&pool, "tok-attached")
+        .await
+        .unwrap();
+    assert_eq!(by_token.map(|i| i.id), Some(row.id));
+}
+
+#[tokio::test]
+async fn create_attached_integration_leaves_no_row_when_attach_fails() {
+    let pool = test_pool().await;
+    let new = db::NewAttachedIntegration::by_agent("http", "orphan", "{}", "no-such-agent");
+
+    assert!(db::create_attached_integration(&pool, &new).await.is_err());
+    assert!(db::list_integrations(&pool).await.unwrap().is_empty());
 }

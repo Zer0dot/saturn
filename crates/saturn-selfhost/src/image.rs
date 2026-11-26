@@ -19,19 +19,23 @@ use oci_client::{manifest, Client, Reference};
 /// OCI label carrying the release version, baked in by the image build.
 const VERSION_LABEL: &str = "org.opencontainers.image.version";
 
+/// Per-path digest of a rootfs tree: what the seal records and boot re-checks.
+type Fingerprint = std::collections::BTreeMap<String, String>;
+
 /// Pull `image_ref` and unpack its layers into `dest` as a rootfs, replacing any
 /// existing tree (a re-pull / `update` gets a clean slate, never a stale blend).
 /// Records the pulled image's version in `version_file` and returns it.
 pub fn pull_and_unpack(image_ref: &str, dest: &Path, version_file: &Path) -> Result<String> {
+    pull_sealed(image_ref, dest, version_file).map(|(version, _)| version)
+}
+
+/// [`pull_and_unpack`], also returning the fingerprint the new seal records.
+fn pull_sealed(image_ref: &str, dest: &Path, version_file: &Path) -> Result<(String, Fingerprint)> {
     // Even a single-platform image from buildx provenance is pushed as an image
     // *index*; resolve the guest platform's manifest instead of guessing.
     //
-    // max_concurrent_download = 1 is load-bearing, not a perf knob: oci-client
-    // collects layers with `buffer_unordered`, so any concurrency yields layers
-    // in *download-completion* order, not manifest order. (We now drive blob
-    // fetches ourselves in manifest order below, so the serial guarantee no
-    // longer rides on this knob — but keep it: it preserves the invariant for any
-    // oci-client-internal pull path too.)
+    // Serial downloads: oci-client's own pulls would otherwise complete layers
+    // out of manifest order.
     let config = ClientConfig {
         platform_resolver: Some(Box::new(guest_platform_resolver)),
         max_concurrent_download: 1,
@@ -46,7 +50,7 @@ fn pull_and_unpack_with_client(
     dest: &Path,
     version_file: &Path,
     client: &Client,
-) -> Result<String> {
+) -> Result<(String, Fingerprint)> {
     let reference: Reference = image_ref
         .parse()
         .with_context(|| format!("invalid image reference {image_ref:?}"))?;
@@ -71,22 +75,22 @@ fn pull_and_unpack_with_client(
     fs::create_dir_all(dest).with_context(|| format!("creating {}", dest.display()))?;
 
     let result = rt.block_on(fetch_and_apply(client, &reference, &auth, dest));
-    let version = finish_unpack(dest, result).with_context(|| format!("pulling {image_ref}"))?;
-    fs::write(version_file, &version)
+    let sealed = finish_unpack(dest, result).with_context(|| format!("pulling {image_ref}"))?;
+    fs::write(version_file, &sealed.0)
         .with_context(|| format!("recording image version at {}", version_file.display()))?;
-    Ok(version)
+    Ok(sealed)
 }
 
 /// Reuse a verified cache, otherwise refresh it once before boot.
 pub fn prepare_rootfs(image_ref: &str, dest: &Path, version_file: &Path) -> Result<()> {
-    prepare_rootfs_with(image_ref, dest, version_file, pull_and_unpack)
+    prepare_rootfs_with(image_ref, dest, version_file, pull_sealed)
 }
 
 fn prepare_rootfs_with(
     image_ref: &str,
     dest: &Path,
     version_file: &Path,
-    pull: impl FnOnce(&str, &Path, &Path) -> Result<String>,
+    pull: impl FnOnce(&str, &Path, &Path) -> Result<(String, Fingerprint)>,
 ) -> Result<()> {
     if let Err(error) = verify_rootfs(dest) {
         if dest.exists() {
@@ -95,19 +99,19 @@ fn prepare_rootfs_with(
             println!("pulling {image_ref} (first run)…");
         }
         // Never seal cached bytes: only a complete, digest-verified pull may seal.
-        let version = pull(image_ref, dest, version_file)
+        let (version, fingerprint) = pull(image_ref, dest, version_file)
             .with_context(|| format!("refreshing image {image_ref} before boot"))?;
-        verify_rootfs(dest).context("verifying refreshed image before boot")?;
+        // The pull hashed this exact tree; check its seal without re-hashing.
+        verify_seal(dest, &fingerprint).context("verifying refreshed image before boot")?;
         println!("image unpacked → {} (image {version})", dest.display());
     }
     Ok(())
 }
 
-fn finish_unpack(root: &Path, result: Result<String>) -> Result<String> {
+fn finish_unpack(root: &Path, result: Result<String>) -> Result<(String, Fingerprint)> {
     let result = result.and_then(|version| {
         stage_data_mountpoint(root)?;
-        seal_rootfs(root)?;
-        Ok(version)
+        Ok((version, seal_rootfs(root)?))
     });
     clear_on_failure(root, result)
 }
@@ -134,15 +138,11 @@ fn verify_data_mountpoint(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn source_fingerprint(root: &Path) -> Result<std::collections::BTreeMap<String, String>> {
+fn source_fingerprint(root: &Path) -> Result<Fingerprint> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
     use std::os::unix::fs::MetadataExt;
-    fn walk(
-        root: &Path,
-        path: &Path,
-        out: &mut std::collections::BTreeMap<String, String>,
-    ) -> Result<()> {
+    fn walk(root: &Path, path: &Path, out: &mut Fingerprint) -> Result<()> {
         let meta = fs::symlink_metadata(path)?;
         let name = path
             .strip_prefix(root)?
@@ -174,32 +174,42 @@ fn source_fingerprint(root: &Path) -> Result<std::collections::BTreeMap<String, 
         }
         Ok(())
     }
-    let mut out = std::collections::BTreeMap::new();
+    let mut out = Fingerprint::new();
     walk(root, root, &mut out)?;
     Ok(out)
 }
 
-fn seal_rootfs(root: &Path) -> Result<()> {
-    let body = serde_json::to_vec(&source_fingerprint(root)?)?;
-    crate::secrets::write_private(&root.with_file_name("rootfs-seal.json"), &body)
+fn seal_rootfs(root: &Path) -> Result<Fingerprint> {
+    let fingerprint = source_fingerprint(root)?;
+    let body = serde_json::to_vec(&fingerprint)?;
+    crate::fsutil::write_private_atomic(&root.with_file_name("rootfs-seal.json"), &body)?;
+    Ok(fingerprint)
+}
+
+fn read_seal(root: &Path) -> Result<Fingerprint> {
+    let body = fs::read(root.with_file_name("rootfs-seal.json"))
+        .context("image source is unsealed; run `saturn update` before boot")?;
+    Ok(serde_json::from_slice(&body)?)
 }
 
 pub fn verify_rootfs(root: &Path) -> Result<()> {
-    let seal = root.with_file_name("rootfs-seal.json");
-    let body =
-        fs::read(&seal).context("image source is unsealed; run `saturn update` before boot")?;
-    let expected: std::collections::BTreeMap<String, String> = serde_json::from_slice(&body)?;
-    if source_fingerprint(root)? != expected {
-        anyhow::bail!("image source changed; run `saturn update` before boot");
+    let sealed = read_seal(root)?;
+    check_sealed(root, &sealed, &source_fingerprint(root)?)
+}
+
+/// Check the on-disk seal records exactly `fingerprint`, without re-hashing.
+fn verify_seal(root: &Path, fingerprint: &Fingerprint) -> Result<()> {
+    check_sealed(root, &read_seal(root)?, fingerprint)
+}
+
+fn check_sealed(root: &Path, sealed: &Fingerprint, actual: &Fingerprint) -> Result<()> {
+    if sealed != actual {
+        bail!("image source changed; run `saturn update` before boot");
     }
     verify_data_mountpoint(root)
 }
 
-/// Pass `result` through, but on `Err` clear the partial rootfs first. Streaming
-/// applies layers in place, so a mid-pull failure leaves a partial tree;
-/// `is_rootfs_present` treats any non-empty dir as a finished pull, so that
-/// partial would be booted (and never re-pulled) on the next `up`. An
-/// absent/empty dir forces a clean re-pull next run.
+/// Pass `result` through, but on `Err` remove the partial, unsealed rootfs.
 fn clear_on_failure<T>(dest: &Path, result: Result<T>) -> Result<T> {
     if result.is_err() {
         let _ = fs::remove_dir_all(dest);
@@ -346,23 +356,23 @@ fn resolve_auth(reference: &Reference) -> RegistryAuth {
     }
 }
 
-/// Decompress one layer per its media type, then apply its tar to `dest`.
+/// Apply one layer's tar to `dest`, decompressing per its media type.
 fn apply_layer(layer: &ImageLayer, dest: &Path) -> Result<()> {
     let mt = layer.media_type.as_str();
-    let tar_bytes = if is_gzip(mt) {
-        let mut out = Vec::new();
-        flate2::read::GzDecoder::new(layer.data.as_ref())
-            .read_to_end(&mut out)
-            .context("gunzip layer")?;
-        out
+    let data = layer.data.as_ref();
+    if is_gzip(mt) {
+        let mut gz = flate2::read::GzDecoder::new(data);
+        apply_tar(&mut gz, dest)?;
+        // Read to EOF so the gzip trailer CRC is still checked past the tar end.
+        std::io::copy(&mut gz, &mut std::io::sink()).context("gunzip layer")?;
+        Ok(())
     } else if is_tar(mt) {
-        layer.data.to_vec()
+        apply_tar(data, dest)
     } else {
         // zstd-compressed layers aren't produced by our gzip-default buildx; fail
         // loud rather than write a corrupt rootfs from undecompressed bytes.
         bail!("unsupported layer media type {mt:?} (expected gzip or tar)");
-    };
-    apply_tar(&tar_bytes, dest)
+    }
 }
 
 fn is_gzip(mt: &str) -> bool {
@@ -377,8 +387,8 @@ fn is_tar(mt: &str) -> bool {
 /// Apply one layer's tar onto `dest`, honoring OCI overlay whiteouts:
 /// `.wh.<name>` deletes `<name>`, `.wh..wh..opq` empties the directory. Regular
 /// entries are unpacked via `unpack_in`, which refuses paths escaping `dest`.
-fn apply_tar(tar_bytes: &[u8], dest: &Path) -> Result<()> {
-    let mut archive = tar::Archive::new(tar_bytes);
+fn apply_tar(tar: impl Read, dest: &Path) -> Result<()> {
+    let mut archive = tar::Archive::new(tar);
     archive.set_preserve_permissions(true);
     for entry in archive.entries().context("reading layer tar")? {
         let mut entry = entry.context("reading tar entry")?;
@@ -534,13 +544,13 @@ mod tests {
             let parent = scratch();
             let root = parent.join("rootfs");
             fs::create_dir(&root).unwrap();
-            apply_tar(&tar_with(&[("etc/hello", b"trusted")]), &root).unwrap();
+            apply_tar(tar_with(&[("etc/hello", b"trusted")]).as_slice(), &root).unwrap();
             if existing {
                 fs::create_dir(root.join("data")).unwrap();
                 fs::write(root.join("data/keep"), b"unchanged").unwrap();
             }
             assert_eq!(
-                finish_unpack(&root, Ok("candidate".into())).unwrap(),
+                finish_unpack(&root, Ok("candidate".into())).unwrap().0,
                 "candidate"
             );
             assert!(fs::symlink_metadata(root.join("data")).unwrap().is_dir());

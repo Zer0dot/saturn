@@ -117,10 +117,9 @@ fn is_shell_word_value(v: &str) -> bool {
 /// dir is a virtio-fs share root, so it holds only this one file.
 pub fn stage(dir: &Path, env: &[(String, String)]) -> Result<std::path::PathBuf> {
     let body = render_env_file(env)?;
-    fs::create_dir_all(dir)?;
-    set_mode(dir, 0o700)?;
+    crate::fsutil::ensure_private_dir(dir)?;
     let path = dir.join(ENV_FILE_NAME);
-    write_private(&path, body.as_bytes())?;
+    crate::fsutil::write_private_atomic(&path, body.as_bytes())?;
     Ok(path)
 }
 
@@ -129,8 +128,7 @@ pub fn stage(dir: &Path, env: &[(String, String)]) -> Result<std::path::PathBuf>
 /// during init; there is nothing sensitive to hide from the agent, and the whole
 /// share is unmounted before the agent can run anyway.
 pub fn stage_netcfg(dir: &Path, script: &str) -> Result<std::path::PathBuf> {
-    fs::create_dir_all(dir)?;
-    set_mode(dir, 0o700)?;
+    crate::fsutil::ensure_private_dir(dir)?;
     let path = dir.join(crate::netcfg::SCRIPT_NAME);
     fs::write(&path, script)?;
     Ok(path)
@@ -138,47 +136,25 @@ pub fn stage_netcfg(dir: &Path, script: &str) -> Result<std::path::PathBuf> {
 
 #[cfg(target_os = "linux")]
 pub fn stage_custody(dir: &Path, record: &str) -> Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
     let parent = dir
         .parent()
         .ok_or_else(|| anyhow::anyhow!("missing boot directory parent"))?;
     fs::create_dir_all(parent)?;
-    match fs::DirBuilder::new().mode(0o700).create(dir) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            check_custody_dir(dir)?;
-        }
-        Err(error) => return Err(error.into()),
-    }
-    write_private(&dir.join("canvas-custody"), record.as_bytes())
-}
-
-#[cfg(target_os = "linux")]
-fn check_custody_dir(dir: &Path) -> Result<bool> {
-    use std::os::unix::fs::MetadataExt;
-
-    match fs::symlink_metadata(dir) {
-        Ok(meta)
-            if meta.is_dir()
-                && meta.uid() == unsafe { libc::geteuid() }
-                && meta.mode() & 0o777 == 0o700 =>
-        {
-            Ok(true)
-        }
-        Ok(_) => bail!("unsafe boot custody staging directory"),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
-    }
+    crate::fsutil::ensure_owner_dir(dir)?;
+    crate::fsutil::write_private_atomic(&dir.join("canvas-custody"), record.as_bytes())
 }
 
 #[cfg(target_os = "linux")]
 pub fn cleanup_custody(dir: &Path) -> Result<()> {
-    if check_custody_dir(dir)? {
+    if crate::fsutil::check_owner_dir(dir)? {
         for name in [ENV_FILE_NAME, crate::netcfg::SCRIPT_NAME, "canvas-custody"] {
-            match fs::remove_file(dir.join(name)) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
+            let path = dir.join(name);
+            for path in [crate::fsutil::temp_path(&path), path] {
+                match fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
             }
         }
         fs::remove_dir(dir)?;
@@ -195,46 +171,6 @@ pub fn cleanup(dir: &Path) {
     if dir.join("canvas-custody").exists() {
         let _ = cleanup_custody(dir);
     }
-}
-
-#[cfg(unix)]
-fn set_mode(path: &Path, mode: u32) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn set_mode(_path: &Path, _mode: u32) -> Result<()> {
-    Ok(())
-}
-
-/// Write `bytes` to `path` `0600` with no umask-readable window: truncate-create
-/// at mode `0600`, or set the mode explicitly on a reused file.
-#[cfg(unix)]
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::fs::OpenOptions;
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .mode(0o600)
-        .open(path)?;
-    // create() honors mode only on first creation; force it on a reused file.
-    set_mode(path, 0o600)?;
-    f.write_all(bytes)?;
-    f.sync_all().ok();
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    fs::write(path, bytes)?;
-    Ok(())
 }
 
 #[cfg(test)]

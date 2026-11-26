@@ -477,14 +477,46 @@ pub(crate) enum UserAnswer {
     Decline,
 }
 
+/// Shared tail of a callback reply: optimistic priority bubble, then `request`;
+/// success clears the pending ask, failure marks the bubble and frees the claim.
+#[allow(clippy::too_many_arguments)]
+fn send_callback_reply(
+    mut ask_user: Signal<AskUserState>,
+    mut pending_sends: Signal<PendingSendsState>,
+    mut toasts: Signal<ToastState>,
+    mut sending: Signal<bool>,
+    agent_id: String,
+    callback_id: String,
+    bubble: String,
+    request: impl std::future::Future<Output = Result<(), String>> + 'static,
+) {
+    // Priority send: never queued, so executing-at-send is irrelevant.
+    let send_id = pending_sends.write().push(agent_id, bubble, true, false);
+    wasm_bindgen_futures::spawn_local(async move {
+        match request.await {
+            Ok(()) => ask_user.write().remove_pending(&callback_id),
+            Err(e) => {
+                pending_sends.write().mark_failed(send_id);
+                ask_user.write().release_submit(&callback_id);
+                crate::helpers::errors::report_api_error(&mut toasts, "Send reply", e);
+                // `sending` belongs to the parent card: closing it mid-send
+                // drops the storage while this task still resolves.
+                if let Ok(mut s) = sending.try_write() {
+                    *s = false;
+                }
+            }
+        }
+    });
+}
+
 /// Fulfill an `ask_user` callback: sends `answer` as a priority message
 /// tagged with `callback_id`, with an optimistic bubble (masked for
 /// credentials) that rolls back on error. No-ops on empty answer or mid-send.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn submit_user_answer(
     mut ask_user: Signal<AskUserState>,
-    mut pending_sends: Signal<PendingSendsState>,
-    mut toasts: Signal<ToastState>,
+    pending_sends: Signal<PendingSendsState>,
+    toasts: Signal<ToastState>,
     mut sending: Signal<bool>,
     agent_id: String,
     callback_id: String,
@@ -513,33 +545,23 @@ pub(crate) fn submit_user_answer(
     } else {
         answer.clone()
     };
-    // Priority send: never queued, so executing-at-send is irrelevant.
-    let send_id = pending_sends
-        .write()
-        .push(agent_id.clone(), bubble, true, false);
-    wasm_bindgen_futures::spawn_local(async move {
-        let result = if is_credential && decline {
-            crate::net::api::decline_credential(&agent_id, &callback_id).await
-        } else {
-            crate::net::api::send_priority_message(&agent_id, &answer, &[], Some(&callback_id))
-                .await
-        };
-        match result {
-            Ok(()) => ask_user.write().remove_pending(&callback_id),
-            Err(e) => {
-                // Flip the bubble to an inline error rather than a transient toast alone.
-                pending_sends.write().mark_failed(send_id);
-                // Free the dedup claim so the user can retry.
-                ask_user.write().release_submit(&callback_id);
-                crate::helpers::errors::report_api_error(&mut toasts, "Send reply", e);
-                // `sending` belongs to the parent card: closing it mid-send
-                // drops the storage while this task still resolves.
-                if let Ok(mut s) = sending.try_write() {
-                    *s = false;
-                }
+    send_callback_reply(
+        ask_user,
+        pending_sends,
+        toasts,
+        sending,
+        agent_id.clone(),
+        callback_id.clone(),
+        bubble,
+        async move {
+            if is_credential && decline {
+                crate::net::api::decline_credential(&agent_id, &callback_id).await
+            } else {
+                crate::net::api::send_priority_message(&agent_id, &answer, &[], Some(&callback_id))
+                    .await
             }
-        }
-    });
+        },
+    );
 }
 
 /// The interactive answer controls for one pending question: canned options
@@ -747,8 +769,8 @@ pub(crate) fn QuestionAnswerControls(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn submit_batched_answer(
     mut ask_user: Signal<AskUserState>,
-    mut pending_sends: Signal<PendingSendsState>,
-    mut toasts: Signal<ToastState>,
+    pending_sends: Signal<PendingSendsState>,
+    toasts: Signal<ToastState>,
     mut sending: Signal<bool>,
     agent_id: String,
     callback_id: String,
@@ -768,29 +790,19 @@ pub(crate) fn submit_batched_answer(
     // Summary bubble, not raw JSON; the finalized row is a framed Q/A block,
     // so the drain's unmatched-row fallback releases it, not text equality.
     let bubble = format!("Answered {} questions", subs.len());
-    // Priority send: never queued, so executing-at-send is irrelevant.
-    let send_id = pending_sends
-        .write()
-        .push(agent_id.clone(), bubble, true, false);
-    wasm_bindgen_futures::spawn_local(async move {
-        match crate::net::api::send_priority_message(&agent_id, &payload, &[], Some(&callback_id))
-            .await
-        {
-            Ok(()) => ask_user.write().remove_pending(&callback_id),
-            Err(e) => {
-                // Flip the bubble to an inline error rather than a transient toast alone.
-                pending_sends.write().mark_failed(send_id);
-                // Free the dedup claim so the user can retry.
-                ask_user.write().release_submit(&callback_id);
-                crate::helpers::errors::report_api_error(&mut toasts, "Send reply", e);
-                // `sending` belongs to the parent card: closing it mid-send
-                // drops the storage while this task still resolves.
-                if let Ok(mut s) = sending.try_write() {
-                    *s = false;
-                }
-            }
-        }
-    });
+    send_callback_reply(
+        ask_user,
+        pending_sends,
+        toasts,
+        sending,
+        agent_id.clone(),
+        callback_id.clone(),
+        bubble,
+        async move {
+            crate::net::api::send_priority_message(&agent_id, &payload, &[], Some(&callback_id))
+                .await
+        },
+    );
 }
 
 /// One selectable answer slot in the batch stepper: a real option or the

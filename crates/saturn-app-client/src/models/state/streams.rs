@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::models::{history_now_ms, HistoryCache, HistoryEntry, HistoryEpoch, InboxMessage};
 
@@ -174,11 +174,12 @@ pub fn merge_history_entries(
         .iter()
         .any(|entry| entry.seq.is_none())
         .then(|| current.clone());
+    let mut known: HashSet<i64> = current.iter().filter_map(|e| e.seq).collect();
     let mut inserted = Vec::new();
     for entry in incoming {
         match entry.seq {
             Some(seq) => {
-                if current.iter().any(|e| e.seq == Some(seq)) {
+                if !known.insert(seq) {
                     continue;
                 }
                 // Move left only across strictly-greater seqs; a `<=` or `None` barrier stops it.
@@ -205,6 +206,26 @@ pub fn merge_history_entries(
         }
     }
     inserted
+}
+
+/// Buffered rows followed by cached rows the view doesn't already hold.
+/// `None`-seq cached rows pass through for the merge's struct-equality dedup.
+pub fn drain_candidates(
+    mut pending: Vec<HistoryEntry>,
+    cached: &[HistoryEntry],
+    current: &[HistoryEntry],
+) -> Vec<HistoryEntry> {
+    let mut known: HashSet<i64> = current
+        .iter()
+        .chain(pending.iter())
+        .filter_map(|e| e.seq)
+        .collect();
+    for entry in cached {
+        if entry.seq.is_none_or(|seq| known.insert(seq)) {
+            pending.push(entry.clone());
+        }
+    }
+    pending
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -447,6 +468,20 @@ mod merge_history_tests {
         );
         assert_eq!(inserted.len(), 1);
         assert_eq!(inserted[0].seq, Some(2));
+    }
+
+    #[test]
+    fn drain_candidates_skips_cached_rows_already_held_or_buffered() {
+        let current = vec![entry(Some(1), "a", 100.0), entry(Some(2), "b", 100.0)];
+        let pending = vec![entry(Some(4), "d", 100.0)];
+        let cached = vec![
+            entry(Some(1), "a", 100.0),
+            entry(Some(3), "c", 100.0),
+            entry(Some(4), "d", 100.0),
+            entry(None, "legacy", 100.0),
+        ];
+        let out = super::drain_candidates(pending, &cached, &current);
+        assert_eq!(contents(&out), vec!["d", "c", "legacy"]);
     }
 
     #[test]

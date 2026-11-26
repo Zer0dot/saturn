@@ -10,8 +10,8 @@ use dioxus::prelude::*;
 use crate::helpers::camera_anim::animate_camera_to;
 use crate::helpers::color::node_fill;
 use crate::models::{
-    AgentNode, AgentStatus, Camera, GraphState, NodePositions, RestoreDraft, ToastKind, ToastState,
-    UiState,
+    AgentNode, AgentStatus, Camera, CameraState, GraphState, NodePositions, RestoreDraft,
+    ToastKind, ToastState, UiState,
 };
 use crate::net::api::{fetch_terminated_agents, TerminatedAgent};
 
@@ -199,6 +199,7 @@ pub fn NodesPanel() -> Element {
 #[component]
 fn NodeRow(agent: AgentNode, selected: bool) -> Element {
     let mut ui = use_context::<Signal<UiState>>();
+    let cam = use_context::<Signal<CameraState>>();
     let positions = use_context::<Signal<NodePositions>>();
 
     let dot = node_fill(&agent.status);
@@ -259,7 +260,7 @@ fn NodeRow(agent: AgentNode, selected: bool) -> Element {
                 // Re-clicking the same row while the panel is open pans the
                 // camera; otherwise (different row, or panel closed) select + open.
                 if same && panel_open {
-                    pan_to_agent(&mut ui, &positions, &id);
+                    pan_to_agent(cam, &positions, &id);
                 } else {
                     let mut ui_w = ui.write();
                     ui_w.selected_node = Some(id.clone());
@@ -353,7 +354,7 @@ fn TerminatedRow(agent: TerminatedAgent) -> Element {
     }
 }
 
-fn pan_to_agent(ui: &mut Signal<UiState>, positions: &Signal<NodePositions>, id: &str) {
+fn pan_to_agent(cam: Signal<CameraState>, positions: &Signal<NodePositions>, id: &str) {
     let Some((nx, ny)) = positions.read().xy(id) else {
         return;
     };
@@ -365,13 +366,13 @@ fn pan_to_agent(ui: &mut Signal<UiState>, positions: &Signal<NodePositions>, id:
             (rect.width(), rect.height())
         })
         .unwrap_or((1000.0, 700.0));
-    let zoom = ui.read().camera.zoom;
+    let zoom = cam.peek().camera.zoom;
     let target = Camera {
         x: canvas_w / 2.0 - nx * zoom,
         y: canvas_h / 2.0 - ny * zoom,
         zoom,
     };
-    animate_camera_to(*ui, target, 350.0);
+    animate_camera_to(cam, target, 350.0);
 }
 
 #[cfg(test)]

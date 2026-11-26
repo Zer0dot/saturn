@@ -9,6 +9,7 @@ mod browser;
 mod commands;
 mod config;
 mod disk;
+mod fsutil;
 mod health;
 mod image;
 #[cfg(target_os = "linux")]
@@ -174,10 +175,8 @@ fn main() -> Result<()> {
 
     // No subcommand → `up`.
     match cli.command.unwrap_or(Command::Up) {
-        // `up` boots the guest and `nuke` deletes guest-written (subuid-owned)
-        // files; both need the rootless user-namespace mapping. reenter() either
-        // returns here (already inside it) or re-execs us into it. Done before any
-        // async runtime exists so the fork it performs is single-threaded.
+        // `up` and `nuke` run inside the rootless user namespace; reenter() must
+        // precede any async runtime so its unshare stays single-threaded.
         Command::Up => {
             // Probe hypervisor availability first (KVM + userns on Linux, HVF +
             // entitlement on macOS): a fresh machine gets every problem with its
@@ -186,23 +185,15 @@ fn main() -> Result<()> {
             commands::check_source_trust(&cfg)?;
             // Gate on port/running state BEFORE forking the opener — a busy port
             // or an already-up VM must not strand a detached 180s health-poller.
-            match commands::precheck_up(&cfg)? {
-                commands::Precheck::AlreadyRunning => {
-                    let secrets = secrets::Secrets::ensure(&cfg.secrets_file)?;
-                    let operator_url =
-                        format!("{}#operator={}", cfg.app_url(), secrets.operator_token);
-                    browser::open_when_healthy(&operator_url, cfg.bind, cfg.port, cli.no_open);
-                    Ok(())
-                }
+            let precheck = commands::precheck_up(&cfg)?;
+            // Fork the browser opener BEFORE entering the user namespace: inside
+            // it we are uid 0, and browsers refuse to run as root.
+            let secrets = secrets::Secrets::ensure(&cfg.secrets_file)?;
+            let operator_url = format!("{}#operator={}", cfg.app_url(), secrets.operator_token);
+            browser::open_when_healthy(&operator_url, cfg.bind, cfg.port, cli.no_open);
+            match precheck {
+                commands::Precheck::AlreadyRunning => Ok(()),
                 commands::Precheck::Proceed => {
-                    // Fork the browser opener BEFORE entering the user namespace: it
-                    // must launch as the real user, because inside the namespace we
-                    // are uid 0 and browsers refuse to run as root. The child waits
-                    // for health, the parent boots the VM.
-                    let secrets = secrets::Secrets::ensure(&cfg.secrets_file)?;
-                    let operator_url =
-                        format!("{}#operator={}", cfg.app_url(), secrets.operator_token);
-                    browser::open_when_healthy(&operator_url, cfg.bind, cfg.port, cli.no_open);
                     userns::reenter()?;
                     commands::up(&cfg)
                 }

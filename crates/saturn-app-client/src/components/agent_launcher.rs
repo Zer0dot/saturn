@@ -5,7 +5,7 @@ use dioxus::prelude::*;
 use wasm_bindgen::JsCast;
 
 use crate::components::shell::ModalBackdrop;
-use crate::models::{GraphState, NodePositions, UiState};
+use crate::models::{Camera, CameraState, GraphState, NodePositions, UiState};
 
 const LAUNCHER_INPUT_ID: &str = "agent-launcher-input";
 
@@ -26,6 +26,7 @@ pub fn AgentLauncher() -> Element {
 #[component]
 fn LauncherInner() -> Element {
     let mut ui = use_context::<Signal<UiState>>();
+    let mut cam = use_context::<Signal<CameraState>>();
     let graph = use_context::<Signal<GraphState>>();
     let positions = use_context::<Signal<NodePositions>>();
 
@@ -80,12 +81,17 @@ fn LauncherInner() -> Element {
                     (rect.width(), rect.height())
                 })
                 .unwrap_or((1000.0, 700.0));
+            {
+                let mut cam_w = cam.write();
+                let zoom = cam_w.camera.zoom;
+                let target = Camera {
+                    x: canvas_w / 2.0 - nx * zoom,
+                    y: canvas_h / 2.0 - ny * zoom,
+                    zoom,
+                };
+                cam_w.jump_to(target);
+            }
             let mut ui_w = ui.write();
-            let zoom = ui_w.camera.zoom;
-            ui_w.camera.x = canvas_w / 2.0 - nx * zoom;
-            ui_w.camera.y = canvas_h / 2.0 - ny * zoom;
-            ui_w.parallax_pan = (ui_w.camera.x, ui_w.camera.y);
-            ui_w.camera_anim_id = None;
             ui_w.selected_node = Some(id);
             ui_w.agent_panel_open = true;
             ui_w.agent_launcher_open = false;

@@ -61,7 +61,7 @@ pub async fn set_tier_models(
     .await
 }
 
-/// Atomic tier-ladder apply (#463): any of `cheap|normal|powerful`,
+/// Atomic tier-ladder apply: any of `cheap|normal|powerful`,
 /// `efforts {tier: level|null}` and `default_tier` in one request; the server
 /// validates all fields before persisting any. Errors carry the response body
 /// (e.g. `unsupported_effort`).

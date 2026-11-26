@@ -151,9 +151,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     } else {
         session.promote();
         foreground.1 = false;
-        return ToolResult::Success(
-            serde_json::from_str(&session.snapshot()).expect("session JSON"),
-        );
+        return ToolResult::Success(session.snapshot());
     };
 
     let tool_result = match result {

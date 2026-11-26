@@ -253,29 +253,46 @@ pub fn write_new_skill_atomically(
     sidecar_yaml: &str,
     files: &[(&str, &str)],
 ) -> Result<(), StorageError> {
-    write_new_skill_with(
-        root,
-        name,
-        skill_md,
-        sidecar_yaml,
-        files,
-        |path, contents| fs::write(path, contents),
-    )
+    for (path, _) in files {
+        validate_supporting_path(path)?;
+    }
+    let mut all = vec![
+        (Path::new("SKILL.md"), skill_md.as_bytes()),
+        (Path::new("_saturn.yaml"), sidecar_yaml.as_bytes()),
+    ];
+    all.extend(files.iter().map(|(p, c)| (Path::new(*p), c.as_bytes())));
+    write_new_skill_with(root, name, &all, |path, contents| fs::write(path, contents))
 }
 
+/// [`write_new_skill_atomically`] for complete contents whose root
+/// `SKILL.md`/`_saturn.yaml` entries are already in `files`.
+pub fn write_new_skill_files_atomically(
+    root: &Path,
+    name: &str,
+    files: &[(PathBuf, Vec<u8>)],
+) -> Result<(), StorageError> {
+    let all: Vec<_> = files
+        .iter()
+        .map(|(p, c)| (p.as_path(), c.as_slice()))
+        .collect();
+    write_new_skill_with(root, name, &all, |path, contents| fs::write(path, contents))
+}
+
+/// Every path except the exact root structural files must be a valid
+/// supporting path; nothing touches disk until all of them pass.
 fn write_new_skill_with<F>(
     root: &Path,
     name: &str,
-    skill_md: &str,
-    sidecar_yaml: &str,
-    files: &[(&str, &str)],
+    files: &[(&Path, &[u8])],
     mut write: F,
 ) -> Result<(), StorageError>
 where
     F: FnMut(&Path, &[u8]) -> std::io::Result<()>,
 {
     for (path, _) in files {
-        validate_supporting_path(path)?;
+        if *path != Path::new("SKILL.md") && *path != Path::new("_saturn.yaml") {
+            validate_supporting_path(&path.to_string_lossy())?;
+        }
     }
     let target = skill_dir(root, name);
     if target.exists() {
@@ -285,30 +302,28 @@ where
     }
     let stage = create_stage_path(root, name);
     fs::create_dir(&stage)?;
-    let result = (|| {
-        write(&stage.join("SKILL.md"), skill_md.as_bytes())?;
-        write(&stage.join("_saturn.yaml"), sidecar_yaml.as_bytes())?;
+    let result = (|| -> Result<(), StorageError> {
         for (path, contents) in files {
             let target = stage.join(path);
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
             }
-            write(&target, contents.as_bytes())?;
+            write(&target, contents)?;
         }
-        publish_new_skill(&stage, &target)
+        publish_new_skill(&stage, &target).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                StorageError::AlreadyExists {
+                    name: name.to_string(),
+                }
+            } else {
+                StorageError::Io(error)
+            }
+        })
     })();
     if result.is_err() {
         let _ = fs::remove_dir_all(&stage);
     }
-    result.map_err(|error| {
-        if error.kind() == std::io::ErrorKind::AlreadyExists {
-            StorageError::AlreadyExists {
-                name: name.to_string(),
-            }
-        } else {
-            StorageError::Io(error)
-        }
-    })
+    result
 }
 
 #[cfg(target_os = "linux")]
@@ -847,59 +862,6 @@ pub fn prepare_tar_gz(
     Ok(ImportedSkill { name, files })
 }
 
-/// Stage complete imported contents and publish without replacing an existing
-/// skill directory. Paths must be safe relative paths under `name`.
-pub fn write_new_skill_files_atomically(
-    root: &Path,
-    name: &str,
-    files: &[(PathBuf, Vec<u8>)],
-) -> Result<(), StorageError> {
-    let target = skill_dir(root, name);
-    if target.exists() {
-        return Err(StorageError::AlreadyExists {
-            name: name.to_string(),
-        });
-    }
-    let stage = create_stage_path(root, name);
-    fs::create_dir(&stage)?;
-    let result = (|| -> Result<(), StorageError> {
-        for (relative, contents) in files {
-            if relative.is_absolute()
-                || relative.components().any(|component| {
-                    matches!(
-                        component,
-                        std::path::Component::ParentDir | std::path::Component::RootDir
-                    )
-                })
-            {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "unsafe staged skill path",
-                )
-                .into());
-            }
-            let path = stage.join(relative);
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(path, contents)?;
-        }
-        publish_new_skill(&stage, &target).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::AlreadyExists {
-                StorageError::AlreadyExists {
-                    name: name.to_string(),
-                }
-            } else {
-                StorageError::Io(error)
-            }
-        })
-    })();
-    if result.is_err() {
-        let _ = fs::remove_dir_all(&stage);
-    }
-    result
-}
-
 /// Unpacks a `.tar.gz` into the skills root. Prefer [`prepare_tar_gz`] plus
 /// [`write_new_skill_files_atomically`] when other mutations can interleave.
 pub fn unpack_tar_gz(
@@ -1031,9 +993,11 @@ mod tests {
         let error = write_new_skill_with(
             tmp.path(),
             "foo",
-            "skill",
-            "sidecar",
-            &[("reference.md", "reference")],
+            &[
+                (Path::new("SKILL.md"), b"skill".as_slice()),
+                (Path::new("_saturn.yaml"), b"sidecar"),
+                (Path::new("reference.md"), b"reference"),
+            ],
             |path, contents| {
                 writes += 1;
                 if writes == 2 {
@@ -1052,6 +1016,24 @@ mod tests {
             .contains(".foo.creating-")));
         write_new_skill_atomically(tmp.path(), "foo", "skill", "sidecar", &[]).unwrap();
         assert!(skill_dir(tmp.path(), "foo").exists());
+    }
+
+    #[test]
+    fn staged_files_create_validates_supporting_paths_before_staging() {
+        let tmp = TempDir::new().unwrap();
+        ensure_root(tmp.path()).unwrap();
+        let before = tmp.path().read_dir().unwrap().count();
+        for path in ["../escape.md", "./SKILL.md", "./_saturn.yaml", "a..b.md"] {
+            let files = [
+                (PathBuf::from("SKILL.md"), b"skill".to_vec()),
+                (PathBuf::from(path), b"x".to_vec()),
+            ];
+            assert!(
+                write_new_skill_files_atomically(tmp.path(), "foo", &files).is_err(),
+                "{path}"
+            );
+            assert_eq!(tmp.path().read_dir().unwrap().count(), before, "{path}");
+        }
     }
 
     #[test]

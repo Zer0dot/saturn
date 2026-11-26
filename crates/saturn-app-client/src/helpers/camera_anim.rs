@@ -1,7 +1,7 @@
 //! Smooth camera tweening via `requestAnimationFrame`.
 //!
 //! Cancellation is generation-based: each call mints a fresh `anim_id` into
-//! `UiState.camera_anim_id`; a tick bails if the id no longer matches. Direct
+//! `CameraState.camera_anim_id`; a tick bails if the id no longer matches. Direct
 //! camera writers MUST clear `camera_anim_id` to `None` or they'll fight an
 //! in-flight tween.
 
@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use dioxus::prelude::*;
 use wasm_bindgen::prelude::*;
 
-use crate::models::{Camera, UiState};
+use crate::models::{Camera, CameraState};
 
 type RafCallback = Rc<RefCell<Option<Closure<dyn FnMut(f64)>>>>;
 
@@ -51,25 +51,21 @@ fn schedule_next(cb: &RafCallback) {
     }
 }
 
-/// Tween `UiState.camera` to `target` over `duration_ms` using rAF + cubic
+/// Tween `CameraState.camera` to `target` over `duration_ms` using rAF + cubic
 /// ease-in-out. Cancels any prior in-flight animation. Pass `duration_ms <= 0`
 /// for an immediate snap.
-pub fn animate_camera_to(mut ui: Signal<UiState>, target: Camera, duration_ms: f64) {
+pub fn animate_camera_to(mut cam: Signal<CameraState>, target: Camera, duration_ms: f64) {
     if duration_ms <= 0.0 {
-        let mut ui_w = ui.write();
-        ui_w.camera = target;
-        // Keep the parallax tracker in lock-step with the camera write.
-        ui_w.parallax_pan = (ui_w.camera.x, ui_w.camera.y);
-        ui_w.camera_anim_id = None;
+        cam.write().jump_to(target);
         return;
     }
 
     let anim_id = next_anim_id();
     let start = now_ms();
     let from = {
-        let mut ui_w = ui.write();
-        ui_w.camera_anim_id = Some(anim_id);
-        ui_w.camera.clone()
+        let mut cam_w = cam.write();
+        cam_w.camera_anim_id = Some(anim_id);
+        cam_w.camera.clone()
     };
 
     // cb_inner clones cb into the closure it holds; break the Rc cycle by
@@ -83,24 +79,24 @@ pub fn animate_camera_to(mut ui: Signal<UiState>, target: Camera, duration_ms: f
         let t = (elapsed / duration_ms).clamp(0.0, 1.0);
         let eased = ease_in_out_cubic(t);
 
-        let mut ui_w = ui.write();
-        if ui_w.camera_anim_id != Some(anim_id) {
+        let mut cam_w = cam.write();
+        if cam_w.camera_anim_id != Some(anim_id) {
             // Cancelled by a later animation or a direct camera write.
-            drop(ui_w);
+            drop(cam_w);
             let _ = cb_inner.borrow_mut().take();
             return;
         }
-        ui_w.camera = lerp(&from, &target, eased);
+        cam_w.camera = lerp(&from, &target, eased);
         // Sync parallax per frame so backdrop rides the lerp, not snaps at the end.
-        ui_w.parallax_pan = (ui_w.camera.x, ui_w.camera.y);
+        cam_w.parallax_pan = (cam_w.camera.x, cam_w.camera.y);
 
         if t >= 1.0 {
-            ui_w.camera_anim_id = None;
-            drop(ui_w);
+            cam_w.camera_anim_id = None;
+            drop(cam_w);
             let _ = cb_inner.borrow_mut().take();
             return;
         }
-        drop(ui_w);
+        drop(cam_w);
         schedule_next(&cb_inner);
     }));
 

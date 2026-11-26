@@ -103,3 +103,24 @@ pub fn SettingsModal(on_close: EventHandler) -> Element {
         }
     }
 }
+
+#[component]
+pub(super) fn SettingsSection(
+    title: &'static str,
+    description: Option<&'static str>,
+    children: Element,
+) -> Element {
+    rsx! {
+        div {
+            class: "p-4 flex flex-col gap-3",
+            h4 {
+                class: "text-xs font-semibold uppercase tracking-wide text-gray-400",
+                "{title}"
+            }
+            if let Some(description) = description {
+                p { class: "text-xs text-gray-500", "{description}" }
+            }
+            {children}
+        }
+    }
+}

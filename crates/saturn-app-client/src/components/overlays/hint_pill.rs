@@ -5,25 +5,25 @@
 use dioxus::prelude::*;
 
 use crate::helpers::storage;
-use crate::models::UiState;
+use crate::models::CameraState;
 
 const STORAGE_KEY: &str = "saturn_hint_dismissed";
 
 #[component]
 pub fn HintPill() -> Element {
-    let ui = use_context::<Signal<UiState>>();
+    let camera_state = use_context::<Signal<CameraState>>();
 
     // `dismissed`: prior choice (localStorage) + this-session interaction;
     // setting it writes through to storage so the dismissal stays sticky.
     let mut dismissed = use_signal(|| storage::get_json::<bool>(STORAGE_KEY).unwrap_or(false));
 
-    // Seed from `ui.peek()` (not `.read()`) so capturing the initial camera
+    // Seed from `peek()` (not `.read()`) so capturing the initial camera
     // doesn't itself register reactivity; a later camera mutation (seen via
     // the effect's own `.read()`) means the user engaged the canvas — dismiss.
-    let initial_camera = use_hook(|| ui.peek().camera.clone());
+    let initial_camera = use_hook(|| camera_state.peek().camera.clone());
 
     use_effect(move || {
-        let cam = ui.read().camera.clone();
+        let cam = camera_state.read().camera.clone();
         if dismissed() {
             return;
         }

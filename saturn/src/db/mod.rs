@@ -442,7 +442,7 @@ mod tests {
         assert_eq!(powerful, "claude-opus-4-8");
     }
 
-    /// The rebuild copies each rowid into `seq` verbatim (gaps included, since `ephemeral_history_snapshot_rowid` references them) and seeds AUTOINCREMENT past the max so later inserts keep ascending.
+    /// Rebuild keeps rowids as `seq` verbatim (gaps included) and seeds AUTOINCREMENT past max.
     #[tokio::test]
     async fn agent_history_seq_migration_preserves_rowids_and_continues_past_max() {
         let pool = SqlitePoolOptions::new()

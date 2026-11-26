@@ -93,6 +93,28 @@ async fn post_skills_creates_and_lists() {
     assert_eq!(arr[0]["name"], "release-notes");
 }
 
+/// The raw sqlx error names tables and SQL; it belongs in the log only.
+#[tokio::test]
+async fn skills_db_failure_returns_a_generic_message() {
+    let tmp = TempDir::new().unwrap();
+    let (app, pool) = test_app_with_config(config_with_skills_dir(tmp.path())).await;
+    let cookie = make_test_cookie(&app, "u").await.unwrap();
+    sqlx::query("DROP TABLE agent_skills")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let resp = app
+        .oneshot(crate::common::get_req("/api/v1/skills", &cookie))
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = body_json(resp).await;
+    assert_eq!(body["code"], "db_error");
+    assert_eq!(body["error"], "Internal database error");
+}
+
 #[tokio::test]
 async fn post_skills_rejects_invalid_name() {
     let tmp = TempDir::new().unwrap();

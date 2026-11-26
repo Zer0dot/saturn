@@ -6,10 +6,7 @@
 //! immediately, rather than staying alive up to `timeout_seconds`.
 
 use super::{ToolContext, ToolResult};
-use crate::tools::integration_auth::{
-    delete_integration_generic, purge_pending_trigger_messages,
-    reap_unreferenced_credentials_for_integration, DeleteCopy,
-};
+use crate::tools::integration_auth::{delete_integration_generic, DeleteCopy};
 use genai::chat::Tool;
 use serde_json::{json, Map, Value};
 
@@ -42,21 +39,19 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         note_deleted_last: "Watcher deleted (you were the last agent attached).",
         note_deleted_creator_orphan: "Watcher deleted (you were the creator; you weren't attached but no one else was either).",
         detach_extra: Map::new(),
+        reap_credentials: true,
     };
     delete_integration_generic(ctx, args, "watcher", &copy, |integration| async move {
-        cleanup_after_delete(ctx, &integration.id).await;
-        reap_unreferenced_credentials_for_integration(ctx.pool, &integration).await;
+        remove_overflow_file(ctx, &integration.id).await;
         Map::new()
     })
     .await
 }
 
-/// Best-effort post-delete cleanup: cancels poll, purges pending messages, removes
-/// overflow file. Failures log+continue -- DB row removal is the source of truth.
-async fn cleanup_after_delete(ctx: &ToolContext<'_>, integration_id: &str) {
+/// Best-effort overflow-file removal; the poll is cancelled first so it cannot
+/// rewrite the file. Failures log -- DB row removal is the source of truth.
+async fn remove_overflow_file(ctx: &ToolContext<'_>, integration_id: &str) {
     ctx.watcher_runtime.cancel(integration_id);
-
-    purge_pending_trigger_messages(ctx.pool, "watcher", integration_id).await;
 
     let Some(ws) = ctx.workspace_dir else {
         return; // legacy non-isolated mode — no overflow file existed

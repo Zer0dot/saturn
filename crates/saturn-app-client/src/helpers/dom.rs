@@ -71,6 +71,15 @@ pub fn add_listener_with_capture(
     }
 }
 
+/// Runs `f` once on the next animation frame.
+pub fn next_frame(f: impl FnOnce() + 'static) {
+    let cb = Closure::once(f);
+    if let Some(window) = web_sys::window() {
+        let _ = window.request_animation_frame(cb.as_ref().unchecked_ref());
+    }
+    cb.forget();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

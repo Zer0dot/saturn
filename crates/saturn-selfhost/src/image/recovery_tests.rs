@@ -336,7 +336,7 @@ fn successful_pull_result_still_requires_a_valid_seal_before_boot() {
         &parent.join("image-version"),
         |_, _, _| {
             attempts += 1;
-            Ok("not actually sealed".into())
+            Ok(("not actually sealed".into(), Default::default()))
         },
     )
     .unwrap_err();

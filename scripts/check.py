@@ -91,7 +91,7 @@ CONSUMERS = (
     ('run.sh', SELFHOST),
     ('scripts/lib/*', SELFHOST),
     ('scripts/fly/*', SELFHOST),
-    ('scripts/desloppify_i_update_machines_test.py', SELFHOST),
+    ('scripts/test_update_machines.py', SELFHOST),
     # Read only by the plan job's own tests or by dispatch/scheduled/self-gated
     # workflows: never by a native job.
     ('LICENSE', PLAN_ONLY),
@@ -119,11 +119,8 @@ CONSUMERS = (
     ('scripts/seed-ui-configuration-fixtures.py', PLAN_ONLY),
     ('scripts/fixtures/*', PLAN_ONLY),
     # Fleet operations, run by hand or by fly-deploy.yml.
-    ('scripts/merge-legacy-identity.sh', PLAN_ONLY),
     ('scripts/migrate.sh', PLAN_ONLY),
     ('scripts/provision-tenant.sh', PLAN_ONLY),
-    ('scripts/recover-tenant-dbs.sh', PLAN_ONLY),
-    ('scripts/rollout-auth-hardening.sh', PLAN_ONLY),
     ('scripts/sync-tenant-env.sh', PLAN_ONLY),
 )
 

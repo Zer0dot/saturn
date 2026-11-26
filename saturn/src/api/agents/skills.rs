@@ -5,7 +5,7 @@
 //! system history row now and in its SKILLS prompt section at next compaction.
 
 use super::AppState;
-use crate::api::{db_error, error_response, require_live_persistent_agent};
+use crate::api::{db_error, error_response, require_agent, require_live_persistent_agent};
 use crate::db;
 use crate::events::{self, SystemEvent};
 use axum::extract::{Path, State};
@@ -18,10 +18,8 @@ pub(super) async fn list_agent_skills(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Response {
-    match db::get_agent(&state.pool, &id).await {
-        Ok(Some(_)) => {}
-        Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found", "Agent not found"),
-        Err(e) => return db_error(e),
+    if let Err(resp) = require_agent(&state.pool, &id).await {
+        return resp;
     }
     match db::list_attached_skills(&state.pool, &id).await {
         Ok(attached) => Json(serde_json::json!({ "skills": attached })).into_response(),

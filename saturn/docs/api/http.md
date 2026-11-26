@@ -284,7 +284,6 @@ Returns the connection state, **reconciled live against GitHub** (see *Reconcile
 **Response when connected (200):**
 ```json
 {
-  "configured": true,
   "provisioned": true,
   "source": "manifest",
   "owner_login": "acme-org",
@@ -310,7 +309,6 @@ Returns the connection state, **reconciled live against GitHub** (see *Reconcile
 
 The App fields drive a connect-panel state machine — `key_error` → **provisioned-but-unusable** (re-provision); else `app_unreachable` → **App gone on GitHub** (forget); else `!provisioned` → **not provisioned** (set up); else `connected` → **connected**; else non-empty `candidates` → **pick an installation**; else **provisioned (install)**. The `pat_*` fields + `auth_mode` describe the PAT half independently.
 
-- `configured`: legacy alias for `provisioned` (older clients read this).
 - `provisioned`: `true` when App credentials resolve (a stored manifest registration **or** config/env).
 - `source`: `"manifest"` | `"config"` — provenance of the stored/resolved App. Follows the stored row, so it is still present in the `key_error` state. Omitted when nothing is provisioned.
 - `owner_login`: account the App lives under — live from `GET /app` when reconcile succeeded (tracks App transfers), else last-known.
@@ -976,7 +974,7 @@ Other ephemeral fork kinds retain their existing continuation behavior.
   with a `(continued N)` suffix. An already-promoted exchange returns its original agent.
 
 **Response:** `201 Created` with the full `Agent`. No message is queued and clients need not navigate;
-`GET /ask-exchange` retains the returned ID for a local “Continued as…” link.
+`GET /agents/{id}/ask-exchange` retains the returned ID for a local “Continued as…” link.
 
 **Status:** 201, 400 (`not_a_fork`, `invalid_title`), 401 (`unauthorized`), 404 (`not_found`),
 409 (`ask_pending`, `name_collision`), 429 (`agent_cap_reached`), 500
@@ -1585,6 +1583,92 @@ route returns `410` with `code: canvas_retired`.
 
 ---
 
+## Canvas members
+
+Members and invites for the canvas serving the request. All routes need a
+user store; without one they return `404 canvases_unavailable` (accept returns
+`404 invalid_invite`).
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | /canvas/members | List members, owners first, then by join order |
+| DELETE | /canvas/members/{user_id} | Remove a member (owner only) |
+| POST | /canvas/invites | Mint a single-use invite |
+| DELETE | /canvas/invites/{token_hash} | Revoke an invite (owner only) |
+| POST | /canvas/invites/accept | Join this canvas with an invite token |
+| GET | /canvas/access | Membership probe |
+
+`GET /canvas/members` → `[{user_id, display_name, role, added_at}]`;
+`display_name` is `null` when the user row is gone. Members only
+(`403 not_canvas_member` otherwise).
+
+`DELETE /canvas/members/{user_id}` → 204. **Status:** 204, 401, 403
+(`not_canvas_owner`), 404 (`member_not_found`, `canvases_unavailable`),
+409 (`last_owner` — a canvas keeps at least one owner), 500.
+
+`POST /canvas/invites` (no body) → `201 {token, token_hash, path, expires_at}`.
+`path` is `<path_prefix>/#/invite/<token>`; the token is shown only here, and
+`token_hash` is the handle for revoking. **Status:** 201, 401, 403
+(`not_canvas_member`), 404 (`canvases_unavailable`, `invalid_invite`), 500.
+
+`DELETE /canvas/invites/{token_hash}` → 204. **Status:** 204, 401, 403
+(`not_canvas_owner`), 404 (`invalid_invite`, `canvases_unavailable`), 500.
+
+`POST /canvas/invites/accept {"token": "..."}` → `{ok: true, canvas_id}`. Needs
+a login but not membership. Every unusable invite (empty, oversized, unknown,
+spent, expired) returns the same `404 invalid_invite`.
+
+`GET /canvas/access` → 204 for a logged-in member of this canvas, else the
+usual 401 / 403 `not_canvas_member`. The supervisor calls it before proxying a
+WebSocket, since a browser handshake carries the login but not the operator
+grant.
+
+---
+
+## Canvas RTK savings
+
+### GET /canvas/rtk-savings
+
+Estimated shell-output reduction for this canvas.
+
+**Response:** `{canvas_id, observations, input_bytes, output_bytes, estimated_saved_tokens}`.
+Tokens are estimated at 4 bytes each.
+
+**Status:** 200, 401, 500 (`savings_unavailable`).
+
+---
+
+## Operator authority
+
+Selfhost browser authority, minted by the trusted launcher. Both routes are
+`POST` and must come from the Saturn browser origin
+(`403 management_origin_required` otherwise).
+
+### POST /operator/session
+
+**Body:** `{"token": "<operator token>"}`. A matching token (constant-time
+compare) sets the signed `saturn_operator` cookie, valid 30 days and scoped to
+the API base.
+
+**Status:** 204, 403 (`human_authority_required` — no configured token, or a
+mismatch; `management_origin_required`).
+
+### POST /operator/canvas-session
+
+Open-auth builds only, and only on the Default canvas of a managed-VM
+selfhost; otherwise the route does not exist. Requires a login and the
+launcher's operator cookie on a loopback HTTP origin.
+
+**Body:** `{"canvas_id": "<child canvas>", "invite": "<token>"?}`. An optional
+invite is accepted first (member role). Sets a `saturn_canvas_operator` cookie
+scoped to `/c/<canvas_id>/api/v1` for a registered member.
+
+**Status:** 204, 401, 403 (`human_authority_required`,
+`management_origin_required`, `not_canvas_member`), 404 (`unknown_canvas` — the
+Default ID, a malformed ID or an unregistered canvas; `invalid_invite`), 500.
+
+---
+
 ## Canvas backup
 
 Export the entire canvas as a single portable `.tar.gz`, or import one to replace all state. The archive holds a snapshot of the runtime DB plus (when configured) the visualizer's node positions.
@@ -1839,6 +1923,20 @@ The `/agents/{id}/integrations` family is the kind-discriminated home for HTTP, 
 | GET | /agents/{id}/integrations | List integrations (summary form) connected to this agent |
 | GET | /agents/{id}/integrations/{int_id} | Get full integration detail |
 | DELETE | /agents/{id}/integrations/{int_id} | Delete |
+| POST | /agents/{id}/integrations/{int_id}/attach | Attach an existing integration to this agent |
+| DELETE | /agents/{id}/integrations/{int_id}/attachment | Detach it (the definition is deleted when it was the last attachment) |
+
+`POST /agents/{id}/integrations/{int_id}/attach` (no body) → the attach result:
+`{status: "connected" | "already_connected", integration_id, kind, ...}`
+(HTTP adds `tool_name`; idempotent). **Status:** 200, 400 (`cannot_attach` — a
+name or tool-name collision), 401, 403 (`private_artifact_owner`), 404
+(`not_found`, agent or integration), 400 for a terminated agent or an
+ephemeral fork, 500.
+
+`DELETE /agents/{id}/integrations/{int_id}/attachment` →
+`{status: "detached" | "deleted", integration_id}`; `deleted` means it was the
+last attachment and the definition went with it. **Status:** 200, 401, 404
+(`not_found`, `not_attached`), plus the terminated/ephemeral errors above, 500.
 
 ### Envelope shape (full detail)
 
@@ -1964,6 +2062,46 @@ Revocation takes effect on the agent's **next request** — every outbound path 
 **Request body (optional):** `{ "payload": <json> }` — sent as the request body for non-GET methods.
 
 **Status:** 200 (success), 400 (`unsupported_kind` for non-HTTP, or `invalid_config`), 401, 404, 502 (any test-call failure), 500.
+
+---
+
+## App previews (demos)
+
+A preview is a loopback app an agent started and registered; the browser
+reaches it only through these broker routes, never a direct port. `{id}` is the
+preview ID. A preview whose agent terminated, or whose app stopped accepting
+connections, is dropped and every route returns `404 demo_unavailable`
+("App preview is no longer running").
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | /demos/{id}/view | Sandboxed viewer page (HTML) |
+| POST | /demos/{id}/http | One app-relative HTTP request through the broker |
+| GET | /demos/{id}/ws?path=... | WebSocket relay to the app |
+| DELETE | /demos/{id} | Stop the preview |
+
+`GET /demos/{id}/view` → `text/html` with a restrictive CSP and
+`cache-control: no-store`; the viewer then calls the routes below.
+
+`POST /demos/{id}/http` body: `{method, path, headers?, body_base64?}`
+(unknown fields rejected). `method` is GET/HEAD/POST/PUT/PATCH/DELETE/OPTIONS;
+`path` must start with a single `/`, contain no `#`, and be at most 8192 bytes;
+at most 32 headers, each value at most 8192 bytes. Only `accept`,
+`content-type`, `range`, `if-none-match`, `if-modified-since`,
+`last-event-id` and non-`x-saturn-`/`x-forwarded-` `x-*` headers are
+forwarded. The decoded body is capped at 512 KiB. The app's status and body are
+relayed with only `content-type`, `content-encoding`, `etag`, `last-modified`,
+`content-range` and `accept-ranges` headers, plus `cache-control: no-store`.
+The app gets 15 s to answer.
+
+`GET /demos/{id}/ws?path=<app path>` upgrades to a WebSocket relayed to the
+app's `ws://` endpoint (same `path` rules). Text and binary frames only, each
+at most 512 KiB; larger app frames are dropped.
+
+`DELETE /demos/{id}` → 204 (404 `demo_unavailable` if already gone).
+
+**Status (http/ws):** 400 (`invalid_demo_request` — non-app-relative path,
+bad method, header or body), 404 (`demo_unavailable`), plus the app's own status.
 
 ---
 
@@ -2269,15 +2407,15 @@ Emitted on `POST /settings/models/default` and on `POST /settings/tier-models` w
 
 ### GET /settings/reasoning-effort
 
-**Deprecated** — alias for the default tier's effort; use `GET /settings/tier-models` `efforts`.
+The default tier's effort (also in `GET /settings/tier-models` `efforts`).
 
-**Response:** `{value: "off"|"low"|"medium"|"high"|"xhigh"|"max"}` — the default tier's effort (`"off"` when that model is not adjustable, so legacy clients keep a string).
+**Response:** `{value: "off"|"low"|"medium"|"high"|"xhigh"|"max"}` — the default tier's effort (`"off"` when that model is not adjustable, so the value is always a string).
 
 **Status:** 200, 401.
 
 ### POST /settings/reasoning-effort
 
-**Deprecated** — sets the default tier's effort; use `POST /settings/tier-models` `efforts`.
+Sets the default tier's effort (`POST /settings/tier-models` `efforts` sets any tier's).
 
 **Body:** `{value: "off"|"low"|"medium"|"high"|"xhigh"|"max"}`. Validated against the default tier model's `reasoning_efforts`.
 
@@ -2285,7 +2423,7 @@ Emitted on `POST /settings/models/default` and on `POST /settings/tier-models` w
 
 ### SSE: `settings.reasoning_effort_updated`
 
-Emitted on (deprecated) `POST /settings/reasoning-effort`, alongside `settings.tier_models_updated` for the default tier when its effort changed. Also emitted by `POST`/`DELETE /settings/tier-models` and `POST /settings/models/default` whenever they change the default tier's effective effort (the value `GET /settings/reasoning-effort` returns), so legacy clients refresh; a tier self-heal that moves it emits it with `set_by_user_id: "system"`. Payload:
+Emitted on `POST /settings/reasoning-effort`, alongside `settings.tier_models_updated` for the default tier when its effort changed. Also emitted by `POST`/`DELETE /settings/tier-models` and `POST /settings/models/default` whenever they change the default tier's effective effort (the value `GET /settings/reasoning-effort` returns); a tier self-heal that moves it emits it with `set_by_user_id: "system"`. Payload:
 
 ```json
 { "value": "high", "set_by_user_id": "user-xyz" }
@@ -2482,6 +2620,13 @@ until the user signs in again.
 `POST /auth/codex/logout` → 204. Removes the credential and its provider row,
 unpins any agent or tier that named one of its models, and stops agents that
 are mid-turn on them.
+
+`POST /auth/codex/refresh-models` → `{changed, count, added[], removed[], last_success_at}`.
+Re-fetches the account's model catalog (spending the refresh token if the
+access token is near expiry) and replaces the Codex provider's models; the
+previous list is kept on failure. 409 `not_connected` / `relogin_required` /
+`login_changed` / `catalog_collision`, 429 `refresh_in_progress`, 502
+`token_refresh_failed` / `catalog_refresh_failed`, 500 `db_error`.
 
 ## Custom providers
 

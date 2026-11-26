@@ -1,6 +1,6 @@
 use serde::Deserialize;
 
-use super::{api_call, api_call_unit, api_send, delete, get, post, BASE_URL};
+use super::{api_call, api_call_unit, delete, get, post, BASE_URL};
 use crate::models::InboxMessage;
 
 pub async fn fetch_inbox(agent_id: &str) -> Result<Vec<InboxMessage>, String> {
@@ -40,9 +40,14 @@ pub async fn send_priority_message(
     attachments: &[String],
     callback_id: Option<&str>,
 ) -> Result<(), String> {
-    post_priority_message(agent_id, payload, attachments, callback_id)
-        .await
-        .map(|_| ())
+    let body = priority_body(payload, attachments, callback_id);
+    api_call_unit(
+        post(&format!("{BASE_URL}/agents/{agent_id}/priority")),
+        Some(&body),
+        "send_priority",
+        false,
+    )
+    .await
 }
 
 #[cfg(feature = "ui-production")]
@@ -143,22 +148,6 @@ fn priority_body(
         body["callback_id"] = serde_json::json!(cid);
     }
     body
-}
-
-async fn post_priority_message(
-    agent_id: &str,
-    payload: &str,
-    attachments: &[String],
-    callback_id: Option<&str>,
-) -> Result<gloo_net::http::Response, String> {
-    let body = priority_body(payload, attachments, callback_id);
-    api_send(
-        post(&format!("{BASE_URL}/agents/{agent_id}/priority")),
-        Some(&body),
-        "send_priority",
-        false,
-    )
-    .await
 }
 
 pub async fn decline_credential(agent_id: &str, callback_id: &str) -> Result<(), String> {

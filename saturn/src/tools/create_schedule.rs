@@ -5,9 +5,9 @@
 //! tick. Unlike HTTP integrations, schedules trigger inbound messages on a
 //! cadence rather than exposing a callable tool — no `tool_name`.
 
-use super::{ToolContext, ToolResult};
+use super::{integration_auth::create_attached_integration, ToolContext, ToolResult};
 use crate::db;
-use crate::events::{self, IntegrationActor, SystemEvent};
+use crate::events::IntegrationActor;
 use crate::scheduler;
 use genai::chat::Tool;
 use serde_json::{json, Value};
@@ -302,50 +302,22 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         Err(e) => return ToolResult::Error(format!("Failed to serialize config: {}", e)),
     };
 
-    let integration = match db::create_integration(
+    // Attached to the target so the scheduler tick finds the recipient.
+    let integration = match create_attached_integration(
         ctx.pool,
-        "schedule",
-        "schedule",
-        name,
-        &config_str,
-        true, // discoverable
-        "self_only",
-        "agent",
-        ctx.agent_id,
+        ctx.events,
+        db::NewAttachedIntegration {
+            agent_id: target_agent_id,
+            next_fire_at: Some(next_fire_at),
+            ..db::NewAttachedIntegration::by_agent("schedule", name, &config_str, ctx.agent_id)
+        },
+        IntegrationActor::Agent(ctx.agent_id.to_string()),
     )
     .await
     {
         Ok(i) => i,
         Err(e) => return ToolResult::Error(format!("Failed to create schedule: {}", e)),
     };
-
-    // Separate UPDATE: create_integration is kind-agnostic and defaults
-    // next_fire_at to NULL for non-schedule kinds.
-    if let Err(e) = db::set_integration_next_fire_at(ctx.pool, &integration.id, next_fire_at).await
-    {
-        return ToolResult::Error(format!(
-            "Schedule row created but failed to seed next_fire_at: {}",
-            e
-        ));
-    }
-
-    // Link to target agent so the scheduler tick can find the recipient.
-    if let Err(e) = db::create_agent_integration(ctx.pool, target_agent_id, &integration.id).await {
-        return ToolResult::Error(format!(
-            "Schedule row created but failed to attach to target agent: {}",
-            e
-        ));
-    }
-
-    events::emit(
-        ctx.events,
-        SystemEvent::IntegrationCreated {
-            id: integration.id.clone(),
-            agent_id: target_agent_id.to_string(),
-            kind: "schedule".to_string(),
-            by: IntegrationActor::Agent(ctx.agent_id.to_string()),
-        },
-    );
 
     let oneshot = matches!(fire_spec, FireSpec::Oneshot { .. });
     info!(

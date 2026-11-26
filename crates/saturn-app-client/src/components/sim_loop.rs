@@ -4,7 +4,8 @@ use std::rc::Rc;
 use wasm_bindgen::prelude::*;
 
 use crate::models::{
-    AskedEdgesState, GraphState, NodePositions, ParticleState, SimState, UiState, MSG_LIFETIME_MS,
+    AskedEdgesState, GraphState, NodePositions, ParticleState, SimCache, SimState, UiState,
+    MSG_LIFETIME_MS,
 };
 use crate::sim;
 
@@ -17,6 +18,7 @@ pub fn SimLoop(graph_mounted: ReadSignal<bool>) -> Element {
     let asked_edges = use_context::<Signal<AskedEdgesState>>();
     let mut positions = use_context::<Signal<NodePositions>>();
     let mut sim_state = use_context::<Signal<SimState>>();
+    let cache = use_hook(|| Rc::new(RefCell::new(SimCache::default())));
     let ui = use_context::<Signal<UiState>>();
     let mut particles = use_context::<Signal<ParticleState>>();
     let ws_socket = use_context::<Signal<Option<web_sys::WebSocket>>>();
@@ -40,9 +42,11 @@ pub fn SimLoop(graph_mounted: ReadSignal<bool>) -> Element {
     use_effect({
         let cb = cb.clone();
         let raf_id = raf_id.clone();
+        let cache_c = cache.clone();
         move || {
             let cb_clone = cb.clone();
             let raf_id_clone = raf_id.clone();
+            let cache_c = cache_c.clone();
 
             *cb.borrow_mut() = Some(Closure::new(move || {
                 // Browsers may throttle rAF to ~1fps when hidden — skip stale work.
@@ -67,7 +71,7 @@ pub fn SimLoop(graph_mounted: ReadSignal<bool>) -> Element {
 
                 let (is_running, has_ephemerals) = {
                     let s = sim_state.read();
-                    (s.running, !s.ephemeral_ids.is_empty())
+                    (s.running, !cache_c.borrow().ephemeral_ids.is_empty())
                 };
                 if !graph_frame_active(graph_mounted(), is_running, has_particles, has_ephemerals) {
                     schedule_next_frame(&cb_clone, &raf_id_clone);
@@ -87,18 +91,19 @@ pub fn SimLoop(graph_mounted: ReadSignal<bool>) -> Element {
                     // `GraphState` subscribers.
                     let (max_speed, params_threshold) = {
                         let graph_r = graph.read();
-                        let mut sim_w = sim_state.write();
-                        sim_w.sync_agent_ids(&graph_r.nodes);
+                        let sim_r = sim_state.read();
+                        let mut cache_w = cache_c.borrow_mut();
+                        cache_w.sync_agent_ids(&graph_r.nodes);
                         let ms = with_positions_silent(positions, |pos_w| {
                             sim::tick(
-                                &sim_w.agent_ids,
+                                &cache_w.agent_ids,
                                 &graph_r.nodes,
                                 &graph_r.edges,
                                 &mut pos_w.positions,
-                                &sim_w.params,
+                                &sim_r.params,
                             )
                         });
-                        (ms, sim_w.params.equilibrium_threshold)
+                        (ms, sim_r.params.equilibrium_threshold)
                     };
                     positions_changed = true;
 
@@ -116,11 +121,11 @@ pub fn SimLoop(graph_mounted: ReadSignal<bool>) -> Element {
                 // physics); block-scoped for guard drop.
                 if has_ephemerals {
                     let graph_r = graph.read();
-                    let mut sim_w = sim_state.write();
-                    sim_w.sync_agent_ids(&graph_r.nodes);
+                    let mut cache_w = cache_c.borrow_mut();
+                    cache_w.sync_agent_ids(&graph_r.nodes);
                     with_positions_silent(positions, |pos_w| {
                         sim::forces::update_orbits(
-                            &mut sim_w,
+                            &mut cache_w,
                             &graph_r.nodes,
                             &mut pos_w.positions,
                         );

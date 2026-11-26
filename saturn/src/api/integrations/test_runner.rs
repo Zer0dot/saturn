@@ -98,7 +98,8 @@ async fn run_http_test(
     body_override: Option<serde_json::Value>,
     grants: &crate::tools::ssrf_guard::HostGrants,
 ) -> TestResponse {
-    let addrs = match crate::tools::ssrf_guard::validate_url_resolving(&cfg.url, grants) {
+    let addrs = match crate::tools::ssrf_guard::validate_url_resolving_async(&cfg.url, grants).await
+    {
         Ok(a) => a,
         Err(reason) => {
             return TestResponse {

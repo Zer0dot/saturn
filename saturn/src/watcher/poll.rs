@@ -32,6 +32,95 @@ pub(super) struct PollContext<'a> {
     pub interrupt_map: &'a crate::InterruptMap,
 }
 
+/// Per-poll identity shared by every outcome write of one poll.
+struct PollRun<'a> {
+    pool: &'a SqlitePool,
+    id: &'a str,
+    cfg: &'a WatcherConfig,
+    now_secs: i64,
+}
+
+impl PollRun<'_> {
+    /// `handle_error` for this poll; `scrub` is the caller's exact secret set.
+    async fn err(
+        &self,
+        summary: String,
+        outcome: &str,
+        output: Option<&str>,
+        duration_ms: Option<i64>,
+        scrub: &[(String, String)],
+    ) {
+        handle_error(
+            self.pool,
+            self.id,
+            self.cfg,
+            self.now_secs,
+            summary,
+            outcome,
+            output,
+            duration_ms,
+            scrub,
+        )
+        .await;
+    }
+
+    /// Successful poll with nothing to fire: reset errors, keep the window.
+    async fn record_no_fire(
+        &self,
+        stdout: &[u8],
+        duration_ms: i64,
+        scrub: &[(String, String)],
+        failure_msg: &'static str,
+    ) {
+        let next_fire_at = compute_next_no_fire(self.cfg, self.now_secs);
+        let preserved_last_errors = vec_to_json_array(&preserved_last_errors(self.cfg));
+        let truncated_output = truncate_for_diag(stdout, scrub);
+        apply_poll_outcome(
+            self.pool,
+            self.id,
+            next_fire_at,
+            None,
+            self.now_secs,
+            0,
+            &preserved_last_errors,
+            None,
+            &db::WatcherPollDiag {
+                outcome: "no_fire",
+                output: Some(&truncated_output),
+                duration_ms: Some(duration_ms),
+            },
+            failure_msg,
+        )
+        .await;
+    }
+}
+
+/// Run a watcher shell under the bash tool's user, namespace and sandbox.
+async fn spawn_shell(
+    config: &Config,
+    sandbox: &Arc<SandboxPolicy>,
+    command: &str,
+    timeout: Duration,
+    working_dir: Option<&std::path::Path>,
+    extra_env: &[(&str, &str)],
+    stdin: Option<&[u8]>,
+) -> Result<crate::tools::oneshot::OneshotOutput, OneshotError> {
+    let agent_ns = crate::tools::agent_ns::try_from_bash_config(&config.tools.bash)
+        .map_err(OneshotError::Setup)?;
+    run_oneshot(OneshotOpts {
+        command,
+        timeout,
+        working_dir,
+        sandbox,
+        run_as_user: config.tools.bash.user.as_deref(),
+        agent_ns: agent_ns.as_ref(),
+        user_path_additions: &config.tools.bash.user_path_additions,
+        extra_env,
+        stdin,
+    })
+    .await
+}
+
 /// Run one watcher poll end-to-end. Resolves the agent + workspace,
 /// invokes `run_oneshot`, decides fire/no-fire, writes the post-poll
 /// state, enqueues the inbox message and emits events when fired.
@@ -78,16 +167,19 @@ pub(super) async fn run_watcher_poll(ctx: PollContext<'_>, watcher: Integration)
         }
     };
 
+    let run = PollRun {
+        pool,
+        id: &watcher.id,
+        cfg: &cfg,
+        now_secs,
+    };
+
     if let Some(reference) = cfg
         .credential_refs
         .iter()
         .find(|reference| matches!(reference.name.as_str(), "HOME" | "PATH"))
     {
-        handle_error(
-            pool,
-            &watcher.id,
-            &cfg,
-            now_secs,
+        run.err(
             format!(
                 "watcher credential env var '{}' is reserved for Saturn's target shell environment",
                 reference.name
@@ -156,18 +248,7 @@ pub(super) async fn run_watcher_poll(ctx: PollContext<'_>, watcher: Integration)
             Err(summary) => {
                 // Early credential-error path: no credentials decrypted yet,
                 // so the scrub helper is a no-op. Pass an empty slice.
-                handle_error(
-                    pool,
-                    &watcher.id,
-                    &cfg,
-                    now_secs,
-                    summary,
-                    "credential_error",
-                    None,
-                    None,
-                    &[],
-                )
-                .await;
+                run.err(summary, "credential_error", None, None, &[]).await;
                 return;
             }
         };
@@ -212,11 +293,7 @@ pub(super) async fn run_watcher_poll(ctx: PollContext<'_>, watcher: Integration)
     {
         Ok(github) => github,
         Err(_) => {
-            handle_error(
-                pool,
-                &watcher.id,
-                &cfg,
-                now_secs,
+            run.err(
                 format!("timeout after {:?}", budget),
                 "timeout",
                 None,
@@ -266,11 +343,7 @@ pub(super) async fn run_watcher_poll(ctx: PollContext<'_>, watcher: Integration)
 
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
     if remaining.is_zero() {
-        handle_error(
-            pool,
-            &watcher.id,
-            &cfg,
-            now_secs,
+        run.err(
             format!("timeout after {:?}", budget),
             "timeout",
             None,
@@ -280,24 +353,16 @@ pub(super) async fn run_watcher_poll(ctx: PollContext<'_>, watcher: Integration)
         .await;
         return;
     }
-    let agent_ns = crate::tools::agent_ns::try_from_bash_config(&config.tools.bash);
-    let result = match agent_ns {
-        Ok(ref agent_ns) => {
-            run_oneshot(OneshotOpts {
-                command: &cfg.poll_command,
-                timeout: remaining,
-                working_dir: workspace_dir.as_deref(),
-                sandbox,
-                run_as_user: config.tools.bash.user.as_deref(),
-                agent_ns: agent_ns.as_ref(),
-                user_path_additions: &config.tools.bash.user_path_additions,
-                extra_env: &extra_env,
-                stdin: None,
-            })
-            .await
-        }
-        Err(error) => Err(crate::tools::oneshot::OneshotError::Setup(error)),
-    };
+    let result = spawn_shell(
+        config,
+        sandbox,
+        &cfg.poll_command,
+        remaining,
+        workspace_dir.as_deref(),
+        &extra_env,
+        None,
+    )
+    .await;
     let elapsed = started.elapsed();
 
     match result {
@@ -326,26 +391,10 @@ pub(super) async fn run_watcher_poll(ctx: PollContext<'_>, watcher: Integration)
             // No fire — but tight-loop detector still applies for
             // misconfigured continuous-mode watchers that exit 0 instantly.
             apply_tight_loop_floor(&cfg, elapsed).await;
-            let next_fire_at = compute_next_no_fire(&cfg, now_secs);
-            // Success resets consecutive_errors but preserves last_errors as
-            // a sliding window — agents still see prior failures after recovery.
-            let preserved_last_errors = vec_to_json_array(&preserved_last_errors(&cfg));
-            let truncated_output = truncate_for_diag(&out.stdout, &diagnostic_plaintext);
-            let duration_ms = elapsed.as_millis() as i64;
-            apply_poll_outcome(
-                pool,
-                &watcher.id,
-                next_fire_at,
-                None,
-                now_secs,
-                0,
-                &preserved_last_errors,
-                None,
-                &db::WatcherPollDiag {
-                    outcome: "no_fire",
-                    output: Some(&truncated_output),
-                    duration_ms: Some(duration_ms),
-                },
+            run.record_no_fire(
+                &out.stdout,
+                elapsed.as_millis() as i64,
+                &diagnostic_plaintext,
                 "watcher: failed to advance state after no-fire poll",
             )
             .await;
@@ -354,11 +403,7 @@ pub(super) async fn run_watcher_poll(ctx: PollContext<'_>, watcher: Integration)
             let stderr_summary =
                 summarize_stderr(&out.stderr, out.exit_code, &diagnostic_plaintext);
             let combined = combine_stdio_for_diag(&out.stdout, &out.stderr, &diagnostic_plaintext);
-            handle_error(
-                pool,
-                &watcher.id,
-                &cfg,
-                now_secs,
+            run.err(
                 stderr_summary,
                 "error",
                 Some(&combined),
@@ -369,11 +414,7 @@ pub(super) async fn run_watcher_poll(ctx: PollContext<'_>, watcher: Integration)
         }
         Err(OneshotError::Timeout(d)) => {
             let stderr_summary = format!("timeout after {:?}", d);
-            handle_error(
-                pool,
-                &watcher.id,
-                &cfg,
-                now_secs,
+            run.err(
                 stderr_summary,
                 "timeout",
                 None,
@@ -385,11 +426,7 @@ pub(super) async fn run_watcher_poll(ctx: PollContext<'_>, watcher: Integration)
         Err(e) => {
             warn!(integration_id = %watcher.id, error = %e, "watcher: spawn/wait error");
             let stderr_summary = format!("spawn: {}", e);
-            handle_error(
-                pool,
-                &watcher.id,
-                &cfg,
-                now_secs,
+            run.err(
                 stderr_summary,
                 "error",
                 None,
@@ -506,6 +543,12 @@ async fn run_http_poll(
     credentials: &[(String, String)],
     now_secs: i64,
 ) {
+    let run = PollRun {
+        pool,
+        id: &watcher.id,
+        cfg,
+        now_secs,
+    };
     // Single credential maps to `{{$credential}}`; None when the watcher
     // polls an unauthenticated URL.
     let credential = credentials.first().map(|(_, v)| v.as_str());
@@ -523,11 +566,7 @@ async fn run_http_poll(
         {
             Ok(v) => v,
             Err(e) => {
-                handle_error(
-                    pool,
-                    &watcher.id,
-                    cfg,
-                    now_secs,
+                run.err(
                     format!("http_poll request failed: {}", e),
                     "error",
                     None,
@@ -540,11 +579,7 @@ async fn run_http_poll(
         };
     if !(200..300).contains(&status) {
         let diag = truncate_for_diag(resp_body.as_bytes(), credentials);
-        handle_error(
-            pool,
-            &watcher.id,
-            cfg,
-            now_secs,
+        run.err(
             format!("http_poll upstream returned HTTP {}", status),
             "error",
             Some(&diag),
@@ -560,24 +595,16 @@ async fn run_http_poll(
         ("WATCHER_NAME", watcher.title.as_str()),
         ("WATCHER_ID", watcher.id.as_str()),
     ];
-    let agent_ns = crate::tools::agent_ns::try_from_bash_config(&config.tools.bash);
-    let pp = match agent_ns {
-        Ok(ref agent_ns) => {
-            run_oneshot(OneshotOpts {
-                command: &hp.post_process,
-                timeout,
-                working_dir: workspace_dir,
-                sandbox,
-                run_as_user: config.tools.bash.user.as_deref(),
-                agent_ns: agent_ns.as_ref(),
-                user_path_additions: &config.tools.bash.user_path_additions,
-                extra_env: &extra_env,
-                stdin: Some(resp_body.as_bytes()),
-            })
-            .await
-        }
-        Err(error) => Err(crate::tools::oneshot::OneshotError::Setup(error)),
-    };
+    let pp = spawn_shell(
+        config,
+        sandbox,
+        &hp.post_process,
+        timeout,
+        workspace_dir,
+        &extra_env,
+        Some(resp_body.as_bytes()),
+    )
+    .await;
     let elapsed = started.elapsed();
 
     let pp_out = match pp {
@@ -585,11 +612,7 @@ async fn run_http_poll(
         Ok(out) => {
             let summary = summarize_stderr(&out.stderr, out.exit_code, credentials);
             let combined = combine_stdio_for_diag(&out.stdout, &out.stderr, credentials);
-            handle_error(
-                pool,
-                &watcher.id,
-                cfg,
-                now_secs,
+            run.err(
                 summary,
                 "error",
                 Some(&combined),
@@ -600,11 +623,7 @@ async fn run_http_poll(
             return;
         }
         Err(OneshotError::Timeout(d)) => {
-            handle_error(
-                pool,
-                &watcher.id,
-                cfg,
-                now_secs,
+            run.err(
                 format!("post_process timeout after {:?}", d),
                 "timeout",
                 None,
@@ -615,11 +634,7 @@ async fn run_http_poll(
             return;
         }
         Err(e) => {
-            handle_error(
-                pool,
-                &watcher.id,
-                cfg,
-                now_secs,
+            run.err(
                 format!("post_process spawn: {}", e),
                 "error",
                 None,
@@ -639,11 +654,7 @@ async fn run_http_poll(
             Ok(r) => r,
             Err(e) => {
                 let diag = truncate_for_diag(&pp_out.stdout, credentials);
-                handle_error(
-                    pool,
-                    &watcher.id,
-                    cfg,
-                    now_secs,
+                run.err(
                     format!("post_process did not emit valid JSON: {}", e),
                     "error",
                     Some(&diag),
@@ -706,23 +717,10 @@ async fn run_http_poll(
             .await;
         }
         _ => {
-            let next_fire_at = compute_next_no_fire(cfg, now_secs);
-            let preserved_last_errors = vec_to_json_array(&preserved_last_errors(cfg));
-            let truncated_output = truncate_for_diag(&pp_out.stdout, credentials);
-            apply_poll_outcome(
-                pool,
-                &watcher.id,
-                next_fire_at,
-                None,
-                now_secs,
-                0,
-                &preserved_last_errors,
-                None,
-                &db::WatcherPollDiag {
-                    outcome: "no_fire",
-                    output: Some(&truncated_output),
-                    duration_ms: Some(elapsed.as_millis() as i64),
-                },
+            run.record_no_fire(
+                &pp_out.stdout,
+                elapsed.as_millis() as i64,
+                credentials,
                 "watcher: failed to advance after http_poll no-fire",
             )
             .await;

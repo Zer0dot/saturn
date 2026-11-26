@@ -31,20 +31,17 @@ use models::{
 };
 use models::{
     Action, AgentNode, AgentPanelWidth, AskUserState, AskedEdgesState, AskedQuestionsState,
-    AvatarModalState, BoxSelectState, ConnectionState, CurrentUserState, DispatcherState,
-    DraftsState, Edge, EdgeKey, EscapeOutcome, FilesState, GithubAuthState, GithubPatState,
-    GraphState, HistoryScrollState, HistoryStreamState, HostGrantsRevision, InboxStreamState,
-    IntegrationsState, KeyBinding, Keymap, LightboxState, ModelContextState, ModelsState,
-    NodePositions, OverlayFlags, ParticleState, PendingBuiltinKeysState, PendingSendsState,
-    PointerState, Position, PresenceState, ProviderKeysState, SimState, StreamingState,
-    TierModelsState, ToastKind, ToastState, TutorialState, UiState, UsersState, WebSearchState,
-    WorkstreamInfo, WorkstreamState,
+    AvatarModalState, BoxSelectState, CameraState, ConnectionState, CurrentUserState,
+    DispatcherState, DraftsState, Edge, EdgeKey, EscapeOutcome, FilesState, GithubAuthState,
+    GithubPatState, GraphState, HistoryScrollState, HistoryStreamState, HostGrantsRevision,
+    InboxStreamState, IntegrationsState, KeyBinding, Keymap, LightboxState, ModelContextState,
+    ModelsState, NodePositions, OverlayFlags, ParticleState, PendingBuiltinKeysState,
+    PendingSendsState, PointerState, Position, PresenceState, ProviderKeysState, SimState,
+    StreamingState, TierModelsState, ToastKind, ToastState, TutorialState, UiState, UsersState,
+    WebSearchState, WorkstreamInfo, WorkstreamState,
 };
 use net::{api::AuthError, github_grant::GithubGrantStatus};
-use settings::{
-    DevSettings, DraftSettings, SimSettings, UiSettings, DEV_SETTINGS_KEY, SIM_SETTINGS_KEY,
-    UI_SETTINGS_KEY,
-};
+use settings::{DraftSettings, SimSettings, UiSettings, SIM_SETTINGS_KEY, UI_SETTINGS_KEY};
 
 /// Retry cadence/cap for auto-fit while `#canvas` has no laid-out area yet
 /// (0×0 until styles apply); the cap force-latches so rendering can't stall.
@@ -81,6 +78,7 @@ fn App() -> Element {
     let mut positions = use_context_provider(|| Signal::new(NodePositions::default()));
     let pointer = use_context_provider(|| Signal::new(PointerState::default()));
     let mut ui = use_context_provider(|| Signal::new(UiState::default()));
+    let mut camera = use_context_provider(|| Signal::new(CameraState::default()));
     let mut box_select = use_context_provider(|| Signal::new(BoxSelectState::default()));
     // Split out so 60Hz drag writes don't re-render every UiState subscriber.
     // Seeded from localStorage: resized width survives reloads.
@@ -90,20 +88,20 @@ fn App() -> Element {
         Signal::new(AgentPanelWidth(stored))
     });
     let mut sim = use_context_provider(|| Signal::new(SimState::default()));
-    let conn = use_context_provider(|| Signal::new(ConnectionState::default()));
-    let dispatcher = use_context_provider(|| Signal::new(DispatcherState::default()));
+    use_context_provider(|| Signal::new(ConnectionState::default()));
+    use_context_provider(|| Signal::new(DispatcherState::default()));
     let mut workstreams = use_context_provider(|| Signal::new(WorkstreamState::default()));
-    let particles = use_context_provider(|| Signal::new(ParticleState::default()));
+    use_context_provider(|| Signal::new(ParticleState::default()));
     let _history_scroll = use_context_provider(HistoryScrollState::default);
     let mut history_stream = use_context_provider(|| Signal::new(HistoryStreamState::default()));
     let _history_requests = use_context_provider(net::api::HistoryRequests::default);
-    let inbox_stream = use_context_provider(|| Signal::new(InboxStreamState::default()));
-    let streaming = use_context_provider(|| Signal::new(StreamingState::default()));
+    use_context_provider(|| Signal::new(InboxStreamState::default()));
+    use_context_provider(|| Signal::new(StreamingState::default()));
     let mut ask_user = use_context_provider(|| Signal::new(AskUserState::default()));
-    let asked_edges = use_context_provider(|| Signal::new(AskedEdgesState::default()));
-    let asked_questions = use_context_provider(|| Signal::new(AskedQuestionsState::default()));
+    use_context_provider(|| Signal::new(AskedEdgesState::default()));
+    use_context_provider(|| Signal::new(AskedQuestionsState::default()));
     let _pending_sends = use_context_provider(|| Signal::new(PendingSendsState::default()));
-    let files = use_context_provider(|| Signal::new(FilesState::default()));
+    use_context_provider(|| Signal::new(FilesState::default()));
     let mut current_user = use_context_provider(|| Signal::new(CurrentUserState::default()));
     let mut users = use_context_provider(|| Signal::new(UsersState::default()));
     let mut github_auth = use_context_provider(|| Signal::new(GithubAuthState::default()));
@@ -113,7 +111,7 @@ fn App() -> Element {
     use_dialog_notification_host();
     let lightbox = use_context_provider(|| Signal::new(LightboxState::default()));
     let _avatar_modal = use_context_provider(|| Signal::new(AvatarModalState::default()));
-    let integrations = use_context_provider(|| Signal::new(IntegrationsState::default()));
+    use_context_provider(|| Signal::new(IntegrationsState::default()));
     let provider_keys = use_context_provider(|| Signal::new(ProviderKeysState::default()));
     let _pending_builtin_keys =
         use_context_provider(|| Signal::new(PendingBuiltinKeysState::default()));
@@ -121,14 +119,12 @@ fn App() -> Element {
     let models_registry = use_context_provider(|| Signal::new(ModelsState::default()));
     // Self-host Codex sign-in status, shared so `codex.auth_invalidated` can
     // fail a mounted Settings closed. None until loaded / on hosted builds.
-    let codex_status = use_context_provider(|| Signal::new(None::<models::CodexStatus>));
-    let codex_status_revision =
-        use_context_provider(|| Signal::new(models::CodexStatusRequestRevision::default()));
-    let claude_status = use_context_provider(|| Signal::new(None::<models::ClaudeStatus>));
-    let claude_status_revision =
-        use_context_provider(|| Signal::new(models::ClaudeStatusRequestRevision::default()));
+    use_context_provider(|| Signal::new(None::<models::CodexStatus>));
+    use_context_provider(|| Signal::new(models::CodexStatusRequestRevision::default()));
+    use_context_provider(|| Signal::new(None::<models::ClaudeStatus>));
+    use_context_provider(|| Signal::new(models::ClaudeStatusRequestRevision::default()));
     let model_context = use_context_provider(|| Signal::new(ModelContextState::default()));
-    let web_search = use_context_provider(|| Signal::new(WebSearchState::default()));
+    use_context_provider(|| Signal::new(WebSearchState::default()));
     let presence = use_context_provider(|| Signal::new(PresenceState::default()));
     // Seeded from localStorage: draft text survives reloads (files/priority don't).
     let drafts = use_context_provider(|| {
@@ -136,29 +132,25 @@ fn App() -> Element {
             .unwrap_or_default();
         Signal::new(DraftsState::from_texts(stored.chat, stored.ask))
     });
-    let host_grants_rev = use_context_provider(|| Signal::new(HostGrantsRevision::default()));
-    let skill_loadout_rev =
-        use_context_provider(|| Signal::new(models::SkillLoadoutRevision::default()));
-    let work = use_context_provider(|| Signal::new(models::WorkState::default()));
-    let recent_sends = use_context_provider(|| Signal::new(models::RecentSendsState::default()));
+    use_context_provider(|| Signal::new(HostGrantsRevision::default()));
+    use_context_provider(|| Signal::new(models::SkillLoadoutRevision::default()));
+    use_context_provider(|| Signal::new(models::WorkState::default()));
+    use_context_provider(|| Signal::new(models::RecentSendsState::default()));
     let tutorial = use_context_provider(|| Signal::new(TutorialState::load()));
     let keymap = use_context_provider(|| Signal::new(Keymap::load()));
     let ws_socket: Signal<Option<web_sys::WebSocket>> =
         use_context_provider(|| Signal::new(None::<web_sys::WebSocket>));
+    let sse_signals = net::sse::SseSignals::from_context();
 
     let dev_panel_open = ui.read().dev_panel_open;
     // Ensures the main bootstrap (SSE + REST hydration) runs once per session.
     let mut bootstrapped = use_signal(|| false);
 
-    // Load before the save effects run (else defaults overwrite); new keys beat legacy.
+    // Load before the save effects run (else defaults overwrite).
     let mut settings_loaded = use_signal(|| false);
     use_hook(|| {
-        let legacy = helpers::storage::get_json::<DevSettings>(DEV_SETTINGS_KEY);
-
         if let Some(stored) = helpers::storage::get_json::<SimSettings>(SIM_SETTINGS_KEY) {
             sim.write().params = stored.params;
-        } else if let Some(params) = legacy.as_ref().and_then(|s| s.sim_params.clone()) {
-            sim.write().params = params;
         }
 
         if let Some(stored) = helpers::storage::get_json::<UiSettings>(UI_SETTINGS_KEY) {
@@ -188,17 +180,6 @@ fn App() -> Element {
             }
             if let Some(v) = stored.terminated_linger_secs {
                 ui_w.terminated_linger_secs = v.clamp(1.0, 3600.0);
-            }
-        } else if let Some(stored) = legacy {
-            let mut ui_w = ui.write();
-            if let Some(scale) = stored.font_scale {
-                ui_w.agent_panel_font_scale = scale.clamp(0.5, 2.0);
-            }
-            if let Some(open) = stored.sidebar_open {
-                ui_w.sidebar_open = open;
-            }
-            if let Some(open) = stored.agent_panel_open {
-                ui_w.agent_panel_open = open;
             }
         }
 
@@ -315,7 +296,7 @@ fn App() -> Element {
                         panel_width.read().0,
                         components::agent_panel::viewport_width(),
                     );
-                    fit_to_viewport(&positions, &mut ui, inset);
+                    fit_to_viewport(&positions, &mut camera, inset);
                 }
                 Action::ToggleAgentLauncher => {
                     kb.prevent_default();
@@ -401,10 +382,12 @@ fn App() -> Element {
         let target: &web_sys::EventTarget = window.unchecked_ref();
         let mut pointer = pointer;
         let handle = helpers::dom::add_listener(target, "mousemove", move |evt| {
-            let skip = ui
-                .try_read()
-                .map(|u| u.panning || u.dragging_node.is_some())
-                .unwrap_or(true);
+            let panning = camera.try_read().map(|c| c.panning).unwrap_or(true);
+            let skip = panning
+                || ui
+                    .try_read()
+                    .map(|u| u.dragging_node.is_some())
+                    .unwrap_or(true);
             if skip {
                 return;
             }
@@ -581,46 +564,7 @@ fn App() -> Element {
         bootstrapped.set(true);
 
         // Subscribes to SSE at once; missing-node handlers no-op, spawn inserts idempotent.
-        net::sse::connect_sse(net::sse::SseSignals {
-            graph,
-            positions,
-            sim,
-            conn,
-            dispatcher,
-            workstreams,
-            ui,
-            particles,
-            history_stream,
-            inbox_stream,
-            streaming,
-            ask_user,
-            asked_edges,
-            asked_questions,
-            files,
-            github_auth,
-            github_pat,
-            github_can_grant,
-            toasts,
-            users,
-            current_user,
-            integrations,
-            provider_keys,
-            tier_models,
-            models_registry,
-            codex_status,
-            codex_status_revision,
-            claude_status,
-            claude_status_revision,
-            model_context,
-            web_search,
-            presence,
-            ws_socket,
-            drafts,
-            host_grants_rev,
-            skill_loadout_rev,
-            work,
-            recent_sends,
-        });
+        net::sse::connect_sse(sse_signals);
 
         // Sibling task to the graph fetch (not nested in its Ok arm), so it still
         // runs on fetch failure; `loaded=true` on every outcome closes the spawn
@@ -871,7 +815,7 @@ fn App() -> Element {
             panel_width.peek().0,
             components::agent_panel::viewport_width(),
         );
-        if fit_to_viewport(&positions, &mut ui, inset) || attempts >= AUTO_FIT_MAX_RETRIES {
+        if fit_to_viewport(&positions, &mut camera, inset) || attempts >= AUTO_FIT_MAX_RETRIES {
             auto_fit.set(Some(seeded));
             if let Ok(mut p) = positions.try_write() {
                 p.display_ready = true;
@@ -897,7 +841,14 @@ fn App() -> Element {
     let show_login = bootstrap_complete && !logged_in;
     let show_app = bootstrap_complete && logged_in;
 
-    let spotlight_demo_on = use_hook(components::shell::demo_enabled);
+    #[cfg(feature = "ui-gallery")]
+    let spotlight_demo = if use_hook(components::shell::demo_enabled) && !production_ui_on {
+        rsx! { components::shell::SpotlightDemo {} }
+    } else {
+        rsx! {}
+    };
+    #[cfg(not(feature = "ui-gallery"))]
+    let spotlight_demo = rsx! {};
     #[cfg(feature = "ui-production")]
     let production_layer = if production_ui_on && show_app {
         rsx! { production::ProductionRoot {} }
@@ -924,9 +875,7 @@ fn App() -> Element {
         if show_app && !production_ui_on {
             components::tutorial::TutorialOverlay {}
         }
-        if spotlight_demo_on && !production_ui_on {
-            components::shell::SpotlightDemo {}
-        }
+        {spotlight_demo}
     }
 }
 
@@ -1062,7 +1011,7 @@ mod persistence_tests {
     }
 
     #[test]
-    fn settings_load_before_save_and_ignore_camera_and_simulation_frames() {
+    fn settings_load_before_save_and_ignore_simulation_frames() {
         SAVES.with(|count| count.set((0, 0)));
         SAVED.with(|saved| *saved.borrow_mut() = None);
         let mut dom = VirtualDom::new(root);
@@ -1080,10 +1029,8 @@ mod persistence_tests {
         assert_eq!(SAVED.with(|saved| *saved.borrow()), Some((777.0, 1.5)));
         for _ in 0..4 {
             dom.in_runtime(|| {
-                let (mut sim, mut ui, _) = INPUTS.with(|slot| slot.borrow().unwrap());
-                sim.write().orbit_angle += 0.1;
+                let (mut sim, _, _) = INPUTS.with(|slot| slot.borrow().unwrap());
                 sim.write().running = true;
-                ui.write().camera.zoom += 0.1;
             });
             dom.render_immediate(&mut NoOpMutations);
         }

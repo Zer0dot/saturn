@@ -229,7 +229,7 @@ async fn receive_webhook(
 
     // Emit per-recipient `MessageSent` SSE events (mirrors scheduler tick).
     for (msg_id, agent_id, created_at) in &delivered {
-        crate::api::messages::emit_message_sent(
+        events::emit_message_sent(
             &state.events,
             &db::Message {
                 id: msg_id.clone(),

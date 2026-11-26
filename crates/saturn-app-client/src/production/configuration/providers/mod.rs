@@ -355,7 +355,7 @@ pub fn use_sections(input: SectionsInput) -> SectionsOutput {
         {
             if let Some(snapshot) = &mut snapshot_state.snapshot {
                 snapshot.claude =
-                    crate::models::claude_status_after_auth_invalidation(snapshot.claude.take());
+                    crate::models::status_after_auth_invalidation(snapshot.claude.take());
             }
         }
         project::project(&snapshot_state)

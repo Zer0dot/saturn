@@ -1020,58 +1020,65 @@ async fn logout_refreshes_the_live_tier_snapshot() {
     );
 }
 
-/// An in-flight turn re-resolves auth per tool round, so unpinning alone
-/// leaves the rest of it running on whatever key the adapter falls back to.
-/// Logout must stop those agents; idle ones are left alone.
+/// A tier- or default-routed turn has no `agents.model` pin, so logout must
+/// find it by the model the turn resolved; the name then reverts to BYOK.
 #[tokio::test]
-async fn logout_interrupts_agents_mid_turn_on_its_models() {
-    let (_app, state) = common::test_app_with_config_and_state(selfhost_config()).await;
+async fn logout_stops_tier_routed_turns_and_restores_byok_key() {
+    use saturn::provider_keys::ProviderName;
+    let (app, state) = common::test_app_with_config_and_state(selfhost_config()).await;
+    let cookie = make_test_cookie(&app, "test_user").await.unwrap();
     seed_connected(&state.pool, &["gpt-5.5"]).await;
-    let busy = common::create_test_agent(&state.pool, "Busy", None).await;
-    let idle = common::create_test_agent(&state.pool, "Idle", None).await;
-    for id in [&busy.id, &idle.id] {
-        sqlx::query("UPDATE agents SET model = ? WHERE id = ?")
-            .bind("openai_resp::gpt-5.5")
-            .bind(id)
-            .execute(&state.pool)
+    let custom = saturn::db::list_custom_model_overrides(&state.pool, &state.credential_key, true)
+        .await
+        .unwrap();
+    saturn::config::overlay_custom_models(&mut state.models_overrides.write().unwrap(), custom);
+    state
+        .provider_keys
+        .write()
+        .unwrap()
+        .set(ProviderName::OpenAI, "byok-private".into());
+    let routed = common::create_test_agent(&state.pool, "Tier routed", None).await;
+    let other = common::create_test_agent(&state.pool, "Other", None).await;
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    let (other_tx, other_rx) = tokio::sync::watch::channel(None);
+    {
+        let mut map = state.interrupt_map.lock().unwrap();
+        map.insert(routed.id.clone(), tx.into());
+        map.insert(other.id.clone(), other_tx.into());
+    }
+    saturn::interrupt::register_turn_model(
+        &state.interrupt_map,
+        &routed.id,
+        "openai_resp::gpt-5.5",
+    );
+    saturn::interrupt::register_turn_model(&state.interrupt_map, &other.id, "openai::gpt-5");
+    let client =
+        saturn::config::build_client(state.models_overrides.clone(), state.provider_keys.clone());
+
+    for _ in 0..2 {
+        let response = app
+            .clone()
+            .oneshot(req(Method::POST, "/api/v1/auth/codex/logout", &cookie))
             .await
             .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            client
+                .resolve_service_target("openai_resp::gpt-5.5")
+                .await
+                .unwrap()
+                .auth
+                .single_key_value()
+                .ok(),
+            Some("byok-private".to_string()),
+            "a signed-out Codex name falls back to the BYOK key"
+        );
     }
-    sqlx::query("UPDATE agents SET status = 'executing' WHERE id = ?")
-        .bind(&busy.id)
-        .execute(&state.pool)
-        .await
-        .unwrap();
-
-    let targets = saturn::db::agents_executing_on_models(&state.pool, "codex")
-        .await
-        .unwrap();
-
     assert_eq!(
-        targets,
-        vec![busy.id.clone()],
-        "only the mid-turn agent is interrupted"
+        *rx.borrow(),
+        Some(saturn::interrupt::InterruptCause::OperatorStop)
     );
-}
-
-/// An executing agent on an unrelated model must not be stopped.
-#[tokio::test]
-async fn logout_does_not_interrupt_agents_on_other_models() {
-    let (_app, state) = common::test_app_with_config_and_state(selfhost_config()).await;
-    seed_connected(&state.pool, &["gpt-5.5"]).await;
-    let other = common::create_test_agent(&state.pool, "Other", None).await;
-    sqlx::query("UPDATE agents SET model = ?, status = 'executing' WHERE id = ?")
-        .bind("claude-opus-4-8")
-        .bind(&other.id)
-        .execute(&state.pool)
-        .await
-        .unwrap();
-
-    let targets = saturn::db::agents_executing_on_models(&state.pool, "codex")
-        .await
-        .unwrap();
-
-    assert!(targets.is_empty());
+    assert_eq!(*other_rx.borrow(), None);
 }
 
 /// The other half of the backed-name rule: a model a signed-in provider
@@ -1111,40 +1118,6 @@ async fn a_live_custom_model_is_pinnable_to_an_agent_and_a_tier() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
-}
-
-/// The interrupt has to fire from the handler, not just be computable.
-#[tokio::test]
-async fn the_logout_route_interrupts_a_mid_turn_agent() {
-    let (app, state) = common::test_app_with_config_and_state(selfhost_config()).await;
-    let cookie = make_test_cookie(&app, "test_user").await.unwrap();
-    seed_connected(&state.pool, &["gpt-5.5"]).await;
-    let agent = common::create_test_agent(&state.pool, "Busy", None).await;
-    sqlx::query("UPDATE agents SET model = ?, status = 'executing' WHERE id = ?")
-        .bind("openai_resp::gpt-5.5")
-        .bind(&agent.id)
-        .execute(&state.pool)
-        .await
-        .unwrap();
-    // Register the interrupt slot the executor would hold for a live turn.
-    let (tx, rx) = tokio::sync::watch::channel(None);
-    state
-        .interrupt_map
-        .lock()
-        .unwrap()
-        .insert(agent.id.clone(), tx.into());
-
-    let resp = app
-        .oneshot(req(Method::POST, "/api/v1/auth/codex/logout", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
-
-    assert_eq!(
-        *rx.borrow(),
-        Some(saturn::interrupt::InterruptCause::OperatorStop),
-        "the in-flight turn must be stopped, not left on a fallback key"
-    );
 }
 
 /// Only namespaced pins can be unbacked. A bare id passes through to genai

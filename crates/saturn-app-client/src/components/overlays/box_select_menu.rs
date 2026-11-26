@@ -5,11 +5,10 @@ use std::collections::HashSet;
 
 use dioxus::prelude::*;
 
-use crate::helpers::removal::{delete_confirms_removal, remove_agent_node, RemovalCtx};
+use crate::helpers::removal::{delete_and_remove, remove_agent_node, RemovalCtx};
 use crate::models::{
-    delete_partition, menu_action, AgentStatus, BoxMenuAction, BoxSelectState, DraftsState,
-    GraphState, MenuSide, NodePositions, ParticleState, SimState, ToastKind, ToastState, UiState,
-    WorkstreamState,
+    delete_partition, menu_action, AgentStatus, BoxMenuAction, BoxSelectState, GraphState,
+    MenuSide, ToastKind, ToastState,
 };
 
 #[component]
@@ -17,15 +16,7 @@ pub fn BoxSelectMenu() -> Element {
     let mut box_select = use_context::<Signal<BoxSelectState>>();
     let graph = use_context::<Signal<GraphState>>();
     let toasts = use_context::<Signal<ToastState>>();
-    let removal = RemovalCtx {
-        graph,
-        positions: use_context::<Signal<NodePositions>>(),
-        workstreams: use_context::<Signal<WorkstreamState>>(),
-        particles: use_context::<Signal<ParticleState>>(),
-        sim: use_context::<Signal<SimState>>(),
-        ui: use_context::<Signal<UiState>>(),
-        drafts: use_context::<Signal<DraftsState>>(),
-    };
+    let removal = RemovalCtx::use_ctx();
 
     let bs = box_select.read();
     let Some(menu) = bs.menu.clone() else {
@@ -94,15 +85,8 @@ pub fn BoxSelectMenu() -> Element {
                             wasm_bindgen_futures::spawn_local(async move {
                                 let mut errors = Vec::new();
                                 for t in split.live {
-                                    let result = crate::net::api::terminate_agent(&t.id).await;
-                                    if delete_confirms_removal(&result) {
-                                        remove_agent_node(
-                                            removal,
-                                            &t.id,
-                                            t.ephemeral,
-                                            js_sys::Date::now(),
-                                        );
-                                    }
+                                    let result =
+                                        delete_and_remove(removal, &t.id, t.ephemeral).await;
                                     if let Err(e) = result {
                                         errors.push(e);
                                     }

@@ -183,20 +183,7 @@ pub async fn exec_invite(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     .await
     {
         Ok(msg) => {
-            events::emit(
-                ctx.events,
-                SystemEvent::MessageSent {
-                    id: msg.id.clone(),
-                    sender: sender.clone(),
-                    to: to_agent.to_string(),
-                    msg_type: "workstream_invite".to_string(),
-                    urgency: "normal".to_string(),
-                    payload: msg.payload.clone(),
-                    created_at: msg.created_at,
-                    workstream: workstream.clone(),
-                    attachments: vec![],
-                },
-            );
+            events::emit_message_sent(ctx.events, &msg);
             ToolResult::Success(json!({
                 "status": "invited",
                 "message_id": msg.id,

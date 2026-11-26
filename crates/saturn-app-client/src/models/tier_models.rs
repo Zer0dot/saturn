@@ -11,7 +11,7 @@ pub struct TierModels {
     pub normal: String,
     #[serde(default)]
     pub powerful: String,
-    /// Per-tier reasoning effort (#463). Absent on older Saturn.
+    /// Per-tier reasoning effort. Absent on older Saturn.
     #[serde(default)]
     pub efforts: Option<TierEfforts>,
 }

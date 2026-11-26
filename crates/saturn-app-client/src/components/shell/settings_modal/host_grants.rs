@@ -1,4 +1,6 @@
 use dioxus::prelude::*;
+
+use super::SettingsSection;
 use std::collections::BTreeMap;
 
 use crate::models::{HostGrantEntry, HostGrantsRevision, ToastKind, ToastState};
@@ -38,12 +40,8 @@ pub fn HostGrantsSection() -> Element {
     }
 
     rsx! {
-        div {
-            class: "p-4 flex flex-col gap-3",
-            h4 {
-                class: "text-xs font-semibold uppercase tracking-wide text-gray-400",
-                "Network access"
-            }
+        SettingsSection {
+            title: "Network access",
             if loading {
                 p { class: "text-[11px] text-mute", "Loading…" }
             } else if failed {

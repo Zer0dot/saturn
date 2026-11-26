@@ -1,7 +1,7 @@
 use super::auth::CurrentUser;
 use super::{
-    db_error, error_response, require_live_agent, validate_attachments_in_uploads_dir,
-    validate_pagination, AppState,
+    db_error, error_response, require_agent, require_live_agent,
+    validate_attachments_in_uploads_dir, validate_pagination, AppState,
 };
 use crate::db::{self, CallbackStatus, CredentialPurpose, MessageSender, MessageType, User};
 use crate::events::{self, SystemEvent};
@@ -155,28 +155,6 @@ fn frame_batched_answer(subs: &[crate::db::SubQuestion], answer_payload: &str) -
     out
 }
 
-/// Emits `MessageSent` for a freshly created `Message` row, deriving
-/// `msg_type`/`urgency` from it so every call site produces an identical payload.
-pub(crate) fn emit_message_sent(
-    events: &tokio::sync::broadcast::Sender<SystemEvent>,
-    msg: &db::Message,
-) {
-    events::emit(
-        events,
-        SystemEvent::MessageSent {
-            id: msg.id.clone(),
-            sender: msg.sender.clone(),
-            to: msg.to_agent.clone(),
-            msg_type: msg.msg_type.as_str().to_string(),
-            urgency: msg.urgency.as_str().to_string(),
-            payload: msg.payload.clone(),
-            created_at: msg.created_at,
-            workstream: msg.workstream.clone(),
-            attachments: msg.attachments.clone().unwrap_or_default(),
-        },
-    );
-}
-
 pub fn routes() -> axum::Router<AppState> {
     axum::Router::new()
         .route("/agents/{id}/priority", post(post_priority))
@@ -197,10 +175,8 @@ async fn get_inbox(
     Path(id): Path<String>,
     Query(query): Query<InboxQuery>,
 ) -> Response {
-    match db::get_agent(&state.pool, &id).await {
-        Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found", "Agent not found"),
-        Err(e) => return db_error(e),
-        _ => {}
+    if let Err(resp) = require_agent(&state.pool, &id).await {
+        return resp;
     }
 
     match db::get_agent_inbox(&state.pool, &id, query.include_processed).await {
@@ -218,10 +194,8 @@ async fn get_outbox(
         return resp;
     }
 
-    match db::get_agent(&state.pool, &id).await {
-        Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found", "Agent not found"),
-        Err(e) => return db_error(e),
-        _ => {}
+    if let Err(resp) = require_agent(&state.pool, &id).await {
+        return resp;
     }
 
     match db::get_agent_outbox(&state.pool, &id, query.limit, query.offset).await {
@@ -397,7 +371,7 @@ async fn post_message_impl(
                 payload_preview = %truncate(&body.payload, 200),
                 "User message received via HTTP API"
             );
-            emit_message_sent(&state.events, &msg);
+            events::emit_message_sent(&state.events, &msg);
             (StatusCode::CREATED, Json(msg)).into_response()
         }
         Err(response) => response,
@@ -554,7 +528,7 @@ async fn handle_callback_response(
                     payload_preview = %callback_payload_log_preview(None, payload),
                     "User callback response received via HTTP API"
                 );
-                emit_message_sent(&state.events, &message);
+                events::emit_message_sent(&state.events, &message);
                 (StatusCode::CREATED, Json(message)).into_response()
             }
             Ok(None) => error_response(
@@ -678,7 +652,7 @@ async fn handle_callback_response(
                 payload_preview = %callback_payload_log_preview(callback.purpose.as_deref(), payload),
                 "User callback response received via HTTP API"
             );
-            emit_message_sent(&state.events, &msg);
+            events::emit_message_sent(&state.events, &msg);
             (StatusCode::CREATED, Json(msg)).into_response()
         }
         Err(e) => db_error(e),
@@ -862,10 +836,8 @@ pub(crate) async fn clear_inbox_inner(
 }
 
 async fn clear_inbox(State(state): State<AppState>, Path(agent_id): Path<String>) -> Response {
-    match db::get_agent(&state.pool, &agent_id).await {
-        Ok(Some(_)) => {}
-        Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found", "Agent not found"),
-        Err(e) => return db_error(e),
+    if let Err(resp) = require_agent(&state.pool, &agent_id).await {
+        return resp;
     }
 
     let outcome = match clear_inbox_inner(&state, &agent_id).await {

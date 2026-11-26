@@ -55,15 +55,3 @@ pub async fn get_file_read(
         })
     })
 }
-
-/// Delete all file reads for an agent (used when agent is terminated).
-pub async fn delete_file_reads_for_agent(
-    pool: &SqlitePool,
-    agent_id: &str,
-) -> Result<u64, sqlx::Error> {
-    let result = sqlx::query("DELETE FROM file_reads WHERE agent_id = ?")
-        .bind(agent_id)
-        .execute(pool)
-        .await?;
-    Ok(result.rows_affected())
-}

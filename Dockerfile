@@ -170,7 +170,7 @@ COPY --from=builder /app/static /app/static
 
 # Saturn baseline config from the runtime repo's extra-context. Fly-specific
 # overrides (paths, GitHub callback URL, etc.) come from env vars in
-# fly.tenant.toml — see SATURN_DATABASE__PATH etc. there.
+# scripts/lib/tenant-env.sh — see SATURN_DATABASE__PATH etc. there.
 COPY saturn/saturn.docker.toml /app/saturn.toml
 
 # Caddyfile + entrypoint.
@@ -214,7 +214,7 @@ RUN useradd --home-dir /data/workspace --shell /bin/bash agent
 # The DBs are protected from agent reads by the 0700 /data/state directory: the
 # unprivileged `agent` user the bash tool drops to cannot traverse it, so the
 # 0644 DB files inside are unreachable. SATURN_DATABASE__PATH / VIZ_DB_PATH
-# point into /data/state (see fly.tenant.toml / tenant-env.sh); uploads +
+# point into /data/state (see scripts/lib/tenant-env.sh); uploads +
 # workspace leaves and shared scratch stay agent-owned. One volume per Fly Machine.
 VOLUME ["/data"]
 

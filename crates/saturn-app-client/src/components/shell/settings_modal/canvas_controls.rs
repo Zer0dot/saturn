@@ -1,5 +1,7 @@
 use dioxus::prelude::*;
 
+use super::SettingsSection;
+
 use crate::helpers::errors::report_api_error;
 use crate::models::{DispatcherState, GraphState, ToastKind, ToastState, UiState};
 use crate::net::api;
@@ -15,16 +17,8 @@ pub fn CanvasControlsSection() -> Element {
     let (live_count, _) = graph.read().live_executing_counts();
 
     rsx! {
-        div {
-            class: "p-4 flex flex-col gap-3",
-            h4 {
-                class: "text-xs font-semibold uppercase tracking-wide text-gray-400",
-                "Canvas Controls"
-            }
-            p {
-                class: "text-xs text-gray-500",
-                "Pause the dispatcher, cap how many agents run at once, or run a canvas-wide halt or inbox clear."
-            }
+        SettingsSection {
+            title: "Canvas Controls", description: "Pause the dispatcher, cap how many agents run at once, or run a canvas-wide halt or inbox clear.",
             PauseRow {}
             ConcurrencyRow {}
             div {

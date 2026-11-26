@@ -207,6 +207,20 @@ pub fn ephemeral_tool_denied(name: &str, is_ephemeral: bool, is_skill_scout: boo
 mod tests {
     use super::is_ephemeral_disabled;
 
+    #[test]
+    fn builtin_names_match_tool_definitions() {
+        let defined: std::collections::BTreeSet<String> = super::get_tool_definitions()
+            .iter()
+            .map(|tool| tool.name.to_string())
+            .collect();
+        let listed: std::collections::BTreeSet<String> = super::builtin_tool_names()
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+        assert_eq!(listed.len(), super::builtin_tool_names().len());
+        assert_eq!(defined, listed);
+    }
+
     // Locks the gated list — new state-mutating tools must be added here too.
 
     #[test]

@@ -2,7 +2,6 @@
 //! agent in the session, from any user or agent.
 
 use dioxus::prelude::*;
-use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 
 use crate::components::shell::question_answer::QuestionText;
@@ -353,9 +352,14 @@ fn StatusBlock(status: AskedQuestionStatus, fork_id: String) -> Element {
     // Resolved cards skip the read so they stop re-rendering on stream chunks.
     let streaming = use_context::<Signal<StreamingState>>();
     let pending = matches!(status, AskedQuestionStatus::Pending);
-    let live = pending
-        .then(|| streaming.read().streams.get(&fork_id).cloned())
-        .flatten();
+    let live_stream = use_memo(use_reactive!(|fork_id, pending| {
+        if pending {
+            streaming.read().streams.get(&fork_id).cloned()
+        } else {
+            None
+        }
+    }));
+    let live = live_stream();
 
     // `stream_end` clears the buffer at every tool round and just before the
     // answer lands; holding the last text keeps the panel from blinking back
@@ -510,7 +514,7 @@ pub fn AskedComposer(agent_id: String) -> Element {
         let _ = drafts.read();
         let _ = aid.read();
         let id = textarea_id_for_effect.clone();
-        let cb = Closure::once(move || {
+        crate::helpers::dom::next_frame(move || {
             if let Some(ta) = web_sys::window()
                 .and_then(|w| w.document())
                 .and_then(|d| d.get_element_by_id(&id))
@@ -523,10 +527,6 @@ pub fn AskedComposer(agent_id: String) -> Element {
                 let _ = style.set_property("height", &format!("{clamped}px"));
             }
         });
-        if let Some(win) = web_sys::window() {
-            let _ = win.request_animation_frame(cb.as_ref().unchecked_ref());
-        }
-        cb.forget();
     });
 
     let textarea_id = format!("asked-composer-{}", aid.read());

@@ -472,8 +472,6 @@ fn repo_root() -> Result<PathBuf> {
     }
 }
 
-/// Ask cargo where the runtime's binaries land — `CARGO_TARGET_DIR` and
-/// friends make `<root>/target` a bad guess.
 fn spawn_saturn(bin: &Path, dir: &Path) -> Result<std::process::Child> {
     let log = std::fs::File::create(dir.join("saturn.log"))?;
     let mut cmd = std::process::Command::new(bin);
@@ -514,6 +512,8 @@ fn resolve_saturn_binary(build: bool) -> Result<PathBuf> {
     saturn_binary(&repo_root()?.join("saturn/Cargo.toml"), build)
 }
 
+/// Ask cargo where the runtime's binaries land — `CARGO_TARGET_DIR` and
+/// friends make `<root>/target` a bad guess.
 fn saturn_binary(manifest: &Path, build: bool) -> Result<PathBuf> {
     if build {
         eprintln!("building saturn (debug)…");

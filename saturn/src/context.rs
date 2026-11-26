@@ -4,7 +4,6 @@ pub mod calibration;
 pub(crate) mod ingress;
 mod working_history;
 
-use crate::config::ContextConfig;
 use crate::db;
 use crate::events::{self, SystemEvent};
 use crate::executor::llm_retry::{retry_operation, RetryError, RetryScope};
@@ -143,11 +142,11 @@ impl RequestAccounting {
 
 pub(crate) fn request_accounting(
     messages: &[ChatMessage],
-    tools: &[genai::chat::Tool],
+    tool_schema_tokens: usize,
 ) -> RequestAccounting {
     let mut accounting = RequestAccounting {
         history_tokens: 0,
-        tool_schema_tokens: count_tools_def_tokens(tools),
+        tool_schema_tokens,
         native_tool_tokens: 0,
     };
     for message in messages {
@@ -175,32 +174,6 @@ pub fn count_tools_def_tokens(tools: &[genai::chat::Tool]) -> usize {
             count_tokens(&json_str)
         })
         .sum()
-}
-
-/// Returns `Some(token_count)` if history exceeds the threshold, else `None`.
-/// Use `get_history_with_token_count` instead to avoid a double load.
-pub async fn needs_compaction(
-    pool: &SqlitePool,
-    agent_id: &str,
-    config: &ContextConfig,
-) -> Result<Option<usize>, sqlx::Error> {
-    let history = db::get_history_messages(pool, agent_id).await?;
-    let token_count = count_history_tokens(&history);
-    if token_count >= config.compact_threshold {
-        Ok(Some(token_count))
-    } else {
-        Ok(None)
-    }
-}
-
-/// Loads history and token count together; avoids two separate calls.
-pub async fn get_history_with_token_count(
-    pool: &SqlitePool,
-    agent_id: &str,
-) -> Result<(Vec<ChatMessage>, usize), sqlx::Error> {
-    let history = db::get_history_messages(pool, agent_id).await?;
-    let token_count = count_history_tokens(&history);
-    Ok((history, token_count))
 }
 
 /// Summary message stored at the head of history after compaction.
@@ -444,7 +417,11 @@ pub(crate) async fn compact_history_with_reconciliation(
             });
         }
     }
-    ingress::check_request(messages, &[], input_budget.unwrap_or(200_000))?;
+    ingress::check_request(
+        messages,
+        &ingress::RequestTools::NONE,
+        input_budget.unwrap_or(200_000),
+    )?;
     let mut summary_text = retry_operation(
         pool, events, agent_id, retry, interrupt_rx, scope,
         || async {
@@ -955,7 +932,7 @@ mod tests {
         let tools = vec![genai::chat::Tool::new("lookup")
             .with_description("a schema")
             .with_schema(serde_json::json!({"type":"object"}))];
-        let accounting = request_accounting(&messages, &tools);
+        let accounting = request_accounting(&messages, count_tools_def_tokens(&tools));
         assert_eq!(accounting.history_tokens, count_history_tokens(&messages));
         assert_eq!(
             accounting.tool_schema_tokens,

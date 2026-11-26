@@ -8,7 +8,7 @@
 # dispatches this with version=X.Y.Z (it fails unless X.Y.Z is the published
 # Latest), waits for the run and checks the :latest digest. Re-running it after a
 # partial failure skips the publish. The release repo has no workflows, so a
-# publish cannot trigger this itself; there is no scheduled backstop.
+# publish cannot trigger this itself.
 #
 # Never rolls :latest back to an older version label (e.g. while a newer
 # release is still unpublished) unless dispatched with allow_downgrade=true —
@@ -57,7 +57,7 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run }}
           ALLOW_DOWNGRADE: ${{ inputs.allow_downgrade }}
           # A held downgrade only warns on a dry run.
-          STRICT: ${{ github.event_name == 'workflow_dispatch' && !inputs.dry_run }}
+          STRICT: ${{ !inputs.dry_run }}
         run: python3 .github/scripts/selfhost-promote.py
       - name: Log in to ghcr.io
         if: steps.plan.outputs.promote == 'true'

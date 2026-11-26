@@ -55,7 +55,7 @@ pub async fn exec(ctx: &ToolContext<'_>, name: &str, args: &Value) -> ToolResult
         _ => Err("Unknown shell operation".into()),
     };
     match result {
-        Ok(value) => ToolResult::Success(serde_json::from_str(&value).expect("shell JSON")),
+        Ok(value) => ToolResult::Success(value),
         Err(error) => ToolResult::Error(error),
     }
 }

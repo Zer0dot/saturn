@@ -1,4 +1,4 @@
-//! Tests for the curated MCP catalog: `list_common_integrations`,
+//! Tests for the curated integration catalog: `list_common_integrations`,
 //! `install_common_integration`, and the post-credential-completion seed
 //! hook that wakes catalog-installed watchers.
 
@@ -92,24 +92,16 @@ fn install_common_integration_description_explains_credential_reuse() {
 
 #[test]
 fn telegram_entry_is_shaped_correctly() {
-    // Catalog β: Telegram = watcher (Collect + long-poll) + http
-    // integration (UrlInline + ReuseFromCompanionWatcher), no MCP.
+    // Telegram = watcher (Collect + long-poll) + http integration
+    // (UrlInline + ReuseFromCompanionWatcher).
     let entry = find_by_slug("telegram").expect("telegram must exist in catalog");
     assert_eq!(entry.name, "Telegram");
     assert!(entry.tags.iter().any(|t| t == "chat"));
-    assert!(
-        entry.mcp.is_none(),
-        "telegram must NOT have an MCP half (catalog β)"
-    );
     let watcher = entry.watcher.expect("telegram must have watcher half");
     assert_eq!(watcher.interval_seconds, 0);
-    match watcher.credential_strategy {
-        WatcherCredentialStrategy::Collect { specs } => {
-            assert_eq!(specs.len(), 1);
-            assert_eq!(specs[0].name, "TELEGRAM_BOT_TOKEN");
-        }
-        _ => panic!("telegram watcher must Collect (it's the credential-collecting half)"),
-    }
+    let WatcherCredentialStrategy::Collect { specs } = watcher.credential_strategy;
+    assert_eq!(specs.len(), 1);
+    assert_eq!(specs[0].name, "TELEGRAM_BOT_TOKEN");
     assert!(
         entry.http_integration.is_some(),
         "telegram must have http_integration half for outbound"
@@ -157,34 +149,13 @@ fn telegram_send_message_warns_chat_id_must_be_numeric() {
 
 #[test]
 fn every_catalog_entry_has_at_least_one_half() {
-    // Catalog entries need an MCP or watcher half, else nothing to install.
+    // Catalog entries need a watcher or HTTP half, else nothing to install.
     for entry in catalog() {
         assert!(
-            entry.mcp.is_some() || entry.watcher.is_some(),
-            "catalog entry '{}' has neither mcp nor watcher half",
+            entry.watcher.is_some() || entry.http_integration.is_some(),
+            "catalog entry '{}' has neither watcher nor http half",
             entry.slug
         );
-    }
-}
-
-#[test]
-fn every_catalog_entry_with_reuse_strategy_has_companion_mcp() {
-    // ReuseFromCompanionMcp without an mcp half is unrecoverable at install
-    // time; guard at the catalog-data level so misconfigured entries never ship.
-    for entry in catalog() {
-        let Some(watcher) = entry.watcher.as_ref() else {
-            continue;
-        };
-        if matches!(
-            watcher.credential_strategy,
-            WatcherCredentialStrategy::ReuseFromCompanionMcp { .. }
-        ) {
-            assert!(
-                entry.mcp.is_some(),
-                "catalog entry '{}' has ReuseFromCompanionMcp watcher but no companion MCP",
-                entry.slug
-            );
-        }
     }
 }
 

@@ -28,6 +28,5 @@ pub struct CurrentUserState {
 /// Registry of users keyed by id; empty single-user, lazily filled via `GET /users`.
 #[derive(Default, Clone)]
 pub struct UsersState {
-    #[allow(dead_code)] // populated by `fetch_users()` later
     pub users: HashMap<String, User>,
 }

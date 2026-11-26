@@ -5,7 +5,6 @@
 //! stage as `*.import`; [`apply_staged`] swaps it in at next boot — no live
 //! pool hot-swap.
 
-#[cfg(target_os = "linux")]
 mod import_archive;
 #[cfg(target_os = "linux")]
 pub mod import_new;
@@ -104,7 +103,7 @@ pub async fn stage_import(
         runtime: runtime_tmp,
         viz: viz_tmp,
         user: user_tmp,
-    } = unpack_members(archive_bytes, work.path(), max_total_bytes)?;
+    } = import_archive::unpack(archive_bytes, work.path(), max_total_bytes)?;
     let runtime_tmp = runtime_tmp.ok_or(BackupError::MissingRuntimeDb)?;
 
     validate_runtime_db(&runtime_tmp).await?;
@@ -464,15 +463,7 @@ async fn validate_user_db(path: &Path) -> Result<(), BackupError> {
     let conn = open_readonly(path).await?;
     let result = async {
         integrity_check(&conn).await?;
-        let found: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM schema_migrations")
-            .fetch_one(&conn)
-            .await
-            .unwrap_or(0);
-        let max = crate::db::user_store::LATEST_USER_STORE_MIGRATION_ID;
-        if found > max {
-            return Err(BackupError::SchemaTooNew { found, max });
-        }
-        Ok(())
+        check_schema_ceiling(&conn, crate::db::user_store::LATEST_USER_STORE_MIGRATION_ID).await
     }
     .await;
     conn.close().await;
@@ -537,17 +528,7 @@ async fn validate_runtime_db(path: &Path) -> Result<(), BackupError> {
     let conn = open_readonly(path).await?;
     let result = async {
         integrity_check(&conn).await?;
-        // Missing schema_migrations (NULL→0) is fine; migrations run forward at boot.
-        let found: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM schema_migrations")
-            .fetch_one(&conn)
-            .await
-            .unwrap_or(0);
-        if found > crate::db::LATEST_MIGRATION_ID {
-            return Err(BackupError::SchemaTooNew {
-                found,
-                max: crate::db::LATEST_MIGRATION_ID,
-            });
-        }
+        check_schema_ceiling(&conn, crate::db::LATEST_MIGRATION_ID).await?;
         // Sanity: a real runtime DB has the agents table.
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM agents")
             .fetch_one(&conn)
@@ -577,6 +558,18 @@ async fn open_readonly(path: &Path) -> Result<SqlitePool, BackupError> {
         .max_connections(1)
         .connect_with(opts)
         .await?)
+}
+
+/// Missing schema_migrations (NULL→0) is fine; migrations run forward at boot.
+async fn check_schema_ceiling(conn: &SqlitePool, max: i64) -> Result<(), BackupError> {
+    let found: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM schema_migrations")
+        .fetch_one(conn)
+        .await
+        .unwrap_or(0);
+    if found > max {
+        return Err(BackupError::SchemaTooNew { found, max });
+    }
+    Ok(())
 }
 
 async fn integrity_check(conn: &SqlitePool) -> Result<(), BackupError> {
@@ -609,69 +602,6 @@ fn pack_tar_gz(members: &[(&Path, &str)]) -> Result<Vec<u8>, BackupError> {
             .map_err(|e| BackupError::Archive(e.to_string()))?;
     }
     Ok(buf)
-}
-
-/// Extract only the known members into `dest_dir`, enforcing a streaming
-/// decompressed-size budget. Returns `(runtime_db, viz_db)` paths. Rejects
-/// traversal and non-file entries; ignores unknown members.
-fn unpack_members(
-    archive_bytes: &[u8],
-    dest_dir: &Path,
-    max_total_bytes: u64,
-) -> Result<Members, BackupError> {
-    use flate2::read::GzDecoder;
-    use std::io::Read;
-
-    let decoder = GzDecoder::new(archive_bytes);
-    let mut archive = tar::Archive::new(decoder);
-    let entries = archive
-        .entries()
-        .map_err(|e| BackupError::Archive(e.to_string()))?;
-
-    let mut members = Members::default();
-    let mut total: u64 = 0;
-
-    for entry in entries {
-        let mut entry = entry.map_err(|e| BackupError::Archive(e.to_string()))?;
-        if !entry.header().entry_type().is_file() {
-            continue;
-        }
-        let path = entry
-            .path()
-            .map_err(|e| BackupError::Archive(e.to_string()))?
-            .into_owned();
-        // Match on the exact top-level member name; ignore anything else.
-        let name = match path.to_str() {
-            Some(RUNTIME_DB_MEMBER) => RUNTIME_DB_MEMBER,
-            Some(VIZ_DB_MEMBER) => VIZ_DB_MEMBER,
-            Some(USER_DB_MEMBER) => USER_DB_MEMBER,
-            _ => continue,
-        };
-
-        // Streaming budget so a gzip bomb can't OOM before the cap trips.
-        let remaining = max_total_bytes.saturating_sub(total);
-        let mut buf = Vec::new();
-        entry
-            .by_ref()
-            .take(remaining.saturating_add(1))
-            .read_to_end(&mut buf)?;
-        total = total.saturating_add(buf.len() as u64);
-        if total > max_total_bytes {
-            return Err(BackupError::TooLarge {
-                cap: max_total_bytes,
-            });
-        }
-
-        let dest = dest_dir.join(name);
-        std::fs::write(&dest, &buf)?;
-        match name {
-            RUNTIME_DB_MEMBER => members.runtime = Some(dest),
-            VIZ_DB_MEMBER => members.viz = Some(dest),
-            _ => members.user = Some(dest),
-        }
-    }
-
-    Ok(members)
 }
 
 /// Recognised archive members, unpacked to scratch files.
@@ -880,7 +810,7 @@ mod tests {
 
         let out = tempfile::TempDir::new().unwrap();
         let Members { runtime, viz, .. } =
-            unpack_members(&bytes, out.path(), 64 * 1024 * 1024).unwrap();
+            import_archive::unpack(bytes.as_slice(), out.path(), 64 * 1024 * 1024).unwrap();
         assert!(viz.is_none(), "no viz_path configured → no viz member");
         let runtime = runtime.unwrap();
         let raw = std::fs::read(&runtime).unwrap();
@@ -1020,7 +950,7 @@ mod tests {
             .await
             .unwrap();
         let out = tempfile::TempDir::new().unwrap();
-        let viz_member = unpack_members(&bytes, out.path(), 64 * 1024 * 1024)
+        let viz_member = import_archive::unpack(bytes.as_slice(), out.path(), 64 * 1024 * 1024)
             .unwrap()
             .viz;
         let viz_snap = open_readonly(&viz_member.expect("viz member present"))
@@ -1149,7 +1079,7 @@ mod tests {
 
         let out = tempfile::TempDir::new().unwrap();
         let Members { runtime, user, .. } =
-            unpack_members(&bytes, out.path(), 64 * 1024 * 1024).unwrap();
+            import_archive::unpack(bytes.as_slice(), out.path(), 64 * 1024 * 1024).unwrap();
         let (runtime, user) = (runtime.unwrap(), user.expect("user.db member"));
         let runtime_tables = table_names(&runtime).await;
         assert!(runtime_tables.iter().any(|t| t == "agents"));
@@ -1342,7 +1272,6 @@ mod tests {
 
     #[tokio::test]
     async fn stage_import_rejects_archive_without_runtime_db() {
-        // A tar.gz with only an unrelated member.
         let mut buf = Vec::new();
         {
             use flate2::write::GzEncoder;
@@ -1353,7 +1282,7 @@ mod tests {
             let mut h = tar::Header::new_gnu();
             h.set_size(data.len() as u64);
             h.set_cksum();
-            tb.append_data(&mut h, "readme.txt", &data[..]).unwrap();
+            tb.append_data(&mut h, VIZ_DB_MEMBER, &data[..]).unwrap();
             tb.into_inner().unwrap().finish().unwrap();
         }
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1362,6 +1291,42 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, BackupError::MissingRuntimeDb));
+    }
+
+    #[tokio::test]
+    async fn stage_import_rejects_unknown_and_duplicate_members() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = tmp.path().join("live.db");
+        let pool = crate::db::create_pool(&crate::config::DatabaseConfig {
+            path: db.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        crate::db::run_migrations(&pool).await.unwrap();
+        let snap = tmp.path().join("snap.db");
+        vacuum_into(&pool, &snap).await.unwrap();
+        pool.close().await;
+        let dest = tmp.path().join("saturn.db");
+        let dest = dest.to_str().unwrap();
+        let ok = pack_tar_gz(&[(&snap, RUNTIME_DB_MEMBER)]).unwrap();
+        stage_import(&ok, dest, None, 64 << 20).await.unwrap();
+        for members in [
+            vec![
+                (snap.as_path(), RUNTIME_DB_MEMBER),
+                (snap.as_path(), "extra.db"),
+            ],
+            vec![
+                (snap.as_path(), RUNTIME_DB_MEMBER),
+                (snap.as_path(), RUNTIME_DB_MEMBER),
+            ],
+        ] {
+            let bytes = pack_tar_gz(&members).unwrap();
+            let err = stage_import(&bytes, dest, None, 64 << 20)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, BackupError::Archive(_)), "{err:?}");
+        }
     }
 
     #[tokio::test]
@@ -1795,7 +1760,8 @@ mod tests {
         let bytes = export_bundle(&pool, &db_str, None, &mine.id).await.unwrap();
 
         let out = tempfile::TempDir::new().unwrap();
-        let Members { user, .. } = unpack_members(&bytes, out.path(), 64 * 1024 * 1024).unwrap();
+        let Members { user, .. } =
+            import_archive::unpack(bytes.as_slice(), out.path(), 64 * 1024 * 1024).unwrap();
         let snap = open_readonly(&user.expect("user.db member")).await.unwrap();
         for (sql, expected) in [
             ("SELECT COUNT(*) FROM tool_pins", 1),

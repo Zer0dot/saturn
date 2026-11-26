@@ -98,16 +98,9 @@ pub async fn save_github_installation(
     })
 }
 
-/// Clears the GitHub App installation, and this canvas's repo pool and
-/// per-agent extras. The canvas's recorded mode survives, narrowed: `All`
-/// stays `All`, anything else (a selection whose repositories are gone, an
-/// unreadable record, rows never recorded) becomes `None`, so reconnecting
-/// never widens it. With no installation to record it under, the narrowed
-/// `None` is kept under [`NO_INSTALLATION`], which every connection reads
-/// as replaced. Only a canvas that recorded nothing starts over. Other
-/// canvases drop theirs when they next read them under a different
-/// installation. Idempotent, local-only — does not uninstall the App on
-/// GitHub.
+/// Clears the installation, repo pool and per-agent extras. The recorded mode
+/// is narrowed, never widened: `All` stays, anything else becomes `None`
+/// (kept under [`NO_INSTALLATION`]). Local-only; idempotent.
 pub async fn clear_github_installation(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let installation: Option<i64> =

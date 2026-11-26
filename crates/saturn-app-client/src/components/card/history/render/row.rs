@@ -18,12 +18,12 @@ pub(in crate::components::card::history) fn HistoryItemRow(
     agent_id: String,
     agent_is_fork: bool,
     agent_title: String,
-    expanded_keys: std::collections::HashSet<String>,
+    is_expanded: bool,
+    child_expanded: Vec<String>,
     tick: u64,
     on_toggle_key: EventHandler<String>,
 ) -> Element {
     let entry_dom_id = format!("history-entry-{}", item.timestamp_id());
-    let is_expanded = expanded_keys.contains(&item_key);
     let self_key = item_key.clone();
     let current_user = use_context::<Signal<CurrentUserState>>();
     let current_user_id = current_user.read().user.as_ref().map(|u| u.id.clone());
@@ -83,7 +83,7 @@ pub(in crate::components::card::history) fn HistoryItemRow(
                         batch_label: comm_label.clone(),
                         items: items.clone(),
                         batch_expanded: is_expanded,
-                        child_expanded: expanded_keys.clone(),
+                        child_expanded: child_expanded.clone(),
                         on_toggle_self: {
                             let k = self_key.clone();
                             move |_| on_toggle_key.call(k.clone())
@@ -110,7 +110,7 @@ pub(in crate::components::card::history) fn HistoryItemRow(
                     ToolUseGroupRow {
                         items: items.clone(),
                         group_expanded: is_expanded,
-                        child_expanded: expanded_keys.clone(),
+                        child_expanded: child_expanded.clone(),
                         on_toggle_self: {
                             let k = self_key.clone();
                             move |_| on_toggle_key.call(k.clone())
@@ -120,5 +120,67 @@ pub(in crate::components::card::history) fn HistoryItemRow(
                 },
             }
         }
+    }
+}
+
+/// Keys of this item's expanded children (batch items / grouped calls).
+pub(in crate::components::card::history) fn expanded_children(
+    item: &DisplayItem,
+    expanded: &std::collections::HashSet<String>,
+) -> Vec<String> {
+    match item {
+        DisplayItem::ToolUseBatch { items, .. } => items
+            .iter()
+            .filter(|i| expanded.contains(&i.key))
+            .map(|i| i.key.clone())
+            .collect(),
+        DisplayItem::ToolUseGroup { items, .. } => items
+            .iter()
+            .filter_map(|i| match i {
+                DisplayItem::ToolUse { key, .. } if expanded.contains(key) => Some(key.clone()),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::components::card::history::items::ToolBatchItem;
+    use std::collections::HashSet;
+
+    fn tool(key: &str) -> DisplayItem {
+        DisplayItem::ToolUse {
+            key: key.into(),
+            tool_name: "t".into(),
+            comm: None,
+            call_entry: None,
+            result_entry: None,
+        }
+    }
+
+    #[test]
+    fn expanded_children_lists_only_expanded_child_keys() {
+        let open: HashSet<String> = ["g1".into(), "c2".into(), "other".into()].into();
+        let group = DisplayItem::ToolUseGroup {
+            key: "g1".into(),
+            items: vec![tool("c1"), tool("c2")],
+        };
+        assert_eq!(expanded_children(&group, &open), vec!["c2".to_string()]);
+        let batch = DisplayItem::ToolUseBatch {
+            key: "b".into(),
+            tool_name: "t".into(),
+            comm_label: None,
+            items: vec![ToolBatchItem {
+                key: "c2".into(),
+                comm: None,
+                call_entry: None,
+                result_entry: None,
+            }],
+        };
+        assert_eq!(expanded_children(&batch, &open), vec!["c2".to_string()]);
+        assert!(expanded_children(&tool("c2"), &open).is_empty());
     }
 }

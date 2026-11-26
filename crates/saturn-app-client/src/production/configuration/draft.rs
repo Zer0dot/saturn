@@ -1,7 +1,7 @@
 use super::lifecycle::{changed_override, Override};
 
-// Mirrors the existing runtime is_valid_reasoning_effort vocabulary.
-pub const REASONING_EFFORTS: [&str; 6] = ["off", "low", "medium", "high", "xhigh", "max"];
+pub const REASONING_EFFORTS: [&str; 6] =
+    saturn_app_client::surfaces::settings::providers::ladder::effort_ids();
 
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub struct AgentValues {

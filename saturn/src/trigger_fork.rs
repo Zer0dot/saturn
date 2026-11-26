@@ -217,19 +217,10 @@ pub async fn spawn_ask_fork(
             to: fork.id.clone(),
         },
     );
-    events::emit(
+    events::emit_message_sent_with_payload(
         events,
-        SystemEvent::MessageSent {
-            id: msg.id.clone(),
-            sender: p.asker,
-            to: fork.id.clone(),
-            workstream: p.workstream.map(|s| s.to_string()),
-            msg_type: MessageType::CallbackRequest.as_str().to_string(),
-            urgency: "normal".to_string(),
-            payload: p.event_payload.unwrap_or(p.payload).to_string(),
-            created_at: msg.created_at,
-            attachments: Vec::new(),
-        },
+        &msg,
+        p.event_payload.unwrap_or(p.payload).to_string(),
     );
 
     Ok((fork, callback))
@@ -338,20 +329,7 @@ pub(crate) fn emit_question_round(
             to: round.fork.id.clone(),
         },
     );
-    events::emit(
-        events,
-        SystemEvent::MessageSent {
-            id: message.id.clone(),
-            sender: message.sender.clone(),
-            to: message.to_agent.clone(),
-            workstream: message.workstream.clone(),
-            msg_type: message.msg_type.as_str().into(),
-            urgency: message.urgency.as_str().into(),
-            payload: message.payload.clone(),
-            created_at: message.created_at,
-            attachments: Vec::new(),
-        },
-    );
+    events::emit_message_sent(events, message);
     let event = match asker {
         MessageSender::User(id) => SystemEvent::UserAskAgent {
             user_id: id.clone(),

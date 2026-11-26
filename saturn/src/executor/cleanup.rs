@@ -117,26 +117,11 @@ impl ExecutorContext {
         retry: &mut super::llm_retry::RetryState,
     ) -> Result<(), ExecutorError> {
         // Compact now so the next message doesn't wait.
-        let mut history = self
-            .retry_read(&agent.id, retry, interrupt_rx, || {
-                db::get_history_messages(&self.pool, &agent.id)
-            })
+        let (history, _) = self
+            .load_provider_history(&agent.id, false, retry, interrupt_rx)
             .await?;
-        history = crate::context::reference_history_with_retry(
-            &self.pool,
-            &self.events,
-            &agent.id,
-            &history,
-            Some(self.archive()),
-            retry,
-            interrupt_rx,
-            super::llm_retry::RetryScope::Turn,
-        )
-        .await?;
-        self.normalize_history_for_provider(&agent.id, &mut history);
-        self.bound_context(&mut history)?;
         let token_count = context::count_history_tokens(&history);
-        if token_count >= self.compaction_trigger() {
+        if token_count >= self.compaction_trigger(self.input_budget()) {
             info!(agent_id = %agent.id, tokens = token_count, "Post-turn compaction triggered");
             match self
                 .compact_with_retry(&agent.id, token_count, Some(interrupt_rx), retry)

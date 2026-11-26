@@ -452,8 +452,8 @@ fn codex_catalog_configured(status: &crate::models::CodexStatus) -> bool {
 /// Retire manual-refresh progress when the authoritative shared status stops
 /// being authenticated. The status read deliberately lives inside the effect,
 /// making invalidation a Dioxus dependency for an already-mounted row.
-fn use_codex_refresh_progress_guard(
-    codex_status: Signal<Option<crate::models::CodexStatus>>,
+fn use_refresh_progress_guard<S: crate::models::SignInStatus + 'static>(
+    status: Signal<Option<S>>,
     mut refreshing_models: Signal<bool>,
     enabled: bool,
 ) {
@@ -461,10 +461,7 @@ fn use_codex_refresh_progress_guard(
         if !enabled {
             return;
         }
-        let authenticated = codex_status
-            .read()
-            .as_ref()
-            .is_some_and(|s| s.connected && !s.needs_relogin);
+        let authenticated = status.read().as_ref().is_some_and(S::is_authenticated);
         if !authenticated && refreshing_models() {
             refreshing_models.set(false);
         }
@@ -509,7 +506,7 @@ fn CustomProviderRow(
     // is mounted (even while its own request is in flight). Retire stale
     // progress as soon as the shared status closes authenticated actions; the
     // request completion still uses try_write, so an unmounted row is safe.
-    use_codex_refresh_progress_guard(
+    use_refresh_progress_guard(
         codex_status,
         refreshing_models,
         provider.managed_by.as_deref() == Some("codex"),
@@ -522,17 +519,7 @@ fn CustomProviderRow(
         .as_ref()
         .map(|s| (s.connected && !s.needs_relogin, s.needs_relogin))
         .unwrap_or_default();
-    use_effect(move || {
-        if !claude_status
-            .read()
-            .as_ref()
-            .is_some_and(|s| s.connected && !s.needs_relogin)
-            && managed_claude
-        {
-            let mut refreshing_models = refreshing_models;
-            refreshing_models.set(false);
-        }
-    });
+    use_refresh_progress_guard(claude_status, refreshing_models, managed_claude);
     let expanded = open() || force_open;
     let chevron = if expanded { "\u{25be}" } else { "\u{25b8}" };
     let chevron_class = if force_open {
@@ -1293,7 +1280,7 @@ mod tests {
         let running = use_signal(|| true);
         CODEX_STATUS_STASH.with(|s| *s.borrow_mut() = Some(status));
         CODEX_RUNNING_STASH.with(|s| *s.borrow_mut() = Some(running));
-        use_codex_refresh_progress_guard(status, running, true);
+        use_refresh_progress_guard(status, running, true);
         rsx! { div { "guard" } }
     }
 

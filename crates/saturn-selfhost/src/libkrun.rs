@@ -269,13 +269,26 @@ fn spawn_passt_and_connect(passt: &PasstSpec, port_maps: &[PortMap]) -> Result<U
         .context("passt socket path is not UTF-8")?;
     let args = crate::netcfg::passt_args(sock, port_maps);
 
+    spawn_logged("passt", &passt.bin, &args, &passt.log_file, &passt.pid_file)?;
+    connect_retry(&passt.sock, "passt socket")
+}
+
+/// Spawn a host-side net backend with stdout/stderr appended to `log` (or
+/// discarded if it can't open) and record its pid for `down`.
+fn spawn_logged(
+    what: &str,
+    bin: &Path,
+    args: &[String],
+    log: &Path,
+    pid_file: &Path,
+) -> Result<()> {
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&passt.log_file)
+        .open(log)
         .ok();
-    let mut cmd = Command::new(&passt.bin);
-    cmd.args(&args);
+    let mut cmd = Command::new(bin);
+    cmd.args(args);
     match log {
         Some(f) => {
             let err = f.try_clone().ok();
@@ -290,20 +303,20 @@ fn spawn_passt_and_connect(passt: &PasstSpec, port_maps: &[PortMap]) -> Result<U
     }
     let child = cmd
         .spawn()
-        .with_context(|| format!("spawning passt ({})", passt.bin.display()))?;
-    crate::proc::write(&passt.pid_file, child.id() as i32)?;
+        .with_context(|| format!("spawning {what} ({})", bin.display()))?;
+    crate::proc::write(pid_file, child.id() as i32)
+}
 
-    // passt creates the socket then accept()s; connect with a bounded retry so a
-    // slow start doesn't race us. 5s total (250 × 20ms).
-    let mut conn = None;
+/// Connect to a socket the just-spawned backend binds during startup, retrying
+/// for up to 5s (250 × 20ms) so a slow start doesn't race us.
+fn connect_retry(sock: &Path, what: &str) -> Result<UnixStream> {
     for _ in 0..250 {
-        if let Ok(s) = UnixStream::connect(&passt.sock) {
-            conn = Some(s);
-            break;
+        if let Ok(s) = UnixStream::connect(sock) {
+            return Ok(s);
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    conn.with_context(|| format!("connecting to passt socket {}", passt.sock.display()))
+    UnixStream::connect(sock).with_context(|| format!("connecting to {what} {}", sock.display()))
 }
 
 /// Spawn gvproxy host-side and expose the host->guest forward over its API.
@@ -329,42 +342,14 @@ fn spawn_gvproxy_and_expose(gvproxy: &GvproxySpec, port_maps: &[PortMap]) -> Res
     let config = path_str(&gvproxy.config_file)?;
     let args = crate::netcfg::gvproxy_args(vfkit, api, config);
 
-    let log = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&gvproxy.log_file)
-        .ok();
-    let mut cmd = Command::new(&gvproxy.bin);
-    cmd.args(&args);
-    match log {
-        Some(f) => {
-            let err = f.try_clone().ok();
-            cmd.stdout(Stdio::from(f));
-            if let Some(err) = err {
-                cmd.stderr(Stdio::from(err));
-            }
-        }
-        None => {
-            cmd.stdout(Stdio::null()).stderr(Stdio::null());
-        }
-    }
-    let child = cmd
-        .spawn()
-        .with_context(|| format!("spawning gvproxy ({})", gvproxy.bin.display()))?;
-    crate::proc::write(&gvproxy.pid_file, child.id() as i32)?;
-
-    // gvproxy binds its sockets during startup; connect to the API with a
-    // bounded retry so a slow start doesn't race us. 5s total (250 × 20ms).
-    let mut conn = None;
-    for _ in 0..250 {
-        if let Ok(s) = UnixStream::connect(&gvproxy.api_sock) {
-            conn = Some(s);
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let mut conn =
-        conn.with_context(|| format!("connecting to gvproxy API {}", gvproxy.api_sock.display()))?;
+    spawn_logged(
+        "gvproxy",
+        &gvproxy.bin,
+        &args,
+        &gvproxy.log_file,
+        &gvproxy.pid_file,
+    )?;
+    let mut conn = connect_retry(&gvproxy.api_sock, "gvproxy API")?;
 
     // Expose the host->guest forwards (replaces passt -t / krun_set_port_map).
     // One request per pair: the API takes a single mapping, and the connection

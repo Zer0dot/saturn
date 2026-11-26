@@ -1,5 +1,5 @@
 'use strict';
-// Focused real compiled App/CSS regression for #442. No gallery or live provider.
+// Focused real compiled App/CSS regression. No gallery or live provider.
 // Serve a dx open-auth web,ui-production build with serve-ui-production-test.py;
 // run with NODE_PATH=<pinned playwright node_modules> node <this file>.
 // Optional UI_AVATAR_OUTPUT saves computed-state evidence and screenshots.

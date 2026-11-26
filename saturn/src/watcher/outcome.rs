@@ -223,20 +223,7 @@ pub(super) async fn handle_fire(
         .await
         {
             Ok(msg) => {
-                events::emit(
-                    events,
-                    SystemEvent::MessageSent {
-                        id: msg.id,
-                        sender: sender.clone(),
-                        to: target.id.clone(),
-                        msg_type: MessageType::System.as_str().to_string(),
-                        urgency: urgency.as_str().to_string(),
-                        payload: public_payload.clone(),
-                        created_at: msg.created_at,
-                        workstream: None,
-                        attachments: vec![],
-                    },
-                );
+                events::emit_message_sent_with_payload(events, &msg, public_payload.clone());
                 events::emit(
                     events,
                     SystemEvent::TriggerFired {

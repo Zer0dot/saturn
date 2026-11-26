@@ -255,7 +255,7 @@ pub(crate) fn bind(path: &Path) -> Result<UnixListener> {
     let metadata = std::fs::symlink_metadata(parent)?;
     ensure!(
         metadata.is_dir()
-            && metadata.uid() == unsafe { libc::getuid() }
+            && metadata.uid() == unsafe { libc::geteuid() }
             && metadata.permissions().mode() & 0o777 == 0o700,
         "Tailnet socket directory must be owner-only (0700)"
     );
@@ -294,7 +294,7 @@ pub fn run(origin: &str, port: u16, token: &str, run_dir: &Path) -> Result<()> {
             let metadata = std::fs::symlink_metadata(run_dir)?;
             ensure!(
                 metadata.is_dir()
-                    && metadata.uid() == unsafe { libc::getuid() }
+                    && metadata.uid() == unsafe { libc::geteuid() }
                     && metadata.permissions().mode() & 0o022 == 0,
                 "Tailnet runtime directory must be owned by this user and not writable by others"
             );

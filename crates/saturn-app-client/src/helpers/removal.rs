@@ -20,6 +20,21 @@ pub struct RemovalCtx {
     pub drafts: Signal<DraftsState>,
 }
 
+impl RemovalCtx {
+    /// Collects the removal signals from the app-level contexts.
+    pub fn use_ctx() -> Self {
+        Self {
+            graph: use_context(),
+            positions: use_context(),
+            workstreams: use_context(),
+            particles: use_context(),
+            sim: use_context(),
+            ui: use_context(),
+            drafts: use_context(),
+        }
+    }
+}
+
 /// Drop a removed node's graph/position/selection state; returns its
 /// workstream for count cleanup. `permanent` (ephemerals — never restorable)
 /// also drops drafts + card state; restorable persistent agents keep both so
@@ -55,9 +70,7 @@ pub fn remove_agent_node(ctx: RemovalCtx, id: &str, permanent: bool, now_ms: f64
     let RemovalCtx {
         graph,
         positions,
-        mut workstreams,
         mut particles,
-        mut sim,
         ..
     } = ctx;
     // Snapshot BEFORE removal mutates state; a missing position only skips
@@ -68,15 +81,47 @@ pub fn remove_agent_node(ctx: RemovalCtx, id: &str, permanent: bool, now_ms: f64
             crate::helpers::color::burst_color(n),
         )
     });
+    drop_node_and_wake(ctx, id, permanent);
+    if let Some((Some((bx, by)), color)) = burst {
+        particles.write().spawn_burst(bx, by, color, now_ms);
+    }
+}
+
+/// `drop_node_state` plus workstream decrement and sim wake; no burst.
+pub fn drop_node_and_wake(ctx: RemovalCtx, id: &str, permanent: bool) {
+    let RemovalCtx {
+        mut workstreams,
+        mut sim,
+        ..
+    } = ctx;
     // Bind before `if let` — body writes other signals.
     let ws = drop_node_state(ctx, id, permanent);
     if let Some(ws_id) = ws {
         workstreams.write().decrement(&ws_id);
     }
-    if let Some((Some((bx, by)), color)) = burst {
-        particles.write().spawn_burst(bx, by, color, now_ms);
-    }
     sim.write().running = true;
+}
+
+/// Undo an optimistic restore: drop the node, its card, and the open panel.
+pub fn rollback_restore(ctx: RemovalCtx, id: &str) {
+    let mut ui = ctx.ui;
+    let was_selected = ui.peek().selected_node.as_deref() == Some(id);
+    drop_node_state(ctx, id, false);
+    let mut ui_w = ui.write();
+    ui_w.cards.remove(id);
+    if was_selected {
+        ui_w.agent_panel_open = false;
+    }
+}
+
+/// Terminate server-side, then remove the node when the server confirms it
+/// is gone. Returns the raw terminate result for caller-side reporting.
+pub async fn delete_and_remove(ctx: RemovalCtx, id: &str, ephemeral: bool) -> Result<(), String> {
+    let result = crate::net::api::terminate_agent(id).await;
+    if delete_confirms_removal(&result) {
+        remove_agent_node(ctx, id, ephemeral, js_sys::Date::now());
+    }
+    result
 }
 
 /// Success, the benign already-terminated race, or a not-found all confirm

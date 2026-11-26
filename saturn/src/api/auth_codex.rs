@@ -8,6 +8,7 @@
 //! That listener is not part of the main router — it answers on its own port,
 //! unauthenticated, only while a login is live; the `codex` CLI needs 1455 too.
 
+use super::oauth_common::{self, PendingLogin};
 use super::{db_error, error_response, AppState};
 use crate::api::auth::CurrentUser;
 use crate::codex_oauth::{self, REDIRECT_PATH, REDIRECT_PORT};
@@ -19,15 +20,12 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-use subtle::ConstantTimeEq;
+use std::time::Duration;
 
 /// `custom_providers.managed_by` tag for the row this flow owns.
 pub const MANAGED_BY: &str = "codex";
 const DISPLAY_NAME: &str = "Codex";
 const WIRE_PROTOCOL: &str = "openai_resp";
-/// A login the user walks away from must not hold the port forever.
-const LOGIN_TTL: Duration = Duration::from_secs(600);
 /// How often the listener re-checks whether its login is still live.
 const LISTENER_POLL: Duration = Duration::from_secs(1);
 /// Ceiling on one listener's life, drain included. Longer than a login TTL so
@@ -35,14 +33,6 @@ const LISTENER_POLL: Duration = Duration::from_secs(1);
 const LISTENER_DRAIN_MAX: Duration = Duration::from_secs(660);
 /// Renew this far ahead of expiry so a turn never starts on a dying token.
 const REFRESH_SKEW_SECS: i64 = 300;
-
-/// In-flight login. Only one at a time — a second `start` replaces the first,
-/// which is what a user clicking the button twice expects.
-struct PendingLogin {
-    state: String,
-    verifier: String,
-    started: Instant,
-}
 
 /// Login-flow state parked in `AppState`; the callback listener reads it from
 /// a different port, so it cannot live in a request extension.
@@ -75,13 +65,9 @@ impl CodexLoginState {
     /// nonce and PKCE challenge — lets a test drive [`callback_router`] as the
     /// browser would, and check the exchange sends the matching verifier.
     pub fn begin_login_for_test(&self) -> (String, String) {
-        let pkce = codex_oauth::new_pkce();
-        let csrf = codex_oauth::new_state();
-        self.put(PendingLogin {
-            state: csrf.clone(),
-            verifier: pkce.verifier,
-            started: Instant::now(),
-        });
+        let pkce = oauth_common::new_pkce();
+        let csrf = oauth_common::random_token();
+        self.put(PendingLogin::new(csrf.clone(), pkce.verifier));
         (csrf, pkce.challenge)
     }
 
@@ -138,20 +124,12 @@ impl CodexLoginState {
     }
 
     /// Takes the pending login iff `state` matches and it has not expired.
-    /// Constant-time compare: `state` is attacker-supplied. Returns it with
-    /// the epoch current at the moment it was taken;
+    /// Returns it with the epoch current at the moment it was taken;
     /// reading the epoch separately would race a sign-out landing in between.
     fn take_matching(&self, state: &str) -> Option<(PendingLogin, usize)> {
         let mut slots = self.lock();
-        let matches = slots.pending.as_ref().is_some_and(|p| {
-            p.started.elapsed() < LOGIN_TTL && p.state.as_bytes().ct_eq(state.as_bytes()).into()
-        });
-        if matches {
-            let epoch = slots.logout_epoch;
-            slots.pending.take().map(|p| (p, epoch))
-        } else {
-            None
-        }
+        let epoch = slots.logout_epoch;
+        oauth_common::take_matching(&mut slots.pending, state).map(|p| (p, epoch))
     }
 
     /// Clear only if the slot still holds `state` — an error path must not
@@ -172,16 +150,12 @@ impl CodexLoginState {
         self.lock()
             .pending
             .as_ref()
-            .is_some_and(|p| p.started.elapsed() < LOGIN_TTL)
+            .is_some_and(PendingLogin::is_live)
     }
 
     fn clear_if_expired(&self) {
         let mut slots = self.lock();
-        if slots
-            .pending
-            .as_ref()
-            .is_some_and(|p| p.started.elapsed() >= LOGIN_TTL)
-        {
+        if slots.pending.as_ref().is_some_and(|p| !p.is_live()) {
             slots.pending = None;
         }
     }
@@ -202,11 +176,7 @@ impl CodexLoginState {
     fn release_listener_if_idle(&self) -> bool {
         let in_flight = self.in_flight.load(std::sync::atomic::Ordering::SeqCst) > 0;
         let mut slots = self.lock();
-        let live = in_flight
-            || slots
-                .pending
-                .as_ref()
-                .is_some_and(|p| p.started.elapsed() < LOGIN_TTL);
+        let live = in_flight || slots.pending.as_ref().is_some_and(PendingLogin::is_live);
         if live {
             return false;
         }
@@ -274,7 +244,7 @@ async fn status(State(state): State<AppState>) -> Response {
         })
         .into_response();
     };
-    let models = match managed_model_ids(&state).await {
+    let models = match db::managed_model_ids(&state.pool, MANAGED_BY).await {
         Ok(m) => m,
         Err(e) => return db_error(e),
     };
@@ -289,19 +259,6 @@ async fn status(State(state): State<AppState>) -> Response {
     .into_response()
 }
 
-async fn managed_model_ids(state: &AppState) -> Result<Vec<String>, sqlx::Error> {
-    let providers = db::list_custom_providers_with_key_status(&state.pool).await?;
-    for (provider, _) in providers {
-        if db::get_custom_provider_managed_by(&state.pool, &provider.id).await?
-            == Some(MANAGED_BY.to_string())
-        {
-            let models = db::list_custom_models(&state.pool, &provider.id).await?;
-            return Ok(models.into_iter().map(|m| m.model_id).collect());
-        }
-    }
-    Ok(Vec::new())
-}
-
 async fn start(State(state): State<AppState>, CurrentUser(_user): CurrentUser) -> Response {
     // The redirect resolves on the *host*, so the listener must sit on an
     // address the launcher's forward can reach. Bound to loopback inside the
@@ -314,15 +271,13 @@ async fn start(State(state): State<AppState>, CurrentUser(_user): CurrentUser) -
              bind 0.0.0.0 to use ChatGPT sign-in",
         );
     }
-    let pkce = codex_oauth::new_pkce();
-    let csrf = codex_oauth::new_state();
+    let pkce = oauth_common::new_pkce();
+    let csrf = oauth_common::random_token();
     let url = codex_oauth::authorize_url(&state.codex_login.endpoints, &pkce.challenge, &csrf);
 
-    state.codex_login.put(PendingLogin {
-        state: csrf.clone(),
-        verifier: pkce.verifier,
-        started: Instant::now(),
-    });
+    state
+        .codex_login
+        .put(PendingLogin::new(csrf.clone(), pkce.verifier));
 
     if state.codex_login.claim_listener() {
         if let Err(e) = spawn_callback_listener(state.clone()).await {
@@ -359,28 +314,17 @@ async fn sign_out(state: &AppState) -> Result<(), sqlx::Error> {
     // Before the delete: a callback that has already exchanged its code is
     // about to write a credential this sign-out is meant to remove.
     state.codex_login.begin_sign_out();
-    // Agents mid-turn re-resolve auth per tool round, so unpinning alone lets
-    // the rest of an in-flight turn run on whatever key the adapter falls back
-    // to. Stop them; they resume on the default tier next dispatch.
-    let executing = db::agents_executing_on_models(&state.pool, MANAGED_BY).await?;
+    let models = super::custom_providers::managed_model_names(state, MANAGED_BY);
     // One transaction: a half-applied logout leaves a never-refreshed provider
     // dispatching while `/status` reports disconnected.
     db::delete_codex_login(&state.pool, MANAGED_BY).await?;
-    for agent_id in &executing {
-        crate::interrupt::signal(
-            &state.interrupt_map,
-            agent_id,
-            crate::interrupt::InterruptCause::OperatorStop,
-        );
-    }
-    super::custom_providers::rebuild_and_swap(state).await?;
-    events::emit(
-        &state.events,
-        SystemEvent::ModelsUpdated {
-            provider: "custom".to_string(),
-        },
+    // Deny late-starting turns before signaling the registered ones.
+    oauth_common::publish_models(state, true).await?;
+    crate::interrupt::signal_models(
+        &state.interrupt_map,
+        &models,
+        crate::interrupt::InterruptCause::OperatorStop,
     );
-    super::heal_broken_tiers(state).await;
     Ok(())
 }
 
@@ -649,7 +593,8 @@ async fn persist_and_sync(
     expect_logout_epoch: Option<usize>,
 ) -> Result<bool, db::SaveLoginError> {
     let fetched = codex_oauth::fetch_models(&app.codex_login.endpoints, &tokens.access_token).await;
-    let has_stored_catalog = !managed_model_ids(app).await?.is_empty();
+    let previous = db::managed_model_ids(&app.pool, MANAGED_BY).await?;
+    let has_stored_catalog = !previous.is_empty();
     let models = match (fetched, seed_catalog, has_stored_catalog) {
         (Some(models), _, _) => Some(models),
         (None, true, false) => Some(codex_oauth::fallback_models()),
@@ -663,6 +608,7 @@ async fn persist_and_sync(
         expect_generation,
         expect_logout_epoch,
         models,
+        &previous,
     )
     .await
     .map(|result| result.applied)
@@ -684,6 +630,7 @@ async fn persist_selected(
     expect_generation: Option<&str>,
     expect_logout_epoch: Option<usize>,
     models: Option<Vec<String>>,
+    previous: &[String],
 ) -> Result<PersistResult, db::SaveLoginError> {
     let claims = tokens
         .id_token
@@ -695,7 +642,6 @@ async fn persist_selected(
         .saturating_add(tokens.expires_in);
     let models = models.map(|models| filter_reserved_models(app, models));
     let models = models.filter(|models| !models.is_empty());
-    let previous = managed_model_ids(app).await?;
 
     if expect_logout_epoch.is_some_and(|e| e != app.codex_login.logout_epoch()) {
         tracing::warn!("codex sign-in completed after a logout — discarding it");
@@ -738,18 +684,9 @@ async fn persist_selected(
         });
     }
 
-    let current = managed_model_ids(app).await?;
-    let changed = !same_model_ids(&previous, &current);
-    super::custom_providers::rebuild_and_swap(app).await?;
-    if changed {
-        events::emit(
-            &app.events,
-            SystemEvent::ModelsUpdated {
-                provider: "custom".to_string(),
-            },
-        );
-        super::heal_broken_tiers(app).await;
-    }
+    let current = db::managed_model_ids(&app.pool, MANAGED_BY).await?;
+    let changed = !same_model_ids(previous, &current);
+    oauth_common::publish_models(app, changed).await?;
     let last_success_at = db::get_codex_auth(&app.pool)
         .await?
         .map(|auth| auth.updated_at)
@@ -833,7 +770,7 @@ async fn refresh_models(
         }
         Err(e) => return db_error(e),
     };
-    let before = match managed_model_ids(&state).await {
+    let before = match db::managed_model_ids(&state.pool, MANAGED_BY).await {
         Ok(models) => models,
         Err(e) => return db_error(e),
     };
@@ -914,6 +851,7 @@ async fn refresh_models(
         Some(&generation),
         None,
         Some(models.clone()),
+        &before,
     )
     .await
     {
@@ -986,14 +924,7 @@ pub async fn run_refresh_loop(state: AppState) {
 /// One refresh tick. `Ok(false)` covers every outcome but a reached issuer:
 /// nothing stored, nothing due, flagged, or the attempt failed.
 pub async fn refresh_if_due(state: &AppState) -> Result<bool, sqlx::Error> {
-    // Another runtime sharing the user store may be spending the same
-    // rotating refresh token; the stored token is re-read under the lease.
-    let Some(lease) = db::user_store::acquire_refresh_lease(&state.pool, "codex").await? else {
-        return Ok(false);
-    };
-    let refreshed = refresh_leased(state).await;
-    lease.release().await;
-    refreshed
+    oauth_common::with_refresh_lease(&state.pool, "codex", refresh_leased(state)).await
 }
 
 async fn refresh_leased(state: &AppState) -> Result<bool, sqlx::Error> {
@@ -1090,6 +1021,8 @@ fn refresh_is_due(expires_at: i64, now: i64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::oauth_common::LOGIN_TTL;
+    use std::time::Instant;
 
     #[test]
     fn pasted_redirect_parses_full_url_bare_query_and_encoded_values() {

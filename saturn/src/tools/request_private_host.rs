@@ -101,7 +101,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     };
     let reason = args.get("reason").and_then(|v| v.as_str());
 
-    let ips = match ssrf_guard::classify_host(&host) {
+    let ips = match ssrf_guard::classify_host_async(&host).await {
         Ok(HostClass::Public) => {
             return ToolResult::Success(json!({
                 "status": "already_accessible",

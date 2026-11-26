@@ -35,7 +35,8 @@ pub fn ensure_ext4(path: &Path, size_gib: Option<u64>) -> Result<()> {
     }
     if let Some(parent) = path.parent() {
         // 0700: the image holds the guest's whole plaintext /data.
-        create_private_dir(parent).with_context(|| format!("creating {}", parent.display()))?;
+        crate::fsutil::create_private_dirs(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
     }
     provision_image(
         path,
@@ -231,13 +232,11 @@ fn provision_bootenv(src_dir: &Path, image: &Path, mkfs: &Path) -> Result<()> {
 }
 
 fn populate_bootenv_image(src_dir: &Path, image: &Path, mkfs: &Path) -> Result<()> {
-    let f = create_private_file(image).with_context(|| format!("creating {}", image.display()))?;
+    let f = crate::fsutil::create_private_file(image)
+        .with_context(|| format!("creating {}", image.display()))?;
     f.set_len(BOOTENV_IMAGE_BYTES)
         .with_context(|| format!("sizing {}", image.display()))?;
     drop(f);
-    // create() honors the 0600 mode only on first creation; force it in case a
-    // looser-mode file was reused — this image carries the plaintext secrets.
-    set_private_mode(image)?;
     // -d populates the filesystem from src_dir at format time; -F formats a plain
     // file; -q quiet.
     let status = Command::new(mkfs)
@@ -265,7 +264,8 @@ fn provision_image(path: &Path, bytes: u64, mkfs: &Path) -> Result<()> {
 fn format_new_image(path: &Path, bytes: u64, mkfs: &Path) -> Result<()> {
     // 0600 at creation (not chmod-after): the image is the guest's entire ext4
     // /data — agent history, uploads, SQLite — owner-only like the secrets file.
-    let f = create_private_file(path).with_context(|| format!("creating {}", path.display()))?;
+    let f = crate::fsutil::create_private_file(path)
+        .with_context(|| format!("creating {}", path.display()))?;
     // Sparse-allocate: set length; unwritten blocks cost nothing.
     f.set_len(bytes)
         .with_context(|| format!("sizing {}", path.display()))?;
@@ -287,50 +287,6 @@ fn format_new_image(path: &Path, bytes: u64, mkfs: &Path) -> Result<()> {
         bail!("{} failed on {}", mkfs.display(), path.display());
     }
     Ok(())
-}
-
-#[cfg(unix)]
-fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-}
-
-#[cfg(not(unix))]
-fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
-    std::fs::File::create(path)
-}
-
-/// Force `0600` on `path` (create() honors mode only on first creation).
-#[cfg(unix)]
-fn set_private_mode(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn set_private_mode(_path: &Path) -> Result<()> {
-    Ok(())
-}
-
-#[cfg(unix)]
-fn create_private_dir(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    // Mode applies only to components this call creates; existing dirs keep theirs.
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(path)
-}
-
-#[cfg(not(unix))]
-fn create_private_dir(path: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(path)
 }
 
 /// Locate an e2fsprogs binary. Resolution order:

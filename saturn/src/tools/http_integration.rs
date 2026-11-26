@@ -136,10 +136,12 @@ async fn attached_http(ctx: &ToolContext<'_>, name: &str) -> Option<Integration>
     let rows = db::get_integrations_for_agent(ctx.pool, ctx.agent_id)
         .await
         .ok()?;
-    let mut matches = rows.into_iter().filter(|row| {
-        row.kind == "http" && row.config.get("tool_name").and_then(Value::as_str) == Some(name)
-    });
+    let mut matches = rows.into_iter().filter(|row| is_http_tool(row, name));
     matches.next().filter(|_| matches.next().is_none())
+}
+
+fn is_http_tool(row: &Integration, name: &str) -> bool {
+    row.kind == "http" && row.config.get("tool_name").and_then(Value::as_str) == Some(name)
 }
 
 async fn exec_current(
@@ -541,14 +543,9 @@ async fn send_guarded_response(
     brokered: bool,
 ) -> Result<reqwest::Response, String> {
     // SSRF guard on final URL — substitution can move host past create-time gates.
-    let resolve_url = url.to_string();
-    let resolve_grants = grants.clone();
-    let addrs = tokio::task::spawn_blocking(move || {
-        super::ssrf_guard::validate_url_resolving(&resolve_url, &resolve_grants)
-    })
-    .await
-    .map_err(|_| "URL resolution failed".to_string())?
-    .map_err(|reason| format!("URL rejected at request time: {}", reason))?;
+    let addrs = super::ssrf_guard::validate_url_resolving_async(url, grants)
+        .await
+        .map_err(|reason| format!("URL rejected at request time: {}", reason))?;
     // No redirects: a 3xx to a private host would bypass the SSRF check above.
     // Pinning to the checked addresses closes the re-resolve gap between here
     // and connect.

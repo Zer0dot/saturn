@@ -190,6 +190,76 @@ pub async fn reap_unreferenced_credentials_for_integration(
     reaped
 }
 
+/// Creates an integration attached to `new.agent_id`, then announces it.
+pub async fn create_attached_integration(
+    pool: &sqlx::SqlitePool,
+    events: &broadcast::Sender<SystemEvent>,
+    new: db::NewAttachedIntegration<'_>,
+    by: IntegrationActor,
+) -> Result<db::Integration, sqlx::Error> {
+    let row = db::create_attached_integration(pool, &new).await?;
+    events::emit(
+        events,
+        SystemEvent::IntegrationCreated {
+            id: row.id.clone(),
+            agent_id: new.agent_id.to_string(),
+            kind: row.kind.clone(),
+            by,
+        },
+    );
+    Ok(row)
+}
+
+/// Runtime handles every integration delete path needs for teardown.
+pub struct TeardownHandles<'a> {
+    pub pool: &'a sqlx::SqlitePool,
+    pub events: &'a broadcast::Sender<SystemEvent>,
+    pub watcher: &'a crate::watcher::WatcherRuntime,
+    pub mcp: &'a crate::mcp::McpSupervisor,
+}
+
+impl<'a> TeardownHandles<'a> {
+    pub fn from_tool(ctx: &'a ToolContext<'_>) -> Self {
+        Self {
+            pool: ctx.pool,
+            events: ctx.events,
+            watcher: ctx.watcher_runtime,
+            mcp: ctx.mcp,
+        }
+    }
+}
+
+/// Cleanup after an integration row is deleted: optional credential reap,
+/// stop its poll / MCP child, drop queued trigger fires, emit the event.
+pub async fn teardown_deleted_integration(
+    handles: &TeardownHandles<'_>,
+    row: &db::Integration,
+    agent_id: String,
+    by: IntegrationActor,
+    reap_credentials: bool,
+) {
+    if reap_credentials {
+        reap_unreferenced_credentials_for_integration(handles.pool, row).await;
+    }
+    match row.kind.as_str() {
+        "watcher" => handles.watcher.cancel(&row.id),
+        "mcp" => handles.mcp.deregister(&row.id).await,
+        _ => {}
+    }
+    if matches!(row.kind.as_str(), "watcher" | "schedule" | "webhook") {
+        purge_pending_trigger_messages(handles.pool, &row.kind, &row.id).await;
+    }
+    events::emit(
+        handles.events,
+        SystemEvent::IntegrationDeleted {
+            id: row.id.clone(),
+            agent_id,
+            kind: row.kind.clone(),
+            by,
+        },
+    );
+}
+
 /// Representative `agent_id` for the Updated/Deleted event: prefers the
 /// caller, else the first attached agent.
 pub async fn integration_target_for_event(
@@ -259,14 +329,16 @@ pub struct DeleteCopy {
     /// Extra payload fields on the bare-detach reply (http reports its
     /// credential outcome as null here; schedule/watcher leave it empty).
     pub detach_extra: Map<String, Value>,
+    /// Reap credentials left unreferenced once the row is deleted.
+    pub reap_credentials: bool,
 }
 
 /// Shared detach-or-delete state machine for schedule/watcher/http tools:
 /// parse id → fetch row → kind check → authorize (single attached-agents
 /// fetch, also yields the event target) → detach-or-delete → emit + reply.
 /// `on_delete` runs after a successful row delete (both delete paths) for
-/// per-kind cleanup; its returned entries extend the success payload (the
-/// http credential-outcome fields).
+/// per-kind cleanup before the shared teardown; its returned entries extend
+/// the success payload (the http credential-outcome fields).
 pub async fn delete_integration_generic<F, Fut>(
     ctx: &ToolContext<'_>,
     args: &Value,
@@ -314,16 +386,15 @@ where
         if integration.created_by_kind == "agent" && integration.created_by_id == ctx.agent_id {
             match db::delete_integration(ctx.pool, integration_id).await {
                 Ok(true) => {
-                    let extra = on_delete(integration).await;
-                    events::emit(
-                        ctx.events,
-                        SystemEvent::IntegrationDeleted {
-                            id: integration_id.to_string(),
-                            agent_id: event_agent_id,
-                            kind: kind.to_string(),
-                            by: actor,
-                        },
-                    );
+                    let extra = on_delete(integration.clone()).await;
+                    teardown_deleted_integration(
+                        &TeardownHandles::from_tool(ctx),
+                        &integration,
+                        event_agent_id,
+                        actor,
+                        copy.reap_credentials,
+                    )
+                    .await;
                     return ToolResult::Success(delete_payload(
                         "deleted",
                         integration_id,
@@ -365,16 +436,15 @@ where
             ))
         }
         DetachOutcome::DetachedAndDeleted => {
-            let extra = on_delete(integration).await;
-            events::emit(
-                ctx.events,
-                SystemEvent::IntegrationDeleted {
-                    id: integration_id.to_string(),
-                    agent_id: event_agent_id,
-                    kind: kind.to_string(),
-                    by: actor,
-                },
-            );
+            let extra = on_delete(integration.clone()).await;
+            teardown_deleted_integration(
+                &TeardownHandles::from_tool(ctx),
+                &integration,
+                event_agent_id,
+                actor,
+                copy.reap_credentials,
+            )
+            .await;
             ToolResult::Success(delete_payload(
                 "deleted",
                 integration_id,

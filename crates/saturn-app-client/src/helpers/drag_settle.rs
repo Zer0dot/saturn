@@ -42,14 +42,6 @@ pub fn broadcast_settle_diff(
         if dx + dy < SETTLE_EPSILON {
             continue;
         }
-        ws::send_message(
-            &ws_socket,
-            &ws::ClientMessage::PositionUpdate {
-                node_id: id,
-                x: p.x,
-                y: p.y,
-                pinned: p.pinned,
-            },
-        );
+        ws::send_position_update(&ws_socket, id, p.x, p.y, p.pinned);
     }
 }

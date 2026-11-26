@@ -156,12 +156,11 @@ fn target_environment(opts: &OneshotOpts<'_>) -> Result<Vec<(OsString, OsString)
 }
 
 fn push_environment(command: &mut Command, environment: &[(OsString, OsString)]) {
-    for (key, value) in environment {
-        let mut assignment = key.clone();
-        assignment.push("=");
-        assignment.push(value);
-        command.arg(assignment);
-    }
+    command.args(
+        environment
+            .iter()
+            .map(|(key, value)| super::agent_ns::env_assignment(key, value)),
+    );
 }
 
 #[cfg(not(target_os = "macos"))]

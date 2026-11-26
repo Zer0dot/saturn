@@ -1,19 +1,21 @@
 use dioxus::prelude::*;
-use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 
 use self::items::{build_display_items, optimistic_sender, SenderInfo};
-use self::render::{render_pending_text, HistoryItemRow, StreamingPreview};
+use self::render::{
+    expanded_children, render_pending_text, BubbleAlign, BubbleShell, BubbleTone, HistoryItemRow,
+    StreamingPreview,
+};
 use crate::helpers::color::user_color;
 use crate::helpers::files::parse_file_refs;
 use crate::helpers::format::relative_time;
 use crate::helpers::hooks::use_tick;
 use crate::helpers::typewriter::{start_typewriter, TypewriterSignals};
 use crate::models::{
-    history_now_ms, merge_history_entries, CurrentUserState, FilesState, GraphState, HistoryEntry,
-    HistoryEpoch, HistoryScrollPosition, HistoryScrollState, HistorySnapshot, HistoryStreamState,
-    PendingSend, PendingSendsState, SimState, StreamingState, ToastState, UiState,
-    HISTORY_PAGE_SIZE,
+    drain_candidates, history_now_ms, merge_history_entries, CurrentUserState, FilesState,
+    GraphState, HistoryEntry, HistoryEpoch, HistoryScrollPosition, HistoryScrollState,
+    HistorySnapshot, HistoryStreamState, PendingSend, PendingSendsState, SimState, StreamingState,
+    ToastState, UiState, HISTORY_PAGE_SIZE,
 };
 use crate::net::api;
 
@@ -37,6 +39,14 @@ fn history_request_current(
         && stream
             .try_peek()
             .is_ok_and(|current| current.epoch(id) == epoch)
+}
+
+#[derive(Clone, PartialEq, Default)]
+struct AgentView {
+    title: String,
+    is_fork: bool,
+    executing: bool,
+    compacting: bool,
 }
 
 #[derive(Clone, PartialEq)]
@@ -137,9 +147,35 @@ pub fn HistoryView(agent_id: String) -> Element {
         revision: 0,
     });
     let mut navigation = use_signal(|| 0u64);
-    let connected = use_memo(move || history_stream.read().connected);
-    let scroll_id = format!("history-scroll-{}", agent_id);
     let streaming = use_context::<Signal<StreamingState>>();
+    let connected = use_memo(move || history_stream.read().connected);
+    let agent_stream = use_memo(move || {
+        streaming
+            .read()
+            .streams
+            .get(&current_agent())
+            .map(|t| (t.clone(), t.chars().count()))
+    });
+    let stream_reasoning =
+        use_memo(move || streaming.read().reasoning.get(&current_agent()).cloned());
+    let agent_view = use_memo(move || {
+        graph
+            .read()
+            .nodes
+            .get(&current_agent())
+            .map(|n| AgentView {
+                title: n.title.clone(),
+                is_fork: n.is_ephemeral(),
+                executing: matches!(
+                    n.status,
+                    crate::models::AgentStatus::Executing
+                        | crate::models::AgentStatus::Reconnecting
+                ),
+                compacting: n.compacting,
+            })
+            .unwrap_or_default()
+    });
+    let scroll_id = format!("history-scroll-{}", agent_id);
     let mut toasts = use_context::<Signal<ToastState>>();
     let current_user = use_context::<Signal<CurrentUserState>>();
     // Two-buffer typewriter: `stream_target` = full SSE text so far,
@@ -147,6 +183,7 @@ pub fn HistoryView(agent_id: String) -> Element {
     // the rAF loop's cancellation token.
     let mut stream_target = use_signal(|| Option::<String>::None);
     let mut stream_visible_len = use_signal(|| 0usize);
+    let mut stream_target_chars = use_signal(|| 0usize);
     let mut typewriter_anim_id = use_signal(|| Option::<u64>::None);
     let mut last_pending_count = use_signal(|| 0usize);
     // Expanded entries (tool calls/responses, agent messages).
@@ -165,6 +202,7 @@ pub fn HistoryView(agent_id: String) -> Element {
         is_at_bottom.set(true);
         last_pending_count.set(0);
         stream_target.set(None);
+        stream_target_chars.set(0);
         stream_visible_len.set(0);
         typewriter_anim_id.set(None);
         expanded_set.set(std::collections::HashSet::new());
@@ -253,7 +291,7 @@ pub fn HistoryView(agent_id: String) -> Element {
                             snapshot = retained;
                         }
                     }
-                    // Drain SSE entries that arrived while REST was in flight; the seq-aware merge dedups against REST and slots stragglers into insertion order, closing the race where an SSE event outruns its own REST persistence.
+                    // SSE rows that beat their REST persistence merge by seq, in order.
                     let pending = history_stream.write().take(&id);
                     // Rows evicted/invalidated while the card was closed are
                     // fresh evidence too — reconcile-only, never merged.
@@ -311,12 +349,9 @@ pub fn HistoryView(agent_id: String) -> Element {
         if needs_scroll_bottom() {
             needs_scroll_bottom.set(false);
             let sid = scroll_id_effect.clone();
-            let cb = Closure::once(move || {
+            crate::helpers::dom::next_frame(move || {
                 scroll_to_bottom(&sid);
             });
-            let window = web_sys::window().unwrap();
-            let _ = window.request_animation_frame(cb.as_ref().unchecked_ref());
-            cb.forget();
         }
     });
 
@@ -325,12 +360,9 @@ pub fn HistoryView(agent_id: String) -> Element {
         if let Some(position) = needs_scroll_restore() {
             needs_scroll_restore.set(None);
             let sid = scroll_id_restore.clone();
-            let cb = Closure::once(move || {
+            crate::helpers::dom::next_frame(move || {
                 restore_scroll_position(&sid, position);
             });
-            let window = web_sys::window().unwrap();
-            let _ = window.request_animation_frame(cb.as_ref().unchecked_ref());
-            cb.forget();
         }
     });
 
@@ -357,7 +389,7 @@ pub fn HistoryView(agent_id: String) -> Element {
             return;
         }
         let element_id = format!("history-entry-{tgt_ts_i64}");
-        let cb = Closure::once(move || {
+        crate::helpers::dom::next_frame(move || {
             if let Some(win) = web_sys::window() {
                 if let Some(doc) = win.document() {
                     if let Some(el) = doc.get_element_by_id(&element_id) {
@@ -368,10 +400,6 @@ pub fn HistoryView(agent_id: String) -> Element {
                 }
             }
         });
-        if let Some(window) = web_sys::window() {
-            let _ = window.request_animation_frame(cb.as_ref().unchecked_ref());
-        }
-        cb.forget();
         // Clear the target so we don't re-scroll on every re-render
         ui.write().scroll_target = None;
     });
@@ -385,10 +413,11 @@ pub fn HistoryView(agent_id: String) -> Element {
         // per-row identity (not struct equality), so two identical messages
         // landing in the same epoch second both survive.
         if initial_loaded() && history_stream.read().has_pending(&aid_effect) {
-            let mut pending = history_stream.write().take(&aid_effect);
-            if let Some(snapshot) = history_stream.peek().cache.peek(&aid_effect) {
-                pending.extend(snapshot.entries.iter().cloned());
-            }
+            let pending = history_stream.write().take(&aid_effect);
+            let pending = match history_stream.peek().cache.peek(&aid_effect) {
+                Some(cached) => drain_candidates(pending, &cached.entries, &entries.peek()),
+                None => pending,
+            };
             if !pending.is_empty() {
                 let mut snapshot = HistorySnapshot {
                     entries: entries.peek().clone(),
@@ -414,6 +443,7 @@ pub fn HistoryView(agent_id: String) -> Element {
                     // Atomic swap: finalized entry replaces the streaming
                     // bubble; clearing `typewriter_anim_id` cancels the rAF loop.
                     stream_target.set(None);
+                    stream_target_chars.set(0);
                     stream_visible_len.set(0);
                     typewriter_anim_id.set(None);
                     if is_at_bottom() {
@@ -425,16 +455,11 @@ pub fn HistoryView(agent_id: String) -> Element {
 
         // Stream-shadow: global streaming text → local target; typewriter rAF
         // loop paces `stream_visible_len` toward it (snap mode jumps straight).
-        let text = streaming.read().streams.get(&aid_effect).cloned();
-        if let Some(ref t) = text {
-            let new_total_chars = t.chars().count();
-            let prev_total_chars = stream_target
-                .read()
-                .as_ref()
-                .map(|s| s.chars().count())
-                .unwrap_or(0);
+        if let Some((t, new_total_chars)) = agent_stream() {
+            let prev_total_chars = *stream_target_chars.peek();
             if new_total_chars != prev_total_chars {
-                stream_target.set(Some(t.clone()));
+                stream_target.set(Some(t));
+                stream_target_chars.set(new_total_chars);
                 let enabled = ui.read().typewriter_enabled;
                 if !enabled {
                     stream_visible_len.set(new_total_chars);
@@ -630,30 +655,23 @@ pub fn HistoryView(agent_id: String) -> Element {
     };
     // Live reasoning (raw, no typewriter): auto-expanded "Thinking" block until
     // the turn finalizes and the collapsed history disclosure takes over.
-    let stream_reasoning = streaming.read().reasoning.get(&agent_id).cloned();
+    let stream_reasoning = stream_reasoning();
     let has_stream_text = stream_text.as_ref().is_some_and(|t| !t.is_empty());
     let has_stream_reasoning = stream_reasoning.as_ref().is_some_and(|r| !r.is_empty());
 
-    let graph_read = graph.read();
     let t = tick;
-    let expanded_snapshot = expanded_set.read().clone();
+    let expanded_rows = expanded_set.read();
 
     // Resolve current user info for sender attribution on human-sent messages.
     let sender_info = history_inputs.read().sender();
 
-    // Agent title and status for labeling + executing indicator.
-    let agent_node = graph_read.nodes.get(&agent_id);
-    let agent_title = agent_node.map(|n| n.title.clone()).unwrap_or_default();
-    // Forks reject both /duplicate and /revert — hide those actions there.
-    let agent_is_fork = agent_node.is_some_and(|n| n.is_ephemeral());
-    // Reconnecting is mid-turn: keep the busy indicator + stop affordance live.
-    let agent_executing = agent_node.is_some_and(|n| {
-        matches!(
-            n.status,
-            crate::models::AgentStatus::Executing | crate::models::AgentStatus::Reconnecting
-        )
-    });
-    let agent_compacting = agent_node.is_some_and(|n| n.compacting);
+    // Forks reject both /duplicate and /revert; reconnecting is mid-turn.
+    let AgentView {
+        title: agent_title,
+        is_fork: agent_is_fork,
+        executing: agent_executing,
+        compacting: agent_compacting,
+    } = agent_view();
 
     // Merges consecutive ToolCall + ToolResponse pairs into display items.
     let display_items = display_items.read();
@@ -707,13 +725,14 @@ pub fn HistoryView(agent_id: String) -> Element {
 
             for (item_key, item) in display_items.iter() {
                 HistoryItemRow {
+                    is_expanded: expanded_rows.contains(item_key),
+                    child_expanded: expanded_children(item, &expanded_rows),
                     key: "{item_key}",
                     item: item.clone(),
                     item_key: item_key.clone(),
                     agent_id: agent_id.clone(),
                     agent_is_fork,
                     agent_title: agent_title.clone(),
-                    expanded_keys: expanded_snapshot.clone(),
                     tick: t,
                     on_toggle_key: {
                         let mut set = expanded_set;
@@ -737,11 +756,10 @@ pub fn HistoryView(agent_id: String) -> Element {
                     send: send.clone(),
                     sender_name: optimistic_name.clone(),
                     sender_color: optimistic_color.clone(),
-                    queued: send.queued,
                 }
             }
 
-            // Activity indicator. Compacting takes priority over generic executing (which hides while StreamingPreview takes over); amber matches the compaction ring on the node.
+            // Compacting outranks executing; amber matches the node ring.
             if agent_compacting {
                 div {
                     class: "flex justify-start",
@@ -777,7 +795,6 @@ pub fn HistoryView(agent_id: String) -> Element {
                     send: send.clone(),
                     sender_name: optimistic_name.clone(),
                     sender_color: optimistic_color.clone(),
-                    queued: send.queued,
                 }
             }
         }
@@ -922,50 +939,46 @@ fn partition_pending(sends: &[PendingSend]) -> (Vec<PendingSend>, Vec<PendingSen
     sends.iter().cloned().partition(|s| !s.queued)
 }
 
-/// One optimistic-send bubble; renders as a normal self-sent bubble (matching `ChatBubbleHuman`/is_me chrome) until the finalized history row swaps in. `queued` swaps the footer for a dimmed "Sending…" state; a failed POST shows an inline error with Dismiss (failed bubbles never reconcile, so Dismiss is the only way to clear one).
+/// Optimistic-send bubble styled as a self-sent row until the finalized row
+/// swaps in; failed sends show Dismiss (they never reconcile).
 #[component]
-fn PendingSendBubble(
-    send: PendingSend,
-    sender_name: String,
-    sender_color: String,
-    queued: bool,
-) -> Element {
+fn PendingSendBubble(send: PendingSend, sender_name: String, sender_color: String) -> Element {
     let mut pending_sends = use_context::<Signal<PendingSendsState>>();
     let id = send.id;
-    let bubble_opacity = if queued { "opacity-60" } else { "" };
+    let queued = send.queued;
     rsx! {
         div {
-        div {
-            class: "flex justify-end",
             if send.failed {
                 div {
-                    class: "max-w-[85%] px-3 py-2 rounded-2xl rounded-tr-sm bg-red-900/20 border border-red-900/40 text-xs",
-                    div { class: "text-gray-200 break-words", {render_pending_text(&send.payload, &send.attachments)} }
+                    class: "flex justify-end",
                     div {
-                        class: "flex items-center justify-end gap-2 mt-1",
-                        span { class: "text-red-400 text-[10px]", "Failed to send" }
-                        button {
-                            class: "text-red-400/80 hover:text-red-400 text-[10px] underline",
-                            onclick: move |_| {
-                                pending_sends.write().dismiss(id);
-                            },
-                            "Dismiss"
+                        class: "max-w-[85%] px-3 py-2 rounded-2xl rounded-tr-sm bg-red-900/20 border border-red-900/40 text-xs",
+                        div { class: "text-gray-200 break-words", {render_pending_text(&send.payload, &send.attachments)} }
+                        div {
+                            class: "flex items-center justify-end gap-2 mt-1",
+                            span { class: "text-red-400 text-[10px]", "Failed to send" }
+                            button {
+                                class: "text-red-400/80 hover:text-red-400 text-[10px] underline",
+                                onclick: move |_| {
+                                    pending_sends.write().dismiss(id);
+                                },
+                                "Dismiss"
+                            }
                         }
                     }
                 }
             } else {
-                // Matches ChatBubbleHuman (is_me) exactly so the SSE swap is
-                // seamless; queued only dims and swaps the footer label.
-                div {
-                    class: "max-w-[85%] px-3 py-2 rounded-2xl rounded-tr-sm bg-blue-900/40 border border-blue-800/50 text-xs {bubble_opacity}",
-                    style: "border-right: 3px solid {sender_color};",
+                BubbleShell {
+                    align: BubbleAlign::End,
+                    tone: BubbleTone::Mine,
+                    dim: queued,
+                    accent: format!("border-right: 3px solid {sender_color};"),
                     div {
                         class: "text-[10px] font-medium mb-0.5",
                         style: "color: {sender_color};",
                         "{sender_name}"
                     }
                     div { class: "text-gray-200 break-words", {render_pending_text(&send.payload, &send.attachments)} }
-                    // Footer: queued sends show "Sending…" until the turn ends; otherwise the send time matches the finalized entry's footer so the bottom edge doesn't shift on swap.
                     div {
                         class: "text-right mt-1",
                         if queued {
@@ -982,10 +995,8 @@ fn PendingSendBubble(
                     }
                 }
             }
-        }
-        // Reserved action-row height (h-4) keeps every pending bubble the same
-        // height as a finalized row, so replacement/removal never shifts the list.
-        div { class: "h-4" }
+            // Matches a finalized row's action-row height so swaps don't shift.
+            div { class: "h-4" }
         }
     }
 }
@@ -1028,7 +1039,6 @@ mod pending_bubble_tests {
                     },
                     sender_name: "Me".to_string(),
                     sender_color: "#fff".to_string(),
-                    queued: true,
                 }
             }
         }
@@ -1036,6 +1046,7 @@ mod pending_bubble_tests {
         dom.rebuild_in_place();
         let html = dioxus_ssr::render(&dom);
         assert!(html.contains("class=\"h-4\""), "{html}");
+        assert!(html.contains("text-xs opacity-60"), "{html}");
     }
 }
 

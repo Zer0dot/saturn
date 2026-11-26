@@ -1,4 +1,4 @@
-//! #341 debug viewer contract: the existing history endpoint serves an agent's complete
+//! Debug viewer contract: the existing history endpoint serves an agent's complete
 //! stored transcript through `before_seq` keyset pages (limit + 1 probe, newest first),
 //! keeping stored roles/tool records/compaction origin and large outputs intact, and
 //! only behind the authenticated API boundary.

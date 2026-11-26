@@ -139,24 +139,39 @@ pub fn pin_resolution(
 /// honoring the calling agent's approved host grants. Write-time paths use
 /// this; request-issuing paths want `validate_url_resolving` + `pin_resolution`.
 pub fn validate_url_for_ssrf(raw: &str, grants: &HostGrants) -> Result<(), String> {
-    let parsed = url::Url::parse(raw).map_err(|e| format!("invalid URL: {}", e))?;
-    let scheme = parsed.scheme();
-    if scheme != "http" && scheme != "https" {
-        return Err(format!("unsupported scheme '{}'", scheme));
-    }
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| "URL has no host".to_string())?;
+    validate_url_resolving(raw, grants).map(|_| ())
+}
 
-    let addrs = match resolve_url_host(&parsed) {
-        Ok(v) => v,
-        Err(e) => return Err(format!("DNS resolution failed: {}", e)),
-    };
-    if addrs.is_empty() {
-        return Err("DNS returned no addresses".to_string());
-    }
+/// Runs a blocking DNS-backed guard check off the async runtime's workers.
+async fn off_runtime<T, F>(check: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tokio::task::spawn_blocking(check)
+        .await
+        .map_err(|_| "URL resolution failed".to_string())?
+}
 
-    check_addrs(host, &addrs, grants)
+/// [`validate_url_for_ssrf`] for async callers.
+pub async fn validate_url_for_ssrf_async(raw: &str, grants: &HostGrants) -> Result<(), String> {
+    let (raw, grants) = (raw.to_string(), grants.clone());
+    off_runtime(move || validate_url_for_ssrf(&raw, &grants)).await
+}
+
+/// [`validate_url_resolving`] for async callers.
+pub async fn validate_url_resolving_async(
+    raw: &str,
+    grants: &HostGrants,
+) -> Result<Vec<IpAddr>, String> {
+    let (raw, grants) = (raw.to_string(), grants.clone());
+    off_runtime(move || validate_url_resolving(&raw, &grants)).await
+}
+
+/// [`classify_host`] for async callers.
+pub async fn classify_host_async(host: &str) -> Result<HostClass, String> {
+    let host = host.to_string();
+    off_runtime(move || classify_host(&host)).await
 }
 
 /// The address policy itself, over an already-resolved set.
@@ -456,6 +471,36 @@ mod tests {
     /// Takes `ENV_LOCK`, ignoring poisoning so one failing test doesn't cascade.
     pub(super) fn env_guard() -> std::sync::MutexGuard<'static, ()> {
         ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn async_wrappers_apply_the_same_policy() {
+        // SAFETY: env mutation; ENV_LOCK serializes every env-touching test.
+        let _g = env_guard();
+        unsafe {
+            std::env::remove_var(TEST_BYPASS_ENV);
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let none = HostGrants::none();
+            let metadata = "http://169.254.169.254/latest/meta-data/";
+            assert_eq!(
+                validate_url_for_ssrf_async(metadata, &none).await,
+                validate_url_for_ssrf(metadata, &none)
+            );
+            assert!(validate_url_for_ssrf_async(metadata, &none).await.is_err());
+            let public = "http://93.184.216.34/";
+            assert_eq!(
+                validate_url_resolving_async(public, &none).await.unwrap(),
+                vec!["93.184.216.34".parse::<IpAddr>().unwrap()]
+            );
+            assert_eq!(
+                classify_host_async("10.0.0.1").await.unwrap(),
+                HostClass::Grantable(vec!["10.0.0.1".parse().unwrap()])
+            );
+        });
     }
 
     #[test]

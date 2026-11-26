@@ -87,12 +87,12 @@ class BaseCompletion(unittest.TestCase):
             def synced(fd):
                 events.append('directory' if ns.stat.S_ISDIR(os.fstat(fd).st_mode) else 'file')
                 real_sync(fd)
-            def replaced(source, target):
-                self.assertEqual(Path(source).read_text(), 'exact identity')
-                self.assertEqual(Path(source).stat().st_mode & 0o777, 0o600)
+            def replaced(source, target, **dir_fds):
+                self.assertEqual((root / source).read_text(), 'exact identity')
+                self.assertEqual((root / source).stat().st_mode & 0o777, 0o600)
                 self.assertFalse(stamp.exists())
                 events.append('replace')
-                real_replace(source, target)
+                real_replace(source, target, **dir_fds)
             with mock.patch.object(ns, 'ROOT', directory), mock.patch.object(ns, 'STAMP', str(stamp)), \
                     mock.patch.object(ns, 'sync_base_filesystem', side_effect=lambda fd: events.append('filesystem')), \
                     mock.patch.object(ns.os, 'fsync', side_effect=synced), \
@@ -118,9 +118,9 @@ class BaseCompletion(unittest.TestCase):
                 def synced(fd):
                     fail_at('directory' if ns.stat.S_ISDIR(os.fstat(fd).st_mode) else 'file')
                     real_sync(fd)
-                def replaced(source, target):
+                def replaced(source, target, **dir_fds):
                     fail_at('replace')
-                    real_replace(source, target)
+                    real_replace(source, target, **dir_fds)
                 with mock.patch.object(ns, 'ROOT', directory), mock.patch.object(ns, 'STAMP', str(stamp)), \
                         mock.patch.object(ns, 'sync_base_filesystem', side_effect=lambda fd: fail_at('filesystem')), \
                         mock.patch.object(ns.os, 'fsync', side_effect=synced), \

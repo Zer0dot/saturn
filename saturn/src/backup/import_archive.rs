@@ -1,4 +1,4 @@
-//! Strict framing for import-as-new. The in-place restore format reader is separate.
+//! Strict bundle framing shared by in-place restore and import-as-new.
 
 use super::{BackupError, Members, RUNTIME_DB_MEMBER, USER_DB_MEMBER, VIZ_DB_MEMBER};
 use flate2::bufread::GzDecoder;

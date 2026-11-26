@@ -1,21 +1,16 @@
 //! `install_common_integration` agent tool — one-shots a catalog entry:
-//! installs each present half (MCP / watcher / HTTP), wires credential
-//! reuse between halves, and queues ask_user callbacks.
-//!
-//! Forward reference: watcher `credential_refs` are written immediately,
-//! naming credentials that may not exist yet; `next_fire_at` stays NULL
-//! until `handle_callback_response` sees the last credential land.
+//! installs each present half (watcher / HTTP), wires credential
+//! reuse between halves, and queues ask_user callbacks. The watcher's
+//! `next_fire_at` stays NULL until the last collected credential lands.
 
 use super::mcp_catalog::{
     find_by_slug, HttpCatalogPart, HttpCredentialStrategy, WatcherCatalogPart,
     WatcherCredentialStrategy,
 };
-use super::{ToolContext, ToolResult};
-use crate::api::integrations::{
-    CredentialRef, CredentialStatus, HttpIntegrationConfig, WatcherConfig,
-};
+use super::{integration_auth::create_attached_integration, ToolContext, ToolResult};
+use crate::api::integrations::{CredentialStatus, HttpIntegrationConfig, WatcherConfig};
 use crate::db;
-use crate::events::{self, IntegrationActor, SystemEvent};
+use crate::events::IntegrationActor;
 use genai::chat::Tool;
 use serde_json::{json, Value};
 use tracing::info;
@@ -23,9 +18,9 @@ use tracing::info;
 pub fn tool() -> Tool {
     Tool::new("install_common_integration")
         .with_description(
-            "Install a pre-vetted integration by slug. Looks up the catalog entry, spawns \
-             the MCP server with verified args, creates the paired watcher (if applicable), \
-             and wires credential reuse so the user is prompted once per credential. For \
+            "Install a pre-vetted integration by slug. Looks up the catalog entry, creates \
+             each half (watcher and/or HTTP tool) with verified settings, and wires \
+             credential reuse so the user is prompted once per credential. For \
              services with both halves (Telegram, Slack), get send + receive in one call. \
              Telegram inbound messages default to persistent priority delivery. \
              \
@@ -41,7 +36,7 @@ pub fn tool() -> Tool {
                 },
                 "name_prefix": {
                     "type": "string",
-                    "description": "Optional prefix for the installed integration names. Default: the slug. The MCP integration is named `<prefix>` and the watcher (if any) is named `<prefix>-watcher`."
+                    "description": "Optional prefix for the installed integration names. Default: the slug. The watcher (if any) is named `<prefix>-watcher` and the HTTP tool `<prefix>-tool`."
                 }
             },
             "required": ["slug"],
@@ -75,20 +70,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         Ok(v) => v,
         Err(e) => return ToolResult::Error(format!("DB error: {}", e)),
     };
-    let mcp_name = name_prefix.to_string();
     let watcher_name = format!("{}-watcher", name_prefix);
     let http_name = format!("{}-tool", name_prefix);
-    if entry.mcp.is_some()
-        && existing
-            .iter()
-            .any(|i| i.kind == "mcp" && i.title == mcp_name)
-    {
-        return ToolResult::Error(format!(
-            "You already have an MCP integration named '{}'. Pick a different `name_prefix` \
-             or delete the existing one first.",
-            mcp_name
-        ));
-    }
     if entry.watcher.is_some()
         && existing
             .iter()
@@ -112,21 +95,9 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         ));
     }
 
-    // Defense in depth: a ReuseFromCompanionMcp watcher requires an MCP half.
     if let Some(watcher) = entry.watcher.as_ref() {
         if watcher.priority && !watcher.persistent {
             return ToolResult::Error("Catalog watcher priority requires persistent: true".into());
-        }
-        if let WatcherCredentialStrategy::ReuseFromCompanionMcp { .. } =
-            &watcher.credential_strategy
-        {
-            if entry.mcp.is_none() {
-                return ToolResult::Error(format!(
-                    "Catalog entry '{}' has watcher.credential_strategy = ReuseFromCompanionMcp \
-                     but no MCP half. This is a catalog bug; report it.",
-                    slug
-                ));
-            }
         }
     }
 
@@ -135,58 +106,28 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         _ => ctx.agent_id.to_string(),
     };
 
-    // No catalog entry ships an MCP half yet; mcp_id stays None downstream.
-    let mcp_id: Option<String> = None;
-    let mcp_callback_ids: Vec<String> = Vec::new();
-
     let mut watcher_id: Option<String> = None;
     let mut watcher_callback_ids: Vec<String> = Vec::new();
     if let Some(watcher_part) = entry.watcher.as_ref() {
-        match install_watcher_half(
-            ctx,
-            slug,
-            &agent_title,
-            &watcher_name,
-            watcher_part,
-            mcp_id.as_deref(),
-        )
-        .await
-        {
-            Ok((id, cb_ids, ready_now)) => {
+        match install_watcher_half(ctx, slug, &agent_title, &watcher_name, watcher_part).await {
+            Ok((id, cb_ids)) => {
                 watcher_id = Some(id);
                 watcher_callback_ids = cb_ids;
-                let _ = ready_now;
             }
-            Err(e) => {
-                return ToolResult::Error(format!(
-                    "MCP installed successfully ({}); watcher install failed: {}. \
-                     Use list_common_integrations + install_common_integration again, or \
-                     delete the MCP integration first.",
-                    mcp_id.as_deref().unwrap_or("<none>"),
-                    e
-                ));
-            }
+            Err(e) => return ToolResult::Error(format!("Watcher install failed: {}", e)),
         }
     }
 
-    // HTTP half runs after the watcher so ReuseFromCompanion* can resolve new ids.
+    // HTTP half runs after the watcher so ReuseFromCompanionWatcher resolves its id.
     let mut http_id: Option<String> = None;
     if let Some(http_part) = entry.http_integration.as_ref() {
-        match install_http_half(
-            ctx,
-            &http_name,
-            http_part,
-            mcp_id.as_deref(),
-            watcher_id.as_deref(),
-        )
-        .await
-        {
+        match install_http_half(ctx, &http_name, http_part, watcher_id.as_deref()).await {
             Ok(id) => http_id = Some(id),
             Err(e) => {
                 return ToolResult::Error(format!(
                     "Earlier halves installed; HTTP integration install failed: {}. Delete \
-                     the partial install (mcp_id={:?}, watcher_id={:?}) before retrying.",
-                    e, mcp_id, watcher_id
+                     the partial install (watcher_id={:?}) before retrying.",
+                    e, watcher_id
                 ));
             }
         }
@@ -195,20 +136,19 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     info!(
         agent_id = %ctx.agent_id,
         slug = %slug,
-        mcp_id = ?mcp_id,
         watcher_id = ?watcher_id,
         http_id = ?http_id,
-        pending_callbacks = mcp_callback_ids.len() + watcher_callback_ids.len(),
+        pending_callbacks = watcher_callback_ids.len(),
         "install_common_integration: registered"
     );
 
-    let pending = mcp_callback_ids.len() + watcher_callback_ids.len();
+    let pending = watcher_callback_ids.len();
     let mut note = if pending > 0 {
         format!(
             "Catalog entry '{}' installed. Saturn has queued {} ask_user prompt(s) for required \
              credentials — end your turn now and the user will be prompted. Once answered, \
-             the integration becomes fully live (MCP server starts / watcher polls / HTTP \
-             integration becomes callable).",
+             the integration becomes fully live (watcher polls / HTTP integration becomes \
+             callable).",
             slug, pending
         )
     } else {
@@ -223,19 +163,12 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         note.push_str(extra);
     }
 
-    let all_callback_ids: Vec<String> = mcp_callback_ids
-        .iter()
-        .chain(watcher_callback_ids.iter())
-        .cloned()
-        .collect();
-
     ToolResult::Success(json!({
         "status": if pending > 0 { "pending_credentials" } else { "registered" },
         "slug": slug,
-        "mcp_integration_id": mcp_id,
         "watcher_integration_id": watcher_id,
         "http_integration_id": http_id,
-        "pending_credential_callback_ids": all_callback_ids,
+        "pending_credential_callback_ids": watcher_callback_ids,
         "note": note,
     }))
 }
@@ -246,7 +179,6 @@ async fn install_http_half(
     ctx: &ToolContext<'_>,
     http_name: &str,
     part: &HttpCatalogPart,
-    mcp_id: Option<&str>,
     watcher_id: Option<&str>,
 ) -> Result<String, String> {
     // tool_name is catalog-fixed; a reinstall under a new name_prefix would
@@ -263,25 +195,12 @@ async fn install_http_half(
 
     let credential_lookup_name: Option<String> = match &part.credential_strategy {
         HttpCredentialStrategy::None => None,
-        HttpCredentialStrategy::ReuseFromCompanionMcp { mcp_env_var } => {
-            let id = mcp_id.ok_or_else(|| {
-                "ReuseFromCompanionMcp requires the MCP half to be installed first".to_string()
-            })?;
-            Some(format!("mcp:{}:{}", id, mcp_env_var))
-        }
         HttpCredentialStrategy::ReuseFromCompanionWatcher { watcher_env_var } => {
             let id = watcher_id.ok_or_else(|| {
                 "ReuseFromCompanionWatcher requires the watcher half to be installed first"
                     .to_string()
             })?;
             Some(format!("watcher:{}:{}", id, watcher_env_var))
-        }
-        HttpCredentialStrategy::Collect { .. } => {
-            return Err(
-                "HttpCredentialStrategy::Collect not yet supported in catalog installs — \
-                 use ReuseFromCompanionWatcher / ReuseFromCompanionMcp for v1"
-                    .to_string(),
-            );
         }
     };
 
@@ -311,69 +230,28 @@ async fn install_http_half(
     };
     let config_str =
         serde_json::to_string(&cfg).map_err(|e| format!("HTTP config serialize: {}", e))?;
-    let integration = db::create_integration(
+    let integration = create_attached_integration(
         ctx.pool,
-        "http",
-        "http",
-        http_name,
-        &config_str,
-        true,
-        "self_only",
-        "agent",
-        ctx.agent_id,
+        ctx.events,
+        db::NewAttachedIntegration::by_agent("http", http_name, &config_str, ctx.agent_id),
+        IntegrationActor::Agent(ctx.agent_id.to_string()),
     )
     .await
     .map_err(|e| format!("Failed to create HTTP integration: {}", e))?;
-
-    db::create_agent_integration(ctx.pool, ctx.agent_id, &integration.id)
-        .await
-        .map_err(|e| format!("Failed to attach HTTP integration: {}", e))?;
-
-    events::emit(
-        ctx.events,
-        SystemEvent::IntegrationCreated {
-            id: integration.id.clone(),
-            agent_id: ctx.agent_id.to_string(),
-            kind: "http".to_string(),
-            by: IntegrationActor::Agent(ctx.agent_id.to_string()),
-        },
-    );
     Ok(integration.id)
 }
 
-/// Installs the watcher half. Returns `(integration_id, callback_ids,
-/// ready_to_fire_now)`; ready_now is informational — seeding already happened.
+/// Installs the watcher half. Returns `(integration_id, callback_ids)`.
 async fn install_watcher_half(
     ctx: &ToolContext<'_>,
     catalog_slug: &str,
     agent_title: &str,
     watcher_name: &str,
     part: &WatcherCatalogPart,
-    mcp_id: Option<&str>,
-) -> Result<(String, Vec<String>, bool), String> {
-    // credential_refs: ReuseFromCompanionMcp needs the MCP half's just-created id.
-    let mut credential_refs: Vec<CredentialRef> = Vec::new();
-    let mut collect_specs: Vec<&super::mcp_catalog::EnvCredentialSpec> = Vec::new();
-    match &part.credential_strategy {
-        WatcherCredentialStrategy::ReuseFromCompanionMcp { pairs } => {
-            let id = mcp_id.ok_or_else(|| {
-                "ReuseFromCompanionMcp requires the MCP half to be installed first".to_string()
-            })?;
-            for (watcher_var, mcp_var) in pairs {
-                credential_refs.push(CredentialRef {
-                    name: watcher_var.clone(),
-                    // Forward ref: no credential yet, falls back to name resolution.
-                    source_credential_id: None,
-                    source_credential_name: format!("mcp:{}:{}", id, mcp_var),
-                });
-            }
-        }
-        WatcherCredentialStrategy::Collect { specs } => {
-            for s in specs {
-                collect_specs.push(s);
-            }
-        }
-    }
+) -> Result<(String, Vec<String>), String> {
+    let WatcherCredentialStrategy::Collect {
+        specs: collect_specs,
+    } = &part.credential_strategy;
 
     let cfg = WatcherConfig {
         poll_command: part.poll_command.clone(),
@@ -388,7 +266,7 @@ async fn install_watcher_half(
         consecutive_errors: 0,
         last_errors: vec![],
         last_errors_version: 1,
-        credential_refs,
+        credential_refs: Vec::new(),
         last_poll_outcome: None,
         last_poll_output: None,
         last_poll_duration_ms: None,
@@ -401,33 +279,24 @@ async fn install_watcher_half(
         config_value["credential_collection_count"] = json!(collect_specs.len());
     }
     let config_str = config_value.to_string();
-    let integration = db::create_integration(
+    let integration = create_attached_integration(
         ctx.pool,
-        "watcher",
-        "watcher",
-        watcher_name,
-        &config_str,
-        true,
-        "self_only",
-        "agent",
-        ctx.agent_id,
+        ctx.events,
+        db::NewAttachedIntegration {
+            next_fire_at: collect_specs
+                .is_empty()
+                .then(|| chrono::Utc::now().timestamp()),
+            ..db::NewAttachedIntegration::by_agent(
+                "watcher",
+                watcher_name,
+                &config_str,
+                ctx.agent_id,
+            )
+        },
+        IntegrationActor::Agent(ctx.agent_id.to_string()),
     )
     .await
     .map_err(|e| format!("Failed to create watcher: {}", e))?;
-
-    db::create_agent_integration(ctx.pool, ctx.agent_id, &integration.id)
-        .await
-        .map_err(|e| format!("Failed to attach watcher: {}", e))?;
-
-    events::emit(
-        ctx.events,
-        SystemEvent::IntegrationCreated {
-            id: integration.id.clone(),
-            agent_id: ctx.agent_id.to_string(),
-            kind: "watcher".to_string(),
-            by: IntegrationActor::Agent(ctx.agent_id.to_string()),
-        },
-    );
 
     // Spawn ask_user callbacks for any Collect-strategy credentials.
     let mut callback_ids = Vec::with_capacity(collect_specs.len());
@@ -456,55 +325,7 @@ async fn install_watcher_half(
         callback_ids.push(cb_id);
     }
 
-    // Seed next_fire_at only if nothing's pending; else NULL until deps land.
-    let any_pending = !callback_ids.is_empty() || any_pending_dep_callbacks(ctx.pool, &cfg).await?;
-    let ready_now = !any_pending;
-    if ready_now {
-        let now_secs = chrono::Utc::now().timestamp();
-        db::set_integration_next_fire_at(ctx.pool, &integration.id, now_secs)
-            .await
-            .map_err(|e| format!("Failed to seed watcher next_fire_at: {}", e))?;
-    }
-
-    Ok((integration.id, callback_ids, ready_now))
-}
-
-/// True when any `credential_refs` credential is still being collected via a
-/// pending callback; decides whether install seeds `next_fire_at`.
-async fn any_pending_dep_callbacks(
-    pool: &sqlx::SqlitePool,
-    cfg: &WatcherConfig,
-) -> Result<bool, String> {
-    for cref in &cfg.credential_refs {
-        // Key shape `<kind>:<id>:<env_var>`; pending callback = credential not ready.
-        let parts: Vec<&str> = cref.source_credential_name.splitn(3, ':').collect();
-        if parts.len() != 3 {
-            continue; // malformed; let runtime handle
-        }
-        let kind = parts[0];
-        let integration_id = parts[1];
-        let count = match kind {
-            "mcp" => db::count_pending_mcp_credential_callbacks(pool, integration_id)
-                .await
-                .map_err(|e| format!("DB error counting pending MCP callbacks: {}", e))?,
-            "watcher" => db::count_pending_watcher_credential_callbacks(pool, integration_id)
-                .await
-                .map_err(|e| format!("DB error counting pending watcher callbacks: {}", e))?,
-            _ => 0,
-        };
-        if count > 0 {
-            return Ok(true);
-        }
-        // Defensive: no pending callback and no credential means nothing collects it.
-        let exists = db::get_encrypted_credential_by_name(pool, &cref.source_credential_name)
-            .await
-            .map_err(|e| format!("DB error checking credential: {}", e))?
-            .is_some();
-        if !exists {
-            return Ok(true); // not ready; leave next_fire_at NULL rather than fire-and-fail
-        }
-    }
-    Ok(false)
+    Ok((integration.id, callback_ids))
 }
 
 #[cfg(test)]

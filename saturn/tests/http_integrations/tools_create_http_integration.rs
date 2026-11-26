@@ -922,3 +922,38 @@ async fn http_credential_lookup_name_missing_credential_returns_pending() {
         _ => panic!("missing credential_lookup_name must error, not succeed"),
     }
 }
+
+/// Pins the stored config bytes so typed serialization matches legacy rows.
+#[tokio::test]
+async fn create_http_integration_stores_legacy_config_bytes() {
+    let pool = crate::common::test_pool().await;
+    let agent = crate::common::create_test_agent(&pool, "creator", None).await;
+    let result = crate::common::exec_tool(
+        &pool,
+        &agent.id,
+        "create_http_integration",
+        serde_json::json!({
+            "name": "legacy",
+            "url": "http://93.184.216.34/api",
+            "method": "post",
+            "headers": {"X-Trace": "1"},
+            "body_schema": {"type": "object"},
+            "auth_kind": "Bearer",
+            "tool_name": "post_legacy",
+            "tool_description": "post"
+        }),
+    )
+    .await;
+    let saturn::tools::ToolResult::Success(value) = result else {
+        panic!("create failed");
+    };
+    let stored: String = sqlx::query_scalar("SELECT config FROM integrations WHERE id = ?")
+        .bind(value["integration_id"].as_str().unwrap())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        stored,
+        r#"{"url":"http://93.184.216.34/api","method":"POST","headers":{"X-Trace":"1"},"body_schema":{"type":"object"},"auth_kind":"bearer","credential_status":"missing","tool_name":"post_legacy","tool_description":"post","response_mode":"inline","max_response_bytes":2097152}"#
+    );
+}

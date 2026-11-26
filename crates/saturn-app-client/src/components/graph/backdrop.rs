@@ -1,13 +1,13 @@
 //! Backdrop layers back to front: gradient, starfield (~110 deterministic
 //! dots), ring band (3 nested gold ellipses, upper-left). All mount as
 //! direct SVG children (viewport-anchored); only the camera `<g>` holds
-//! the network. Parallax uses `UiState.parallax_pan`, which mirrors
+//! the network. Parallax uses `CameraState.parallax_pan`, which mirrors
 //! camera pan/fit/jump but not zoom, so it holds still during zoom and
 //! matches F-key snap-back to organic panning.
 
 use dioxus::prelude::*;
 
-use crate::models::UiState;
+use crate::models::CameraState;
 
 const STAR_COUNT: usize = 110;
 /// Field wider than the viewport so pan drift never exposes empty edges.
@@ -71,8 +71,8 @@ pub fn ViewportBackdrop() -> Element {
 /// `parallax_pan * STAR_PARALLAX` — drifts slower than rings, no zoom response.
 #[component]
 pub fn ViewportStarfield() -> Element {
-    let ui = use_context::<Signal<UiState>>();
-    let (px, py) = ui.read().parallax_pan;
+    let cam = use_context::<Signal<CameraState>>();
+    let (px, py) = cam.read().parallax_pan;
     let stars = use_hook(generate_stars);
 
     let tx = px * STAR_PARALLAX;
@@ -98,8 +98,8 @@ pub fn ViewportStarfield() -> Element {
 /// Parallax (`* RING_PARALLAX`) is faster than stars, still behind the network.
 #[component]
 pub fn ViewportRingBand() -> Element {
-    let ui = use_context::<Signal<UiState>>();
-    let (px, py) = ui.read().parallax_pan;
+    let cam = use_context::<Signal<CameraState>>();
+    let (px, py) = cam.read().parallax_pan;
 
     let cx = -RING_OFFSET_X + px * RING_PARALLAX;
     let cy = -RING_OFFSET_Y + py * RING_PARALLAX;

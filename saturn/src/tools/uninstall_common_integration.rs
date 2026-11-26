@@ -4,8 +4,8 @@
 
 use super::{ToolContext, ToolResult};
 use crate::db;
-use crate::events::{self, IntegrationActor, SystemEvent};
-use crate::tools::integration_auth::reap_unreferenced_credentials_for_integration;
+use crate::events::IntegrationActor;
+use crate::tools::integration_auth::{teardown_deleted_integration, TeardownHandles};
 use genai::chat::Tool;
 use serde_json::{json, Value};
 
@@ -65,30 +65,17 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         return ToolResult::Error(format!("DB error during uninstall: {}", e));
     }
 
-    // Cancel in-flight watcher polls so subprocess trees reap now, not after
-    // timeout_seconds — otherwise a long-poll survives the uninstall.
+    // All halves are deleted first, so a credential they share is unreferenced.
+    let handles = TeardownHandles::from_tool(ctx);
     for h in &halves {
-        if h.kind == "watcher" {
-            ctx.watcher_runtime.cancel(&h.id);
-        }
-    }
-
-    // Reap is refcount-safe: credentials still referenced elsewhere are kept;
-    // double-touching the shared one is a no-op.
-    for h in &halves {
-        reap_unreferenced_credentials_for_integration(ctx.pool, h).await;
-    }
-
-    for h in &halves {
-        events::emit(
-            ctx.events,
-            SystemEvent::IntegrationDeleted {
-                id: h.id.clone(),
-                agent_id: ctx.agent_id.to_string(),
-                kind: h.kind.clone(),
-                by: IntegrationActor::Agent(ctx.agent_id.to_string()),
-            },
-        );
+        teardown_deleted_integration(
+            &handles,
+            h,
+            ctx.agent_id.to_string(),
+            IntegrationActor::Agent(ctx.agent_id.to_string()),
+            true,
+        )
+        .await;
     }
 
     let removed: Vec<Value> = halves

@@ -15,60 +15,9 @@ use tracing_subscriber::EnvFilter;
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
+    let cli = parse_args(&args);
 
-    let quiet = args.iter().any(|a| a == "-q" || a == "--quiet");
-
-    // Indices consumed by flags, used to find positional args by exclusion.
-    let mut consumed_indices = std::collections::HashSet::new();
-    consumed_indices.insert(0); // binary name
-
-    // --default-model cheap|normal|powerful
-    let default_model_arg = args
-        .windows(2)
-        .enumerate()
-        .find(|(_, w)| w[0] == "--default-model")
-        .map(|(i, w)| {
-            consumed_indices.insert(i);
-            consumed_indices.insert(i + 1);
-            w[1].as_str()
-        });
-
-    // -p / --port PORT
-    let port_arg = args
-        .windows(2)
-        .enumerate()
-        .find(|(_, w)| w[0] == "-p" || w[0] == "--port")
-        .map(|(i, w)| {
-            consumed_indices.insert(i);
-            consumed_indices.insert(i + 1);
-            w[1].as_str()
-        });
-
-    // --max-concurrent N (per-launch dispatcher-cap override, not persisted)
-    let max_concurrent_arg = args
-        .windows(2)
-        .enumerate()
-        .find(|(_, w)| w[0] == "--max-concurrent")
-        .map(|(i, w)| {
-            consumed_indices.insert(i);
-            consumed_indices.insert(i + 1);
-            w[1].as_str()
-        });
-
-    for (i, a) in args.iter().enumerate() {
-        if a == "-q" || a == "--quiet" {
-            consumed_indices.insert(i);
-        }
-    }
-
-    let init_message = args
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| !consumed_indices.contains(i))
-        .map(|(_, s)| s.as_str())
-        .find(|a| !a.starts_with('-'));
-
-    if args.iter().any(|a| a == "-h" || a == "--help") {
+    if cli.help {
         eprintln!(
             "Usage: {} [-q|--quiet] [--default-model tier] [-p port] [--max-concurrent n] [message]",
             args[0]
@@ -109,7 +58,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let filter = if env::var("RUST_LOG").is_ok() {
         EnvFilter::from_default_env()
     } else {
-        let level = if quiet { "saturn=info" } else { "saturn=debug" };
+        let level = if cli.quiet {
+            "saturn=info"
+        } else {
+            "saturn=debug"
+        };
         EnvFilter::new(level)
     };
     // Guard must live for the whole process or buffered file lines are lost.
@@ -125,53 +78,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    if let Some(tier) = default_model_arg {
+    if let Some(tier) = cli.default_model {
         config.dispatcher.default_model = tier.to_string();
     }
 
     // Required, no default; shared with the visualizer collab layer for the
     // same session cookie. Must be ≥32 bytes or fail loudly.
-    let session_secret = match config.session.secret.as_deref() {
-        Some(s) if s.len() >= 32 => s.to_string(),
-        Some(s) if !s.is_empty() => {
-            eprintln!(
-                "FATAL: SATURN_SESSION__SECRET must be at least 32 bytes. Generate one with:\n  \
-                 openssl rand -hex 32"
-            );
-            std::process::exit(1);
-        }
-        _ => {
-            eprintln!(
-                "FATAL: SATURN_SESSION__SECRET is not set. Generate one with:\n  \
-                 openssl rand -hex 32\n\
-                 then set it via environment variable SATURN_SESSION__SECRET or in saturn.toml \
-                 under [session] secret = \"...\"."
-            );
-            std::process::exit(1);
-        }
-    };
+    let session_secret = require_secret(
+        config.session.secret.as_deref(),
+        "SATURN_SESSION__SECRET",
+        "session",
+        "secret",
+    )
+    .to_string();
     let session_key = saturn::config::derive_session_key(&session_secret);
 
     // Encrypts-at-rest the `credentials` table; required, same loud-fail idiom.
-    let credential_key = match config.credentials.key.as_deref() {
-        Some(s) if s.len() >= 32 => Arc::new(CredentialKey::from_secret(s)),
-        Some(s) if !s.is_empty() => {
-            eprintln!(
-                "FATAL: SATURN_CREDENTIALS__KEY must be at least 32 bytes. Generate one with:\n  \
-                 openssl rand -hex 32"
-            );
-            std::process::exit(1);
-        }
-        _ => {
-            eprintln!(
-                "FATAL: SATURN_CREDENTIALS__KEY is not set. Generate one with:\n  \
-                 openssl rand -hex 32\n\
-                 then set it via environment variable SATURN_CREDENTIALS__KEY or in saturn.toml \
-                 under [credentials] key = \"...\"."
-            );
-            std::process::exit(1);
-        }
-    };
+    let credential_key = Arc::new(CredentialKey::from_secret(require_secret(
+        config.credentials.key.as_deref(),
+        "SATURN_CREDENTIALS__KEY",
+        "credentials",
+        "key",
+    )));
 
     let key_tags = saturn::db::user_store::KeyTags::new(
         config.credentials.key.as_deref().unwrap_or_default(),
@@ -214,7 +142,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     }
 
-    if let Some(port_str) = port_arg {
+    if let Some(port_str) = cli.port {
         config.api.port = port_str.parse().unwrap_or_else(|_| {
             eprintln!("Invalid port '{}'. Must be a number.", port_str);
             std::process::exit(1);
@@ -223,7 +151,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Validated up front; applied after the DB-stored cap loads (flag wins
     // for this launch, never persisted).
-    let max_concurrent_flag: Option<usize> = max_concurrent_arg.map(|s| {
+    let max_concurrent_flag: Option<usize> = cli.max_concurrent.map(|s| {
         parse_dispatcher_cap(s).unwrap_or_else(|| {
             eprintln!("Invalid --max-concurrent '{}'. Must be an integer >= 1.", s);
             std::process::exit(1);
@@ -399,7 +327,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let resolved_tiers = std::sync::Arc::new(std::sync::RwLock::new(initial_tiers));
 
     // CLI arg spawns a fresh agent and sends the message; else server-only mode.
-    if let Some(message) = init_message {
+    if let Some(message) = cli.init_message {
         // CLI messages need a real User sender (not System) so they appear in
         // history with a proper from_label. Create-or-get a persistent "CLI" user.
         let cli_user = db::create_or_get_user_by_name(&pool, "CLI").await?;
@@ -442,20 +370,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             None,
         )
         .await?;
-        events::emit(
-            &events_tx,
-            SystemEvent::MessageSent {
-                id: msg.id,
-                sender: sender.clone(),
-                to: agent.id.clone(),
-                msg_type: "standard".to_string(),
-                urgency: "normal".to_string(),
-                payload: msg.payload,
-                created_at: msg.created_at,
-                workstream: None,
-                attachments: vec![],
-            },
-        );
+        events::emit_message_sent(&events_tx, &msg);
         tracing::info!("Task: {}", message);
     } else {
         tracing::info!("Server-only mode (no initial message). Send messages via API.");
@@ -573,48 +488,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         saturn::api::DispatcherControl::default(),
     ));
 
-    // Reap skill forks orphaned by a restart: the synchronous `use_skill`
-    // caller's wait is lost, so their spawn callback would stay pending
-    // forever (blocking auto-termination) unless failed here.
-    match saturn::db::pending_skill_fork_ids(&pool).await {
-        Ok(fork_ids) if !fork_ids.is_empty() => {
-            tracing::info!(
-                count = fork_ids.len(),
-                "Reaping orphaned skill forks from previous process"
-            );
-            for fork_id in fork_ids {
-                if let Err(e) = saturn::lifecycle::terminate(
-                    &pool,
-                    &events_tx,
-                    &config.workspace,
-                    &interrupt_map,
-                    &fork_id,
-                    "orphaned_skill_fork_after_restart",
-                )
-                .await
-                {
-                    tracing::warn!(fork_id = %fork_id, error = %e, "failed to reap orphaned skill fork");
-                }
-            }
-        }
-        Ok(_) => {}
-        Err(e) => tracing::warn!(error = %e, "failed to query orphaned skill forks"),
-    }
-
-    // Reap forks whose auto-termination can no longer fire: errored mid-turn,
-    // setup interrupted by a crash, or a terminate lost after callback resolve.
-    match saturn::lifecycle::reap_orphaned_forks(
-        &pool,
-        &events_tx,
-        &config.workspace,
-        &interrupt_map,
-    )
-    .await
-    {
-        Ok(0) => {}
-        Ok(n) => tracing::info!(count = n, "Reaped orphaned ephemeral forks"),
-        Err(e) => tracing::warn!(error = %e, "failed to reap orphaned forks"),
-    }
+    boot_reap(&pool, &events_tx, &config, &interrupt_map).await;
 
     // Per-model context overrides from `settings`; Arc<RwLock> so settings-API
     // writes reach the dispatcher on the very next turn.
@@ -709,6 +583,126 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[derive(Debug, Default, PartialEq)]
+struct CliArgs<'a> {
+    quiet: bool,
+    help: bool,
+    default_model: Option<&'a str>,
+    port: Option<&'a str>,
+    max_concurrent: Option<&'a str>,
+    init_message: Option<&'a str>,
+}
+
+/// The value after the first of `names`, marking both indices consumed.
+fn flag_value<'a>(
+    args: &'a [String],
+    names: &[&str],
+    consumed: &mut std::collections::HashSet<usize>,
+) -> Option<&'a str> {
+    let i = args
+        .windows(2)
+        .position(|w| names.contains(&w[0].as_str()))?;
+    consumed.insert(i);
+    consumed.insert(i + 1);
+    Some(args[i + 1].as_str())
+}
+
+/// Positional message = first unconsumed non-flag arg after the binary name.
+fn parse_args(args: &[String]) -> CliArgs<'_> {
+    let is_quiet = |a: &String| a == "-q" || a == "--quiet";
+    let mut consumed = std::collections::HashSet::from([0]);
+    let default_model = flag_value(args, &["--default-model"], &mut consumed);
+    let port = flag_value(args, &["-p", "--port"], &mut consumed);
+    let max_concurrent = flag_value(args, &["--max-concurrent"], &mut consumed);
+    for (i, a) in args.iter().enumerate() {
+        if is_quiet(a) {
+            consumed.insert(i);
+        }
+    }
+    let init_message = args
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !consumed.contains(i))
+        .map(|(_, s)| s.as_str())
+        .find(|a| !a.starts_with('-'));
+    CliArgs {
+        quiet: args.iter().any(is_quiet),
+        help: args.iter().any(|a| a == "-h" || a == "--help"),
+        default_model,
+        port,
+        max_concurrent,
+        init_message,
+    }
+}
+
+/// A required ≥32-byte secret; exits the process when missing or short.
+fn require_secret<'a>(value: Option<&'a str>, env_var: &str, section: &str, key: &str) -> &'a str {
+    match value {
+        Some(s) if s.len() >= 32 => s,
+        Some(s) if !s.is_empty() => {
+            eprintln!(
+                "FATAL: {env_var} must be at least 32 bytes. Generate one with:\n  \
+                 openssl rand -hex 32"
+            );
+            std::process::exit(1);
+        }
+        _ => {
+            eprintln!(
+                "FATAL: {env_var} is not set. Generate one with:\n  \
+                 openssl rand -hex 32\n\
+                 then set it via environment variable {env_var} or in saturn.toml \
+                 under [{section}] {key} = \"...\"."
+            );
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Fail forks a restart orphaned; must run before the dispatcher starts.
+async fn boot_reap(
+    pool: &sqlx::SqlitePool,
+    events_tx: &broadcast::Sender<SystemEvent>,
+    config: &Config,
+    interrupt_map: &saturn::InterruptMap,
+) {
+    // The synchronous `use_skill` caller's wait is lost, so their spawn
+    // callback would stay pending forever unless failed here.
+    match saturn::db::pending_skill_fork_ids(pool).await {
+        Ok(fork_ids) if !fork_ids.is_empty() => {
+            tracing::info!(
+                count = fork_ids.len(),
+                "Reaping orphaned skill forks from previous process"
+            );
+            for fork_id in fork_ids {
+                if let Err(e) = saturn::lifecycle::terminate(
+                    pool,
+                    events_tx,
+                    &config.workspace,
+                    interrupt_map,
+                    &fork_id,
+                    "orphaned_skill_fork_after_restart",
+                )
+                .await
+                {
+                    tracing::warn!(fork_id = %fork_id, error = %e, "failed to reap orphaned skill fork");
+                }
+            }
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!(error = %e, "failed to query orphaned skill forks"),
+    }
+
+    // Forks whose auto-termination can no longer fire: errored mid-turn,
+    // setup interrupted by a crash, or a terminate lost after callback resolve.
+    match saturn::lifecycle::reap_orphaned_forks(pool, events_tx, &config.workspace, interrupt_map)
+        .await
+    {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(count = n, "Reaped orphaned ephemeral forks"),
+        Err(e) => tracing::warn!(error = %e, "failed to reap orphaned forks"),
+    }
+}
+
 /// A `--max-concurrent` value: an integer >= 1, else `None`.
 fn parse_dispatcher_cap(s: &str) -> Option<usize> {
     s.parse::<usize>().ok().filter(|n| *n >= 1)
@@ -754,7 +748,40 @@ fn init_tracing(
 
 #[cfg(test)]
 mod tests {
-    use super::{initial_dispatcher_cap, parse_dispatcher_cap};
+    use super::{initial_dispatcher_cap, parse_args, parse_dispatcher_cap, CliArgs};
+
+    fn argv(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parse_args_excludes_flag_values_from_the_message() {
+        let a = argv(&[
+            "saturn",
+            "-q",
+            "-p",
+            "8080",
+            "--default-model",
+            "cheap",
+            "hi there",
+        ]);
+        assert_eq!(
+            parse_args(&a),
+            CliArgs {
+                quiet: true,
+                port: Some("8080"),
+                default_model: Some("cheap"),
+                init_message: Some("hi there"),
+                ..CliArgs::default()
+            }
+        );
+        let a = argv(&["saturn", "--max-concurrent", "3", "--port", "9"]);
+        let cli = parse_args(&a);
+        assert_eq!(cli.max_concurrent, Some("3"));
+        assert_eq!(cli.port, Some("9"));
+        assert_eq!(cli.init_message, None);
+        assert!(parse_args(&argv(&["saturn", "--help"])).help);
+    }
 
     #[test]
     fn parse_dispatcher_cap_accepts_positive_integers_only() {

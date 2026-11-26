@@ -10,8 +10,6 @@ use tracing::debug;
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum AttachmentError {
-    #[error("Anthropic cannot read attachment '{name}' ({content_type}) natively")]
-    UnsupportedAnthropic { name: String, content_type: String },
     #[error("attachment '{path}' could not be read: {source}")]
     Read {
         path: String,
@@ -161,16 +159,7 @@ ENVIRONMENT:
 You are one of many agents running concurrently. You share a working directory and filesystem with all other agents. You can spawn new agents, message existing ones, and find them by name or role.
 
 Tools available:
-- spawn_agent, send_message, search_agents — create and talk to other agents
-- ask_user — ask the human user a question (async; answer arrives as a callback). Optional target_user picks who answers; else anyone can. Always try to include options when possible
-- defer_callback_reminders — defer reminders for one owned pending callback; positive seconds replace its deadline, 0 clears it
-- list_pending_callbacks — list pending callbacks in both directions: outbound (you're waiting on) and inbound (you owe responses for, fulfill with send_message(callback_id=...))
-- enter_workstream, exit_workstream, invite_to_workstream — focus areas for routing messages
-- bash, read_file, edit_file, write_file — interact with the shared filesystem
-- read_upload — re-read uploaded files referenced as [File: name (type)] in history
-- search_web — research
-- search_integrations, attach_integration — discover and attach to existing integrations (HTTP tools, MCP servers, schedules, webhooks, watchers)
-- list_http_integrations, update_http_integration, delete_http_integration — manage HTTP integrations you created or are attached to (auth_kind is immutable; delete supports also_delete_credential_if_unreferenced)
+{tools}
 
 {addressing}
 
@@ -181,11 +170,31 @@ Tools available:
 {parallelization}
 
 {norms}"#,
+        tools = tools_list(
+            "async; answer arrives as a callback",
+            "the shared filesystem"
+        ),
         addressing = addressing_block(),
         callbacks = callbacks_block(),
         files = files_block(uploads_dir),
         parallelization = parallelization_block(),
         norms = build_norms_section("working directory"),
+    )
+}
+
+/// Tool bullets shared by both environment sections.
+fn tools_list(ask_user_note: &str, filesystem: &str) -> String {
+    format!(
+        r#"- spawn_agent, send_message, search_agents — create and talk to other agents
+- ask_user — ask the human user a question ({ask_user_note}). Optional target_user picks who answers; else anyone can. Always try to include options when possible
+- defer_callback_reminders — defer reminders for one owned pending callback; positive seconds replace its deadline, 0 clears it
+- list_pending_callbacks — list pending callbacks in both directions: outbound (you're waiting on) and inbound (you owe responses for, fulfill with send_message(callback_id=...))
+- enter_workstream, exit_workstream, invite_to_workstream — focus areas for routing messages
+- bash, read_file, edit_file, write_file — interact with {filesystem}
+- read_upload — re-read uploaded files referenced as [File: name (type)] in history
+- search_web — research
+- search_integrations, attach_integration — discover and attach to existing integrations (HTTP tools, MCP servers, schedules, webhooks, watchers)
+- list_http_integrations, update_http_integration, delete_http_integration — manage HTTP integrations you created or are attached to (auth_kind is immutable; delete supports also_delete_credential_if_unreferenced)"#
     )
 }
 
@@ -196,7 +205,6 @@ Tools available:
 /// build time is racy (it could be cloned after). Keeps agent behavior
 /// consistent across canvases.
 fn shared_environment_section_workspace(
-    _agent_id: &str,
     workspace_dir: &std::path::Path,
     shared_dir: &std::path::Path,
     uploads_dir: &str,
@@ -248,16 +256,7 @@ DO NOT:
 - Edit files directly in a repository clone under `$SHARED` — always use your worktree.
 
 TOOLS:
-- spawn_agent, send_message, search_agents — create and talk to other agents
-- ask_user — ask the human user a question (async). Optional target_user picks who answers; else anyone can. Always try to include options when possible
-- defer_callback_reminders — defer reminders for one owned pending callback; positive seconds replace its deadline, 0 clears it
-- list_pending_callbacks — list pending callbacks in both directions: outbound (you're waiting on) and inbound (you owe responses for, fulfill with send_message(callback_id=...))
-- enter_workstream, exit_workstream, invite_to_workstream — focus areas for routing messages
-- bash, read_file, edit_file, write_file — interact with the filesystem
-- read_upload — re-read uploaded files referenced as [File: name (type)] in history
-- search_web — research
-- search_integrations, attach_integration — discover and attach to existing integrations (HTTP tools, MCP servers, schedules, webhooks, watchers)
-- list_http_integrations, update_http_integration, delete_http_integration — manage HTTP integrations you created or are attached to (auth_kind is immutable; delete supports also_delete_credential_if_unreferenced)
+{tools}
 
 SYSTEM PACKAGES:
 Pre-installed in the container: `node` 20 LTS + `npm`, `python3` + `pip` + `venv`, `git`, `gh` CLI, `jq`, `curl`, `wget`, `build-essential`. Use these directly.
@@ -279,18 +278,18 @@ For anything else: install it yourself with `apt-get update && apt-get install -
         parallelization = parallelization_block(),
         // "shared workspace" — each isolated agent has its own private workspace.
         norms = build_norms_section("shared workspace"),
+        tools = tools_list("async", "the filesystem"),
     )
 }
 
 /// Build the environment section based on workspace configuration.
 pub(super) fn shared_environment_section(
-    agent_id: &str,
     workspace_dir: Option<&std::path::Path>,
     shared_dir: Option<&std::path::Path>,
     uploads_dir: &str,
 ) -> String {
     match (workspace_dir, shared_dir) {
-        (Some(ws), Some(sd)) => shared_environment_section_workspace(agent_id, ws, sd, uploads_dir),
+        (Some(ws), Some(sd)) => shared_environment_section_workspace(ws, sd, uploads_dir),
         _ => shared_environment_section_legacy(uploads_dir),
     }
 }
@@ -332,7 +331,6 @@ pub(super) fn build_system_prompt(
     }
 
     prompt.push_str(&shared_environment_section(
-        &agent.id,
         workspace_dir,
         shared_dir,
         uploads_dir,
@@ -584,30 +582,12 @@ pub(super) fn build_assistant_message_with_tools_and_reasoning(
     tool_calls: Vec<ToolCall>,
     reasoning_content: Option<String>,
 ) -> ChatMessage {
-    build_assistant_message_full(text, tool_calls, reasoning_content, Vec::new())
-}
-
-/// As above, plus thought signatures. Order is Text → Signature → ToolCall:
-/// a signature ahead of text never reaches the tool call it authenticates.
-pub(super) fn build_assistant_message_full(
-    text: &str,
-    tool_calls: Vec<ToolCall>,
-    reasoning_content: Option<String>,
-    thought_signatures: Vec<String>,
-) -> ChatMessage {
     let mut parts: Vec<ContentPart> = Vec::new();
     if !text.is_empty() {
         parts.push(ContentPart::Text(text.to_string()));
     }
-    if !tool_calls.is_empty() {
-        parts.extend(
-            thought_signatures
-                .into_iter()
-                .map(ContentPart::ThoughtSignature),
-        );
-    }
     parts.extend(tool_calls.into_iter().map(|mut call| {
-        // Signatures live in the parts only; carrying both replays them twice.
+        // Signatures replay only as parts, never on the call itself.
         call.thought_signatures = None;
         ContentPart::ToolCall(call)
     }));
@@ -656,7 +636,7 @@ pub(super) fn split_binary_message(
     uploads_dir: &str,
     strip_labels: &[String],
     source_paths: &[String],
-) -> Result<(ChatMessage, ChatMessage), AttachmentError> {
+) -> (ChatMessage, ChatMessage) {
     let history = strip_binary_parts(
         &ChatMessage::user(MessageContent::from_parts(parts.clone())),
         strip_labels,
@@ -666,23 +646,23 @@ pub(super) fn split_binary_message(
         model,
         uploads_dir,
         source_paths,
-    )?));
-    Ok((history, outgoing))
+    )));
+    (history, outgoing)
 }
 
 /// Tool-delivered binaries need their actual source path on later turns too.
 pub(super) fn tool_binary_history_references(
-    parts: Vec<ContentPart>,
+    parts: &[ContentPart],
     uploads_dir: &str,
     source_paths: &[String],
 ) -> ChatMessage {
     let mut bin_idx = 0;
-    let refs = parts.into_iter().map(|part| match part {
+    let refs = parts.iter().map(|part| match part {
         ContentPart::Binary(binary) => {
             let source = source_paths.get(bin_idx).map(String::as_str);
             bin_idx += 1;
             let name = binary.name.as_deref().unwrap_or("unnamed");
-            let reference = existing_binary_path(&binary, uploads_dir, source)
+            let reference = existing_binary_path(binary, uploads_dir, source)
                 .map(|path| {
                     format!(
                         "[File: {name} ({}) at {}]",
@@ -698,7 +678,7 @@ pub(super) fn tool_binary_history_references(
                 });
             ContentPart::Text(reference)
         }
-        other => other,
+        other => other.clone(),
     });
     ChatMessage::user(MessageContent::from_parts(refs.collect::<Vec<_>>()))
 }
@@ -709,7 +689,7 @@ pub(super) fn prepare_binaries_for_provider(
     model: &str,
     uploads_dir: &str,
     source_paths: &[String],
-) -> Result<Vec<ContentPart>, AttachmentError> {
+) -> Vec<ContentPart> {
     let mut bin_idx = 0;
     parts
         .into_iter()
@@ -717,59 +697,64 @@ pub(super) fn prepare_binaries_for_provider(
             ContentPart::Binary(binary) => {
                 let source = source_paths.get(bin_idx).map(String::as_str);
                 bin_idx += 1;
-                if crate::media_capabilities::supports_native(model, &binary.content_type)
-                    && binary_type_matches_content(&binary, model)
-                {
-                    if matches!(
-                        genai::adapter::AdapterKind::from_model(model),
-                        Ok(genai::adapter::AdapterKind::Anthropic)
-                    ) {
-                        match prepare_anthropic_binary(binary.clone()) {
-                            Ok(part) => return Ok(part),
-                            Err(_) => {
-                                return Ok(ContentPart::Text(unsupported_binary_reference(
-                                    &binary,
-                                    uploads_dir,
-                                    source,
-                                )));
-                            }
-                        }
-                    }
-                    return Ok(ContentPart::Binary(binary));
-                }
-                Ok(ContentPart::Text(unsupported_binary_reference(
-                    &binary,
-                    uploads_dir,
-                    source,
-                )))
+                native_binary_part(binary, model).unwrap_or_else(|binary| {
+                    ContentPart::Text(unsupported_binary_reference(&binary, uploads_dir, source))
+                })
             }
-            other => Ok(other),
+            other => other,
         })
         .collect()
 }
 
-fn binary_type_matches_content(binary: &genai::chat::Binary, model: &str) -> bool {
+/// The part `model` reads natively, or the untouched binary for a fallback.
+fn native_binary_part(
+    mut binary: genai::chat::Binary,
+    model: &str,
+) -> Result<ContentPart, genai::chat::Binary> {
     use base64::Engine as _;
+    if !crate::media_capabilities::supports_native(model, &binary.content_type) {
+        return Err(binary);
+    }
     let genai::chat::BinarySource::Base64(encoded) = &binary.source else {
-        return false;
+        return Err(binary);
     };
     let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded.as_bytes()) else {
-        return false;
+        return Err(binary);
     };
-    match binary.content_type.to_ascii_lowercase().as_str() {
-        "application/pdf" => is_pdf_bytes(&bytes),
-        "image/png" => match super::png::classify(&bytes) {
+    if !binary_type_matches_content(&binary.content_type, &bytes, model) {
+        return Err(binary);
+    }
+    if !matches!(
+        genai::adapter::AdapterKind::from_model(model),
+        Ok(genai::adapter::AdapterKind::Anthropic)
+    ) {
+        return Ok(ContentPart::Binary(binary));
+    }
+    if is_pdf_bytes(&bytes) {
+        binary.content_type = "application/pdf".to_string();
+        return Ok(ContentPart::Binary(binary));
+    }
+    if binary.is_image() {
+        return Ok(ContentPart::Binary(binary));
+    }
+    Err(binary)
+}
+
+fn binary_type_matches_content(content_type: &str, bytes: &[u8], model: &str) -> bool {
+    match content_type.to_ascii_lowercase().as_str() {
+        "application/pdf" => is_pdf_bytes(bytes),
+        "image/png" => match super::png::classify(bytes) {
             Some(super::png::Frames::Static) => true,
             Some(super::png::Frames::Animated) => animation_allowed(model, "image/png"),
             None => false,
         },
         "image/jpeg" => bytes.starts_with(b"\xff\xd8\xff"),
-        "image/gif" => match super::gif::classify(&bytes) {
+        "image/gif" => match super::gif::classify(bytes) {
             Some(super::gif::Frames::Static) => true,
             Some(super::gif::Frames::Animated) => animation_allowed(model, "image/gif"),
             None => false,
         },
-        "image/webp" => match super::webp::classify(&bytes) {
+        "image/webp" => match super::webp::classify(bytes) {
             Some(super::webp::Frames::Static) => true,
             Some(super::webp::Frames::Animated) => animation_allowed(model, "image/webp"),
             None => false,
@@ -790,43 +775,6 @@ fn animation_allowed(model: &str, mime: &str) -> bool {
         crate::media_capabilities::animation_mode(model, mime),
         Some(crate::media_capabilities::AnimationMode::AnimatedAllowed)
     )
-}
-
-fn prepare_anthropic_binary(
-    mut binary: genai::chat::Binary,
-) -> Result<ContentPart, AttachmentError> {
-    use base64::Engine as _;
-    use genai::chat::BinarySource;
-
-    let name = binary.name.clone().unwrap_or_else(|| "unnamed".to_string());
-    match &binary.source {
-        BinarySource::Url(_) if binary.is_image() || binary.is_pdf() => {
-            Ok(ContentPart::Binary(binary))
-        }
-        BinarySource::Url(_) => Err(AttachmentError::UnsupportedAnthropic {
-            name,
-            content_type: binary.content_type,
-        }),
-        BinarySource::Base64(encoded) => {
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(encoded.as_bytes())
-                .map_err(|_| AttachmentError::UnsupportedAnthropic {
-                    name: name.clone(),
-                    content_type: binary.content_type.clone(),
-                })?;
-            if is_pdf_bytes(&bytes) {
-                binary.content_type = "application/pdf".to_string();
-                return Ok(ContentPart::Binary(binary));
-            }
-            if binary.is_image() {
-                return Ok(ContentPart::Binary(binary));
-            }
-            Err(AttachmentError::UnsupportedAnthropic {
-                name,
-                content_type: binary.content_type,
-            })
-        }
-    }
 }
 
 fn is_pdf_bytes(bytes: &[u8]) -> bool {
@@ -851,30 +799,20 @@ pub(super) fn normalize_replayed_binaries_for_provider(
             .into_iter()
             .map(|part| match part {
                 ContentPart::Binary(binary) => {
-                    if crate::media_capabilities::supports_native(model, &binary.content_type)
-                        && binary_type_matches_content(&binary, model)
-                    {
-                        if matches!(
-                            genai::adapter::AdapterKind::from_model(model),
-                            Ok(genai::adapter::AdapterKind::Anthropic)
-                        ) {
-                            if let Ok(part) = prepare_anthropic_binary(binary.clone()) {
-                                return part;
-                            }
-                        } else {
-                            return ContentPart::Binary(binary);
-                        }
-                    }
-                    replaced += 1;
-                    ContentPart::Text(
-                        verified_replayed_reference(&binary, uploads_dir).unwrap_or_else(|| {
-                            format!(
-                                "[Historical attachment unavailable: {} ({})]",
-                                binary.name.as_deref().unwrap_or("unnamed"),
-                                binary.content_type
-                            )
-                        }),
-                    )
+                    native_binary_part(binary, model).unwrap_or_else(|binary| {
+                        replaced += 1;
+                        ContentPart::Text(
+                            verified_replayed_reference(&binary, uploads_dir).unwrap_or_else(
+                                || {
+                                    format!(
+                                        "[Historical attachment unavailable: {} ({})]",
+                                        binary.name.as_deref().unwrap_or("unnamed"),
+                                        binary.content_type
+                                    )
+                                },
+                            ),
+                        )
+                    })
                 }
                 other => other,
             })
@@ -882,16 +820,6 @@ pub(super) fn normalize_replayed_binaries_for_provider(
         message.content = MessageContent::from_parts(normalized);
     }
     replaced
-}
-
-#[cfg(test)]
-fn prepare_binaries_for_test(
-    parts: Vec<ContentPart>,
-    model: &str,
-    uploads_dir: &str,
-    source_paths: &[String],
-) -> Vec<ContentPart> {
-    prepare_binaries_for_provider(parts, model, uploads_dir, source_paths).unwrap()
 }
 
 /// Build the binary text stand-in: name, content type, absolute path
@@ -935,22 +863,20 @@ fn existing_binary_path_in_domain(
     uploads_dir: &str,
     source_path: Option<&str>,
 ) -> Option<std::path::PathBuf> {
-    let name = binary.name.as_deref().unwrap_or("unnamed");
-    let supplied = source_path.and_then(|path| std::fs::canonicalize(path).ok());
-    let path = if let Some(path) = supplied {
-        path
-    } else {
-        if std::path::Path::new(name).file_name()?.to_str()? != name {
-            return None;
-        }
-        let root = std::fs::canonicalize(uploads_dir).ok()?;
-        let upload = std::fs::canonicalize(root.join(name)).ok()?;
-        if !upload.starts_with(root) {
-            return None;
-        }
-        upload
-    };
-    path.is_file().then_some(path)
+    match source_path.and_then(|path| std::fs::canonicalize(path).ok()) {
+        Some(path) => path.is_file().then_some(path),
+        None => contained_upload(uploads_dir, binary.name.as_deref().unwrap_or("unnamed")),
+    }
+}
+
+/// `name` as a regular file directly under `uploads_dir`, symlinks resolved.
+fn contained_upload(uploads_dir: &str, name: &str) -> Option<std::path::PathBuf> {
+    if std::path::Path::new(name).file_name()?.to_str()? != name {
+        return None;
+    }
+    let root = std::fs::canonicalize(uploads_dir).ok()?;
+    let file = std::fs::canonicalize(root.join(name)).ok()?;
+    (file.starts_with(&root) && file.is_file()).then_some(file)
 }
 
 fn verified_replayed_reference(binary: &genai::chat::Binary, uploads_dir: &str) -> Option<String> {
@@ -969,15 +895,7 @@ fn verified_replayed_reference_in_domain(
     let genai::chat::BinarySource::Base64(encoded) = &binary.source else {
         return None;
     };
-    let name = binary.name.as_deref()?;
-    if std::path::Path::new(name).file_name()?.to_str()? != name {
-        return None;
-    }
-    let root = std::fs::canonicalize(uploads_dir).ok()?;
-    let file = std::fs::canonicalize(root.join(name)).ok()?;
-    if !file.starts_with(&root) || !file.is_file() {
-        return None;
-    }
+    let file = contained_upload(uploads_dir, binary.name.as_deref()?)?;
     let size = std::fs::metadata(&file).ok()?.len() as usize;
     if encoded.len() > size.div_ceil(3) * 4 + 4 {
         return None;
@@ -1099,55 +1017,10 @@ mod tests {
     }
 
     #[test]
-    fn thought_signatures_sit_between_text_and_tool_calls() {
-        // A signature emitted before the text is dropped en route.
-        let msg = build_assistant_message_full(
-            "thinking done",
-            vec![call("c1")],
-            None,
-            vec!["sig-a".to_string()],
-        );
-        assert_eq!(part_kinds(&msg), vec!["text", "sig", "call"]);
-    }
-
-    fn signatures_of(msg: &ChatMessage) -> Vec<&str> {
-        msg.content
-            .parts()
-            .iter()
-            .filter_map(|p| match p {
-                ContentPart::ThoughtSignature(s) => Some(s.as_str()),
-                _ => None,
-            })
-            .collect()
-    }
-
-    #[test]
-    fn every_signature_is_kept_in_capture_order() {
-        // Dropping any signature costs the provider a prefix-cache hit.
-        let msg = build_assistant_message_full(
-            "",
-            vec![call("c1"), call("c2")],
-            None,
-            vec!["sig-old".to_string(), "sig-new".to_string()],
-        );
-        assert_eq!(part_kinds(&msg), vec!["sig", "sig", "call", "call"]);
-        assert_eq!(signatures_of(&msg), vec!["sig-old", "sig-new"]);
-    }
-
-    #[test]
-    fn signatures_are_dropped_without_tool_calls() {
-        // A signature with no call to authenticate is meaningless.
-        let msg =
-            build_assistant_message_full("just text", Vec::new(), None, vec!["sig-a".to_string()]);
-        assert_eq!(part_kinds(&msg), vec!["text"]);
-    }
-
-    #[test]
-    fn tool_call_signature_field_is_cleared_to_avoid_double_replay() {
-        // Both representations present would replay every signature twice.
+    fn tool_call_signature_field_is_cleared() {
         let mut carrying = call("c1");
         carrying.thought_signatures = Some(vec!["sig-a".to_string()]);
-        let msg = build_assistant_message_full("", vec![carrying], None, vec!["sig-a".to_string()]);
+        let msg = build_assistant_message_with_tools_and_reasoning("", vec![carrying], None);
         let calls: Vec<&ToolCall> = msg
             .content
             .parts()
@@ -1158,26 +1031,8 @@ mod tests {
             })
             .collect();
         assert_eq!(calls.len(), 1);
-        assert!(
-            calls[0].thought_signatures.is_none(),
-            "signatures must survive only as parts, never on both"
-        );
-        assert_eq!(part_kinds(&msg), vec!["sig", "call"]);
-    }
-
-    #[test]
-    fn assistant_message_with_signatures_round_trips_through_json() {
-        // History round-trips as JSON; signatures must survive that hop.
-        let msg = build_assistant_message_full(
-            "",
-            vec![call("c1")],
-            None,
-            vec!["sig-a".to_string(), "sig-b".to_string()],
-        );
-        let json = serde_json::to_string(&msg).expect("serializes");
-        let back: ChatMessage = serde_json::from_str(&json).expect("deserializes");
-        assert_eq!(signatures_of(&back), vec!["sig-a", "sig-b"]);
-        assert_eq!(part_kinds(&back), vec!["sig", "sig", "call"]);
+        assert!(calls[0].thought_signatures.is_none());
+        assert_eq!(part_kinds(&msg), vec!["call"]);
     }
 
     #[test]
@@ -1987,7 +1842,7 @@ mod tests {
     // Headroom covers ADDRESSING; the prefix is cached, misdirection isn't.
 
     const SYSTEM_PROMPT_LEGACY_CEILING: usize = 2_725;
-    // Raised for name-vs-ID targeting guidance (#334).
+    // Includes name-vs-ID targeting guidance.
     const SYSTEM_PROMPT_WORKSPACE_CEILING: usize = 3_625;
     // Raised for attach_skill/detach_skill, ID-prefix targeting and fork_skill.
     const TOOL_DESCRIPTIONS_DEFAULT_CEILING: usize = 4_485;
@@ -2176,7 +2031,7 @@ mod tests {
             ContentPart::Text("see attached".into()),
             binary_part("application/pdf", "report.pdf"),
         ];
-        let out = prepare_binaries_for_test(
+        let out = prepare_binaries_for_provider(
             parts,
             "openai::kimi-k2.6",
             &dir.path().to_string_lossy(),
@@ -2210,7 +2065,7 @@ mod tests {
     fn openai_adapter_uses_generic_hint_for_non_pdf_binary() {
         // Non-PDF documents can't use pdftotext; the hint stays generic.
         let parts = vec![binary_part("application/octet-stream", "data.bin")];
-        let out = prepare_binaries_for_test(parts, "openai::kimi-k2.6", "/no/such/dir", &[]);
+        let out = prepare_binaries_for_provider(parts, "openai::kimi-k2.6", "/no/such/dir", &[]);
         let t = match &out[0] {
             ContentPart::Text(t) => t,
             other => panic!("expected text reference, got {other:?}"),
@@ -2228,7 +2083,7 @@ mod tests {
         std::fs::write(dir.path().join("shot.png"), b"PNG").unwrap();
         let abs = std::fs::canonicalize(dir.path().join("shot.png")).unwrap();
         let parts = vec![binary_part("image/png", "shot.png")];
-        let out = prepare_binaries_for_test(
+        let out = prepare_binaries_for_provider(
             parts,
             "deepseek::deepseek-v4-flash",
             &dir.path().to_string_lossy(),
@@ -2256,7 +2111,7 @@ mod tests {
     fn text_only_model_degrades_audio_too() {
         let parts = vec![binary_part("audio/wav", "clip.wav")];
         let out =
-            prepare_binaries_for_test(parts, "deepseek::deepseek-v4-pro", "/no/such/dir", &[]);
+            prepare_binaries_for_provider(parts, "deepseek::deepseek-v4-pro", "/no/such/dir", &[]);
         let t = match &out[0] {
             ContentPart::Text(t) => t,
             other => panic!("expected text reference, got {other:?}"),
@@ -2284,7 +2139,7 @@ mod tests {
             binary_part("image/png", "shot.png"),
             binary_part("application/pdf", "doc.pdf"),
         ];
-        let out = prepare_binaries_for_test(
+        let out = prepare_binaries_for_provider(
             parts,
             "deepseek::deepseek-v4-flash",
             "",
@@ -2309,7 +2164,7 @@ mod tests {
     fn vision_capable_openai_adapter_still_passes_images_through() {
         // Only text-only models degrade media; Kimi keeps the image part.
         let parts = vec![binary_part("image/png", "shot.png")];
-        let out = prepare_binaries_for_test(parts, "openai::kimi-k2.6", "/no/such/dir", &[]);
+        let out = prepare_binaries_for_provider(parts, "openai::kimi-k2.6", "/no/such/dir", &[]);
         assert!(is_binary(&out[0]), "image passes through on a vision model");
     }
 
@@ -2330,7 +2185,7 @@ mod tests {
             binary_part("application/pdf", "doc.pdf"),
         ];
         // source_paths is 1:1 with binary parts: [image, pdf].
-        let out = prepare_binaries_for_test(
+        let out = prepare_binaries_for_provider(
             parts,
             "openai::kimi-k2.6",
             "",
@@ -2361,7 +2216,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("it's.pdf"), b"%PDF-1.4 fake").unwrap();
         let parts = vec![binary_part("application/pdf", "it's.pdf")];
-        let out = prepare_binaries_for_test(
+        let out = prepare_binaries_for_provider(
             parts,
             "openai::kimi-k2.6",
             &dir.path().to_string_lossy(),
@@ -2389,7 +2244,7 @@ mod tests {
         let decoy_abs = std::fs::canonicalize(uploads.path().join("report.pdf")).unwrap();
 
         let parts = vec![binary_part("application/pdf", "report.pdf")];
-        let out = prepare_binaries_for_test(
+        let out = prepare_binaries_for_provider(
             parts,
             "openai::kimi-k2.6",
             &uploads.path().to_string_lossy(),
@@ -2418,7 +2273,7 @@ mod tests {
         std::fs::write(uploads.path().join("data.zzzx"), b"decoy").unwrap();
         let parts = vec![binary_part("application/octet-stream", "data.zzzx")];
         let msg = tool_binary_history_references(
-            parts,
+            &parts,
             uploads.path().to_str().unwrap(),
             &[path.to_string_lossy().into_owned()],
         );
@@ -2455,11 +2310,10 @@ mod tests {
             "openai_resp::gpt-4o",
             uploads.path().to_str().unwrap(),
             &paths[..1],
-        )
-        .unwrap();
+        );
         assert!(native[0].as_binary().is_some());
         let retained =
-            tool_binary_history_references(parts, uploads.path().to_str().unwrap(), &paths);
+            tool_binary_history_references(&parts, uploads.path().to_str().unwrap(), &paths);
         for model in [
             "openai_resp::gpt-4o",
             "openai_resp::o3-mini",
@@ -2501,8 +2355,7 @@ mod tests {
             &dir.path().to_string_lossy(),
             &["report.pdf".to_string()],
             &[],
-        )
-        .unwrap();
+        );
         // History: a placeholder, no binary, no extraction hint (just the label).
         let h = match history.content.parts().first() {
             Some(ContentPart::Text(t)) => t.clone(),
@@ -2539,7 +2392,7 @@ mod tests {
             ContentPart::Text("\n--- File: notes.md ---\nhello\n--- End file ---".to_string()),
             binary_part("image/png", "img.png"),
         ];
-        let (history, _) = split_binary_message(parts, "claude-opus-4-8", "", &[], &[]).unwrap();
+        let (history, _) = split_binary_message(parts, "claude-opus-4-8", "", &[], &[]);
         let texts: Vec<&str> = history
             .content
             .parts()
@@ -2569,8 +2422,7 @@ mod tests {
             "",
             &["report.pdf".to_string()],
             &[],
-        )
-        .unwrap();
+        );
         assert!(
             !history.content.parts().iter().any(is_binary),
             "history is always stripped"
@@ -2588,7 +2440,7 @@ mod tests {
             binary_part("image/png", "shot.png"),
             binary_part("audio/mpeg", "clip.mp3"),
         ];
-        let out = prepare_binaries_for_test(parts, "openai::kimi-k2.6", "", &[]);
+        let out = prepare_binaries_for_provider(parts, "openai::kimi-k2.6", "", &[]);
         assert!(is_binary(&out[0]));
         assert!(out[1].as_text().unwrap().contains("clip.mp3"));
     }
@@ -2599,7 +2451,7 @@ mod tests {
             binary_part("image/png", "shot.png"),
             binary_part("audio/mpeg", "clip.mp3"),
         ];
-        let out = prepare_binaries_for_test(parts, "deepseek::deepseek-flash", "", &[]);
+        let out = prepare_binaries_for_provider(parts, "deepseek::deepseek-flash", "", &[]);
         assert!(is_binary(&out[0]));
         let audio = out[1]
             .as_text()
@@ -2613,11 +2465,10 @@ mod tests {
     #[test]
     fn anthropic_and_gemini_pass_pdf_binaries_through() {
         let anthropic =
-            prepare_binaries_for_provider(vec![pdf_part("report.pdf")], "claude-opus-4-8", "", &[])
-                .unwrap();
+            prepare_binaries_for_provider(vec![pdf_part("report.pdf")], "claude-opus-4-8", "", &[]);
         assert!(is_binary(&anthropic[0]));
 
-        let gemini = prepare_binaries_for_test(
+        let gemini = prepare_binaries_for_provider(
             vec![binary_part("application/pdf", "report.pdf")],
             "gemini-2.5-pro",
             "",
@@ -2633,8 +2484,7 @@ mod tests {
             "claude-opus-4-8",
             "",
             &[],
-        )
-        .unwrap();
+        );
         assert!(is_binary(&prepared[0]));
     }
 
@@ -2669,8 +2519,7 @@ mod tests {
                 uploads.path().to_str().unwrap(),
                 &[],
                 &[],
-            )
-            .unwrap();
+            );
             let h = history.content.parts()[0].as_text().unwrap();
             assert!(h.contains(name) && h.contains(mime), "{h}");
             let reference = outgoing.content.parts()[0].as_text().unwrap();
@@ -2756,8 +2605,7 @@ mod tests {
         for (model, file, _) in cases {
             let parts = resolve_attachment(&uploads.path().join(file).to_string_lossy()).unwrap();
             let (_, outgoing) =
-                split_binary_message(parts, model, uploads.path().to_str().unwrap(), &[], &[])
-                    .unwrap();
+                split_binary_message(parts, model, uploads.path().to_str().unwrap(), &[], &[]);
             let _ = client
                 .exec_chat(model, genai::chat::ChatRequest::new(vec![outgoing]), None)
                 .await;
@@ -2866,8 +2714,7 @@ mod tests {
         for (model, path, mime, bytes) in cases {
             let parts = resolve_attachment(&path.to_string_lossy()).unwrap();
             let (_, outgoing) =
-                split_binary_message(parts, model, uploads.path().to_str().unwrap(), &[], &[])
-                    .unwrap();
+                split_binary_message(parts, model, uploads.path().to_str().unwrap(), &[], &[]);
             assert!(
                 outgoing.content.parts()[0]
                     .as_text()
@@ -2910,8 +2757,7 @@ mod tests {
                 model,
                 uploads.path().to_str().unwrap(),
                 std::slice::from_ref(&source),
-            )
-            .unwrap();
+            );
             assert!(tool[0].as_text().unwrap().contains(&source), "{model}");
         }
         let requests = server.received_requests().await.unwrap();
@@ -2936,7 +2782,7 @@ mod tests {
     fn known_namespaced_anthropic_and_bare_deepseek_keep_verified_images() {
         let image = binary_part("image/png", "picture.png");
         for model in ["anthropic::claude-opus-4-8", "deepseek-flash"] {
-            let result = prepare_binaries_for_test(vec![image.clone()], model, "/unused", &[]);
+            let result = prepare_binaries_for_provider(vec![image.clone()], model, "/unused", &[]);
             assert!(is_binary(&result[0]), "{model}: {result:?}");
         }
     }
@@ -2979,8 +2825,7 @@ mod tests {
         ] {
             let parts = resolve_attachment(&path.to_string_lossy()).unwrap();
             let (_, outgoing) =
-                split_binary_message(parts, model, uploads.path().to_str().unwrap(), &[], &[])
-                    .unwrap();
+                split_binary_message(parts, model, uploads.path().to_str().unwrap(), &[], &[]);
             assert_eq!(
                 outgoing.content.parts()[0].as_binary().is_some(),
                 native,
@@ -3037,8 +2882,7 @@ mod tests {
             "gemini::gemini-2.5-pro",
             uploads.path().to_str().unwrap(),
             std::slice::from_ref(&source),
-        )
-        .unwrap();
+        );
         assert!(tool_out[0].as_text().unwrap().contains(&source));
 
         for (model, path, bytes) in [
@@ -3128,8 +2972,7 @@ mod tests {
             let path = uploads.path().join(filename);
             let parts = resolve_attachment(&path.to_string_lossy()).unwrap();
             let (_, outgoing) =
-                split_binary_message(parts, model, uploads.path().to_str().unwrap(), &[], &[])
-                    .unwrap();
+                split_binary_message(parts, model, uploads.path().to_str().unwrap(), &[], &[]);
             assert_eq!(
                 outgoing.content.parts()[0].as_binary().is_some(),
                 native,
@@ -3228,16 +3071,16 @@ mod tests {
                 ))
             };
             let static_out =
-                prepare_binaries_for_test(vec![part(static_gif)], model, "/unused", &[]);
+                prepare_binaries_for_provider(vec![part(static_gif)], model, "/unused", &[]);
             assert!(is_binary(&static_out[0]), "{model} static");
             let animation =
-                prepare_binaries_for_test(vec![part(animated_gif)], model, "/unused", &[]);
+                prepare_binaries_for_provider(vec![part(animated_gif)], model, "/unused", &[]);
             assert_eq!(
                 is_binary(&animation[0]),
                 model == "openai::kimi-k3",
                 "{model} animation"
             );
-            let truncated = prepare_binaries_for_test(
+            let truncated = prepare_binaries_for_provider(
                 vec![part(&static_gif[..static_gif.len() - 1])],
                 model,
                 "/unused",
@@ -3284,8 +3127,7 @@ mod tests {
             std::fs::write(&path, bytes).unwrap();
             let parts = resolve_attachment(&path.to_string_lossy()).unwrap();
             let (_, outgoing) =
-                split_binary_message(parts, model, uploads.path().to_str().unwrap(), &[], &[])
-                    .unwrap();
+                split_binary_message(parts, model, uploads.path().to_str().unwrap(), &[], &[]);
             assert_eq!(
                 outgoing.content.parts()[0].as_binary().is_some(),
                 *native,
@@ -3361,8 +3203,7 @@ mod tests {
         ] {
             let parts = resolve_attachment(&uploads.path().join(file).to_string_lossy()).unwrap();
             let (_, outgoing) =
-                split_binary_message(parts, model, uploads.path().to_str().unwrap(), &[], &[])
-                    .unwrap();
+                split_binary_message(parts, model, uploads.path().to_str().unwrap(), &[], &[]);
             let _ = client
                 .exec_chat(model, genai::chat::ChatRequest::new(vec![outgoing]), None)
                 .await;
@@ -3457,8 +3298,7 @@ mod tests {
         for (model, file, bytes, _) in &cases {
             let parts = resolve_attachment(&file.to_string_lossy()).unwrap();
             let (_, outgoing) =
-                split_binary_message(parts, model, uploads.path().to_str().unwrap(), &[], &[])
-                    .unwrap();
+                split_binary_message(parts, model, uploads.path().to_str().unwrap(), &[], &[]);
             assert_eq!(
                 outgoing.content.parts()[0].as_binary().is_some(),
                 bytes.is_some(),
@@ -3523,8 +3363,7 @@ mod tests {
                 model,
                 uploads.path().to_str().unwrap(),
                 std::slice::from_ref(&source),
-            )
-            .unwrap();
+            );
             assert_eq!(tool[0].as_binary().is_some(), native, "{model}");
             if !native {
                 assert!(tool[0].as_text().unwrap().contains(&source));
@@ -3573,8 +3412,7 @@ mod tests {
             uploads.path().to_str().unwrap(),
             &[],
             &[],
-        )
-        .unwrap();
+        );
         let mut replay = vec![history];
         normalize_replayed_binaries_for_provider(
             &mut replay,
@@ -3629,7 +3467,7 @@ mod tests {
         // When the adapter can't be determined, a reference is safer than a
         // hard 400 from an unknown provider.
         let parts = vec![binary_part("application/pdf", "report.pdf")];
-        let out = prepare_binaries_for_test(parts, "::totally-unknown-model", "", &[]);
+        let out = prepare_binaries_for_provider(parts, "::totally-unknown-model", "", &[]);
         assert!(matches!(&out[0], ContentPart::Text(_)));
     }
     fn attachment_fixture(name: &str) -> std::path::PathBuf {
@@ -3693,8 +3531,7 @@ mod tests {
         ];
         for name in names {
             let parts = resolve_attachment(&attachment_fixture(name).to_string_lossy()).unwrap();
-            let (_, outgoing) =
-                split_binary_message(parts, "claude-opus-4-8", "/unused", &[], &[]).unwrap();
+            let (_, outgoing) = split_binary_message(parts, "claude-opus-4-8", "/unused", &[], &[]);
             send_anthropic_fixture(&client, outgoing).await;
         }
 
@@ -3732,8 +3569,7 @@ mod tests {
                 "/unused",
                 &[],
                 &[path.to_string_lossy().into_owned()],
-            )
-            .unwrap();
+            );
             send_anthropic_fixture(&client, outgoing).await;
         }
 
@@ -3760,8 +3596,7 @@ mod tests {
             encoded,
             Some("renamed.bin".into()),
         ));
-        let prepared =
-            prepare_binaries_for_provider(vec![part], "claude-opus-4-8", "/unused", &[]).unwrap();
+        let prepared = prepare_binaries_for_provider(vec![part], "claude-opus-4-8", "/unused", &[]);
         let reference = prepared[0]
             .as_text()
             .expect("unknown type stays a reference");
@@ -3787,8 +3622,7 @@ mod tests {
             "claude-opus-4-8",
             "/unused",
             &[path.to_string_lossy().into_owned()],
-        )
-        .unwrap();
+        );
         let text = prepared[0]
             .as_text()
             .expect("invalid PDF becomes reference");
@@ -3880,8 +3714,7 @@ mod tests {
         for (model, path, native, _) in cases {
             let parts = resolve_attachment(&path.to_string_lossy()).unwrap();
             let (_, outgoing) =
-                split_binary_message(parts, model, uploads.path().to_str().unwrap(), &[], &[])
-                    .unwrap();
+                split_binary_message(parts, model, uploads.path().to_str().unwrap(), &[], &[]);
             assert_eq!(
                 outgoing.content.parts()[0].as_binary().is_some(),
                 native,
@@ -3942,8 +3775,7 @@ mod tests {
                 model,
                 uploads.path().to_str().unwrap(),
                 std::slice::from_ref(&source),
-            )
-            .unwrap();
+            );
             assert_eq!(prepared[0].as_binary().is_some(), native, "{model}");
             if !native {
                 assert!(prepared[0].as_text().unwrap().contains(&source));
@@ -3996,8 +3828,7 @@ mod tests {
                 uploads.path().to_str().unwrap(),
                 &[],
                 std::slice::from_ref(&path),
-            )
-            .unwrap();
+            );
             let reference = outgoing.content.parts()[0].as_text().unwrap();
             assert!(reference.contains(&path), "{model}: {reference}");
             assert!(reference.contains("image/svg+xml"), "{model}: {reference}");
@@ -4020,8 +3851,7 @@ mod tests {
         let (server, client) = mock_anthropic_client().await;
         let parts =
             resolve_attachment(&attachment_fixture("minimal.pdf").to_string_lossy()).unwrap();
-        let (_, outgoing) =
-            split_binary_message(parts, "claude-opus-4-8", "/unused", &[], &[]).unwrap();
+        let (_, outgoing) = split_binary_message(parts, "claude-opus-4-8", "/unused", &[], &[]);
         send_anthropic_fixture(&client, outgoing).await;
 
         let received = server.received_requests().await.unwrap();

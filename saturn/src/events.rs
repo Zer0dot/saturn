@@ -553,6 +553,33 @@ pub fn emit(tx: &broadcast::Sender<SystemEvent>, event: SystemEvent) {
     }
 }
 
+/// Emits `MessageSent` for a created `Message` row, deriving every field from it.
+pub fn emit_message_sent(tx: &broadcast::Sender<SystemEvent>, msg: &crate::db::Message) {
+    emit_message_sent_with_payload(tx, msg, msg.payload.clone());
+}
+
+/// As `emit_message_sent`, projecting `payload` instead of the stored body.
+pub fn emit_message_sent_with_payload(
+    tx: &broadcast::Sender<SystemEvent>,
+    msg: &crate::db::Message,
+    payload: String,
+) {
+    emit(
+        tx,
+        SystemEvent::MessageSent {
+            id: msg.id.clone(),
+            sender: msg.sender.clone(),
+            to: msg.to_agent.clone(),
+            msg_type: msg.msg_type.as_str().to_string(),
+            urgency: msg.urgency.as_str().to_string(),
+            payload,
+            created_at: msg.created_at,
+            workstream: msg.workstream.clone(),
+            attachments: msg.attachments.clone().unwrap_or_default(),
+        },
+    );
+}
+
 /// Serialize a ChatMessage as an `AgentHistoryUpdated` entry, stamping the persisted row's `seq` + `created_at` so the SSE payload matches a later REST fetch for the same row (clients dedup on `seq`; a re-stamped timestamp could straddle a second boundary).
 ///
 /// `None` when the message can't serialize to a JSON object — the caller must skip the emit rather than broadcast a bare `null`, which clients can't deserialize and would silently drop (the row stays reachable via REST).

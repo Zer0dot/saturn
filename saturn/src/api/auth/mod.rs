@@ -49,7 +49,7 @@ fn login_name_error(error: sqlx::Error) -> Response {
 }
 
 /// Validates an IANA timezone string (empty = None); normalized or error.
-pub(crate) fn parse_iana_timezone(raw: &str) -> Result<String, String> {
+fn parse_iana_timezone(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     chrono_tz::Tz::from_str(trimmed)
         .map(|_| trimmed.to_string())

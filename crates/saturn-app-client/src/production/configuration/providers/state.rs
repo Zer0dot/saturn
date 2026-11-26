@@ -165,8 +165,7 @@ impl State {
         self.claude_authorize_url = None;
         self.guards.targets.remove("claude:login");
         if let Some(snapshot) = &mut self.snapshot {
-            snapshot.claude =
-                crate::models::claude_status_after_auth_invalidation(snapshot.claude.take());
+            snapshot.claude = crate::models::status_after_auth_invalidation(snapshot.claude.take());
         }
     }
     pub fn reset_session(&mut self, session: Option<SectionSession>) {

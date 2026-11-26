@@ -9,9 +9,7 @@
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use rand::RngCore;
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 
 /// OpenAI's public Codex client registration; not configurable.
 pub const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
@@ -58,33 +56,6 @@ pub enum CodexError {
     Status { status: u16 },
     #[error("codex oauth response was not usable: {0}")]
     Malformed(String),
-}
-
-/// One PKCE login attempt; the verifier goes only to the token endpoint.
-pub struct Pkce {
-    pub verifier: String,
-    pub challenge: String,
-}
-
-/// 32 random bytes, base64url-encoded — used for both the verifier and the
-/// CSRF state nonce.
-fn random_token() -> String {
-    let mut bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut bytes);
-    URL_SAFE_NO_PAD.encode(bytes)
-}
-
-pub fn new_state() -> String {
-    random_token()
-}
-
-pub fn new_pkce() -> Pkce {
-    let verifier = random_token();
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-    Pkce {
-        verifier,
-        challenge,
-    }
 }
 
 /// Consent URL the browser opens. `codex_cli_simplified_flow` keeps the
@@ -317,20 +288,6 @@ async fn fetch_models_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn pkce_challenge_is_the_sha256_of_the_verifier() {
-        let pkce = new_pkce();
-        let expected = URL_SAFE_NO_PAD.encode(Sha256::digest(pkce.verifier.as_bytes()));
-        assert_eq!(pkce.challenge, expected);
-        assert_ne!(pkce.verifier, pkce.challenge);
-    }
-
-    #[test]
-    fn pkce_verifiers_do_not_repeat() {
-        assert_ne!(new_pkce().verifier, new_pkce().verifier);
-        assert_ne!(new_state(), new_state());
-    }
 
     #[test]
     fn authorize_url_carries_the_registered_redirect_and_pkce_method() {

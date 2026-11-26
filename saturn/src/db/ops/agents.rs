@@ -88,9 +88,8 @@ pub fn validate_agent_title(title: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// True iff an active non-fork agent already holds this title (ASCII case-insensitive). The
-/// single source for the agent-title uniqueness invariant (partial unique
-/// index is the race-safe backstop); callers layer their own error messages.
+/// True iff an active non-fork agent holds this title (ASCII case-insensitive).
+/// The partial unique index is the race-safe backstop.
 pub(super) async fn active_agent_title_taken(
     pool: &SqlitePool,
     name: &str,
@@ -106,6 +105,43 @@ pub(super) async fn active_agent_title_taken(
     Ok(existing.is_some())
 }
 
+enum NameConflict {
+    Reserved,
+    Agent,
+    User,
+}
+
+/// First collision in the shared agent/user namespace: reserved `system`,
+/// active non-fork agents (minus `exclude_id`), then user display names.
+async fn agent_name_conflict_on(
+    connection: &mut sqlx::SqliteConnection,
+    name: &str,
+    exclude_id: Option<&str>,
+) -> Result<Option<NameConflict>, sqlx::Error> {
+    if name.eq_ignore_ascii_case(SYSTEM_USER_ID) {
+        return Ok(Some(NameConflict::Reserved));
+    }
+    let code: i64 = sqlx::query_scalar(
+        "SELECT CASE
+           WHEN EXISTS(SELECT 1 FROM agents WHERE title = ? COLLATE NOCASE
+             AND status != 'terminated' AND ephemeral_parent_id IS NULL
+             AND (? IS NULL OR id != ?)) THEN 1
+           WHEN EXISTS(SELECT 1 FROM users WHERE display_name = ? COLLATE NOCASE) THEN 2
+           ELSE 0 END",
+    )
+    .bind(name)
+    .bind(exclude_id)
+    .bind(exclude_id)
+    .bind(name)
+    .fetch_one(connection)
+    .await?;
+    Ok(match code {
+        1 => Some(NameConflict::Agent),
+        2 => Some(NameConflict::User),
+        _ => None,
+    })
+}
+
 /// Check the agent-name namespace for a collision (active non-fork agents +
 /// users), giving a descriptive error before the SQL constraint fires. Not
 /// itself race-safe — the DB's unique index/constraint is the backstop.
@@ -118,60 +154,30 @@ pub async fn check_agent_name_available_except(
     name: &str,
     exclude_id: Option<&str>,
 ) -> Result<(), String> {
-    // Reserve `system` (case-insensitive): the sentinel system user owns
-    // BYOK credentials; an agent shadowing it would confuse senders.
-    if name.eq_ignore_ascii_case(SYSTEM_USER_ID) {
-        return Err("'system' is a reserved name".to_string());
-    }
-    // Active non-fork agent collision.
-    let agent_exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM agents WHERE title = ? COLLATE NOCASE
-         AND status != 'terminated' AND ephemeral_parent_id IS NULL AND (? IS NULL OR id != ?))",
-    )
-    .bind(name)
-    .bind(exclude_id)
-    .bind(exclude_id)
-    .fetch_one(pool)
-    .await
-    .map_err(|e| format!("db error checking agent-name availability: {}", e))?;
-    if agent_exists {
-        return Err(format!(
+    let db_err = |e: sqlx::Error| format!("db error checking agent-name availability: {}", e);
+    let mut conn = pool.acquire().await.map_err(db_err)?;
+    let conflict = agent_name_conflict_on(&mut conn, name, exclude_id)
+        .await
+        .map_err(db_err)?;
+    match conflict {
+        None => Ok(()),
+        Some(NameConflict::Reserved) => Err("'system' is a reserved name".to_string()),
+        Some(NameConflict::Agent) => Err(format!(
             "an active agent named '{}' already exists; pick a different name",
             name
-        ));
-    }
-    // User collision (cross-namespace).
-    let user_exists: Option<(String,)> =
-        sqlx::query_as("SELECT id FROM users WHERE display_name = ? COLLATE NOCASE LIMIT 1")
-            .bind(name)
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| format!("db error checking user-name collision: {}", e))?;
-    if user_exists.is_some() {
-        return Err(format!(
+        )),
+        Some(NameConflict::User) => Err(format!(
             "a user named '{}' exists; agent names must not collide with user display names",
             name
-        ));
+        )),
     }
-    Ok(())
 }
 
 /// Bool-returning counterpart to `check_agent_name_available`, for retry
-/// loops that must distinguish "name taken" from "DB error". Same three
-/// namespaces (reserved `system`, active non-fork agents, user display names).
+/// loops that must distinguish "name taken" from "DB error".
 pub async fn is_agent_name_available(pool: &SqlitePool, name: &str) -> Result<bool, sqlx::Error> {
-    if name.eq_ignore_ascii_case(SYSTEM_USER_ID) {
-        return Ok(false);
-    }
-    if active_agent_title_taken(pool, name).await? {
-        return Ok(false);
-    }
-    let user_exists: Option<(String,)> =
-        sqlx::query_as("SELECT id FROM users WHERE display_name = ? COLLATE NOCASE LIMIT 1")
-            .bind(name)
-            .fetch_optional(pool)
-            .await?;
-    Ok(user_exists.is_none())
+    let mut conn = pool.acquire().await?;
+    agent_name_available_on(&mut conn, name, None).await
 }
 
 pub(super) async fn agent_name_available_on(
@@ -179,20 +185,9 @@ pub(super) async fn agent_name_available_on(
     name: &str,
     exclude_id: Option<&str>,
 ) -> Result<bool, sqlx::Error> {
-    if name.eq_ignore_ascii_case(SYSTEM_USER_ID) {
-        return Ok(false);
-    }
-    sqlx::query_scalar(
-        "SELECT NOT EXISTS(SELECT 1 FROM agents WHERE title = ? COLLATE NOCASE
-         AND status != 'terminated' AND ephemeral_parent_id IS NULL AND (? IS NULL OR id != ?))
-         AND NOT EXISTS(SELECT 1 FROM users WHERE display_name = ? COLLATE NOCASE)",
-    )
-    .bind(name)
-    .bind(exclude_id)
-    .bind(exclude_id)
-    .bind(name)
-    .fetch_one(connection)
-    .await
+    Ok(agent_name_conflict_on(connection, name, exclude_id)
+        .await?
+        .is_none())
 }
 
 fn name_collision() -> sqlx::Error {
@@ -498,6 +493,120 @@ pub async fn materialize_persistent_fork(
     Ok(agent)
 }
 
+type HistoryRow = (String, Option<String>, Option<String>, i64, Option<String>);
+
+/// Settled rows of `src` up to rowid `bound` (all when `None`). A trailing
+/// non-self prompt belongs to an in-flight message the copy never receives.
+async fn settled_history_rows(
+    conn: &mut sqlx::SqliteConnection,
+    src: &str,
+    bound: Option<i64>,
+) -> Result<Vec<HistoryRow>, sqlx::Error> {
+    let mut rows: Vec<HistoryRow> = sqlx::query_as(
+        "SELECT message_json, message_id, from_label, created_at, origin FROM agent_history
+         WHERE agent_id = ? AND (? IS NULL OR rowid <= ?) ORDER BY rowid ASC",
+    )
+    .bind(src)
+    .bind(bound)
+    .bind(bound)
+    .fetch_all(&mut *conn)
+    .await?;
+    while let Some((_, _, label, _, _)) = rows.last() {
+        match label.as_deref() {
+            Some("self") | Some("system") => break,
+            _ => {
+                rows.pop();
+            }
+        }
+    }
+    Ok(rows)
+}
+
+/// Writes `rows` then a final runtime `system` row holding `notice` (last by
+/// rowid, the order history is read in) into `new_agent_id`.
+async fn copy_history_rows(
+    conn: &mut sqlx::SqliteConnection,
+    new_agent_id: &str,
+    rows: Vec<HistoryRow>,
+    notice: String,
+    ts: i64,
+) -> Result<(), sqlx::Error> {
+    let notice = ChatMessage {
+        role: ChatRole::System,
+        content: MessageContent::from_text(notice),
+        options: None,
+    };
+    let notice_json = serde_json::to_string(&notice)
+        .map_err(|e| sqlx::Error::Protocol(format!("notice serialization failed: {e}")))?;
+    let notice_row = (
+        notice_json,
+        None,
+        Some("system".to_string()),
+        ts,
+        Some("runtime".to_string()),
+    );
+    for (json, message_id, from_label, created_at, origin) in
+        rows.into_iter().chain(std::iter::once(notice_row))
+    {
+        sqlx::query(
+            "INSERT INTO agent_history (id, agent_id, message_json, message_id, from_label, created_at, origin)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(new_id())
+        .bind(new_agent_id)
+        .bind(&json)
+        .bind(&message_id)
+        .bind(&from_label)
+        .bind(created_at)
+        .bind(origin)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Persistent agents resolve integrations/skills by their own id (no
+/// ephemeral-parent lookup), so attachments must be real copied rows.
+/// Tool kinds only: triggers (schedule/webhook/watcher) fire every attached
+/// agent, so copying them would double autonomous fires and spend.
+async fn copy_tool_attachments(
+    conn: &mut sqlx::SqliteConnection,
+    src: &str,
+    dst: &str,
+    ts: i64,
+) -> Result<(), sqlx::Error> {
+    let integration_ids: Vec<(String,)> = sqlx::query_as(
+        "SELECT ai.integration_id FROM agent_integrations ai
+         JOIN integrations i ON i.id = ai.integration_id
+         WHERE ai.agent_id = ? AND i.kind IN ('http', 'mcp')",
+    )
+    .bind(src)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (integration_id,) in integration_ids {
+        sqlx::query(
+            "INSERT INTO agent_integrations (id, agent_id, integration_id, created_at)
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(new_id())
+        .bind(dst)
+        .bind(&integration_id)
+        .bind(ts)
+        .execute(&mut *conn)
+        .await?;
+    }
+    sqlx::query(
+        "INSERT INTO agent_skills (agent_id, skill_name, attached_at, attached_by, last_used_at, use_count)
+         SELECT ?, skill_name, attached_at, attached_by, last_used_at, use_count
+         FROM agent_skills WHERE agent_id = ?",
+    )
+    .bind(dst)
+    .bind(src)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 pub(super) async fn materialize_fork_on(
     conn: &mut sqlx::SqliteConnection,
     fork: &Agent,
@@ -552,41 +661,21 @@ pub(super) async fn materialize_fork_on(
     .execute(&mut *conn)
     .await?;
 
-    // (1) Source rows up to the snapshot, trimmed of any trailing non-self
-    // dangling prompt (same rule as the fork's read path).
-    let mut rows: Vec<(String, Option<String>, Option<String>, i64, Option<String>)> = Vec::new();
-    if let (Some(src), Some(snap)) = (source_id, fork.ephemeral_history_snapshot_rowid) {
-        let mut parent_rows: Vec<(String, Option<String>, Option<String>, i64, Option<String>)> =
-            sqlx::query_as(
-                "SELECT message_json, message_id, from_label, created_at, origin FROM agent_history
-             WHERE agent_id = ? AND rowid <= ? ORDER BY rowid ASC",
-            )
-            .bind(src)
-            .bind(snap)
-            .fetch_all(&mut *conn)
-            .await?;
-        while let Some((_, _, label, _, _)) = parent_rows.last() {
-            match label.as_deref() {
-                Some("self") | Some("system") => break,
-                _ => {
-                    parent_rows.pop();
-                }
-            }
-        }
-        rows.append(&mut parent_rows);
-    }
+    let mut rows = match (source_id, fork.ephemeral_history_snapshot_rowid) {
+        (Some(src), Some(snap)) => settled_history_rows(&mut *conn, src, Some(snap)).await?,
+        _ => Vec::new(),
+    };
 
-    // (2) The fork's own rows, minus its "you will terminate" notice — the one
+    // The fork's own rows minus its "you will terminate" notice — the one
     // row promotion falsifies. Other `system` rows stay: a mid-turn compaction
     // collapses the whole turn into one system summary row.
-    let own_rows: Vec<(String, Option<String>, Option<String>, i64, Option<String>)> =
-        sqlx::query_as(
-            "SELECT message_json, message_id, from_label, created_at, origin FROM agent_history
+    let own_rows: Vec<HistoryRow> = sqlx::query_as(
+        "SELECT message_json, message_id, from_label, created_at, origin FROM agent_history
          WHERE agent_id = ? ORDER BY rowid ASC",
-        )
-        .bind(&fork.id)
-        .fetch_all(&mut *conn)
-        .await?;
+    )
+    .bind(&fork.id)
+    .fetch_all(&mut *conn)
+    .await?;
     rows.extend(
         own_rows
             .into_iter()
@@ -596,105 +685,17 @@ pub(super) async fn materialize_fork_on(
                 (json, message_id, from_label, created_at, origin)
             }),
     );
-
-    // (3) Final `system` row: continuation notice, last by rowid (the order
-    // history is read in), replacing the dropped one.
-    let notice = ChatMessage {
-        role: ChatRole::System,
-        content: MessageContent::from_text(crate::fork_guidance::continuation_notice(
-            source.as_ref().map(|s| s.title.as_str()),
-        )),
-        options: None,
-    };
-    let notice_json = serde_json::to_string(&notice).map_err(|e| {
-        sqlx::Error::Protocol(format!("continuation notice serialization failed: {e}"))
-    })?;
-    rows.push((
-        notice_json,
-        None,
-        Some("system".to_string()),
-        ts,
-        Some("runtime".to_string()),
-    ));
-
-    for (json, message_id, from_label, created_at, origin) in rows {
-        sqlx::query(
-            "INSERT INTO agent_history (id, agent_id, message_json, message_id, from_label, created_at, origin)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(new_id())
-        .bind(&new_agent_id)
-        .bind(&json)
-        .bind(&message_id)
-        .bind(&from_label)
-        .bind(created_at)
-        .bind(origin)
-        .execute(&mut *conn)
-        .await?;
-    }
+    let notice =
+        crate::fork_guidance::continuation_notice(source.as_ref().map(|s| s.title.as_str()));
+    copy_history_rows(&mut *conn, &new_agent_id, rows, notice, ts).await?;
 
     if same_level {
-        // Persistent agents resolve integrations/skills by their own id (no
-        // ephemeral-parent lookup), so attachments must be real copied rows.
-        // Tool kinds only: triggers (schedule/webhook/watcher) fire every attached
-        // agent, so copying them would double autonomous fires and spend.
-        let integration_ids: Vec<(String,)> = sqlx::query_as(
-            "SELECT ai.integration_id FROM agent_integrations ai
-         JOIN integrations i ON i.id = ai.integration_id
-         WHERE ai.agent_id = ? AND i.kind IN ('http', 'mcp')",
-        )
-        .bind(&cfg.id)
-        .fetch_all(&mut *conn)
-        .await?;
-        for (integration_id,) in integration_ids {
-            sqlx::query(
-                "INSERT INTO agent_integrations (id, agent_id, integration_id, created_at)
-             VALUES (?, ?, ?, ?)",
-            )
-            .bind(new_id())
-            .bind(&new_agent_id)
-            .bind(&integration_id)
-            .bind(ts)
-            .execute(&mut *conn)
-            .await?;
-        }
-        sqlx::query(
-        "INSERT INTO agent_skills (agent_id, skill_name, attached_at, attached_by, last_used_at, use_count)
-         SELECT ?, skill_name, attached_at, attached_by, last_used_at, use_count
-         FROM agent_skills WHERE agent_id = ?",
-    )
-    .bind(&new_agent_id)
-    .bind(&cfg.id)
-    .execute(&mut *conn)
-    .await?;
+        copy_tool_attachments(&mut *conn, &cfg.id, &new_agent_id, ts).await?;
     }
 
-    Ok(Agent {
-        id: new_agent_id,
-        title: new_title.to_string(),
-        role: cfg.role.clone(),
-        workstream: cfg.workstream.clone(),
-        status: AgentStatus::Idle,
-        last_activity: ts,
-        parent_id: parent_id.map(String::from),
-        idle_timeout_secs: Some(0),
-        system_prompt: cfg.system_prompt.clone(),
-        model: cfg.model.clone(),
-        model_tier: cfg.model_tier.clone(),
-        reasoning_effort: cfg.reasoning_effort.clone(),
-        created_at: ts,
-        auto_terminate_after_callback: false,
-        spawn_callback_id: None,
-        ephemeral_parent_id: None,
-        ephemeral_history_snapshot_rowid: None,
-        error_message: None,
-        is_skill_scout: false,
-        skill_scout_model: None,
-        skill_scout_reasoning_effort: None,
-        avatar_path: cfg.avatar_path.clone(),
-        avatar_source_path: cfg.avatar_source_path.clone(),
-        avatar_transform: cfg.avatar_transform,
-    })
+    get_agent(&mut *conn, &new_agent_id)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)
 }
 
 /// Duplicate a live persistent agent: config + avatar copied, settled
@@ -718,9 +719,8 @@ pub async fn duplicate_persistent_agent(
         return Err(name_collision());
     }
 
-    // parent_id = the source (lineage). Config binds from the caller's fetched
-    // struct — the row written, the 201 body, and the SSE payload must agree
-    // even when the source is concurrently updated mid-request.
+    // Config binds from the caller's fetched struct so the row written and
+    // the caller's view agree even if the source is updated mid-request.
     sqlx::query(
         "INSERT INTO agents (id, title, role, workstream, status, last_activity, parent_id, idle_timeout_secs, system_prompt, model, model_tier, reasoning_effort, created_at, auto_terminate_after_callback, skill_scout_model, skill_scout_reasoning_effort, avatar_path, avatar_source_path, avatar_transform)
          VALUES (?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)",
@@ -750,122 +750,16 @@ pub async fn duplicate_persistent_agent(
     .execute(&mut *tx)
     .await?;
 
-    let mut rows: Vec<(String, Option<String>, Option<String>, i64, Option<String>)> =
-        sqlx::query_as(
-            "SELECT message_json, message_id, from_label, created_at, origin FROM agent_history
-         WHERE agent_id = ? AND (? IS NULL OR rowid <= ?) ORDER BY rowid ASC",
-        )
-        .bind(&source.id)
-        .bind(up_to_seq)
-        .bind(up_to_seq)
-        .fetch_all(&mut *tx)
-        .await?;
-    // Same rule as the fork read path: a trailing non-self prompt belongs to
-    // an in-flight message the copy never receives.
-    while let Some((_, _, label, _, _)) = rows.last() {
-        match label.as_deref() {
-            Some("self") | Some("system") => break,
-            _ => {
-                rows.pop();
-            }
-        }
-    }
+    let rows = settled_history_rows(&mut tx, &source.id, up_to_seq).await?;
+    let notice = crate::fork_guidance::duplicate_notice(&source.title);
+    copy_history_rows(&mut tx, &new_agent_id, rows, notice, ts).await?;
+    copy_tool_attachments(&mut tx, &source.id, &new_agent_id, ts).await?;
 
-    let notice = ChatMessage {
-        role: ChatRole::System,
-        content: MessageContent::from_text(crate::fork_guidance::duplicate_notice(&source.title)),
-        options: None,
-    };
-    let notice_json = serde_json::to_string(&notice).map_err(|e| {
-        sqlx::Error::Protocol(format!("duplicate notice serialization failed: {e}"))
-    })?;
-
-    for (json, message_id, from_label, created_at, origin) in
-        rows.into_iter().chain(std::iter::once((
-            notice_json,
-            None,
-            Some("system".to_string()),
-            ts,
-            Some("runtime".to_string()),
-        )))
-    {
-        sqlx::query(
-            "INSERT INTO agent_history (id, agent_id, message_json, message_id, from_label, created_at, origin)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(new_id())
-        .bind(&new_agent_id)
-        .bind(&json)
-        .bind(&message_id)
-        .bind(&from_label)
-        .bind(created_at)
-        .bind(origin)
-        .execute(&mut *tx)
-        .await?;
-    }
-
-    // Persistent agents resolve integrations/skills by their own id (no
-    // ephemeral-parent lookup), so attachments must be real copied rows.
-    // Tool kinds only: triggers (schedule/webhook/watcher) fire every attached
-    // agent, so copying them would double autonomous fires and spend.
-    let integration_ids: Vec<(String,)> = sqlx::query_as(
-        "SELECT ai.integration_id FROM agent_integrations ai
-         JOIN integrations i ON i.id = ai.integration_id
-         WHERE ai.agent_id = ? AND i.kind IN ('http', 'mcp')",
-    )
-    .bind(&source.id)
-    .fetch_all(&mut *tx)
-    .await?;
-    for (integration_id,) in integration_ids {
-        sqlx::query(
-            "INSERT INTO agent_integrations (id, agent_id, integration_id, created_at)
-             VALUES (?, ?, ?, ?)",
-        )
-        .bind(new_id())
-        .bind(&new_agent_id)
-        .bind(&integration_id)
-        .bind(ts)
-        .execute(&mut *tx)
-        .await?;
-    }
-    sqlx::query(
-        "INSERT INTO agent_skills (agent_id, skill_name, attached_at, attached_by, last_used_at, use_count)
-         SELECT ?, skill_name, attached_at, attached_by, last_used_at, use_count
-         FROM agent_skills WHERE agent_id = ?",
-    )
-    .bind(&new_agent_id)
-    .bind(&source.id)
-    .execute(&mut *tx)
-    .await?;
-
+    let agent = get_agent(&mut *tx, &new_agent_id)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)?;
     tx.commit().await?;
-
-    Ok(Agent {
-        id: new_agent_id,
-        title: new_title.to_string(),
-        role: source.role.clone(),
-        workstream: source.workstream.clone(),
-        status: AgentStatus::Idle,
-        last_activity: ts,
-        parent_id: Some(source.id.clone()),
-        idle_timeout_secs: source.idle_timeout_secs,
-        system_prompt: source.system_prompt.clone(),
-        model: source.model.clone(),
-        model_tier: source.model_tier.clone(),
-        reasoning_effort: source.reasoning_effort.clone(),
-        created_at: ts,
-        auto_terminate_after_callback: false,
-        spawn_callback_id: None,
-        ephemeral_parent_id: None,
-        ephemeral_history_snapshot_rowid: None,
-        error_message: None,
-        is_skill_scout: false,
-        skill_scout_model: source.skill_scout_model.clone(),
-        skill_scout_reasoning_effort: source.skill_scout_reasoning_effort.clone(),
-        avatar_path: source.avatar_path.clone(),
-        avatar_source_path: source.avatar_source_path.clone(),
-        avatar_transform: source.avatar_transform,
-    })
+    Ok(agent)
 }
 
 /// Mark an ephemeral agent as a skill scout (grants the `create_skill`
@@ -1001,6 +895,23 @@ where
         .fetch_optional(pool)
         .await
         .map(|opt| opt.map(row_to_agent))
+}
+
+/// Status column only; avoids a full-agent load on polling paths.
+pub async fn get_agent_status(
+    pool: &SqlitePool,
+    id: &str,
+) -> Result<Option<AgentStatus>, sqlx::Error> {
+    let status: Option<String> = sqlx::query_scalar("SELECT status FROM agents WHERE id = ?")
+        .bind(id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(status.map(|s| {
+        AgentStatus::from_str(&s).unwrap_or_else(|_| {
+            warn!(id = %id, status = %s, "Invalid agent status, defaulting to Idle");
+            AgentStatus::Idle
+        })
+    }))
 }
 
 /// Just the two ephemeral-fork columns `(parent_id, snapshot_rowid)`, avoiding

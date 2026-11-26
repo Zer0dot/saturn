@@ -55,6 +55,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         note_deleted_creator_orphan: "HTTP integration deleted (you were the creator; you weren't attached but no one else was either).",
         // Bare detach keeps the credential — integration row still in use elsewhere.
         detach_extra: credential_payload(CredentialOutcome::NotApplicable),
+        reap_credentials: false,
     };
     delete_integration_generic(ctx, args, "http", &copy, |integration| {
         let pool = ctx.pool;

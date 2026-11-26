@@ -148,18 +148,21 @@ impl Default for SimParams {
 pub struct SimState {
     pub running: bool,
     pub params: SimParams,
-    /// Persistent agents in the force sim, cached to avoid reallocating from
-    /// nodes.keys() each frame; forks live in ephemeral_ids (orbit-positioned).
+}
+
+/// Per-frame sim scratch kept out of `SimState` so frames never wake its
+/// subscribers.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SimCache {
+    /// Persistent agents in the force sim; forks live in `ephemeral_ids`.
     pub agent_ids: Vec<String>,
-    /// Ephemeral forks. Excluded from force sim; positioned by
-    /// `sim::update_orbits` at fixed radius around their `ephemeral_parent_id`.
+    /// Ephemeral forks, excluded from forces and orbit-positioned.
     pub ephemeral_ids: Vec<String>,
-    /// Monotonically-advancing orbit angle (radians); incremented once per
-    /// frame by update_orbits, each fork's render angle adds a per-slot offset.
+    /// Orbit angle in radians, advanced once per frame by `update_orbits`.
     pub orbit_angle: f64,
 }
 
-impl SimState {
+impl SimCache {
     /// Refreshes agent_ids + ephemeral_ids to match nodes. Cheap path (same
     /// membership) allocates nothing; else rebuilds via ephemeral_parent_id.
     pub fn sync_agent_ids(&mut self, nodes: &HashMap<String, AgentNode>) {
@@ -212,6 +215,24 @@ mod tests {
         );
         n.status = status;
         n
+    }
+
+    #[test]
+    fn sync_agent_ids_splits_forks_and_tracks_membership() {
+        let mut nodes = HashMap::new();
+        for n in [
+            node("a", AgentStatus::Idle),
+            fork("f", "a", AgentStatus::Idle),
+        ] {
+            nodes.insert(n.id.clone(), n);
+        }
+        let mut cache = SimCache::default();
+        cache.sync_agent_ids(&nodes);
+        assert_eq!(cache.agent_ids, vec!["a".to_string()]);
+        assert_eq!(cache.ephemeral_ids, vec!["f".to_string()]);
+        nodes.remove("f");
+        cache.sync_agent_ids(&nodes);
+        assert!(cache.ephemeral_ids.is_empty());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Work wait map (#466): a stable, selection-independent layout of one wait
+//! Work wait map: a stable, selection-independent layout of one wait
 //! group plus a small pan/zoom camera. Pure geometry lives here; graph
 //! semantics (wait groups, cycles) come from `crate::work_graph`.
 

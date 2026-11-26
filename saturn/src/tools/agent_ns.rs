@@ -75,6 +75,7 @@ struct NamespaceHandles {
     root: File,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(serde::Deserialize)]
 struct Manifest {
     version: u32,
@@ -106,80 +107,80 @@ impl AgentNs {
         }
         #[cfg(target_os = "linux")]
         {
-            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-            let manifest_file = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(pid_file)
-                .map_err(|e| format!("cannot open isolation manifest: {e}"))?;
-            let metadata = manifest_file.metadata().map_err(|e| e.to_string())?;
-            let uid = unsafe { libc::geteuid() };
-            let gid = unsafe { libc::getegid() };
-            if !metadata.is_file() || metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
-                return Err("isolation manifest is not trusted".into());
-            }
-            let manifest: Manifest = serde_json::from_reader(manifest_file)
-                .map_err(|e| format!("invalid isolation manifest: {e}"))?;
-            if manifest.version != 1 || !plausible_anchor_pid(manifest.pid) || manifest.root != root
-            {
-                return Err("unsupported isolation manifest".into());
-            }
-            let pid = manifest.pid;
-            if process_start_time(pid)? != manifest.start_time {
-                return Err("stale isolation manifest".into());
-            }
-            let mut root_ids = [0; 2];
-            for (index, (kind, core_id)) in
-                [("uid_map", uid), ("gid_map", gid)].into_iter().enumerate()
-            {
-                let maps = std::fs::read_to_string(format!("/proc/{pid}/{kind}"))
-                    .map_err(|e| format!("cannot inspect agent identity: {e}"))?;
-                root_ids[index] = mapped_root_identity(&maps)?;
-                if mapping_contains(&maps, core_id)? {
-                    return Err(format!("agent {kind} includes core identity"));
-                }
-            }
-            let open_namespace = |kind: &str| -> Result<File, String> {
-                let path = format!("/proc/{pid}/ns/{kind}");
-                let file = File::open(&path).map_err(|e| format!("cannot pin {kind}: {e}"))?;
-                let target = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
-                    .map_err(|e| e.to_string())?;
-                let ours = std::fs::read_link(format!("/proc/self/ns/{kind}"))
-                    .map_err(|e| e.to_string())?;
-                if target == ours {
-                    return Err(format!("agent shares core {kind} namespace"));
-                }
-                Ok(file)
-            };
-            let mount = open_namespace("mnt")?;
-            // The worker pivots its namespace root before readiness. Pin its
-            // actual kernel process root, not the obsolete pre-pivot overlay path.
-            // PID/start identity is rechecked after all handles are acquired.
-            let pinned_root = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_DIRECTORY)
-                .open(format!("/proc/{pid}/root"))
-                .map_err(|e| format!("cannot pin worker kernel root: {e}"))?;
-            let handles = NamespaceHandles {
-                root_ids,
-                user: open_namespace("user")?,
-                mount,
-                pid: open_namespace("pid")?,
-                net: open_namespace("net")?,
-                ipc: open_namespace("ipc")?,
-                root: pinned_root,
-            };
-            if process_start_time(pid)? != manifest.start_time {
-                return Err("agent anchor changed while pinning isolation".into());
-            }
-            Ok(Self {
-                anchor_pid: pid,
-                start_time: manifest.start_time,
-                root: root.into(),
-                home: home.map(Path::to_path_buf),
-                handles: Some(Arc::new(handles)),
-            })
+            let manifest = read_manifest(pid_file, root)?;
+            Self::pin(&manifest, root, home, None)
         }
+    }
+
+    /// Pin the live anchor named by `manifest`, optionally requiring that its
+    /// user namespace maps root to `agent_ids` (uid, gid).
+    #[cfg(target_os = "linux")]
+    fn pin(
+        manifest: &Manifest,
+        root: &Path,
+        home: Option<&Path>,
+        agent_ids: Option<[u32; 2]>,
+    ) -> Result<Self, String> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let uid = unsafe { libc::geteuid() };
+        let gid = unsafe { libc::getegid() };
+        let pid = manifest.pid;
+        let mut root_ids = [0; 2];
+        for (index, (kind, core_id)) in [("uid_map", uid), ("gid_map", gid)].into_iter().enumerate()
+        {
+            let maps = std::fs::read_to_string(format!("/proc/{pid}/{kind}"))
+                .map_err(|e| format!("cannot inspect agent identity: {e}"))?;
+            let ranges = parse_identity_map(&maps)?;
+            root_ids[index] = mapped_root_identity(&ranges)?;
+            if mapping_contains(&ranges, core_id) {
+                return Err(format!("agent {kind} includes core identity"));
+            }
+            if agent_ids.is_some_and(|ids| ids[index] != root_ids[index]) {
+                return Err(format!(
+                    "worker {kind} does not map the configured agent identity"
+                ));
+            }
+        }
+        let open_namespace = |kind: &str| -> Result<File, String> {
+            let path = format!("/proc/{pid}/ns/{kind}");
+            let file = File::open(&path).map_err(|e| format!("cannot pin {kind}: {e}"))?;
+            let target = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+                .map_err(|e| e.to_string())?;
+            let ours =
+                std::fs::read_link(format!("/proc/self/ns/{kind}")).map_err(|e| e.to_string())?;
+            if target == ours {
+                return Err(format!("agent shares core {kind} namespace"));
+            }
+            Ok(file)
+        };
+        let mount = open_namespace("mnt")?;
+        // The worker pivots its namespace root before readiness. Pin its
+        // actual kernel process root, not the obsolete pre-pivot overlay path.
+        // PID/start identity is rechecked after all handles are acquired.
+        let pinned_root = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY)
+            .open(format!("/proc/{pid}/root"))
+            .map_err(|e| format!("cannot pin worker kernel root: {e}"))?;
+        let handles = NamespaceHandles {
+            root_ids,
+            user: open_namespace("user")?,
+            mount,
+            pid: open_namespace("pid")?,
+            net: open_namespace("net")?,
+            ipc: open_namespace("ipc")?,
+            root: pinned_root,
+        };
+        if process_start_time(pid)? != manifest.start_time {
+            return Err("agent anchor changed while pinning isolation".into());
+        }
+        Ok(Self {
+            anchor_pid: pid,
+            start_time: manifest.start_time,
+            root: root.into(),
+            home: home.map(Path::to_path_buf),
+            handles: Some(Arc::new(handles)),
+        })
     }
 
     #[cfg(test)]
@@ -282,12 +283,11 @@ impl AgentNs {
             chdir.push(dir);
             argv.push(chdir);
         }
-        for (key, value) in target_env {
-            let mut assignment = key.clone();
-            assignment.push("=");
-            assignment.push(value);
-            argv.push(assignment);
-        }
+        argv.extend(
+            target_env
+                .iter()
+                .map(|(key, value)| env_assignment(key, value)),
+        );
         argv.push(program.as_os_str().into());
         argv.extend_from_slice(args);
         argv
@@ -353,32 +353,7 @@ impl AgentNs {
     }
 
     pub(crate) fn inherit_handles(&self, command: &mut tokio::process::Command) {
-        #[cfg(target_os = "linux")]
-        if let Some(handles) = self.handles.clone() {
-            unsafe {
-                command.pre_exec(move || {
-                    for file in [
-                        &handles.user,
-                        &handles.mount,
-                        &handles.pid,
-                        &handles.net,
-                        &handles.ipc,
-                        &handles.root,
-                    ] {
-                        let fd = file.as_raw_fd();
-                        let flags = libc::fcntl(fd, libc::F_GETFD);
-                        if flags < 0
-                            || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0
-                        {
-                            return Err(std::io::Error::last_os_error());
-                        }
-                    }
-                    Ok(())
-                });
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = command;
+        self.inherit_std_handles(command.as_std_mut());
     }
 
     pub(crate) fn inherit_std_handles(&self, command: &mut std::process::Command) {
@@ -527,13 +502,6 @@ impl AgentNs {
         current.connect_in_domain(port).await
     }
 
-    pub async fn connect_tcp(
-        cfg: &crate::config::BashConfig,
-        port: u16,
-    ) -> Result<tokio::net::TcpStream, String> {
-        require_from_bash_config(cfg)?.connect_in_domain(port).await
-    }
-
     async fn connect_in_domain(&self, port: u16) -> Result<tokio::net::TcpStream, String> {
         let ns = self.clone();
         #[cfg(target_os = "linux")]
@@ -574,24 +542,25 @@ pub fn try_from_bash_config(cfg: &crate::config::BashConfig) -> Result<Option<Ag
                 Some(home) => Some(PathBuf::from(home)),
                 None => cfg.user.as_deref().and_then(user_home),
             };
-            let namespace =
-                AgentNs::checked(Path::new(pid_file), Path::new(root), home.as_deref())?;
             #[cfg(target_os = "linux")]
-            if let Some(user) = cfg.user.as_deref() {
-                let (uid, gid) =
-                    super::agent_fs::resolve_agent_ids(user).ok_or("unknown agent identity")?;
-                for (kind, expected) in [("uid_map", uid), ("gid_map", gid)] {
-                    let map =
-                        std::fs::read_to_string(format!("/proc/{}/{kind}", namespace.anchor_pid))
-                            .map_err(|e| e.to_string())?;
-                    if mapped_root_identity(&map)? != expected {
-                        return Err(format!(
-                            "worker {kind} does not map the configured agent identity"
-                        ));
+            {
+                let agent_ids = match cfg.user.as_deref() {
+                    Some(user) => {
+                        let entry = passwd_entry(user).ok_or("unknown agent identity")?;
+                        Some([entry.uid, entry.gid])
                     }
-                }
+                    None => None,
+                };
+                pinned(PinKey {
+                    pid_file: pid_file.into(),
+                    root: root.into(),
+                    home,
+                    agent_ids,
+                })
+                .map(Some)
             }
-            Ok(Some(namespace))
+            #[cfg(not(target_os = "linux"))]
+            AgentNs::checked(Path::new(pid_file), Path::new(root), home.as_deref()).map(Some)
         }
         (None, None) => Ok(None),
         _ => Err("both agent namespace paths are required".into()),
@@ -603,8 +572,65 @@ pub fn require_from_bash_config(cfg: &crate::config::BashConfig) -> Result<Agent
         .ok_or_else(|| "agent execution requires the managed VM isolation backend".into())
 }
 
-pub fn from_bash_config(cfg: &crate::config::BashConfig) -> Option<AgentNs> {
-    try_from_bash_config(cfg).ok().flatten()
+#[cfg(target_os = "linux")]
+#[derive(Clone, PartialEq, Eq)]
+struct PinKey {
+    pid_file: PathBuf,
+    root: PathBuf,
+    home: Option<PathBuf>,
+    agent_ids: Option<[u32; 2]>,
+}
+
+#[cfg(target_os = "linux")]
+static PINNED: std::sync::Mutex<Option<(PinKey, AgentNs)>> = std::sync::Mutex::new(None);
+
+/// Reuse handles only while the trusted manifest still names the same live
+/// (pid, start_time) generation they were pinned from; otherwise re-pin.
+#[cfg(target_os = "linux")]
+fn pinned(key: PinKey) -> Result<AgentNs, String> {
+    let manifest = read_manifest(&key.pid_file, &key.root)?;
+    let hit = PINNED.lock().ok().and_then(|slot| {
+        slot.as_ref()
+            .filter(|(cached, ns)| {
+                *cached == key
+                    && ns.anchor_pid == manifest.pid
+                    && ns.start_time == manifest.start_time
+            })
+            .map(|(_, ns)| ns.clone())
+    });
+    if let Some(ns) = hit {
+        return Ok(ns);
+    }
+    let ns = AgentNs::pin(&manifest, &key.root, key.home.as_deref(), key.agent_ids)?;
+    if let Ok(mut slot) = PINNED.lock() {
+        *slot = Some((key, ns.clone()));
+    }
+    Ok(ns)
+}
+
+/// Trusted manifest naming a currently live anchor process.
+#[cfg(target_os = "linux")]
+fn read_manifest(pid_file: &Path, root: &Path) -> Result<Manifest, String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let manifest_file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(pid_file)
+        .map_err(|e| format!("cannot open isolation manifest: {e}"))?;
+    let metadata = manifest_file.metadata().map_err(|e| e.to_string())?;
+    let uid = unsafe { libc::geteuid() };
+    if !metadata.is_file() || metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
+        return Err("isolation manifest is not trusted".into());
+    }
+    let manifest: Manifest = serde_json::from_reader(manifest_file)
+        .map_err(|e| format!("invalid isolation manifest: {e}"))?;
+    if manifest.version != 1 || !plausible_anchor_pid(manifest.pid) || manifest.root != root {
+        return Err("unsupported isolation manifest".into());
+    }
+    if process_start_time(manifest.pid)? != manifest.start_time {
+        return Err("stale isolation manifest".into());
+    }
+    Ok(manifest)
 }
 
 fn plausible_anchor_pid(pid: i32) -> bool {
@@ -620,53 +646,71 @@ fn process_start_time(pid: i32) -> Result<u64, String> {
         .ok_or_else(|| "invalid anchor start time".into())
 }
 
+/// `(inside, outside, count)` ranges of a non-empty, well-formed id map.
 #[cfg(target_os = "linux")]
-fn mapped_root_identity(map: &str) -> Result<u32, String> {
-    for line in map.lines() {
-        let fields: Vec<u64> = line
-            .split_whitespace()
-            .map(str::parse)
-            .collect::<Result<_, _>>()
-            .map_err(|_| "invalid identity map")?;
-        if fields.len() != 3 {
-            return Err("invalid identity map".into());
-        }
-        if fields[0] == 0 && fields[2] > 0 {
-            return fields[1]
-                .try_into()
-                .map_err(|_| "invalid mapped identity".into());
-        }
-    }
-    Err("worker has no mapped root identity".into())
-}
-
-#[cfg(target_os = "linux")]
-fn mapping_contains(map: &str, identity: u32) -> Result<bool, String> {
-    let mut found = false;
+fn parse_identity_map(map: &str) -> Result<Vec<[u64; 3]>, String> {
+    let mut ranges = Vec::new();
     for line in map.lines() {
         let values: Vec<u64> = line
             .split_whitespace()
             .map(str::parse)
             .collect::<Result<_, _>>()
             .map_err(|_| "invalid agent identity map".to_string())?;
-        if values.len() != 3 || values[2] == 0 {
+        let [inside, outside, count] = values[..] else {
+            return Err("invalid agent identity map".into());
+        };
+        if count == 0 {
             return Err("invalid agent identity map".into());
         }
-        let end = values[1]
-            .checked_add(values[2])
+        outside
+            .checked_add(count)
             .ok_or_else(|| "invalid identity range".to_string())?;
-        found |= u64::from(identity) >= values[1] && u64::from(identity) < end;
+        ranges.push([inside, outside, count]);
     }
     if map.trim().is_empty() {
         return Err("empty agent identity map".into());
     }
-    Ok(found)
+    Ok(ranges)
 }
 
-pub(crate) fn user_home(user: &str) -> Option<PathBuf> {
+#[cfg(target_os = "linux")]
+fn mapped_root_identity(ranges: &[[u64; 3]]) -> Result<u32, String> {
+    let [_, outside, _] = ranges
+        .iter()
+        .find(|[inside, ..]| *inside == 0)
+        .ok_or("worker has no mapped root identity")?;
+    (*outside)
+        .try_into()
+        .map_err(|_| "invalid mapped identity".into())
+}
+
+#[cfg(target_os = "linux")]
+fn mapping_contains(ranges: &[[u64; 3]], identity: u32) -> bool {
+    let identity = u64::from(identity);
+    ranges
+        .iter()
+        .any(|[_, outside, count]| identity >= *outside && identity < outside + count)
+}
+
+pub(crate) fn env_assignment(key: &std::ffi::OsStr, value: &std::ffi::OsStr) -> OsString {
+    let mut assignment = key.to_os_string();
+    assignment.push("=");
+    assignment.push(value);
+    assignment
+}
+
+#[derive(Clone)]
+pub(crate) struct PasswdEntry {
+    pub uid: u32,
+    pub gid: u32,
+    pub home: Option<PathBuf>,
+}
+
+/// One cached `getent passwd` lookup; failures are not cached.
+pub(crate) fn passwd_entry(user: &str) -> Option<PasswdEntry> {
     use std::collections::HashMap;
     use std::sync::{OnceLock, RwLock};
-    static CACHE: OnceLock<RwLock<HashMap<String, PathBuf>>> = OnceLock::new();
+    static CACHE: OnceLock<RwLock<HashMap<String, PasswdEntry>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
     if let Some(hit) = cache.read().ok().and_then(|m| m.get(user).cloned()) {
         return Some(hit);
@@ -676,16 +720,27 @@ pub(crate) fn user_home(user: &str) -> Option<PathBuf> {
         .arg(user)
         .output()
         .ok()?;
-    let line = String::from_utf8(out.stdout).ok()?;
-    let dir = line.trim_end().split(':').nth(5)?.to_string();
-    if dir.is_empty() {
+    if !out.status.success() {
         return None;
     }
-    let home = PathBuf::from(dir);
+    let line = String::from_utf8(out.stdout).ok()?;
+    let fields: Vec<&str> = line.lines().next()?.split(':').collect();
+    let entry = PasswdEntry {
+        uid: fields.get(2)?.parse().ok()?,
+        gid: fields.get(3)?.parse().ok()?,
+        home: fields
+            .get(5)
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from),
+    };
     if let Ok(mut m) = cache.write() {
-        m.insert(user.to_string(), home.clone());
+        m.insert(user.to_string(), entry.clone());
     }
-    Some(home)
+    Some(entry)
+}
+
+pub(crate) fn user_home(user: &str) -> Option<PathBuf> {
+    passwd_entry(user)?.home
 }
 
 #[cfg(test)]
@@ -727,21 +782,23 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn identity_maps_never_include_core_and_bind_worker_root_to_agent() {
-        assert!(mapping_contains("0 0 1\n", 0).unwrap());
-        assert!(!mapping_contains("0 1001 1\n1 100000 65536\n", 0).unwrap());
-        assert_eq!(
-            mapped_root_identity("0 1001 1\n1 100000 65536\n").unwrap(),
-            1001
-        );
-        assert!(mapped_root_identity("1 100000 65536\n").is_err());
+        let parse = |map| parse_identity_map(map).unwrap();
+        assert!(mapping_contains(&parse("0 0 1\n"), 0));
+        let agent = parse("0 1001 1\n1 100000 65536\n");
+        assert!(!mapping_contains(&agent, 0));
+        assert!(mapping_contains(&agent, 165535));
+        assert!(!mapping_contains(&agent, 165536));
+        assert_eq!(mapped_root_identity(&agent).unwrap(), 1001);
+        assert!(mapped_root_identity(&parse("1 100000 65536\n")).is_err());
         for invalid in [
             "",
             "bad",
             "0 0 0",
             "0 0",
+            "0 0 1 1",
             "0 0 18446744073709551615\n1 10 18446744073709551615",
         ] {
-            assert!(mapping_contains(invalid, 0).is_err());
+            assert!(parse_identity_map(invalid).is_err());
         }
     }
 
@@ -864,22 +921,24 @@ mod tests {
     }
 
     #[test]
-    fn from_bash_config_needs_both_namespace_paths() {
+    fn try_from_bash_config_needs_both_namespace_paths() {
         let mut cfg = crate::config::BashConfig::default();
-        assert!(from_bash_config(&cfg).is_none());
-        // Half-configured is a typo, not an opt-out: still no namespace, and
-        // it must not be mistaken for "namespace never requested".
+        assert_eq!(try_from_bash_config(&cfg), Ok(None));
+        // Half-configured is a typo, not an opt-out: it must not be mistaken
+        // for "namespace never requested".
         cfg.namespace_pid_file = Some("/nonexistent/anchor.pid".into());
-        assert!(from_bash_config(&cfg).is_none(), "root alone is missing");
+        assert!(try_from_bash_config(&cfg).is_err(), "root alone is missing");
         cfg.namespace_pid_file = None;
         cfg.namespace_root = Some("/data/agentroot/merged".into());
         assert!(
-            from_bash_config(&cfg).is_none(),
+            try_from_bash_config(&cfg).is_err(),
             "pid file alone is missing"
         );
         cfg.namespace_pid_file = Some("/nonexistent/anchor.pid".into());
-        // Both set but no anchor: require_from_bash_config fails, never a fallback.
-        assert!(from_bash_config(&cfg).is_none());
+        assert!(
+            try_from_bash_config(&cfg).is_err(),
+            "no anchor, no fallback"
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -889,6 +948,71 @@ mod tests {
         // silently-None resolver would strip HOME from every namespaced command.
         assert_eq!(user_home("root"), Some(PathBuf::from("/root")));
         assert_eq!(user_home("nosuchuser-saturn"), None);
+        let root = passwd_entry("root").unwrap();
+        assert_eq!((root.uid, root.gid), (0, 0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pin_cache_serves_only_the_live_manifest_generation() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = PathBuf::from("/data/agentroot/merged");
+        let key = PinKey {
+            pid_file: dir.path().join("anchor.json"),
+            root: root.clone(),
+            home: None,
+            agent_ids: Some([1001, 1001]),
+        };
+        let write = |pid: i32, start_time: u64| {
+            let body = serde_json::json!({
+                "version": 1, "pid": pid, "start_time": start_time, "root": root,
+            });
+            std::fs::write(&key.pid_file, body.to_string()).unwrap();
+            std::fs::set_permissions(&key.pid_file, std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        };
+        let seed = |pid: i32, start_time: u64| {
+            let ns = AgentNs {
+                start_time,
+                ..AgentNs::for_test(pid, "/data/agentroot/merged", None)
+            };
+            *PINNED.lock().unwrap() = Some((key.clone(), ns.clone()));
+            ns
+        };
+        // Our own process shares core namespaces, so any real pin must fail:
+        // success below can only come from the cache.
+        let own = std::process::id() as i32;
+        let own_start = process_start_time(own).unwrap();
+        write(own, own_start);
+        let cached = seed(own, own_start);
+        assert_eq!(pinned(key.clone()), Ok(cached.clone()));
+        assert_eq!(pinned(key.clone()), Ok(cached));
+
+        let other_key = PinKey {
+            agent_ids: Some([1002, 1002]),
+            ..key.clone()
+        };
+        assert!(pinned(other_key).is_err(), "identity is part of the key");
+
+        seed(own, own_start + 1);
+        assert!(pinned(key.clone()).is_err(), "new start_time must re-pin");
+
+        seed(own, own_start);
+        write(own, own_start + 1);
+        let stale = pinned(key.clone()).unwrap_err();
+        assert!(stale.contains("stale"), "{stale}");
+
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let child_pid = child.id() as i32;
+        write(child_pid, process_start_time(child_pid).unwrap());
+        let restarted = pinned(key.clone());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(restarted.is_err(), "rewritten manifest must re-pin");
     }
 
     #[test]

@@ -7,14 +7,15 @@ use crate::tools::{self, ToolContext, ToolResult};
 use futures::StreamExt;
 use genai::adapter::AdapterKind;
 use genai::chat::{
-    ChatMessage, ChatOptions, ChatRequest, ChatStreamEvent, ContentPart, StreamEnd, ToolResponse,
+    ChatMessage, ChatOptions, ChatRequest, ChatStreamEvent, ContentPart, MessageContent, StreamEnd,
+    ToolResponse,
 };
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
-use super::message_builder::{build_tool_results_message, split_binary_message};
+use super::message_builder::build_tool_results_message;
 use super::utilities::{
     args_fingerprint, cap_tool_response, check_failed_call_cap, check_send_message_dup_cap,
     ensure_trailing_user, interrupted_tool_result_payload, is_refusal_stop, is_truncated_stop,
@@ -57,10 +58,7 @@ struct ProviderRequest<'a> {
 }
 
 enum ProviderFailure {
-    Llm {
-        error: genai::Error,
-        saw_progress: bool,
-    },
+    Llm(genai::Error),
     Refusal,
     MissingEnd,
 }
@@ -242,16 +240,12 @@ impl ExecutorContext {
                 ProviderAttempt::Failed(failure) => failure,
             };
             let cause = match failure {
-                ProviderFailure::Llm {
-                    error,
-                    saw_progress,
-                } => {
+                ProviderFailure::Llm(error) => {
                     super::llm_retry::llm_failure_backoff(
                         &self.pool,
                         &self.events,
                         &agent.id,
                         error,
-                        saw_progress,
                         retry,
                         interrupt_rx,
                     )
@@ -324,17 +318,13 @@ impl ExecutorContext {
         let stream_response = match stream_result {
             Ok(r) => r,
             Err(error) => {
-                return Ok(ProviderAttempt::Failed(ProviderFailure::Llm {
-                    error,
-                    saw_progress: false,
-                }));
+                return Ok(ProviderAttempt::Failed(ProviderFailure::Llm(error)));
             }
         };
 
         // Phase B: consume chunks; per-chunk interrupt check + SSE emit.
         let source_adapter = stream_response.model_iden.adapter_kind;
         let mut stream = stream_response.stream;
-        let mut saw_progress = false;
         let mut chunk_buffer = String::new();
         let mut chunk_count: u32 = 0;
         // Parallel buffer for reasoning/thinking deltas, batched onto its
@@ -392,15 +382,11 @@ impl ExecutorContext {
 
             // First REAL item this attempt: genai's `Start` is synthetic
             // (fires pre-I/O), so only content-bearing events count as
-            // progress / restore the status after a reconnect.
+            // progress that restores the status after a reconnect.
             if let Some(Ok(ev)) = &next {
-                if super::llm_retry::is_stream_progress(ev) {
-                    saw_progress = true;
-                    if retry.entered_reconnecting {
-                        super::llm_retry::exit_reconnecting(&self.pool, &self.events, &agent.id)
-                            .await;
-                        retry.entered_reconnecting = false;
-                    }
+                if super::llm_retry::is_stream_progress(ev) && retry.entered_reconnecting {
+                    super::llm_retry::exit_reconnecting(&self.pool, &self.events, &agent.id).await;
+                    retry.entered_reconnecting = false;
                 }
             }
 
@@ -488,10 +474,7 @@ impl ExecutorContext {
                     // discard this attempt's partial output and re-issue
                     // the call when the class is retryable.
                     self.flush_and_end_stream(&agent.id, &mut chunk_buffer, &mut reasoning_buffer);
-                    return Ok(ProviderAttempt::Failed(ProviderFailure::Llm {
-                        error: e,
-                        saw_progress,
-                    }));
+                    return Ok(ProviderAttempt::Failed(ProviderFailure::Llm(e)));
                 }
                 None => {
                     // Clean FIN without an End event — same physical
@@ -518,16 +501,11 @@ impl ExecutorContext {
         // Resolved at turn start, refreshed mid-turn after any
         // `INTEGRATION_MUTATING_TOOLS` call so newly-attached integrations
         // become callable in the SAME turn.
-        let (
-            mut tools_def,
-            mut injected_integrations,
-            mut mcp_namespace_map,
-            mut task_metadata_tools,
-        ) = self.build_tool_artifacts(agent).await;
-        // Token cost of tool defs sent every call; cached (defs mutate only
-        // on integration-mutating tools) to avoid re-tokenizing ~25 schemas/round.
-        context::ingress::check_request_bytes(&[], &tools_def, self.input_budget())?;
-        let mut tools_def_tokens = context::count_tools_def_tokens(&tools_def);
+        let (tools_def, mut injected_integrations, mut mcp_namespace_map, mut task_metadata_tools) =
+            self.build_tool_artifacts(agent).await;
+        // Tool-def cost is measured once per definition set, not per round.
+        let mut request_tools = context::ingress::RequestTools::new(tools_def)?;
+        context::ingress::check_request_bytes(&[], &request_tools, self.input_budget())?;
         let mut final_text = String::new();
         // Fail closed: only the branch that persists the model's own final
         // turn flips this to `Answered`, so any exit path added later can't
@@ -586,26 +564,21 @@ impl ExecutorContext {
                 return Ok(TurnEnd::Interrupted(cause));
             }
 
-            // If prompt tokens (messages + tools_def) hit threshold, compact
-            // in-line; history is DB-consistent between rounds so this is
-            // safe. post_turn_cleanup's needs_compaction only counts history
-            // tokens (misses tools_def), so deferring would never trigger.
-            standing.check_mandatory(&tools_def, self.input_budget())?;
-            let standing_overflow = standing
-                .install(messages, &tools_def, self.input_budget(), self, false)
-                .is_err();
+            let (provider_budget, budget) = self.round_budgets();
+            // Tool defs count toward the trigger; post-turn compaction never sees them.
+            let standing_overflow =
+                !standing.install(messages, &request_tools, budget, self, false)?;
             let mut history = messages.split_off(1);
-            let aggregate_projected = self.bound_context(&mut history)?;
+            let aggregate_projected = self.bound_context(&mut history, budget)?;
             messages.extend(history);
             let bytes_fit =
-                context::ingress::check_request_bytes(messages, &tools_def, self.input_budget())
-                    .is_ok();
+                context::ingress::check_request_bytes(messages, &request_tools, budget).is_ok();
             let prompt_tokens = if bytes_fit {
-                context::count_history_tokens(messages) + tools_def_tokens
+                context::count_history_tokens(messages) + request_tools.tokens()
             } else {
-                self.input_budget().saturating_add(1)
+                budget.saturating_add(1)
             };
-            let compaction_trigger = self.compaction_trigger();
+            let compaction_trigger = self.compaction_trigger(budget);
             if !(standing_overflow
                 || aggregate_projected
                 || !bytes_fit
@@ -614,14 +587,12 @@ impl ExecutorContext {
                 mid_turn_compactions = 0;
             } else {
                 if mid_turn_compactions >= MAX_MID_TURN_COMPACTIONS {
-                    if context::ingress::check_request(messages, &tools_def, self.input_budget())
-                        .is_err()
-                    {
-                        standing.install(messages, &tools_def, self.input_budget(), self, true)?;
+                    if context::ingress::check_request(messages, &request_tools, budget).is_err() {
+                        standing.install(messages, &request_tools, budget, self, true)?;
                         context::ingress::recover_request(
                             messages,
-                            &tools_def,
-                            self.input_budget(),
+                            &request_tools,
+                            budget,
                             self.archive(),
                         )?;
                     }
@@ -674,22 +645,16 @@ impl ExecutorContext {
                                 self.emit_interrupt_notice(&agent.id, cause).await?;
                                 return Ok(TurnEnd::Interrupted(cause));
                             }
-                            let fresh = self
-                                .reload_bounded_history(&agent.id, retry, interrupt_rx)
+                            let (fresh, _) = self
+                                .load_provider_history(&agent.id, true, retry, interrupt_rx)
                                 .await?;
                             messages.truncate(1);
                             messages.extend(fresh);
-                            standing.install(
-                                messages,
-                                &tools_def,
-                                self.input_budget(),
-                                self,
-                                true,
-                            )?;
+                            standing.install(messages, &request_tools, budget, self, true)?;
                             context::ingress::recover_request(
                                 messages,
-                                &tools_def,
-                                self.input_budget(),
+                                &request_tools,
+                                budget,
                                 self.archive(),
                             )?;
                             mid_turn_compactions = MAX_MID_TURN_COMPACTIONS;
@@ -711,8 +676,8 @@ impl ExecutorContext {
             }
             context::ingress::bound_request(
                 messages,
-                &tools_def,
-                self.input_budget(),
+                &request_tools,
+                budget,
                 Some(self.archive()),
             )?;
 
@@ -746,7 +711,7 @@ impl ExecutorContext {
                     self.model.as_str(),
                 ),
             )))
-            .with_tools(tools_def.clone());
+            .with_tools(request_tools.defs.clone());
             let mut options = self.chat_options(TURN_MAX_OUTPUT_TOKENS);
             // The provider's own prompt size calibrates the counted budgets
             // on adapters that report all of it (context::calibration).
@@ -755,8 +720,8 @@ impl ExecutorContext {
             }
             let accounting = context::ingress::check_request_accounting(
                 &chat_req.messages,
-                &tools_def,
-                self.provider_input_budget(),
+                &request_tools,
+                provider_budget,
             )?;
             info!(
                 agent_id = %agent.id,
@@ -908,9 +873,7 @@ impl ExecutorContext {
             };
             let mut tool_responses = Vec::new();
             let mut pending_binary_parts: Vec<ContentPart> = Vec::new();
-            // Parallel to `pending_binary_parts`: basename (history label)
-            // and real source path (outgoing-reference target).
-            let mut pending_binary_paths: Vec<String> = Vec::new();
+            // Parallel to `pending_binary_parts`: real source path per part.
             let mut pending_binary_src_paths: Vec<String> = Vec::new();
             // Set if the tool loop breaks on interrupt; the post-loop block
             // writes the framing message and emits AgentInterrupted from this.
@@ -1004,21 +967,14 @@ impl ExecutorContext {
                         s
                     }
                     ToolResult::SuccessWithBinary(v, parts) => {
-                        // `path` is the tool's real target (read_file's abs
-                        // path or read_upload's bare filename); `filename` is
-                        // just the history-placeholder basename. Reference
-                        // `path`, not a same-named file reconstructed under uploads_dir.
+                        // Reference the tool's real target, never a same-named
+                        // file reconstructed under uploads_dir.
                         let path = v
                             .get("path")
                             .and_then(|p| p.as_str())
                             .or_else(|| v.get("filename").and_then(|p| p.as_str()))
                             .unwrap_or("unknown");
-                        let filename = std::path::Path::new(path)
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or(path);
                         for _ in 0..parts.len() {
-                            pending_binary_paths.push(filename.to_string());
                             pending_binary_src_paths.push(path.to_string());
                         }
                         pending_binary_parts.extend(parts.clone());
@@ -1046,7 +1002,7 @@ impl ExecutorContext {
                 tool_responses.push(ToolResponse::new(call.call_id.clone(), content));
                 let binary = (!pending_binary_parts.is_empty()).then(|| {
                     super::message_builder::tool_binary_history_references(
-                        pending_binary_parts.clone(),
+                        &pending_binary_parts,
                         &self.uploads_dir,
                         &pending_binary_src_paths,
                     )
@@ -1084,17 +1040,18 @@ impl ExecutorContext {
                 // Persist the tool's real source path for later turns; the
                 // outgoing copy uses the destination model's native gate.
                 let retained = super::message_builder::tool_binary_history_references(
-                    pending_binary_parts.clone(),
+                    &pending_binary_parts,
                     &self.uploads_dir,
                     &pending_binary_src_paths,
                 );
-                let (_, outgoing) = split_binary_message(
-                    pending_binary_parts,
-                    self.model.as_str(),
-                    &self.uploads_dir,
-                    &pending_binary_paths,
-                    &pending_binary_src_paths,
-                )?;
+                let outgoing = ChatMessage::user(MessageContent::from_parts(
+                    super::message_builder::prepare_binaries_for_provider(
+                        pending_binary_parts,
+                        self.model.as_str(),
+                        &self.uploads_dir,
+                        &pending_binary_src_paths,
+                    ),
+                ));
                 db::append_history_message(&self.pool, &agent.id, &retained, None, Some("self"))
                     .await?;
                 Some(outgoing)
@@ -1133,11 +1090,11 @@ impl ExecutorContext {
                 let (new_tools_def, new_injected, new_map, new_metadata_tools) =
                     self.build_tool_artifacts(agent).await;
                 task_metadata_tools = new_metadata_tools;
-                context::ingress::check_request_bytes(&[], &new_tools_def, self.input_budget())?;
-                tools_def = new_tools_def;
+                let new_tools = context::ingress::RequestTools::new(new_tools_def)?;
+                context::ingress::check_request_bytes(&[], &new_tools, self.input_budget())?;
+                request_tools = new_tools;
                 injected_integrations = new_injected;
                 mcp_namespace_map = new_map;
-                tools_def_tokens = context::count_tools_def_tokens(&tools_def);
                 debug!(
                     agent_id = %agent.id,
                     "tool catalog refreshed mid-turn (integration-mutating tool was called)"

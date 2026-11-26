@@ -218,31 +218,6 @@ fn terminal_notice_detail(err: &crate::executor::ExecutorError) -> Option<String
 /// mutation. `None` means the old outcome became stale; `Some` carries whether
 /// the terminal status write succeeded.
 #[allow(clippy::too_many_arguments)]
-pub async fn finalize_terminal_outcome(
-    pool: &SqlitePool,
-    events_tx: &broadcast::Sender<SystemEvent>,
-    workspace: &crate::config::WorkspaceConfig,
-    interrupt_map: &crate::InterruptMap,
-    agent_id: &str,
-    dispatched_model: Option<&str>,
-    is_fork: bool,
-    err: &crate::executor::ExecutorError,
-) -> Option<bool> {
-    finalize_terminal_outcome_with_binding(
-        pool,
-        events_tx,
-        workspace,
-        interrupt_map,
-        agent_id,
-        dispatched_model,
-        None,
-        is_fork,
-        err,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
 pub async fn finalize_terminal_outcome_with_binding(
     pool: &SqlitePool,
     events_tx: &broadcast::Sender<SystemEvent>,
@@ -505,7 +480,6 @@ fn build_turn_context(
     }
 }
 
-/// Main dispatcher loop. Runs forever until the process is killed.
 /// Reserve controls before the idle/batch acceptance transaction.
 pub async fn claim_dispatch_turn(
     pool: &SqlitePool,
@@ -571,6 +545,7 @@ fn spawn_idle_expiry_worker(
     })
 }
 
+/// Main dispatcher loop. Runs forever until the process is killed.
 pub async fn run_dispatcher(deps: DispatcherDeps) {
     let DispatcherDeps {
         pool,
@@ -779,21 +754,7 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
                     .await
                     {
                         Ok(Some(msg)) => {
-                            let sender = db::MessageSender::System;
-                            events::emit(
-                                &events,
-                                SystemEvent::MessageSent {
-                                    id: msg.id,
-                                    sender,
-                                    to: agent.id.clone(),
-                                    msg_type: "system".to_string(),
-                                    urgency: "normal".to_string(),
-                                    payload: msg.payload,
-                                    created_at: msg.created_at,
-                                    workstream: None,
-                                    attachments: vec![],
-                                },
-                            );
+                            events::emit_message_sent(&events, &msg);
                         }
                         Ok(None) => {}
                         Err(e) => warn!("Failed to ping agent {}: {}", agent.id, e),

@@ -3,6 +3,8 @@ use std::rc::Rc;
 
 use dioxus::prelude::*;
 
+use super::SettingsSection;
+
 use crate::models::{
     GithubAuthMode, GithubAuthState, GithubCandidate, GithubPatState, ToastKind, ToastState,
 };
@@ -46,12 +48,8 @@ pub fn GithubSection() -> Element {
     });
 
     rsx! {
-        div {
-            class: "p-4 flex flex-col gap-3",
-            h4 {
-                class: "text-xs font-semibold uppercase tracking-wide text-gray-400",
-                "GitHub"
-            }
+        SettingsSection {
+            title: "GitHub",
             GithubModeToggle { shown_mode, pat: pat.clone(), mode_view }
             if shown_mode == GithubAuthMode::Pat {
                 GithubPatView { pat }
@@ -446,44 +444,6 @@ fn GithubDefaultCanvasNote() -> Element {
 /// Fix is re-provisioning: forget the broken App, set up a fresh one.
 #[component]
 fn GithubKeyErrorView() -> Element {
-    let mut toasts = use_context::<Signal<ToastState>>();
-    let github_auth = use_context::<Signal<GithubAuthState>>();
-    let grant = use_context::<GithubGrantStatus>();
-    let github_pat = use_context::<Signal<GithubPatState>>();
-    let mut working = use_signal(|| false);
-
-    // Forget the registration → NOT_PROVISIONED, surfacing the Set-up view.
-    let reprovision = move |_| {
-        if working() {
-            return;
-        }
-        let confirmed = web_sys::window()
-            .and_then(|w| {
-                w.confirm_with_message(
-                    "Forget the unreadable GitHub App and set up a new one? The old App is left orphaned on GitHub for you to delete in its settings.",
-                )
-                .ok()
-            })
-            .unwrap_or(false);
-        if !confirmed {
-            return;
-        }
-        working.set(true);
-        wasm_bindgen_futures::spawn_local(async move {
-            match api::post_github_app_deprovision().await {
-                Ok(()) => refresh_github(github_auth, github_pat, grant, false).await,
-                Err(e) => {
-                    toasts
-                        .write()
-                        .push(ToastKind::Error, format!("Re-provision failed: {e}"));
-                }
-            }
-            if let Ok(mut w) = working.try_write() {
-                *w = false;
-            }
-        });
-    };
-
     rsx! {
         div {
             class: "text-xs text-amber-300/90 bg-amber-950/30 border border-amber-900/50 rounded p-2.5 flex flex-col gap-1",
@@ -498,12 +458,41 @@ fn GithubKeyErrorView() -> Element {
         }
         div {
             class: "flex justify-end",
-            button {
-                class: "text-xs px-3 py-1.5 bg-gray-800 hover:bg-gray-700 text-white rounded border border-gray-700 disabled:opacity-40 disabled:cursor-not-allowed",
-                disabled: working(),
-                onclick: reprovision,
-                if working() { "Working…" } else { "Re-provision" }
+            ForgetAppButton {
+                label: "Re-provision",
+                confirm_msg: "Forget the unreadable GitHub App and set up a new one? The old App is left orphaned on GitHub for you to delete in its settings.",
+                action: ForgetAction::Reprovision,
             }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum ForgetAction {
+    #[default]
+    Link,
+    Reprovision,
+}
+
+impl ForgetAction {
+    fn class(self) -> &'static str {
+        match self {
+            Self::Link => "text-[11px] text-rose-400/70 hover:text-rose-300 disabled:opacity-40 disabled:cursor-not-allowed underline",
+            Self::Reprovision => "text-xs px-3 py-1.5 bg-gray-800 hover:bg-gray-700 text-white rounded border border-gray-700 disabled:opacity-40 disabled:cursor-not-allowed",
+        }
+    }
+
+    fn working_label(self) -> &'static str {
+        match self {
+            Self::Link => "Forgetting App…",
+            Self::Reprovision => "Working…",
+        }
+    }
+
+    fn error_prefix(self) -> &'static str {
+        match self {
+            Self::Link => "Couldn't forget the App",
+            Self::Reprovision => "Re-provision failed",
         }
     }
 }
@@ -511,7 +500,11 @@ fn GithubKeyErrorView() -> Element {
 /// Shared "Forget App" (deprovision) button: confirm → POST → refetch.
 /// Rendered wherever a manifest App needs an exit — no state is a dead end.
 #[component]
-fn ForgetAppButton(label: String, confirm_msg: String) -> Element {
+fn ForgetAppButton(
+    label: String,
+    confirm_msg: String,
+    #[props(default)] action: ForgetAction,
+) -> Element {
     let mut toasts = use_context::<Signal<ToastState>>();
     let github_auth = use_context::<Signal<GithubAuthState>>();
     let grant = use_context::<GithubGrantStatus>();
@@ -535,7 +528,7 @@ fn ForgetAppButton(label: String, confirm_msg: String) -> Element {
                 Err(e) => {
                     toasts
                         .write()
-                        .push(ToastKind::Error, format!("Couldn't forget the App: {e}"));
+                        .push(ToastKind::Error, format!("{}: {e}", action.error_prefix()));
                 }
             }
             if let Ok(mut w) = working.try_write() {
@@ -546,10 +539,10 @@ fn ForgetAppButton(label: String, confirm_msg: String) -> Element {
 
     rsx! {
         button {
-            class: "text-[11px] text-rose-400/70 hover:text-rose-300 disabled:opacity-40 disabled:cursor-not-allowed underline",
+            class: action.class(),
             disabled: working(),
             onclick: forget,
-            if working() { "Forgetting App…" } else { "{label}" }
+            if working() { "{action.working_label()}" } else { "{label}" }
         }
     }
 }

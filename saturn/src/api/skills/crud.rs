@@ -1,5 +1,6 @@
 use super::{
-    db_error, enforce_enabled, enforce_size_cap, skills_root, storage_error, SkillSummary,
+    db_error, enforce_enabled, on_disk_size_error, size_cap_error, skills_root, storage_error,
+    SkillSummary,
 };
 use crate::api::{error_response, AppState};
 use crate::db;
@@ -151,7 +152,7 @@ pub(super) async fn create_skill(
     let total = files.values().fold(0u64, |total, content| {
         total.saturating_add(content.len() as u64)
     });
-    if let Some(resp) = check_size_cap(&state, total) {
+    if let Some(resp) = size_cap_error(&state, &req.name, total) {
         return resp;
     }
     let files: Vec<_> = files.into_iter().collect();
@@ -320,7 +321,7 @@ pub(super) async fn update_skill(
         Ok(total) => total,
         Err(e) => return storage_error(e),
     };
-    if let Some(resp) = check_size_cap(&state, total) {
+    if let Some(resp) = size_cap_error(&state, &name, total) {
         return resp;
     }
     let snapshot = match SkillSnapshot::capture(&root, &name) {
@@ -339,7 +340,7 @@ pub(super) async fn update_skill(
         return rollback_response(&root, &name, &snapshot, storage_error(e));
     }
 
-    if let Err(resp) = enforce_size_cap(&state, &name).await {
+    if let Some(resp) = on_disk_size_error(&state, &name) {
         return rollback_response(&root, &name, &snapshot, resp);
     }
 
@@ -516,7 +517,7 @@ pub(super) async fn add_supporting_file(
         Ok(total) => total,
         Err(e) => return storage_error(e),
     };
-    if let Some(resp) = check_size_cap(&state, total) {
+    if let Some(resp) = size_cap_error(&state, &name, total) {
         return resp;
     }
     let snapshot = match SkillSnapshot::capture(&root, &name) {
@@ -526,7 +527,7 @@ pub(super) async fn add_supporting_file(
     if let Err(e) = skills::storage::write_supporting_file(&root, &name, &rel_path, &content) {
         return rollback_response(&root, &name, &snapshot, storage_error(e));
     }
-    if let Err(resp) = enforce_size_cap(&state, &name).await {
+    if let Some(resp) = on_disk_size_error(&state, &name) {
         return rollback_response(&root, &name, &snapshot, resp);
     }
 
@@ -550,18 +551,6 @@ pub(super) async fn delete_supporting_file(
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => storage_error(e),
     }
-}
-
-fn check_size_cap(state: &AppState, total: u64) -> Option<Response> {
-    let cap = state.config.skills.max_skill_size_bytes;
-    if total > cap {
-        return Some(error_response(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "skill_too_large",
-            &format!("Skill is {total} bytes, exceeds max_skill_size_bytes={cap}"),
-        ));
-    }
-    None
 }
 
 fn rollback_response(

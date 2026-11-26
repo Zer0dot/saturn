@@ -19,7 +19,7 @@ pub struct Context {
     pub graph: Signal<GraphState>,
     pub user: Signal<CurrentUserState>,
     pub ui: Signal<UiState>,
-    /// The shared expiring notification stack (#512).
+    /// The shared expiring notification stack.
     pub toasts: Signal<ToastState>,
     pub sections: Signal<super::sections::SectionCoordinator>,
     pub on_navigate: EventHandler<saturn_app_client::surfaces::shell::ShellIntent>,
@@ -153,7 +153,7 @@ impl Context {
     }
 
     /// Close the editor and Settings for an admitted navigation. A plain agent
-    /// switch keeps the Loadout drawer open (#464: the switch preserves the
+    /// switch keeps the Loadout drawer open (the switch preserves the
     /// drawer) and loads the new agent's Loadout; anything else closes it.
     fn leave_for(mut self, switch_target: Option<String>) {
         let keep = {

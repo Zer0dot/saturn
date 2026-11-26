@@ -130,7 +130,7 @@ fn ladder_fixture() -> LadderData {
 }
 #[test]
 fn loaded_ladder_shows_stored_values_not_first_option() {
-    // #462 regression on the #463 ladder: each row renders its stored model,
+    // Regression on the ladder: each row renders its stored model,
     // effort and default — never the first option.
     let html = render(|| {
         rsx! { ModelsProvidersView { data: ModelsProvidersData {

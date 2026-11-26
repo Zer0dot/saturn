@@ -8,7 +8,7 @@ use super::text::{
 use crate::components::card::history::items::{DisplayItem, ToolBatchItem};
 use crate::helpers::format::truncate_text;
 
-/// Unified tool row (ToolCall + ToolResponse): collapsed preview, expanded args+result.
+/// Tool call + response row: collapsed preview, expanded args and result.
 ///
 /// GOTCHA: keep `if expanded` conditional rendering — toggling display:none
 /// on stashed Elements breaks Dioxus 0.7 diffing (data vanishes on expand).
@@ -41,7 +41,7 @@ pub(in crate::components::card::history) fn ToolUseBatchRow(
     batch_label: Option<String>,
     items: Vec<ToolBatchItem>,
     batch_expanded: bool,
-    child_expanded: std::collections::HashSet<String>,
+    child_expanded: Vec<String>,
     on_toggle_self: EventHandler<()>,
     on_toggle_child: EventHandler<String>,
 ) -> Element {
@@ -128,7 +128,7 @@ pub(in crate::components::card::history) fn ToolUseBatchRow(
 pub(in crate::components::card::history) fn ToolUseGroupRow(
     items: Vec<DisplayItem>,
     group_expanded: bool,
-    child_expanded: std::collections::HashSet<String>,
+    child_expanded: Vec<String>,
     on_toggle_self: EventHandler<()>,
     on_toggle_child: EventHandler<String>,
 ) -> Element {

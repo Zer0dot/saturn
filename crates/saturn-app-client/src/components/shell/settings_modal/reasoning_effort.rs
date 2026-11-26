@@ -1,8 +1,11 @@
 use dioxus::prelude::*;
 
+use super::SettingsSection;
+
 use crate::components::shell::settings_modal::save_flow::{finish_write, flash_saved};
 use crate::models::{TierModelsState, ToastState};
 use crate::net::api;
+use saturn_app_client::surfaces::settings::providers::ladder::{effort_label, EFFORTS};
 
 /// Default reasoning effort for agents that don't pin their own; genai
 /// no-ops it for models that can't reason.
@@ -13,19 +16,11 @@ pub fn DefaultReasoningEffortSection() -> Element {
     let current = tier_models.read().default_reasoning_effort.clone();
 
     rsx! {
-        div {
-            class: "p-4 flex flex-col gap-3",
-            h4 {
-                class: "text-xs font-semibold uppercase tracking-wide text-gray-400",
-                "Default Reasoning Effort"
-            }
-            p {
-                class: "text-xs text-gray-500",
-                "Thinking budget for agents that don't override it. No effect on models without reasoning."
-            }
+        SettingsSection {
+            title: "Default Reasoning Effort", description: "Thinking budget for agents that don't override it. No effect on models without reasoning.",
             div {
                 class: "flex gap-2",
-                for effort in ["off", "low", "medium", "high", "xhigh", "max"] {
+                for (effort, _) in EFFORTS {
                     DefaultReasoningEffortButton { effort: effort.to_string(), current: current.clone() }
                 }
             }
@@ -40,16 +35,7 @@ fn DefaultReasoningEffortButton(effort: String, current: String) -> Element {
     let mut saving = use_signal(|| false);
     let just_saved = use_signal(|| false);
 
-    let label = match effort.as_str() {
-        "xhigh" => "XHigh".to_string(),
-        _ => {
-            let mut c = effort.chars();
-            match c.next() {
-                Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
-                None => effort.clone(),
-            }
-        }
-    };
+    let label = effort_label(&effort).to_string();
     let is_current = effort == current;
 
     rsx! {

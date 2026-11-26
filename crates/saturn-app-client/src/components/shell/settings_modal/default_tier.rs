@@ -1,5 +1,7 @@
 use dioxus::prelude::*;
 
+use super::SettingsSection;
+
 use crate::components::shell::settings_modal::save_flow::{finish_write, flash_saved};
 use crate::models::{TierModelsState, TierName, ToastState};
 use crate::net::api;
@@ -10,16 +12,8 @@ pub fn DefaultTierSection() -> Element {
     let current = tier_models.read().default_tier;
 
     rsx! {
-        div {
-            class: "p-4 flex flex-col gap-3",
-            h4 {
-                class: "text-xs font-semibold uppercase tracking-wide text-gray-400",
-                "Default Tier"
-            }
-            p {
-                class: "text-xs text-gray-500",
-                "Tier used by agents that don't pin a model."
-            }
+        SettingsSection {
+            title: "Default Tier", description: "Tier used by agents that don't pin a model.",
             div {
                 class: "flex gap-2",
                 DefaultTierButton { tier: TierName::Cheap,    current }

@@ -1,5 +1,7 @@
 use dioxus::prelude::*;
 
+use super::SettingsSection;
+
 use crate::helpers::errors::report_api_error;
 use crate::models::{ToastKind, ToastState, WebSearchState};
 use crate::net::api;
@@ -48,16 +50,8 @@ pub fn WebSearchSection() -> Element {
     };
 
     rsx! {
-        div {
-            class: "p-4 flex flex-col gap-3",
-            h4 {
-                class: "text-xs font-semibold uppercase tracking-wide text-gray-400",
-                "Web Search"
-            }
-            p {
-                class: "text-xs text-gray-500",
-                "Provider behind the agents' search_web tool. The first provider with a key is used until you pick one."
-            }
+        SettingsSection {
+            title: "Web Search", description: "Provider behind the agents' search_web tool. The first provider with a key is used until you pick one.",
             if loaded {
                 div {
                     class: "flex gap-2",

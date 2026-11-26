@@ -336,8 +336,16 @@ impl ExecutorContext {
     /// history just under the provider budget skips compaction and is then
     /// rejected once framed.
     pub(super) fn input_budget(&self) -> usize {
-        self.provider_input_budget()
-            .saturating_sub(self.request_framing_tokens())
+        self.round_budgets().1
+    }
+
+    /// `(provider_input_budget, input_budget)` from one options build.
+    pub(super) fn round_budgets(&self) -> (usize, usize) {
+        let provider = self.provider_input_budget();
+        (
+            provider,
+            provider.saturating_sub(self.request_framing_tokens()),
+        )
     }
 
     /// What the provider accepts, in counted tokens: the window minus the
@@ -362,10 +370,10 @@ impl ExecutorContext {
     /// Counted token count at which compaction runs. A configured threshold
     /// above the input budget would leave a band where requests are rejected
     /// before compaction is ever tried, so the budget caps it.
-    pub(super) fn compaction_trigger(&self) -> usize {
+    pub(super) fn compaction_trigger(&self, input_budget: usize) -> usize {
         self.token_ratio
             .counted(self.context_config.compact_threshold)
-            .min(self.input_budget())
+            .min(input_budget)
     }
 
     /// Recent history kept through compaction, in counted tokens.
@@ -374,32 +382,27 @@ impl ExecutorContext {
             .counted(self.context_config.compact_tail_tokens)
     }
 
-    pub(super) fn bound_context(&self, messages: &mut Vec<ChatMessage>) -> std::io::Result<bool> {
-        crate::context::ingress::bound_messages(messages, self.input_budget(), Some(self.archive()))
+    pub(super) fn bound_context(
+        &self,
+        messages: &mut Vec<ChatMessage>,
+        input_budget: usize,
+    ) -> std::io::Result<bool> {
+        crate::context::ingress::bound_messages(messages, input_budget, Some(self.archive()))
     }
 
-    /// Fresh authorized view for recovery after an unusable summary. Never
-    /// substitute the stale pre-summary vector after concurrent history edits.
-    pub(super) async fn reload_bounded_history(
+    /// Referenced, provider-normalized copy of `messages`.
+    pub(super) async fn provider_history(
         &self,
         agent_id: &str,
+        messages: &[ChatMessage],
         retry: &mut super::llm_retry::RetryState,
         interrupt_rx: &mut tokio::sync::watch::Receiver<Option<InterruptCause>>,
     ) -> Result<Vec<ChatMessage>, super::ExecutorError> {
-        let history = self
-            .retry_read(agent_id, retry, interrupt_rx, || {
-                crate::db::get_history_snapshot(&self.pool, agent_id)
-            })
-            .await?
-            .ok_or(super::ExecutorError::Compaction(
-                crate::context::CompactionError::AgentMissing,
-            ))?
-            .messages;
         let mut history = crate::context::reference_history_with_retry(
             &self.pool,
             &self.events,
             agent_id,
-            &history,
+            messages,
             Some(self.archive()),
             retry,
             interrupt_rx,
@@ -407,8 +410,39 @@ impl ExecutorContext {
         )
         .await?;
         self.normalize_history_for_provider(agent_id, &mut history);
-        self.bound_context(&mut history)?;
         Ok(history)
+    }
+
+    /// Loads, prepares and bounds history; true when it was projected. A
+    /// `snapshot` read fails on a missing agent: recovery after an unusable
+    /// summary must never substitute the stale pre-summary vector.
+    pub(super) async fn load_provider_history(
+        &self,
+        agent_id: &str,
+        snapshot: bool,
+        retry: &mut super::llm_retry::RetryState,
+        interrupt_rx: &mut tokio::sync::watch::Receiver<Option<InterruptCause>>,
+    ) -> Result<(Vec<ChatMessage>, bool), super::ExecutorError> {
+        let history = if snapshot {
+            self.retry_read(agent_id, retry, interrupt_rx, || {
+                crate::db::get_history_snapshot(&self.pool, agent_id)
+            })
+            .await?
+            .ok_or(super::ExecutorError::Compaction(
+                crate::context::CompactionError::AgentMissing,
+            ))?
+            .messages
+        } else {
+            self.retry_read(agent_id, retry, interrupt_rx, || {
+                crate::db::get_history_messages(&self.pool, agent_id)
+            })
+            .await?
+        };
+        let mut history = self
+            .provider_history(agent_id, &history, retry, interrupt_rx)
+            .await?;
+        let projected = self.bound_context(&mut history, self.input_budget())?;
+        Ok((history, projected))
     }
 
     /// Provider shim at a given effort; shared by both builders below.
@@ -496,6 +530,7 @@ impl ExecutorContext {
         let mut attempt = 0;
         let outcome = loop {
             attempt += 1;
+            let options = self.compaction_chat_options();
             let result = crate::context::compact_history_with_reconciliation(
                 &self.pool,
                 agent_id,
@@ -504,13 +539,14 @@ impl ExecutorContext {
                 &self.events,
                 self.compaction_tail(),
                 Some(
-                    self.token_ratio
-                        .counted(self.context_config.max_tokens.saturating_sub(
-                            self.compaction_chat_options().max_tokens.unwrap_or(0) as usize,
-                        )),
+                    self.token_ratio.counted(
+                        self.context_config
+                            .max_tokens
+                            .saturating_sub(options.max_tokens.unwrap_or(0) as usize),
+                    ),
                 ),
                 Some(self.archive()),
-                &self.compaction_chat_options(),
+                &options,
                 Some(&mut *interrupt_rx),
                 Some(&self.interrupt_map),
                 retry,

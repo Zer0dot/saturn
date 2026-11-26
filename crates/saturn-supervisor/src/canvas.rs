@@ -713,7 +713,7 @@ mod tests {
     }
 
     /// Stopping a canvas must finish once only zombies remain in its group,
-    /// even when nothing ever reaps them (#532).
+    /// even when nothing ever reaps them.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn terminate_ends_when_only_unreaped_zombies_remain() {

@@ -57,7 +57,6 @@ pub async fn fetch_pending_callbacks() -> Result<Vec<PendingCallback>, String> {
     .await
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct AskAgentResponse {
     pub exchange_id: String,

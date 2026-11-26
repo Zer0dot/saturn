@@ -236,7 +236,6 @@ pub async fn llm_failure_backoff(
     events_tx: &broadcast::Sender<SystemEvent>,
     agent_id: &str,
     err: genai::Error,
-    _saw_progress: bool,
     state: &mut RetryState,
     interrupt_rx: &mut watch::Receiver<Option<InterruptCause>>,
 ) -> Result<Option<InterruptCause>, ExecutorError> {
@@ -351,17 +350,10 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(1)).await;
                 signal.send(Some(InterruptCause::OperatorStop)).unwrap();
             });
-            let out = llm_failure_backoff(
-                &pool,
-                &tx,
-                &agent.id,
-                http_error(503),
-                false,
-                &mut state,
-                &mut irx,
-            )
-            .await
-            .unwrap();
+            let out =
+                llm_failure_backoff(&pool, &tx, &agent.id, http_error(503), &mut state, &mut irx)
+                    .await
+                    .unwrap();
             assert_eq!(out, Some(InterruptCause::OperatorStop));
             wake.await.unwrap();
             itx.send(None).unwrap();
@@ -378,17 +370,9 @@ mod tests {
             signal.send(Some(InterruptCause::OperatorStop)).unwrap();
         });
         assert_eq!(
-            llm_failure_backoff(
-                &pool,
-                &tx,
-                &agent.id,
-                http_error(503),
-                false,
-                &mut state,
-                &mut irx,
-            )
-            .await
-            .unwrap(),
+            llm_failure_backoff(&pool, &tx, &agent.id, http_error(503), &mut state, &mut irx,)
+                .await
+                .unwrap(),
             Some(InterruptCause::OperatorStop)
         );
         wake.await.unwrap();
@@ -441,41 +425,27 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(1)).await;
             signal.send(Some(InterruptCause::OperatorStop)).unwrap();
         });
-        let first = llm_failure_backoff(
-            &pool,
-            &tx,
-            &agent.id,
-            http_error(500),
-            false,
-            &mut state,
-            &mut irx,
-        )
-        .await
-        .unwrap();
+        let first =
+            llm_failure_backoff(&pool, &tx, &agent.id, http_error(500), &mut state, &mut irx)
+                .await
+                .unwrap();
         assert_eq!(first, Some(InterruptCause::OperatorStop));
         wake.await.unwrap();
         itx.send(None).unwrap();
         irx.borrow_and_update();
 
         state.attempt = MAX_AUTOMATIC_RETRIES;
-        let last = llm_failure_backoff(
-            &pool,
-            &tx,
-            &agent.id,
-            http_error(500),
-            false,
-            &mut state,
-            &mut irx,
-        )
-        .await;
+        let last =
+            llm_failure_backoff(&pool, &tx, &agent.id, http_error(500), &mut state, &mut irx).await;
         let error = last.expect_err("budget exhaustion must end the turn");
         assert!(
-            crate::dispatcher::finalize_terminal_outcome(
+            crate::dispatcher::finalize_terminal_outcome_with_binding(
                 &pool,
                 &tx,
                 &crate::config::WorkspaceConfig::default(),
                 &crate::InterruptMap::default(),
                 &agent.id,
+                None,
                 None,
                 false,
                 &error,
@@ -523,7 +493,7 @@ mod tests {
             genai::Error::RequiresApiKey { model_iden: iden() },
         ] {
             assert!(
-                llm_failure_backoff(&pool, &tx, &agent.id, error, false, &mut state, &mut irx)
+                llm_failure_backoff(&pool, &tx, &agent.id, error, &mut state, &mut irx)
                     .await
                     .unwrap()
                     .is_none()
@@ -575,17 +545,11 @@ mod tests {
         assert!(matches!(result, Ok(42)));
         assert_eq!(reads, 4);
         assert_eq!(state.attempt, 3);
-        assert!(llm_failure_backoff(
-            &pool,
-            &tx,
-            &agent.id,
-            http_error(500),
-            false,
-            &mut state,
-            &mut irx
-        )
-        .await
-        .is_err());
+        assert!(
+            llm_failure_backoff(&pool, &tx, &agent.id, http_error(500), &mut state, &mut irx)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

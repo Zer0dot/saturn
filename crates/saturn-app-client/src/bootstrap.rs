@@ -7,8 +7,8 @@ use dioxus::prelude::*;
 use std::collections::{HashMap, HashSet};
 
 use crate::models::{
-    AgentNode, AgentStatus, Camera, Edge, EdgeKey, GraphState, NodePositions, Position, ToastKind,
-    UiState,
+    AgentNode, AgentStatus, Camera, CameraState, Edge, EdgeKey, GraphState, NodePositions,
+    Position, ToastKind,
 };
 
 /// Map a Saturn GitHub App error code (arriving via `?github_auth=error&code=...`)
@@ -51,7 +51,7 @@ pub fn github_error_toast(code: &str) -> (ToastKind, String) {
 /// no laid-out area yet (unmounted, hidden, or unstyled) — callers may retry.
 pub fn fit_to_viewport(
     positions: &Signal<NodePositions>,
-    ui: &mut Signal<UiState>,
+    cam: &mut Signal<CameraState>,
     right_inset: f64,
 ) -> bool {
     let Some(bounds) = layout_bounds(&positions.read().positions) else {
@@ -63,11 +63,7 @@ pub fn fit_to_viewport(
     let Some(camera) = fit_camera_inset(bounds, vw, vh, right_inset) else {
         return false;
     };
-    let mut ui_w = ui.write();
-    ui_w.camera = camera;
-    // Sync parallax tracker so the backdrop snaps to the new camera offset.
-    ui_w.parallax_pan = (ui_w.camera.x, ui_w.camera.y);
-    ui_w.camera_anim_id = None;
+    cam.write().jump_to(camera);
     true
 }
 

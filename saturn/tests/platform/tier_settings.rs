@@ -835,7 +835,7 @@ fn legacy_effort_events(rx: &mut tokio::sync::broadcast::Receiver<SystemEvent>) 
     out
 }
 
-/// #463 legacy UI: any route that moves the default-tier effort alias must
+/// Legacy UI: any route that moves the default-tier effort alias must
 /// emit `settings.reasoning_effort_updated` so open legacy sessions refresh.
 #[tokio::test]
 async fn default_tier_effort_changes_emit_legacy_reasoning_effort_event() {

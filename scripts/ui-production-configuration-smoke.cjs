@@ -15,9 +15,9 @@ async function until(read,predicate,label){const end=Date.now()+12000;do{const v
  const page=await context.newPage(),errors=[];page.on('pageerror',e=>errors.push(e.message));
  const select=async(name)=>{await page.locator('.ui-shell-agent-row').filter({hasText:name}).first().click();await page.locator('.ui-shell-agent-row[aria-current="page"]').filter({hasText:name}).first().waitFor();};
  const loadout=page.locator('.ui-shell-loadout');
- // Loadout sections start collapsed and their bodies are inert (#487); a user opens them before editing.
+ // Loadout sections start collapsed and their bodies are inert; a user opens them before editing.
  // Open state is shared for the page session, so expanding once keeps them open for every agent.
- // An agent switch keeps an open Loadout drawer open (#488), and its Open button is hidden while it is.
+ // An agent switch keeps an open Loadout drawer open, and its Open button is hidden while it is.
  const openLoadout=async()=>{if(await page.locator('.ui-shell-loadout[data-open="true"]').count()===0)await page.getByRole('button',{name:'Open Loadout',exact:true}).click();await page.locator('.ui-shell-loadout[data-open="true"]').waitFor();};
  const expand=async(...sections)=>{for(const id of sections){const toggle=loadout.locator(`.loadout-disclosure[data-section="${id}"] .loadout-disclosure-toggle`);if(await toggle.getAttribute('aria-expanded')==='false')await toggle.click();await loadout.locator(`.loadout-disclosure[data-section="${id}"] .loadout-disclosure-toggle[aria-expanded="true"]`).waitFor();}};
  try{
@@ -104,7 +104,7 @@ async function until(read,predicate,label){const end=Date.now()+12000;do{const v
   const picker=page.getByRole('dialog',{name:'Add skills',exact:true});await picker.waitFor();
   await picker.getByRole('button',{name:'Attach review-brief',exact:true}).click();
   await until(state,s=>s.attached_skills.atlas?.includes('review-brief'),'canonical attach');
-  // A successful attach closes the picker itself once its canonical refetch lands (#359), so the picker
+  // A successful attach closes the picker itself once its canonical refetch lands, so the picker
   // may already be gone by now; clicking its Close button raced that refetch.
   await picker.waitFor({state:'hidden'});
   await loadout.getByRole('button',{name:'Edit review-brief',exact:true}).click();

@@ -27,6 +27,20 @@ enum Tab {
     Loadout,
 }
 
+impl Tab {
+    fn from_slug(slug: &str) -> Option<Self> {
+        match slug {
+            "config" => Some(Tab::Config),
+            "chat" => Some(Tab::History),
+            "inbox" => Some(Tab::Inbox),
+            "asked" => Some(Tab::Asked),
+            // "integrations" = pre-rename persisted slug.
+            "loadout" | "integrations" => Some(Tab::Loadout),
+            _ => None,
+        }
+    }
+}
+
 /// Drawer offset: flush open, parked off-screen closed. Uses an inline CSS
 /// `transform` transition (not class-toggled keyframes, unreliable on this
 /// stack) so both open triggers share one declarative path.
@@ -160,14 +174,9 @@ pub fn AgentPanel(agent_id: String) -> Element {
 
     let is_local = agent_id.starts_with("local-");
     let persisted_tab = ui.read().card_tab(&agent_id);
-    let initial_tab = match persisted_tab.as_deref() {
-        Some("config") => Tab::Config,
-        Some("chat") => Tab::History,
-        Some("inbox") => Tab::Inbox,
-        Some("asked") => Tab::Asked,
-        // "integrations" = pre-rename persisted slug.
-        Some("loadout") | Some("integrations") => Tab::Loadout,
-        _ => {
+    let initial_tab = match persisted_tab.as_deref().and_then(Tab::from_slug) {
+        Some(tab) => tab,
+        None => {
             // New drafts default to Chat; composer stays greyed until named.
             ui.write().card_mut(&agent_id).tab = Some("chat".to_string());
             Tab::History
@@ -180,13 +189,8 @@ pub fn AgentPanel(agent_id: String) -> Element {
     let aid_tab_sync = agent_id.clone();
     use_effect(move || {
         let persisted = ui.read().card_tab(&aid_tab_sync);
-        let target_tab = match persisted.as_deref() {
-            Some("config") => Tab::Config,
-            Some("chat") => Tab::History,
-            Some("inbox") => Tab::Inbox,
-            Some("asked") => Tab::Asked,
-            Some("loadout") | Some("integrations") => Tab::Loadout,
-            _ => return,
+        let Some(target_tab) = persisted.as_deref().and_then(Tab::from_slug) else {
+            return;
         };
         if active_tab() != target_tab {
             active_tab.set(target_tab);
@@ -649,8 +653,17 @@ mod tests {
     use super::{
         config_tab_enabled, drag_panel_width, drawer_inset, drawer_shown, drawer_translate_x,
         effective_panel_width, retry_drops_history, sanitize_stored_panel_width, show_restore_body,
+        Tab,
     };
     use crate::models::{AgentNode, GraphState, UiState};
+
+    #[test]
+    fn tab_slugs_map_including_legacy_alias() {
+        assert!(Tab::from_slug("chat") == Some(Tab::History));
+        assert!(Tab::from_slug("loadout") == Some(Tab::Loadout));
+        assert!(Tab::from_slug("integrations") == Some(Tab::Loadout));
+        assert!(Tab::from_slug("bogus").is_none());
+    }
 
     fn graph_with_agent(id: &str) -> GraphState {
         let mut graph = GraphState::default();

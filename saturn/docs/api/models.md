@@ -484,7 +484,6 @@ The response shape of `GET /auth/github/status`.
 
 ```json
 {
-  "configured": "bool",
   "connected": "bool",
   "account_login": "string | absent",
   "bot_login": "string | absent",
@@ -502,7 +501,6 @@ The response shape of `GET /auth/github/status`.
 }
 ```
 
-- `configured`: `true` when the server has full GitHub App credentials (`app_id`, `app_slug`, `private_key`, `callback_url`, `post_auth_redirect` all set). When `false`, Connect / Disconnect won't work — the UI should hide them. Clients can rely on a single `/status` call to decide what to render.
 - `connected`: `true` when an App installation is currently linked.
 - `account_login`: the org/user account the App is installed on (e.g. `"acme-org"`). Never prefixed with `@`. Present iff `connected: true`.
 - `bot_login`: the `{slug}[bot]` identity agents act as (e.g. `"saturn-app[bot]"`). Present iff `connected: true`.

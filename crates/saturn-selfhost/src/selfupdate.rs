@@ -256,8 +256,7 @@ fn check_app_payload(new_dir: &Path) -> Result<()> {
     let mut magic = [0u8; 4];
     let is_elf = fs::File::open(&launcher)
         .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic))
-        .map(|_| magic == *b"\x7fELF")
-        .unwrap_or(false);
+        .is_ok_and(|()| looks_like_elf(&magic));
     if !is_elf {
         bail!("downloaded tarball's launcher is missing or not ELF — refusing to install it");
     }
