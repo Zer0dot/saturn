@@ -815,6 +815,7 @@ class WorkerBoundary(unittest.TestCase):
             stack.enter_context(mock.patch.object(ns.os, "close"))
             stack.enter_context(mock.patch.object(ns, "isolate_worker_mounts", side_effect=record("worker-mounts")))
             stack.enter_context(mock.patch.object(ns, "mount_private_ipc", side_effect=record("worker-ipc")))
+            stack.enter_context(mock.patch.object(ns, "install_worker_mount_policy", side_effect=record("mount-policy")))
             stack.enter_context(mock.patch.object(ns.os, "chdir"))
             stack.enter_context(mock.patch.object(ns.subprocess, "run", side_effect=lambda argv, **_: events.append(("exec", argv)) or SimpleNamespace(returncode=0)))
             stack.enter_context(mock.patch.object(ns, "prepare_worker_apt", side_effect=apt_prepare))
@@ -823,7 +824,7 @@ class WorkerBoundary(unittest.TestCase):
                 ns.anchor(1000, 1000, 7, 8, status)
         self.assertEqual(events, ["setsid", "stdio", "close-fds", "pivot", "groups", "gid", "uid",
                                   ("unshare", ns.CLONE_NEWUSER | ns.CLONE_NEWPID | ns.CLONE_NEWNET | ns.CLONE_NEWIPC),
-                                  "go", "go", "worker-mounts", "worker-ipc", "close-fds",
+                                  "go", "go", "worker-mounts", "worker-ipc", "mount-policy", "close-fds",
                                   *(("exec", argv) for argv in ns.TOOLCHAIN_PROBES), "apt-prepare"])
         self.assertEqual(ns.WORKER_NS_FLAGS & ns.CLONE_NEWNS, 0)
         source = inspect.getsource(ns.main)
@@ -2350,7 +2351,7 @@ def run_anchor_through_sanity(run):
         raise AnchorStop(code)
     with ExitStack() as stack:
         for name in ("private_stdio", "close_fds_except", "pivot_worker_root", "read_exact",
-                     "isolate_worker_mounts", "mount_private_ipc"):
+                     "isolate_worker_mounts", "mount_private_ipc", "install_worker_mount_policy"):
             stack.enter_context(mock.patch.object(ns, name))
         for name in ("setsid", "setgroups", "setgid", "setuid", "write", "close", "chdir"):
             stack.enter_context(mock.patch.object(ns.os, name))
@@ -2940,6 +2941,27 @@ class LiveWatchdog(unittest.TestCase):
         self.assertEqual(events, ["unpublish", ("kill", init), ("reap", outer, ns.PROC_REAP_TIMEOUT_SECS), "discard"])
 
 
+class WorkerMountPolicy(unittest.TestCase):
+    def test_probe_install_failure_never_runs_worker_code(self):
+        def unavailable():
+            raise OSError(errno.ENOSYS, "seccomp unavailable")
+        with tempfile.TemporaryDirectory() as scratch:
+            canary = Path(scratch) / "worker-ran"
+            command = [sys.executable, "-c", "import pathlib, sys; pathlib.Path(sys.argv[1]).touch()", str(canary)]
+            with self.assertRaises(subprocess.SubprocessError):
+                ns.run_bounded(command, [], before_exec=unavailable)
+            self.assertFalse(canary.exists())
+
+    def test_probe_policy_failure_is_inconclusive_not_broken(self):
+        pid = os.getpid()
+        fd = os.pidfd_open(pid, 0)
+        self.addCleanup(os.close, fd)
+        owner = {"pidfd": fd, "verified": True, "start_time": ns.start_time(pid)}
+        with mock.patch.object(ns, "run_bounded", side_effect=subprocess.SubprocessError("policy setup failed")) as launch:
+            self.assertIsNone(ns.probe_worker_toolchain(pid, owner))
+        launch.assert_called_once()
+
+
 class WorkerProbe(unittest.TestCase):
     def worker(self):
         pid = os.fork()
@@ -2964,7 +2986,8 @@ class WorkerProbe(unittest.TestCase):
                                   ([None, 127], False), ([0, 1, 0, 0], None), ([None, 0, 0, 0], None),
                                   ([0, 0, -9, 0], None)):
             calls = []
-            def run(argv, fds):
+            def run(argv, fds, *, before_exec):
+                self.assertIs(before_exec, ns.install_worker_mount_policy)
                 for fd in fds:
                     os.fstat(fd)
                 calls.append((argv, list(fds)))

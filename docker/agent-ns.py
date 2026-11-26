@@ -20,6 +20,41 @@ import subprocess
 import sys
 import time
 
+class SeccompRule(ctypes.Structure):
+    _fields_ = [("code", ctypes.c_ushort), ("jt", ctypes.c_ubyte),
+                ("jf", ctypes.c_ubyte), ("k", ctypes.c_uint)]
+
+
+class SeccompProgram(ctypes.Structure):
+    _fields_ = [("length", ctypes.c_ushort), ("rules", ctypes.POINTER(SeccompRule))]
+
+
+def install_worker_mount_policy():
+    # Linux audit arch and legacy mount/umount2/pivot_root syscall numbers.
+    abi = {"x86_64": (0xC000003E, 165, 166, 155),
+           "aarch64": (0xC00000B7, 40, 39, 41)}.get(os.uname().machine)
+    if abi is None or ctypes.sizeof(ctypes.c_void_p) != 8:
+        raise OSError(errno.ENOSYS, "worker mount policy unavailable for this Linux ABI")
+    arch, *legacy_mounts = abi
+    # open_tree, move_mount, fsopen, fsconfig, fsmount, fspick, mount_setattr,
+    # open_tree_attr; same kernel ABI as the runtime's exec filter.
+    numbers = (*legacy_mounts, *range(428, 434), 442, 467)
+    load, equal, greater_or_equal, ret = 0x20, 0x15, 0x35, 0x06
+    kill, allow, denied = 0x80000000, 0x7FFF0000, 0x00050000 | errno.EPERM
+    rules = [(load, 0, 0, 4), (equal, 1, 0, arch), (ret, 0, 0, kill),
+             (load, 0, 0, 0), (greater_or_equal, 0, 1, 0x40000000), (ret, 0, 0, kill)]
+    for number in numbers:
+        rules.extend([(equal, 0, 1, number), (ret, 0, 0, denied)])
+    rules.append((ret, 0, 0, allow))
+    code = (SeccompRule * len(rules))(*(SeccompRule(*rule) for rule in rules))
+    program = SeccompProgram(len(code), code)
+    prctl = ctypes.CDLL(None, use_errno=True).prctl
+    prctl.argtypes = (ctypes.c_int, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong)
+    set_no_new_privs, set_seccomp, seccomp_filter = 38, 22, 2
+    if prctl(set_no_new_privs, 1, None, 0, 0) or prctl(set_seccomp, seccomp_filter, ctypes.byref(program), 0, 0):
+        raise OSError(ctypes.get_errno(), "cannot install worker mount policy")
+
+
 CLONE_NEWUSER, CLONE_NEWNS = 0x10000000, 0x00020000
 CLONE_NEWPID, CLONE_NEWNET = 0x20000000, 0x40000000
 CLONE_NEWIPC = 0x08000000
@@ -1099,7 +1134,7 @@ WORKER_STAGES = ("not-started", "detach-session", "private-stdio", "close-inheri
                  "read-pending", "pivot-root", "drop-groups", "drop-gid", "drop-uid",
                  "create-namespaces", "wait-id-map", "fork-pid1", "wait-network",
                  "private-proc", "close-worker-fds", "executable-sanity", "package-reinstall", "ready",
-                 "trusted-private-proc", "private-mounts", "private-ipc")
+                 "trusted-private-proc", "private-mounts", "private-ipc", "mount-policy")
 STATUS_SIZE = 12
 
 
@@ -1794,6 +1829,8 @@ def anchor(uid, gid, ready_w, go_r, status):
     isolate_worker_mounts()
     worker_stage(status, "private-ipc")
     mount_private_ipc()
+    worker_stage(status, "mount-policy")
+    install_worker_mount_policy()
     os.chdir("/")
     # No package hook may inherit a ready/control pipe, terminal or outer root
     # handle. Readiness uses anonymous shared memory, not /proc/1/fd entries.
@@ -1849,13 +1886,17 @@ def publish_manifest(pid):
 
 
 
-def run_bounded(argv, fds, timeout=PROBE_TIMEOUT_SECS):
+def run_bounded(argv, fds, timeout=PROBE_TIMEOUT_SECS, *, before_exec=None):
     """argv's exit code, or None past the timeout, when its session is killed."""
     with hold_shutdown_signals() as previous:
+        def prepare():
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+            if before_exec is not None:
+                before_exec()
         process = subprocess.Popen(
             argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin"}, pass_fds=fds, start_new_session=True,
-            preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK, previous))
+            preexec_fn=prepare)
     try:
         return process.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -1891,13 +1932,13 @@ def probe_worker_toolchain(pid, ownership):
         # Load, a kill or an nsenter fault must not wipe a healthy layer.
         verdict = True
         for argv in TOOLCHAIN_PROBES:
-            code = run_bounded([*enter, *argv], fds)
+            code = run_bounded([*enter, *argv], fds, before_exec=install_worker_mount_policy)
             if code in PROBE_EXEC_FAILED:
                 return False
             if code != 0:
                 verdict = None
         return verdict
-    except (OSError, ValueError, IndexError):
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
         return None
     finally:
         for fd in fds:

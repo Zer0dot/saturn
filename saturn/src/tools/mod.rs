@@ -70,6 +70,8 @@ mod update_skill;
 mod update_watcher;
 mod use_skill;
 pub mod web_search;
+#[cfg(target_os = "linux")]
+mod worker_mount_policy;
 mod workstream;
 mod write_file;
 

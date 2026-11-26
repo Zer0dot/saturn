@@ -34,7 +34,25 @@ static int marker(int outside) {
     close(pair[1]);
     return WEXITSTATUS(status);
 }
+static void mount_policy(void) {
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        assert(prctl(PR_SET_NO_NEW_PRIVS, 1L, 0L, 0L, 0L) == 0);
+        assert(restrict_mounts() == 0);
+        // An empty target and invalid tree descriptor can't mutate anything
+        // even if the admission policy regresses.
+        assert(syscall(SYS_open_tree, -1L, "", 0L) < 0 && errno == EPERM);
+        assert(syscall(SYS_move_mount, -1L, "", -1L, "", 0L) < 0 && errno == EPERM);
+        execl("/bin/true", "true", (char *)NULL);
+        _exit(1);
+    }
+    int status;
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 int main(void) {
+    mount_policy();
     for (int outside = 0; outside <= 1; outside++) {
         pid_t fixture = fork();
         assert(fixture >= 0);

@@ -1,0 +1,36 @@
+name: Privileged regression proof (disposable VM)
+
+on:
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+jobs:
+  synthetic-guest:
+    if: >-
+      github.event.label.name == 'privileged-regression-proof' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    steps:
+      - name: Reject anything other than a GitHub-hosted runner
+        if: runner.environment != 'github-hosted'
+        run: exit 1
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Record exact head and prepare guest backend
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          echo "TESTED_HEAD=$EXPECTED_HEAD"
+          if ! command -v qemu-system-x86_64 || ! command -v cpio; then
+            sudo apt-get update -q
+            sudo apt-get install -qy --no-install-recommends qemu-system-x86 cpio
+          fi
+      - name: Discard a sacrificial guest after failed detach
+        run: python3 docker/tests/privileged_regression_vm.py

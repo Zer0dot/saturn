@@ -5,12 +5,16 @@
 #include <fcntl.h>
 #include <grp.h>
 #include <limits.h>
+#include <linux/audit.h>
 #include <linux/capability.h>
+#include <linux/filter.h>
 #include <linux/mount.h>
+#include <linux/seccomp.h>
 #include <linux/securebits.h>
 #include <poll.h>
 #include <sched.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,6 +38,39 @@ static void fail(const char *op) {
         if ((expr) < 0)                                                                                 \
             fail(#expr);                                                                                \
     } while (0)
+
+/* Keep in sync with the Python anchor and Rust managed exec filters. */
+static int restrict_mounts(void) {
+#if __SIZEOF_POINTER__ == 8 && (defined(__x86_64__) || defined(__aarch64__))
+#ifdef __x86_64__
+#define WORKER_ARCH AUDIT_ARCH_X86_64
+#else
+#define WORKER_ARCH AUDIT_ARCH_AARCH64
+#endif
+#define DENY(nr) BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (nr), 0, 1), \
+                 BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM)
+    struct sock_filter rules[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, WORKER_ARCH, 1, 0),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x40000000, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+        DENY(SYS_mount), DENY(SYS_umount2), DENY(SYS_pivot_root),
+        DENY(SYS_open_tree), DENY(SYS_move_mount), DENY(SYS_fsopen),
+        DENY(SYS_fsconfig), DENY(SYS_fsmount), DENY(SYS_fspick),
+        DENY(SYS_mount_setattr), DENY(467), /* open_tree_attr */
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+#undef DENY
+#undef WORKER_ARCH
+    struct sock_fprog program = {.len = sizeof(rules) / sizeof(rules[0]), .filter = rules};
+    return prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program, 0L, 0L);
+#else
+    errno = ENOSYS;
+    return -1;
+#endif
+}
 
 static int fd(const char *s) {
     char *end;
@@ -308,6 +345,7 @@ static void job_init(char **v, int parent) {
         struct __user_cap_header_struct hdr = {.version = _LINUX_CAPABILITY_VERSION_3};
         struct __user_cap_data_struct caps[2] = {0};
         CHECK(syscall(SYS_capset, &hdr, caps));
+        CHECK(restrict_mounts());
 
         // Even caller-owned files are not trusted PATH or HOME programs.
         CHECK(clearenv());

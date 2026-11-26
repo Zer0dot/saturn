@@ -56,6 +56,22 @@ Writable shared files and deliberately exposed network services remain shared;
 the boundary does not make a package's output trusted or hide data its caller
 explicitly gives it. No package runs natively when isolation is unavailable.
 
+## Mount policy and privileged regression tests
+
+Managed agent subprocesses (including package hooks and catalog jobs) inherit
+an irreversible mount-syscall filter from trusted launch code. Ordinary
+package installs remain supported; a hook or build that needs mounts must
+run outside agent tools. There is no in-agent override. Trusted filesystem
+setup finishes before installing the filter. This does not make existing
+writable workspace or package-overlay grants read-only.
+
+Privileged regression fixtures must run in a fresh disposable VM with copied
+synthetic inputs and no live filesystems, state volumes, runtime sockets or
+credentials attached. On a failed detach, discard the VM from the outside;
+never recursively remove a possibly mounted fixture tree from the caller.
+The label-gated hosted witness uses an isolated RAM-only guest with no
+shared directories, disks or network. A normal PR update does not run it.
+
 ## Running development and sharing files
 
 `./dev.sh` and `./run.sh` launch the whole stack using the packaged VM launcher.

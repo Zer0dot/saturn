@@ -378,7 +378,7 @@ impl AgentNs {
                             return Err(std::io::Error::last_os_error());
                         }
                     }
-                    Ok(())
+                    super::worker_mount_policy::install()
                 });
             }
         }
