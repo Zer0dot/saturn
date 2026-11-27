@@ -83,6 +83,7 @@ pub struct SseSignals {
     pub drafts: Signal<DraftsState>,
     pub host_grants_rev: Signal<HostGrantsRevision>,
     pub skill_loadout_rev: Signal<SkillLoadoutRevision>,
+    pub tool_approval_rev: Signal<ToolApprovalRevision>,
     /// Production rail: canvas wait graph and the user's send-ordered Recent.
     pub work: Signal<WorkState>,
     pub recent_sends: Signal<RecentSendsState>,
@@ -128,6 +129,7 @@ impl SseSignals {
             drafts: use_context::<Signal<DraftsState>>(),
             host_grants_rev: use_context::<Signal<HostGrantsRevision>>(),
             skill_loadout_rev: use_context::<Signal<SkillLoadoutRevision>>(),
+            tool_approval_rev: use_context::<Signal<ToolApprovalRevision>>(),
             work: use_context::<Signal<WorkState>>(),
             recent_sends: use_context::<Signal<RecentSendsState>>(),
         }
@@ -207,6 +209,7 @@ const EVENT_NAMES: &[&str] = &[
     "host_grant.granted",
     "host_grant.revoked",
     "web_search.updated",
+    "tool.blocked",
     "skill.invoked",
     "skill.created",
     "skill.updated",
@@ -676,6 +679,12 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
         }
         SseEvent::ModelContextUpdated { .. } => handle_model_context_updated(ctx),
         SseEvent::WebSearchUpdated { .. } => handle_web_search_updated(ctx),
+        SseEvent::ToolBlocked {
+            agent_id,
+            tool,
+            reason,
+            ..
+        } => handle_tool_blocked(ctx, agent_id, tool, reason),
         SseEvent::SkillInvoked { caller_id, fork_id } => {
             if let Some(fork_id) = fork_id {
                 let target = ctx

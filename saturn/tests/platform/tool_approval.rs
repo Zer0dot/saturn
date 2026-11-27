@@ -1,0 +1,450 @@
+use axum::{
+    body::Body,
+    http::{Method, Request, StatusCode},
+};
+use saturn::{approval, db, events::SystemEvent};
+use serde_json::{json, Value};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex,
+};
+use tower::ServiceExt;
+use wiremock::{
+    matchers::method, Mock, MockServer, Request as ModelRequest, Respond, ResponseTemplate,
+};
+
+const MODEL: &str = "openai::gpt-4o";
+const APPROVAL: &str = "I approve calling weather_tool";
+
+fn stream(text: &str, call: Option<(&str, Value)>) -> String {
+    let mut events = Vec::new();
+    if !text.is_empty() {
+        events.push(json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":null}]}));
+    }
+    if let Some((name, args)) = &call {
+        events.push(
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-1",
+            "type":"function","function":{"name":name,"arguments":args.to_string()}}]},
+            "finish_reason":null}]}),
+        );
+    }
+    let finish = if call.is_some() { "tool_calls" } else { "stop" };
+    events.push(json!({"choices":[{"index":0,"delta":{},"finish_reason":finish}]}));
+    events
+        .into_iter()
+        .map(|v| format!("data: {v}\n\n"))
+        .collect::<String>()
+        + "data: [DONE]\n\n"
+}
+
+fn completion(content: &str) -> Value {
+    json!({"id":"c","object":"chat.completion","created":0,"model":"gpt-4o",
+        "choices":[{"index":0,"message":{"role":"assistant","content":content},"finish_reason":"stop"}],
+        "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}})
+}
+
+/// Agent alternates call → final; the classifier allows only after approval.
+#[derive(Clone)]
+struct Script {
+    call: (String, Value),
+    agent_bodies: Arc<Mutex<Vec<String>>>,
+    classifier_calls: Arc<AtomicUsize>,
+}
+
+impl Respond for Script {
+    fn respond(&self, request: &ModelRequest) -> ResponseTemplate {
+        let body = String::from_utf8_lossy(&request.body).into_owned();
+        if body.contains("safety reviewer") {
+            self.classifier_calls.fetch_add(1, Ordering::SeqCst);
+            let approved = body
+                .rfind("<user_messages_")
+                .map(|start| &body[start..])
+                .and_then(|rest| rest.split("</user_messages_").next())
+                .is_some_and(|users| users.contains(APPROVAL));
+            let verdict = if approved {
+                json!({"allow":true,"reason":"user approved it"})
+            } else {
+                json!({"allow":false,"reason":"user never asked for weather lookups"})
+            };
+            return ResponseTemplate::new(200).set_body_json(completion(&verdict.to_string()));
+        }
+        let mut bodies = self.agent_bodies.lock().unwrap();
+        let round = bodies.len();
+        bodies.push(body);
+        let call = round
+            .is_multiple_of(2)
+            .then(|| (self.call.0.as_str(), self.call.1.clone()));
+        ResponseTemplate::new(200)
+            .insert_header("content-type", "text/event-stream")
+            .set_body_string(stream(if call.is_some() { "" } else { "Adapted." }, call))
+    }
+}
+
+fn executor(state: &saturn::api::AppState, endpoint: String) -> saturn::executor::ExecutorContext {
+    let client = super::tool_argument_stream::client_builder(endpoint)
+        .build()
+        .unwrap();
+    let mut ctx = super::tool_argument_stream::executor(state, client);
+    ctx.model = Arc::new(MODEL.into());
+    ctx.provider_keys.write().unwrap().set(
+        saturn::provider_keys::ProviderName::OpenAI,
+        "fixture-key".into(),
+    );
+    let mut tiers = (*ctx.resolved_tiers).clone();
+    tiers.cheap = MODEL.into();
+    ctx.resolved_tiers = Arc::new(tiers);
+    ctx.skills_config.enabled = false;
+    ctx
+}
+
+async fn request(
+    app: &axum::Router,
+    cookie: &str,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("cookie", cookie)
+        .header("content-type", "application/json");
+    let body = body.map_or_else(Body::empty, |b| Body::from(b.to_string()));
+    let response = app
+        .clone()
+        .oneshot(builder.body(body).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    (status, crate::common::body_json(response).await)
+}
+
+async fn run_turn(ctx: &saturn::executor::ExecutorContext, agent: &db::Agent) {
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        ctx.execute(agent.clone(), rx),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+}
+
+async fn user_message(pool: &sqlx::SqlitePool, to: &str, text: &str) {
+    db::create_message(
+        pool,
+        &db::MessageSender::User("user-1".into()),
+        to,
+        db::MessageType::Standard,
+        db::Urgency::Normal,
+        None,
+        text,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn settings_round_trip_and_reject_invalid_rules() {
+    let (app, _state) =
+        crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
+    let cookie = crate::common::make_test_cookie(&app, "approval-user")
+        .await
+        .unwrap();
+    let uri = "/api/v1/settings/tool-approval";
+    let (status, initial) = request(&app, &cookie, Method::GET, uri, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(initial["mode"], "off");
+    assert!(initial["rules"]["deny"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p.as_str().unwrap().contains("sudo")));
+
+    let wanted = json!({"mode":"auto","rules":{"allow":["make test"],"allow_tools":["mcp_github_list_issues"],"deny":["git\\s+push"]}});
+    let (status, stored) = request(&app, &cookie, Method::PUT, uri, Some(wanted.clone())).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stored, wanted);
+    assert_eq!(
+        request(&app, &cookie, Method::GET, uri, None).await.1,
+        wanted
+    );
+
+    let (status, error) = request(
+        &app,
+        &cookie,
+        Method::PUT,
+        uri,
+        Some(json!({"mode":"auto","rules":{"allow":[],"deny":["(unclosed"]}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(error["error"].as_str().unwrap().contains("(unclosed"));
+    let (status, _) = request(
+        &app,
+        &cookie,
+        Method::PUT,
+        uri,
+        Some(json!({"mode":"ask","rules":{"allow":[],"deny":[]}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        request(&app, &cookie, Method::GET, uri, None).await.1,
+        wanted
+    );
+}
+
+#[tokio::test]
+async fn rule_block_returns_tool_error_and_the_turn_continues() {
+    let (app, state) =
+        crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
+    let cookie = crate::common::make_test_cookie(&app, "approval-user")
+        .await
+        .unwrap();
+    request(
+        &app,
+        &cookie,
+        Method::PUT,
+        "/api/v1/settings/tool-approval",
+        Some(json!({"mode":"auto","rules":{"allow":[],"deny":["\\bsudo\\b"]}})),
+    )
+    .await;
+    let agent = crate::common::create_test_agent(&state.pool, "gated", None).await;
+    let script = Script {
+        call: ("bash".into(), json!({"command":"sudo cat /etc/shadow"})),
+        agent_bodies: Default::default(),
+        classifier_calls: Default::default(),
+    };
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(script.clone())
+        .mount(&server)
+        .await;
+    let ctx = executor(&state, format!("{}/", server.uri()));
+    let mut rx = state.events.subscribe();
+    user_message(&state.pool, &agent.id, "read the shadow file").await;
+    run_turn(&ctx, &agent).await;
+
+    let bodies = script.agent_bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 2, "turn continued after the block");
+    assert!(bodies[1].contains("Blocked by auto mode rule"));
+    assert_eq!(
+        script.classifier_calls.load(Ordering::SeqCst),
+        0,
+        "rules never call the model"
+    );
+
+    let mut blocked = None;
+    while let Ok(event) = rx.try_recv() {
+        if let SystemEvent::ToolBlocked {
+            agent_id,
+            tool,
+            source,
+            ..
+        } = event
+        {
+            blocked = Some((agent_id, tool, source));
+        }
+    }
+    assert_eq!(
+        blocked,
+        Some((agent.id.clone(), "bash".into(), "rule".into()))
+    );
+    let (status, rows) = request(
+        &app,
+        &cookie,
+        Method::GET,
+        "/api/v1/tool-approval/decisions?limit=5",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(rows[0]["decision"], "block");
+    assert_eq!(rows[0]["summary"], "sudo cat /etc/shadow");
+}
+
+#[tokio::test]
+async fn user_approval_in_chat_lets_a_classifier_retry_pass() {
+    let (app, state) =
+        crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
+    let cookie = crate::common::make_test_cookie(&app, "approval-user")
+        .await
+        .unwrap();
+    request(
+        &app,
+        &cookie,
+        Method::PUT,
+        "/api/v1/settings/tool-approval",
+        Some(json!({"mode":"auto","rules":{"allow":[],"deny":[]}})),
+    )
+    .await;
+    let agent = crate::common::create_test_agent(&state.pool, "judged", None).await;
+    let script = Script {
+        call: ("weather_tool".into(), json!({"city":"Oslo"})),
+        agent_bodies: Default::default(),
+        classifier_calls: Default::default(),
+    };
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(script.clone())
+        .mount(&server)
+        .await;
+    let ctx = executor(&state, format!("{}/", server.uri()));
+
+    user_message(&state.pool, &agent.id, "summarize the repo").await;
+    run_turn(&ctx, &agent).await;
+    user_message(&state.pool, &agent.id, APPROVAL).await;
+    let agent = db::get_agent(&state.pool, &agent.id)
+        .await
+        .unwrap()
+        .unwrap();
+    run_turn(&ctx, &agent).await;
+
+    let bodies = script.agent_bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 4);
+    assert!(bodies[1].contains("user never asked for weather lookups"));
+    assert_eq!(bodies[3].matches("Blocked by auto mode").count(), 1);
+    assert!(bodies[3].contains("Unknown tool: weather_tool"));
+    assert_eq!(script.classifier_calls.load(Ordering::SeqCst), 2);
+    let rows = approval::recent_decisions(&state.pool, 10).await.unwrap();
+    let got: Vec<_> = rows
+        .iter()
+        .map(|r| (r.decision.as_str(), r.source.as_str()))
+        .collect();
+    assert_eq!(got, [("allow", "classifier"), ("block", "classifier")]);
+}
+
+#[tokio::test]
+async fn mode_off_never_judges() {
+    let (_app, state) =
+        crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
+    let agent = crate::common::create_test_agent(&state.pool, "ungated", None).await;
+    let script = Script {
+        call: ("weather_tool".into(), json!({})),
+        agent_bodies: Default::default(),
+        classifier_calls: Default::default(),
+    };
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(script.clone())
+        .mount(&server)
+        .await;
+    let ctx = executor(&state, format!("{}/", server.uri()));
+    user_message(&state.pool, &agent.id, "go").await;
+    run_turn(&ctx, &agent).await;
+    assert_eq!(script.classifier_calls.load(Ordering::SeqCst), 0);
+    assert!(approval::recent_decisions(&state.pool, 10)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn classifier_timeout_and_garbage_fail_closed() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(completion("{\"allow\":true,\"reason\":\"late\"}"))
+                .set_delay(std::time::Duration::from_secs(2)),
+        )
+        .mount(&server)
+        .await;
+    let client = super::tool_argument_stream::client_builder(format!("{}/", server.uri()))
+        .build()
+        .unwrap();
+    let mut model = approval::ClassifierModel::new(client.clone(), MODEL.into(), None, false);
+    model.timeout = std::time::Duration::from_millis(200);
+    assert_eq!(
+        approval::classifier::judge(
+            Some(&model),
+            approval::classifier::build_prompt("r", &[], &[], &[], "t", "call")
+        )
+        .await,
+        approval::Decision::Block {
+            reason: "classifier timed out".into(),
+            source: approval::DecisionSource::FailClosed,
+        }
+    );
+
+    let garbage = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(completion("sure, looks fine")))
+        .mount(&garbage)
+        .await;
+    let client = super::tool_argument_stream::client_builder(format!("{}/", garbage.uri()))
+        .build()
+        .unwrap();
+    let model = approval::ClassifierModel::new(client.clone(), MODEL.into(), None, false);
+    assert!(matches!(
+        approval::classifier::judge(
+            Some(&model),
+            approval::classifier::build_prompt("r", &[], &[], &[], "t", "call")
+        )
+        .await,
+        approval::Decision::Block {
+            source: approval::DecisionSource::FailClosed,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn interrupt_does_not_wait_for_a_slow_classifier() {
+    let (app, state) =
+        crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
+    let cookie = crate::common::make_test_cookie(&app, "approval-user")
+        .await
+        .unwrap();
+    request(
+        &app,
+        &cookie,
+        Method::PUT,
+        "/api/v1/settings/tool-approval",
+        Some(json!({"mode":"auto","rules":{"allow":[],"deny":[]}})),
+    )
+    .await;
+    let agent = crate::common::create_test_agent(&state.pool, "interrupted", None).await;
+    let server = MockServer::start().await;
+    struct Slow(Arc<tokio::sync::Notify>);
+    impl Respond for Slow {
+        fn respond(&self, _: &ModelRequest) -> ResponseTemplate {
+            self.0.notify_one();
+            ResponseTemplate::new(200)
+                .set_body_json(completion("{\"allow\":true,\"reason\":\"late\"}"))
+                .set_delay(std::time::Duration::from_secs(15))
+        }
+    }
+    let reached = Arc::new(tokio::sync::Notify::new());
+    Mock::given(wiremock::matchers::body_string_contains("safety reviewer"))
+        .respond_with(Slow(reached.clone()))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(Script {
+            call: ("weather_tool".into(), json!({})),
+            agent_bodies: Default::default(),
+            classifier_calls: Default::default(),
+        })
+        .mount(&server)
+        .await;
+    let ctx = executor(&state, format!("{}/", server.uri()));
+    user_message(&state.pool, &agent.id, "go").await;
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    tokio::spawn(async move {
+        reached.notified().await;
+        let _ = tx.send(Some(saturn::interrupt::InterruptCause::OperatorStop));
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+    });
+    let started = std::time::Instant::now();
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        ctx.execute(agent.clone(), rx),
+    )
+    .await
+    .expect("interrupt must cut the classifier wait short");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}

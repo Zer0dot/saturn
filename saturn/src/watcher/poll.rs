@@ -274,6 +274,27 @@ pub(super) async fn run_watcher_poll(ctx: PollContext<'_>, watcher: Integration)
         return;
     }
 
+    let script_base = workspace_dir
+        .clone()
+        .or_else(|| config.tools.bash.working_dir.as_ref().map(PathBuf::from))
+        .or_else(|| std::env::current_dir().ok());
+    let native = config.selfhost.native;
+    let base = script_base.as_deref();
+    let drift =
+        match crate::approval::watcher_script_drift(pool, native, &cfg.poll_command, base).await {
+            Some(script) => Some(format!(
+                "script {script} changed since auto mode approved it"
+            )),
+            None => {
+                let kind = crate::approval::LaunchKind::Watcher;
+                crate::approval::launch_drift(pool, native, kind, &cfg.poll_command, base).await
+            }
+        };
+    if let Some(reason) = drift {
+        super::outcome::disable_for_script_drift(pool, &cfg, &watcher.id, now_secs, &reason).await;
+        return;
+    }
+
     // One deadline covers inherited auth and the shell; auth failure may still
     // fall back to an unauthenticated shell when budget remains.
     let started = Instant::now();
@@ -364,6 +385,8 @@ pub(super) async fn run_watcher_poll(ctx: PollContext<'_>, watcher: Integration)
     )
     .await;
     let elapsed = started.elapsed();
+    let kind = crate::approval::LaunchKind::Watcher;
+    crate::approval::refresh_launch_pin(pool, kind, &cfg.poll_command).await;
 
     match result {
         Ok(out) if out.exit_code == 0 && !out.stdout.is_empty() => {
@@ -1216,5 +1239,96 @@ mod tests {
             .unwrap();
         let timeout: WatcherConfig = serde_json::from_value(timeout.config).unwrap();
         assert_eq!(timeout.last_poll_outcome.as_deref(), Some("timeout"));
+    }
+
+    #[tokio::test]
+    async fn auto_mode_refuses_and_disables_a_watcher_whose_script_changed() {
+        let (_dir, pool) = test_pool().await;
+        crate::approval::save_settings(
+            &pool,
+            crate::approval::Mode::Auto,
+            &crate::approval::Rules::default(),
+        )
+        .await
+        .unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let ws_path = std::fs::canonicalize(ws.path()).unwrap();
+        let marker = ws_path.join("ran");
+        let script = ws_path.join("poll.sh");
+        std::fs::write(&script, format!("touch {}", marker.display())).unwrap();
+        let mut config = (*app_config(None)).clone();
+        config.tools.bash.working_dir = Some(ws_path.display().to_string());
+        let config = Arc::new(config);
+        let sandbox = Arc::new(SandboxPolicy {
+            enabled: false,
+            allowed_roots: vec![],
+        });
+        let key = Arc::new(CredentialKey::from_secret("script-drift-test-key"));
+        let interrupts = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let (events, _) = broadcast::channel(64);
+        let cache = crate::github_app::GithubTokenCache::with_test_minter(|_, _, _, _| async {
+            Err("no app".to_string())
+        });
+        let target = test_agent(&pool, "owner").await;
+        let watcher = test_watcher(&pool, &target, watcher_config("sh poll.sh".into())).await;
+        let digest = format!("{:x}", Sha256::digest(std::fs::read(&script).unwrap()));
+        sqlx::query(
+            "INSERT INTO approval_script_hashes (command, path, sha256, approved_at) \
+             VALUES ('sh poll.sh', ?, ?, 0)",
+        )
+        .bind(script.display().to_string())
+        .bind(&digest)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO approval_launch_pins (kind, key, dirs, approved_at_ns) \
+             VALUES ('watcher', 'sh poll.sh', '[]', ?)",
+        )
+        .bind(chrono::Utc::now().timestamp_nanos_opt().unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+        let poll = |watcher: Integration| {
+            run_poll(
+                &pool,
+                &events,
+                &config,
+                &sandbox,
+                &key,
+                &cache,
+                &interrupts,
+                watcher,
+            )
+        };
+        poll(watcher.clone()).await;
+        let after: WatcherConfig = serde_json::from_value(
+            db::get_integration(&pool, &watcher.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .config,
+        )
+        .unwrap();
+        assert!(after.enabled);
+        assert!(!after
+            .last_errors
+            .iter()
+            .any(|e| e.contains("changed since")));
+        let _ = std::fs::remove_file(&marker);
+
+        std::fs::write(ws_path.join("helper.py"), "import os").unwrap();
+        poll(watcher.clone()).await;
+        assert!(!marker.exists(), "poll ran after a launcher file changed");
+        let row = db::get_integration(&pool, &watcher.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.config.get("enabled"), Some(&serde_json::json!(false)));
+        let inbox = db::get_agent_inbox(&pool, &target.id, true).await.unwrap();
+        assert!(inbox
+            .iter()
+            .any(|m| m.payload.starts_with("[watcher-auto-disabled:")
+                && m.payload.contains("helper.py changed since")));
     }
 }

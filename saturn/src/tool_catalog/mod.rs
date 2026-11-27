@@ -245,6 +245,25 @@ pub struct Invocation {
     pub package: Package,
 }
 
+/// Read-only view of a live package; unlike [`resolve`] it takes no hold.
+pub async fn inspect(pool: &SqlitePool, name: &str) -> Result<Package, String> {
+    let query = format!(
+        "SELECT revision,archive FROM tool_packages p WHERE p.name=? AND {LIVE} AND length(archive)<=?"
+    );
+    let (revision, archive): (String, Vec<u8>) = sqlx::query_as(&query)
+        .bind(name)
+        .bind(IDLE_SECONDS)
+        .bind(package::MAX_ARCHIVE as i64)
+        .fetch_optional(pool)
+        .await
+        .map_err(db)?
+        .ok_or("unknown, expired, or oversized tool")?;
+    let name = name.to_owned();
+    tokio::task::spawn_blocking(move || package::decode(&archive, revision, &name))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 pub async fn resolve(pool: &SqlitePool, name: &str) -> Result<Invocation, String> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db)?;
     let query=format!("UPDATE tool_packages AS p SET protected_until=MAX(protected_until,unixepoch()+?) WHERE p.name=? AND {LIVE} AND length(archive)<=? RETURNING revision,archive");

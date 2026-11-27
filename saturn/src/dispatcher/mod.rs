@@ -477,6 +477,7 @@ fn build_turn_context(
         github_config: turn.config.github.clone(),
         github_token_cache: turn.github_token_cache.clone(),
         token_ratio,
+        selfhost_native: turn.config.selfhost.native,
     }
 }
 

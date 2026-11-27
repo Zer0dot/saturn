@@ -499,11 +499,75 @@ fn truncate_stderr_entry(s: &str) -> String {
     format!("{}…", &s[..boundary])
 }
 
+/// Disables a watcher whose launcher code changed since auto mode approved it
+/// (`reason` says what) and tells the owner how to get it re-approved.
+pub(super) async fn disable_for_script_drift(
+    pool: &SqlitePool,
+    cfg: &WatcherConfig,
+    integration_id: &str,
+    now_secs: i64,
+    reason: &str,
+) {
+    let summary = format!("auto mode refused this poll: {reason}");
+    let mut last_errors = preserved_last_errors(cfg);
+    last_errors.push(truncate_stderr_entry(&summary));
+    while last_errors.len() > LAST_ERRORS_RING_CAP {
+        last_errors.remove(0);
+    }
+    let errors = cfg_consecutive_after_error(cfg.consecutive_errors);
+    apply_poll_outcome(
+        pool,
+        integration_id,
+        compute_next_on_error(cfg, errors, now_secs),
+        None,
+        now_secs,
+        errors,
+        &vec_to_json_array(&last_errors),
+        Some(false),
+        &db::WatcherPollDiag {
+            outcome: "error",
+            output: None,
+            duration_ms: None,
+        },
+        "watcher: failed to record script drift",
+    )
+    .await;
+    let notice = |id: &str, name: &str| {
+        format!(
+            "[watcher-auto-disabled:{id}] Watcher '{name}' was disabled because {reason}. \
+             Review the change, then call `update_watcher(integration_id=\"{id}\", \
+             poll_command=<the same command>, enabled=true)` to have it re-approved."
+        )
+    };
+    if let Err(e) = notify_owner(pool, integration_id, notice).await {
+        warn!(integration_id = %integration_id, error = %e, "watcher: drift notice not posted");
+    }
+}
+
 /// Posts a `[watcher-auto-disabled:<id>]` message to the owner; best-effort, no retry.
 async fn post_auto_disable_notification(
     pool: &SqlitePool,
     integration_id: &str,
     last_error: &str,
+) -> Result<(), sqlx::Error> {
+    notify_owner(pool, integration_id, |id, name| {
+        format!(
+            "[watcher-auto-disabled:{id}] Watcher '{name}' was auto-disabled after {n} \
+             consecutive failures. Last error: {err} \
+             \n\nDiagnose, fix the upstream issue, and call \
+             `update_watcher(integration_id=\"{id}\", enabled=true)` once ready. The next \
+             attempt will run on the dispatcher's next tick after re-enable.",
+            n = AUTO_DISABLE_THRESHOLD,
+            err = last_error
+        )
+    })
+    .await
+}
+
+async fn notify_owner(
+    pool: &SqlitePool,
+    integration_id: &str,
+    payload: impl FnOnce(&str, &str) -> String,
 ) -> Result<(), sqlx::Error> {
     let Some(integration) = db::get_integration(pool, integration_id).await? else {
         return Ok(()); // already deleted between the UPDATE and now; nothing to notify
@@ -522,17 +586,7 @@ async fn post_auto_disable_notification(
         return Ok(()); // orphan; nothing to notify
     };
 
-    let payload = format!(
-        "[watcher-auto-disabled:{id}] Watcher '{name}' was auto-disabled after {n} \
-         consecutive failures. Last error: {err} \
-         \n\nDiagnose, fix the upstream issue, and call \
-         `update_watcher(integration_id=\"{id}\", enabled=true)` once ready. The next \
-         attempt will run on the dispatcher's next tick after re-enable.",
-        id = integration_id,
-        name = integration.title,
-        n = AUTO_DISABLE_THRESHOLD,
-        err = last_error
-    );
+    let payload = payload(integration_id, &integration.title);
 
     db::create_message(
         pool,

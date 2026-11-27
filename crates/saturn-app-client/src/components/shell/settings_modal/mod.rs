@@ -19,6 +19,7 @@ mod rtk_savings;
 mod save_flow;
 mod system_prompt;
 mod tier_models;
+mod tool_approval;
 mod web_search;
 
 use backup::BackupSection;
@@ -35,6 +36,7 @@ use reasoning_effort::DefaultReasoningEffortSection;
 use rtk_savings::RtkSavingsRow;
 use system_prompt::SystemPromptSection;
 use tier_models::TierModelsSection;
+use tool_approval::ToolApprovalSection;
 use web_search::WebSearchSection;
 
 #[component]
@@ -82,6 +84,8 @@ pub fn SettingsModal(on_close: EventHandler) -> Element {
                     DefaultReasoningEffortSection {}
                     div { class: "border-t border-gray-800" }
                     WebSearchSection {}
+                    div { class: "border-t border-gray-800" }
+                    ToolApprovalSection {}
                     div { class: "border-t border-gray-800" }
                     DisplaySection {}
                     div { class: "border-t border-gray-800" }

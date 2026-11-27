@@ -1,6 +1,7 @@
 //! Executes a single agent turn: fetch message → build prompt → stream LLM
 //! with tool loop → persist history → mark processed.
 
+mod approval_gate;
 mod cleanup;
 mod gif;
 mod github_auth;
@@ -70,6 +71,7 @@ pub fn render_default_system_prompt(workspace_mode: bool, uploads_dir: &str) -> 
         shared,
         &github_auth::GithubAccess::Unavailable,
         uploads_dir,
+        false,
     )
 }
 
@@ -155,6 +157,8 @@ pub struct ExecutorContext {
     /// Provider tokens per counted token for this agent's model; scales every
     /// window, threshold and tail into counted tokens.
     pub token_ratio: crate::context::calibration::TokenRatio,
+    /// `selfhost.native`; auto-mode approval defaults on when set.
+    pub selfhost_native: bool,
 }
 
 impl ExecutorContext {

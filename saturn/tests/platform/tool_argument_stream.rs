@@ -206,6 +206,7 @@ pub(super) fn executor(
         github_config: state.config.github.clone(),
         github_token_cache: saturn::github_app::GithubTokenCache::new(),
         token_ratio: Default::default(),
+        selfhost_native: false,
     }
 }
 

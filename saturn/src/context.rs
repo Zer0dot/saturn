@@ -30,7 +30,7 @@ pub fn requires_streaming(model: &str) -> bool {
 /// output reservation, and dropping it would let the summary truncate at the
 /// provider's own default cap. The stop reason rides back out so the refusal
 /// and truncation checks apply to a streamed summary too.
-async fn stream_summary(
+pub(crate) async fn stream_summary(
     client: &Client,
     model: &str,
     chat_req: ChatRequest,

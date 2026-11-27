@@ -25,6 +25,7 @@ mod rtk;
 mod settings;
 mod skills;
 mod tier_heal;
+mod tool_approval;
 pub use tier_heal::heal_broken_tiers;
 mod uploads;
 mod web_search;
@@ -317,6 +318,7 @@ pub fn router(state: AppState) -> Router {
         .merge(work::routes())
         .merge(events::routes())
         .merge(settings::routes())
+        .merge(tool_approval::routes())
         .merge(rtk::routes())
         .merge(uploads::routes(max_upload_bytes))
         .merge(backup::routes(import_max_bytes))

@@ -26,7 +26,13 @@ impl Action {
                 if super::validate_tool_name(&integration).is_err() {
                     return ToolResult::Error("invalid_integration_name".into());
                 }
-                http_integration::exec_brokered(ctx, &integration, &Value::Object(arguments)).await
+                let args = Value::Object(arguments);
+                let decision =
+                    crate::approval::decide_brokered(ctx.pool, &integration, &args).await;
+                if let Some(blocked) = decision.blocked_message() {
+                    return ToolResult::Error(blocked);
+                }
+                http_integration::exec_brokered(ctx, &integration, &args).await
             }
         }
     }

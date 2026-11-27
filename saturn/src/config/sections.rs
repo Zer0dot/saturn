@@ -682,6 +682,8 @@ pub struct SelfhostConfig {
     /// means the endpoints do not exist, which is how the client detects it.
     #[serde(default)]
     pub codex_oauth: bool,
+    #[serde(default)]
+    pub native: bool,
 }
 
 impl SelfhostConfig {
@@ -701,6 +703,7 @@ impl std::fmt::Debug for SelfhostConfig {
                 &self.operator_token.as_ref().map(|_| "<redacted>"),
             )
             .field("codex_oauth", &self.codex_oauth)
+            .field("native", &self.native)
             .finish()
     }
 }
@@ -722,6 +725,9 @@ pub struct WorkspaceConfig {
     /// `None` = byte-identical prompts. Set via `SATURN_WORKSPACE__MOUNTS_NOTE`.
     #[serde(default)]
     pub mounts_note: Option<String>,
+    /// Host directories auto-mode treats like the workspace for file tools.
+    #[serde(default)]
+    pub mount_dirs: Vec<String>,
 }
 
 /// HTTP API server configuration.
@@ -1251,6 +1257,7 @@ impl Default for WorkspaceConfig {
             enabled: default_workspace_enabled(),
             root: default_workspace_root(),
             mounts_note: None,
+            mount_dirs: Vec::new(),
         }
     }
 }

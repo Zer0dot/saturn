@@ -522,6 +522,16 @@ pub enum SseEvent {
         set_by_user_id: String,
     },
 
+    /// Auto-approval blocked a tool call; the agent already got the error.
+    #[serde(rename = "tool_blocked")]
+    ToolBlocked {
+        agent_id: String,
+        #[serde(default)]
+        tool: String,
+        #[serde(default)]
+        reason: String,
+    },
+
     /// Web-search key set/removed or provider selected via `/web-search`;
     /// key value never on the wire — refetch the GET for full status.
     #[serde(rename = "web_search_updated")]
@@ -739,6 +749,23 @@ mod tests {
             SseEvent::AgentCompactionFailed { agent_id, reason } => {
                 assert_eq!(agent_id, "a1");
                 assert_eq!(reason.as_deref(), Some("refusal"), "the toast needs it");
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tool_blocked_deserializes_server_tag() {
+        let json = r#"{"type":"tool_blocked","agent_id":"a1","tool":"bash","summary":"rm -rf /","reason":"denied by rule","source":"rule","decision_id":"d1","created_at":1700000000}"#;
+        match serde_json::from_str::<SseEvent>(json).unwrap() {
+            SseEvent::ToolBlocked {
+                agent_id,
+                tool,
+                reason,
+            } => {
+                assert_eq!(agent_id, "a1");
+                assert_eq!(tool, "bash");
+                assert_eq!(reason, "denied by rule");
             }
             other => panic!("wrong variant: {other:?}"),
         }

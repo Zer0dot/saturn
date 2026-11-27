@@ -926,6 +926,22 @@ impl ExecutorContext {
                 {
                     ToolResult::Error(err)
                 } else {
+                    let transcript: &[ChatMessage] = messages;
+                    let gated = async {
+                        if let Some(err) = self
+                            .approval_block(agent, &call.fn_name, &dispatch_args, transcript)
+                            .await
+                        {
+                            return ToolResult::Error(err);
+                        }
+                        let run = tools::execute_tool(&tool_ctx, &call.fn_name, &dispatch_args);
+                        if call.fn_name == "use_tool" {
+                            let gate = self.approval_broker(agent, transcript);
+                            crate::approval::with_broker(gate, run).await
+                        } else {
+                            run.await
+                        }
+                    };
                     // select! races execute_tool against interrupt; drop
                     // cancels the future. `biased` favors a finished tool
                     // over a same-tick interrupt. Caveat: dropping mid
@@ -934,7 +950,7 @@ impl ExecutorContext {
                     // state the interrupted result won't undo — accepted.
                     tokio::select! {
                         biased;
-                        r = tools::execute_tool(&tool_ctx, &call.fn_name, &dispatch_args) => r,
+                        r = gated => r,
                         _ = interrupt_rx.changed() => {
                             let cause = (*interrupt_rx.borrow())
                                 .expect("interrupt::signal must always send Some(cause)");
@@ -964,6 +980,14 @@ impl ExecutorContext {
                     call_fp,
                     matches!(result, ToolResult::Error(_)),
                 );
+                if let (ToolResult::Success(v), "bash") = (&result, call.fn_name.as_str()) {
+                    if let (Some(handle), Some(command)) = (
+                        v.get("handle").and_then(|h| h.as_str()),
+                        dispatch_args.get("command").and_then(|c| c.as_str()),
+                    ) {
+                        crate::approval::note_shell_started(&agent.id, handle, command);
+                    }
+                }
                 let content = match &result {
                     ToolResult::Success(v) => {
                         let s = v.to_string();

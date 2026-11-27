@@ -23,12 +23,14 @@ impl ExecutorContext {
         retry: &mut super::llm_retry::RetryState,
         interrupt_rx: &mut tokio::sync::watch::Receiver<Option<crate::interrupt::InterruptCause>>,
     ) -> Result<(Vec<ChatMessage>, usize, StandingInstructions), ExecutorError> {
+        let mode = crate::approval::mode_for(&self.pool, self.selfhost_native).await;
         let system_prompt = build_system_prompt(
             agent,
             self.workspace_dir.as_deref(),
             self.shared_dir.as_deref(),
             github,
             &self.uploads_dir,
+            mode == crate::approval::Mode::Auto,
         );
         let settings_addendum = self
             .retry_read(&agent.id, retry, interrupt_rx, || {

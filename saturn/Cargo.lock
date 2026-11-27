@@ -2881,6 +2881,7 @@ dependencies = [
  "mime_guess",
  "proptest",
  "rand 0.8.5",
+ "regex",
  "reqwest 0.12.28",
  "reqwest 0.13.1",
  "rmcp",

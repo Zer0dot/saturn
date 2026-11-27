@@ -2443,6 +2443,32 @@ Returns `{skill_turns, tool_turns, skill_enabled}` for this canvas. Each interva
 
 `kind`: `skill` or `tool`. Body: `{ "turns": 10 }` (unsigned 32-bit integer). Persists only that scout’s interval on this canvas; applies at the next completed turn. Returns 204. Without an override the intervals come from `[skills.scout] interval_turns` and `[tools] scout_interval_turns`, respectively.
 
+### GET /settings/tool-approval
+
+Auto-mode tool approval. **Response:** `{mode: "off"|"auto", rules: {allow: string[], allow_tools: string[], deny: string[]}}`. With no stored mode, `mode` is `auto` when `[selfhost] native = true`, else `off`; with no stored rules, the defaults are returned.
+
+- `off`: every tool call runs unjudged.
+- `auto`: coordination/read-only tools pass. File tools pass inside the agent's workspace, shared dir, uploads dir and `[workspace] mount_dirs`; they block on protected/Saturn secret or state paths and on any symlink in those dirs that is dangling or points outside them; writes to exec-bearing paths (`.git/`, `.hooks/`, CI/workflow files, `Makefile`, `justfile`, `package.json`, `pyproject.toml`, `Cargo.toml`, `build.rs`, `setup.py`, `.envrc`, `*.sh`, executable files) go to the classifier with their content. Command-bearing calls (`bash`, `shell_write`, `publish_app`, `create_watcher`/`update_watcher` `poll_command`, `create_mcp_integration` command+args, `install_common_integration` poll command), `create_http_integration`/`update_http_integration` (judged with method, URL target, query keys, header names and `auth_kind`; never header values), and integration calls (`use_tool` and each action it brokers, `save_tool`, MCP, HTTP tools) are checked against built-in secret/state denies (quotes, escapes and braces normalized; a glob that expands to Saturn state blocks), `deny`, a recursive-`rm`-outside-workspace check, then `allow`/`allow_tools`; anything left goes to the cheap-tier classifier. The classifier sees evidence before the call: interpreter scripts (up to 8 KB, else the first 4 KB and last 2 KB; scripts share the room left beside the command), compiled workspace binaries and `npx`/`-m` packages as labelled notes, this agent's recent file writes, a `shell_write`'s shell command and earlier writes, and a `use_tool`/`save_tool` package's manifest and entrypoint. A call whose own text (or package code) exceeds 12,000 characters is blocked. Authority is the agent's user-authored messages only: a callback answer counts only when typed, while a picked agent-written option is shown as untrusted; a fork uses its asker's messages, and system-triggered forks have none. Classifier timeout (20s), unparseable verdict or no usable cheap model blocks. An approved watcher records the digests of the scripts its poll command runs; a later poll whose script changed disables the watcher and posts a `[watcher-auto-disabled:<id>]` notice, and calling `update_watcher` with the `poll_command` again re-approves it. Approval also pins the time and directories of long-lived launchers: before each watcher poll (its working dir and script dirs) and each start of an agent-created MCP server (its script dirs), a bounded walk (5,000 entries, 2s; skipping `.git`, `node_modules`, `target`, `.venv`, `__pycache__`, `.watcher`) refuses if any file changed after approval or the walk hits its cap. A refused watcher is disabled with the notice above; a refused MCP server goes to `status: error` with an `[mcp-auto-disabled]` `last_error` and `integration.updated`, and is re-approved by creating it again with `create_mcp_integration`. A completed poll moves its pin to the poll end, so files the poll itself writes do not count.
+- `allow`: command prefixes (defaults: `ls`, `pwd`, `cat`, `head`, `tail`, `wc`, `grep`, `echo`). A rule equal to the whole command matches as written; a shorter rule matches only if every extra word is a non-option argument that resolves (symlinks followed) inside the allowed dirs, the command runs from inside them, and it has no chaining, pipes, redirection, expansion, globs or quoting.
+- `allow_tools`: exact MCP tool names that skip judgment. HTTP-integration calls, `use_tool` and `save_tool` are always judged. Default empty.
+- `deny`: case-insensitive regexes over the command (or `tool args-json` for integration calls); a match always blocks.
+
+A blocked call returns a tool error to the agent; nothing waits on a human. A user's explicit approval in chat lets a classifier-judged retry pass; rule blocks change only through this endpoint.
+
+**Status:** 200, 401.
+
+### PUT /settings/tool-approval
+
+**Body:** `{mode: "off"|"auto", rules: {allow: string[], allow_tools?: string[], deny: string[]}}` (full replacement). **Response:** the stored settings, same shape as GET.
+
+**Status:** 200, 400 (`invalid_body` for a malformed body or unknown mode; `invalid_rules` for an invalid deny regex or empty allow prefix), 401.
+
+### GET /tool-approval/decisions
+
+**Query:** `limit` (default 50, clamped 1..200). **Response:** newest first, `[{id, agent_id, tool, summary, decision: "allow"|"block", reason, source: "rule"|"classifier"|"fail_closed", created_at}]` (`created_at` unix seconds). Records rule blocks, classifier verdicts and fail-closed blocks; fast-path allows are not recorded. The newest 5,000 rows are retained.
+
+**Status:** 200, 401.
+
 ### GET /settings/dispatcher-cap
 
 **Response:** `{value: number, config_default: number}` — `value` is the live cap (which may be a boot-flag override), `config_default` the `saturn.toml [dispatcher]` value.

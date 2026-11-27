@@ -454,6 +454,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // mutations are visible on the very next dispatch.
     let client = build_client(models_overrides.clone(), provider_keys.clone());
 
+    saturn::approval::set_native_hint(config.selfhost.native);
     let config = Arc::new(config);
 
     let interrupt_map: saturn::InterruptMap =
@@ -466,7 +467,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         sandbox: (*sandbox_policy).clone(),
         run_as_user: config.tools.bash.user.clone(),
     };
-    let mcp = saturn::mcp::McpSupervisor::new(pool.clone(), mcp_spawn_config);
+    let mcp =
+        saturn::mcp::McpSupervisor::with_events(pool.clone(), mcp_spawn_config, events_tx.clone());
 
     // Replay credentialed MCP integrations in the background so a slow
     // server doesn't block startup; not-yet-ready ones surface via list_tools.

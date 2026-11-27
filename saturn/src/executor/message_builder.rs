@@ -71,13 +71,16 @@ fn directives(top_level: bool) -> &'static str {
     }
 }
 
+const AUTO_APPROVAL: &str = "- Auto mode reviews risky tool calls. A blocked call returns an error with the reason: choose another approach, or ask the user with `ask_user`; their explicit approval in chat lets a retry pass.\n";
+
 /// Work method plus the single closed ask-first list.
-fn how_to_work(workdir_phrase: &str) -> String {
+fn how_to_work(workdir_phrase: &str, auto_approval: bool) -> String {
+    let auto_line = if auto_approval { AUTO_APPROVAL } else { "" };
     format!(
         r#"HOW TO WORK:
 - Understand first. Read the relevant code, files, and messages before changing anything, and check the {workdir_phrase} for existing work to build on.
 - Then act. Reading, running, installing, and editing inside your task need no approval. Choose sensible defaults for reversible details and continue; mention only assumptions that materially affect the result. Use `ask_user` only for a consequential product decision or missing authority you cannot resolve yourself; keep working on the rest while you wait.
-- Verify the real thing. Run the code, tests, or request and read the actual output. When it fails, diagnose from the actual output rather than cycling speculative fixes, and keep going while a useful step remains. Report blocked only when progress needs access, authority, or an external change you lack; continue unaffected work.
+{auto_line}- Verify the real thing. Run the code, tests, or request and read the actual output. When it fails, diagnose from the actual output rather than cycling speculative fixes, and keep going while a useful step remains. Report blocked only when progress needs access, authority, or an external change you lack; continue unaffected work.
 - Test destructively only against disposable fixtures. A container or private mount does not make writes to shared backing files safe: never point a destructive test at live system or data paths or at the user's running instance.
 - Finish. Deliver the working result, not a plan or steps for the user to do. If blocked, say exactly what blocks you and what you tried.
 - Report briefly and honestly: the result first, then the verification that matters and any material gaps or failures. No routine milestone updates; interrupt only for a needed decision or real blocker.
@@ -148,7 +151,8 @@ fn files_block(uploads_dir: &str) -> String {
 
 /// Build the system prompt that tells the LLM who it is.
 ///
-/// Static per agent: an ephemeral fork must render byte-identical text.
+/// Static per agent and canvas approval mode: an ephemeral fork must render
+/// byte-identical text.
 /// `uploads_dir` is the canonical deployment uploads path.
 pub(super) fn build_system_prompt(
     agent: &Agent,
@@ -156,6 +160,7 @@ pub(super) fn build_system_prompt(
     shared_dir: Option<&std::path::Path>,
     github: &GithubAccess,
     uploads_dir: &str,
+    auto_approval: bool,
 ) -> String {
     let mut prompt = format!(
         "You are '{}', an agent on a Saturn canvas, a shared space where people and AI agents \
@@ -172,11 +177,14 @@ pub(super) fn build_system_prompt(
     let workspace = workspace_dir.is_some() && shared_dir.is_some();
     let sections = [
         directives(agent.parent_id.is_none()).to_string(),
-        how_to_work(if workspace {
-            "shared workspace"
-        } else {
-            "working directory"
-        }),
+        how_to_work(
+            if workspace {
+                "shared workspace"
+            } else {
+                "working directory"
+            },
+            auto_approval,
+        ),
         if workspace {
             WORKSPACE
         } else {
@@ -1012,6 +1020,20 @@ mod tests {
     /// fails if a future edit appends a fork-only block or diverges any
     /// agent field `build_system_prompt` reads.
     #[test]
+    fn auto_approval_line_renders_only_in_auto_mode() {
+        let github = &GithubAccess::Unavailable;
+        let line = AUTO_APPROVAL.trim_end();
+        for ws in [None, Some(Path::new("/workspace/agents/a1"))] {
+            let shared = ws.map(|_| Path::new("/workspace/shared"));
+            let render = |auto| {
+                build_system_prompt(&stub_agent(), ws, shared, github, TEST_UPLOADS_DIR, auto)
+            };
+            assert!(render(true).contains(&format!("while you wait.\n{line}\n- Verify")));
+            assert!(!render(false).contains("Auto mode reviews"));
+        }
+    }
+
+    #[test]
     fn build_system_prompt_is_byte_identical_for_fork_vs_target() {
         let target = stub_agent();
         // Fork inherits all identity fields build_system_prompt reads; the
@@ -1043,11 +1065,14 @@ mod tests {
             avatar_transform: None,
         };
 
-        assert_eq!(
-            build_system_prompt(&target, None, None, &GithubAccess::Unavailable, TEST_UPLOADS_DIR),
-            build_system_prompt(&fork, None, None, &GithubAccess::Unavailable, TEST_UPLOADS_DIR),
-            "legacy-mode system prompt must be byte-identical for fork and target — prompt cache depends on this"
-        );
+        for auto in [false, true] {
+            let github = &GithubAccess::Unavailable;
+            assert_eq!(
+                build_system_prompt(&target, None, None, github, TEST_UPLOADS_DIR, auto),
+                build_system_prompt(&fork, None, None, github, TEST_UPLOADS_DIR, auto),
+                "legacy-mode system prompt must be byte-identical for fork and target — prompt cache depends on this"
+            );
+        }
 
         let ws = Path::new("/workspace/agents/x");
         let fork_ws = Path::new("/workspace/agents/fork-distinct-id");
@@ -1058,14 +1083,16 @@ mod tests {
                 Some(ws),
                 Some(sd),
                 &GithubAccess::Unavailable,
-                TEST_UPLOADS_DIR
+                TEST_UPLOADS_DIR,
+                false
             ),
             build_system_prompt(
                 &fork,
                 Some(fork_ws),
                 Some(sd),
                 &GithubAccess::Unavailable,
-                TEST_UPLOADS_DIR
+                TEST_UPLOADS_DIR,
+                false
             ),
             "workspace-mode system prompt must be byte-identical for fork and target"
         );
@@ -1080,13 +1107,14 @@ mod tests {
         let custom = "/srv/saturn-custom-uploads";
 
         for prompt in [
-            build_system_prompt(&a, None, None, &GithubAccess::Unavailable, custom),
+            build_system_prompt(&a, None, None, &GithubAccess::Unavailable, custom, false),
             build_system_prompt(
                 &a,
                 Some(Path::new("/workspace/agents/a1")),
                 Some(Path::new("/workspace/shared")),
                 &GithubAccess::Unavailable,
                 custom,
+                false,
             ),
         ] {
             assert!(
@@ -1127,6 +1155,7 @@ mod tests {
             Some(Path::new("/workspace/shared")),
             &github,
             TEST_UPLOADS_DIR,
+            false,
         );
         for prompt in [legacy_prompt(), workspace_prompt(), ws.clone()] {
             assert!(!prompt.contains("\n\n\n"), "double blank line:\n{prompt}");
@@ -1173,6 +1202,7 @@ mod tests {
             None,
             &GithubAccess::Unavailable,
             TEST_UPLOADS_DIR,
+            false,
         );
         assert!(prompt.contains("Another agent created you"));
         assert!(!prompt.contains("own the outcome"));
@@ -1329,6 +1359,7 @@ mod tests {
             Some(Path::new("/workspace/shared")),
             &GithubAccess::Unavailable,
             TEST_UPLOADS_DIR,
+            true,
         )
     }
 
@@ -1339,6 +1370,7 @@ mod tests {
             None,
             &GithubAccess::Unavailable,
             TEST_UPLOADS_DIR,
+            true,
         )
     }
 

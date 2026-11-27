@@ -134,6 +134,7 @@ fn App() -> Element {
     });
     use_context_provider(|| Signal::new(HostGrantsRevision::default()));
     use_context_provider(|| Signal::new(models::SkillLoadoutRevision::default()));
+    use_context_provider(|| Signal::new(models::ToolApprovalRevision::default()));
     use_context_provider(|| Signal::new(models::WorkState::default()));
     use_context_provider(|| Signal::new(models::RecentSendsState::default()));
     let tutorial = use_context_provider(|| Signal::new(TutorialState::load()));

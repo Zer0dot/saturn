@@ -3,7 +3,7 @@ use serde::Deserialize;
 use super::{api_call, api_call_unit, delete, get, post, put, BASE_URL};
 use crate::models::{
     DefaultTierResponse, ModelContextResponse, ModelEntry, ModelsResponse, ReasoningEffortResponse,
-    TierModels, TierName,
+    TierModels, TierName, ToolApprovalDecision, ToolApprovalSettings,
 };
 
 #[derive(Debug, Deserialize)]
@@ -293,6 +293,42 @@ pub async fn set_system_prompt(value: &str) -> Result<(), String> {
         put(&format!("{BASE_URL}/settings/system-prompt")),
         Some(&body),
         "set_system_prompt",
+        false,
+    )
+    .await
+}
+
+pub async fn fetch_tool_approval() -> Result<ToolApprovalSettings, String> {
+    api_call(
+        get(&format!("{BASE_URL}/settings/tool-approval")),
+        None,
+        "fetch_tool_approval",
+        false,
+    )
+    .await
+}
+
+/// Errors carry the response body (e.g. an invalid deny regex message).
+pub async fn save_tool_approval(
+    settings: &ToolApprovalSettings,
+) -> Result<ToolApprovalSettings, String> {
+    let body = serde_json::to_value(settings).map_err(|e| e.to_string())?;
+    api_call(
+        put(&format!("{BASE_URL}/settings/tool-approval")),
+        Some(&body),
+        "save_tool_approval",
+        true,
+    )
+    .await
+}
+
+pub async fn fetch_tool_approval_decisions(
+    limit: u32,
+) -> Result<Vec<ToolApprovalDecision>, String> {
+    api_call(
+        get(&format!("{BASE_URL}/tool-approval/decisions?limit={limit}")),
+        None,
+        "fetch_tool_approval_decisions",
         false,
     )
     .await

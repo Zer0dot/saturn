@@ -465,6 +465,16 @@ pub enum SystemEvent {
         override_config: Option<crate::config::ModelContextOverride>,
         set_by_user_id: String,
     },
+    /// Auto mode blocked a tool call; the agent got a tool error instead.
+    ToolBlocked {
+        agent_id: String,
+        tool: String,
+        summary: String,
+        reason: String,
+        source: String,
+        decision_id: String,
+        created_at: i64,
+    },
 }
 
 impl SystemEvent {
@@ -539,6 +549,7 @@ impl SystemEvent {
             Self::WebSearchUpdated { .. } => "web_search.updated",
             Self::SettingsDispatcherCapUpdated { .. } => "settings.dispatcher_cap_updated",
             Self::SettingsModelContextUpdated { .. } => "settings.model_context_updated",
+            Self::ToolBlocked { .. } => "tool.blocked",
         }
     }
 }

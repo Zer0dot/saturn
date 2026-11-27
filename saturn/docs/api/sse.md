@@ -98,6 +98,7 @@ The JSON payload always includes a `type` field (snake_case version of the event
 | `settings.dispatcher_cap_updated` | value, set_by_user_id | Dispatcher concurrency cap set (POST) or reverted to the `saturn.toml` default (DELETE) via `/settings/dispatcher-cap`. `value` is the post-mutation effective cap either way. |
 | `settings.model_context_updated` | model, override, set_by_user_id | Per-model context override set (`override` = stored sparse object) or removed (`override = null`) via `POST/DELETE /settings/model-context`. `model` is the resolved concrete key. Visualizer refetches `GET /settings/model-context`. |
 | `web_search.updated` | provider, kind, selected, set_by_user_id | Web-search key set/removed (`kind="key_set"`/`"key_removed"`) or provider selected (`kind="provider_selected"`) via `/web-search`. `selected` = post-mutation effective provider (`null` when none keyed). Value NEVER in payload. |
+| `tool.blocked` | agent_id, tool, summary, reason, source, decision_id, created_at | Auto mode blocked a tool call (see `GET /settings/tool-approval` in http.md); the agent received a tool error and continues. `source` is `rule`, `classifier` or `fail_closed`; `decision_id` matches `GET /tool-approval/decisions`. |
 
 ## Event Details
 
@@ -827,6 +828,23 @@ emitted. The payload supports inline state updates; refetch only for the full bo
 ```
 
 Emitted on every `/web-search` mutation (key upsert/delete, provider selection). `provider` is `tavily` or `exa`; `kind` is `"key_set"` / `"key_removed"` / `"provider_selected"`; `selected` carries the post-mutation effective provider (`null` when no provider has a key) so clients can update inline without a follow-up GET. The key value is **never** part of the payload.
+
+### tool.blocked
+
+```json
+{
+  "type": "tool_blocked",
+  "agent_id": "uuid",
+  "tool": "bash",
+  "summary": "sudo apt install jq",
+  "reason": "matches deny rule `\\b(sudo|doas|pkexec)\\b`",
+  "source": "rule",
+  "decision_id": "uuid",
+  "created_at": 1764188415
+}
+```
+
+Emitted for every auto-mode block. `summary` is the judged command or path (truncated to 500 bytes).
 
 ### skill.created / skill.updated / skill.deleted
 
