@@ -10,7 +10,7 @@ LAUNCHER="$1"
 IMAGE="$2"
 # A test must not inherit operator host-folder mounts or an unrelated AppDir.
 unset SATURN_MOUNTS APPDIR
-export SATURN_BIND=127.0.0.1
+export SATURN_BIND=127.0.0.1 SATURN_MODE=vm
 # Host-only registry authentication remains available after HOME is isolated.
 # The launcher never sends DOCKER_CONFIG or its contents into the guest.
 export DOCKER_CONFIG="${DOCKER_CONFIG:-$HOME/.docker}"

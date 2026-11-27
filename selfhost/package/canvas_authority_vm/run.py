@@ -258,7 +258,7 @@ def launcher_env(root, state):
            "HOME": str(root / "home"), "TMPDIR": str(root / "tmp"),
            "XDG_CONFIG_HOME": str(root / "config"), "XDG_CACHE_HOME": str(root / "cache"),
            "XDG_RUNTIME_DIR": str(root / "run"), "DOCKER_CONFIG": str(root / "docker"),
-           "SATURN_HOME": str(root / "data"), "SATURN_BIND": "127.0.0.1",
+           "SATURN_HOME": str(root / "data"), "SATURN_BIND": "127.0.0.1", "SATURN_MODE": "vm",
            "SATURN_PORT": str(state["app_port"]), "SATURN_IMAGE": state["image"],
            "SATURN_CPUS": "2", "SATURN_MEM_MIB": "3072", "SATURN_DATA_SIZE_GIB": "8",
            "SATURN_CLAUDE_OAUTH": "0", "SATURN_CODEX_OAUTH": "0",

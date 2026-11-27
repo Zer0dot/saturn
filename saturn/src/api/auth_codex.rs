@@ -262,8 +262,18 @@ async fn status(State(state): State<AppState>) -> Response {
 async fn start(State(state): State<AppState>, CurrentUser(_user): CurrentUser) -> Response {
     // The redirect resolves on the *host*, so the listener must sit on an
     // address the launcher's forward can reach. Bound to loopback inside the
-    // guest, the browser would hang on a callback that never arrives.
-    if is_loopback_host(&state.config.api.host) {
+    // guest, the browser would hang on a callback that never arrives. Native
+    // runs on the host: loopback is where the browser lands, and any other
+    // bind would expose the unauthenticated callback port to the network.
+    let loopback = is_loopback_host(&state.config.api.host);
+    if state.config.selfhost.native && !loopback {
+        return error_response(
+            axum::http::StatusCode::CONFLICT,
+            "callback_exposed",
+            "native Saturn must bind the API to loopback to use ChatGPT sign-in",
+        );
+    }
+    if loopback && !state.config.selfhost.native {
         return error_response(
             axum::http::StatusCode::CONFLICT,
             "callback_unreachable",

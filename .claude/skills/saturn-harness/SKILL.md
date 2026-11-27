@@ -1,6 +1,6 @@
 ---
 name: saturn-harness
-description: Build and test Saturn’s deterministic mock-provider and HTTP/SSE client helpers without provider spend. Native saturnctl up does not provision the runtime’s required managed isolation; use the packaged VM stack for agent-capable end-to-end verification.
+description: Build and test Saturn’s deterministic mock-provider and HTTP/SSE client helpers without provider spend. saturnctl up does not opt into the runtime’s native mode, so it cannot boot Saturn; use ./dev.sh (native) or ./dev.sh --vm for agent-capable end-to-end verification.
 argument-hint: "[what you want to verify]"
 ---
 
@@ -8,9 +8,10 @@ argument-hint: "[what you want to verify]"
 
 `harness/` provides `mockllm`, a TOML-scripted OpenAI-compatible provider, and
 `saturnctl`, an HTTP/SSE client with a native startup helper. That helper does
-not provision managed isolation, so current runtime startup fails closed.
-Do not bypass the guard or treat harness unit tests as full runtime proof.
-Use the packaged VM launcher through `dev.sh` for agent-capable verification;
+not opt into native mode (operator token + `selfhost.native`), so runtime
+startup fails closed. Do not bypass the guard or treat harness unit tests as
+full runtime proof. Use `dev.sh` (native) or `dev.sh --vm` for agent-capable
+verification;
 see `selfhost/README.md` and `selfhost/ISOLATION.md`.
 
 ## Supported local checks

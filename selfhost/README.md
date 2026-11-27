@@ -1,9 +1,45 @@
 # saturn-selfhost
 
-Run the Saturn visualizer as a **local libkrun microVM** — the same OCI image we
-deploy to Fly, booted in a microVM (libkrun standing in for Fly's Firecracker),
-with persistent state on the host and the agent-unreadable `/data/state` DB
-layout. The implementation lives at `crates/saturn-selfhost`.
+Run Saturn locally with one command. `saturn up` runs **natively** by default:
+the runtime, `saturn-app-server` and Caddy start as host processes under your
+user, like a local dev tool. `saturn --vm up` (or `SATURN_MODE=vm`) instead
+boots the **local libkrun microVM** — the same OCI image we deploy to Fly,
+booted in a microVM (libkrun standing in for Fly's Firecracker), with
+persistent state on the host and the agent-unreadable `/data/state` DB layout.
+The implementation lives at `crates/saturn-selfhost`.
+
+## Native mode (default)
+
+Native agents run as your UID with no VM boundary; see `ISOLATION.md`. Use
+`--vm` when you need real isolation. Native mode has **no confidentiality
+boundary** against those agents: `secrets.env` and the native databases stay
+readable through an agent shell.
+
+- **Bundle:** `SATURN_NATIVE_BUNDLE=<dir>` holding `bin/{saturn,saturn-app-server,caddy}`,
+  the static client in `web/` and `saturn.native.toml`. `./dev.sh` builds one at
+  `target/native-bundle`; release bundles are not published yet.
+- **State:** `<SATURN_HOME or ~/.saturn>/native/` — `state/` (DBs), `uploads/`,
+  `skills/`, `workspace/{agents,shared}`, `logs/` (`native.log` plus runtime
+  logs), and the generated `saturn.toml` + `Caddyfile`. Separate from the VM's
+  data image; nothing migrates between the two.
+- **Processes:** a detached supervisor (pid in `<run dir>/native.pid`) runs the
+  three binaries, restarts only `saturn` on its canvas-import exit (75), and
+  stops the rest on any other exit. `saturn down` signals the whole session.
+- **Ports:** the app on `--port` (default 8080, loopback plus `--bind`); the
+  runtime and app server on loopback `SATURN_NATIVE_API_PORT` (3000) and
+  `SATURN_NATIVE_VIZ_PORT` (3100).
+- **Mode memory:** `up` records a flag-chosen or default backend in
+  `<data dir>/launcher-mode` (a `SATURN_MODE` choice is never recorded), so
+  `status`, `logs` and `update` act on it; `down` and `nuke` stop whichever
+  backend runs. An install with a VM data image stays on the VM: `SATURN_MODE=native`
+  is refused there, and only `--native` starts a separate native canvas.
+- **Concurrency:** `up` holds `<run dir>/launcher.lock` for both backends, and
+  `down` also reaps a native stack whose supervisor died.
+- **Mounts:** `--mount` dirs are listed to agents by host path and passed to
+  auto-approval as workspace-like dirs; `:ro` is refused (not enforceable).
+- Multi-canvas (`/c/<id>/…`, `saturn-supervisor`) and `saturn tailnet` are
+  VM-only for now.
+
 
 ## Packaged release (Linux, x86_64)
 

@@ -23,7 +23,7 @@ const GUEST_PORT: u16 = 8080;
 
 /// Codex OAuth callback port. Fixed by OpenAI's client registration, so the
 /// forward is host:1455 -> guest:1455 or the sign-in cannot work at all.
-const CODEX_CALLBACK_PORT: u16 = 1455;
+pub(crate) const CODEX_CALLBACK_PORT: u16 = 1455;
 
 /// Assemble the full boot spec from config + secrets + the unpacked rootfs.
 ///
@@ -52,7 +52,7 @@ pub(crate) fn build_vm_spec(cfg: &Config, secrets: &Secrets, rootfs: &Path) -> V
 /// The forward is set up once, at boot, and passt exits if it can't bind: an
 /// occupied port would take the whole VM down over an optional feature. Drop
 /// the feature instead and say why.
-fn codex_survives_port_check(enabled: bool, port_busy: bool) -> bool {
+pub(crate) fn codex_survives_port_check(enabled: bool, port_busy: bool) -> bool {
     if enabled && port_busy {
         eprintln!(
             "warning: port {CODEX_CALLBACK_PORT} is in use (a running `codex login`?) — \
@@ -159,6 +159,39 @@ pub(crate) fn build_vm_spec_for(
     }
     // Durable runtime logs land on the persistent volume (root-only dir).
     env.push(("SATURN_LOGGING__DIR".into(), "/data/state/logs".into()));
+    push_runtime_knobs(cfg, &mut env);
+
+    let disks = vec![Disk {
+        id: "data".into(),
+        image: cfg.data_image(),
+        guest: PathBuf::from("/data"),
+        read_only: false,
+    }];
+    let mounts = cfg.mounts.clone();
+    let boot_env = build_boot_env(cfg, target_os);
+
+    let net = build_net_spec(cfg, target_os);
+    let entrypoint = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        guest_init_script(&disks, &boot_env, &mounts, net.backend()),
+    ];
+    VmSpec {
+        rootfs: rootfs.to_path_buf(),
+        cpus: cfg.cpus,
+        mem_mib: cfg.mem_mib,
+        port_maps: codex_port_maps(cfg),
+        net,
+        entrypoint,
+        mounts,
+        disks,
+        boot_env,
+        env,
+    }
+}
+
+/// Operator knobs shared by the VM guest env and the native runtime env.
+pub(crate) fn push_runtime_knobs(cfg: &Config, env: &mut Vec<(String, String)>) {
     // Operator verbosity control without an image rebuild.
     if let Some(rl) = &cfg.rust_log {
         env.push(("RUST_LOG".into(), rl.clone()));
@@ -189,33 +222,6 @@ pub(crate) fn build_vm_spec_for(
         env.push(("SATURN_SELFHOST__CODEX_OAUTH".into(), "true".into()));
     }
 
-    let disks = vec![Disk {
-        id: "data".into(),
-        image: cfg.data_image(),
-        guest: PathBuf::from("/data"),
-        read_only: false,
-    }];
-    let mounts = cfg.mounts.clone();
-    let boot_env = build_boot_env(cfg, target_os);
-
-    let net = build_net_spec(cfg, target_os);
-    let entrypoint = vec![
-        "/bin/sh".into(),
-        "-c".into(),
-        guest_init_script(&disks, &boot_env, &mounts, net.backend()),
-    ];
-    VmSpec {
-        rootfs: rootfs.to_path_buf(),
-        cpus: cfg.cpus,
-        mem_mib: cfg.mem_mib,
-        port_maps: codex_port_maps(cfg),
-        net,
-        entrypoint,
-        mounts,
-        disks,
-        boot_env,
-        env,
-    }
 }
 
 /// The boot-env carrier: a virtio-fs share on Linux, a virtio-block image on
@@ -600,7 +606,7 @@ fn mount_warning(m: &Mount) -> String {
 /// Non-loopback bind exposes an unauthenticated Saturn beyond this host, at an
 /// address `app_url()` (fixed at `localhost`) doesn't advertise — the one
 /// boot-time warning line for that case, `None` on the loopback default.
-fn bind_exposure_warning(bind: Ipv4Addr, port: u16) -> Option<String> {
+pub(crate) fn bind_exposure_warning(bind: Ipv4Addr, port: u16) -> Option<String> {
     if bind.is_loopback() {
         return None;
     }
@@ -670,7 +676,7 @@ pub fn precheck_up(cfg: &Config) -> Result<Precheck> {
 /// Every address the app port will be bound on, plus loopback for a wildcard
 /// bind: BSD/macOS `SO_REUSEADDR` lets `0.0.0.0` coexist with a loopback
 /// listener that would then shadow the guest.
-fn precheck_probe_addrs(cfg: &Config) -> Vec<Ipv4Addr> {
+pub(crate) fn precheck_probe_addrs(cfg: &Config) -> Vec<Ipv4Addr> {
     let mut addrs: Vec<Ipv4Addr> = app_port_maps(cfg).iter().map(|m| m.bind).collect();
     if cfg.bind.is_unspecified() {
         addrs.push(Ipv4Addr::LOCALHOST);
@@ -849,6 +855,11 @@ fn is_rootfs_present(image_dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether the microVM backend is up.
+pub(crate) fn vm_running(cfg: &Config) -> bool {
+    host_runtime(cfg).is_running()
+}
+
 /// Stop the microVM if running.
 pub fn down(cfg: &Config) -> Result<()> {
     let rt = host_runtime(cfg);
@@ -903,7 +914,7 @@ pub fn status(cfg: &Config) -> Result<()> {
 }
 
 /// The status line the release smoke greps verbatim (`launcher : <ver>`).
-fn launcher_line() -> String {
+pub(crate) fn launcher_line() -> String {
     format!("launcher : {}", env!("SATURN_VERSION"))
 }
 
@@ -931,7 +942,7 @@ pub fn image_version_report(cfg: &Config) -> String {
     }
 }
 
-fn running_label(running: bool) -> &'static str {
+pub(crate) fn running_label(running: bool) -> &'static str {
     if running {
         "running"
     } else {
@@ -939,7 +950,7 @@ fn running_label(running: bool) -> &'static str {
     }
 }
 
-fn health_label(healthy: bool) -> &'static str {
+pub(crate) fn health_label(healthy: bool) -> &'static str {
     if healthy {
         "healthy"
     } else {
@@ -965,8 +976,12 @@ fn image_version(image: &str) -> &str {
 /// Tail the guest console log; `follow` keeps polling, restarting from the
 /// top when the file shrinks (libkrun truncate-recreates it at VM start).
 pub fn logs(cfg: &Config, lines: usize, follow: bool) -> Result<()> {
-    let path = cfg.log_file();
-    let mut pos = match fs::read_to_string(&path) {
+    tail_log(&cfg.log_file(), lines, follow)
+}
+
+/// Print the last `lines` of `path`; `follow` polls like `tail -F`.
+pub fn tail_log(path: &Path, lines: usize, follow: bool) -> Result<()> {
+    let mut pos = match fs::read_to_string(path) {
         Ok(body) => {
             for line in tail_lines(&body, lines) {
                 println!("{line}");
@@ -983,13 +998,13 @@ pub fn logs(cfg: &Config, lines: usize, follow: bool) -> Result<()> {
     }
     loop {
         std::thread::sleep(std::time::Duration::from_millis(300));
-        let len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         if len < pos {
             pos = 0;
         }
         if len > pos {
             use std::io::{Read, Seek, SeekFrom, Write};
-            let Ok(mut f) = fs::File::open(&path) else {
+            let Ok(mut f) = fs::File::open(path) else {
                 continue;
             };
             if f.seek(SeekFrom::Start(pos)).is_err() {
@@ -1014,7 +1029,7 @@ fn tail_lines(body: &str, n: usize) -> Vec<&str> {
 }
 
 /// Preserve the previous boot's console: `vm.log` → `vm.log.1` (best-effort).
-fn rotate_prev_log(path: &Path) {
+pub(crate) fn rotate_prev_log(path: &Path) {
     let _ = fs::rename(path, path.with_extension("log.1"));
 }
 
@@ -1056,7 +1071,7 @@ fn update_flow(
 }
 
 /// One printable line per outcome; an Err is loud but never fails `update`.
-fn selfupdate_summary(result: &Result<crate::selfupdate::Outcome>) -> String {
+pub(crate) fn selfupdate_summary(result: &Result<crate::selfupdate::Outcome>) -> String {
     use crate::selfupdate::Outcome;
     match result {
         Ok(Outcome::Updated { from, to }) => {
@@ -1124,7 +1139,7 @@ fn warn_on_version_skew(cfg: &Config) {
 }
 
 /// Reject root/home traversal without following a final symlink for deletion.
-fn is_dangerous_data_dir(data_dir: &Path, home: Option<&Path>) -> Result<bool> {
+pub(crate) fn is_dangerous_data_dir(data_dir: &Path, home: Option<&Path>) -> Result<bool> {
     if !data_dir.is_absolute() || data_dir.parent().is_none() || home == Some(data_dir) {
         return Ok(true);
     }

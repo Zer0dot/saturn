@@ -79,6 +79,14 @@ which stay managed. **Native mode is not a sandbox.**
   including launcher state, `secrets.env`, the database and the credential
   key. Path rules, environment scrubbing and tool approval reduce accidents;
   approval is a heuristic classifier and rule set, not a security boundary.
+- **No confidentiality boundary against same-UID agents.** `secrets.env`
+  (session secret, credential key, operator token), the native databases
+  under `~/.saturn/native/state` and the generated `saturn.toml` stay
+  readable through an agent shell. The launcher only narrows accidental
+  exposure: secrets reach Saturn through a 0600 file it reads and deletes at
+  startup (not its environment), Saturn and the supervisor mark themselves
+  non-dumpable on Linux, the generated config is 0600, and those paths are in
+  the file tools' protected paths. A determined agent can still read them.
 
 Use the VM for real isolation from the host.
 

@@ -1714,3 +1714,41 @@ async fn a_tier_on_a_reserved_name_still_heals() {
         "a reserved name never dispatches — the tier must be re-pointed"
     );
 }
+
+/// Native Saturn runs on the host, so a loopback API is where the browser's
+/// callback lands; only the guest case is unreachable.
+#[tokio::test]
+async fn start_allows_a_loopback_api_in_native_mode() {
+    let mut cfg = selfhost_config();
+    cfg.api.host = "127.0.0.1".to_string();
+    cfg.selfhost.native = true;
+    let (app, _pool) = test_app_with_config(cfg).await;
+    let cookie = make_test_cookie(&app, "test_user").await.unwrap();
+
+    let resp = app
+        .oneshot(req(Method::POST, "/api/v1/auth/codex/start", &cookie))
+        .await
+        .unwrap();
+
+    let body = body_json(resp).await;
+    assert_ne!(body["code"], "callback_unreachable", "{body}");
+}
+
+/// Natively the callback listener binds the API host on the real machine, so
+/// a non-loopback bind would publish the callback port to the network.
+#[tokio::test]
+async fn start_refuses_a_non_loopback_api_in_native_mode() {
+    let mut cfg = selfhost_config();
+    cfg.api.host = "0.0.0.0".to_string();
+    cfg.selfhost.native = true;
+    let (app, _pool) = test_app_with_config(cfg).await;
+    let cookie = make_test_cookie(&app, "test_user").await.unwrap();
+
+    let resp = app
+        .oneshot(req(Method::POST, "/api/v1/auth/codex/start", &cookie))
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert_eq!(body_json(resp).await["code"], "callback_exposed");
+}

@@ -17,6 +17,7 @@ mod image_custody;
 #[cfg(feature = "libkrun")]
 mod libkrun;
 mod mounts;
+mod native;
 mod netcfg;
 mod nofile;
 mod preflight;
@@ -29,6 +30,7 @@ mod userns;
 
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -38,7 +40,7 @@ use config::Config;
 #[derive(Parser)]
 #[command(
     name = "saturn-selfhost",
-    about = "Run Saturn locally in a microVM",
+    about = "Run Saturn locally: natively by default, or in a microVM with --vm",
     // -V/--version includes the pulled image's version, so clap's built-in
     // (which can only print a static string) is replaced by the flags below.
     disable_version_flag = true
@@ -101,6 +103,14 @@ struct Cli {
     /// (recorded at pull, refreshed by `update`).
     #[arg(short = 'V', long, global = true)]
     version: bool,
+    /// Use the microVM backend instead of native host processes (overrides
+    /// SATURN_MODE=vm|native and the mode the last `up` used).
+    #[arg(long, global = true, conflicts_with = "native")]
+    vm: bool,
+    /// Use native host processes, also on an install that already holds VM
+    /// canvas data (that data stays on the VM).
+    #[arg(long, global = true)]
+    native: bool,
     /// Print this launcher binary's own version.
     #[arg(long, global = true)]
     launcher_version: bool,
@@ -173,11 +183,49 @@ fn main() -> Result<()> {
     // net-backend spawn) descends from this process; raise before dispatch.
     nofile::raise();
 
+    let flag = match (cli.vm, cli.native) {
+        (true, _) => Some(native::Mode::Vm),
+        (_, true) => Some(native::Mode::Native),
+        _ => None,
+    };
+    // Resolved per command: a bad SATURN_MODE must never block down or nuke.
+    let choice = || native::mode_for(&cfg, flag);
+    let is_native = || -> Result<bool> { Ok(choice()?.mode == native::Mode::Native) };
+
     // No subcommand → `up`.
     match cli.command.unwrap_or(Command::Up) {
-        // `up` and `nuke` run inside the rootless user namespace; reenter() must
-        // precede any async runtime so its unshare stays single-threaded.
         Command::Up => {
+            let choice = choice()?;
+            // Held through the pid write; a stack that inherited it is running.
+            let _lock = native::up_lock(
+                &cfg.run_dir,
+                || native::has_live_stack(&cfg) || commands::vm_running(&cfg),
+                Duration::from_secs(15),
+            )?;
+            if choice.mode == native::Mode::Native {
+                choice.check_up()?;
+                let precheck = native::precheck(&cfg)?;
+                let secrets = secrets::Secrets::ensure(&cfg.secrets_file)?;
+                let operator_url = format!("{}#operator={}", cfg.app_url(), secrets.operator_token);
+                browser::open_when_healthy(
+                    &operator_url,
+                    cfg.bind,
+                    cfg.port,
+                    cli.no_open,
+                    _lock.as_ref(),
+                );
+                return match precheck {
+                    native::Precheck::AlreadyRunning => Ok(()),
+                    native::Precheck::Proceed(checked) => {
+                        let (ncfg, bundle) = *checked;
+                        native::up(&cfg, &ncfg, &bundle, &secrets, choice.persists())
+                    }
+                };
+            }
+            anyhow::ensure!(
+                !native::has_live_stack(&cfg),
+                "the native backend is running — stop it with `saturn down` first"
+            );
             // Probe hypervisor availability first (KVM + userns on Linux, HVF +
             // entitlement on macOS): a fresh machine gets every problem with its
             // fix in one report, instead of a raw errno or a wasted image pull.
@@ -190,17 +238,29 @@ fn main() -> Result<()> {
             // it we are uid 0, and browsers refuse to run as root.
             let secrets = secrets::Secrets::ensure(&cfg.secrets_file)?;
             let operator_url = format!("{}#operator={}", cfg.app_url(), secrets.operator_token);
-            browser::open_when_healthy(&operator_url, cfg.bind, cfg.port, cli.no_open);
+            browser::open_when_healthy(
+                &operator_url,
+                cfg.bind,
+                cfg.port,
+                cli.no_open,
+                _lock.as_ref(),
+            );
             match precheck {
                 commands::Precheck::AlreadyRunning => Ok(()),
                 commands::Precheck::Proceed => {
+                    if choice.persists() {
+                        native::persist_mode(&cfg.data_dir, native::Mode::Vm)?;
+                    }
                     userns::reenter()?;
                     commands::up(&cfg)
                 }
             }
         }
         Command::Nuke => {
-            userns::reenter()?;
+            native::stop(&cfg)?;
+            if native::needs_userns(choice().ok().as_ref()) {
+                userns::reenter()?;
+            }
             commands::nuke(&cfg)
         }
         Command::Tailnet => {
@@ -212,16 +272,50 @@ fn main() -> Result<()> {
             let secrets = secrets::Secrets::load(&cfg.secrets_file)?;
             tailnet::run(origin, cfg.port, &secrets.operator_token, &cfg.run_dir)
         }
-        Command::Down => commands::down(&cfg),
+        // Mode-agnostic: whichever backend is up gets stopped.
+        Command::Down => {
+            if native::stop(&cfg)? && !commands::vm_running(&cfg) {
+                println!("stopped.");
+            } else {
+                commands::down(&cfg)?;
+            }
+            let released = native::await_lock_release(&cfg.run_dir, Duration::from_secs(15))?;
+            if !released {
+                eprintln!(
+                    "warning: launcher.lock is still held ({})",
+                    native::describe_holders(&cfg.run_dir)
+                );
+            }
+            Ok(())
+        }
         #[cfg(target_os = "linux")]
         Command::RecoverCanvasData => {
             image_custody::adopt(&cfg.data_dir)?;
             println!("Recovered data image ready. Keep the original data.img offline; start with the updated launcher.");
             Ok(())
         }
-        Command::Status => commands::status(&cfg),
-        Command::Logs { lines, follow } => commands::logs(&cfg, lines, follow),
-        Command::Update => commands::update(&cfg),
+        Command::Status => {
+            if is_native()? {
+                native::status(&cfg)
+            } else {
+                println!("mode     : vm");
+                commands::status(&cfg)
+            }
+        }
+        Command::Logs { lines, follow } => {
+            if is_native()? {
+                native::logs(&cfg, lines, follow)
+            } else {
+                commands::logs(&cfg, lines, follow)
+            }
+        }
+        Command::Update => {
+            if is_native()? {
+                native::update()
+            } else {
+                commands::update(&cfg)
+            }
+        }
     }
 }
 
@@ -272,6 +366,15 @@ mod tests {
     fn max_concurrent_flag_parses() {
         let cli = super::Cli::try_parse_from(["saturn", "up", "--max-concurrent", "10"]).unwrap();
         assert_eq!(cli.max_concurrent, Some(10));
+    }
+
+    #[test]
+    fn backend_flags_parse_globally_and_exclude_each_other() {
+        let cli = super::Cli::try_parse_from(["saturn", "up", "--native"]).unwrap();
+        assert!(cli.native && !cli.vm);
+        let cli = super::Cli::try_parse_from(["saturn", "--vm", "status"]).unwrap();
+        assert!(cli.vm && !cli.native);
+        assert!(super::Cli::try_parse_from(["saturn", "--vm", "--native", "up"]).is_err());
     }
 
     #[test]

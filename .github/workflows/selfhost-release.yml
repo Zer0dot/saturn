@@ -275,6 +275,7 @@ jobs:
         # Empty SATURN_IMAGE would override the default with "" — export only
         # when a release image was actually built.
         run: |
+          export SATURN_MODE=vm
           if [ -n "${RELEASE_IMAGE}" ]; then export SATURN_IMAGE="${RELEASE_IMAGE}"; fi
           chmod +x saturn-x86_64.AppImage
           SATURN_NO_OPEN=1 timeout 600 ./saturn-x86_64.AppImage up --port 18080
@@ -294,6 +295,7 @@ jobs:
         # Second boot is cheap: the rootfs cache and /data image persist on the
         # runner from the AppImage leg.
         run: |
+          export SATURN_MODE=vm
           if [ -n "${RELEASE_IMAGE}" ]; then export SATURN_IMAGE="${RELEASE_IMAGE}"; fi
           tar -xzf saturn-x86_64.tar.gz
           SATURN_NO_OPEN=1 timeout 300 ./saturn/AppRun up --port 18080

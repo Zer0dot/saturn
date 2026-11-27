@@ -28,7 +28,7 @@ pub fn write(pid_file: &Path, pid: i32) -> Result<()> {
 /// The recorded `(pid, start_time)` pair, when present and well-formed. A
 /// malformed file reads as `None` (treated as "not running") rather than
 /// erroring the whole command.
-fn read_entry(pid_file: &Path) -> Option<(i32, u64)> {
+pub fn read_entry(pid_file: &Path) -> Option<(i32, u64)> {
     let body = fs::read_to_string(pid_file).ok()?;
     let mut it = body.split_whitespace();
     let pid = it.next()?.parse().ok()?;
@@ -57,7 +57,7 @@ pub fn running_pid(pid_file: &Path) -> Option<i32> {
 /// spaces and parens, so parse from the last `)`. Linux-only; `None` elsewhere
 /// (the identity guard then degrades to plain liveness — revisited for macOS).
 #[cfg(target_os = "linux")]
-fn start_time(pid: i32) -> Option<u64> {
+pub(crate) fn start_time(pid: i32) -> Option<u64> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // Fields after the last ')': index 0 = state (field 3) … so starttime
     // (field 22) is index 19.
@@ -70,8 +70,35 @@ fn start_time(pid: i32) -> Option<u64> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn start_time(_pid: i32) -> Option<u64> {
+pub(crate) fn start_time(_pid: i32) -> Option<u64> {
     None
+}
+
+/// Threads left in `pid`'s group; a zombie leader keeps its fds while >1.
+#[cfg(target_os = "linux")]
+fn thread_count(pid: i32) -> usize {
+    fs::read_dir(format!("/proc/{pid}/task")).map_or(0, |d| d.count())
+}
+
+/// Live processes with an open descriptor on `path`.
+#[cfg(target_os = "linux")]
+pub fn fd_holders(path: &Path) -> Vec<i32> {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let pids = entries.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<i32>().ok());
+    pids.filter(|pid| {
+        fs::read_dir(format!("/proc/{pid}/fd")).is_ok_and(|fds| {
+            fds.filter_map(|fd| fs::read_link(fd.ok()?.path()).ok())
+                .any(|target| target == path)
+        })
+    })
+    .collect()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn fd_holders(_path: &Path) -> Vec<i32> {
+    Vec::new()
 }
 
 /// Whether `pid` names a live process. `kill(pid, 0)` sends no signal but still
@@ -94,6 +121,7 @@ pub fn is_alive(pid: i32) -> bool {
                 .map(str::to_owned)
         })
         .is_some_and(|state| matches!(state.as_str(), "Z" | "X"))
+        && thread_count(pid) <= 1
     {
         return false;
     }
@@ -118,6 +146,94 @@ pub fn terminate(pid: i32) -> Result<()> {
         "process {pid} did not stop after SIGKILL"
     );
     Ok(())
+}
+
+/// Stop everything in session `sid` started no earlier than `min_start` (the
+/// recorded leader start-time), leader alive or not: SIGTERM, then SIGKILL.
+pub fn terminate_session(sid: i32, min_start: u64) -> Result<()> {
+    anyhow::ensure!(sid > 1, "refusing to signal session {sid}");
+    signal_session(sid, min_start, libc::SIGTERM);
+    if wait_session_gone(sid, min_start, Duration::from_secs(10)) {
+        return Ok(());
+    }
+    signal_session(sid, min_start, libc::SIGKILL);
+    anyhow::ensure!(
+        wait_session_gone(sid, min_start, Duration::from_secs(3)),
+        "native session {sid} did not stop after SIGKILL"
+    );
+    Ok(())
+}
+
+/// SIGKILL every other process in our own session `sid` except `me`.
+pub fn kill_session_members(sid: i32, me: i32) {
+    for pid in session_members(sid, 0) {
+        if pid != me {
+            signal(pid, libc::SIGKILL);
+        }
+    }
+}
+
+fn signal_session(sid: i32, min_start: u64, sig: i32) {
+    for pid in session_members(sid, min_start) {
+        signal(pid, sig);
+    }
+    // SAFETY: signalling the group setsid created; no memory effects.
+    unsafe { libc::kill(-sid, sig) };
+}
+
+fn wait_session_gone(sid: i32, min_start: u64, timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if session_members(sid, min_start).is_empty() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Live (non-zombie) processes in session `sid` started at or after
+/// `min_start`; agents start their own process groups, so group signals alone
+/// would miss them, and the start-time bound skips a reused session id.
+#[cfg(target_os = "linux")]
+pub fn session_members(sid: i32, min_start: u64) -> Vec<i32> {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<i32>().ok())
+        .filter(|pid| {
+            let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                return false;
+            };
+            let Some((_, fields)) = stat.rsplit_once(')') else {
+                return false;
+            };
+            let fields: Vec<&str> = fields.split_whitespace().collect();
+            let start = fields.get(19).and_then(|s| s.parse::<u64>().ok());
+            !matches!(fields.first(), Some(&"Z") | Some(&"X") | None)
+                && fields.get(3).and_then(|s| s.parse::<i32>().ok()) == Some(sid)
+                && start.is_some_and(|s| s >= min_start)
+        })
+        .collect()
+}
+
+/// `pgrep -s` lists the session; start-times are unavailable here.
+#[cfg(not(target_os = "linux"))]
+pub fn session_members(sid: i32, _min_start: u64) -> Vec<i32> {
+    let Ok(out) = std::process::Command::new("pgrep")
+        .args(["-s", &sid.to_string()])
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.trim().parse::<i32>().ok())
+        .filter(|pid| is_alive(*pid))
+        .collect()
 }
 
 /// Send `sig`, treating "already gone" as success.

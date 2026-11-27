@@ -53,6 +53,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // the failure arm must eprintln — tracing macros are no-ops pre-init.
     let mut config =
         Config::load().map_err(|e| format!("FATAL: invalid runtime configuration: {e}"))?;
+    saturn::config::take_secrets_file(&mut config).map_err(|e| format!("FATAL: {e}"))?;
+    // Same-UID native agents must not read secrets via /proc/<pid>/environ or mem.
+    #[cfg(target_os = "linux")]
+    if config.selfhost.native {
+        // SAFETY: prctl with integer arguments has no memory effects.
+        unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+    }
 
     // RUST_LOG takes precedence over the quiet-flag default filter.
     let filter = if env::var("RUST_LOG").is_ok() {

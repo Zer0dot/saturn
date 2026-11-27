@@ -266,6 +266,29 @@ impl Config {
     }
 }
 
+/// Move secrets out of `selfhost.secrets_file` into the config and delete the
+/// file. Keys match the launcher's `secrets.env`; unknown lines are ignored.
+pub fn take_secrets_file(config: &mut Config) -> Result<(), String> {
+    let Some(path) = config.selfhost.secrets_file.take() else {
+        return Ok(());
+    };
+    let body = std::fs::read_to_string(&path)
+        .map_err(|e| format!("cannot read selfhost.secrets_file {path}: {e}"))?;
+    std::fs::remove_file(&path)
+        .map_err(|e| format!("cannot remove selfhost.secrets_file {path}: {e}"))?;
+    for line in body.lines() {
+        match line.trim().split_once('=') {
+            Some(("SATURN_SESSION__SECRET", v)) => config.session.secret = Some(v.into()),
+            Some(("SATURN_CREDENTIALS__KEY", v)) => config.credentials.key = Some(v.into()),
+            Some(("SATURN_SELFHOST__OPERATOR_TOKEN", v)) => {
+                config.selfhost.operator_token = Some(v.into())
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Per-canvas path defaults under data root `root`; mirrors the hosted and
 /// self-host guest layout (`/data` reproduces it exactly).
 pub fn data_root_defaults(root: &str) -> Result<[(&'static str, String); 8], &'static str> {
@@ -439,5 +462,53 @@ mod tests {
                 .expect_err("unsafe PATH addition must be rejected");
             assert!(error.contains(entry), "error omitted {entry:?}: {error}");
         }
+    }
+
+    #[tokio::test]
+    async fn shipped_native_template_starts_the_native_domain() {
+        let rendered: &'static str = Box::leak(
+            format!(
+                "{}\n[workspace]\nenabled = true\nmount_dirs = []\n\
+                 [selfhost]\nnative = true\noperator_token = \"{}\"\n",
+                include_str!("../../saturn.native.toml"),
+                "a".repeat(64)
+            )
+            .into_boxed_str(),
+        );
+        let config = load_toml(rendered).unwrap();
+        assert_eq!(config.api.host, "127.0.0.1");
+        assert!(config.workspace.enabled);
+        assert!(config.tools.bash.user.is_none() && config.tools.bash.home.is_none());
+        let domain = crate::tools::agent_ns::resolve_exec_domain(&config, false).await;
+        assert!(
+            matches!(domain, Ok(crate::tools::agent_ns::ExecDomain::Native)),
+            "{domain:?}"
+        );
+    }
+
+    #[test]
+    fn secrets_file_is_consumed_into_config_and_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secrets");
+        std::fs::write(
+            &path,
+            "SATURN_SESSION__SECRET=sess\nSATURN_CREDENTIALS__KEY=cred\n\
+             SATURN_SELFHOST__OPERATOR_TOKEN=op\nOTHER=x\n",
+        )
+        .unwrap();
+        let mut config = Config::default();
+        config.selfhost.secrets_file = Some(path.to_str().unwrap().into());
+        take_secrets_file(&mut config).unwrap();
+        assert_eq!(config.session.secret.as_deref(), Some("sess"));
+        assert_eq!(config.credentials.key.as_deref(), Some("cred"));
+        assert_eq!(config.selfhost.operator_token.as_deref(), Some("op"));
+        assert!(config.selfhost.secrets_file.is_none());
+        assert!(!path.exists(), "the secrets file must not outlive startup");
+
+        config.selfhost.secrets_file = Some(path.to_str().unwrap().into());
+        assert!(
+            take_secrets_file(&mut config).is_err(),
+            "missing file fails closed"
+        );
     }
 }

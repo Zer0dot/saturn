@@ -1,0 +1,62 @@
+# Saturn Configuration — native self-host
+#
+# Shipped in the native bundle; saturn-selfhost copies it to
+# <data dir>/native/saturn.toml, appends [workspace], and starts Saturn there
+# with SATURN_SELFHOST__NATIVE=true. Paths and secrets arrive as env. Agents
+# run as the host user, so no [tools.bash] user/home/namespace keys belong here.
+
+[database]
+busy_timeout_secs = 30
+max_connections = 10
+
+[api]
+host = "127.0.0.1"
+port = 3000
+
+[dispatcher]
+poll_interval_ms = 500
+max_concurrent = 50
+default_model = "normal"
+idle_timeout_secs = 0
+
+[tools]
+search_default_limit = 10
+callback_ping_interval_secs = 300
+# Replaced by the launcher with absolute native state and secrets paths.
+protected_paths = ["state", "skills"]
+
+[tools.sandbox]
+enabled = false
+
+[tools.web_search]
+provider = "exa"
+
+[uploads]
+enabled = true
+
+[context]
+max_tokens = 200000
+compact_threshold = 136000
+compact_tail_tokens = 30000
+
+[tiers]
+cheap = "kimi-k2.6"
+normal = "kimi-k2.6"
+powerful = "kimi-k3"
+
+[limits]
+enabled = true
+max_persistent_agents = 50
+
+[skills]
+enabled = true
+max_skill_size_bytes = 1048576
+allowed_file_extensions = ["md", "txt", "json", "yaml", "yml"]
+sync_timeout_secs = 3600
+sync_poll_interval_ms = 500
+
+[skills.scout]
+enabled = true
+default_model = "cheap"
+interval_turns = 10
+detach_min_age_secs = 3600

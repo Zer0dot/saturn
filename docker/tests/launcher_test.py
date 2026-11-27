@@ -41,27 +41,41 @@ stack_spec.loader.exec_module(stack_smoke)
 
 
 class Launchers(unittest.TestCase):
-    def test_scripts_dispatch_only_to_managed_launcher(self):
+    def fake_launcher(self, temp):
+        launcher = Path(temp) / 'launcher'
+        calls = Path(temp) / 'calls'
+        launcher.write_text('#!/bin/sh\nprintf "%s %s %s\\n" "$SATURN_MODE" "${SATURN_NATIVE_BUNDLE:--}" "$*" >> "$CALLS"\n')
+        launcher.chmod(0o700)
+        return launcher, calls
+
+    def test_vm_flag_dispatches_only_to_managed_launcher(self):
         with tempfile.TemporaryDirectory() as temp:
-            launcher = Path(temp) / 'launcher'
-            calls = Path(temp) / 'calls'
-            launcher.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$CALLS"\n')
-            launcher.chmod(0o700)
+            launcher, calls = self.fake_launcher(temp)
             env = {**os.environ, 'SATURN_VM_LAUNCHER': str(launcher), 'CALLS': str(calls),
                    'SATURN_IMAGE': 'registry/candidate@sha256:abcd'}
+            env.pop('SATURN_NATIVE_BUNDLE', None)
             for script in ('dev.sh', 'run.sh'):
-                subprocess.run(['bash', str(ROOT / script), '--mount', '/tmp/project'], env=env, check=True)
-            self.assertEqual(calls.read_text().splitlines(), ['up --mount /tmp/project'] * 2)
+                subprocess.run(['bash', str(ROOT / script), '--vm', '--mount', '/tmp/project'], env=env, check=True)
+            self.assertEqual(calls.read_text().splitlines(), ['vm - up --mount /tmp/project'] * 2)
             calls.unlink()
             subprocess.run(['bash', str(ROOT / 'dev.sh'), '--rebuild'], env=env, check=True)
-            self.assertEqual(calls.read_text().splitlines(), ['down', 'update', 'up'])
+            self.assertEqual(calls.read_text().splitlines(), ['vm - down', 'vm - update', 'vm - up'])
 
-    def test_missing_backend_is_not_a_host_fallback(self):
+    def test_native_default_runs_the_launcher_on_the_given_bundle(self):
+        with tempfile.TemporaryDirectory() as temp:
+            launcher, calls = self.fake_launcher(temp)
+            env = {**os.environ, 'SATURN_LAUNCHER': str(launcher), 'CALLS': str(calls),
+                   'SATURN_NATIVE_BUNDLE': '/opt/bundle', 'SATURN_VM_LAUNCHER': '/missing/backend'}
+            for script in ('dev.sh', 'run.sh'):
+                subprocess.run(['bash', str(ROOT / script), '--mount', '/tmp/project'], env=env, check=True)
+            self.assertEqual(calls.read_text().splitlines(), ['native /opt/bundle up --mount /tmp/project'] * 2)
+
+    def test_missing_vm_backend_is_not_a_host_fallback(self):
         env = {**os.environ, 'SATURN_VM_LAUNCHER': '/missing/backend'}
         for script in ('dev.sh', 'run.sh'):
-            result = subprocess.run(['bash', str(ROOT / script)], env=env, capture_output=True, text=True)
+            result = subprocess.run(['bash', str(ROOT / script), '--vm'], env=env, capture_output=True, text=True)
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn('direct host execution is unsupported', result.stderr)
+            self.assertIn('--vm has no host fallback', result.stderr)
 
 
 class DomainGate(unittest.TestCase):

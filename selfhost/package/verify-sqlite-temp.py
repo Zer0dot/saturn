@@ -665,7 +665,7 @@ def main():
            'HOME': str(root / 'home'), 'TMPDIR': str(root / 'tmp'),
            'XDG_CONFIG_HOME': str(root / 'config'), 'XDG_CACHE_HOME': str(root / 'cache'),
            'XDG_RUNTIME_DIR': str(root / 'run'), 'SATURN_HOME': str(root / 'data'),
-           'SATURN_IMAGE': args.image, 'SATURN_BIND': '127.0.0.1', 'SATURN_NO_OPEN': '1',
+           'SATURN_IMAGE': args.image, 'SATURN_BIND': '127.0.0.1', 'SATURN_MODE': 'vm', 'SATURN_NO_OPEN': '1',
            'SATURN_CODEX_OAUTH': 'false', 'SATURN_CPUS': '2', 'SATURN_MEM_MIB': '4096',
            'SATURN_DATA_SIZE_GIB': str(DATA_SIZE_GIB)}
     # Standalone packaged native executables may need their supplied library search path.

@@ -688,6 +688,10 @@ pub struct SelfhostConfig {
     /// Lets native mode start with tool approval off.
     #[serde(default)]
     pub allow_unapproved_native: bool,
+    /// 0600 `KEY=value` file the launcher hands native Saturn its secrets in;
+    /// read once at startup and deleted, so they never sit in the environ.
+    #[serde(default)]
+    pub secrets_file: Option<String>,
 }
 
 impl SelfhostConfig {
@@ -709,6 +713,7 @@ impl std::fmt::Debug for SelfhostConfig {
             .field("codex_oauth", &self.codex_oauth)
             .field("native", &self.native)
             .field("allow_unapproved_native", &self.allow_unapproved_native)
+            .field("secrets_file", &self.secrets_file)
             .finish()
     }
 }

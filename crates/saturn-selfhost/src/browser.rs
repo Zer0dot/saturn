@@ -21,7 +21,16 @@ const OPEN_INTERVAL: Duration = Duration::from_secs(2);
 /// the namespace the process is uid 0, and browsers refuse to launch as root — so
 /// a post-namespace open would silently fail. The child waits for health then
 /// opens; the parent returns immediately and goes on to boot the VM.
-pub fn open_when_healthy(url: &str, bind: Ipv4Addr, port: u16, no_open_flag: bool) {
+/// `lock` is closed in the child so only the stack keeps the `up` lock.
+pub fn open_when_healthy(
+    url: &str,
+    bind: Ipv4Addr,
+    port: u16,
+    no_open_flag: bool,
+    lock: Option<&std::fs::File>,
+) {
+    use std::os::fd::AsRawFd;
+    let lock_fd = lock.map(|f| f.as_raw_fd());
     if !should_open_browser(no_open_flag, |k| std::env::var(k).ok(), is_wsl()) {
         return;
     }
@@ -29,6 +38,10 @@ pub fn open_when_healthy(url: &str, bind: Ipv4Addr, port: u16, no_open_flag: boo
     // process is single-threaded here; the child only polls + opens, then exits.
     match unsafe { libc::fork() } {
         0 => {
+            if let Some(fd) = lock_fd {
+                // SAFETY: closes the child's copy only; the parent's stays open.
+                unsafe { libc::close(fd) };
+            }
             if crate::health::wait_healthy(bind, port, "/health", OPEN_TIMEOUT, OPEN_INTERVAL) {
                 let _ = open::that_detached(url);
             }

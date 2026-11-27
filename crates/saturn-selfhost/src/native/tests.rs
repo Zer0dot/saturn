@@ -1,0 +1,705 @@
+use super::*;
+
+fn scratch() -> PathBuf {
+    let mut s = [0u8; 8];
+    getrandom::fill(&mut s).unwrap();
+    let dir = std::env::temp_dir().join(format!("selfhost-native-test-{}", hex::encode(s)));
+    fs::create_dir_all(&dir).unwrap();
+    dir.canonicalize().unwrap()
+}
+
+fn script(path: &Path, body: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn fake_bundle(dir: &Path) -> PathBuf {
+    let root = dir.join("bundle");
+    for bin in ["saturn", "saturn-app-server", "caddy"] {
+        script(&root.join("bin").join(bin), "exec sleep 600");
+    }
+    fs::create_dir_all(root.join("web")).unwrap();
+    fs::write(root.join("web/index.html"), "<!doctype html>").unwrap();
+    fs::write(
+        root.join("saturn.native.toml"),
+        "[api]\nhost = \"127.0.0.1\"\n",
+    )
+    .unwrap();
+    root
+}
+
+fn cfg_at(dir: &Path) -> Config {
+    Config::resolve(
+        &dir.join("home"),
+        &dir.join("config"),
+        &dir.join("cache"),
+        Some(&dir.join("run")),
+        |_| None,
+    )
+    .unwrap()
+}
+
+fn secrets() -> Secrets {
+    Secrets {
+        session_secret: "s".repeat(64),
+        credentials_key: "c".repeat(64),
+        operator_token: "a".repeat(64),
+    }
+}
+
+/// Run through `sh` so a parallel fork holding the fresh script open cannot
+/// fail the exec with ETXTBSY.
+fn launch(name: &'static str, script: &Path) -> Launch {
+    Launch {
+        name,
+        program: PathBuf::from("/bin/sh"),
+        args: vec![script.to_str().unwrap().to_string()],
+        env: vec![],
+        secrets: None,
+    }
+}
+
+fn wait_for(path: &Path, want: usize) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let body = fs::read_to_string(path).unwrap_or_default();
+        if body.lines().count() >= want || Instant::now() > deadline {
+            return body;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn mode_prefers_flag_then_env_then_persisted_then_install_shape() {
+    use Mode::*;
+    let pick = |flag, env, persisted, vm_data| {
+        let c = resolve_mode(flag, env, persisted, vm_data).unwrap();
+        (c.mode, c.source)
+    };
+    assert_eq!(pick(None, None, None, false), (Native, Source::Default));
+    assert_eq!(pick(None, None, None, true), (Vm, Source::Default));
+    assert_eq!(
+        pick(None, None, Some(Native), true),
+        (Native, Source::Persisted)
+    );
+    assert_eq!(pick(None, None, Some(Vm), false), (Vm, Source::Persisted));
+    assert_eq!(
+        pick(None, Some("native"), Some(Vm), true),
+        (Native, Source::Env)
+    );
+    assert_eq!(
+        pick(None, Some("vm"), Some(Native), false),
+        (Vm, Source::Env)
+    );
+    assert_eq!(
+        pick(Some(Vm), Some("native"), None, false),
+        (Vm, Source::Flag)
+    );
+    assert_eq!(
+        pick(Some(Native), Some("vm"), None, true),
+        (Native, Source::Flag)
+    );
+    assert_eq!(pick(None, Some(""), None, false), (Native, Source::Default));
+    let err = resolve_mode(None, Some("docker"), None, false).unwrap_err();
+    assert!(err.to_string().contains("SATURN_MODE"), "{err}");
+}
+
+#[test]
+fn env_chosen_modes_are_never_persisted() {
+    let env = resolve_mode(None, Some("native"), None, false).unwrap();
+    assert!(!env.persists());
+    for c in [
+        resolve_mode(Some(Mode::Vm), None, None, false).unwrap(),
+        resolve_mode(None, None, None, false).unwrap(),
+    ] {
+        assert!(c.persists(), "{c:?}");
+    }
+}
+
+#[test]
+fn env_cannot_switch_an_existing_vm_install_to_native() {
+    let env = resolve_mode(None, Some("native"), None, true).unwrap();
+    let err = env.check_up().unwrap_err().to_string();
+    assert!(err.contains("--native") && err.contains("--vm"), "{err}");
+    let forced = resolve_mode(Some(Mode::Native), None, None, true).unwrap();
+    assert!(forced.check_up().is_ok());
+    let chosen_before = resolve_mode(None, None, Some(Mode::Native), true).unwrap();
+    assert!(chosen_before.check_up().is_ok());
+    let fresh = resolve_mode(None, Some("native"), None, false).unwrap();
+    assert!(fresh.check_up().is_ok());
+}
+
+#[test]
+fn persisted_mode_round_trips_and_ignores_garbage() {
+    let dir = scratch();
+    assert_eq!(persisted_mode(&dir), None);
+    persist_mode(&dir, Mode::Vm).unwrap();
+    assert_eq!(persisted_mode(&dir), Some(Mode::Vm));
+    persist_mode(&dir, Mode::Native).unwrap();
+    assert_eq!(persisted_mode(&dir), Some(Mode::Native));
+    fs::write(dir.join(MODE_FILE), "bogus").unwrap();
+    assert_eq!(persisted_mode(&dir), None);
+}
+
+#[test]
+fn an_existing_vm_data_image_marks_the_install_as_vm() {
+    for name in ["data.img", "data-locked.img"] {
+        let dir = scratch();
+        assert!(!has_vm_data(&dir));
+        fs::write(dir.join(name), b"").unwrap();
+        assert!(has_vm_data(&dir), "{name}");
+    }
+}
+
+#[test]
+fn native_config_defaults_overrides_and_rejects_bad_ports() {
+    let ncfg = NativeConfig::resolve(|_| None).unwrap();
+    assert_eq!(
+        (ncfg.api_port, ncfg.viz_port, ncfg.bundle),
+        (3000, 3100, None)
+    );
+    let ncfg = NativeConfig::resolve(|k| match k {
+        "SATURN_NATIVE_API_PORT" => Some("4000".into()),
+        "SATURN_NATIVE_VIZ_PORT" => Some("4100".into()),
+        BUNDLE_ENV => Some("/opt/bundle".into()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!((ncfg.api_port, ncfg.viz_port), (4000, 4100));
+    assert_eq!(ncfg.bundle, Some(PathBuf::from("/opt/bundle")));
+    for bad in ["0", "70000", "x"] {
+        let err = NativeConfig::resolve(|k| (k == "SATURN_NATIVE_API_PORT").then(|| bad.into()))
+            .unwrap_err();
+        assert!(err.to_string().contains("SATURN_NATIVE_API_PORT"), "{err}");
+    }
+    let ncfg = NativeConfig::resolve(|_| None).unwrap();
+    assert!(ncfg.validate(8080).is_ok());
+    assert!(ncfg.validate(3000).is_err());
+    assert!(ncfg.validate(3100).is_err());
+}
+
+#[test]
+fn bundle_validation_names_what_is_missing() {
+    let err = Bundle::open(None).unwrap_err().to_string();
+    assert!(err.contains(BUNDLE_ENV) && err.contains("--vm"), "{err}");
+
+    let dir = scratch();
+    let err = Bundle::open(Some(&dir.join("absent"))).unwrap_err();
+    assert!(err.to_string().contains("does not exist"), "{err}");
+
+    let root = fake_bundle(&dir);
+    assert_eq!(Bundle::open(Some(&root)).unwrap().root, root);
+
+    fs::set_permissions(root.join("bin/caddy"), fs::Permissions::from_mode(0o644)).unwrap();
+    let err = Bundle::open(Some(&root)).unwrap_err().to_string();
+    assert!(err.contains("bin/caddy"), "{err}");
+    fs::remove_file(root.join("bin/caddy")).unwrap();
+    let err = Bundle::open(Some(&root)).unwrap_err().to_string();
+    assert!(err.contains("bin/caddy"), "{err}");
+
+    let root = fake_bundle(&scratch());
+    fs::remove_file(root.join("web/index.html")).unwrap();
+    let err = Bundle::open(Some(&root)).unwrap_err().to_string();
+    assert!(err.contains("web/index.html"), "{err}");
+
+    let root = fake_bundle(&scratch());
+    fs::remove_file(root.join("saturn.native.toml")).unwrap();
+    let err = Bundle::open(Some(&root)).unwrap_err().to_string();
+    assert!(err.contains("saturn.native.toml"), "{err}");
+}
+
+#[test]
+fn layout_lives_under_the_data_dir_with_private_state() {
+    let dir = scratch();
+    let layout = Layout::new(&dir.join("home-data"));
+    assert_eq!(layout.root, dir.join("home-data/native"));
+    layout.create().unwrap();
+    for sub in [
+        "state",
+        "uploads",
+        "skills",
+        "workspace/agents",
+        "workspace/shared",
+        "logs/runtime",
+    ] {
+        assert!(layout.root.join(sub).is_dir(), "{sub}");
+    }
+    for private in [layout.root.clone(), layout.state()] {
+        let mode = fs::metadata(&private).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "{}", private.display());
+    }
+}
+
+#[test]
+fn caddyfile_binds_loopback_and_routes_like_the_tenant() {
+    let web = Path::new("/opt/saturn bundle/web");
+    let file = caddyfile(8080, Ipv4Addr::LOCALHOST, 3000, 3100, web).unwrap();
+    assert!(file.contains(":8080 {\n\tbind 127.0.0.1\n"), "{file}");
+    assert!(file.contains("handle /health {\n\t\treverse_proxy 127.0.0.1:3000"));
+    assert!(file.contains("handle /api/* {\n\t\treverse_proxy 127.0.0.1:3000"));
+    assert!(file.contains("header_up X-Saturn-External-Proto http"));
+    assert!(file.contains("flush_interval -1"));
+    assert!(file.contains("handle /ws {\n\t\treverse_proxy 127.0.0.1:3100"));
+    assert!(file.contains("root * \"/opt/saturn bundle/web\""));
+    assert!(file.contains("try_files {path} /index.html"));
+    assert!(file.contains("admin off"));
+    assert!(!file.contains("3200"), "no multi-canvas supervisor route");
+
+    let lan = Ipv4Addr::new(192, 168, 1, 5);
+    let file = caddyfile(9000, lan, 3000, 3100, web).unwrap();
+    assert!(file.contains("bind 127.0.0.1 192.168.1.5\n"), "{file}");
+    let file = caddyfile(9000, Ipv4Addr::UNSPECIFIED, 3000, 3100, web).unwrap();
+    assert!(file.contains("bind 0.0.0.0\n"), "{file}");
+
+    for bad in ["/a\"b", "/a{path}", "/a\nb", "/a\\b"] {
+        assert!(caddyfile(8080, Ipv4Addr::LOCALHOST, 3000, 3100, Path::new(bad)).is_err());
+    }
+}
+
+#[test]
+fn caddyfile_is_accepted_by_a_real_caddy() {
+    let Some(caddy) = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|d| d.join("caddy"))
+        .find(|p| p.is_file())
+    else {
+        eprintln!("caddy not on PATH; skipping adapt check");
+        return;
+    };
+    let dir = scratch();
+    let path = dir.join("Caddyfile");
+    let web = dir.join("web");
+    fs::create_dir_all(&web).unwrap();
+    let body = caddyfile(18080, Ipv4Addr::LOCALHOST, 13000, 13100, &web).unwrap();
+    fs::write(&path, body).unwrap();
+    let out = Command::new(caddy)
+        .args(["adapt", "--adapter", "caddyfile", "--config"])
+        .arg(&path)
+        .env("XDG_CONFIG_HOME", dir.join("xdg-config"))
+        .env("XDG_DATA_HOME", dir.join("xdg-data"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json = String::from_utf8_lossy(&out.stdout);
+    assert!(json.contains("127.0.0.1:18080"), "{json}");
+}
+
+#[test]
+fn runtime_env_selects_native_without_isolation_keys() {
+    let dir = scratch();
+    let cfg = cfg_at(&dir);
+    let layout = Layout::new(&cfg.data_dir);
+    let ncfg = NativeConfig::resolve(|_| None).unwrap();
+    let env = runtime_env(&cfg, &ncfg, &layout, &secrets_file(&cfg)).unwrap();
+    let get = |k: &str| env.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone());
+    assert_eq!(get("SATURN_SELFHOST__NATIVE").as_deref(), Some("true"));
+    for (key, value) in &env {
+        for secret in ["s".repeat(64), "c".repeat(64), "a".repeat(64)] {
+            assert!(
+                !value.contains(&secret),
+                "{key} leaks a secret into the environ"
+            );
+        }
+    }
+    assert_eq!(
+        get("SATURN_SELFHOST__SECRETS_FILE"),
+        Some(
+            cfg.run_dir
+                .join("native-secrets.env")
+                .to_str()
+                .unwrap()
+                .into()
+        )
+    );
+    assert_eq!(get("SATURN_API__HOST").as_deref(), Some("127.0.0.1"));
+    assert_eq!(get("SATURN_API__PORT").as_deref(), Some("3000"));
+    let root = layout.root.to_str().unwrap();
+    assert_eq!(
+        get("SATURN_DATABASE__PATH"),
+        Some(format!("{root}/state/saturn.db"))
+    );
+    assert_eq!(
+        get("SATURN_TOOLS__BASH__WORKING_DIR"),
+        Some(format!("{root}/workspace"))
+    );
+    assert_eq!(
+        Some("true")
+    );
+    assert_eq!(get("SATURN_SELFHOST__MANAGED_VM"), None);
+    assert!(
+        !env.iter()
+            .any(|(k, _)| k.starts_with("SATURN_TOOLS__BASH__")
+                && k != "SATURN_TOOLS__BASH__WORKING_DIR"),
+        "{env:?}"
+    );
+    assert!(!env.iter().any(|(k, _)| k == "ROLE"));
+}
+
+#[test]
+fn mounts_note_points_agents_at_host_paths() {
+    let mut cfg = cfg_at(&scratch());
+    cfg.mounts = vec![crate::runtime::Mount {
+        host: PathBuf::from("/home/u/project"),
+        guest: PathBuf::from("/data/workspace/project"),
+        writable: true,
+    }];
+    let note = native_mounts_note(&cfg).unwrap();
+    assert!(note.contains("/home/u/project (read-write)"), "{note}");
+    assert!(!note.contains("/data/workspace"), "{note}");
+}
+
+#[test]
+fn plan_runs_each_bundle_binary_from_the_native_root() {
+    let dir = scratch();
+    let cfg = cfg_at(&dir);
+    let bundle = Bundle::open(Some(&fake_bundle(&dir))).unwrap();
+    let layout = Layout::new(&cfg.data_dir);
+    let ncfg = NativeConfig::resolve(|_| None).unwrap();
+    let plan = plan(&cfg, &ncfg, &bundle, &layout, &secrets()).unwrap();
+    assert_eq!(plan.cwd, layout.root);
+    let names: Vec<_> = plan.children.iter().map(|c| c.name).collect();
+    assert_eq!(names, ["saturn-app-server", "caddy", "saturn"]);
+    assert_eq!(plan.children[0].program, bundle.app_server());
+    assert!(plan.children[0]
+        .env
+        .contains(&("VIZ_SERVER_BIND".into(), "127.0.0.1:3100".into())));
+    assert_eq!(plan.children[1].args[0], "run");
+    assert_eq!(
+        plan.children[1].args[2],
+        layout.caddyfile().to_str().unwrap()
+    );
+    assert_eq!(plan.children[2].program, bundle.saturn());
+}
+
+#[test]
+fn supervise_restarts_only_saturn_on_import_exit_then_stops_the_rest() {
+    let dir = scratch();
+    let runs = dir.join("runs");
+    let viz_pid = dir.join("viz.pid");
+    let saturn = dir.join("saturn.sh");
+    script(
+        &saturn,
+        &format!(
+            "echo run >> {runs}\n[ $(wc -l < {runs}) -ge 2 ] && exit 3\nexit 75",
+            runs = runs.display()
+        ),
+    );
+    let viz = dir.join("viz.sh");
+    script(
+        &viz,
+        &format!("echo $$ >> {}\nexec sleep 600", viz_pid.display()),
+    );
+    let plan = Plan {
+        cwd: dir.clone(),
+        log: dir.join("native.log"),
+        children: vec![launch("saturn-app-server", &viz), launch("saturn", &saturn)],
+    };
+    fs::write(&plan.log, "").unwrap();
+    assert_eq!(supervise(&plan).unwrap(), 3);
+    assert_eq!(fs::read_to_string(&runs).unwrap().lines().count(), 2);
+    let viz_runs = wait_for(&viz_pid, 1);
+    assert_eq!(viz_runs.lines().count(), 1, "app server is never restarted");
+    let pid: i32 = viz_runs.trim().parse().unwrap();
+    assert!(!crate::proc::is_alive(pid), "app server must be stopped");
+}
+
+#[test]
+fn supervise_stops_the_stack_when_another_child_exits_75() {
+    let dir = scratch();
+    let saturn_pid = dir.join("saturn.pid");
+    let saturn = dir.join("saturn.sh");
+    script(
+        &saturn,
+        &format!("echo $$ > {}\nexec sleep 600", saturn_pid.display()),
+    );
+    let caddy = dir.join("caddy.sh");
+    script(
+        &caddy,
+        &format!(
+            "while [ ! -s {} ]; do sleep 0.05; done\nexit 75",
+            saturn_pid.display()
+        ),
+    );
+    let plan = Plan {
+        cwd: dir.clone(),
+        log: dir.join("native.log"),
+        children: vec![launch("caddy", &caddy), launch("saturn", &saturn)],
+    };
+    fs::write(&plan.log, "").unwrap();
+    assert_eq!(supervise(&plan).unwrap(), 75);
+    let pid: i32 = wait_for(&saturn_pid, 1).trim().parse().unwrap();
+    assert!(!crate::proc::is_alive(pid));
+}
+
+#[test]
+fn children_get_only_launcher_chosen_saturn_env_and_run_in_the_root() {
+    let dir = scratch();
+    let out = dir.join("env.out");
+    let program = dir.join("env.sh");
+    script(
+        &program,
+        &format!("env > {o}\npwd >> {o}", o = out.display()),
+    );
+    let plan = Plan {
+        cwd: dir.clone(),
+        log: dir.join("native.log"),
+        children: vec![],
+    };
+    fs::write(&plan.log, "").unwrap();
+    let mut child = launch("saturn", &program);
+    child.env = vec![("SATURN_SELFHOST__NATIVE".into(), "true".into())];
+    let inherited: Vec<(std::ffi::OsString, std::ffi::OsString)> = vec![
+        ("PATH".into(), std::env::var_os("PATH").unwrap_or_default()),
+        ("SATURN_PORT".into(), "1".into()),
+        ("SATURN_TOOLS__BASH__USER".into(), "agent".into()),
+        ("VIZ_DB_PATH".into(), "/elsewhere".into()),
+        ("KEEP_ME".into(), "yes".into()),
+    ];
+    let status = command(&plan, &child, &inherited)
+        .unwrap()
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let body = fs::read_to_string(&out).unwrap();
+    assert!(body.contains("KEEP_ME=yes"), "{body}");
+    assert_eq!(body.lines().last(), dir.to_str(), "{body}");
+    let saturn_keys: Vec<_> = body
+        .lines()
+        .filter(|l| l.starts_with("SATURN_") || l.starts_with("VIZ_"))
+        .collect();
+    assert_eq!(saturn_keys, ["SATURN_SELFHOST__NATIVE=true"], "{body}");
+}
+
+#[test]
+fn runtime_config_splices_protected_paths_and_owns_workspace() {
+    let mounts = vec![crate::runtime::Mount {
+        host: PathBuf::from("/home/u/my \"proj\"\\x"),
+        guest: PathBuf::from("/data/workspace/x"),
+        writable: true,
+    }];
+    let template = "[api]\nhost = \"127.0.0.1\"\n[tools]\nprotected_paths = [\"state\"]\n";
+    let protected = [
+        PathBuf::from("/h/.saturn/native/state"),
+        PathBuf::from("/h/.config/saturn-selfhost"),
+    ];
+    let config = runtime_config(template, &mounts, &protected).unwrap();
+    assert!(
+        config.contains(
+            "[tools]\nprotected_paths = [\"/h/.saturn/native/state\", \"/h/.config/saturn-selfhost\"]\n"
+        ),
+        "{config}"
+    );
+    assert!(!config.contains("[\"state\"]"), "{config}");
+    assert!(
+        config.contains("\n[workspace]\nenabled = true\n"),
+        "{config}"
+    );
+    assert!(
+        config.contains(r#"mount_dirs = ["/home/u/my \"proj\"\\x"]"#),
+        "{config}"
+    );
+    let none = runtime_config(template, &[], &[]).unwrap();
+    assert!(none.contains("mount_dirs = []"), "{none}");
+    let err = runtime_config("[workspace]\nroot = \"/x\"\n", &[], &[]).unwrap_err();
+    assert!(err.to_string().contains("[workspace]"), "{err}");
+    let err = runtime_config("[api]\n", &[], &[]).unwrap_err();
+    assert!(err.to_string().contains("protected_paths"), "{err}");
+}
+
+#[test]
+fn protected_paths_cover_secrets_state_and_generated_config() {
+    let dir = scratch();
+    let cfg = cfg_at(&dir);
+    let layout = Layout::new(&cfg.data_dir);
+    let paths = protected_paths(&cfg, &layout);
+    for want in [
+        layout.state(),
+        layout.config(),
+        cfg.run_dir.clone(),
+        cfg.secrets_file.parent().unwrap().to_path_buf(),
+    ] {
+        assert!(paths.contains(&want), "{want:?} not in {paths:?}");
+    }
+}
+
+#[test]
+fn spawn_hands_saturn_its_secrets_in_a_private_file() {
+    let dir = scratch();
+    let out = dir.join("seen");
+    let program = dir.join("read.sh");
+    script(&program, &format!("cat \"$1\" > {}", out.display()));
+    let file = dir.join("run/native-secrets.env");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let mut child = launch("saturn", &program);
+    child.args.push(file.to_str().unwrap().into());
+    child.secrets = Some((file.clone(), secrets_body(&secrets())));
+    let plan = Plan {
+        cwd: dir.clone(),
+        log: dir.join("native.log"),
+        children: vec![],
+    };
+    fs::write(&plan.log, "").unwrap();
+    assert!(spawn(&plan, &child).unwrap().wait().unwrap().success());
+    let seen = fs::read_to_string(&out).unwrap();
+    assert!(seen.contains(&format!(
+        "SATURN_SELFHOST__OPERATOR_TOKEN={}",
+        "a".repeat(64)
+    )));
+    let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+}
+
+#[test]
+fn supervise_stops_everything_when_saturn_crashes() {
+    let dir = scratch();
+    let viz_pid = dir.join("viz.pid");
+    let viz = dir.join("viz.sh");
+    script(
+        &viz,
+        &format!("echo $$ > {}\nexec sleep 600", viz_pid.display()),
+    );
+    let saturn = dir.join("saturn.sh");
+    script(
+        &saturn,
+        &format!(
+            "while [ ! -s {} ]; do sleep 0.05; done\nexit 1",
+            viz_pid.display()
+        ),
+    );
+    let plan = Plan {
+        cwd: dir.clone(),
+        log: dir.join("native.log"),
+        children: vec![launch("saturn-app-server", &viz), launch("saturn", &saturn)],
+    };
+    fs::write(&plan.log, "").unwrap();
+    assert_eq!(supervise(&plan).unwrap(), 1);
+    let pid: i32 = wait_for(&viz_pid, 1).trim().parse().unwrap();
+    assert!(
+        !crate::proc::is_alive(pid),
+        "a non-75 crash must stop the stack"
+    );
+}
+
+/// A child that inherits the lock descriptor, like a forked stack process.
+fn inheriting_child(lock: &fs::File, secs: &str) -> Child {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    let fd = lock.as_raw_fd();
+    let mut cmd = Command::new("sleep");
+    cmd.arg(secs);
+    // SAFETY: only fcntl between fork and exec.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    cmd.spawn().unwrap()
+}
+
+fn exited_pid() -> u32 {
+    let mut gone = Command::new("true").spawn().unwrap();
+    gone.wait().unwrap();
+    gone.id()
+}
+
+#[test]
+fn up_after_down_waits_out_an_exiting_inheritor() {
+    let dir = scratch();
+    let first = up_lock(&dir, || false, Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    let mut stack = inheriting_child(&first, "1");
+    drop(first);
+    fs::write(dir.join("launcher.lock"), format!("{} 0\n", exited_pid())).unwrap();
+    let started = Instant::now();
+    let second = up_lock(&dir, || false, Duration::from_secs(10)).unwrap();
+    assert!(second.is_some(), "an exiting stack is not a starting `up`");
+    assert!(
+        stack.try_wait().unwrap().is_some(),
+        "lock taken before release"
+    );
+    assert!(started.elapsed() >= Duration::from_millis(500));
+    drop(second);
+    assert!(up_lock(&dir, || false, Duration::from_secs(5))
+        .unwrap()
+        .is_some());
+}
+
+#[test]
+fn up_lock_refuses_while_a_live_up_owns_it() {
+    let dir = scratch();
+    let lock = try_lock(&dir).unwrap().unwrap();
+    let mut owner = inheriting_child(&lock, "30");
+    drop(lock);
+    let start = crate::proc::start_time(owner.id() as i32).unwrap_or(0);
+    fs::write(
+        dir.join("launcher.lock"),
+        format!("{} {start}\n", owner.id()),
+    )
+    .unwrap();
+    let started = Instant::now();
+    let err = up_lock(&dir, || false, Duration::from_secs(10)).unwrap_err();
+    assert!(err.to_string().contains("already starting"), "{err}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(!await_lock_release(&dir, Duration::from_secs(10)).unwrap());
+    owner.kill().unwrap();
+    owner.wait().unwrap();
+}
+
+#[test]
+fn up_lock_yields_to_a_running_stack() {
+    let dir = scratch();
+    let lock = try_lock(&dir).unwrap().unwrap();
+    let mut stack = inheriting_child(&lock, "30");
+    drop(lock);
+    assert!(up_lock(&dir, || true, Duration::from_secs(5))
+        .unwrap()
+        .is_none());
+    stack.kill().unwrap();
+    stack.wait().unwrap();
+}
+
+#[test]
+fn down_waits_for_inheritors_and_names_stragglers() {
+    let dir = scratch();
+    let lock = try_lock(&dir).unwrap().unwrap();
+    let mut stack = inheriting_child(&lock, "30");
+    drop(lock);
+    assert!(!await_lock_release(&dir, Duration::from_millis(300)).unwrap());
+    #[cfg(target_os = "linux")]
+    assert!(describe_holders(&dir).contains(&stack.id().to_string()));
+    stack.kill().unwrap();
+    stack.wait().unwrap();
+    assert!(await_lock_release(&dir, Duration::from_secs(5)).unwrap());
+}
+
+#[test]
+fn up_lock_is_exclusive_until_dropped() {
+    let dir = scratch();
+    let held = try_lock(&dir).unwrap();
+    assert!(held.is_some());
+    assert!(
+        try_lock(&dir).unwrap().is_none(),
+        "second holder must be refused"
+    );
+    drop(held);
+    assert!(try_lock(&dir).unwrap().is_some());
+}
+
+#[test]
+fn only_vm_state_enters_the_user_namespace() {
+    let pick = |flag, vm_data| resolve_mode(flag, None, None, vm_data).unwrap();
+    assert!(!needs_userns(Some(&pick(Some(Mode::Native), false))));
+    assert!(!needs_userns(Some(&pick(None, false))));
+    assert!(needs_userns(Some(&pick(Some(Mode::Native), true))));
+    assert!(needs_userns(Some(&pick(Some(Mode::Vm), false))));
+    assert!(needs_userns(None));
+}
