@@ -29,6 +29,10 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+      - name: Free disposable runner build space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /tmp
       - name: Record exact candidate and require supported KVM resources
         env:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}

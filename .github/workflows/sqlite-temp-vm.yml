@@ -24,6 +24,10 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+      - name: Free disposable runner build space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /tmp
       - name: Record exact candidate and measured runner resources
         env:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -64,9 +68,9 @@ jobs:
         run: |
           # Token is written only to a NEW isolated host HOME for this pull;
           # it is never passed into the guest, report or artifact.
-          # ubuntu24 KVM runner measured14GiB free/6.8GiB available RAM.
+          # Unused runner toolchains are removed first; guards stay unchanged.
           # Explicit CI12GiB host budget:8GiB data ceiling +~1GiB host
-          # fixture/export +3GiB source/pull headroom. No tools deleted.
+          # fixture/export +3GiB source/pull headroom.
           # Default16GiB and guest8GiB/2GiB bootstrap guard stay unchanged;
           # report records actual pre/pull/post disk and allocated bytes.
           timeout --kill-after=120s 1200 python3 selfhost/package/verify-sqlite-temp.py --upload-path guest \
