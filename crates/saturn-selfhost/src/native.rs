@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 
+use crate::bundles;
 use crate::config::Config;
 use crate::health;
 use crate::secrets::Secrets;
@@ -199,19 +200,13 @@ pub struct Bundle {
 }
 
 impl Bundle {
-    pub fn open(dir: Option<&Path>) -> Result<Bundle> {
-        let Some(dir) = dir else {
-            bail!(
-                "native mode needs a Saturn bundle: set {BUNDLE_ENV}=<dir> (./dev.sh builds \
-                 one), or run the microVM backend with --vm"
-            );
-        };
+    pub fn open(dir: &Path) -> Result<Bundle> {
         let root = dir
             .canonicalize()
-            .with_context(|| format!("{BUNDLE_ENV}={} does not exist", dir.display()))?;
+            .with_context(|| format!("native bundle {} does not exist", dir.display()))?;
         anyhow::ensure!(
             root.is_dir(),
-            "{BUNDLE_ENV}={} is not a directory",
+            "native bundle {} is not a directory",
             root.display()
         );
         let bundle = Bundle { root };
@@ -278,6 +273,9 @@ impl Layout {
     }
     pub fn workspace(&self) -> PathBuf {
         self.root.join("workspace")
+    }
+    pub fn bundles(&self) -> PathBuf {
+        self.root.join("bundle")
     }
     pub fn logs(&self) -> PathBuf {
         self.root.join("logs")
@@ -743,7 +741,6 @@ pub fn precheck(cfg: &Config) -> Result<Precheck> {
             m.host.display()
         );
     }
-    let bundle = Bundle::open(ncfg.bundle.as_deref())?;
     let mut probes: Vec<(Ipv4Addr, u16, &str)> = crate::commands::precheck_probe_addrs(cfg)
         .into_iter()
         .map(|b| (b, cfg.port, "--port"))
@@ -765,7 +762,38 @@ pub fn precheck(cfg: &Config) -> Result<Precheck> {
             }
         }
     }
+    let bundle = resolve_bundle(cfg, &ncfg)?;
     Ok(Precheck::Proceed(Box::new((ncfg, bundle))))
+}
+
+fn bundle_source(ncfg: &NativeConfig) -> bundles::Source {
+    bundles::source(
+        ncfg.bundle.as_deref(),
+        crate::selfupdate::is_release_install(),
+        env!("SATURN_VERSION"),
+    )
+}
+
+/// `SATURN_NATIVE_BUNDLE`, else this release's installed bundle, fetched
+/// on first use.
+fn resolve_bundle(cfg: &Config, ncfg: &NativeConfig) -> Result<Bundle> {
+    match bundle_source(ncfg) {
+        bundles::Source::Env(dir) => {
+            Bundle::open(&dir).with_context(|| format!("{BUNDLE_ENV}={}", dir.display()))
+        }
+        bundles::Source::Release(version) => {
+            let fetch = bundles::release_fetch(&version);
+            bundles::ensure(
+                &Layout::new(&cfg.data_dir).bundles(),
+                &version,
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                &fetch,
+                true,
+            )
+        }
+        bundles::Source::Dev => Err(bundles::dev_error()),
+    }
 }
 
 /// Protected from agent file tools: launcher secrets, run dir and state.
@@ -775,6 +803,7 @@ fn protected_paths(cfg: &Config, layout: &Layout) -> Vec<PathBuf> {
         layout.skills(),
         layout.config(),
         layout.caddyfile(),
+        layout.bundles(),
         cfg.run_dir.clone(),
     ];
     paths.extend(cfg.secrets_file.parent().map(Path::to_path_buf));
@@ -1046,10 +1075,21 @@ pub fn status(cfg: &Config) -> Result<()> {
     println!("health   : {}", crate::commands::health_label(healthy));
     println!("data dir : {}", layout.root.display());
     println!("log      : {}", layout.log_file().display());
-    println!(
-        "bundle   : {}",
-        std::env::var(BUNDLE_ENV).unwrap_or_else(|_| format!("unset ({BUNDLE_ENV})"))
-    );
+    let bundle = match NativeConfig::from_env().map(|n| bundle_source(&n)) {
+        Ok(bundles::Source::Env(dir)) => format!("{} ({BUNDLE_ENV})", dir.display()),
+        Ok(bundles::Source::Release(v)) => {
+            let dir = layout.bundles().join(&v);
+            let state = if Bundle::open(&dir).is_ok() {
+                "installed"
+            } else {
+                "fetched on next up"
+            };
+            format!("{} ({state})", dir.display())
+        }
+        Ok(bundles::Source::Dev) => format!("unset ({BUNDLE_ENV})"),
+        Err(e) => format!("invalid config: {e:#}"),
+    };
+    println!("bundle   : {bundle}");
     println!(
         "secrets  : {} ({})",
         cfg.secrets_file.display(),
@@ -1067,17 +1107,94 @@ pub fn logs(cfg: &Config, lines: usize, follow: bool) -> Result<()> {
     crate::commands::tail_log(&Layout::new(&cfg.data_dir).log_file(), lines, follow)
 }
 
-/// Native has no image to pull; bundles come from `SATURN_NATIVE_BUNDLE`.
-pub fn update() -> Result<()> {
-    println!("native mode runs the bundle at {BUNDLE_ENV}; no image to pull");
-    let result = crate::selfupdate::self_update(env!("SATURN_VERSION"));
+/// Self-update the launcher, then install the bundle the resulting launcher
+/// version runs; the bundle error is what the command returns.
+pub fn update(cfg: &Config) -> Result<()> {
+    // Held across the install so a starting `up` cannot race the bundle dir.
+    let lock = up_lock(
+        &cfg.run_dir,
+        || has_live_stack(cfg),
+        Duration::from_secs(15),
+    )?;
+    let live = has_live_stack(cfg);
+    let exclusive = update_exclusive(lock.is_some(), live)?;
+    let current = env!("SATURN_VERSION");
+    let result = crate::selfupdate::self_update(current);
     let line = crate::commands::selfupdate_summary(&result);
     if result.is_err() {
         eprintln!("{line}");
     } else {
         println!("{line}");
     }
+    let ncfg = NativeConfig::from_env()?;
+    let target = update_target(&result, current);
+    let source = update_source(
+        target.as_deref(),
+        ncfg.bundle.as_deref(),
+        crate::selfupdate::is_release_install(),
+        current,
+    );
+    let version = match source {
+        bundles::Source::Env(dir) => {
+            println!(
+                "native mode runs {BUNDLE_ENV}={}; no bundle to fetch",
+                dir.display()
+            );
+            return Ok(());
+        }
+        bundles::Source::Dev => {
+            println!("development launcher: native bundles come from {BUNDLE_ENV}");
+            return Ok(());
+        }
+        bundles::Source::Release(version) => version,
+    };
+    let fetch = bundles::release_fetch(&version);
+    let bundle = bundles::ensure(
+        &Layout::new(&cfg.data_dir).bundles(),
+        &version,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        &fetch,
+        exclusive,
+    )?;
+    println!("native bundle {version} ready → {}", bundle.root.display());
+    if live && target.is_some() {
+        println!("restart to run it: saturn down && saturn up");
+    }
+    drop(lock);
     Ok(())
+}
+
+/// Whether `update` owns the bundle dir: the `up` lock is ours and no stack,
+/// supervised or orphaned, runs from it. A held lock with nothing live is
+/// an `up` mid-start.
+fn update_exclusive(locked: bool, live_stack: bool) -> Result<bool> {
+    if !locked && !live_stack {
+        bail!("another `saturn up` is starting Saturn — retry `saturn update` once it is up");
+    }
+    Ok(locked && !live_stack)
+}
+
+/// The bundle `update` installs: the self-updated launcher's version (always
+/// a release), else this launcher's own.
+fn update_source(
+    updated_to: Option<&str>,
+    env_bundle: Option<&Path>,
+    is_release: bool,
+    current: &str,
+) -> bundles::Source {
+    match updated_to {
+        Some(to) => bundles::source(env_bundle, true, to),
+        None => bundles::source(env_bundle, is_release, current),
+    }
+}
+
+/// The launcher version a successful self-update installed, if any.
+fn update_target(result: &Result<crate::selfupdate::Outcome>, current: &str) -> Option<String> {
+    match result {
+        Ok(crate::selfupdate::Outcome::Updated { to, .. }) if to != current => Some(to.clone()),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

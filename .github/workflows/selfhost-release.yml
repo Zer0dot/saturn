@@ -1,5 +1,7 @@
 # Builds and publishes the self-host release: an AppImage + tarball bundling
-# saturn-selfhost + libkrun (BLK=1) + libkrunfw + mkfs.ext4.
+# saturn-selfhost + libkrun (BLK=1) + libkrunfw + mkfs.ext4, plus per-platform
+# native bundles (runtime, app server, web client, pinned Caddy) that native
+# `saturn up` downloads for its own version.
 #
 # One dispatch = the whole release: image (fresh saturn-tenant build, release
 # tag only) → test → build (in the pinned glibc-floor container) → smoke (boots
@@ -236,6 +238,154 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  # Native-mode bundles (saturn-native-<version>-<os>-<arch>.tar.gz): what a
+  # release launcher downloads to run without the microVM. The wasm client is
+  # arch-independent, so one build feeds every platform leg.
+  native-web:
+    needs: [gate, test]
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.present == 'true' && (needs.test.result == 'success' || needs.test.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: native-web
+      - name: Install pinned Dioxus CLI
+        run: |
+          source selfhost/package/versions.env
+          mkdir -p "$RUNNER_TEMP/dx"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/dx/dx.tar.gz" \
+            "https://github.com/DioxusLabs/dioxus/releases/download/v${DX_VERSION}/dx-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${DX_LINUX_X86_64_SHA256}  $RUNNER_TEMP/dx/dx.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/dx/dx.tar.gz" -C "$RUNNER_TEMP/dx"
+          dx_bin="$(find "$RUNNER_TEMP/dx" -type f -name dx -print -quit)"
+          test -n "$dx_bin"
+          dirname "$dx_bin" >> "$GITHUB_PATH"
+      - name: Build the web client (selfhost image features)
+        working-directory: crates/saturn-app-client
+        run: |
+          rm -rf ../../target/dx/saturn-app-client/release/web/public
+          dx build --release --platform web --no-default-features --features web,ui-production
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-web
+          path: target/dx/saturn-app-client/release/web/public
+          if-no-files-found: error
+
+  native-linux:
+    needs: native-web
+    if: ${{ !cancelled() && needs.native-web.result == 'success' }}
+    # x86_64 only: no aarch64 Linux launcher exists to run another arch.
+    runs-on: ubuntu-24.04
+    # Same glibc floor as the launcher (see versions.env).
+    container: ubuntu:22.04
+    env:
+      # PR runs have no version input; the asset name is cosmetic there.
+      VERSION: ${{ inputs.version || '0.0.0' }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install build dependencies
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -q
+          apt-get install -qy --no-install-recommends \
+            build-essential cmake curl ca-certificates git pkg-config libclang-dev
+      - uses: actions/checkout@v4
+      - name: Install pinned Rust
+        run: |
+          source selfhost/package/versions.env
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal \
+            --default-toolchain "${RUST_TOOLCHAIN}"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: native-linux-x86_64
+          workspaces: |
+            . -> target
+            saturn -> saturn/target
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-web
+          path: native-web
+      - run: WEB_DIR="$PWD/native-web" selfhost/package/build-native-bundle.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-linux-x86_64
+          path: dist-native/*
+          if-no-files-found: error
+
+  native-mac:
+    needs: native-web
+    if: ${{ !cancelled() && needs.native-web.result == 'success' }}
+    runs-on: macos-15
+    env:
+      VERSION: ${{ inputs.version || '0.0.0' }}
+      # Matches the launcher's macOS floor (build-mac).
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Rust
+        run: |
+          source selfhost/package/versions.env
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal \
+            --default-toolchain "${RUST_TOOLCHAIN}"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: native-macos-aarch64
+          workspaces: |
+            . -> target
+            saturn -> saturn/target
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-web
+          path: native-web
+      - run: WEB_DIR="$PWD/native-web" selfhost/package/build-native-bundle.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-macos-aarch64
+          path: dist-native/*
+          if-no-files-found: error
+
+  # Boots the x86_64 bundle under the released tarball launcher. The
+  # download-on-first-up path needs a published release, so it is not covered.
+  native-smoke:
+    needs: [build, native-linux]
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.native-linux.result == 'success' }}
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ inputs.version || '0.0.0' }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: selfhost-dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-linux-x86_64
+          path: dist-native
+      - name: Boot native bundle
+        run: |
+          name="saturn-native-${VERSION}-linux-x86_64"
+          (cd dist-native && sha256sum -c "${name}.tar.gz.sha256")
+          tar -xzf saturn-x86_64.tar.gz
+          mkdir bundle
+          tar -xzf "dist-native/${name}.tar.gz" -C bundle --strip-components=1
+          export SATURN_MODE=native SATURN_NATIVE_BUNDLE="${PWD}/bundle"
+          SATURN_NO_OPEN=1 timeout 300 ./saturn/AppRun up --port 18081
+          curl -fsS http://localhost:18081/health
+          page=$(curl -fsS http://localhost:18081/)
+          grep -qi "<html" <<<"${page}"
+          ./saturn/AppRun status | grep -Fx "mode     : native"
+          ./saturn/AppRun down
+      - name: Native log
+        if: always()
+        run: cat "$HOME/.saturn/native/logs/native.log" || true
+
   # smoke is Linux-only: GitHub's macOS-arm runners cannot access HVF, so the
   # mac tarball ships unsmoked (no runner exists to boot it).
   smoke:
@@ -354,7 +504,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [smoke, changelog, build-mac]
+    needs: [smoke, changelog, build-mac, native-linux, native-mac, native-smoke]
     # Dispatch-only: on pull_request events `inputs` is empty and `!inputs.dry_run`
     # would evaluate true — the event check keeps PR runs from ever publishing.
     if: ${{ github.event_name == 'workflow_dispatch' && !inputs.dry_run }}
@@ -379,11 +529,22 @@ jobs:
           path: dist-mac
       - uses: actions/download-artifact@v4
         with:
+          pattern: native-*-*
+          path: dist-native
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
           name: changelog
       - name: Merge SHA256SUMS
-        # One checksum file covering every platform asset — the mac fragment's
-        # line appended to the Linux sums, both relative to their basenames.
-        run: cat dist/SHA256SUMS dist-mac/SHA256SUMS > SHA256SUMS
+        # One checksum file covering every platform asset (the launcher's
+        # self-update and native bundle installs both trust it), every line
+        # relative to its asset's basename.
+        run: |
+          for platform in linux-x86_64 macos-aarch64; do
+            test -f "dist-native/saturn-native-${VERSION}-${platform}.tar.gz.sha256"
+          done
+          cat dist/SHA256SUMS dist-mac/SHA256SUMS dist-native/*.tar.gz.sha256 > SHA256SUMS
+          cat SHA256SUMS
       - name: Release must not already exist
         # A draft leaves no tag behind, so `gh release create` alone would
         # happily stack duplicate drafts — check first (view finds drafts too).
@@ -395,14 +556,14 @@ jobs:
       - name: Render release notes
         run: |
           source selfhost/package/versions.env
-          export LIBKRUN_REF LIBKRUNFW_VERSION GVPROXY_VERSION VERSION
+          export LIBKRUN_REF LIBKRUNFW_VERSION GVPROXY_VERSION CADDY_VERSION VERSION
           export MONOREPO_SHA="${GITHUB_SHA}"
           export IMAGE_REF="ghcr.io/zer0dot/saturn-tenant:selfhost-v${VERSION}"
           export E2FSPROGS_VERSION="$(tar -xzOf dist/saturn-x86_64.tar.gz \
             saturn/usr/share/licenses/MANIFEST.txt | grep -oP 'e2fsprogs \K[^ ]+')"
           # Restrict expansion to our vars — a bare envsubst would also eat the
           # literal $USER in the `usermod -aG kvm $USER` install instruction.
-          envsubst '$VERSION $IMAGE_REF $MONOREPO_SHA $LIBKRUN_REF $LIBKRUNFW_VERSION $GVPROXY_VERSION $E2FSPROGS_VERSION' \
+          envsubst '$VERSION $IMAGE_REF $MONOREPO_SHA $LIBKRUN_REF $LIBKRUNFW_VERSION $GVPROXY_VERSION $CADDY_VERSION $E2FSPROGS_VERSION' \
             < selfhost/package/release-notes.md.tmpl > notes-rendered.md
           # Splice the generated changelog in at the template marker.
           awk -v f=changelog.md \
@@ -435,7 +596,7 @@ jobs:
             --target "${{ steps.stamp.outputs.sha }}" \
             --notes-file notes.md \
             dist/saturn-x86_64.AppImage dist/saturn-x86_64.tar.gz \
-            dist-mac/saturn-aarch64-apple.tar.gz SHA256SUMS
+            dist-mac/saturn-aarch64-apple.tar.gz dist-native/*.tar.gz SHA256SUMS
       - name: Tag monorepo
         # The anchor the next release's changelog counts from. GITHUB_TOKEN
         # pushes don't trigger other workflows.

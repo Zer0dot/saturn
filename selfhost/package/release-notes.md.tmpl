@@ -1,7 +1,8 @@
 # Saturn self-host v${VERSION}
 
-Run the whole Saturn stack locally in a hardware-isolated microVM — one command,
-no Docker, no root.
+Run the whole Saturn stack locally with one command — no Docker, no root.
+`saturn up` runs natively as your user; `saturn --vm up` boots a
+hardware-isolated microVM.
 
 ## What's new
 
@@ -20,9 +21,11 @@ saturn up
 |---|---|
 | `saturn-x86_64.AppImage` | The `saturn` command, self-contained (default install) |
 | `saturn-x86_64.tar.gz` | Same bundle as a plain tarball (FUSE-less hosts, packagers) |
-| `SHA256SUMS` | Checksums for both |
+| `saturn-aarch64-apple.tar.gz` | The `saturn` command for Apple Silicon (Homebrew installs it) |
+| `saturn-native-${VERSION}-<os>-<arch>.tar.gz` | Native-mode runtime bundle (linux-x86_64, macos-aarch64); `saturn up` downloads the one it needs |
+| `SHA256SUMS` | Checksums for every asset |
 
-## Requirements
+## Requirements (`saturn --vm up`)
 
 - x86_64 Linux with `/dev/kvm` (hardware virtualization; `sudo usermod -aG kvm $USER` if access is denied)
 - Unprivileged user namespaces enabled — on Ubuntu 24.04+ also
@@ -38,7 +41,9 @@ This release bundles:
 - **libkrun** `${LIBKRUN_REF}` — Apache-2.0. Source: https://github.com/containers/libkrun/tree/${LIBKRUN_REF}
 - **libkrunfw** `${LIBKRUNFW_VERSION}` — GPL-2.0-only (packages the Linux kernel as a library). Complete corresponding source: https://github.com/libkrun/libkrunfw/tree/v${LIBKRUNFW_VERSION} (kernel tarball + config referenced by its Makefile).
 - **mkfs.ext4** from e2fsprogs `${E2FSPROGS_VERSION}` — GPL-2.0. Source: the Ubuntu 22.04 `e2fsprogs` source package.
+- **Caddy** `${CADDY_VERSION}` (native bundles) — Apache-2.0. Source: https://github.com/caddyserver/caddy/tree/v${CADDY_VERSION}
 
-License texts ship inside the bundle under `usr/share/licenses/`. A copy of any
+License texts ship inside the bundles under `usr/share/licenses/` (launcher) and
+`licenses/` (native). A copy of any
 bundled GPL component's complete corresponding source is also available on
 written request to zer0dot.dev@gmail.com for three years from this release.

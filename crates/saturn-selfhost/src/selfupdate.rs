@@ -13,7 +13,7 @@ use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
 
 pub const REPO: &str = "Zer0dot/saturn-selfhost";
-const TAG_PREFIX: &str = "selfhost-v";
+pub(crate) const TAG_PREFIX: &str = "selfhost-v";
 /// Upper bound on a buffered asset download; real assets are ~15 MB.
 const MAX_ASSET_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -137,7 +137,7 @@ fn asset_for(kind: &InstallKind, os: &str, arch: &str) -> Option<&'static str> {
 }
 
 /// Find `asset`'s digest in a `sha256sum` output (`<hex>  <name>` lines).
-fn sha256_from_sums(sums: &str, asset: &str) -> Option<String> {
+pub(crate) fn sha256_from_sums(sums: &str, asset: &str) -> Option<String> {
     sums.lines().find_map(|l| {
         let (hex, name) = l.split_once(' ')?;
         // trim_end: a CRLF-mangled sums file must still match its asset name.
@@ -146,7 +146,7 @@ fn sha256_from_sums(sums: &str, asset: &str) -> Option<String> {
     })
 }
 
-fn verify_sha256(bytes: &[u8], want_hex: &str) -> Result<()> {
+pub(crate) fn verify_sha256(bytes: &[u8], want_hex: &str) -> Result<()> {
     let got = hex::encode(Sha256::digest(bytes));
     if got != want_hex.to_ascii_lowercase() {
         bail!("checksum mismatch: expected {want_hex}, got {got}");
@@ -161,7 +161,7 @@ fn looks_like_elf(bytes: &[u8]) -> bool {
 
 /// Best-effort flush of the directory entry a rename created; the swap has
 /// already happened, so failure is ignored.
-fn fsync_parent(p: &Path) {
+pub(crate) fn fsync_parent(p: &Path) {
     if let Some(parent) = p.parent() {
         if let Ok(f) = fs::File::open(parent) {
             let _ = f.sync_all();
@@ -354,7 +354,7 @@ fn exchange_paths(_a: &Path, _b: &Path) -> std::io::Result<()> {
 /// `--strip-components=1`). Entry paths and symlink targets are contained
 /// lexically; hard links are rejected because tar resolves their targets
 /// against the process cwd, where containment cannot be enforced.
-fn unpack_stripped(tgz: &[u8], dest: &Path) -> Result<()> {
+pub(crate) fn unpack_stripped(tgz: &[u8], dest: &Path) -> Result<()> {
     let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(tgz));
     for entry in ar.entries()? {
         let mut entry = entry?;
@@ -428,7 +428,7 @@ fn user_agent() -> String {
 
 /// Retry transient network failures (transport errors and 5xx); 4xx and
 /// local errors are final. Mirrors install.sh's `curl --retry 3`.
-fn with_retries<T>(tries: u32, mut f: impl FnMut() -> Result<T>) -> Result<T> {
+pub(crate) fn with_retries<T>(tries: u32, mut f: impl FnMut() -> Result<T>) -> Result<T> {
     let mut attempt = 0;
     loop {
         match f() {
@@ -504,7 +504,7 @@ fn fetch_latest() -> Result<Release> {
     })
 }
 
-fn download(tag: &str, name: &str) -> Result<Vec<u8>> {
+pub(crate) fn download(tag: &str, name: &str) -> Result<Vec<u8>> {
     async_rt()?.block_on(async {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))

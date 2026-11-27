@@ -100,7 +100,7 @@ class PlanRun(unittest.TestCase):
         self.assertEqual(self.run_plan(registry, VERSION='0.2.48', DRY_RUN='true')[0], 1)
 
 
-ASSETS = [{'name': name} for name in publish.ASSETS]
+ASSETS = [{'name': name} for name in publish.assets('0.2.49')]
 DRAFT_49 = {'id': 4900, 'tag_name': 'selfhost-v0.2.49', 'draft': True, 'prerelease': False,
             'assets': ASSETS}
 
@@ -225,6 +225,10 @@ class PublishRelease(unittest.TestCase):
         cases = {
             'no such release': (dict(DRAFT_49, tag_name='selfhost-v0.2.50'), 'selfhost-v0.2.48'),
             'missing an asset': (dict(DRAFT_49, assets=ASSETS[1:]), 'selfhost-v0.2.48'),
+            'missing a native bundle': (dict(DRAFT_49, assets=[
+                a for a in ASSETS if not a['name'].endswith('-macos-aarch64.tar.gz')]), 'selfhost-v0.2.48'),
+            'native bundles of another version': (dict(DRAFT_49, assets=[
+                {'name': a['name'].replace('0.2.49', '0.2.48')} for a in ASSETS]), 'selfhost-v0.2.48'),
             'prerelease': (dict(DRAFT_49, prerelease=True), 'selfhost-v0.2.48'),
             'published, not Latest': (dict(DRAFT_49, draft=False), 'selfhost-v0.2.48'),
             'older than Latest': (DRAFT_49, 'selfhost-v0.2.50'),

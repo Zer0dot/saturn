@@ -15,9 +15,19 @@ Native agents run as your UID with no VM boundary; see `ISOLATION.md`. Use
 boundary** against those agents: `secrets.env` and the native databases stay
 readable through an agent shell.
 
-- **Bundle:** `SATURN_NATIVE_BUNDLE=<dir>` holding `bin/{saturn,saturn-app-server,caddy}`,
-  the static client in `web/` and `saturn.native.toml`. `./dev.sh` builds one at
-  `target/native-bundle`; release bundles are not published yet.
+- **Bundle:** `bin/{saturn,saturn-app-server,caddy}`, the static client in
+  `web/` and `saturn.native.toml`. A release launcher runs the bundle of its own
+  version, `saturn-native-<version>-<os>-<arch>.tar.gz` (linux-x86_64,
+  macos-aarch64), installed at `<data dir>/native/bundle/<version>`:
+  the first native `up` downloads it from the matching release and verifies it
+  against that release's `SHA256SUMS`, exactly like launcher self-update;
+  `saturn update` fetches the new launcher's bundle. The newest other version is
+  kept for rollback. Offline with no bundle installed, `up` fails and names the
+  previous bundle, if any, to run via `SATURN_NATIVE_BUNDLE`.
+- **Local bundle:** `SATURN_NATIVE_BUNDLE=<dir>` overrides the release bundle
+  (required for development launchers). `./dev.sh` builds one at
+  `target/native-bundle`; `selfhost/package/build-native-bundle.sh` builds the
+  release tarball.
 - **State:** `<SATURN_HOME or ~/.saturn>/native/` — `state/` (DBs), `uploads/`,
   `skills/`, `workspace/{agents,shared}`, `logs/` (`native.log` plus runtime
   logs), and the generated `saturn.toml` + `Caddyfile`. Separate from the VM's
@@ -47,12 +57,13 @@ End users install the packaged build — no nix, no Docker, no root:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Zer0dot/saturn-selfhost/main/install.sh | bash
-saturn up
+saturn up          # native: fetches the matching native bundle on first run
+saturn --vm up     # microVM: pulls the tenant image, needs /dev/kvm
 ```
 
 The AppImage/tarball bundles `libkrun.so` (BLK=1 NET=1), `libkrunfw.so.5`,
-`passt` (the userspace network backend), and `mkfs.ext4`/`e2fsck`/`resize2fs`;
-`saturn up` preflights `/dev/kvm` + user-namespace availability and prints the
+`passt` (the userspace network backend), and `mkfs.ext4`/`e2fsck`/`resize2fs`
+for the microVM backend; `saturn --vm up` preflights `/dev/kvm` + user-namespace availability and prints the
 exact fix for anything missing. Escape hatches: `SATURN_MKFS_EXT4` /
 `SATURN_E2FSCK` / `SATURN_RESIZE2FS` (explicit e2fsprogs binaries), `SATURN_PASST`
 (explicit passt binary), `SATURN_FORCE_TARBALL=1` (installer skips the AppImage),

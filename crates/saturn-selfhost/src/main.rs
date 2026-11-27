@@ -6,6 +6,7 @@
 
 mod bootenv;
 mod browser;
+mod bundles;
 mod commands;
 mod config;
 mod disk;
@@ -311,7 +312,7 @@ fn main() -> Result<()> {
         }
         Command::Update => {
             if is_native()? {
-                native::update()
+                native::update(&cfg)
             } else {
                 commands::update(&cfg)
             }

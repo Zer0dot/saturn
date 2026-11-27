@@ -35,6 +35,13 @@ WORKFLOW = 'selfhost-promote.yml'
 # The assets selfhost-release.yml attaches to the draft (`gh release create`).
 ASSETS = ('saturn-x86_64.AppImage', 'saturn-x86_64.tar.gz', 'saturn-aarch64-apple.tar.gz',
           'SHA256SUMS')
+# Native bundles a release launcher downloads for its own version.
+NATIVE_PLATFORMS = ('linux-x86_64', 'macos-aarch64')
+
+
+def assets(version):
+    """Every asset the draft for `version` must carry."""
+    return ASSETS + tuple(f'saturn-native-{version}-{p}.tar.gz' for p in NATIVE_PLATFORMS)
 RUN_URL = re.compile(r'/actions/runs/(\d+)')
 
 _spec = importlib.util.spec_from_file_location(
@@ -118,7 +125,7 @@ def publish(version, release_id=None, poll=2.0, attempts=15):
                          f'{current or "unset"}; refusing to promote it. Nothing was changed.')
         print(f'{tag} (ID {release["id"]}) is already published as Latest; skipping to the promote.')
         return
-    missing = [name for name in ASSETS if name not in {asset['name'] for asset in release.get('assets', [])}]
+    missing = [name for name in assets(version) if name not in {asset['name'] for asset in release.get('assets', [])}]
     if missing:
         raise Failed(f'draft {tag} (ID {release["id"]}) is missing {", ".join(missing)}; it is not '
                      f'the draft selfhost-release.yml makes. Nothing was changed.')

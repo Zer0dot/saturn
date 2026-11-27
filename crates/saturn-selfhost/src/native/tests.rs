@@ -182,31 +182,28 @@ fn native_config_defaults_overrides_and_rejects_bad_ports() {
 
 #[test]
 fn bundle_validation_names_what_is_missing() {
-    let err = Bundle::open(None).unwrap_err().to_string();
-    assert!(err.contains(BUNDLE_ENV) && err.contains("--vm"), "{err}");
-
     let dir = scratch();
-    let err = Bundle::open(Some(&dir.join("absent"))).unwrap_err();
+    let err = Bundle::open(&dir.join("absent")).unwrap_err();
     assert!(err.to_string().contains("does not exist"), "{err}");
 
     let root = fake_bundle(&dir);
-    assert_eq!(Bundle::open(Some(&root)).unwrap().root, root);
+    assert_eq!(Bundle::open(&root).unwrap().root, root);
 
     fs::set_permissions(root.join("bin/caddy"), fs::Permissions::from_mode(0o644)).unwrap();
-    let err = Bundle::open(Some(&root)).unwrap_err().to_string();
+    let err = Bundle::open(&root).unwrap_err().to_string();
     assert!(err.contains("bin/caddy"), "{err}");
     fs::remove_file(root.join("bin/caddy")).unwrap();
-    let err = Bundle::open(Some(&root)).unwrap_err().to_string();
+    let err = Bundle::open(&root).unwrap_err().to_string();
     assert!(err.contains("bin/caddy"), "{err}");
 
     let root = fake_bundle(&scratch());
     fs::remove_file(root.join("web/index.html")).unwrap();
-    let err = Bundle::open(Some(&root)).unwrap_err().to_string();
+    let err = Bundle::open(&root).unwrap_err().to_string();
     assert!(err.contains("web/index.html"), "{err}");
 
     let root = fake_bundle(&scratch());
     fs::remove_file(root.join("saturn.native.toml")).unwrap();
-    let err = Bundle::open(Some(&root)).unwrap_err().to_string();
+    let err = Bundle::open(&root).unwrap_err().to_string();
     assert!(err.contains("saturn.native.toml"), "{err}");
 }
 
@@ -357,7 +354,7 @@ fn mounts_note_points_agents_at_host_paths() {
 fn plan_runs_each_bundle_binary_from_the_native_root() {
     let dir = scratch();
     let cfg = cfg_at(&dir);
-    let bundle = Bundle::open(Some(&fake_bundle(&dir))).unwrap();
+    let bundle = Bundle::open(&fake_bundle(&dir)).unwrap();
     let layout = Layout::new(&cfg.data_dir);
     let ncfg = NativeConfig::resolve(|_| None).unwrap();
     let plan = plan(&cfg, &ncfg, &bundle, &layout, &secrets()).unwrap();
@@ -692,6 +689,77 @@ fn up_lock_is_exclusive_until_dropped() {
     );
     drop(held);
     assert!(try_lock(&dir).unwrap().is_some());
+}
+
+#[test]
+fn update_fetches_the_bundle_for_the_version_self_update_installed() {
+    use crate::selfupdate::Outcome;
+    let updated: Result<Outcome> = Ok(Outcome::Updated {
+        from: "0.2.0".into(),
+        to: "0.3.0".into(),
+    });
+    assert_eq!(update_target(&updated, "0.2.0").as_deref(), Some("0.3.0"));
+    let current: Result<Outcome> = Ok(Outcome::UpToDate {
+        version: "0.2.0".into(),
+    });
+    assert_eq!(update_target(&current, "0.2.0"), None);
+    assert_eq!(
+        update_target(&Err(anyhow::anyhow!("offline")), "0.2.0"),
+        None
+    );
+}
+
+#[test]
+fn layout_installs_bundles_under_the_native_root() {
+    let layout = Layout::new(Path::new("/d"));
+    assert_eq!(layout.bundles(), PathBuf::from("/d/native/bundle"));
+}
+
+#[test]
+fn installed_bundles_are_protected_from_agent_file_tools() {
+    let dir = scratch();
+    let cfg = cfg_at(&dir);
+    let layout = Layout::new(&cfg.data_dir);
+    assert!(protected_paths(&cfg, &layout).contains(&layout.bundles()));
+}
+
+#[test]
+fn update_owns_the_bundle_dir_only_with_the_lock_and_no_live_stack() {
+    assert!(update_exclusive(true, false).unwrap());
+    assert!(!update_exclusive(true, true).unwrap());
+    assert!(!update_exclusive(false, true).unwrap());
+    let err = update_exclusive(false, false).unwrap_err().to_string();
+    assert!(err.contains("starting"), "{err}");
+}
+
+#[test]
+fn update_installs_the_new_launchers_bundle_else_its_own() {
+    use bundles::Source;
+    let env = Path::new("/b");
+    assert_eq!(
+        update_source(Some("0.3.0"), None, false, "0.2.0"),
+        Source::Release("0.3.0".into())
+    );
+    assert_eq!(
+        update_source(None, None, true, "0.2.0"),
+        Source::Release("0.2.0".into())
+    );
+    assert_eq!(update_source(None, None, false, "0.2.0"), Source::Dev);
+    assert_eq!(
+        update_source(Some("0.3.0"), Some(env), true, "0.2.0"),
+        Source::Env(env.to_path_buf())
+    );
+}
+
+#[test]
+fn update_refuses_while_another_up_holds_the_lock() {
+    let dir = scratch();
+    let cfg = cfg_at(&dir);
+    let _held = try_lock(&cfg.run_dir).unwrap().unwrap();
+    let owner = format!("{} 0\n", std::process::id());
+    fs::write(cfg.run_dir.join("launcher.lock"), owner).unwrap();
+    let err = update(&cfg).unwrap_err().to_string();
+    assert!(err.contains("another `saturn up`"), "{err}");
 }
 
 #[test]
