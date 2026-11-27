@@ -236,6 +236,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Seed sentinel system user: owns BYOK provider-key rows (owner_user_id
     // FK), filtered from GET /users so it's never an assignable participant.
     saturn::db::ensure_system_user(&pool).await?;
+    saturn::tools::agent_ns::require_native_approval(&pool, &config)
+        .await
+        .map_err(|e| format!("FATAL: native startup refused: {e}"))?;
 
     // Reindex skills from disk (reconciles operator edits outside the API);
     // errors are non-fatal so a malformed SKILL.md can't abort startup.
@@ -454,7 +457,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // mutations are visible on the very next dispatch.
     let client = build_client(models_overrides.clone(), provider_keys.clone());
 
-    saturn::approval::set_native_hint(config.selfhost.native);
     let config = Arc::new(config);
 
     let interrupt_map: saturn::InterruptMap =

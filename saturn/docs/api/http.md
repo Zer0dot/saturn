@@ -2461,7 +2461,7 @@ A blocked call returns a tool error to the agent; nothing waits on a human. A us
 
 **Body:** `{mode: "off"|"auto", rules: {allow: string[], allow_tools?: string[], deny: string[]}}` (full replacement). **Response:** the stored settings, same shape as GET.
 
-**Status:** 200, 400 (`invalid_body` for a malformed body or unknown mode; `invalid_rules` for an invalid deny regex or empty allow prefix), 401.
+**Status:** 200, 400 (`invalid_body` for a malformed body or unknown mode; `invalid_rules` for an invalid deny regex or empty allow prefix), 401, 409 (`native_requires_approval` for mode `off` in native mode unless `selfhost.allow_unapproved_native`).
 
 ### GET /tool-approval/decisions
 

@@ -5,22 +5,60 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::{fs::File, os::fd::AsRawFd, sync::Arc};
 
-static RUNTIME_CONFIG: std::sync::OnceLock<crate::config::BashConfig> = std::sync::OnceLock::new();
+/// Where agent processes and agent file access execute; fixed at startup.
+#[derive(Debug, Clone)]
+pub enum ExecDomain {
+    /// Every agent action joins the pinned VM namespace this config names.
+    Managed(Box<crate::config::BashConfig>),
+    /// Agents run as the host user; no namespace, VM or UID boundary.
+    Native,
+}
 
-pub(crate) fn runtime_config() -> Option<&'static crate::config::BashConfig> {
-    RUNTIME_CONFIG.get()
+static EXEC_DOMAIN: std::sync::OnceLock<ExecDomain> = std::sync::OnceLock::new();
+
+/// The installed domain; `None` only before startup (library and tests).
+pub fn exec_domain() -> Option<&'static ExecDomain> {
+    EXEC_DOMAIN.get()
+}
+
+pub(crate) fn managed_config() -> Option<&'static crate::config::BashConfig> {
+    match EXEC_DOMAIN.get() {
+        Some(ExecDomain::Managed(config)) => Some(config),
+        _ => None,
+    }
+}
+
+pub fn is_native() -> bool {
+    matches!(EXEC_DOMAIN.get(), Some(ExecDomain::Native))
 }
 
 pub async fn initialize_runtime(config: &crate::Config) -> Result<(), String> {
     let hosted_vm =
         std::env::var_os("FLY_MACHINE_ID").is_some() && std::env::var_os("FLY_APP_NAME").is_some();
-    if !config.selfhost.managed_vm && !hosted_vm {
+    let domain = resolve_exec_domain(config, hosted_vm).await?;
+    EXEC_DOMAIN
+        .set(domain)
+        .map_err(|_| "isolation already initialized".to_string())
+}
+
+/// Startup guard: an explicit, valid domain or refusal. Managed never degrades
+/// to native; native needs an explicit opt-in and no isolation settings.
+pub async fn resolve_exec_domain(
+    config: &crate::Config,
+    hosted_vm: bool,
+) -> Result<ExecDomain, String> {
+    let managed = config.selfhost.managed_vm || hosted_vm;
+    if managed && config.selfhost.native {
+        return Err("selfhost.native conflicts with the managed VM execution domain".into());
+    }
+    if !managed && !config.selfhost.native {
         return Err(
-            "run Saturn through saturn-selfhost: native agent execution is not supported".into(),
+            "run Saturn through saturn-selfhost, or set selfhost.native for host execution".into(),
         );
     }
     #[cfg(feature = "hosted")]
-    let verified_human = config.tenant.owner.is_some() && config.tenant.edge_proof.is_some();
+    let verified_human =
+        managed && config.tenant.owner.is_some() && config.tenant.edge_proof.is_some();
     #[cfg(not(feature = "hosted"))]
     let verified_human = false;
     if !verified_human
@@ -30,13 +68,59 @@ pub async fn initialize_runtime(config: &crate::Config) -> Result<(), String> {
             .as_ref()
             .is_none_or(|token| token.len() < 32)
     {
-        return Err("managed startup requires a launcher-issued human operator capability".into());
+        return Err("startup requires a launcher-issued human operator capability".into());
     }
-    require_from_bash_config(&config.tools.bash)?;
-    super::agent_fs::validate_domain(&config.tools.bash).await?;
-    RUNTIME_CONFIG
-        .set(config.tools.bash.clone())
-        .map_err(|_| "isolation already initialized".to_string())
+    let bash = &config.tools.bash;
+    if !managed {
+        if bash.namespace_pid_file.is_some()
+            || bash.namespace_root.is_some()
+            || bash.user.is_some()
+            || bash.home.is_some()
+        {
+            return Err(
+                "native mode runs as the host user; remove tools.bash isolation keys".into(),
+            );
+        }
+        return Ok(ExecDomain::Native);
+    }
+    require_from_bash_config(bash)?;
+    super::agent_fs::validate_domain(bash).await?;
+    Ok(ExecDomain::Managed(Box::new(bash.clone())))
+}
+
+/// Native startup gate on the canvas tool-approval mode, checked once the
+/// database is open. Managed domains are unaffected.
+pub async fn require_native_approval(
+    pool: &sqlx::SqlitePool,
+    config: &crate::Config,
+) -> Result<(), String> {
+    let native = is_native();
+    crate::approval::set_native_hint(native);
+    check_native_approval(pool, config, native).await
+}
+
+async fn check_native_approval(
+    pool: &sqlx::SqlitePool,
+    config: &crate::Config,
+    native: bool,
+) -> Result<(), String> {
+    let mode = crate::approval::mode_for(pool, native).await;
+    native_off_refusal(native, config, mode).map_or(Ok(()), Err)
+}
+
+/// Why `mode` is refused in this execution domain, if it is.
+pub fn native_off_refusal(
+    native: bool,
+    config: &crate::Config,
+    mode: crate::approval::Mode,
+) -> Option<String> {
+    let refused =
+        native && mode == crate::approval::Mode::Off && !config.selfhost.allow_unapproved_native;
+    refused.then(|| {
+        "tool approval is off in native mode; set it to auto, or set \
+         selfhost.allow_unapproved_native = true to run agents unapproved"
+            .to_string()
+    })
 }
 
 pub(crate) fn valid_environment_key(key: &str) -> bool {
@@ -531,8 +615,10 @@ impl AgentNs {
     }
 }
 
+/// Namespace to join, or `None` for host (native) execution. Under the managed
+/// domain this always pins the startup-validated namespace or fails.
 pub fn try_from_bash_config(cfg: &crate::config::BashConfig) -> Result<Option<AgentNs>, String> {
-    let cfg = runtime_config().unwrap_or(cfg);
+    let cfg = managed_config().unwrap_or(cfg);
     match (
         cfg.namespace_pid_file.as_deref(),
         cfg.namespace_root.as_deref(),
@@ -561,6 +647,9 @@ pub fn try_from_bash_config(cfg: &crate::config::BashConfig) -> Result<Option<Ag
             }
             #[cfg(not(target_os = "linux"))]
             AgentNs::checked(Path::new(pid_file), Path::new(root), home.as_deref()).map(Some)
+        }
+        (None, None) if managed_config().is_some() => {
+            Err("managed execution domain is required; no native fallback".into())
         }
         (None, None) => Ok(None),
         _ => Err("both agent namespace paths are required".into()),
@@ -1026,5 +1115,146 @@ mod tests {
             AgentNs::load(&pid_file, Path::new("/data/agentroot/merged"), None),
             None
         );
+    }
+
+    fn startup(managed_vm: bool, native: bool) -> crate::Config {
+        let mut config = crate::Config::default();
+        config.selfhost.managed_vm = managed_vm;
+        config.selfhost.native = native;
+        config.selfhost.operator_token = Some("o".repeat(32));
+        config
+    }
+
+    #[tokio::test]
+    async fn startup_guard_accepts_explicit_native_with_operator_capability() {
+        let domain = resolve_exec_domain(&startup(false, true), false).await;
+        assert!(matches!(domain, Ok(ExecDomain::Native)), "{domain:?}");
+
+        let mut tokenless = startup(false, true);
+        tokenless.selfhost.operator_token = Some("short".into());
+        assert!(resolve_exec_domain(&tokenless, false).await.is_err());
+    }
+
+    async fn approval_pool(mode: Option<crate::approval::Mode>) -> sqlx::SqlitePool {
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(":memory:")
+            .foreign_keys(true);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        crate::db::run_migrations(&pool).await.unwrap();
+        if let Some(mode) = mode {
+            let rules = crate::approval::load_rules(&pool).await;
+            crate::approval::save_settings(&pool, mode, &rules)
+                .await
+                .unwrap();
+        }
+        pool
+    }
+
+    #[tokio::test]
+    async fn native_startup_refuses_approval_off_and_names_the_override() {
+        let pool = approval_pool(Some(crate::approval::Mode::Off)).await;
+        let error = check_native_approval(&pool, &startup(false, true), true)
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("selfhost.allow_unapproved_native"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn native_startup_with_override_boots_with_approval_off() {
+        let pool = approval_pool(Some(crate::approval::Mode::Off)).await;
+        let mut config = startup(false, true);
+        config.selfhost.allow_unapproved_native = true;
+        assert_eq!(check_native_approval(&pool, &config, true).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn fresh_native_database_defaults_to_auto_and_boots() {
+        let pool = approval_pool(None).await;
+        let config = startup(false, true);
+        assert_eq!(
+            crate::approval::effective_mode(&pool, &config).await,
+            crate::approval::Mode::Auto
+        );
+        assert_eq!(check_native_approval(&pool, &config, true).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn managed_startup_ignores_approval_off() {
+        let pool = approval_pool(Some(crate::approval::Mode::Off)).await;
+        let config = startup(true, false);
+        assert_eq!(check_native_approval(&pool, &config, false).await, Ok(()));
+        assert_eq!(
+            crate::approval::effective_mode(&pool, &config).await,
+            crate::approval::Mode::Off
+        );
+    }
+
+    #[test]
+    fn native_settings_refuse_off_but_accept_auto() {
+        use crate::approval::Mode;
+        let mut config = startup(false, true);
+        assert!(native_off_refusal(true, &config, Mode::Off).is_some());
+        assert!(native_off_refusal(true, &config, Mode::Auto).is_none());
+        assert!(native_off_refusal(false, &config, Mode::Off).is_none());
+        config.selfhost.allow_unapproved_native = true;
+        assert!(native_off_refusal(true, &config, Mode::Off).is_none());
+    }
+
+    #[tokio::test]
+    async fn startup_guard_refuses_when_no_domain_is_chosen() {
+        let error = resolve_exec_domain(&startup(false, false), false)
+            .await
+            .unwrap_err();
+        assert!(error.contains("selfhost.native"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn invalid_managed_domain_fails_closed_instead_of_running_native() {
+        let mut missing_paths = startup(true, false);
+        let error = resolve_exec_domain(&missing_paths, false)
+            .await
+            .unwrap_err();
+        assert!(error.contains("managed VM"), "{error}");
+        assert!(resolve_exec_domain(&startup(false, false), true)
+            .await
+            .is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        missing_paths.tools.bash.namespace_pid_file =
+            Some(dir.path().join("absent.pid").to_string_lossy().into_owned());
+        missing_paths.tools.bash.namespace_root = Some("/data/agentroot/merged".into());
+        assert!(resolve_exec_domain(&missing_paths, false).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn native_refuses_managed_and_isolation_settings() {
+        for hosted_vm in [false, true] {
+            let config = startup(!hosted_vm, true);
+            let error = resolve_exec_domain(&config, hosted_vm).await.unwrap_err();
+            assert!(error.contains("conflicts with the managed VM"), "{error}");
+        }
+        type Set = fn(&mut crate::config::BashConfig);
+        let isolation: [Set; 4] = [
+            |bash| bash.user = Some("agent".into()),
+            |bash| bash.home = Some("/home/agent".into()),
+            |bash| bash.namespace_root = Some("/data/agentroot/merged".into()),
+            |bash| bash.namespace_pid_file = Some("/run/agent-ns.pid".into()),
+        ];
+        for set in isolation {
+            let mut config = startup(false, true);
+            set(&mut config.tools.bash);
+            let error = resolve_exec_domain(&config, false).await.unwrap_err();
+            assert!(
+                error.contains("remove tools.bash isolation keys"),
+                "{error}"
+            );
+        }
     }
 }

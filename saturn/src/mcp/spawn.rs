@@ -83,8 +83,8 @@ impl McpHandle {
                 )));
             }
         }
-        let managed = crate::tools::agent_ns::runtime_config().is_some();
-        let mut cmd = if let Some(config) = crate::tools::agent_ns::runtime_config() {
+        let managed = crate::tools::agent_ns::managed_config().is_some();
+        let mut cmd = if let Some(config) = crate::tools::agent_ns::managed_config() {
             let namespace = crate::tools::agent_ns::require_from_bash_config(config)
                 .map_err(|e| McpError::SpawnFailed(std::io::Error::other(e)))?;
             let mut environment = Vec::new();
@@ -188,8 +188,18 @@ impl McpHandle {
         spawn_config: McpSpawnConfig,
     ) -> Result<Self, McpError> {
         let cmd = Self::build_command(&spec, &spawn_config)?;
-        let transport = TokioChildProcess::new(cmd)?;
+        let transport = Self::child_transport(cmd)?;
         Self::start_with_transport(spec, transport).await
+    }
+
+    /// Host children lead their own group so drop kills `npx`-style
+    /// descendants too; managed children stay in the worker domain.
+    pub(super) fn child_transport(cmd: Command) -> std::io::Result<TokioChildProcess> {
+        let mut wrapped = process_wrap::tokio::CommandWrap::from(cmd);
+        if crate::tools::agent_ns::managed_config().is_none() {
+            wrapped.wrap(process_wrap::tokio::ProcessGroup::leader());
+        }
+        TokioChildProcess::new(wrapped)
     }
 
     /// Lower-level entry: handshake against a pre-built transport. Used by
@@ -435,5 +445,37 @@ mod tests {
             "NODE_PATH canary missing from child; stdout: {}",
             stdout
         );
+    }
+
+    #[tokio::test]
+    async fn host_mcp_transport_drop_kills_grandchildren() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("grandchild.pid");
+        let mut cmd = Command::new(crate::tools::native_exec::bash().unwrap());
+        cmd.arg("-c")
+            .arg(format!("sleep 30 & echo $! > {}; wait", pidfile.display()))
+            .kill_on_drop(true);
+        let transport = McpHandle::child_transport(cmd).unwrap();
+        let pid: i32 = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(pid) = std::fs::read_to_string(&pidfile)
+                    .ok()
+                    .and_then(|s| s.trim().parse().ok())
+                {
+                    return pid;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(transport);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while unsafe { libc::kill(pid, 0) } == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("MCP grandchild survived transport drop");
     }
 }

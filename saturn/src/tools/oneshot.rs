@@ -163,14 +163,28 @@ fn push_environment(command: &mut Command, environment: &[(OsString, OsString)])
     );
 }
 
+/// Same-UID host shell: bash comes from PATH like the user's own terminal.
+fn host_shell(
+    environment: &[(OsString, OsString)],
+    command_text: &str,
+) -> Result<Command, OneshotError> {
+    let env = super::native_exec::find_on_path("env")
+        .ok_or_else(|| OneshotError::Setup("env was not found on PATH".into()))?;
+    let bash = super::native_exec::bash().map_err(OneshotError::Setup)?;
+    let mut command = Command::new(env);
+    push_environment(&mut command, environment);
+    command.arg(&bash).arg("-c").arg(command_text);
+    Ok(command)
+}
+
 #[cfg(not(target_os = "macos"))]
 fn build_command(
     opts: &OneshotOpts<'_>,
     environment: &[(OsString, OsString)],
 ) -> Result<Command, OneshotError> {
     let env = resolve_operator_program("env")?;
-    let bash = resolve_operator_program("bash")?;
     let mut command = if let Some(namespace) = opts.agent_ns {
+        let bash = resolve_operator_program("bash")?;
         let nsenter = resolve_operator_program("nsenter")?;
         let mut inner_environment = environment.to_vec();
         inner_environment.extend(
@@ -193,16 +207,14 @@ fn build_command(
         namespace.inherit_handles(&mut command);
         command
     } else if let Some(user) = opts.run_as_user {
+        let bash = resolve_operator_program("bash")?;
         let mut command = Command::new(resolve_operator_program("runuser")?);
         command.arg("-u").arg(user).arg("--").arg(&env);
         push_environment(&mut command, environment);
         command.arg(&bash).arg("-c").arg(opts.command);
         command
     } else {
-        let mut command = Command::new(&env);
-        push_environment(&mut command, environment);
-        command.arg(&bash).arg("-c").arg(opts.command);
-        command
+        host_shell(environment, opts.command)?
     };
     if let (Some(dir), None) = (opts.working_dir, opts.agent_ns) {
         command.current_dir(dir);
@@ -232,10 +244,7 @@ fn build_command(
         command.arg(&bash).arg("-c").arg(opts.command);
         command
     } else {
-        let mut command = Command::new(&env);
-        push_environment(&mut command, environment);
-        command.arg(&bash).arg("-c").arg(opts.command);
-        command
+        host_shell(environment, opts.command)?
     };
     if let Some(dir) = opts.working_dir {
         command.current_dir(dir);
@@ -249,7 +258,7 @@ pub(crate) fn spawn_oneshot(
     opts: &OneshotOpts<'_>,
     pipe_stdin: bool,
 ) -> Result<super::child_process::OwnedProcess, OneshotError> {
-    if super::agent_ns::runtime_config().is_some() && opts.agent_ns.is_none() {
+    if super::agent_ns::managed_config().is_some() && opts.agent_ns.is_none() {
         return Err(OneshotError::Setup(
             "managed execution domain is required; no outer fallback".into(),
         ));

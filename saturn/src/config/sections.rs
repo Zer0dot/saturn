@@ -682,8 +682,12 @@ pub struct SelfhostConfig {
     /// means the endpoints do not exist, which is how the client detects it.
     #[serde(default)]
     pub codex_oauth: bool,
+    /// Agents run as the host user with no VM or namespace boundary.
     #[serde(default)]
     pub native: bool,
+    /// Lets native mode start with tool approval off.
+    #[serde(default)]
+    pub allow_unapproved_native: bool,
 }
 
 impl SelfhostConfig {
@@ -704,6 +708,7 @@ impl std::fmt::Debug for SelfhostConfig {
             )
             .field("codex_oauth", &self.codex_oauth)
             .field("native", &self.native)
+            .field("allow_unapproved_native", &self.allow_unapproved_native)
             .finish()
     }
 }

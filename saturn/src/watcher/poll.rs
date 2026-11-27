@@ -760,6 +760,30 @@ mod tests {
     use std::sync::Arc as StdArc;
     use tokio::sync::{Barrier, Semaphore};
 
+    #[tokio::test]
+    async fn native_watcher_shell_runs_in_its_workspace_with_scrubbed_env() {
+        let canary = "SATURN_NATIVE_WATCHER_CANARY";
+        unsafe { std::env::set_var(canary, "leaked") };
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().canonicalize().unwrap();
+        let out = spawn_shell(
+            &Config::default(),
+            &Arc::new(SandboxPolicy::default()),
+            &format!("pwd -P; printenv {canary} || echo scrubbed; [[ -n $WATCH ]] && echo $WATCH"),
+            Duration::from_secs(10),
+            Some(&ws),
+            &[("WATCH", "on")],
+            None,
+        )
+        .await
+        .expect("native watcher shell runs");
+        unsafe { std::env::remove_var(canary) };
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("{}\nscrubbed\non\n", ws.display())
+        );
+    }
+
     async fn test_pool() -> (tempfile::TempDir, SqlitePool) {
         let dir = tempfile::tempdir().unwrap();
         let config = crate::config::DatabaseConfig {

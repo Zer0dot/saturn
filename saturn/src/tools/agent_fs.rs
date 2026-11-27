@@ -121,7 +121,7 @@ where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
 {
-    match super::agent_ns::runtime_config() {
+    match super::agent_ns::managed_config() {
         Some(config) => with_agent_fs_config(config, f).await,
         None => with_fs_identity(user, f).await,
     }
@@ -136,7 +136,7 @@ where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
 {
-    let config = super::agent_ns::runtime_config().unwrap_or(config);
+    let config = super::agent_ns::managed_config().unwrap_or(config);
     let namespace = super::agent_ns::try_from_bash_config(config)?;
     let Some(namespace) = namespace else {
         return with_fs_identity(config.user.as_deref(), f).await;
@@ -168,7 +168,7 @@ pub(crate) fn with_agent_fs_blocking<T>(
     operation: impl FnOnce() -> T,
 ) -> Result<T, String> {
     #[cfg(target_os = "linux")]
-    if let Some(config) = super::agent_ns::runtime_config() {
+    if let Some(config) = super::agent_ns::managed_config() {
         let namespace = super::agent_ns::require_from_bash_config(config)?;
         let user = config
             .user
@@ -344,7 +344,7 @@ fn open_upload(root: &Path, path: &Path, write: bool) -> std::io::Result<std::fs
     #[cfg(not(target_os = "linux"))]
     {
         // Test-only compatibility: production agent runtime is always Linux VM.
-        if super::agent_ns::runtime_config().is_some() {
+        if super::agent_ns::managed_config().is_some() {
             return Err(upload_denied());
         }
         let mut options = std::fs::OpenOptions::new();

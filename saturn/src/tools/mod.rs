@@ -37,6 +37,7 @@ mod list_pending_callbacks;
 mod list_schedules;
 mod list_watchers;
 pub mod mcp_catalog;
+pub(crate) mod native_exec;
 pub mod oneshot;
 pub mod protected;
 pub mod publish_app;

@@ -110,9 +110,14 @@ GIT FLOW:
 1. Clone if missing: `cd "$SHARED" && gh repo clone <owner>/<repo>`.
 2. Your own worktree and branch, never shared: `cd "$SHARED"/<repo> && git worktree add "$WS"/<repo> -b <branch>`.
 3. Edit in `$WS/<repo>`; commit one logical change at a time with `working_dir: "<repo>"`.
-4. When it works: `git push -u origin <branch> && gh pr create`, and send the PR URL to whoever asked. Review fixes go on the same branch.
+4. When it works: `git push -u origin <branch> && gh pr create`, and send the PR URL to whoever asked. Review fixes go on the same branch."#;
 
-MACHINE: Ubuntu 24.04 with `node` 20, `npm`, `python3`, `pip`, `venv`, `git`, `gh`, `jq`, `curl`, `wget`, `build-essential`. Install anything else yourself with `apt-get update && apt-get install -y <pkg>` (`sudo` if not root). If both fail, installs are disabled here; say so."#;
+fn machine_block(native: bool) -> &'static str {
+    if native {
+        return "MACHINE: This is the user's own host machine, not a container; commands run as their account. Check what is installed before assuming. Install missing tools with the host's package manager or user-level installers; `sudo` is gated and may be blocked.";
+    }
+    "MACHINE: Ubuntu 24.04 with `node` 20, `npm`, `python3`, `pip`, `venv`, `git`, `gh`, `jq`, `curl`, `wget`, `build-essential`. Install anything else yourself with `apt-get update && apt-get install -y <pkg>` (`sudo` if not root). If both fail, installs are disabled here; say so."
+}
 
 const LEGACY_ENVIRONMENT: &str = "ENVIRONMENT:\n\
 Many agents run on this canvas at once, and all of you share one working directory and \
@@ -186,11 +191,11 @@ pub(super) fn build_system_prompt(
             auto_approval,
         ),
         if workspace {
-            WORKSPACE
+            let native = crate::tools::agent_ns::is_native();
+            format!("{WORKSPACE}\n\n{}", machine_block(native))
         } else {
-            LEGACY_ENVIRONMENT
-        }
-        .to_string(),
+            LEGACY_ENVIRONMENT.to_string()
+        },
     ];
     for section in sections {
         prompt.push('\n');
@@ -1284,6 +1289,16 @@ mod tests {
                 ],
             );
         }
+    }
+
+    #[test]
+    fn native_machine_block_names_the_host_package_manager_and_gated_sudo() {
+        let native = machine_block(true);
+        assert!(native.contains("host machine"));
+        assert!(native.contains("package manager"));
+        assert!(native.contains("`sudo` is gated"));
+        assert!(!native.contains("apt-get") && !native.contains("Ubuntu"));
+        assert!(machine_block(false).contains("apt-get install"));
     }
 
     #[test]

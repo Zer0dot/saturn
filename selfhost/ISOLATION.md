@@ -1,8 +1,9 @@
 # Trusted core and agent execution
 
-The runtime requires the managed Linux guest (selfhost/development) or the
-hosted tenant environment. There is no native/same-UID fallback. An absent,
-stale, invalid or unjoinable execution domain prevents startup; an executor
+The runtime runs in one execution domain chosen at startup: the managed Linux
+guest (selfhost/development), the hosted tenant environment, or the explicit
+opt-in native mode below. A managed domain has no native/same-UID fallback: an
+absent, stale, invalid or unjoinable domain prevents startup, and an executor
 error never silently substitutes a host shell or host file operation.
 
 ## Boundary
@@ -54,7 +55,32 @@ control stream or exiting the entrypoint destroys the whole PID namespace.
 
 Writable shared files and deliberately exposed network services remain shared;
 the boundary does not make a package's output trusted or hide data its caller
-explicitly gives it. No package runs natively when isolation is unavailable.
+explicitly gives it. A managed domain never runs a package natively.
+
+## Native mode
+
+`selfhost.native = true` (with a launcher-issued operator token, and with no
+`tools.bash` namespace, user or home keys) runs agents as the host user, the
+way Claude Code does. It conflicts with `selfhost.managed_vm` and Fly tenants,
+which stay managed. **Native mode is not a sandbox.**
+
+- Shells, watchers, MCP servers, app previews and catalog jobs are ordinary
+  host processes under the user's UID. Each runs in its own process group that
+  is killed on timeout or stop. `bash` resolves from `PATH`; the default
+  working directory is the agent's `$WS` under the configured `[workspace]`
+  root. Children receive a scrubbed environment (no `SATURN_*` secrets).
+  With `tools.sandbox` enabled on Linux, all of them get the same Landlock
+  write policy.
+- File tools use the same-UID passthrough plus `ProtectedPaths`. Catalog jobs
+  get the action socket and `$WS`/`$SHARED`, but no job namespace. App
+  previews listen on host loopback behind the same authenticated viewer.
+- The mount-syscall filter and namespace join exist only in managed domains.
+- A same-UID agent can, in principle, read or change anything the user can,
+  including launcher state, `secrets.env`, the database and the credential
+  key. Path rules, environment scrubbing and tool approval reduce accidents;
+  approval is a heuristic classifier and rule set, not a security boundary.
+
+Use the VM for real isolation from the host.
 
 ## Mount policy and privileged regression tests
 

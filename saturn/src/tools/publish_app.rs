@@ -70,6 +70,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             &ctx.config.bash,
             &input.command,
             working_dir.as_deref(),
+            ctx.sandbox,
         )
         .await
     {

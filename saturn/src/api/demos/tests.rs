@@ -20,7 +20,7 @@ fn local_target_for(registry: &DemoRegistry, agent_id: &str, port: u16) -> Strin
         Arc::new(Target {
             agent_id: agent_id.into(),
             port,
-            endpoint: Endpoint::Local,
+            endpoint: Endpoint::Native,
             stop,
         }),
     );
@@ -222,7 +222,7 @@ async fn agent_stop_revokes_only_owned_registrations() {
         Arc::new(Target {
             agent_id: "other-agent".into(),
             port: 42423,
-            endpoint: Endpoint::Local,
+            endpoint: Endpoint::Native,
             stop,
         }),
     );
@@ -354,7 +354,8 @@ async fn browser_state() -> AppState {
 }
 
 async fn child(command: &str) -> AppProcess {
-    let mut command_builder = tokio::process::Command::new("/bin/bash");
+    let mut command_builder =
+        tokio::process::Command::new(crate::tools::native_exec::bash().unwrap());
     command_builder.args(["-c", command]).kill_on_drop(false);
     #[cfg(unix)]
     command_builder.process_group(0);
@@ -378,7 +379,7 @@ async fn process_exit_and_generation_expiry_revoke_registrations() {
         .register(
             "fixture-agent",
             42431,
-            Endpoint::Local,
+            Endpoint::Native,
             child("exit 0").await,
             registry.publication_epoch("fixture-agent"),
         )
@@ -418,7 +419,7 @@ async fn stopping_registration_kills_process_group_and_reaps_child() {
         .register(
             "fixture-agent",
             42433,
-            Endpoint::Local,
+            Endpoint::Native,
             process,
             registry.publication_epoch("fixture-agent"),
         )
@@ -487,7 +488,7 @@ async fn natural_app_exit_cleans_live_descendant_before_reaping() {
         .register(
             "natural-exit",
             42441,
-            Endpoint::Local,
+            Endpoint::Native,
             process,
             registry.publication_epoch("natural-exit"),
         )
@@ -511,7 +512,7 @@ async fn failed_registration_drop_cleans_live_descendant() {
     .await;
     let pid = descendant_pid(&pidfile).await;
     assert!(registry
-        .register("startup-failure", 42442, Endpoint::Local, process, epoch)
+        .register("startup-failure", 42442, Endpoint::Native, process, epoch)
         .is_err());
     descendant_stopped(pid).await;
 }
@@ -717,7 +718,7 @@ async fn lifecycle_epochs_reject_unregistered_inflight_app_after_stop_or_lag() {
         let result = registry.register(
             "inflight-agent",
             42506,
-            Endpoint::Local,
+            Endpoint::Native,
             child("sleep 60").await,
             epoch,
         );
@@ -788,4 +789,75 @@ async fn db_failure_revokes_existing_app_and_rejects_postpublication_race() {
     disappears(&state.demos, &id).await;
     drop(sender);
     hook.await.unwrap();
+}
+
+#[tokio::test]
+async fn native_publish_spawns_port_listener_and_stop_tears_down_its_group() {
+    let registry = DemoRegistry::default();
+    let dir = tempfile::tempdir().unwrap();
+    let pidfile = dir.path().join("helper.pid");
+    let command = format!(
+        "sleep 60 & echo $! > {}; exec perl -MIO::Socket::INET -e '$s = IO::Socket::INET->new(LocalAddr => \"127.0.0.1\", LocalPort => $ENV{{PORT}}, Listen => 5, ReuseAddr => 1) or die; print {{$c = $s->accept}} \"HTTP/1.0 200 OK\\r\\n\\r\\nnative\" while 1'",
+        pidfile.display()
+    );
+    let id = registry
+        .publish(
+            "native-agent",
+            &BashConfig::default(),
+            &command,
+            Some(dir.path()),
+            &Default::default(),
+        )
+        .await
+        .expect("native publish reaches readiness");
+    let target = registry.target(&id).expect("registered");
+    assert!(matches!(target.endpoint, Endpoint::Native));
+    assert!(target.connect().await.is_ok());
+    let helper: i32 = std::fs::read_to_string(&pidfile)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(registry.stop(&id));
+    disappears(&registry, &id).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while unsafe { libc::kill(helper, 0) } == 0 || target.connect().await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("app group stopped and its listener closed");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sandboxed_native_publish_cannot_write_outside_allowed_roots() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir_in(".").unwrap();
+    let sandbox = crate::tools::sandbox::SandboxPolicy {
+        enabled: true,
+        allowed_roots: vec![dir.path().canonicalize().unwrap()],
+    };
+    if !crate::tools::native_exec::landlock_blocks(&sandbox, outside.path()) {
+        eprintln!("skipping: Landlock is not enforced on this kernel");
+        return;
+    }
+    let target = outside.path().canonicalize().unwrap().join("escape");
+    let command = format!(
+        "touch '{}' 2>/dev/null; exec perl -MIO::Socket::INET -e '$s = IO::Socket::INET->new(LocalAddr => \"127.0.0.1\", LocalPort => $ENV{{PORT}}, Listen => 5, ReuseAddr => 1) or die; $s->accept while 1'",
+        target.display()
+    );
+    let registry = DemoRegistry::default();
+    let id = registry
+        .publish(
+            "sandboxed-agent",
+            &BashConfig::default(),
+            &command,
+            Some(dir.path()),
+            &sandbox,
+        )
+        .await
+        .expect("sandboxed native publish reaches readiness");
+    assert!(!target.exists(), "app escaped the Landlock write policy");
+    assert!(registry.stop(&id));
 }

@@ -50,6 +50,12 @@ async fn put_settings(
     if let Err(message) = body.rules.validate() {
         return error_response(StatusCode::BAD_REQUEST, "invalid_rules", &message);
     }
+    let native = state.config.selfhost.native;
+    if let Some(message) =
+        crate::tools::agent_ns::native_off_refusal(native, &state.config, body.mode)
+    {
+        return error_response(StatusCode::CONFLICT, "native_requires_approval", &message);
+    }
     if let Err(message) = approval::save_settings(&state.pool, body.mode, &body.rules).await {
         tracing::error!(error = %message, "tool approval settings write failed");
         return error_response(

@@ -110,34 +110,44 @@ fn detach_worktrees(agent_dir: &Path) {
             .chain(["worktree", "remove", "--force"].map(std::ffi::OsString::from))
             .chain([path.as_os_str().into()])
             .collect();
-        let (mut command, home) = if let Some(config) = crate::tools::agent_ns::runtime_config() {
-            let Ok(namespace) = crate::tools::agent_ns::require_from_bash_config(config) else {
-                continue;
-            };
-            let argv = namespace.exec_argv(
-                Path::new("/usr/bin/nsenter"),
-                Path::new("/usr/bin/env"),
-                None,
-                &[],
-                Path::new("/usr/bin/git"),
-                &args,
-            );
-            let mut command = std::process::Command::new(&argv[0]);
-            command.args(&argv[1..]);
-            namespace.inherit_std_handles(&mut command);
-            (command, namespace.home().map(Path::to_path_buf))
-        } else {
-            let mut command = std::process::Command::new("/usr/bin/git");
-            command.args(args);
-            (command, None)
-        };
-        let home = home.unwrap_or_else(|| "/data/workspace".into());
-        command
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", home);
-        run_bounded(&mut command);
+        if let Some(mut command) = worktree_remove_command(args) {
+            run_bounded(&mut command);
+        }
     }
+}
+
+/// Managed: the worker's git with a fixed system PATH. Native: the host
+/// user's git, HOME and PATH, as their own shell would resolve them.
+fn worktree_remove_command(args: Vec<std::ffi::OsString>) -> Option<std::process::Command> {
+    let (mut command, home, path) = if let Some(config) = crate::tools::agent_ns::managed_config() {
+        let namespace = crate::tools::agent_ns::require_from_bash_config(config).ok()?;
+        let argv = namespace.exec_argv(
+            Path::new("/usr/bin/nsenter"),
+            Path::new("/usr/bin/env"),
+            None,
+            &[],
+            Path::new("/usr/bin/git"),
+            &args,
+        );
+        let mut command = std::process::Command::new(&argv[0]);
+        command.args(&argv[1..]);
+        namespace.inherit_std_handles(&mut command);
+        let home = namespace
+            .home()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| "/data/workspace".into());
+        (command, home.into_os_string(), "/usr/bin:/bin".into())
+    } else {
+        let git =
+            crate::tools::native_exec::find_on_path("git").unwrap_or_else(|| "/usr/bin/git".into());
+        let mut command = std::process::Command::new(git);
+        command.args(args);
+        let home = std::env::var_os("HOME").unwrap_or_else(|| "/".into());
+        let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
+        (command, home, path)
+    };
+    command.env_clear().env("PATH", path).env("HOME", home);
+    Some(command)
 }
 
 #[cfg(target_os = "linux")]
@@ -542,6 +552,28 @@ pub fn ensure_agent_owned_dir(path: &Path, bash_user: Option<&str>) -> std::io::
 #[cfg(test)]
 mod tests {
     use super::{on_same_device, seal_against_swaps};
+
+    #[test]
+    fn native_worktree_cleanup_uses_the_host_git_home_and_path() {
+        let command = super::worktree_remove_command(vec!["status".into()]).unwrap();
+        assert_eq!(
+            std::path::Path::new(command.get_program()),
+            crate::tools::native_exec::find_on_path("git").unwrap_or_else(|| "/usr/bin/git".into())
+        );
+        let env: std::collections::HashMap<_, _> = command
+            .get_envs()
+            .map(|(key, value)| (key.to_owned(), value.map(|v| v.to_owned())))
+            .collect();
+        assert_eq!(
+            env.get(std::ffi::OsStr::new("HOME")).cloned().flatten(),
+            std::env::var_os("HOME")
+        );
+        assert_eq!(
+            env.get(std::ffi::OsStr::new("PATH")).cloned().flatten(),
+            std::env::var_os("PATH")
+        );
+        assert_eq!(env.len(), 2);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

@@ -338,7 +338,7 @@ fn read_open_regular_file(file: std::fs::File, display_path: &str) -> Result<Vec
 fn fd_real_path(file: &std::fs::File, _fallback: &Path) -> std::io::Result<PathBuf> {
     use std::os::unix::io::AsRawFd;
 
-    if super::agent_ns::runtime_config().is_some() {
+    if super::agent_ns::managed_config().is_some() {
         // The core thread has no PID in the private worker procfs. Descendant
         // access is descriptor-relative with NOFOLLOW; only the root label needs a path.
         _fallback.canonicalize()

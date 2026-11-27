@@ -1,7 +1,7 @@
 //! Private human-authenticated app previews only; no public sharing route or toggle.
 use super::{error_response, AppState};
 use crate::config::BashConfig;
-use crate::tools::agent_ns::{require_from_bash_config, AgentNs};
+use crate::tools::agent_ns::{require_from_bash_config, try_from_bash_config, AgentNs};
 use crate::tools::child_process::OwnedProcess as AppProcess;
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocketUpgrade};
@@ -68,8 +68,8 @@ enum Endpoint {
         config: Box<BashConfig>,
         namespace: AgentNs,
     },
-    #[cfg(test)]
-    Local,
+    /// Host loopback listener of a same-UID child (native domain).
+    Native,
 }
 
 impl Target {
@@ -78,8 +78,7 @@ impl Target {
             Endpoint::Managed { config, namespace } => {
                 AgentNs::connect_tcp_bound(config, self.port, namespace).await
             }
-            #[cfg(test)]
-            Endpoint::Local => tokio::net::TcpStream::connect(("127.0.0.1", self.port))
+            Endpoint::Native => tokio::net::TcpStream::connect(("127.0.0.1", self.port))
                 .await
                 .map_err(|e| e.to_string()),
         }
@@ -93,6 +92,7 @@ impl DemoRegistry {
         config: &BashConfig,
         command: &str,
         working_dir: Option<&FilePath>,
+        sandbox: &crate::tools::sandbox::SandboxPolicy,
     ) -> Result<String, String> {
         let epoch = self.publication_epoch(agent_id);
         if self
@@ -105,10 +105,13 @@ impl DemoRegistry {
         {
             return Err("Demo registry is full".into());
         }
-        let namespace = require_from_bash_config(config)?;
+        let namespace = try_from_bash_config(config)?;
         let mut selected = None;
         for _ in 0..8 {
-            let port = AgentNs::unused_port(config).await?;
+            let port = match &namespace {
+                Some(_) => AgentNs::unused_port(config).await?,
+                None => crate::tools::native_exec::unused_port()?,
+            };
             if !reserved_port(port)
                 && !self
                     .0
@@ -123,7 +126,24 @@ impl DemoRegistry {
             }
         }
         let port = selected.ok_or("No unused demo port available")?;
-        let mut process = AppProcess::new(AgentNs::spawn_app(config, command, working_dir, port)?);
+        let child = match &namespace {
+            Some(_) => AgentNs::spawn_app(config, command, working_dir, port)?,
+            None => crate::tools::native_exec::spawn_app(command, working_dir, port, sandbox)?,
+        };
+        let mut process = AppProcess::new(child);
+        let endpoint = match namespace {
+            Some(namespace) => Endpoint::Managed {
+                config: Box::new(config.clone()),
+                namespace,
+            },
+            None => Endpoint::Native,
+        };
+        let probe = Target {
+            agent_id: agent_id.into(),
+            port,
+            endpoint: endpoint.clone(),
+            stop: watch::channel(false).0,
+        };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         loop {
             if self.publication_epoch(agent_id) != epoch {
@@ -132,10 +152,7 @@ impl DemoRegistry {
             if process.try_exited().map_err(|e| e.to_string())? {
                 return Err("App exited before its PORT listener became ready".into());
             }
-            if AgentNs::connect_tcp_bound(config, port, &namespace)
-                .await
-                .is_ok()
-            {
+            if probe.connect().await.is_ok() {
                 break;
             }
             if tokio::time::Instant::now() >= deadline {
@@ -143,16 +160,7 @@ impl DemoRegistry {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        self.register(
-            agent_id,
-            port,
-            Endpoint::Managed {
-                config: Box::new(config.clone()),
-                namespace,
-            },
-            process,
-            epoch,
-        )
+        self.register(agent_id, port, endpoint, process, epoch)
     }
 
     fn register(
@@ -192,8 +200,7 @@ impl DemoRegistry {
                     let current = match &supervised_endpoint {
                         Endpoint::Managed { config, namespace } => require_from_bash_config(config)
                             .is_ok_and(|current| &current == namespace),
-                        #[cfg(test)]
-                        Endpoint::Local => true,
+                        Endpoint::Native => true,
                     };
                     if !current {
                         break;

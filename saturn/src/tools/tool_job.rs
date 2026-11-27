@@ -1,10 +1,17 @@
-//! One invocation of a catalog snapshot. Only the caller's managed data views
-//! cross the job boundary; the immutable baseline supplies system runtimes.
+//! One invocation of a catalog snapshot. Managed: only the caller's data views
+//! cross the job boundary and the immutable baseline supplies system runtimes.
+//! Native: a host-user subprocess in the caller's workspace.
 use super::ToolContext;
 use crate::tool_catalog::Package;
 use serde_json::Value;
 use std::future::Future;
+use std::path::{Component, Path};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::UnixStream;
+
+const INPUT: usize = 256 * 1024;
+const STDOUT: usize = 256 * 1024;
+const STDERR: usize = 16 * 1024;
 
 pub(crate) async fn run<F>(
     ctx: &ToolContext<'_>,
@@ -15,14 +22,82 @@ pub(crate) async fn run<F>(
 where
     F: Future<Output = Result<(), String>>,
 {
+    if super::agent_ns::try_from_bash_config(&ctx.config.bash)?.is_none() {
+        return native::run_job(ctx, package, arguments, broker).await;
+    }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (ctx, package, arguments, broker);
         Err("tool jobs require the managed Linux worker".into())
     }
     #[cfg(target_os = "linux")]
     linux::run_job(ctx, package, arguments, broker).await
 }
+
+fn deadline(ctx: &ToolContext<'_>) -> tokio::time::Instant {
+    tokio::time::Instant::now()
+        + std::time::Duration::from_millis(
+            ctx.config
+                .bash
+                .default_timeout_ms
+                .min(ctx.config.bash.max_timeout_ms)
+                .min(120_000),
+        )
+}
+
+fn encode_input(arguments: &Value) -> Result<Vec<u8>, String> {
+    let mut input = vec![0; INPUT];
+    let mut buffer = std::io::Cursor::new(input.as_mut_slice());
+    serde_json::to_writer(&mut buffer, arguments)
+        .map_err(|_| "tool arguments exceed byte limit")?;
+    let used = buffer.position() as usize;
+    input.truncate(used);
+    Ok(input)
+}
+
+fn exposable(ctx: &ToolContext<'_>, path: &Path) -> bool {
+    !(ctx.protected_paths.is_protected_canonical(path)
+        || ctx
+            .protected_paths
+            .paths()
+            .iter()
+            .any(|denied| denied.starts_with(path))
+        || (ctx.sandbox.enabled
+            && !ctx
+                .sandbox
+                .allowed_roots
+                .iter()
+                .any(|r| path.starts_with(r))))
+}
+
+fn relative(s: &str) -> bool {
+    !s.is_empty()
+        && s.split('/')
+            .all(|c| !c.is_empty() && c != "." && c != ".." && !c.contains('\0'))
+        && Path::new(s)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+}
+
+async fn bounded(
+    reader: impl AsyncRead + Unpin,
+    limit: usize,
+    name: &str,
+) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    reader
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > limit {
+        Err(format!("{name} exceeds {limit} bytes"))
+    } else {
+        Ok(bytes)
+    }
+}
+
+#[path = "tool_job/native.rs"]
+mod native;
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -34,14 +109,10 @@ mod linux {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
     use std::os::unix::net::UnixStream as StdStream;
-    use std::path::{Component, Path, PathBuf};
+    use std::path::PathBuf;
     use std::process::Stdio;
     use std::time::Duration;
-    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-
-    const INPUT: usize = 256 * 1024;
-    const STDOUT: usize = 256 * 1024;
-    const STDERR: usize = 16 * 1024;
+    use tokio::io::AsyncWriteExt;
 
     // Removing bounded, but potentially many, staged files isn't executor work.
     struct Stage(Option<tempfile::TempDir>);
@@ -223,28 +294,11 @@ mod linux {
             return Err("tool jobs require the caller's private managed workspace".into());
         }
         for p in [&ws, &shared, &uploads] {
-            if ctx.protected_paths.is_protected_canonical(p)
-                || ctx
-                    .protected_paths
-                    .paths()
-                    .iter()
-                    .any(|denied| denied.starts_with(p))
-                || (ctx.sandbox.enabled
-                    && !ctx.sandbox.allowed_roots.iter().any(|r| p.starts_with(r)))
-            {
+            if !exposable(ctx, p) {
                 return Err("protected workspace cannot be exposed to a tool job".into());
             }
         }
         Ok([ws, shared, uploads])
-    }
-
-    fn relative(s: &str) -> bool {
-        !s.is_empty()
-            && s.split('/')
-                .all(|c| !c.is_empty() && c != "." && c != ".." && !c.contains('\0'))
-            && Path::new(s)
-                .components()
-                .all(|c| matches!(c, Component::Normal(_)))
     }
 
     fn stage(root: &Path, views: &[PathBuf], package: &Package) -> io::Result<()> {
@@ -295,24 +349,6 @@ mod linux {
         Ok(())
     }
 
-    async fn bounded(
-        reader: impl AsyncRead + Unpin,
-        limit: usize,
-        name: &str,
-    ) -> Result<Vec<u8>, String> {
-        let mut bytes = Vec::new();
-        reader
-            .take(limit as u64 + 1)
-            .read_to_end(&mut bytes)
-            .await
-            .map_err(msg)?;
-        if bytes.len() > limit {
-            Err(format!("{name} exceeds {limit} bytes"))
-        } else {
-            Ok(bytes)
-        }
-    }
-
     fn socketpair() -> io::Result<(UnixStream, StdStream)> {
         let (host, child) = StdStream::pair()?;
         host.set_nonblocking(true)?;
@@ -328,14 +364,7 @@ mod linux {
     where
         F: Future<Output = Result<(), String>>,
     {
-        let deadline = tokio::time::Instant::now()
-            + Duration::from_millis(
-                ctx.config
-                    .bash
-                    .default_timeout_ms
-                    .min(ctx.config.bash.max_timeout_ms)
-                    .min(120_000),
-            );
+        let deadline = deadline(ctx);
         let data = Path::new(&ctx.workspace.root)
             .parent()
             .ok_or("missing canvas root")?
@@ -346,12 +375,7 @@ mod linux {
                 return Err(format!("incompatible package platform: {os}"));
             }
         }
-        let mut input = vec![0; INPUT];
-        let mut buffer = io::Cursor::new(input.as_mut_slice());
-        serde_json::to_writer(&mut buffer, arguments)
-            .map_err(|_| "tool arguments exceed byte limit")?;
-        let used = buffer.position() as usize;
-        input.truncate(used);
+        let input = encode_input(arguments)?;
         let package = package.clone(); // catalog bounds package bytes/count before resolution
         let bash = ctx.config.bash.clone();
         let sandbox = ctx.sandbox.clone();
