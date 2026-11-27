@@ -1659,7 +1659,7 @@ async fn fire_message_substitutes_template_placeholders() {
         "got: {}",
         payload
     );
-    // Auto-prepended trigger prefix is present (NORMS reply rule depends).
+    // Auto-prepended trigger prefix is present (the prompt's trigger rule depends).
     assert!(payload.starts_with("[trigger:watcher:"), "got: {}", payload);
     assert!(payload.contains(&watcher_id));
 }
@@ -2004,7 +2004,7 @@ async fn auto_disables_at_threshold_and_posts_system_message() {
     );
     assert!(
         !auto_msg.payload.starts_with("[trigger:watcher:"),
-        "auto-disable prefix must be DISTINCT from [trigger:watcher:] so the NORMS reply rule \
+        "auto-disable prefix must be DISTINCT from [trigger:watcher:] so the prompt's trigger rule \
          doesn't fire on it; got: {}",
         auto_msg.payload
     );

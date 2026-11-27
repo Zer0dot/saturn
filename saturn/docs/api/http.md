@@ -2200,7 +2200,7 @@ Five `on_fire_message` placeholders are substituted before delivery:
 | `{watcher_id}` | integration id |
 | `{overflow_path}` | absolute path to the full-payload file (`<workspace>/.watcher/<integration_id>.last_output`) — call `read_file` on this if you need the rest |
 
-Unknown placeholders pass through verbatim. The `[trigger:watcher:<id>]` prefix is auto-prepended by the runtime (NORMS reply-rule depends on it; agent templates shouldn't include it manually or you'll double-prefix).
+Unknown placeholders pass through verbatim. The `[trigger:watcher:<id>]` prefix is auto-prepended by the runtime (the system prompt's trigger rule depends on it; agent templates shouldn't include it manually or you'll double-prefix).
 
 ### Auto-disable
 
@@ -2210,7 +2210,7 @@ After 20 consecutive errors, Saturn flips `enabled = false` and posts a `Message
 [watcher-auto-disabled:<integration_id>] Watcher '<name>' was auto-disabled after 20 consecutive failures. Last error: <stderr>. Re-enable with update_watcher(integration_id="<id>", enabled=true) once you've fixed the upstream issue.
 ```
 
-Distinct prefix from `[trigger:watcher:...]` so the NORMS reply rule doesn't fire on it (this is a notification, not a trigger to respond to).
+Distinct prefix from `[trigger:watcher:...]` so the system prompt's trigger rule doesn't fire on it (this is a notification, not a trigger to respond to).
 
 ### Backoff formula
 

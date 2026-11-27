@@ -163,11 +163,11 @@ pub fn tool() -> Tool {
                 },
                 "idle_timeout_secs": {
                     "type": "integer",
-                    "description": "Idle timeout in seconds before auto-termination. 0 = never auto-terminate (immortal). Omit for global default."
+                    "description": "Idle timeout in seconds before auto-termination. 0 = never auto-terminate (immortal). Omit for global default. Keep a finite timeout on a writer/reviewer you will need for repairs; it keeps counting while the user is away."
                 },
                 "auto_terminate_after_callback": {
                     "type": "boolean",
-                    "description": "If true, the child terminates automatically after it fulfills the spawn callback. Use for one-shot workers (reviewer, test-runner, single research query) so they don't linger idle. Requires request_callback=true."
+                    "description": "If true, the child terminates automatically after it fulfills the spawn callback. Use for one-shot workers (test run, single research query) so they don't linger idle. Requires request_callback=true."
                 },
                 "model_tier": {
                     "type": "string",

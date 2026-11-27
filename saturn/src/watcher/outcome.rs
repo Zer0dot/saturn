@@ -41,7 +41,7 @@ pub(super) fn preserved_last_errors(cfg: &WatcherConfig) -> Vec<String> {
 
 /// After this many consecutive errors, the watcher is disabled
 /// (`enabled=false`) and a `[watcher-auto-disabled:...]` message lands
-/// in the owner's inbox — distinct prefix so NORMS doesn't treat it as a trigger.
+/// in the owner's inbox — distinct prefix so the prompt's trigger rule skips it.
 const AUTO_DISABLE_THRESHOLD: u32 = 20;
 
 /// If continuous mode (`interval_seconds=0`) and the run finished under
@@ -121,7 +121,7 @@ pub(super) async fn handle_fire(
     let public_inline = truncate_fire_inline(public_stdout, overflow_path.as_deref());
 
     // Substitute the on_fire_message placeholders, then prepend
-    // `[trigger:watcher:<id>]` so NORMS detects provenance even if the template omits it.
+    // `[trigger:watcher:<id>]` so the trigger rule sees it even if the template omits it.
     let timestamp = chrono::Utc
         .timestamp_opt(now_secs, 0)
         .single()
@@ -136,7 +136,7 @@ pub(super) async fn handle_fire(
         overflow_path.as_deref(),
     );
     // Prefix built via events::build_trigger_prefix, shared with scheduler
-    // and webhook paths for one NORMS detection surface.
+    // and webhook paths for one trigger-rule detection surface.
     let payload = {
         let mut p = events::build_trigger_prefix(&watcher.kind, &watcher.id);
         p.push_str(&body);
@@ -474,7 +474,7 @@ pub(super) async fn handle_error(
     .await;
 
     // Notify the owning agent so they can debug + re-enable; distinct
-    // prefix from [trigger:watcher:...] so NORMS doesn't treat it as a trigger.
+    // prefix from [trigger:watcher:...] so the prompt's trigger rule skips it.
     if should_auto_disable {
         if let Err(e) = post_auto_disable_notification(pool, integration_id, &truncated).await {
             warn!(

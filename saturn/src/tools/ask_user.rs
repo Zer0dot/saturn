@@ -11,9 +11,9 @@ use tracing::info;
 pub fn tool() -> Tool {
     Tool::new("ask_user")
         .with_description(
-            "Ask the human user one or more questions. The DEFAULT way to interview the user, run \
-             a quiz, or gather their opinions/preferences — use it instead of guessing or asking \
-             in prose. Multiple questions in ONE call are batched: the user answers them all at \
+            "Ask the human user one or more questions: to interview them, run a quiz, gather \
+             preferences, or settle a choice that changes what you build and that you cannot find \
+             yourself. For unspecified details, choose sensibly and say so. Never ask in prose. Multiple questions in ONE call are batched: the user answers them all at \
              once and you get a SINGLE CallbackResponse pairing each question to its answer. \
              Delivered asynchronously — answers arrive later as a CallbackResponse, not this \
              turn; continue other work. When the answer is one of a known set, ALWAYS pass \

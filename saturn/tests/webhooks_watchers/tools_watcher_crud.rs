@@ -88,7 +88,7 @@ fn watcher_crud_tools_are_registered() {
 #[test]
 fn create_watcher_description_carries_load_bearing_phrases() {
     // Locks the watcher-specific cost model + arg-shape on THIS description
-    // (cross-tool routing lives in the shared NORMS prefix, not asserted here).
+    // (cross-tool routing lives in the system prompt, not asserted here).
     let defs = saturn::tools::get_tool_definitions();
     let create = defs
         .iter()

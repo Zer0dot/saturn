@@ -252,7 +252,7 @@ Emitted both when an agent voluntarily exits and when its workstream is auto-dis
 - `[trigger:schedule:<integration_id>]\n...` — a schedule fired (recurring or one-shot).
 - `[trigger:webhook:<integration_id>]\n...` — a webhook receiver delivered an inbound POST.
 - `[trigger:watcher:<integration_id>]\n...` — a watcher's `poll_command` fired (exit 0 + non-empty stdout).
-- `[watcher-auto-disabled:<integration_id>] ...` — distinct prefix used by the watcher runtime when a watcher hits 20 consecutive errors and gets auto-disabled. Not a trigger; a notification telling the agent to diagnose + re-enable. Distinguished from `[trigger:watcher:...]` so the agent's NORMS reply rule doesn't fire on it.
+- `[watcher-auto-disabled:<integration_id>] ...` — distinct prefix used by the watcher runtime when a watcher hits 20 consecutive errors and gets auto-disabled. Not a trigger; a notification telling the agent to diagnose + re-enable. Distinguished from `[trigger:watcher:...]` so the system prompt's trigger rule doesn't fire on it.
 
 `trigger.fired` also surfaces these triggers, but the inbox payload is canonical; SSE is only the live notification.
 

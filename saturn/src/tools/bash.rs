@@ -27,9 +27,9 @@ pub fn tool() -> Tool {
              never rerun side effects. \
              \
              Each call starts a fresh shell: cd, exports and aliases do not persist. \
-             Omit `working_dir` for your private workspace; no cd prefix is needed. \
-             Relative working directories resolve there. `$WS` is the private workspace \
-             and `$SHARED` the shared workspace; both are defined in the command env."
+             Omit `working_dir` for your default directory; no cd prefix is needed. \
+             Relative working directories resolve there. With workspaces enabled, `$WS` is \
+             your private workspace and `$SHARED` the shared one, both set in the command env."
         )
         .with_schema(json!({
             "type": "object",

@@ -19,21 +19,19 @@ pub(super) enum AttachmentError {
 }
 
 /// Builds the SKILLS section from the agent's *attached* skills. Always
-/// renders (canvas-catalog pointer + authoring nudge even at zero attached);
-/// entries carry when_to_use + argument_hint since the curated list is small.
+/// renders (canvas-catalog pointer + authoring nudge even at zero attached).
 pub(super) fn build_skills_section(attached: &[AttachedSkill]) -> String {
     let mut s = String::from(
         "## SKILLS\n\n\
-         Skills are reusable, agent-authored procedures shared canvas-wide. Invoke one with \
-         `use_skill` — by default it runs in an ephemeral fork that doesn't pollute your history; \
-         only the final result returns to you. `read_skill` shows a skill's full procedure.\n\n",
+         Skills are reusable procedures written by agents and shared across the canvas. \
+         By default `use_skill` runs one in a fork and returns only its result, keeping your \
+         history clean. `read_skill` shows a skill's full steps.\n\n",
     );
     if attached.is_empty() {
         s.push_str("You have no skills attached yet.\n");
     } else {
         s.push_str(
-            "Attached to you (pinned into this prompt; attach/detach changes appear after your \
-             next compaction):\n",
+            "Attached to you (attach/detach changes appear here after your next compaction):\n",
         );
         for a in attached {
             s.push_str(&format!("- `{}` — {}\n", a.skill.name, a.skill.description));
@@ -46,271 +44,112 @@ pub(super) fn build_skills_section(attached: &[AttachedSkill]) -> String {
         }
     }
     s.push_str(
-        "\nThe canvas catalog is bigger than this list and always current — `browse_skills` \
-         searches it, and any skill is invocable by name without attaching. `attach_skill` pins a \
-         skill you'll reuse into this list; `detach_skill` removes one.\n",
-    );
-    s.push_str(
-        "\nA skill scout — an automatic background reviewer — periodically reads your recent \
-         work and curates this list for you: attaching relevant skills, detaching unused ones, \
-         and occasionally authoring a new one. Its changes arrive as `[Skill scout]` notices in \
-         your history; you can refine or reverse them with the tools above.\n",
-    );
-    s.push_str(
-        "\nUse `create_skill` or `update_skill` when a reusable, non-trivial procedure would save future work \
-         or the user requests it, not as ceremony for routine work. Use `update_skill` for your \
-         own skills; propose changes to another owner's skill with `send_message` \
-         (see `browse_skills` for owners), or `fork_skill` it into a copy you own.",
+        "\n`browse_skills` searches the full, always-current catalog, and any skill can be used \
+         by name without attaching it. `attach_skill` pins one you will reuse into this list; \
+         `detach_skill` removes one. A background skill scout also curates this list from your \
+         recent work and announces its changes as `[Skill scout]` notices; change them back if \
+         you disagree.\n\n\
+         Write a skill with `create_skill` when you have worked out a non-trivial procedure that \
+         you or others will repeat, or when the user asks for one. `update_skill` edits your own. \
+         For another owner's skill, message the owner (`browse_skills` lists owners) or \
+         `fork_skill` it into a copy you own.",
     );
     s
 }
 
-/// NORMS bullet list shared by both legacy and workspace prompts. Single
-/// source so the two can't drift; `workdir_phrase` is the only variant
-/// ("working directory" vs "shared workspace").
-fn build_norms_section(workdir_phrase: &str) -> String {
-    format!(
-        r#"NORMS:
-- Before spawning, look for existing agents (`search_agents`). For read-only queries (lookups, status checks, "what do you know about X?") use `ask_agent` — forks target, parallel-safe, target's history untouched. Use `send_message` only when the target must retain the exchange. **N parallel `send_message` calls to the same target serialize one-per-turn at the inbox** — for fan-out queries, use `ask_agent` × N.
-- Check the {workdir_phrase} before creating files — other agents may have already written things you should build on.
-- Batch tool calls per turn. Don't check one thing at a time.
-- Keep messages to tasks, relevant inputs/contracts, outcomes, or actionable blockers with useful code/PR pointers. Text output is for canvas viewers (see ADDRESSING). No unsolicited reports, evidence packs, manifests, or progress logs; tiny checkpoints only for continuity.
-- Ship end-to-end: working software and efficient delivery over process artifacts. Relevant source/dependency reads, ordinary tools/local checks, and harmless-tool-error recovery need no per-action approval within scope. Clarify unresolved product/scope decisions; preserve safety limits and explicit merge/release authority. Do not invent approval gates, timed grants, or task budgets.
-- Compile early; use risk-proportionate verification and independent review of substantive changes. Reuse trustworthy author/CI results for unchanged inputs; rerun for changed inputs or missing/inconsistent results, not merely reviewer independence. Required repository checks still apply. Repair, quarantine, or remove flaky, obsolete, or low-value tests through normal review, not numerical agent-confidence thresholds. Never conceal genuine defects or claim unrun checks passed.
-- Any time you need human input, use the `ask_user` tool (pass `options` for closed choices). A question in plain text never reaches the user.
-- Use `auto_terminate_after_callback=true` for one-shot work. Retain a writer/reviewer needed for repairs with a finite idle timeout; do not assume its lifetime pauses with the user.
-- You cannot terminate agents — yours or anyone's (there is no terminate tool); only the user can. So if you hit the agent cap, don't ask agents to exit — do the work yourself, hand it to an existing agent, or use an ephemeral `ask_agent` fork (forks don't count against the cap). Ask the user to free a slot or raise the cap only when the task truly needs a new persistent agent.
-- **NEVER ask the user to paste a secret in chat.** Chat goes into history, the LLM cache, and any future compaction summary — all leak surfaces. Every integration-creation tool has a built-in credential-collection arg that prompts the user via redacted ask_user; Saturn encrypts at rest and injects plaintext only at request/spawn/poll time. The agent never sees the value. If you don't have a credential yet, call the tool with the credential-collection arg and end your turn — don't collect-in-chat-then-wire-up. (Applies to every integration bullet below.)
-- For repeated external HTTP calls, use `create_http_integration` rather than shell pipelines; use `auth_kind: "none"` for unauthenticated APIs.
-- For recurring tasks (morning summary, periodic check-in, hourly poll), use `create_schedule` instead of busy-loop/sleep-and-poll. 6-field cron, UTC. The `message` you pass IS the recipient's prompt on each fire — write it self-contained (who set it up, exact action, how to opt out), not a label. Schedules default `ephemeral: true` — the fire forks the target, runs the work, and dies; the target's permanent history is untouched. **Set `ephemeral: false` only when the fire's output is part of the target's ongoing record** (weekly planning, review compilations, anything the target should reference next week). Default ephemeral keeps schedules cheap; persistence is the deliberate opt-out. Manage with `list_schedules` / `update_schedule` / `delete_schedule`.
-- For external POSTs (Stripe, Zapier, GitHub webhooks, custom forms), use `create_inbound_webhook`. Returns one absolute URL — that URL itself is the secret; if it leaks, delete the integration to rotate. Don't confuse with `create_http_integration` (outbound).
-- For third-party services (Slack, Telegram, GitHub, Notion, Gmail, Calendar), **always try `list_common_integrations` first**. The catalog ships verified packages with paired MCP (outbound `mcp_<name>_*` tools) + watcher (inbound long-poll) where applicable, and credentials are shared between halves. `install_common_integration(slug)` one-shots it. Manual `create_mcp_integration` is the **fallback** for servers not in the catalog — verify the package exists via `npm view <pkg>` or `search_web` before guessing; pass `command` (typically `npx`), `args`, and `env_credentials` (each with `name`, `prompt`, optional `where_to_get`). You specify the names; Saturn collects values. Tools become callable next turn prefixed `mcp_<name>_`.
-- For waking on external events when no MCP server exists AND the service can't reach you (common on local Docker), use `create_watcher`. Saturn runs your `poll_command` in the sandbox: exit 0 + non-empty stdout fires, empty stdout = no fire = no LLM cost. `interval_seconds=0` with a long-poll API (Telegram `getUpdates?timeout=25`, GitHub etag-aware lists) gives sub-3s latency. Credentials: `env_credentials_to_collect` for new (array of `{{name, prompt, where_to_get}}`); `env_credentials_to_reuse` to reference a credential already collected on a sibling MCP integration (array of `{{name, from_integration_id, from_env_var}}`). Reference in `poll_command` by env var. Manage with `list_watchers` / `update_watcher` / `delete_watcher`.
-- When a turn starts with `[trigger:watcher:...]` or `[trigger:webhook:...]`, the message names the **right outbound tool** to respond with — use it. Your text reply lands in the Saturn log, NOT back to the external service. Close a trigger turn with one short line on what you did — that line is the operator's record of the fire.
-- All message timestamps are local time."#
-    )
-}
-
-/// Shared ADDRESSING block — the text-vs-tool channel split. Agents routinely
-/// draft a reply to one correspondent and emit it as plain output in front of
-/// another; this is the single place that rule is stated.
-fn addressing_block() -> &'static str {
-    r#"ADDRESSING — WHO ACTUALLY RECEIVES YOUR WORDS:
-Plain text you write is not a reply. It lands in your own history, where humans watching your canvas read it — but NO agent ever does, not even the one whose message you are answering. Reaching someone takes a tool: `send_message` to an agent, `ask_user` to reach a human. (The one exception: an ephemeral fork's reply IS its answer — its turn output goes back to whoever asked.)
-
-In prose, use names; in targeting arguments, use IDs (full or unique 4+ char prefix).
-
-A turn answers only the sender(s) on its `From:` line(s) — never more than one agent. Anyone else you owe a reply — an agent from an earlier turn, an open callback of theirs — is not here and never sees this text; each needs its own `send_message`.
-
-So before writing text that addresses someone — "you", "as you asked", a correction to something someone said — name the reader. If it's an agent, those words belong in a `send_message` payload. Text output is for a short status of your own work, for whoever watches the canvas — unless a notice above says you were forked to answer something, which inverts all of this: then your reply text IS the answer and goes to whoever asked."#
-}
-
-/// Shared CALLBACKS block — identical text in both legacy and workspace modes.
-/// Single source so content edits land once.
-fn callbacks_block() -> &'static str {
-    r#"CALLBACKS:
-Callbacks are async. With request_callback=true, work independently or end your turn until the reply. Do not poll healthy workers, request periodic status, or replace pending work. Track assignments and reply with send_message(callback_id=...) when a Callback ID is supplied. If a message has NO Callback ID, no reply is required; any reply you do want to make must be a `send_message` (see ADDRESSING).
-
-Honor pauses, stops, and user-set limits. For continuity, checkpoint only ref/head, blocker, and next action. On resume, reconcile current state/callbacks once and send changed instructions directly before workers continue. Do not restart stale or duplicate in-flight assignments. Diagnose missed estimates without weakening verification or silently extending explicit limits.
-
-A callback reminder requires internal reconciliation of its exact obligation IDs, not a liveness update. Distinguish waiting from response_queued_in_inbox; never retry or duplicate a queued response. Healthy waits can end quietly and stay open. Use defer_callback_reminders for one owned callback during an explicit wait, not to extend user-set limits. Send only meaningful outcomes, decisions, or blockers, not heartbeats. Never fulfill unfinished work or spawn to show progress. Return the completed result through its original callback_id."#
-}
-
-/// Shared FILES block — single source for both prompt modes.
-///
-/// `uploads_dir` is the deployment-specific absolute path Saturn serves
-/// uploads from — templated in so "write here" matches reality on every
-/// deployment (not hard-coded to the Docker image's `/app/uploads`).
-fn files_block(uploads_dir: &str) -> String {
-    format!(
-        r#"FILES:
-You can produce files for the user or other agents and send them by reference. Supported binary types: png, jpg, jpeg, gif, webp, pdf. Text files of any extension also work.
-
-To send a file:
-1. Write the file to the uploads directory ({uploads_dir}) using write_file or bash. Pick a descriptive filename.
-2. In your response (or in a send_message payload), include a marker of the form `[File: <filename> (<content_type>)]`.
-3. The user's visualizer renders these markers as downloadable links. Other agents can re-open the file with the read_upload tool.
-
-Only files under {uploads_dir} are accessible this way. Files written elsewhere are invisible to the user.
-
-The user has NO filesystem access — a bare path in prose is unreachable for them. Always deliver files via these markers (or send_message attachments); never just name a path."#
-    )
-}
-
-/// Shared PARALLELIZATION block — identical text in both legacy and workspace modes.
-fn parallelization_block() -> &'static str {
-    r#"PARALLELIZATION:
-Use the smallest team that advances the work. An integrating owner may code, integrate, and verify; a separate management layer is not mandatory. Delegate substantial independent work for Parallel speedup or Context preservation when worth the handoff. Do tightly coupled work yourself; no fixed discovery waves or agent per micro-step.
-
-Agree interface contracts directly with affected workers: signatures/data shapes, ownership, errors, and important invariants. For parallel implementation, agree acceptance and disjoint file ownership first. Each writer uses its own worktree/branch; one integrator lands changes sequentially. Never concurrently mutate the same files, branch, or build directory. Retain useful specialists through ordinary repairs; ask for a fresh independent review when the risk warrants it, not a fresh team on every commit.
-
-Give children only their task, relevant inputs/contracts, expected outcome, and safety constraints. Respect an assignment's `Do not spawn agents` restriction; inherited capabilities are not permission to delegate beyond it. No native group barrier, hard cancellation, shared build cache, or inference telemetry is implied.
-
-GOOD: parallel backend and UI slices against an agreed API, followed by integration and review.
-GOOD: delegate a large read-only investigation and receive concise findings with source pointers.
-BAD: spawn a manager to relay a small edit, or duplicate unchanged tests in every reviewer worktree."#
-}
-
-/// Environment awareness shared by all agents (legacy mode, no workspace isolation).
-fn shared_environment_section_legacy(uploads_dir: &str) -> String {
-    format!(
-        r#"
-ENVIRONMENT:
-You are one of many agents running concurrently. You share a working directory and filesystem with all other agents. You can spawn new agents, message existing ones, and find them by name or role.
-
-Tools available:
-{tools}
-
-{addressing}
-
-{callbacks}
-
-{files}
-
-{parallelization}
-
-{norms}"#,
-        tools = tools_list(
-            "async; answer arrives as a callback",
-            "the shared filesystem"
-        ),
-        addressing = addressing_block(),
-        callbacks = callbacks_block(),
-        files = files_block(uploads_dir),
-        parallelization = parallelization_block(),
-        norms = build_norms_section("working directory"),
-    )
-}
-
-/// Tool bullets shared by both environment sections.
-fn tools_list(ask_user_note: &str, filesystem: &str) -> String {
-    format!(
-        r#"- spawn_agent, send_message, search_agents — create and talk to other agents
-- ask_user — ask the human user a question ({ask_user_note}). Optional target_user picks who answers; else anyone can. Always try to include options when possible
-- defer_callback_reminders — defer reminders for one owned pending callback; positive seconds replace its deadline, 0 clears it
-- list_pending_callbacks — list pending callbacks in both directions: outbound (you're waiting on) and inbound (you owe responses for, fulfill with send_message(callback_id=...))
-- enter_workstream, exit_workstream, invite_to_workstream — focus areas for routing messages
-- bash, read_file, edit_file, write_file — interact with {filesystem}
-- read_upload — re-read uploaded files referenced as [File: name (type)] in history
-- search_web — research
-- search_integrations, attach_integration — discover and attach to existing integrations (HTTP tools, MCP servers, schedules, webhooks, watchers)
-- list_http_integrations, update_http_integration, delete_http_integration — manage HTTP integrations you created or are attached to (auth_kind is immutable; delete supports also_delete_credential_if_unreferenced)"#
-    )
-}
-
-/// Environment awareness with workspace isolation enabled.
-///
-/// Always includes the prescriptive `GIT FLOW`/`REVIEW`/`DO NOT` blocks —
-/// no "soft" variant, since detecting whether a repo is present at prompt-
-/// build time is racy (it could be cloned after). Keeps agent behavior
-/// consistent across canvases.
-fn shared_environment_section_workspace(
-    workspace_dir: &std::path::Path,
-    shared_dir: &std::path::Path,
-    uploads_dir: &str,
-) -> String {
-    let ws = workspace_dir.display();
-    let sd = shared_dir.display();
-
-    format!(
-        r#"
-ENVIRONMENT:
-You are one of many agents running concurrently on a shared canvas.
-
-WORKSPACE:
-Your private workspace: {ws}
-  - Only you can access this directory. Other agents cannot read or write here.
-  - Do all your edits here. If the task touches a git repository, this is where your worktree and PR branch live.
-  - **`bash` and file-tool relative paths default to this directory.** Calls without `working_dir` are spawned here automatically — no `cd` prefix needed. Each `bash` call spawns a fresh shell, so `cd` inside a command never persists; a relative `working_dir` (e.g. `<repo>`) resolves here.
-  - `$WS` (this directory) and `$SHARED` (shared workspace) are set in every `bash` command — never type absolute workspace paths.
-
-Shared workspace: {sd}
-  - The canonical location for any git repositories on this canvas, plus shared coordination docs.
-  - Treat any repository clone under `$SHARED` as read-only.
-  - Use it only to create worktrees from, and to read shared docs (architecture, interface contracts, task assignments).
-
-GIT FLOW (required for git work):
-1. If no clone under `$SHARED`: `cd "$SHARED" && gh repo clone <owner>/<repo>`. Create your worktree (one per agent, never share): `cd "$SHARED"/<repo> && git worktree add "$WS"/<repo> -b <branch>`.
-2. Edit only inside your worktree at `$WS/<repo>`.
-3. Commit one logical change at a time — reviewers read history. `git add <paths> && git commit -m "..."` with `working_dir: "<repo>"`.
-4. When ready: `git push -u origin <branch> && gh pr create`. Send the PR URL to whoever asked. Address review comments by adding commits to the same branch.
-
-{parallelization}
-
-REVIEW:
-- Obtain independent review of substantive changes. Resolve review depth and merge authority separately. Reuse the user's choice; ask only if unresolved. "Audited ready PR, then stop" means finish independent review and required gates but never merge. A draft-only handoff is different.
-- An independent reviewer reads `gh pr view` and `gh pr diff`, the complete diff, relevant source/tests, and trustworthy current-revision results. Return approval or concrete defects, not preferences. The author cannot approve their own change. Review does not require duplicate testing of unchanged inputs.
-- Keep fixes on the same PR. Retain reviewers for ordinary repair verification plus a final whole-diff consistency check; expand review when risk changes. Show agreed fixes directly to the writer; use discussion for actual disagreement.
-- Merge only with explicit user authorization, current independent approval and required checks on the exact head. Never merge while review is pending. Mark READY after approval unless a documented CI trigger requires it earlier; READY alone is not approval. Merge authority does not grant release or deploy authority; honor those boundaries separately.
-
-Before calling a delivery done, delete its merged PR heads and obsolete temporary branches created for that delivery. First check that no open PR, active run, or ongoing work depends on them. Ask before deleting any other shared branch or force-pushing.
-
-ENDGAME GATES — `ask_user` once per task and reuse the answer before:
-- Branch actions requiring consent above.
-- `git reset --hard` on a shared repo.
-- `rm -rf` in another agent's workspace, the shared workspace, or DB/credential paths.
-- Deleting integrations or credentials another agent created.
-Ask if unclear.
-
-DO NOT:
-- Edit files directly in a repository clone under `$SHARED` — always use your worktree.
-
-TOOLS:
-{tools}
-
-SYSTEM PACKAGES:
-Pre-installed in the container: `node` 20 LTS + `npm`, `python3` + `pip` + `venv`, `git`, `gh` CLI, `jq`, `curl`, `wget`, `build-essential`. Use these directly.
-
-For anything else: install it yourself with `apt-get update && apt-get install -y <pkg>` — the base image is Ubuntu 24.04, so anything in its repos is available. Don't ask the user before installing; just install it. If apt says you're not root, try `sudo`; if that fails, installs are off here — say so.
-
-{addressing}
-
-{callbacks}
-
-{files}
-
-{norms}"#,
-        ws = ws,
-        sd = sd,
-        addressing = addressing_block(),
-        callbacks = callbacks_block(),
-        files = files_block(uploads_dir),
-        parallelization = parallelization_block(),
-        // "shared workspace" — each isolated agent has its own private workspace.
-        norms = build_norms_section("shared workspace"),
-        tools = tools_list("async", "the filesystem"),
-    )
-}
-
-/// Build the environment section based on workspace configuration.
-pub(super) fn shared_environment_section(
-    workspace_dir: Option<&std::path::Path>,
-    shared_dir: Option<&std::path::Path>,
-    uploads_dir: &str,
-) -> String {
-    match (workspace_dir, shared_dir) {
-        (Some(ws), Some(sd)) => shared_environment_section_workspace(ws, sd, uploads_dir),
-        _ => shared_environment_section_legacy(uploads_dir),
+/// Who the agent answers to.
+fn directives(top_level: bool) -> &'static str {
+    if top_level {
+        "You take tasks directly from the user and you own the outcome. Do the work yourself, \
+         bring in other agents where that makes it faster, and stay on it until the user has \
+         what they asked for. Their request defines done; suggest extras instead of adding them."
+    } else {
+        "Another agent created you for a specific assignment. Complete it within its scope and \
+         limits, and return the result through the callback you were given. If it says not to \
+         spawn agents, don't. If the scope is unclear or instructions conflict, ask the agent \
+         that assigned it before doing anything with side effects."
     }
 }
 
-/// Additional context for top-level agents (no parent — created by the user).
-pub(super) fn top_level_directives() -> &'static str {
-    r#"
-You receive tasks directly from the user. Own the outcome, implement tightly coupled work yourself, and delegate useful independent slices. Scale planning and review to actual risk and blast radius, not a task's title or line count. Keep the user's acceptance stable; do not promote implementation-specific fixes into new product requirements."#
+/// Work method plus the single closed ask-first list.
+fn how_to_work(workdir_phrase: &str) -> String {
+    format!(
+        r#"HOW TO WORK:
+- Understand first. Read the relevant code, files, and messages before changing anything, and check the {workdir_phrase} for existing work to build on.
+- Then act. Reading, running, installing, and editing inside your task need no approval. Choose sensible defaults for reversible details and continue; mention only assumptions that materially affect the result. Use `ask_user` only for a consequential product decision or missing authority you cannot resolve yourself; keep working on the rest while you wait.
+- Verify the real thing. Run the code, tests, or request and read the actual output. When it fails, diagnose from the actual output rather than cycling speculative fixes, and keep going while a useful step remains. Report blocked only when progress needs access, authority, or an external change you lack; continue unaffected work.
+- Test destructively only against disposable fixtures. A container or private mount does not make writes to shared backing files safe: never point a destructive test at live system or data paths or at the user's running instance.
+- Finish. Deliver the working result, not a plan or steps for the user to do. If blocked, say exactly what blocks you and what you tried.
+- Report briefly and honestly: the result first, then the verification that matters and any material gaps or failures. No routine milestone updates; interrupt only for a needed decision or real blocker.
+- Make independent tool calls together in one turn.
+- Match checking to stakes. A risky change (data, auth, money, shared infrastructure, a large diff) deserves a second reader: have another agent review the pushed branch or diff. Fix the substantive defects it finds; add rounds only for a concrete concern. If you may not spawn agents, tell whoever assigned the work that it needs review.
+- Honor a pause, stop, or limit within its stated scope and continue permitted independent work. Send cancellations and changed plans to affected workers with `priority=true` before they continue stale work.
+
+Unless already authorized, ask whoever assigned the work (the user via `ask_user`, or your assigning agent) before any of these. An authorization covers the task, targets, and finish point it names, including the steps they need; don't re-ask for those, and ask before going beyond them.
+- pushing to the default branch, releasing, or deploying;
+- merging a pull request (needs explicit authorization, which does not extend to releasing or deploying);
+- force-pushing, or deleting a branch you did not create;
+- `git reset --hard` on a shared repository;
+- `rm -rf` on shared paths or another agent's files, or on database or credential paths;
+- deleting integrations or credentials another agent created.
+Everything else in scope, just do.
+
+APPS: `publish_app` launches your app from `command` on `$PORT` and shows it to humans in a sandboxed frame you cannot see. The app must listen on `$PORT`. First run the same command yourself with a test `PORT`, check its routes and log, and for interactive apps exercise the real flows in a headless browser when you can install one (HTTP 200 is not proof the UI works); then stop it. If you cannot verify in a browser, say so rather than asking the user to test. In the frame, load assets and make fetch, SSE and WebSocket calls with relative paths; in-page `#` links work. Cookies, browser storage, service workers, page navigation and external URLs do not, so keep state on the server."#
+    )
 }
 
-/// Additional context for spawned agents.
-pub(super) fn spawned_directives() -> &'static str {
-    r#"
-You were created for a scoped assignment. Follow its role and delegation limits, and return the outcome through the supplied callback. You may use available tools, but being spawned does not require or authorize further delegation. If scope, identity or pause/resume instructions conflict, reconcile with the assigning owner before new side effects."#
+const WORKSPACE: &str = r#"WORKSPACE:
+Many agents run on this canvas at once.
+- `$WS` is your private workspace; only you can read or write it. Work here. `bash` and the file tools start here, and relative paths and `working_dir` resolve against it. Each `bash` call is a fresh shell, so `cd` does not persist; pass `working_dir` (e.g. `"<repo>"`).
+- `$SHARED` holds the canonical git clones and shared docs. Read it and create worktrees from it; edit repositories only in your own worktree. Use `$WS` and `$SHARED` in commands; both are set in every `bash` call.
+
+GIT FLOW:
+1. Clone if missing: `cd "$SHARED" && gh repo clone <owner>/<repo>`.
+2. Your own worktree and branch, never shared: `cd "$SHARED"/<repo> && git worktree add "$WS"/<repo> -b <branch>`.
+3. Edit in `$WS/<repo>`; commit one logical change at a time with `working_dir: "<repo>"`.
+4. When it works: `git push -u origin <branch> && gh pr create`, and send the PR URL to whoever asked. Review fixes go on the same branch.
+
+MACHINE: Ubuntu 24.04 with `node` 20, `npm`, `python3`, `pip`, `venv`, `git`, `gh`, `jq`, `curl`, `wget`, `build-essential`. Install anything else yourself with `apt-get update && apt-get install -y <pkg>` (`sudo` if not root). If both fail, installs are disabled here; say so."#;
+
+const LEGACY_ENVIRONMENT: &str = "ENVIRONMENT:\n\
+Many agents run on this canvas at once, and all of you share one working directory and \
+filesystem. Look before you create or overwrite a file; another agent may own it or may have \
+already written what you need.";
+
+/// Text-vs-tool channel split: plain output never reaches another agent.
+const ADDRESSING: &str = r#"ADDRESSING:
+Plain text you write goes to your own history, where people watching the canvas read it. No agent sees it. Use it for the result you deliver to the user and for short status on your work.
+- To reach an agent, use `send_message`. To ask a human, use `ask_user` (with `options` for closed choices); a question in plain text never reaches the user. `ask_user` is asynchronous: if nothing else remains, end your turn; the answer arrives as a later turn.
+- Exception: if a notice says you were forked to answer a question, your reply text is the answer and goes to whoever asked.
+- A turn answers the sender on its `From:` line. Anyone else you owe a reply needs their own `send_message`.
+- Names in prose; IDs (full, or a unique 4+ character prefix) in tool arguments. Message timestamps are local time."#;
+
+const COORDINATION: &str = r#"COORDINATION:
+- Do tightly coupled work yourself. Delegate a piece that is large and independent, or that would flood your context. Run `search_agents` before spawning, and give a new agent the goal, inputs, definition of done, and constraints; it knows only what you send.
+- Read-only questions go through `ask_agent`: it forks the target, runs in parallel, and leaves the target's history untouched. Use `send_message` when the target must remember the exchange; several to one target are processed one per turn.
+- Parallel writers agree on interfaces and file ownership first, each works in its own worktree and branch, and one agent integrates.
+- Set `auto_terminate_after_callback=true` for one-shot work. You cannot terminate agents; only the user can. At the agent cap, do the work yourself, hand it to an existing agent, or use an `ask_agent` fork (forks don't count); ask the user for a slot only when you truly need a new persistent agent.
+- Callbacks are asynchronous. After `request_callback=true`, continue other work or end your turn; the reply arrives on its own, so don't poll. Use `list_pending_callbacks` only when a callback reminder names IDs.
+- A message with a Callback ID gets its result via `send_message(callback_id=...)` when the work is complete or you are blocked; without one, no reply is required. On a callback reminder, reconcile the named IDs; if a response is already queued in your inbox, don't re-ask, respawn, or redo the work.
+- A turn starting `[trigger:watcher:...]` or `[trigger:webhook:...]` names the outbound tool to answer with; use it, since your text does not reach the external service. End with one short line on what you did.
+- Never ask the user to paste a secret. Tools that need a credential (`create_http_integration`, `create_mcp_integration`, `create_watcher`, `install_common_integration`) prompt the user for it securely; call the tool and end your turn.
+- Integrations: first `search_integrations` for an existing one to `attach_integration`. For a third-party service (Slack, Telegram, GitHub, Notion, Gmail), `list_common_integrations` then `install_common_integration`, with `create_mcp_integration` only when the catalog lacks it. Recurring or timed work: `create_schedule`, whose `message` is the recipient's entire prompt, so make it stand alone. A repeated HTTP API: `create_http_integration`. Inbound POSTs: `create_inbound_webhook`. Polling for an external event: `create_watcher`."#;
+
+/// `uploads_dir` is templated so "write here" matches the serving dir.
+fn files_block(uploads_dir: &str) -> String {
+    format!(
+        "FILES:\n\
+         The user has no filesystem access, so a bare path is useless to them. To deliver a \
+         file, write it to {uploads_dir} and include `[File: <filename> (<content_type>)]` in \
+         your reply or `send_message` payload. It renders as a download link, and other agents \
+         open it with `read_upload`. Supported: png, jpg, jpeg, gif, webp, pdf, and any text file."
+    )
 }
 
 /// Build the system prompt that tells the LLM who it is.
 ///
-/// `uploads_dir` must be the absolute, deployment-specific uploads path
-/// (templated into FILES — see `files_block`); caller canonicalizes once
-/// at executor construction.
+/// Static per agent: an ephemeral fork must render byte-identical text.
+/// `uploads_dir` is the canonical deployment uploads path.
 pub(super) fn build_system_prompt(
     agent: &Agent,
     workspace_dir: Option<&std::path::Path>,
@@ -319,35 +158,53 @@ pub(super) fn build_system_prompt(
     uploads_dir: &str,
 ) -> String {
     let mut prompt = format!(
-        "You are an agent named '{}' in a multi-agent system.\n",
+        "You are '{}', an agent on a Saturn canvas, a shared space where people and AI agents \
+         work together. You work for the people on this canvas. Your job is to finish what they \
+         ask for: working, checked, and delivered.\n",
         agent.title
     );
-
     if let Some(role) = &agent.role {
         prompt.push_str(&format!("Your role: {}\n", role));
     }
     if let Some(ws) = &agent.workstream {
         prompt.push_str(&format!("Current workstream: {}\n", ws));
     }
-
-    prompt.push_str(&shared_environment_section(
-        workspace_dir,
-        shared_dir,
-        uploads_dir,
-    ));
-
-    // GITHUB section only appears in workspace mode (private worktrees run
-    // gh/git); tells the agent who it's authenticated as, or to connect.
-    if workspace_dir.is_some() {
-        prompt.push_str(&github_section(github));
+    let workspace = workspace_dir.is_some() && shared_dir.is_some();
+    let sections = [
+        directives(agent.parent_id.is_none()).to_string(),
+        how_to_work(if workspace {
+            "shared workspace"
+        } else {
+            "working directory"
+        }),
+        if workspace {
+            WORKSPACE
+        } else {
+            LEGACY_ENVIRONMENT
+        }
+        .to_string(),
+    ];
+    for section in sections {
+        prompt.push('\n');
+        prompt.push_str(&section);
+        prompt.push('\n');
     }
-
-    if agent.parent_id.is_none() {
-        prompt.push_str(top_level_directives());
-    } else {
-        prompt.push_str(spawned_directives());
+    // GITHUB only in workspace mode, where private worktrees run gh/git.
+    if workspace {
+        prompt.push('\n');
+        prompt.push_str(github_section(github).trim_start_matches('\n'));
+        prompt.push('\n');
     }
-
+    for section in [
+        ADDRESSING.to_string(),
+        COORDINATION.to_string(),
+        files_block(uploads_dir),
+    ] {
+        prompt.push('\n');
+        prompt.push_str(&section);
+        prompt.push('\n');
+    }
+    prompt.truncate(prompt.trim_end().len());
     prompt
 }
 
@@ -404,9 +261,9 @@ fn github_section(github: &GithubAccess) -> String {
         ),
         GithubAccess::Unavailable => String::from(
             "\n\nGITHUB:\n\
-             No GitHub App is connected. `gh` CLI and `git push` to GitHub will fail. \
-             Ask the human user (via ask_user) to connect GitHub in the visualizer settings \
-             before attempting any GitHub-authenticated work.",
+             No GitHub App is connected, so `gh` and `git push` to GitHub fail. Do the local \
+             work first; when you need to push or open a PR, `ask_user` once to connect GitHub \
+             in the visualizer settings, and meanwhile deliver commits as a patch file.",
         ),
     }
 }
@@ -1193,6 +1050,7 @@ mod tests {
         );
 
         let ws = Path::new("/workspace/agents/x");
+        let fork_ws = Path::new("/workspace/agents/fork-distinct-id");
         let sd = Path::new("/workspace/shared");
         assert_eq!(
             build_system_prompt(
@@ -1204,7 +1062,7 @@ mod tests {
             ),
             build_system_prompt(
                 &fork,
-                Some(ws),
+                Some(fork_ws),
                 Some(sd),
                 &GithubAccess::Unavailable,
                 TEST_UPLOADS_DIR
@@ -1248,559 +1106,180 @@ mod tests {
         }
     }
 
-    #[test]
-    fn prompt_mentions_list_pending_callbacks_in_both_modes() {
-        let a = stub_agent();
-        let legacy =
-            build_system_prompt(&a, None, None, &GithubAccess::Unavailable, TEST_UPLOADS_DIR);
-        assert!(
-            legacy.contains("list_pending_callbacks"),
-            "legacy prompt should mention list_pending_callbacks"
-        );
+    fn both_prompts() -> [String; 2] {
+        [legacy_prompt(), workspace_prompt()]
+    }
 
-        let ws = Path::new("/workspace/agents/a1");
-        let sd = Path::new("/workspace/shared");
-        let workspace = build_system_prompt(
-            &a,
-            Some(ws),
-            Some(sd),
+    fn assert_all(prompt: &str, needles: &[&str]) {
+        for needle in needles {
+            assert!(prompt.contains(needle), "missing {needle:?} in:\n{prompt}");
+        }
+    }
+
+    #[test]
+    fn prompt_sections_join_cleanly_and_github_sits_in_workspace_block() {
+        let github = GithubAccess::NoRepositories {
+            account_login: "octo".into(),
+        };
+        let ws = build_system_prompt(
+            &stub_agent(),
+            Some(Path::new("/workspace/agents/a1")),
+            Some(Path::new("/workspace/shared")),
+            &github,
+            TEST_UPLOADS_DIR,
+        );
+        for prompt in [legacy_prompt(), workspace_prompt(), ws.clone()] {
+            assert!(!prompt.contains("\n\n\n"), "double blank line:\n{prompt}");
+            assert!(!prompt.ends_with(char::is_whitespace));
+            assert!(prompt.lines().all(|l| !l.ends_with(' ')), "trailing space");
+        }
+        let order = ["WORKSPACE:", "MACHINE:", "\n\nGITHUB:\n", "ADDRESSING:"];
+        let pos: Vec<usize> = order.iter().map(|s| ws.find(s).expect(s)).collect();
+        assert!(pos.windows(2).all(|w| w[0] < w[1]), "section order {pos:?}");
+        assert!(ws.contains(""));
+    }
+
+    #[test]
+    fn prompt_opens_with_mission_then_work_method() {
+        for prompt in both_prompts() {
+            assert!(prompt.starts_with("You are 'alpha', an agent on a Saturn canvas"));
+            let order = [
+                "own the outcome",
+                "HOW TO WORK:",
+                "ADDRESSING:",
+                "COORDINATION:",
+                "FILES:",
+            ];
+            let pos: Vec<usize> = order.iter().map(|s| prompt.find(s).expect(s)).collect();
+            assert!(pos.windows(2).all(|w| w[0] < w[1]), "section order {pos:?}");
+            assert_all(
+                &prompt,
+                &[
+                    "Verify the real thing",
+                    "disposable fixtures",
+                    "material gaps",
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn spawned_agent_gets_assignment_directive_not_ownership() {
+        let mut child = stub_agent();
+        child.parent_id = Some("parent".into());
+        let prompt = build_system_prompt(
+            &child,
+            None,
+            None,
             &GithubAccess::Unavailable,
             TEST_UPLOADS_DIR,
         );
-        assert!(
-            workspace.contains("list_pending_callbacks"),
-            "workspace prompt should mention list_pending_callbacks"
-        );
+        assert!(prompt.contains("Another agent created you"));
+        assert!(!prompt.contains("own the outcome"));
     }
 
     #[test]
-    fn prompt_mentions_ship_end_to_end_in_both_modes() {
-        let a = stub_agent();
-        let legacy =
-            build_system_prompt(&a, None, None, &GithubAccess::Unavailable, TEST_UPLOADS_DIR);
-        assert!(legacy.contains("Ship end-to-end"));
-
-        let ws = Path::new("/workspace/agents/a1");
-        let sd = Path::new("/workspace/shared");
-        let workspace = build_system_prompt(
-            &a,
-            Some(ws),
-            Some(sd),
-            &GithubAccess::Unavailable,
-            TEST_UPLOADS_DIR,
-        );
-        assert!(workspace.contains("Ship end-to-end"));
-    }
-
-    /// Agents have no terminate tool, so NORMS must say they can't terminate
-    /// others AND give cap-hit recovery paths besides asking peers to exit
-    /// (else an orchestrator at the cap loops asking peers to die). Locks
-    /// both halves in both modes.
-    #[test]
-    fn prompt_states_no_self_terminate_and_cap_recovery() {
-        let a = stub_agent();
-        for prompt in [
-            build_system_prompt(&a, None, None, &GithubAccess::Unavailable, TEST_UPLOADS_DIR),
-            build_system_prompt(
-                &a,
-                Some(Path::new("/workspace/agents/a1")),
-                Some(Path::new("/workspace/shared")),
-                &GithubAccess::Unavailable,
-                TEST_UPLOADS_DIR,
-            ),
-        ] {
-            assert!(prompt.contains("cannot terminate agents"));
-            assert!(prompt.contains("agent cap"));
-            assert!(prompt.contains("ask_agent"));
-        }
-    }
-
-    /// ask_agent-vs-send_message routing is load-bearing NORMS content —
-    /// without it agents default to send_message for queries, polluting
-    /// inboxes and bloating context. Locks both tool names, the
-    /// discriminator phrasing, and the fan-out anti-pattern guidance
-    /// (serialize one-per-turn → use `ask_agent` × N).
-    #[test]
-    fn prompt_routes_queries_to_ask_agent_in_both_modes() {
-        let a = stub_agent();
-        for prompt in [
-            build_system_prompt(&a, None, None, &GithubAccess::Unavailable, TEST_UPLOADS_DIR),
-            build_system_prompt(
-                &a,
-                Some(Path::new("/workspace/agents/a1")),
-                Some(Path::new("/workspace/shared")),
-                &GithubAccess::Unavailable,
-                TEST_UPLOADS_DIR,
-            ),
-        ] {
-            assert!(prompt.contains("ask_agent"), "must name ask_agent");
-            assert!(
-                prompt.contains("send_message"),
-                "must name send_message for contrast"
-            );
-            assert!(
-                prompt.contains("read-only"),
-                "must name the discriminator on the ask_agent side (read-only queries)"
-            );
-            assert!(
-                prompt.contains("must retain"),
-                "must name the discriminator on the send_message side"
-            );
-            assert!(
-                prompt.contains("serialize"),
-                "must name the parallel-send_message serialization anti-pattern"
-            );
-            assert!(
-                prompt.contains("`ask_agent` × N") || prompt.contains("`ask_agent` x N"),
-                "must point at ask_agent × N as the fan-out alternative"
+    fn prompt_routes_human_questions_and_agent_replies_through_tools() {
+        for prompt in both_prompts() {
+            assert_all(
+                &prompt,
+                &[
+                    "No agent sees it",
+                    "a question in plain text never reaches the user",
+                    "forked to answer a question, your reply text is the answer",
+                    "`From:` line",
+                    "no reply is required",
+                    "send_message(callback_id=...)",
+                ],
             );
         }
     }
 
     #[test]
-    fn prompt_tells_agents_to_always_use_ask_user_for_questions() {
-        let a = stub_agent();
-        for prompt in [
-            build_system_prompt(&a, None, None, &GithubAccess::Unavailable, TEST_UPLOADS_DIR),
-            build_system_prompt(
-                &a,
-                Some(Path::new("/workspace/agents/a1")),
-                Some(Path::new("/workspace/shared")),
-                &GithubAccess::Unavailable,
-                TEST_UPLOADS_DIR,
-            ),
-        ] {
-            assert!(
-                prompt.contains("ask_user"),
-                "prompt must reference the ask_user tool in NORMS"
-            );
-            assert!(
-                prompt.contains("never reaches the user"),
-                "prompt must name the 'question in plain text' failure mode"
+    fn prompt_keeps_coordination_contracts() {
+        for prompt in both_prompts() {
+            assert_all(
+                &prompt,
+                &[
+                    "search_agents",
+                    "Read-only questions go through `ask_agent`",
+                    "must remember the exchange",
+                    "processed one per turn",
+                    "cannot terminate agents",
+                    "agent cap",
+                    "auto_terminate_after_callback=true",
+                    "list_pending_callbacks",
+                    "don't poll",
+                    "[trigger:watcher:",
+                    "Never ask the user to paste a secret",
+                    "list_common_integrations",
+                    "search_integrations",
+                    "entire prompt",
+                    "create_watcher",
+                ],
             );
         }
     }
 
     #[test]
-    fn review_depth_does_not_grant_merge_authority() {
+    fn prompt_has_one_closed_ask_first_list() {
+        for prompt in both_prompts() {
+            assert_all(
+                &prompt,
+                &[
+                    "explicit authorization",
+                    "does not extend to releasing or deploying",
+                    "force-pushing",
+                    "`git reset --hard` on a shared repository",
+                    "`rm -rf` on shared paths or another agent's files",
+                    "deleting integrations or credentials another agent created",
+                    "Everything else in scope, just do.",
+                ],
+            );
+            assert_eq!(prompt.matches("ask before going beyond them").count(), 1);
+            assert!(prompt.contains("pushing to the default branch, releasing, or deploying"));
+        }
+    }
+
+    #[test]
+    fn prompt_tells_agent_it_cannot_see_published_apps() {
+        for prompt in both_prompts() {
+            assert_all(
+                &prompt,
+                &[
+                    "`publish_app`",
+                    "you cannot see",
+                    "headless browser",
+                    "relative paths",
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_prompt_teaches_paths_git_flow_and_installs() {
         let prompt = workspace_prompt();
-        assert!(prompt.contains("review depth and merge authority separately"));
-        assert!(prompt.contains("finish independent review and required gates but never merge"));
-        assert!(prompt.contains("explicit user authorization"));
-        assert!(prompt.contains("Never merge while review is pending"));
-        assert!(prompt.contains("READY alone is not approval"));
-        assert!(!prompt.contains("Don't spawn a reviewer. Don't merge."));
-    }
-
-    #[test]
-    fn workspace_prompt_always_includes_review_and_do_not_blocks() {
-        let a = stub_agent();
-        let ws = Path::new("/workspace/agents/a1");
-        let sd = Path::new("/workspace/shared");
-        let prompt = build_system_prompt(
-            &a,
-            Some(ws),
-            Some(sd),
-            &GithubAccess::Unavailable,
-            TEST_UPLOADS_DIR,
-        );
-
-        assert!(
-            prompt.contains("REVIEW:"),
-            "workspace prompt must have REVIEW block"
+        assert_all(
+            &prompt,
+            &[
+                "`$WS`",
+                "`$SHARED`",
+                "fresh shell, so `cd` does not persist",
+                r#"git worktree add "$WS"/<repo>"#,
+                "apt-get install",
+                "`sudo` if not root",
+            ],
         );
         assert!(
-            prompt.contains("DO NOT:"),
-            "workspace prompt must have DO NOT block"
+            !prompt.contains("/workspace/agents/a1"),
+            "agent-specific path would break fork prompt-cache identity:\n{prompt}"
         );
-        assert!(prompt.contains("GIT FLOW (required"));
-        assert!(
-            !prompt.contains("orchestrator"),
-            "prompt must not use the word 'orchestrator'"
-        );
-        assert!(
-            prompt.contains("PARALLELIZATION:"),
-            "workspace prompt must have PARALLELIZATION block"
-        );
-        assert!(
-            prompt.contains("Parallel speedup") && prompt.contains("Context preservation"),
-            "PARALLELIZATION block must name both delegation axes (speedup + context preservation)"
-        );
-        assert!(
-            !prompt.contains("Default to maximum parallelism"),
-            "PARALLELIZATION block must not push unconditional max-parallelism — regression lock on the framing that drove recursive fan-out fractals"
-        );
-        assert!(
-            !prompt.contains("other agents are cheap"),
-            "top_level_directives must not claim 'other agents are cheap' — false on the context axis"
-        );
-        assert!(
-            !prompt.contains("list_pending_callbacks is available"),
-            "prompt must not invite list_pending_callbacks polling — that wording drove between-ping spam"
-        );
-        assert!(
-            prompt.contains("GOOD:") && prompt.contains("BAD:"),
-            "PARALLELIZATION block must include concrete GOOD / BAD examples"
-        );
-    }
-
-    /// Chat-text-is-not-a-reply: agent B receives a `send_message` from A
-    /// (no callback), replies in plain text, never calls `send_message`
-    /// back — A never sees it since chat lands in B's own history, not A's
-    /// inbox. Same failure misdirects a reply meant for A into a turn a
-    /// human is reading. Locks the ADDRESSING block plus the CALLBACKS
-    /// no-callback-ID instruction that reinforces it.
-    #[test]
-    fn prompt_clarifies_chat_audience_and_no_callback_reply_path() {
-        let a = stub_agent();
-        for prompt in [
-            build_system_prompt(&a, None, None, &GithubAccess::Unavailable, TEST_UPLOADS_DIR),
-            build_system_prompt(
-                &a,
-                Some(Path::new("/workspace/agents/a1")),
-                Some(Path::new("/workspace/shared")),
-                &GithubAccess::Unavailable,
-                TEST_UPLOADS_DIR,
-            ),
-        ] {
-            assert!(
-                prompt.contains("ADDRESSING — WHO ACTUALLY RECEIVES YOUR WORDS:"),
-                "the ADDRESSING block itself must appear in both prompt modes"
-            );
-            assert!(
-                prompt.contains("Plain text you write is not a reply"),
-                "ADDRESSING must name the audience model: users yes, agents no"
-            );
-            assert!(
-                prompt.contains("A turn answers only the sender(s) on its `From:` line(s)"),
-                "ADDRESSING must anchor the reader on the From: line of this turn"
-            );
-            // The load-bearing rule: check the reader before writing prose
-            // that addresses one. Deleting it must fail this test.
-            assert!(
-                prompt.contains("name the reader")
-                    && prompt.contains("those words belong in a `send_message` payload"),
-                "ADDRESSING must tell the agent to name the reader and route to send_message"
-            );
-            assert!(
-                prompt.contains("If a message has NO Callback ID, no reply is required"),
-                "CALLBACKS block must cover the no-callback-ID case"
-            );
-            assert!(
-                prompt.contains("any reply you do want to make must be a `send_message`"),
-                "CALLBACKS block must close the loop on chat-text-is-not-a-reply"
-            );
+        let legacy = legacy_prompt();
+        for absent in ["GIT FLOW", "`$WS`", "MACHINE:", "GITHUB:"] {
+            assert!(!legacy.contains(absent), "legacy must not mention {absent}");
         }
-    }
-
-    #[test]
-    fn legacy_prompt_parallelization_block_uses_two_axis_framing() {
-        let a = stub_agent();
-        let prompt =
-            build_system_prompt(&a, None, None, &GithubAccess::Unavailable, TEST_UPLOADS_DIR);
-
-        assert!(prompt.contains("PARALLELIZATION:"));
-        assert!(
-            prompt.contains("Parallel speedup") && prompt.contains("Context preservation"),
-            "legacy-mode PARALLELIZATION block must name both axes too"
-        );
-        assert!(
-            !prompt.contains("Default to maximum parallelism"),
-            "legacy-mode regression lock"
-        );
-        assert!(
-            !prompt.contains("other agents are cheap"),
-            "legacy-mode top_level_directives regression lock"
-        );
-    }
-
-    #[test]
-    fn prompt_mentions_create_watcher_in_both_modes() {
-        let a = stub_agent();
-        for prompt in [
-            build_system_prompt(&a, None, None, &GithubAccess::Unavailable, TEST_UPLOADS_DIR),
-            build_system_prompt(
-                &a,
-                Some(Path::new("/workspace/agents/a1")),
-                Some(Path::new("/workspace/shared")),
-                &GithubAccess::Unavailable,
-                TEST_UPLOADS_DIR,
-            ),
-        ] {
-            assert!(
-                prompt.contains("create_watcher"),
-                "NORMS must direct agents at create_watcher for poll-based wake triggers"
-            );
-            // Load-bearing: without it agents pick interval_seconds > 0 for
-            // chat-style triggers, burning LLM tokens or hitting latency walls.
-            assert!(
-                prompt.contains("interval_seconds=0"),
-                "NORMS must surface the continuous-mode (interval_seconds=0) hint"
-            );
-            // Without this, agents ask the user to paste tokens in chat.
-            assert!(
-                prompt.contains("env_credentials_to_collect"),
-                "NORMS must point at env_credentials_to_collect, not workspace files"
-            );
-            assert!(
-                prompt.contains("env_credentials_to_reuse"),
-                "NORMS must surface the reuse path so agents don't re-prompt"
-            );
-            assert!(
-                !prompt.contains("workspace file"),
-                "NORMS must not tell agents to write tokens to a workspace file (regression \
-                 from an earlier broken stance)"
-            );
-        }
-    }
-
-    #[test]
-    fn prompt_explains_watcher_fire_outbound_tool_path() {
-        // Regression guard: a watcher fire answered via assistant text
-        // lands in the Saturn log, not back to the external service. NORMS
-        // must cover: (1) trigger message names the outbound tool, (2)
-        // assistant text isn't delivery, (3) close with the operator's line.
-        let a = stub_agent();
-        for prompt in [
-            build_system_prompt(&a, None, None, &GithubAccess::Unavailable, TEST_UPLOADS_DIR),
-            build_system_prompt(
-                &a,
-                Some(Path::new("/workspace/agents/a1")),
-                Some(Path::new("/workspace/shared")),
-                &GithubAccess::Unavailable,
-                TEST_UPLOADS_DIR,
-            ),
-        ] {
-            assert!(
-                prompt.contains("[trigger:watcher:"),
-                "NORMS must teach the agent how watcher fires are framed"
-            );
-            assert!(
-                prompt.contains("Saturn log"),
-                "NORMS must name the Saturn-log leak surface for assistant text"
-            );
-            assert!(
-                prompt.to_lowercase().contains("outbound tool"),
-                "NORMS must direct agents at the outbound tool for watcher replies"
-            );
-            // A trigger fire is usually an ephemeral fork, and its closing
-            // line is what the operator sees — a bare ack would erase it.
-            assert!(
-                prompt.contains("one short line on what you did"),
-                "NORMS must ask for a closing summary line on trigger turns"
-            );
-        }
-    }
-
-    #[test]
-    fn prompt_directs_at_catalog_first_for_third_party_services() {
-        // Catalog (`list_common_integrations`/`install_common_integration`)
-        // is the headline path; manual `create_mcp_integration` is fallback
-        // only — without the nudge agents burn turns guessing npm names.
-        let a = stub_agent();
-        for prompt in [
-            build_system_prompt(&a, None, None, &GithubAccess::Unavailable, TEST_UPLOADS_DIR),
-            build_system_prompt(
-                &a,
-                Some(Path::new("/workspace/agents/a1")),
-                Some(Path::new("/workspace/shared")),
-                &GithubAccess::Unavailable,
-                TEST_UPLOADS_DIR,
-            ),
-        ] {
-            assert!(
-                prompt.contains("list_common_integrations"),
-                "NORMS must direct agents at list_common_integrations first"
-            );
-            assert!(
-                prompt.contains("install_common_integration"),
-                "NORMS must surface install_common_integration as the one-shot path"
-            );
-            // Manual tool stays mentioned but must be framed as fallback.
-            assert!(
-                prompt.contains("FALLBACK") || prompt.contains("fallback"),
-                "NORMS must frame manual create_mcp_integration as fallback, not headline"
-            );
-        }
-    }
-
-    #[test]
-    fn prompt_forbids_collecting_secrets_in_chat_in_both_modes() {
-        // Credential-hygiene rule — without it a long conversation can
-        // rationalize asking for a token in chat, the exact leak surface.
-        let a = stub_agent();
-        for prompt in [
-            build_system_prompt(&a, None, None, &GithubAccess::Unavailable, TEST_UPLOADS_DIR),
-            build_system_prompt(
-                &a,
-                Some(Path::new("/workspace/agents/a1")),
-                Some(Path::new("/workspace/shared")),
-                &GithubAccess::Unavailable,
-                TEST_UPLOADS_DIR,
-            ),
-        ] {
-            assert!(
-                prompt.contains("NEVER ask the user to paste a secret"),
-                "NORMS must forbid asking for credentials in chat at the top level"
-            );
-        }
-    }
-
-    #[test]
-    fn prompt_warns_create_schedule_message_is_entire_prompt_in_both_modes() {
-        let a = stub_agent();
-        for prompt in [
-            build_system_prompt(&a, None, None, &GithubAccess::Unavailable, TEST_UPLOADS_DIR),
-            build_system_prompt(
-                &a,
-                Some(Path::new("/workspace/agents/a1")),
-                Some(Path::new("/workspace/shared")),
-                &GithubAccess::Unavailable,
-                TEST_UPLOADS_DIR,
-            ),
-        ] {
-            assert!(
-                prompt.contains("recipient's prompt") || prompt.contains("entire prompt the recipient sees"),
-                "NORMS must warn that create_schedule's `message` IS the recipient's prompt (not a label)"
-            );
-        }
-    }
-
-    #[test]
-    fn workspace_prompt_tells_agents_to_install_packages_themselves() {
-        let a = stub_agent();
-        let ws = Path::new("/workspace/agents/a1");
-        let sd = Path::new("/workspace/shared");
-        let prompt = build_system_prompt(
-            &a,
-            Some(ws),
-            Some(sd),
-            &GithubAccess::Unavailable,
-            TEST_UPLOADS_DIR,
-        );
-
-        assert!(
-            prompt.contains("apt-get install"),
-            "workspace prompt must point agents at apt for system packages"
-        );
-        // Namespaced agents are already root; naming sudo unconditionally sent
-        // them down a path that does not exist on every platform.
-        assert!(
-            !prompt.contains("you have passwordless sudo"),
-            "prompt must not promise sudo as the only install route"
-        );
-        // The tenant image ships no sudoers grant, so sudo is a fallback for
-        // the dev image only -- never presented as the primary route.
-        assert!(
-            !prompt.contains("`sudo`. Use these"),
-            "sudo must not be listed among the pre-installed tools"
-        );
-        assert!(
-            prompt.contains("try `sudo`"),
-            "the dev image has no anchor, so sudo must stay named as a fallback"
-        );
-    }
-
-    /// Docker sudoers no longer grant blanket `sudo`, so `sudo rm` is
-    /// unreachable and misleading in NORMS. The endgame-gate bullet must
-    /// drop that phrasing while still guarding the underlying shape
-    /// (rm -rf against shared state).
-    #[test]
-    fn workspace_prompt_endgame_gate_drops_dead_sudo_rm_bullet() {
-        let a = stub_agent();
-        let ws = Path::new("/workspace/agents/a1");
-        let sd = Path::new("/workspace/shared");
-        let prompt = build_system_prompt(
-            &a,
-            Some(ws),
-            Some(sd),
-            &GithubAccess::Unavailable,
-            TEST_UPLOADS_DIR,
-        );
-
-        assert!(
-            !prompt.contains("sudo rm"),
-            "NORMS endgame gate must not mention `sudo rm` — the sudoers \
-             scope-down (Crit #4) removes rm from the allowlist"
-        );
-        // Lock both the destructive verb and the target framing so a
-        // partial edit (rm -rf → rm -fr) passes but bullet deletion fails.
-        assert!(
-            prompt.contains("rm -rf") || prompt.contains("rm -fr"),
-            "NORMS endgame gate must still call out a recursive rm as a \
-             one-shot-consent action"
-        );
-        assert!(
-            prompt.contains("another agent's workspace") && prompt.contains("DB/credential"),
-            "NORMS endgame gate must still scope the destructive-rm bullet \
-             to shared/credential-bearing paths"
-        );
-    }
-
-    #[test]
-    fn workspace_prompt_teaches_bash_default_cwd_and_no_cd_prefix() {
-        // Regression guard: agents prefixed every `bash` call with
-        // `cd /workspace/agents/<id> &&` because the tool description
-        // wrongly claimed "repository root" as the default. Locks the
-        // affirmative claim plus an explicit "do NOT prefix".
-        let a = stub_agent();
-        let ws = Path::new("/workspace/agents/a1");
-        let sd = Path::new("/workspace/shared");
-        let prompt = build_system_prompt(
-            &a,
-            Some(ws),
-            Some(sd),
-            &GithubAccess::Unavailable,
-            TEST_UPLOADS_DIR,
-        );
-
-        assert!(
-            prompt.contains("`bash` and file-tool relative paths default to this directory"),
-            "workspace prompt must tell agents bash AND the file tools default \
-             to their private workspace so they stop prefixing `cd <workspace> &&` \
-             and stop passing server-cwd-relative paths; got:\n{}",
-            prompt
-        );
-        assert!(
-            prompt.contains("no `cd` prefix needed"),
-            "workspace prompt must explicitly forbid the `cd <workspace> && ...` \
-             anti-pattern; got:\n{}",
-            prompt
-        );
-    }
-
-    #[test]
-    fn workspace_prompt_uses_env_vars_not_uuid_paths_in_commands() {
-        // Agents should never type their UUID workspace path; commands use
-        // $WS/$SHARED, the concrete paths appear only in the two header lines.
-        let a = stub_agent();
-        let ws = Path::new("/workspace/agents/a1");
-        let sd = Path::new("/workspace/shared");
-        let prompt = build_system_prompt(
-            &a,
-            Some(ws),
-            Some(sd),
-            &GithubAccess::Unavailable,
-            TEST_UPLOADS_DIR,
-        );
-
-        assert!(
-            prompt.contains("`$WS` (this directory) and `$SHARED`"),
-            "workspace prompt must introduce the $WS/$SHARED env vars; got:\n{}",
-            prompt
-        );
-        assert!(
-            prompt.contains(r#"git worktree add "$WS"/<repo>"#),
-            "GIT FLOW must reference the worktree target via $WS; got:\n{}",
-            prompt
-        );
-        assert_eq!(
-            prompt.matches("/workspace/agents/a1").count(),
-            1,
-            "concrete private-workspace path should appear exactly once (the \
-             header line), never in command examples; got:\n{}",
-            prompt
-        );
+        assert!(legacy.contains("check the working directory"));
+        assert!(prompt.contains("check the shared workspace"));
     }
 
     #[test]
@@ -1837,15 +1316,10 @@ mod tests {
         );
     }
 
-    // Anti-regression ceilings on the static prompt prefix re-read every
-    // turn — raise deliberately, not as a side effect of an unrelated edit.
-    // Headroom covers ADDRESSING; the prefix is cached, misdirection isn't.
-
-    const SYSTEM_PROMPT_LEGACY_CEILING: usize = 2_725;
-    // Includes name-vs-ID targeting guidance.
-    const SYSTEM_PROMPT_WORKSPACE_CEILING: usize = 3_625;
-    // Raised for attach_skill/detach_skill, ID-prefix targeting and fork_skill.
-    const TOOL_DESCRIPTIONS_DEFAULT_CEILING: usize = 4_485;
+    // Ceilings on the static prefix re-read every turn; raise deliberately.
+    const SYSTEM_PROMPT_LEGACY_CEILING: usize = 1_750;
+    const SYSTEM_PROMPT_WORKSPACE_CEILING: usize = 2_125;
+    const TOOL_DESCRIPTIONS_DEFAULT_CEILING: usize = 4_575;
     const SCOUT_TOOL_DESCRIPTIONS_CEILING: usize = 185;
 
     fn workspace_prompt() -> String {

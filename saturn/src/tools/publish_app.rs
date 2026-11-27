@@ -9,7 +9,7 @@ use std::path::PathBuf;
 pub fn tool() -> Tool {
     Tool::new("publish_app")
         .with_description(
-            "Private human-only opaque preview: relative assets/fetch/SSE/WS and in-frame fragment links; no cookies/storage/SW/document navigation/external URLs.",
+            "Show a running app to humans in a private opaque-origin frame you cannot see; verify it yourself (curl, server log) first. Relative assets/fetch/SSE/WS and in-frame fragment links work; no cookies/storage/SW/document navigation/external URLs.",
         )
         .with_schema(json!({
             "type": "object", "additionalProperties": false,

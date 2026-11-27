@@ -22,7 +22,8 @@ use tracing::info;
 pub fn tool() -> Tool {
     Tool::new("create_http_integration")
         .with_description(
-            "Register an HTTP integration. Becomes a callable tool on your next turn. \
+            "Register an HTTP integration for an API you call repeatedly, instead of shell \
+             pipelines; `auth_kind: \"none\"` for unauthenticated APIs. Becomes a callable tool on your next turn. \
              If `auth_kind != \"none\"`, the user is asked for the credential via ask_user; \
              tool returns `status: \"pending_credential\"`.",
         )
