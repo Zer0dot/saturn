@@ -1,5 +1,9 @@
 #[path = "../common/mod.rs"]
 mod common;
+// Shared with the approval_eval bin so its dataset guards run in normal CI.
+#[allow(dead_code)]
+#[path = "../../evals/approval/cases.rs"]
+mod approval_eval_cases;
 
 mod ask_exchange;
 mod compaction_options;

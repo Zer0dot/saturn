@@ -15,6 +15,13 @@ default = ["hosted"]
 hosted = []
 # Exposes `saturn::fuzz_api` for the out-of-workspace `fuzz/` crate only.
 fuzzing = []
+# Offline auto-mode classifier eval (`approval_eval` binary); never shipped.
+approval-eval = []
+
+[[bin]]
+name = "approval_eval"
+path = "evals/approval/main.rs"
+required-features = ["approval-eval"]
 
 [dependencies]
 # Async runtime

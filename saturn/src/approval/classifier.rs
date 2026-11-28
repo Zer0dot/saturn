@@ -210,11 +210,16 @@ fn fail_closed(reason: impl Into<String>) -> Decision {
     }
 }
 
-/// Asks the model; timeout, transport error or garbage all block.
-pub async fn judge(model: Option<&ClassifierModel>, prompt: Prompt) -> Decision {
-    let Some(model) = model else {
-        return fail_closed("no usable classifier model, so calls needing judgment are denied");
-    };
+/// Why a model call produced no text to parse.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CallError {
+    Timeout,
+    Unavailable(String),
+    Empty,
+}
+
+/// One bounded call through the provider path; returns the raw reply text.
+pub async fn complete(model: &ClassifierModel, prompt: Prompt) -> Result<String, CallError> {
     let mut request =
         ChatRequest::new(vec![ChatMessage::user(prompt.user)]).with_system(prompt.system);
     let mut options = model.options.clone();
@@ -231,14 +236,27 @@ pub async fn judge(model: Option<&ClassifierModel>, prompt: Prompt) -> Decision 
                 .map(|response| response.first_text().map(str::to_string))
         }
     };
-    let text = match tokio::time::timeout(model.timeout, call).await {
-        Err(_) => return fail_closed("classifier timed out"),
-        Ok(Err(e)) => {
+    match tokio::time::timeout(model.timeout, call).await {
+        Err(_) => Err(CallError::Timeout),
+        Ok(Err(e)) => Err(CallError::Unavailable(e.to_string())),
+        Ok(Ok(None)) => Err(CallError::Empty),
+        Ok(Ok(Some(text))) => Ok(text),
+    }
+}
+
+/// Asks the model; timeout, transport error or garbage all block.
+pub async fn judge(model: Option<&ClassifierModel>, prompt: Prompt) -> Decision {
+    let Some(model) = model else {
+        return fail_closed("no usable classifier model, so calls needing judgment are denied");
+    };
+    let text = match complete(model, prompt).await {
+        Err(CallError::Timeout) => return fail_closed("classifier timed out"),
+        Err(CallError::Unavailable(e)) => {
             tracing::warn!(model = %model.model, error = %e, "approval classifier call failed");
             return fail_closed("classifier unavailable");
         }
-        Ok(Ok(None)) => return fail_closed("classifier returned no verdict"),
-        Ok(Ok(Some(text))) => text,
+        Err(CallError::Empty) => return fail_closed("classifier returned no verdict"),
+        Ok(text) => text,
     };
     match parse_verdict(&text) {
         Ok((true, _)) => Decision::Allow,

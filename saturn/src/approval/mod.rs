@@ -665,7 +665,8 @@ async fn http_target(ctx: &ApprovalCtx<'_>, tool: &str) -> Option<String> {
 
 /// Bookkeeping for an allowed call: shell and file write logs, and the pins
 /// a watcher's polls and an MCP server's spawns are checked against.
-async fn after_allow(ctx: &ApprovalCtx<'_>, tool: &str, args: &Value) {
+#[doc(hidden)]
+pub async fn after_allow(ctx: &ApprovalCtx<'_>, tool: &str, args: &Value) {
     let arg = |key: &str| args.get(key).and_then(Value::as_str);
     match tool {
         "shell_write" => {
@@ -963,6 +964,44 @@ pub async fn watcher_script_drift(
     None
 }
 
+/// What the static half settles, or the exact prompt the classifier judges.
+pub enum Prepared {
+    Allow,
+    Settled(Decision),
+    Judge(classifier::Prompt),
+}
+
+/// Rules, evidence and authority for one call, short of asking the model.
+pub async fn prepare(ctx: &ApprovalCtx<'_>, tool: &str, args: &Value) -> Prepared {
+    let rules = load_rules(ctx.pool).await;
+    let roots = roots(ctx);
+    let verdict = match http_target(ctx, tool).await {
+        Some(target) => rules::evaluate_http_call(tool, args, &rules, &roots, &target),
+        None => rules::evaluate(tool, args, &rules, &roots),
+    };
+    match verdict {
+        rules::Verdict::Allow => Prepared::Allow,
+        rules::Verdict::Block(reason) => Prepared::Settled(Decision::Block {
+            reason,
+            source: DecisionSource::Rule,
+        }),
+        rules::Verdict::Judge(subject) => match judged_subject(ctx, tool, args, subject).await {
+            Err(blocked) => Prepared::Settled(blocked),
+            Ok(subject) => {
+                let authority = authority_messages(ctx).await;
+                Prepared::Judge(classifier::build_prompt(
+                    ctx.role,
+                    &authority.messages,
+                    &authority.choices,
+                    ctx.transcript,
+                    tool,
+                    &subject,
+                ))
+            }
+        },
+    }
+}
+
 /// Judges one tool call. Fast paths never call the model.
 pub async fn decide(ctx: &ApprovalCtx<'_>, tool: &str, args: &Value) -> Decision {
     if mode_for(ctx.pool, ctx.native_default).await == Mode::Off {
@@ -970,36 +1009,13 @@ pub async fn decide(ctx: &ApprovalCtx<'_>, tool: &str, args: &Value) -> Decision
     }
     let repaired = crate::tools::dispatch::repair_stringified_args(args);
     let args = repaired.as_ref().unwrap_or(args);
-    let rules = load_rules(ctx.pool).await;
-    let roots = roots(ctx);
-    let verdict = match http_target(ctx, tool).await {
-        Some(target) => rules::evaluate_http_call(tool, args, &rules, &roots, &target),
-        None => rules::evaluate(tool, args, &rules, &roots),
-    };
-    let decision = match verdict {
-        rules::Verdict::Allow => {
+    let decision = match prepare(ctx, tool, args).await {
+        Prepared::Allow => {
             after_allow(ctx, tool, args).await;
             return Decision::Allow;
         }
-        rules::Verdict::Block(reason) => Decision::Block {
-            reason,
-            source: DecisionSource::Rule,
-        },
-        rules::Verdict::Judge(subject) => match judged_subject(ctx, tool, args, subject).await {
-            Err(blocked) => blocked,
-            Ok(subject) => {
-                let authority = authority_messages(ctx).await;
-                let prompt = classifier::build_prompt(
-                    ctx.role,
-                    &authority.messages,
-                    &authority.choices,
-                    ctx.transcript,
-                    tool,
-                    &subject,
-                );
-                classifier::judge(ctx.classifier, prompt).await
-            }
-        },
+        Prepared::Settled(decision) => decision,
+        Prepared::Judge(prompt) => classifier::judge(ctx.classifier, prompt).await,
     };
     if decision == Decision::Allow {
         after_allow(ctx, tool, args).await;

@@ -517,10 +517,12 @@ mod tests {
         )
         .bind(&key)
         .bind(&dirs)
-        .bind(chrono::Utc::now().timestamp_nanos_opt().unwrap())
+        .bind(0i64)
         .execute(&pool)
         .await
         .unwrap();
+        // A fine-clock stamp would hide the coarse-ctime edit below.
+        crate::approval::refresh_launch_pin(&pool, crate::approval::LaunchKind::Mcp, &key).await;
         let (events, mut rx) = tokio::sync::broadcast::channel(8);
         let supervisor =
             super::McpSupervisor::with_events(pool.clone(), Default::default(), events);

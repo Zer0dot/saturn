@@ -11,3 +11,7 @@ temp/
 # GitHub App private keys — never commit
 *.private-key.pem
 *.pem
+
+# approval_eval outputs (default dir and ad-hoc `--out *-out`)
+/evals/approval/out/
+*-out/
