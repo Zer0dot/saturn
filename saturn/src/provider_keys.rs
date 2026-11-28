@@ -9,9 +9,10 @@ use genai::adapter::AdapterKind;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-/// LLM providers the BYOK UI manages, mostly 1:1 with a genai `AdapterKind`.
+/// Providers the BYOK UI manages, mostly 1:1 with a genai `AdapterKind`.
 /// `Moonshot` never maps there (would steal real-OpenAI dispatches) — it
-/// routes via `byok_provider`; new variants must also join `all()`.
+/// routes via `byok_provider`. `Jev` is not an LLM: it scores auto-mode tool
+/// approvals and dispatches no models. New variants must also join `all()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProviderName {
@@ -23,6 +24,7 @@ pub enum ProviderName {
     Xai,
     DeepSeek,
     Moonshot,
+    Jev,
 }
 
 impl ProviderName {
@@ -38,6 +40,7 @@ impl ProviderName {
             ProviderName::Xai => "xai",
             ProviderName::DeepSeek => "deepseek",
             ProviderName::Moonshot => "moonshot",
+            ProviderName::Jev => "jev",
         }
     }
 
@@ -52,6 +55,7 @@ impl ProviderName {
             "xai" => Some(ProviderName::Xai),
             "deepseek" => Some(ProviderName::DeepSeek),
             "moonshot" => Some(ProviderName::Moonshot),
+            "jev" => Some(ProviderName::Jev),
             _ => None,
         }
     }
@@ -84,6 +88,7 @@ impl ProviderName {
             ProviderName::Xai,
             ProviderName::DeepSeek,
             ProviderName::Moonshot,
+            ProviderName::Jev,
         ]
     }
 }
@@ -100,6 +105,7 @@ pub struct ProviderKeys {
     xai: Option<String>,
     deepseek: Option<String>,
     moonshot: Option<String>,
+    jev: Option<String>,
 }
 
 impl ProviderKeys {
@@ -119,6 +125,7 @@ impl ProviderKeys {
             ProviderName::Xai => self.xai.as_deref(),
             ProviderName::DeepSeek => self.deepseek.as_deref(),
             ProviderName::Moonshot => self.moonshot.as_deref(),
+            ProviderName::Jev => self.jev.as_deref(),
         }
     }
 
@@ -137,6 +144,7 @@ impl ProviderKeys {
             ProviderName::Xai => self.xai = Some(value),
             ProviderName::DeepSeek => self.deepseek = Some(value),
             ProviderName::Moonshot => self.moonshot = Some(value),
+            ProviderName::Jev => self.jev = Some(value),
         }
     }
 
@@ -150,6 +158,7 @@ impl ProviderKeys {
             ProviderName::Xai => self.xai = None,
             ProviderName::DeepSeek => self.deepseek = None,
             ProviderName::Moonshot => self.moonshot = None,
+            ProviderName::Jev => self.jev = None,
         }
     }
 

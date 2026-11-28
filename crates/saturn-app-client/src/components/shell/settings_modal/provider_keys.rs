@@ -399,7 +399,9 @@ fn ProviderRow(
                     if !has_key {
                         ProviderKeyInput { provider_id, provider_label }
                     } else {
-                        if rows.is_empty() {
+                        if provider_id == "jev" {
+                            p { class: "text-[10px] text-mute", "Scores auto-mode tool approvals (Settings → Tool approval); serves no models." }
+                        } else if rows.is_empty() {
                             p { class: "text-[10px] text-mute", "No usable models from this provider yet." }
                         } else {
                             for row in rows {

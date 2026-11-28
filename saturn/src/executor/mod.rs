@@ -157,6 +157,8 @@ pub struct ExecutorContext {
     /// Provider tokens per counted token for this agent's model; scales every
     /// window, threshold and tail into counted tokens.
     pub token_ratio: crate::context::calibration::TokenRatio,
+    /// Model registry for resolving a pinned auto-mode second-layer model.
+    pub config: Arc<crate::config::Config>,
     /// `selfhost.native`; auto-mode approval defaults on when set.
     pub selfhost_native: bool,
 }

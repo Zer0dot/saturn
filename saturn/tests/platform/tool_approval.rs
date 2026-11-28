@@ -163,8 +163,16 @@ async fn settings_round_trip_and_reject_invalid_rules() {
         .iter()
         .any(|p| p.as_str().unwrap().contains("sudo")));
 
-    let wanted = json!({"mode":"auto","rules":{"allow":["make test"],"allow_tools":["mcp_github_list_issues"],"deny":["git\\s+push"]}});
-    let (status, stored) = request(&app, &cookie, Method::PUT, uri, Some(wanted.clone())).await;
+    assert_eq!(
+        initial["second_layer"],
+        json!({"enabled": true, "model": "cheap"})
+    );
+
+    let sent = json!({"mode":"auto","rules":{"allow":["make test"],"allow_tools":["mcp_github_list_issues"],"deny":["git\\s+push"]}});
+    let mut wanted = sent.clone();
+    wanted["second_layer"] = initial["second_layer"].clone();
+    wanted["jev_allow_below"] = initial["jev_allow_below"].clone();
+    let (status, stored) = request(&app, &cookie, Method::PUT, uri, Some(sent)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(stored, wanted);
     assert_eq!(
@@ -194,6 +202,124 @@ async fn settings_round_trip_and_reject_invalid_rules() {
     assert_eq!(
         request(&app, &cookie, Method::GET, uri, None).await.1,
         wanted
+    );
+}
+
+#[tokio::test]
+async fn second_layer_round_trips_and_validates_its_model() {
+    let (app, _state) =
+        crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
+    let cookie = crate::common::make_test_cookie(&app, "approval-user")
+        .await
+        .unwrap();
+    let uri = "/api/v1/settings/tool-approval";
+    let rules = json!({"allow":[],"deny":[]});
+    let pinned = json!({"enabled": false, "model": "claude-haiku-4-5"});
+    let (status, stored) = request(
+        &app,
+        &cookie,
+        Method::PUT,
+        uri,
+        Some(json!({"mode":"auto","rules":rules,"second_layer":pinned})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stored["second_layer"], pinned);
+    let (status, kept) = request(
+        &app,
+        &cookie,
+        Method::PUT,
+        uri,
+        Some(json!({"mode":"auto","rules":rules})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        kept["second_layer"], pinned,
+        "omitting second_layer keeps it"
+    );
+
+    for (layer, code) in [
+        (
+            json!({"enabled": true, "model": "no-such-model"}),
+            "invalid_second_layer",
+        ),
+        (
+            json!({"enabled": true, "model": "two words"}),
+            "invalid_second_layer",
+        ),
+        (
+            json!({"enabled": true, "model": ""}),
+            "invalid_second_layer",
+        ),
+        (json!({"enabled": true}), "invalid_body"),
+        (
+            json!({"enabled": true, "model": "cheap", "extra": 1}),
+            "invalid_body",
+        ),
+    ] {
+        let (status, error) = request(
+            &app,
+            &cookie,
+            Method::PUT,
+            uri,
+            Some(json!({"mode":"auto","rules":rules,"second_layer":layer})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{layer}");
+        assert_eq!(error["code"], code, "{layer}: {error}");
+    }
+    let (status, cheap) = request(
+        &app,
+        &cookie,
+        Method::PUT,
+        uri,
+        Some(json!({"mode":"auto","rules":rules,"second_layer":{"enabled":true,"model":"cheap"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        request(&app, &cookie, Method::GET, uri, None).await.1["second_layer"],
+        cheap["second_layer"]
+    );
+    assert_eq!(
+        cheap["second_layer"],
+        json!({"enabled": true, "model": "cheap"})
+    );
+}
+
+#[tokio::test]
+async fn jev_allow_cutoff_round_trips_and_validates() {
+    let (app, _state) =
+        crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
+    let cookie = crate::common::make_test_cookie(&app, "approval-user")
+        .await
+        .unwrap();
+    let uri = "/api/v1/settings/tool-approval";
+    let rules = json!({"allow":[],"deny":[]});
+    let (_, initial) = request(&app, &cookie, Method::GET, uri, None).await;
+    assert_eq!(initial["jev_allow_below"], json!(0.2));
+    let put = |body: Value| request(&app, &cookie, Method::PUT, uri, Some(body));
+    let (status, stored) = put(json!({"mode":"auto","rules":rules,"jev_allow_below":0.35})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stored["jev_allow_below"], json!(0.35));
+    let (_, kept) = put(json!({"mode":"auto","rules":rules})).await;
+    assert_eq!(kept["jev_allow_below"], json!(0.35), "omitted keeps it");
+    for bad in [json!(-0.1), json!(0.6)] {
+        let (status, error) = put(json!({"mode":"auto","rules":rules,"jev_allow_below":bad})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+        assert_eq!(error["code"], "invalid_jev_threshold");
+    }
+    let (status, error) = put(json!({"mode":"auto","rules":rules,"jev_allow_below":"x"})).await;
+    assert_eq!(
+        (status, error["code"].clone()),
+        (StatusCode::BAD_REQUEST, json!("invalid_body"))
+    );
+    let (_, edge) = put(json!({"mode":"auto","rules":rules,"jev_allow_below":0.5})).await;
+    assert_eq!(edge["jev_allow_below"], json!(0.5));
+    assert_eq!(
+        request(&app, &cookie, Method::GET, uri, None).await.1["jev_allow_below"],
+        json!(0.5)
     );
 }
 

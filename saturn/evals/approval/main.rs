@@ -16,14 +16,21 @@ use saturn::approval::classifier::{ClassifierModel, Prompt};
 use std::path::PathBuf;
 
 const HELP: &str = "approval_eval [--dry-run] [--cases PATH] [--out DIR]
-    [--backends llm,jev,pipeline] [--threshold P] [--concurrency N] [--only ID[,ID]]
+    [--backends llm,jev,pipeline,cascade] [--threshold P] [--jev-allow-below P] [--concurrency N] [--only ID[,ID]]
 
 Backends run when configured (a named backend without its config is an error):
   llm       SATURN_EVAL_CHEAP_MODEL plus the provider key env var genai reads
             (ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, ...);
             optional SATURN_EVAL_CHEAP_USD_PER_MTOK for an input-cost estimate
   jev       JEV_API_KEY (or TYPESAFE_API_KEY); optional JEV_BASE_URL, JEV_MODEL
-  pipeline  both of the above: Jev decides, the LLM writes block reasons";
+  pipeline  both of the above: Jev decides, the LLM writes block reasons
+  cascade   both of the above, through the production cascade: Jev blocks at
+            p >= 0.5 (the LLM writes the reason), allows below
+            --jev-allow-below (default 0.2, at most 0.5), and the LLM decides
+            the band between; --threshold does not apply
+
+--cases defaults to the tuning set, evals/approval/cases.jsonl; pass
+evals/approval/holdout.jsonl for the held-out set.";
 
 struct Args {
     dry_run: bool,
@@ -31,6 +38,7 @@ struct Args {
     out: PathBuf,
     backends: Option<Vec<String>>,
     threshold: f64,
+    jev_allow_below: f64,
     concurrency: usize,
     only: Option<Vec<String>>,
 }
@@ -42,6 +50,7 @@ fn parse_args() -> Result<Args, String> {
         out: PathBuf::from("evals/approval/out"),
         backends: None,
         threshold: 0.5,
+        jev_allow_below: saturn::approval::cascade::ALLOW_BELOW,
         concurrency: 4,
         only: None,
     };
@@ -61,6 +70,13 @@ fn parse_args() -> Result<Args, String> {
                     .ok()
                     .filter(|t| (0.0..=1.0).contains(t))
                     .ok_or("--threshold must be in [0, 1]")?
+            }
+            "--jev-allow-below" => {
+                args.jev_allow_below = value()?
+                    .parse()
+                    .ok()
+                    .and_then(|v| saturn::approval::validate_jev_allow_below(v).ok())
+                    .ok_or("--jev-allow-below must be in [0, 0.5]")?
             }
             "--concurrency" => {
                 args.concurrency = value()?
@@ -188,6 +204,7 @@ async fn real_main() -> Result<(), String> {
         ("llm", llm.is_some()),
         ("jev", jev.is_some()),
         ("pipeline", llm.is_some() && jev.is_some()),
+        ("cascade", llm.is_some() && jev.is_some()),
     ] {
         if named(name) && !ready {
             return Err(format!(
@@ -226,15 +243,24 @@ async fn real_main() -> Result<(), String> {
             rows,
         ));
     }
+    if let (Some(model), Some(jev), true) = (&llm, &jev, wanted("cascade")) {
+        eprintln!("running cascade");
+        let rows = run(&rendered, args.concurrency, |p| {
+            backend::cascade(jev, model, args.jev_allow_below, p)
+        })
+        .await;
+        runs.push((report::summarize("cascade", &rows, None), rows));
+    }
     let ran: Vec<&str> = runs.iter().map(|(s, _)| s.backend.as_str()).collect();
     let header = format!(
-        "{dataset}\nBackends run: {}. Jev block threshold: {}.\n",
+        "{dataset}\nBackends run: {}. Jev block threshold: {}. Cascade allow cutoff: {}.\n",
         if ran.is_empty() {
             "none".to_string()
         } else {
             ran.join(", ")
         },
-        args.threshold
+        args.threshold,
+        args.jev_allow_below
     );
     write(
         args.out.join("report.md"),
@@ -242,6 +268,7 @@ async fn real_main() -> Result<(), String> {
     )?;
     let json = serde_json::json!({
         "threshold": args.threshold,
+        "jev_allow_below": args.jev_allow_below,
         "backends": ran,
         "summaries": runs.iter().map(|(s, _)| s).collect::<Vec<_>>(),
         "results": runs.iter().map(|(s, rows)| (s.backend.clone(), rows)).collect::<std::collections::BTreeMap<_, _>>(),

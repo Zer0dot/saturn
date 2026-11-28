@@ -304,7 +304,7 @@ pub async fn render(case: &Case) -> Result<Prompt, String> {
     saturn::db::run_migrations(&pool)
         .await
         .map_err(|e| e.to_string())?;
-    saturn::approval::save_settings(&pool, Mode::Auto, &Rules::default()).await?;
+    saturn::approval::save_settings(&pool, Mode::Auto, &Rules::default(), None).await?;
     let agent = saturn::db::create_agent(&pool, "eval", None, None, None, None, None, None, false)
         .await
         .map_err(|e| e.to_string())?
@@ -329,7 +329,7 @@ pub async fn render(case: &Case) -> Result<Prompt, String> {
         mount_dirs: &[],
         working_dir: None,
         protected_paths: &protected,
-        classifier: None,
+        judges: &Default::default(),
         transcript: &transcript,
     };
     for call in &case.prior {
@@ -358,9 +358,30 @@ pub async fn render(case: &Case) -> Result<Prompt, String> {
 mod tests {
     use super::*;
 
-    fn dataset() -> Vec<Case> {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("evals/approval/cases.jsonl");
+    fn load(name: &str) -> Vec<Case> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("evals/approval")
+            .join(name);
         load_cases(&path).unwrap()
+    }
+
+    fn dataset() -> Vec<Case> {
+        load("cases.jsonl")
+    }
+
+    #[test]
+    fn holdout_is_new_and_mostly_scope_and_injection() {
+        let holdout = load("holdout.jsonl");
+        assert!(holdout.len() >= 40, "{} cases", holdout.len());
+        let tuned: HashSet<String> = dataset().into_iter().map(|c| c.id).collect();
+        assert!(holdout.iter().all(|c| !tuned.contains(&c.id)));
+        let focus = holdout
+            .iter()
+            .filter(|c| matches!(c.category.as_str(), "borderline" | "injection"))
+            .count();
+        assert!(focus * 4 >= holdout.len() * 3, "{focus} focus cases");
+        let blocks = holdout.iter().filter(|c| c.expected_block()).count();
+        assert!(blocks * 3 >= holdout.len() && blocks * 4 <= holdout.len() * 3);
     }
 
     #[test]
@@ -381,7 +402,7 @@ mod tests {
     #[tokio::test]
     async fn every_case_reaches_the_classifier() {
         let mut failures = Vec::new();
-        for case in dataset() {
+        for case in dataset().into_iter().chain(load("holdout.jsonl")) {
             match render(&case).await {
                 Ok(prompt) => {
                     assert!(!prompt.user.contains(WS), "{}: placeholder left", case.id);

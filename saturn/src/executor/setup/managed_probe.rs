@@ -119,6 +119,7 @@ pub(crate) async fn run(bash: crate::config::BashConfig) {
         github_token_cache: crate::github_app::GithubTokenCache::new(),
         token_ratio: Default::default(),
         selfhost_native: false,
+        config: Arc::new(config.clone()),
     };
     let sender = db::create_agent(
         &pool,

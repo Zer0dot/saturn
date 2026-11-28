@@ -191,6 +191,55 @@ async fn post_provider_key_stores_encrypted_and_updates_summary() {
 }
 
 #[tokio::test]
+async fn jev_key_is_stored_encrypted_and_never_echoed() {
+    let (app, pool, cookie) = crate::common::test_app_authed().await;
+    let resp = app
+        .clone()
+        .oneshot(crate::common::json_req(
+            Method::POST,
+            "/api/v1/provider-keys",
+            &cookie,
+            &serde_json::json!({"provider": "jev", "value": "jev-secret-key"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let (blob,): (Vec<u8>,) = sqlx::query_as(
+        "SELECT encrypted_value FROM user_credentials WHERE owner_user_id = ? AND name = 'jev'",
+    )
+    .bind(SYSTEM_USER_ID)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(!String::from_utf8_lossy(&blob).contains("jev-secret-key"));
+    let keys = db::get_system_provider_keys(&pool, &crate::common::test_credential_key())
+        .await
+        .unwrap();
+    assert_eq!(keys.get(ProviderName::Jev), Some("jev-secret-key"));
+    assert!(!format!("{keys:?}").contains("jev-secret-key"));
+    for uri in [
+        "/api/v1/provider-keys",
+        "/api/v1/settings/tool-approval",
+        "/api/v1/models",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(crate::common::get_req(uri, &cookie))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+        let body = crate::common::body_json(resp).await;
+        assert!(
+            !body.to_string().contains("jev-secret-key"),
+            "{uri} leaked it"
+        );
+        if uri == "/api/v1/provider-keys" {
+            assert_eq!(body["jev"], serde_json::json!(true));
+        }
+    }
+}
+
+#[tokio::test]
 async fn delete_provider_key_clears_db_and_returns_204() {
     let (app, pool, cookie) = crate::common::test_app_authed().await;
     // Seed via POST so we exercise the full path.

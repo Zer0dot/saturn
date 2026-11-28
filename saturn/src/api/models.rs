@@ -64,6 +64,7 @@ fn provider_group_label(p: ProviderName) -> &'static str {
         ProviderName::Xai => "xAI",
         ProviderName::DeepSeek => "DeepSeek",
         ProviderName::Moonshot => "Moonshot",
+        ProviderName::Jev => "Jev",
     }
 }
 

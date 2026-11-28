@@ -1,7 +1,8 @@
 use serde::Deserialize;
 
 /// `GET /provider-keys` response — booleans only, never the captured bytes.
-/// 8 known providers; fields named to match Saturn's `ProviderName` enum.
+/// Fields named to match Saturn's `ProviderName` enum: eight LLM providers
+/// plus `jev`, the auto-mode tool-approval scorer.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct ProviderKeysSummary {
     #[serde(default)]
@@ -20,6 +21,9 @@ pub struct ProviderKeysSummary {
     pub deepseek: bool,
     #[serde(default)]
     pub moonshot: bool,
+    /// Not an LLM: never counts toward `any_set`.
+    #[serde(default)]
+    pub jev: bool,
 }
 
 impl ProviderKeysSummary {
@@ -44,6 +48,7 @@ impl ProviderKeysSummary {
             "xai" => self.xai,
             "deepseek" => self.deepseek,
             "moonshot" => self.moonshot,
+            "jev" => self.jev,
             _ => false,
         }
     }
@@ -58,6 +63,7 @@ impl ProviderKeysSummary {
             "xai" => self.xai = value,
             "deepseek" => self.deepseek = value,
             "moonshot" => self.moonshot = value,
+            "jev" => self.jev = value,
             _ => {}
         }
     }
@@ -94,6 +100,16 @@ mod tests {
             s.set(p, false);
             assert!(!s.get(p), "after set({p}, false), get({p}) should be false");
         }
+    }
+
+    #[test]
+    fn jev_key_does_not_count_as_an_llm_key() {
+        let mut s = ProviderKeysSummary::default();
+        s.set("jev", true);
+        assert!(s.get("jev"));
+        assert!(!s.any_set());
+        let parsed: ProviderKeysSummary = serde_json::from_str(r#"{"jev": true}"#).unwrap();
+        assert!(parsed.jev && !parsed.any_set());
     }
 
     #[test]

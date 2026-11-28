@@ -1,7 +1,7 @@
 //! Auto-mode tool approval settings and the decision audit log.
 
 use super::{db_error, error_response, AppState};
-use crate::approval::{self, Mode, Rules};
+use crate::approval::{self, Mode, Rules, SecondLayer, SecondLayerModel};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -19,17 +19,56 @@ pub fn routes() -> axum::Router<AppState> {
         .route("/tool-approval/decisions", get(get_decisions))
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 struct Settings {
     mode: Mode,
     rules: Rules,
+    second_layer: SecondLayer,
+    jev_allow_below: f64,
+}
+
+/// Optional fields keep their stored value when omitted.
+#[derive(Deserialize)]
+struct SettingsUpdate {
+    mode: Mode,
+    rules: Rules,
+    #[serde(default)]
+    second_layer: Option<SecondLayerUpdate>,
+    #[serde(default)]
+    jev_allow_below: Option<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SecondLayerUpdate {
+    enabled: bool,
+    model: String,
 }
 
 async fn current(state: &AppState) -> Settings {
     Settings {
         mode: approval::effective_mode(&state.pool, &state.config).await,
         rules: approval::load_rules(&state.pool).await,
+        second_layer: approval::load_second_layer(&state.pool).await,
+        jev_allow_below: approval::load_jev_allow_below(&state.pool).await,
     }
+}
+
+/// A pinned model must be one the registry knows, like a tier model.
+fn second_layer(state: &AppState, update: SecondLayerUpdate) -> Result<SecondLayer, String> {
+    let model = SecondLayerModel::parse(&update.model)?;
+    if let SecondLayerModel::Model(id) = &model {
+        if !state.is_valid_model_value(id) {
+            return Err(format!(
+                "second_layer.model `{id}` {}",
+                crate::config::UNKNOWN_MODEL_VALUE_DETAIL
+            ));
+        }
+    }
+    Ok(SecondLayer {
+        enabled: update.enabled,
+        model,
+    })
 }
 
 async fn get_settings(State(state): State<AppState>) -> Response {
@@ -38,13 +77,15 @@ async fn get_settings(State(state): State<AppState>) -> Response {
 
 async fn put_settings(
     State(state): State<AppState>,
-    body: Result<Json<Settings>, JsonRejection>,
+    body: Result<Json<SettingsUpdate>, JsonRejection>,
 ) -> Response {
     let Ok(Json(body)) = body else {
         return error_response(
             StatusCode::BAD_REQUEST,
             "invalid_body",
-            "expected {mode: \"off\"|\"auto\", rules: {allow: [..], deny: [..]}}",
+            "expected {mode: \"off\"|\"auto\", rules: {allow: [..], deny: [..]}, \
+             second_layer?: {enabled: bool, model: \"cheap\"|\"<model id>\"}, \
+             jev_allow_below?: number}",
         );
     };
     if let Err(message) = body.rules.validate() {
@@ -56,7 +97,28 @@ async fn put_settings(
     {
         return error_response(StatusCode::CONFLICT, "native_requires_approval", &message);
     }
-    if let Err(message) = approval::save_settings(&state.pool, body.mode, &body.rules).await {
+    let layer = match body
+        .second_layer
+        .map(|u| second_layer(&state, u))
+        .transpose()
+    {
+        Ok(layer) => layer,
+        Err(message) => {
+            return error_response(StatusCode::BAD_REQUEST, "invalid_second_layer", &message)
+        }
+    };
+    if let Some(Err(message)) = body.jev_allow_below.map(approval::validate_jev_allow_below) {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_jev_threshold", &message);
+    }
+    if let Err(message) = approval::save_all_settings(
+        &state.pool,
+        body.mode,
+        &body.rules,
+        layer.as_ref(),
+        body.jev_allow_below,
+    )
+    .await
+    {
         tracing::error!(error = %message, "tool approval settings write failed");
         return error_response(
             StatusCode::INTERNAL_SERVER_ERROR,

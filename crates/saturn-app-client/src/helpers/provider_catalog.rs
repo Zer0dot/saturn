@@ -7,7 +7,7 @@ use super::provider_models::PROVIDERS;
 /// What selecting a catalog entry does.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CatalogAction {
-    /// One of the 8 BYOK providers — reveal its inline key-entry row.
+    /// A BYOK provider — reveal its inline key-entry row.
     Builtin { id: &'static str },
     /// A curated custom endpoint — open the create flow with these prefilled.
     /// Both fields stay editable before save.
@@ -61,7 +61,7 @@ const PRESETS: &[(&str, &str)] = &[
     ("Ollama (local)", "http://localhost:11434/v1/"),
 ];
 
-/// Full add-provider catalog in display order: the 8 built-ins, then the
+/// Full add-provider catalog in display order: the built-ins, then the
 /// curated presets, then the manual custom-endpoint option. `configured`
 /// contains built-in ids that already have a key or a pending add;
 /// `custom_names` holds existing custom-provider display names, which mark
@@ -138,7 +138,7 @@ mod tests {
             .iter()
             .filter(|e| e.action == CatalogAction::Custom)
             .count();
-        assert_eq!(builtins, 8);
+        assert_eq!(builtins, PROVIDERS.len());
         assert_eq!(presets, 4);
         assert_eq!(custom, 1);
     }

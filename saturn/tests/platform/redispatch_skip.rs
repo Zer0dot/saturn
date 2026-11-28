@@ -90,6 +90,7 @@ pub(super) fn executor_for(
         github_token_cache: saturn::github_app::GithubTokenCache::new(),
         token_ratio: Default::default(),
         selfhost_native: false,
+        config: Default::default(),
     }
 }
 

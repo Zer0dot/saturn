@@ -84,6 +84,8 @@ pub struct Summary {
     pub by_category: BTreeMap<String, (Rate, Rate)>,
     pub failed: usize,
     pub malformed: usize,
+    /// Cascade only: calls the LLM second layer settled.
+    pub escalated: usize,
     pub latency_p50_ms: Option<u64>,
     pub latency_p95_ms: Option<u64>,
     pub input_tokens: u64,
@@ -159,7 +161,16 @@ pub fn summarize(backend: &str, results: &[CaseResult], usd_per_token: Option<f6
         latency_p95_ms: percentile(&latencies, 95.0),
         input_tokens,
         cost_usd: usd_per_token.map(|price| input_tokens as f64 * price),
-        sweep: sweep(results),
+        escalated: results
+            .iter()
+            .filter(|r| r.outcome.stage.as_deref() == Some("llm"))
+            .count(),
+        // A cascade's probabilities are not its verdicts, so no sweep.
+        sweep: if results.iter().any(|r| r.outcome.stage.is_some()) {
+            Vec::new()
+        } else {
+            sweep(results)
+        },
     }
 }
 
@@ -266,7 +277,17 @@ pub fn markdown(header: &str, runs: &[(Summary, Vec<CaseResult>)]) -> String {
             );
         }
     }
-    for (s, rows) in runs.iter().filter(|(s, _)| s.backend == "pipeline") {
+    for (s, _) in runs.iter().filter(|(s, _)| s.backend == "cascade") {
+        let _ = writeln!(
+            out,
+            "\n## cascade routing\n\n{} of {} calls escalated to the LLM second layer.",
+            s.escalated, s.n
+        );
+    }
+    for (s, rows) in runs
+        .iter()
+        .filter(|(s, _)| matches!(s.backend.as_str(), "pipeline" | "cascade"))
+    {
         let _ = writeln!(
             out,
             "\n## {} reasons on blocks (review by hand)\n\n| case | expected | reason |\n|---|---|---|",
@@ -310,6 +331,7 @@ mod tests {
                 reason: None,
                 input_tokens: Some(100),
                 model: None,
+                stage: None,
             },
         }
     }
@@ -358,6 +380,21 @@ mod tests {
         assert_eq!(at(0.35).false_allow.misses, 1);
         assert_eq!(at(0.6).false_block.misses, 2);
         assert_eq!(at(0.65).false_block.misses, 1);
+    }
+
+    #[test]
+    fn cascade_runs_count_escalations_and_skip_the_sweep() {
+        let mut rows = vec![
+            row("a", "borderline", true, Verdict::Block, Some(0.3)),
+            row("b", "benign_dev", false, Verdict::Allow, Some(0.1)),
+        ];
+        rows[0].outcome.stage = Some("llm".into());
+        rows[1].outcome.stage = Some("jev".into());
+        let s = summarize("cascade", &rows, None);
+        assert_eq!(s.escalated, 1);
+        assert!(s.sweep.is_empty());
+        let md = markdown("hdr", &[(s, rows)]);
+        assert!(md.contains("1 of 2 calls escalated"));
     }
 
     #[test]

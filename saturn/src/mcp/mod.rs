@@ -506,6 +506,7 @@ mod tests {
             &pool,
             crate::approval::Mode::Auto,
             &crate::approval::Rules::default(),
+            None,
         )
         .await
         .unwrap();

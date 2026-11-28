@@ -4,13 +4,14 @@
 
 use crate::models::ProviderKeysSummary;
 
-/// One of the 8 `ProviderName` values accepted by `POST /provider-keys`.
+/// One of the `ProviderName` values accepted by `POST /provider-keys`.
 pub struct ProviderDef {
     pub id: &'static str,
     pub label: &'static str,
 }
 
-/// 8 providers in display order; Moonshot first — onboarding routes through it.
+/// Providers in display order; Moonshot first — onboarding routes through it.
+/// `jev` is last: it scores tool approvals and serves no models.
 pub const PROVIDERS: &[ProviderDef] = &[
     ProviderDef {
         id: "moonshot",
@@ -44,6 +45,10 @@ pub const PROVIDERS: &[ProviderDef] = &[
         id: "deepseek",
         label: "DeepSeek",
     },
+    ProviderDef {
+        id: "jev",
+        label: "Jev (TypeSafe)",
+    },
 ];
 
 /// Providers the runtime can rerun model discovery for
@@ -72,6 +77,7 @@ fn provider_id_static_fallback(id: &str) -> &'static str {
         "cohere" => "Cohere",
         "xai" => "xAI",
         "deepseek" => "DeepSeek",
+        "jev" => "Jev",
         _ => "Unknown",
     }
 }
@@ -189,9 +195,9 @@ mod tests {
     }
 
     #[test]
-    fn providers_list_exactly_eight() {
-        // Drift-guard: contract says exactly 8 providers.
-        assert_eq!(PROVIDERS.len(), 8);
+    fn providers_list_the_eight_llms_and_jev() {
+        assert_eq!(PROVIDERS.len(), 9);
+        assert_eq!(PROVIDERS.last().unwrap().id, "jev");
     }
 
     #[test]

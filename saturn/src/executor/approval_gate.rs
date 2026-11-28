@@ -1,39 +1,83 @@
-use crate::approval::{self, ApprovalCtx, ClassifierModel, OwnedApproval};
+use crate::approval::{self, ApprovalCtx, ClassifierModel, JudgeSource, OwnedApproval};
 use crate::db::Agent;
+use crate::provider_keys::{ProviderKeys, ProviderName};
 use genai::chat::ChatMessage;
 use serde_json::Value;
+use std::sync::{Arc, RwLock};
 
 use super::ExecutorContext;
 
+/// A classifier on `model` (a resolved genai name), or `None` without a key.
+fn classifier_for(
+    client: &genai::Client,
+    provider_keys: &Arc<RwLock<ProviderKeys>>,
+    models_overrides: &RwLock<crate::config::ModelOverridesMap>,
+    model: &str,
+) -> Option<ClassifierModel> {
+    let model = model.trim();
+    if model.is_empty() {
+        return None;
+    }
+    let overrides = models_overrides.read().unwrap_or_else(|e| e.into_inner());
+    if super::setup::check_provider_key_required(model, provider_keys, &overrides).is_some() {
+        return None;
+    }
+    let provider = crate::config::resolve_dispatch_provider(&overrides, model);
+    drop(overrides);
+    Some(ClassifierModel::new(
+        client.clone(),
+        model.to_string(),
+        provider,
+    ))
+}
+
+/// Cheap tier (a resolved genai name), pinned-model resolver and Jev.
+fn judges(
+    client: &genai::Client,
+    keys: &Arc<RwLock<ProviderKeys>>,
+    overrides: &Arc<RwLock<crate::config::ModelOverridesMap>>,
+    config: &Arc<crate::config::Config>,
+    cheap_model: &str,
+) -> JudgeSource {
+    let cheap = classifier_for(client, keys, overrides, cheap_model);
+    let (client, resolve_keys, overrides, config) = (
+        client.clone(),
+        keys.clone(),
+        overrides.clone(),
+        config.clone(),
+    );
+    let resolve: approval::ModelResolver = Arc::new(move |id: &str| {
+        let model = config.resolve_model(id);
+        classifier_for(&client, &resolve_keys, &overrides, &model)
+            .map(|m| Arc::new(m) as Arc<dyn approval::Completer>)
+    });
+    let jev = keys
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(ProviderName::Jev)
+        .map(|key| Arc::new(approval::JevClient::new(key.to_string())) as _);
+    JudgeSource {
+        cheap: cheap.map(|m| Arc::new(m) as _),
+        resolve: Some(resolve),
+        jev,
+    }
+}
+
 impl ExecutorContext {
-    /// Cheap-tier classifier, or `None` when it has no usable key.
-    fn approval_classifier(&self) -> Option<ClassifierModel> {
-        let model = self.resolved_tiers.cheap.trim();
-        if model.is_empty() {
-            return None;
-        }
-        let overrides = self
-            .models_overrides
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        if super::setup::check_provider_key_required(model, &self.provider_keys, &overrides)
-            .is_some()
-        {
-            return None;
-        }
-        let provider = crate::config::resolve_dispatch_provider(&overrides, model);
-        drop(overrides);
-        Some(ClassifierModel::new(
-            self.client.clone(),
-            model.to_string(),
-            provider,
-        ))
+    fn approval_judges(&self) -> JudgeSource {
+        judges(
+            &self.client,
+            &self.provider_keys,
+            &self.models_overrides,
+            &self.config,
+            &self.resolved_tiers.cheap,
+        )
     }
 
     fn approval_ctx<'a>(
         &'a self,
         agent: &'a Agent,
-        classifier: Option<&'a ClassifierModel>,
+        judges: &'a JudgeSource,
         transcript: &'a [ChatMessage],
     ) -> ApprovalCtx<'a> {
         ApprovalCtx {
@@ -49,7 +93,7 @@ impl ExecutorContext {
             mount_dirs: &self.workspace_config.mount_dirs,
             working_dir: self.tools_config.bash.working_dir.as_deref(),
             protected_paths: &self.protected_paths,
-            classifier,
+            judges,
             transcript,
         }
     }
@@ -62,8 +106,8 @@ impl ExecutorContext {
         args: &Value,
         transcript: &[ChatMessage],
     ) -> Option<String> {
-        let classifier = self.approval_classifier();
-        let ctx = self.approval_ctx(agent, classifier.as_ref(), transcript);
+        let judges = self.approval_judges();
+        let ctx = self.approval_ctx(agent, &judges, transcript);
         approval::decide(&ctx, tool, args).await.blocked_message()
     }
 
@@ -73,7 +117,36 @@ impl ExecutorContext {
         agent: &Agent,
         transcript: &[ChatMessage],
     ) -> OwnedApproval {
-        let classifier = self.approval_classifier();
-        OwnedApproval::from_ctx(&self.approval_ctx(agent, classifier.as_ref(), transcript))
+        let judges = self.approval_judges();
+        OwnedApproval::from_ctx(&self.approval_ctx(agent, &judges, transcript))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn judges_follow_the_stored_keys() {
+        let client = genai::Client::new().unwrap();
+        let keys = Arc::new(RwLock::new(ProviderKeys::empty()));
+        let overrides = Arc::new(RwLock::new(Default::default()));
+        let config = Arc::new(crate::config::Config::default());
+        let build = |cheap: &str| judges(&client, &keys, &overrides, &config, cheap);
+        let none = build("claude-haiku-4-5");
+        assert!(none.cheap.is_none() && none.jev.is_none());
+        keys.write()
+            .unwrap()
+            .set(ProviderName::Anthropic, "sk-test".into());
+        keys.write().unwrap().set(ProviderName::Jev, "jev-k".into());
+        let set = build("claude-haiku-4-5");
+        assert_eq!(set.cheap.as_ref().unwrap().model(), "claude-haiku-4-5");
+        assert!(set.jev.is_some());
+        assert!(build(" ").cheap.is_none());
+        let resolve = set.resolve.as_ref().unwrap();
+        assert!(resolve("claude-haiku-4-5").is_some());
+        assert!(resolve("gpt-4o").is_none(), "no OpenAI key");
+        keys.write().unwrap().remove(ProviderName::Jev);
+        assert!(build("claude-haiku-4-5").jev.is_none());
     }
 }

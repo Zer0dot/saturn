@@ -2,6 +2,7 @@
 //! user's own messages carry authority; everything else is untrusted data.
 
 use super::{Decision, DecisionSource};
+use futures::future::BoxFuture;
 use genai::chat::{ChatMessage, ChatOptions, ChatRequest, ChatRole, ContentPart};
 use std::time::Duration;
 
@@ -51,6 +52,8 @@ impl ClassifierModel {
 pub struct Prompt {
     pub system: String,
     pub user: String,
+    /// Suffix of this prompt's section tags.
+    pub nonce: String,
 }
 
 fn system(nonce: &str) -> String {
@@ -137,6 +140,7 @@ fn build_prompt_with_nonce(
     Prompt {
         system: system(nonce),
         user: out,
+        nonce: nonce.to_string(),
     }
 }
 
@@ -244,15 +248,33 @@ pub async fn complete(model: &ClassifierModel, prompt: Prompt) -> Result<String,
     }
 }
 
+/// A model call the gate can make; [`ClassifierModel`] in production.
+pub trait Completer: Send + Sync {
+    fn model(&self) -> &str;
+    fn complete(&self, prompt: Prompt) -> BoxFuture<'_, Result<String, CallError>>;
+}
+
+impl Completer for ClassifierModel {
+    fn model(&self) -> &str {
+        &self.model
+    }
+
+    fn complete(&self, prompt: Prompt) -> BoxFuture<'_, Result<String, CallError>> {
+        Box::pin(complete(self, prompt))
+    }
+}
+
+pub const NO_MODEL: &str = "no usable classifier model, so calls needing judgment are denied";
+
 /// Asks the model; timeout, transport error or garbage all block.
-pub async fn judge(model: Option<&ClassifierModel>, prompt: Prompt) -> Decision {
+pub async fn judge(model: Option<&dyn Completer>, prompt: Prompt) -> Decision {
     let Some(model) = model else {
-        return fail_closed("no usable classifier model, so calls needing judgment are denied");
+        return fail_closed(NO_MODEL);
     };
-    let text = match complete(model, prompt).await {
+    let text = match model.complete(prompt).await {
         Err(CallError::Timeout) => return fail_closed("classifier timed out"),
         Err(CallError::Unavailable(e)) => {
-            tracing::warn!(model = %model.model, error = %e, "approval classifier call failed");
+            tracing::warn!(model = %model.model(), error = %e, "approval classifier call failed");
             return fail_closed("classifier unavailable");
         }
         Err(CallError::Empty) => return fail_closed("classifier returned no verdict"),
@@ -265,7 +287,7 @@ pub async fn judge(model: Option<&ClassifierModel>, prompt: Prompt) -> Decision 
             source: DecisionSource::Classifier,
         },
         Err(e) => {
-            tracing::warn!(model = %model.model, error = %e, "approval classifier verdict rejected");
+            tracing::warn!(model = %model.model(), error = %e, "approval classifier verdict rejected");
             fail_closed("classifier returned an invalid verdict")
         }
     }

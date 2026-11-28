@@ -3,7 +3,9 @@ use dioxus::prelude::*;
 use super::SettingsSection;
 use crate::helpers::errors::report_api_error;
 use crate::models::{
-    ToastKind, ToastState, ToolApprovalDecision, ToolApprovalRevision, ToolApprovalSettings,
+    judgment_summary, parse_jev_allow_below, ModelsState, ProviderKeysState, SecondLayerSettings,
+    TierModelsState, ToastKind, ToastState, ToolApprovalDecision, ToolApprovalRevision,
+    ToolApprovalSettings, CHEAP_MODEL, DEFAULT_JEV_ALLOW_BELOW, MAX_JEV_ALLOW_BELOW,
 };
 use crate::net::api;
 
@@ -48,6 +50,10 @@ pub fn ToolApprovalSection() -> Element {
     let mut loaded = use_signal(|| false);
     let mut saving = use_signal(|| false);
     let mut error_msg = use_signal(|| None::<String>);
+    let mut layer = use_signal(SecondLayerSettings::default);
+    let mut cutoff = use_signal(|| DEFAULT_JEV_ALLOW_BELOW.to_string());
+    let provider_keys = use_context::<Signal<ProviderKeysState>>();
+    let jev_key = provider_keys.read().summary.jev;
 
     use_effect(move || {
         wasm_bindgen_futures::spawn_local(async move {
@@ -57,6 +63,8 @@ pub fn ToolApprovalSection() -> Element {
                     allow.set(s.rules.allow);
                     allow_tools.set(s.rules.allow_tools);
                     deny.set(s.rules.deny);
+                    layer.set(s.second_layer);
+                    cutoff.set(s.jev_allow_below.to_string());
                     loaded.set(true);
                 }
                 Err(e) => report_api_error(&mut toasts, "Fetch tool approval settings", &e),
@@ -74,6 +82,12 @@ pub fn ToolApprovalSection() -> Element {
         if saving() {
             return;
         }
+        let Some(jev_allow_below) = parse_jev_allow_below(&cutoff.read()) else {
+            error_msg.set(Some(format!(
+                "Jev allow cutoff must be a number from 0 to {MAX_JEV_ALLOW_BELOW}"
+            )));
+            return;
+        };
         saving.set(true);
         error_msg.set(None);
         let mut payload = ToolApprovalSettings {
@@ -83,19 +97,26 @@ pub fn ToolApprovalSection() -> Element {
         payload.rules.allow = clean(&allow.read());
         payload.rules.deny = clean(&deny.read());
         payload.rules.allow_tools = clean(&allow_tools.read());
+        payload.second_layer = layer.read().clone();
+        payload.jev_allow_below = jev_allow_below;
         wasm_bindgen_futures::spawn_local(async move {
             match api::save_tool_approval(&payload).await {
                 Ok(stored) => {
-                    if let (Ok(mut m), Ok(mut a), Ok(mut t), Ok(mut d)) = (
+                    if let (Ok(mut m), Ok(mut a), Ok(mut t), Ok(mut d), Ok(mut l)) = (
                         mode.try_write(),
                         allow.try_write(),
                         allow_tools.try_write(),
                         deny.try_write(),
+                        layer.try_write(),
                     ) {
                         *m = stored.mode;
                         *a = stored.rules.allow;
                         *t = stored.rules.allow_tools;
                         *d = stored.rules.deny;
+                        *l = stored.second_layer;
+                    }
+                    if let Ok(mut c) = cutoff.try_write() {
+                        *c = stored.jev_allow_below.to_string();
                     }
                     toasts
                         .write()
@@ -116,7 +137,7 @@ pub fn ToolApprovalSection() -> Element {
     rsx! {
         SettingsSection {
             title: "Tool approval",
-            description: "Auto applies your rules first, then a cheap-model classifier. Blocked calls return an error to the agent, which adapts; nothing waits on you.",
+            description: "Auto applies your rules first, then Jev (with a Jev key) and an LLM second layer. Blocked calls return an error to the agent, which adapts; nothing waits on you.",
             if loaded() {
                 select {
                     class: "w-full px-3 py-2 bg-gray-800 border border-gray-600 rounded-md text-sm text-gray-200 focus:outline-none focus:border-gold",
@@ -125,6 +146,7 @@ pub fn ToolApprovalSection() -> Element {
                     option { value: "off", "Off" }
                     option { value: "auto", "Auto" }
                 }
+                SecondLayerControls { layer, cutoff, jev_key }
                 RuleList {
                     label: "Allowed command prefixes",
                     placeholder: "e.g. make test",
@@ -169,6 +191,115 @@ pub fn ToolApprovalSection() -> Element {
                         }
                     }
                 },
+            }
+        }
+    }
+}
+
+/// Toggle and model picker for the LLM layer, with what the choice means.
+#[component]
+fn SecondLayerControls(
+    layer: Signal<SecondLayerSettings>,
+    cutoff: Signal<String>,
+    jev_key: bool,
+) -> Element {
+    let mut layer = layer;
+    let mut cutoff = cutoff;
+    let models_registry = use_context::<Signal<ModelsState>>();
+    let tier_models = use_context::<Signal<TierModelsState>>();
+    let current = layer.read().clone();
+    let (grouped, current_label, listed) = {
+        let reg = models_registry.read();
+        (
+            reg.dispatchable_grouped(),
+            reg.picker_label_for(&current.model)
+                .unwrap_or_else(|| current.model.clone()),
+            reg.dispatchable_ids().contains(&current.model),
+        )
+    };
+    let cheap = tier_models.read().tiers.cheap.clone();
+    let cheap_label = models_registry
+        .read()
+        .picker_label_for(&cheap)
+        .unwrap_or(cheap);
+    let pinned_missing = current.model != CHEAP_MODEL && !listed;
+    let summary = judgment_summary(jev_key, &current);
+    rsx! {
+        div {
+            class: "flex flex-col gap-1.5",
+            label {
+                class: "flex items-center gap-2 text-xs text-gray-300 cursor-pointer",
+                input {
+                    r#type: "checkbox",
+                    checked: current.enabled,
+                    onchange: move |evt| layer.write().enabled = evt.checked(),
+                }
+                "LLM second layer"
+            }
+            select {
+                class: "w-full bg-gray-800 border border-gray-700 text-cream text-xs rounded px-2 py-1.5 focus:outline-none focus:border-gold disabled:opacity-50",
+                disabled: !current.enabled,
+                value: "{current.model}",
+                onchange: move |evt| layer.write().model = evt.value(),
+                option {
+                    value: CHEAP_MODEL,
+                    selected: current.model == CHEAP_MODEL,
+                    "Cheap tier ({cheap_label})"
+                }
+                if pinned_missing {
+                    option {
+                        value: "{current.model}",
+                        selected: true,
+                        disabled: true,
+                        "{current_label} (no key)"
+                    }
+                }
+                for (group_label, entries) in grouped.iter() {
+                    optgroup {
+                        label: "{group_label}",
+                        for (id, label) in entries.iter() {
+                            option {
+                                value: "{id}",
+                                selected: id == &current.model,
+                                "{label}"
+                            }
+                        }
+                    }
+                }
+            }
+            if current.enabled {
+                label {
+                    class: "flex items-center gap-2 text-xs text-gray-300",
+                    "Jev allows below"
+                    input {
+                        r#type: "number",
+                        min: "0",
+                        max: "{MAX_JEV_ALLOW_BELOW}",
+                        step: "0.05",
+                        class: "w-20 bg-gray-800 border border-gray-700 text-cream text-xs rounded px-2 py-1 focus:outline-none focus:border-gold",
+                        value: "{cutoff}",
+                        oninput: move |evt| cutoff.set(evt.value()),
+                    }
+                    span {
+                        class: "text-[11px] text-mute",
+                        "default {DEFAULT_JEV_ALLOW_BELOW}; scores from here to {MAX_JEV_ALLOW_BELOW} go to the LLM"
+                    }
+                }
+            }
+            match summary {
+                Some(text) => rsx! { p { class: "text-[11px] text-mute", "{text}" } },
+                None => rsx! {
+                    p {
+                        class: "text-[11px] text-amber-400/80",
+                        "No Jev key and the second layer is off: every call that needs judgment is blocked."
+                    }
+                },
+            }
+            if !jev_key {
+                p {
+                    class: "text-[11px] text-mute",
+                    "Add a Jev (TypeSafe) key under Providers & Models for fast first-pass scoring."
+                }
             }
         }
     }
@@ -236,7 +367,7 @@ fn DecisionRow(row: ToolApprovalDecision) -> Element {
                     if blocked { "BLOCK" } else { "ALLOW" }
                 }
                 span { class: "text-cream font-mono", "{row.tool}" }
-                span { class: "text-mute ml-auto", "{row.source} · {when}" }
+                span { class: "text-mute ml-auto", "{row.provenance()} · {when}" }
             }
             p { class: "text-gray-400 font-mono break-all", "{row.summary}" }
             p { class: "text-mute", "{row.reason}" }
