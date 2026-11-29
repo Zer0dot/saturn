@@ -927,33 +927,29 @@ impl ExecutorContext {
                     ToolResult::Error(err)
                 } else {
                     let transcript: &[ChatMessage] = messages;
-                    let gated = async {
-                        if let Some(err) = self
-                            .approval_block(agent, &call.fn_name, &dispatch_args, transcript)
+                    let verdict = async {
+                        self.approval_block(agent, &call.fn_name, &dispatch_args, transcript)
                             .await
-                        {
-                            return ToolResult::Error(err);
-                        }
+                            .map(ToolResult::Error)
+                    };
+                    let latch = interrupt_rx.clone();
+                    let dispatch = || async {
                         let run = tools::execute_tool(&tool_ctx, &call.fn_name, &dispatch_args);
                         if call.fn_name == "use_tool" {
-                            let gate = self.approval_broker(agent, transcript);
+                            let mut gate = self.approval_broker(agent, transcript);
+                            gate.interrupt = Some(latch.clone());
                             crate::approval::with_broker(gate, run).await
                         } else {
                             run.await
                         }
                     };
-                    // select! races execute_tool against interrupt; drop
-                    // cancels the future. `biased` favors a finished tool
-                    // over a same-tick interrupt. Caveat: dropping mid
-                    // multi-DB-write tools (spawn_agent, send_message+
-                    // callback, create_* integration) can partially commit
-                    // state the interrupted result won't undo — accepted.
-                    tokio::select! {
-                        biased;
-                        r = gated => r,
-                        _ = interrupt_rx.changed() => {
-                            let cause = (*interrupt_rx.borrow())
-                                .expect("interrupt::signal must always send Some(cause)");
+                    // Dropping the tool future on interrupt cancels it. Caveat:
+                    // dropping mid multi-DB-write tools (spawn_agent,
+                    // send_message+callback, create_* integration) can partially
+                    // commit state the interrupted result won't undo — accepted.
+                    match super::approval_gate::admit(interrupt_rx, verdict, dispatch).await {
+                        super::approval_gate::Admitted::Done(r) => r,
+                        super::approval_gate::Admitted::Interrupted(cause) => {
                             tool_loop_interrupted = Some(cause);
                             // Synthetic tool_results for the in-flight call +
                             // every un-started remaining one, since the

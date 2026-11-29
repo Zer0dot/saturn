@@ -64,14 +64,53 @@ fn apply_server_environment(
     }
 }
 
+/// Bash's `exec -a`, for launchers that run a program but cannot set its
+/// `argv[0]`; `exec` replaces the shell, so stdio framing is untouched.
+const ARGV0_SHELL: &str = "/bin/bash";
+
+fn with_argv0(
+    argv0: &str,
+    program: &std::path::Path,
+    args: &[String],
+) -> (std::path::PathBuf, Vec<std::ffi::OsString>) {
+    let mut argv: Vec<std::ffi::OsString> = vec![
+        "-c".into(),
+        "p=$1; shift; exec -a \"$0\" \"$p\" \"$@\"".into(),
+        argv0.into(),
+        program.as_os_str().into(),
+    ];
+    argv.extend(args.iter().map(std::ffi::OsString::from));
+    (ARGV0_SHELL.into(), argv)
+}
+
 impl McpHandle {
     /// Build the `tokio::process::Command`: env-scrub, per-integration overlay,
     /// optional `runuser` wrap, Linux Landlock pre_exec. Exposed at module
     /// scope so tests can assert env-leak invariants without the full handshake.
+    #[cfg(test)]
     pub(crate) fn build_command(
         spec: &McpServerSpec,
         spawn_config: &McpSpawnConfig,
     ) -> Result<Command, McpError> {
+        Self::build_command_at(spec, spawn_config, None)
+    }
+
+    /// [`Self::build_command`] executing `exec` (an approved canonical launcher)
+    /// in place of the spec's command, which stays `argv[0]` on every branch.
+    pub(crate) fn build_command_at(
+        spec: &McpServerSpec,
+        spawn_config: &McpSpawnConfig,
+        exec: Option<&std::path::Path>,
+    ) -> Result<Command, McpError> {
+        let program = exec.unwrap_or(std::path::Path::new(&spec.command));
+        let renamed = exec.is_some_and(|exec| exec != std::path::Path::new(&spec.command));
+        let (wrapped, wrapped_args) = match renamed {
+            true => with_argv0(&spec.command, program, &spec.args),
+            false => (
+                program.to_path_buf(),
+                spec.args.iter().map(std::ffi::OsString::from).collect(),
+            ),
+        };
         // 1. Direct exec, or (UID drop) via `runuser`. Never `sh -c` (breaks
         //    rmcp's stdio framing). Whitelist is load-bearing: runuser's PAM
         //    strips NODE_PATH/PYTHONPATH without it; HOME excluded so it resets.
@@ -124,12 +163,8 @@ impl McpHandle {
                 std::path::Path::new("/usr/bin/env"),
                 namespace.home(),
                 &environment,
-                std::path::Path::new(&spec.command),
-                &spec
-                    .args
-                    .iter()
-                    .map(std::ffi::OsString::from)
-                    .collect::<Vec<_>>(),
+                &wrapped,
+                &wrapped_args,
             );
             let mut command = Command::new(&argv[0]);
             command.args(&argv[1..]);
@@ -146,13 +181,13 @@ impl McpHandle {
             let mut c = Command::new("runuser");
             c.arg("-u").arg(user);
             c.arg(format!("--whitelist-environment={}", whitelist));
-            c.arg("--").arg(&spec.command);
-            for a in &spec.args {
-                c.arg(a);
-            }
+            c.arg("--").arg(&wrapped).args(&wrapped_args);
             c
         } else {
-            let mut c = Command::new(&spec.command);
+            let mut c = Command::new(program);
+            if exec.is_some() {
+                c.arg0(&spec.command);
+            }
             c.args(&spec.args);
             c
         };
@@ -186,8 +221,9 @@ impl McpHandle {
     pub(super) async fn start(
         spec: McpServerSpec,
         spawn_config: McpSpawnConfig,
+        exec: Option<std::path::PathBuf>,
     ) -> Result<Self, McpError> {
-        let cmd = Self::build_command(&spec, &spawn_config)?;
+        let cmd = Self::build_command_at(&spec, &spawn_config, exec.as_deref())?;
         let transport = Self::child_transport(cmd)?;
         Self::start_with_transport(spec, transport).await
     }
@@ -333,6 +369,47 @@ mod tests {
             "per-integration env not visible to child; stdout: {}",
             stdout
         );
+    }
+
+    #[test]
+    fn approved_launchers_keep_the_configured_argv0_on_the_runuser_branch() {
+        let spec = McpServerSpec {
+            integration_id: "test".to_string(),
+            command: "/ws/.venv/bin/python".to_string(),
+            args: vec!["server.py".to_string()],
+            env: HashMap::new(),
+        };
+        let config = McpSpawnConfig {
+            sandbox: SandboxPolicy::default(),
+            run_as_user: Some("agent".to_string()),
+        };
+        let exec = std::path::Path::new("/usr/bin/python3.12");
+        let cmd = McpHandle::build_command_at(&spec, &config, Some(exec)).unwrap();
+        let args: Vec<_> = cmd.as_std().get_args().collect();
+        let tail: Vec<_> = args[args.iter().position(|a| *a == "--").unwrap() + 1..].to_vec();
+        assert_eq!(tail[0], ARGV0_SHELL);
+        assert_eq!(
+            &tail[3..],
+            ["/ws/.venv/bin/python", "/usr/bin/python3.12", "server.py"]
+        );
+    }
+
+    #[test]
+    fn the_argv0_wrapper_execs_the_program_under_the_given_name() {
+        let shell = std::path::Path::new("/bin/sh");
+        let probe = std::process::Command::new(shell)
+            .args(["-c", "exec -a probe /bin/sh -c :"])
+            .status();
+        if !probe.is_ok_and(|s| s.success()) {
+            return eprintln!("skipped: /bin/sh has no exec -a");
+        }
+        let script = "read -r -d '' name < /proc/$$/cmdline; echo \"$name\"".to_string();
+        let (_, argv) = with_argv0("venv-python", shell, &["-c".into(), script]);
+        let out = std::process::Command::new(shell)
+            .args(&argv)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "venv-python");
     }
 
     /// Docker sets `run_as_user = Some("agent")` for a UID-dropped runuser

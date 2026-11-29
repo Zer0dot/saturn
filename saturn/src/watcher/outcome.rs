@@ -101,7 +101,10 @@ pub(super) async fn handle_fire(
                 })
                 .await
                 {
-                    Ok(Ok(())) => Some(path.to_string_lossy().to_string()),
+                    Ok(Ok(())) => {
+                        crate::approval::note_saturn_write(pool, &path, &stdout).await;
+                        Some(path.to_string_lossy().to_string())
+                    }
                     Ok(Err(error)) => {
                         warn!(integration_id = %watcher.id, %error, "watcher overflow file write failed");
                         None

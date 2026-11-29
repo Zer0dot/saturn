@@ -1,9 +1,12 @@
 use crate::approval::{self, ApprovalCtx, ClassifierModel, JudgeSource, OwnedApproval};
 use crate::db::Agent;
+use crate::interrupt::InterruptCause;
 use crate::provider_keys::{ProviderKeys, ProviderName};
 use genai::chat::ChatMessage;
 use serde_json::Value;
+use std::future::Future;
 use std::sync::{Arc, RwLock};
+use tokio::sync::watch;
 
 use super::ExecutorContext;
 
@@ -61,6 +64,24 @@ fn judges(
         resolve: Some(resolve),
         jev,
     }
+}
+
+/// Judges for launch re-judgments, read live from the shared keys and tiers.
+pub fn launch_judges(
+    client: genai::Client,
+    keys: Arc<RwLock<ProviderKeys>>,
+    overrides: Arc<RwLock<crate::config::ModelOverridesMap>>,
+    config: Arc<crate::config::Config>,
+    tiers: Arc<RwLock<crate::config::ResolvedTiers>>,
+) -> Arc<dyn Fn() -> JudgeSource + Send + Sync> {
+    Arc::new(move || {
+        let cheap = tiers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .cheap
+            .clone();
+        judges(&client, &keys, &overrides, &config, &cheap)
+    })
 }
 
 impl ExecutorContext {
@@ -122,9 +143,72 @@ impl ExecutorContext {
     }
 }
 
+/// How one gated tool call ended.
+pub(super) enum Admitted<T> {
+    Done(T),
+    Interrupted(InterruptCause),
+}
+
+/// Waits for the verdict, then rechecks the interrupt latch before `dispatch`
+/// starts, so a Stop ready alongside the verdict never loses to the tool.
+pub(super) async fn admit<T, F>(
+    interrupt_rx: &mut watch::Receiver<Option<InterruptCause>>,
+    verdict: impl Future<Output = Option<T>>,
+    dispatch: impl FnOnce() -> F,
+) -> Admitted<T>
+where
+    F: Future<Output = T>,
+{
+    let cause = |rx: &watch::Receiver<Option<InterruptCause>>| {
+        (*rx.borrow()).expect("interrupt::signal must always send Some(cause)")
+    };
+    let blocked = tokio::select! {
+        biased;
+        blocked = verdict => blocked,
+        _ = interrupt_rx.changed() => return Admitted::Interrupted(cause(interrupt_rx)),
+    };
+    if let Some(latched) = super::llm_retry::latched_interrupt(interrupt_rx) {
+        return Admitted::Interrupted(latched);
+    }
+    if let Some(blocked) = blocked {
+        return Admitted::Done(blocked);
+    }
+    // `biased` favors a finished tool over a same-tick interrupt.
+    tokio::select! {
+        biased;
+        done = dispatch() => Admitted::Done(done),
+        _ = interrupt_rx.changed() => Admitted::Interrupted(cause(interrupt_rx)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_stop_ready_with_the_verdict_never_starts_the_tool() {
+        let started = std::cell::Cell::new(false);
+        let dispatch = || {
+            started.set(true);
+            async { "ran" }
+        };
+        let (tx, mut rx) = watch::channel(None);
+        tx.send(Some(InterruptCause::OperatorStop)).unwrap();
+        let admitted = admit(&mut rx, std::future::ready(None), dispatch).await;
+        assert!(matches!(
+            admitted,
+            Admitted::Interrupted(InterruptCause::OperatorStop)
+        ));
+        assert!(!started.get());
+        let (_tx, mut quiet) = watch::channel(None);
+        let ran = admit(&mut quiet, std::future::ready(None), || async { "ran" }).await;
+        assert!(matches!(ran, Admitted::Done("ran")));
+        let blocked = admit(&mut quiet, std::future::ready(Some("no")), || async {
+            "ran"
+        })
+        .await;
+        assert!(matches!(blocked, Admitted::Done("no")));
+    }
 
     #[test]
     fn judges_follow_the_stored_keys() {

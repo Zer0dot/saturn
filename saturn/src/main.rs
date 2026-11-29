@@ -478,6 +478,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mcp =
         saturn::mcp::McpSupervisor::with_events(pool.clone(), mcp_spawn_config, events_tx.clone());
+    let launch_judges = saturn::executor::launch_judges(
+        client.clone(),
+        provider_keys.clone(),
+        models_overrides.clone(),
+        config.clone(),
+        resolved_tiers.clone(),
+    );
+    saturn::approval::set_launch_judges(launch_judges.clone());
+    mcp.set_judges(launch_judges);
 
     // Replay credentialed MCP integrations in the background so a slow
     // server doesn't block startup; not-yet-ready ones surface via list_tools.

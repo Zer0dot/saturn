@@ -1146,7 +1146,7 @@ mod tests {
             .unwrap();
         crate::db::run_migrations(&pool).await.unwrap();
         if let Some(mode) = mode {
-            let rules = crate::approval::load_rules(&pool).await;
+            let rules = crate::approval::load_rules(&pool).await.unwrap();
             crate::approval::save_settings(&pool, mode, &rules, None)
                 .await
                 .unwrap();

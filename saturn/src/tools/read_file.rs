@@ -78,8 +78,9 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
 
     let fs_user = ctx.config.bash.user.clone();
     let read_path = path.clone();
+    let policy = super::agent_fs::OpenPolicy::of(ctx);
     let read_res = match with_agent_fs(fs_user.as_deref(), move || {
-        super::agent_fs::read_regular_text(&read_path)
+        super::agent_fs::read_bound_text(&read_path, &policy)
     })
     .await
     {
@@ -253,8 +254,9 @@ async fn read_binary(ctx: &ToolContext<'_>, path: &Path, path_str: &str) -> Tool
     let fs_user = ctx.config.bash.user.clone();
     let max_bytes = ctx.config.read_file.max_binary_read_bytes as u64;
     let read_path = path.to_path_buf();
+    let policy = super::agent_fs::OpenPolicy::of(ctx);
     let bytes = match with_agent_fs(fs_user.as_deref(), move || {
-        super::agent_fs::read_regular_limited(&read_path, max_bytes)
+        super::agent_fs::read_bound_limited(&read_path, &policy, max_bytes)
     })
     .await
     {
@@ -357,8 +359,9 @@ pub(super) async fn read_verified(
 
     let fs_user = ctx.config.bash.user.clone();
     let read_path = path.to_path_buf();
+    let policy = super::agent_fs::OpenPolicy::of(ctx);
     let current_contents = match with_agent_fs(fs_user.as_deref(), move || {
-        super::agent_fs::read_regular_text(&read_path)
+        super::agent_fs::read_bound_text(&read_path, &policy)
     })
     .await
     {
@@ -403,6 +406,7 @@ pub(super) async fn write_and_track(
     path_guard: OwnedMutexGuard<()>,
 ) -> Result<String, ToolResult> {
     let write_path = path.to_path_buf();
+    let policy = super::agent_fs::OpenPolicy::of(ctx);
     let write_contents = contents.to_string();
     let write_res = guarded_file_mutation(
         ctx.pool,
@@ -418,7 +422,7 @@ pub(super) async fn write_and_track(
                     }
                 }
             }
-            super::agent_fs::write_regular(&write_path, write_contents.as_bytes())
+            super::agent_fs::write_bound(&write_path, &policy, write_contents.as_bytes())
         },
     )
     .await;

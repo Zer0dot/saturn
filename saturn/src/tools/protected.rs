@@ -73,6 +73,38 @@ impl ProtectedPaths {
         }
         self.paths.iter().any(|root| canonical.starts_with(root))
     }
+
+    /// Whether inode `(dev, ino)` lives under a configured root, so a hard
+    /// link elsewhere still reaches it; a root too large to scan counts.
+    pub(crate) fn holds_inode(&self, dev: u64, ino: u64) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        const SCAN_ENTRIES: usize = 20_000;
+        let mut seen = 0usize;
+        let mut stack: Vec<PathBuf> = self.paths.clone();
+        stack.extend(super::shell_sessions::private_artifact_roots());
+        while let Some(path) = stack.pop() {
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.dev() == dev && meta.ino() == ino {
+                return true;
+            }
+            if !meta.is_dir() {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&path) else {
+                return true;
+            };
+            for entry in entries.flatten() {
+                seen += 1;
+                if seen > SCAN_ENTRIES {
+                    return true;
+                }
+                stack.push(entry.path());
+            }
+        }
+        false
+    }
 }
 
 /// Runs both layers (sandbox + protected_paths) on a tool path; `verb` names
@@ -270,5 +302,6 @@ mod tests {
                 tool
             );
         }
+        assert!(read_src.contains("read_bound_text") && read_src.contains("write_bound"));
     }
 }

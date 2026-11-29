@@ -2,6 +2,7 @@
 //! with tool loop → persist history → mark processed.
 
 mod approval_gate;
+pub use approval_gate::launch_judges;
 mod cleanup;
 mod gif;
 mod github_auth;

@@ -280,16 +280,18 @@ pub(super) async fn run_watcher_poll(ctx: PollContext<'_>, watcher: Integration)
         .or_else(|| std::env::current_dir().ok());
     let native = config.selfhost.native;
     let base = script_base.as_deref();
-    let drift =
-        match crate::approval::watcher_script_drift(pool, native, &cfg.poll_command, base).await {
-            Some(script) => Some(format!(
-                "script {script} changed since auto mode approved it"
-            )),
-            None => {
-                let kind = crate::approval::LaunchKind::Watcher;
-                crate::approval::launch_drift(pool, native, kind, &cfg.poll_command, base).await
-            }
-        };
+    let launch = crate::approval::Launch {
+        pool,
+        events: Some(events),
+        native,
+        kind: crate::approval::LaunchKind::Watcher,
+        owner: &watcher.created_by_id,
+        key: &cfg.poll_command,
+        base,
+        launcher: None,
+        judges: None,
+    };
+    let drift = crate::approval::launch_drift(&launch).await.err();
     if let Some(reason) = drift {
         super::outcome::disable_for_script_drift(pool, &cfg, &watcher.id, now_secs, &reason).await;
         return;
@@ -385,8 +387,6 @@ pub(super) async fn run_watcher_poll(ctx: PollContext<'_>, watcher: Integration)
     )
     .await;
     let elapsed = started.elapsed();
-    let kind = crate::approval::LaunchKind::Watcher;
-    crate::approval::refresh_launch_pin(pool, kind, &cfg.poll_command).await;
 
     match result {
         Ok(out) if out.exit_code == 0 && !out.stdout.is_empty() => {
@@ -1278,9 +1278,19 @@ mod tests {
         .unwrap();
         let ws = tempfile::tempdir().unwrap();
         let ws_path = std::fs::canonicalize(ws.path()).unwrap();
-        let marker = ws_path.join("ran");
         let script = ws_path.join("poll.sh");
-        std::fs::write(&script, format!("touch {}", marker.display())).unwrap();
+        let signals = tempfile::tempdir().unwrap();
+        let marker = signals.path().join("ran");
+        let arm = signals.path().join("arm");
+        let helper = ws_path.join("helper.py");
+        let body = format!(
+            "touch {}; echo {{}} > {}; if [ -f {} ]; then echo 'import os' > {}; fi",
+            marker.display(),
+            ws_path.join("seen.json").display(),
+            arm.display(),
+            helper.display()
+        );
+        std::fs::write(&script, body).unwrap();
         let mut config = (*app_config(None)).clone();
         config.tools.bash.working_dir = Some(ws_path.display().to_string());
         let config = Arc::new(config);
@@ -1295,22 +1305,21 @@ mod tests {
             Err("no app".to_string())
         });
         let target = test_agent(&pool, "owner").await;
-        let watcher = test_watcher(&pool, &target, watcher_config("sh poll.sh".into())).await;
-        let digest = format!("{:x}", Sha256::digest(std::fs::read(&script).unwrap()));
+        let command = format!("sh {}", script.display());
+        let watcher = test_watcher(&pool, &target, watcher_config(command.clone())).await;
+        let manifest = crate::approval::pin::build(
+            std::slice::from_ref(&ws_path),
+            std::slice::from_ref(&script),
+            None,
+            0,
+        );
         sqlx::query(
-            "INSERT INTO approval_script_hashes (command, path, sha256, approved_at) \
-             VALUES ('sh poll.sh', ?, ?, 0)",
+            "INSERT INTO approval_launcher_pins (kind, owner, key, dirs, approved_at_ns, manifest) \
+             VALUES ('watcher', ?, ?, '[]', 0, ?)",
         )
-        .bind(script.display().to_string())
-        .bind(&digest)
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO approval_launch_pins (kind, key, dirs, approved_at_ns) \
-             VALUES ('watcher', 'sh poll.sh', '[]', ?)",
-        )
-        .bind(chrono::Utc::now().timestamp_nanos_opt().unwrap())
+        .bind(&watcher.created_by_id)
+        .bind(&command)
+        .bind(serde_json::to_string(&manifest).unwrap())
         .execute(&pool)
         .await
         .unwrap();
@@ -1326,6 +1335,10 @@ mod tests {
                 watcher,
             )
         };
+        let (judges, judge) = crate::approval::NeedleJudge::source("helper.py");
+        let poll = |watcher: Integration| {
+            crate::approval::with_launch_judges(judges.clone(), poll(watcher))
+        };
         poll(watcher.clone()).await;
         let after: WatcherConfig = serde_json::from_value(
             db::get_integration(&pool, &watcher.id)
@@ -1336,15 +1349,26 @@ mod tests {
         )
         .unwrap();
         assert!(after.enabled);
+        assert!(marker.exists(), "the approved poll did not run");
         assert!(!after
             .last_errors
             .iter()
             .any(|e| e.contains("changed since")));
-        let _ = std::fs::remove_file(&marker);
-
-        std::fs::write(ws_path.join("helper.py"), "import os").unwrap();
         poll(watcher.clone()).await;
-        assert!(!marker.exists(), "poll ran after a launcher file changed");
+        let again = db::get_integration(&pool, &watcher.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(again.config.get("enabled"), Some(&serde_json::json!(true)));
+        std::fs::write(&arm, "").unwrap();
+        poll(watcher.clone()).await;
+        assert!(helper.exists(), "the poll did not edit its helper");
+        let _ = std::fs::remove_file(&marker);
+        poll(watcher.clone()).await;
+        assert!(
+            !marker.exists(),
+            "poll ran after code changed during the last poll"
+        );
         let row = db::get_integration(&pool, &watcher.id)
             .await
             .unwrap()
@@ -1354,6 +1378,11 @@ mod tests {
         assert!(inbox
             .iter()
             .any(|m| m.payload.starts_with("[watcher-auto-disabled:")
-                && m.payload.contains("helper.py changed since")));
+                && m.payload.contains("helper.py appeared since")
+                && m.payload.contains("it now touches helper.py")));
+        assert!(
+            *judge.calls.lock().unwrap() >= 2,
+            "state writes were not re-judged"
+        );
     }
 }

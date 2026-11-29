@@ -25,6 +25,10 @@ struct Settings {
     rules: Rules,
     second_layer: SecondLayer,
     jev_allow_below: f64,
+    /// Why stored rules are unusable; `rules` then shows the defaults while
+    /// every judged call fails closed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rules_error: Option<String>,
 }
 
 /// Optional fields keep their stored value when omitted.
@@ -46,11 +50,16 @@ struct SecondLayerUpdate {
 }
 
 async fn current(state: &AppState) -> Settings {
+    let (rules, rules_error) = match approval::load_rules(&state.pool).await {
+        Ok(rules) => (rules, None),
+        Err(e) => (Rules::default(), Some(e)),
+    };
     Settings {
         mode: approval::effective_mode(&state.pool, &state.config).await,
-        rules: approval::load_rules(&state.pool).await,
+        rules,
         second_layer: approval::load_second_layer(&state.pool).await,
         jev_allow_below: approval::load_jev_allow_below(&state.pool).await,
+        rules_error,
     }
 }
 

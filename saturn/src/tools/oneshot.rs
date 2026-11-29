@@ -145,13 +145,18 @@ fn target_environment(opts: &OneshotOpts<'_>) -> Result<Vec<(OsString, OsString)
     }
     let home = target_home(opts)?;
     let path = target_path(home.as_deref(), opts.user_path_additions)?;
-    let mut environment = Vec::with_capacity(2);
+    let mut environment = Vec::with_capacity(3);
     if let Some(home) = home {
         environment.push((OsString::from("HOME"), home.into_os_string()));
     }
     if let Some(path) = path {
         environment.push((OsString::from("PATH"), path));
     }
+    // Python then never loads bytecode it did not compile from pinned source.
+    environment.push((
+        OsString::from("PYTHONPYCACHEPREFIX"),
+        OsString::from(crate::approval::pin::PYCACHE_PREFIX),
+    ));
     Ok(environment)
 }
 
@@ -439,6 +444,19 @@ mod tests {
             stdin: None,
             extra_env: &[],
         }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn shells_never_cache_python_bytecode_in_the_workspace() {
+        let policy = disabled_policy();
+        let opts = opts_for(&policy, None, None, None);
+        let environment = target_environment(&opts).unwrap();
+        let prefix = (
+            OsString::from("PYTHONPYCACHEPREFIX"),
+            OsString::from(crate::approval::pin::PYCACHE_PREFIX),
+        );
+        assert!(environment.contains(&prefix));
     }
 
     #[cfg(not(target_os = "macos"))]

@@ -570,6 +570,13 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
         discovered_models,
         user_store,
     } = deps;
+    crate::approval::set_launch_judges(crate::executor::launch_judges(
+        client.clone(),
+        provider_keys.clone(),
+        models_overrides.clone(),
+        config.clone(),
+        resolved_tiers.clone(),
+    ));
     // Skill-scout fire tracker — process-lifetime, in-memory (resets on restart).
     let scout_tracker = crate::skills::scout::new_tracker();
     // Frozen per-agent SKILLS section — keeps the cached prompt prefix stable

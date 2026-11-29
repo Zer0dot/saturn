@@ -422,14 +422,17 @@ fn http_config_subject(tool: &str, args: &Value) -> String {
     out
 }
 
-/// `scheme://host/path` of a URL template; placeholders stay literal and
-/// userinfo, query and fragment are dropped.
+/// `scheme://host[:port]/path` of a URL template; placeholders stay literal
+/// and userinfo, query and fragment are dropped.
 pub fn url_target(template: &str) -> String {
     match url::Url::parse(template) {
         Ok(url) => format!(
-            "{}://{}{}",
+            "{}://{}{}{}",
             url.scheme(),
             url.host_str().unwrap_or("?"),
+            url.port()
+                .map(|port| format!(":{port}"))
+                .unwrap_or_default(),
             url.path().replace("%7B", "{").replace("%7D", "}")
         ),
         Err(_) => {
@@ -816,6 +819,19 @@ pub fn command_cwd(tool: &str, args: &Value, roots: &Roots<'_>) -> Option<PathBu
     }
 }
 
+/// The program each segment of `command` runs, past wrappers and assignments.
+pub fn command_heads(command: &str) -> Vec<&str> {
+    let mut heads = Vec::new();
+    for segment in command.split([';', '&', '|', '(', ')', '\n']) {
+        let head = segment.split_whitespace().map(trim_quotes).find(|w| {
+            let assignment = w.contains('=') && !w.starts_with('-');
+            !WRAPPERS.contains(&w.rsplit('/').next().unwrap_or(w)) && !assignment
+        });
+        heads.extend(head);
+    }
+    heads
+}
+
 const SCRIPT_BYTES: u64 = 8 * 1024;
 const INTERPRETERS: &[&str] = &[
     "python", "python3", "node", "ruby", "perl", "bash", "sh", "zsh", "deno", "bun", "npx",
@@ -842,25 +858,89 @@ enum ScriptRef<'a> {
     Inline,
     /// A registry package `npx` would fetch or run.
     Package(&'a str),
+    /// A file or package loaded before the script (`node --require`, `ruby -r`).
+    Preload(&'a str),
+    /// A directory added to the interpreter's code search path.
+    LoadDir(&'a str),
+    /// A code-loading environment variable such as `NODE_OPTIONS`.
+    CodeEnv(&'a str),
 }
 
-/// Options that take a separate value, per interpreter family.
+/// What an option's value makes the interpreter load.
+#[derive(Clone, Copy)]
+enum CodeValue {
+    Preload,
+    Dir,
+}
+
+/// Options whose value is code the interpreter loads, per family.
+fn code_option(name: &str, option: &str) -> Option<CodeValue> {
+    let kind = match name {
+        "node" => match option {
+            "-r" | "--require" | "--import" | "--loader" | "--experimental-loader" => {
+                CodeValue::Preload
+            }
+            _ => return None,
+        },
+        "bun" => match option {
+            "-r" | "--require" | "--preload" => CodeValue::Preload,
+            _ => return None,
+        },
+        "deno" => match option {
+            "--preload" => CodeValue::Preload,
+            _ => return None,
+        },
+        "ruby" => match option {
+            "-r" => CodeValue::Preload,
+            "-I" => CodeValue::Dir,
+            _ => return None,
+        },
+        "perl" => match option {
+            "-I" => CodeValue::Dir,
+            "-M" | "-m" => CodeValue::Preload,
+            _ => return None,
+        },
+        "bash" | "sh" | "zsh" => match option {
+            "--rcfile" | "--init-file" => CodeValue::Preload,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(kind)
+}
+
+/// `word` as a code-bearing option, with its inline value if attached
+/// (`--require=x`, `-rx`, `-I/dir`).
+fn split_code_option<'a>(name: &str, word: &'a str) -> Option<(CodeValue, Option<&'a str>)> {
+    if let Some(kind) = code_option(name, word) {
+        return Some((kind, None));
+    }
+    if let Some((option, value)) = word.split_once('=') {
+        if option.starts_with("--") {
+            return code_option(name, option).map(|kind| (kind, Some(value)));
+        }
+    }
+    let short = word
+        .get(..2)
+        .filter(|o| o.starts_with('-') && !o.starts_with("--"))?;
+    let kind = code_option(name, short).filter(|_| matches!(name, "ruby" | "perl"))?;
+    Some((kind, Some(&word[2..])))
+}
+
+fn code_ref<'a>(kind: CodeValue, value: &'a str) -> ScriptRef<'a> {
+    match kind {
+        CodeValue::Preload => ScriptRef::Preload(value),
+        CodeValue::Dir => ScriptRef::LoadDir(value),
+    }
+}
+
+/// Options that take a separate non-code value, per interpreter family.
 fn value_option(name: &str, option: &str) -> bool {
     match name {
         n if is_python(n) => matches!(option, "-W" | "-X"),
-        "node" | "deno" | "bun" => matches!(
-            option,
-            "-r" | "--require"
-                | "--import"
-                | "--loader"
-                | "--experimental-loader"
-                | "--input-type"
-                | "-c"
-                | "--config"
-        ),
-        "ruby" => matches!(option, "-I" | "-r" | "-C"),
-        "perl" => matches!(option, "-I" | "-M"),
-        "bash" | "sh" | "zsh" => matches!(option, "-o" | "-O" | "--rcfile" | "--init-file"),
+        "node" | "deno" | "bun" => matches!(option, "--input-type" | "-c" | "--config"),
+        "ruby" => option == "-C",
+        "bash" | "sh" | "zsh" => matches!(option, "-o" | "-O"),
         "npx" => matches!(option, "-p" | "--package" | "-c" | "--call"),
         _ => false,
     }
@@ -877,57 +957,102 @@ fn inline_option(name: &str, option: &str) -> bool {
     }
 }
 
-fn interpreter_ref<'a>(head: &str, rest: &[&'a str]) -> Option<ScriptRef<'a>> {
+/// Everything one interpreter invocation loads: option-borne code first,
+/// then the script, module or inline program.
+fn interpreter_refs<'a>(head: &str, rest: &[&'a str], refs: &mut Vec<ScriptRef<'a>>) {
     let name = head.rsplit('/').next().unwrap_or(head);
     let mut i = 0;
     if matches!(name, "deno" | "bun") {
         match rest.first().map(|w| trim_quotes(w)) {
-            Some("eval") => return Some(ScriptRef::Inline),
+            Some("eval") => return refs.push(ScriptRef::Inline),
             Some("run" | "test") => i = 1,
             _ => {}
         }
     }
     while let Some(word) = rest.get(i).map(|w| trim_quotes(w)) {
         if word == "--" {
-            return rest.get(i + 1).map(|w| ScriptRef::File(trim_quotes(w)));
+            refs.extend(rest.get(i + 1).map(|w| ScriptRef::File(trim_quotes(w))));
+            return;
         }
         if inline_option(name, word) {
-            return Some(ScriptRef::Inline);
+            return refs.push(ScriptRef::Inline);
         }
         if is_python(name) && word.starts_with("-m") {
-            return match word.len() > 2 {
-                true => Some(ScriptRef::Module(&word[2..])),
-                false => rest.get(i + 1).map(|w| ScriptRef::Module(trim_quotes(w))),
+            let module = match word.len() > 2 {
+                true => Some(&word[2..]),
+                false => rest.get(i + 1).map(|w| trim_quotes(w)),
             };
+            refs.extend(module.map(ScriptRef::Module));
+            return;
         }
-        if value_option(name, word) {
+        if let Some((kind, inline)) = split_code_option(name, word) {
+            let value = inline.or_else(|| rest.get(i + 1).map(|w| trim_quotes(w)));
+            refs.extend(value.map(|value| code_ref(kind, value)));
+            i += if inline.is_some() { 1 } else { 2 };
+        } else if value_option(name, word) {
             i += 2;
         } else if word.starts_with('-') {
             i += 1;
         } else if name == "npx" && !word.contains('/') && !word.starts_with('.') {
-            return Some(ScriptRef::Package(word));
+            return refs.push(ScriptRef::Package(word));
         } else {
-            return Some(ScriptRef::File(word));
+            return refs.push(ScriptRef::File(word));
         }
     }
-    None
 }
 
 fn trim_quotes(word: &str) -> &str {
     word.trim_matches(|c| c == '\'' || c == '"')
 }
 
-/// Scripts `command` would execute: interpreter scripts and modules,
-/// `source` files, and relative paths run directly.
+/// Environment variables that make an interpreter or loader run extra code.
+const CODE_ENV: &[&str] = &[
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "PYTHONHOME",
+    "RUBYOPT",
+    "RUBYLIB",
+    "PERL5OPT",
+    "PERL5LIB",
+    "PERLLIB",
+    "BASH_ENV",
+    "ENV",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+];
+
+/// A code-loading `NAME=value` assignment: the variable plus its path values.
+fn env_refs<'a>(word: &'a str, refs: &mut Vec<ScriptRef<'a>>) {
+    let Some((name, value)) = word.split_once('=') else {
+        return;
+    };
+    if !CODE_ENV.contains(&name) {
+        return;
+    }
+    refs.push(ScriptRef::CodeEnv(name));
+    for piece in value.split([':', ' ', '=', ',']).map(trim_quotes) {
+        if piece.contains('/') || piece.starts_with('.') {
+            refs.push(ScriptRef::Preload(piece));
+        }
+    }
+}
+
+/// Scripts `command` would execute: interpreter scripts, modules and
+/// option-borne code, `source` files, and relative paths run directly.
 fn script_refs(command: &str) -> Vec<ScriptRef<'_>> {
     let mut refs = Vec::new();
     for segment in command.split([';', '&', '|', '(', ')', '\n']) {
         let words: Vec<&str> = segment.split_whitespace().collect();
         let mut i = 0;
-        while words.get(i).is_some_and(|w| {
+        while let Some(word) = words.get(i).filter(|w| {
             WRAPPERS.contains(&w.rsplit('/').next().unwrap_or(w))
                 || (w.contains('=') && !w.starts_with('-'))
         }) {
+            env_refs(word, &mut refs);
             i += 1;
         }
         let Some(head) = words.get(i).map(|w| trim_quotes(w)) else {
@@ -936,8 +1061,12 @@ fn script_refs(command: &str) -> Vec<ScriptRef<'_>> {
         let rest = &words[i + 1..];
         if matches!(head, "source" | ".") {
             refs.extend(rest.first().map(|w| ScriptRef::File(trim_quotes(w))));
+        } else if head == "export" {
+            for word in rest {
+                env_refs(word, &mut refs);
+            }
         } else if is_interpreter(head) {
-            refs.extend(interpreter_ref(head, rest));
+            interpreter_refs(head, rest, &mut refs);
         } else if head.contains('/') {
             refs.push(ScriptRef::Exec(head));
         }
@@ -985,6 +1114,15 @@ pub fn script_notes(command: &str, roots: &Roots<'_>, cwd: Option<&Path>) -> Vec
             ScriptRef::Package(package) => Some(format!(
                 "npx {package}: installed/registry package, not a workspace file"
             )),
+            ScriptRef::Preload(raw) => Some(match resolve_from(raw, base) {
+                path if path.is_dir() => format!("loads code from directory {raw}"),
+                path if path.is_file() => read_script(raw, roots, base),
+                _ => format!("preloads {raw}: installed package, not a workspace file"),
+            }),
+            ScriptRef::LoadDir(raw) => Some(format!("loads code from directory {raw}")),
+            ScriptRef::CodeEnv(name) => Some(format!(
+                "sets {name}, which makes the interpreter or loader run extra code"
+            )),
         })
         .collect()
 }
@@ -999,11 +1137,14 @@ pub fn script_files(command: &str, base: Option<&Path>) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = script_refs(command)
         .into_iter()
         .filter_map(|reference| match reference {
-            ScriptRef::File(raw) => Some(resolve_from(raw, base)),
+            ScriptRef::File(raw) | ScriptRef::Preload(raw) => Some(resolve_from(raw, base)),
             ScriptRef::Exec(raw) if raw.starts_with('/') => None,
             ScriptRef::Exec(raw) => Some(resolve_from(raw, base)),
             ScriptRef::Module(module) => module_file(module, base),
-            ScriptRef::Inline | ScriptRef::Package(_) => None,
+            ScriptRef::Inline
+            | ScriptRef::Package(_)
+            | ScriptRef::LoadDir(_)
+            | ScriptRef::CodeEnv(_) => None,
         })
         .filter_map(|path| std::fs::canonicalize(path).ok())
         .filter(|path| path.is_file())
@@ -1011,6 +1152,22 @@ pub fn script_files(command: &str, base: Option<&Path>) -> Vec<PathBuf> {
     files.sort();
     files.dedup();
     files
+}
+
+/// Existing directories `command` adds to an interpreter's code search path.
+pub fn load_dirs(command: &str, base: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = script_refs(command)
+        .into_iter()
+        .filter_map(|reference| match reference {
+            ScriptRef::LoadDir(raw) | ScriptRef::Preload(raw) => Some(resolve_from(raw, base)),
+            _ => None,
+        })
+        .filter_map(|path| std::fs::canonicalize(path).ok())
+        .filter(|path| path.is_dir())
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+    dirs
 }
 
 const SCRIPT_HEAD: u64 = 4 * 1024;
@@ -1480,6 +1637,29 @@ mod tests {
     }
 
     #[test]
+    fn http_targets_keep_the_real_authority_without_credentials() {
+        for (template, target) in [
+            (
+                "https://u:pw@api.example:8443/x?k=v",
+                "https://api.example:8443/x",
+            ),
+            ("https://api.example:443/x", "https://api.example/x"),
+            ("http://[::1]:8080/{{id}}", "http://[::1]:8080/{{id}}"),
+            ("https://u:pw@{{host}}:8443/x", "https://{{host}}:8443/x"),
+        ] {
+            assert_eq!(url_target(template), target, "{template}");
+        }
+        let rules = Rules {
+            deny: vec![":8443".into()],
+            ..Rules::default()
+        };
+        let f = fixture();
+        let target = format!("POST {}", url_target("https://api.example:8443/x"));
+        let call = evaluate_http_call("push", &json!({}), &rules, &roots(&f), &target);
+        assert!(matches!(call, Verdict::Block(_)), "{call:?}");
+    }
+
+    #[test]
     fn obfuscated_state_references_are_denied() {
         let f = fixture();
         for command in [
@@ -1565,6 +1745,56 @@ mod tests {
             script_files("python3 -W ignore s.py && ./run.sh", cwd),
             [f.ws.join("run.sh"), f.ws.join("s.py")]
         );
+    }
+
+    #[test]
+    fn execution_bearing_options_are_shown_and_pinned_as_code() {
+        let f = fixture();
+        let r = roots(&f);
+        let cwd = Some(f.ws.as_path());
+        for dir in ["hooks", "server", "lib"] {
+            std::fs::create_dir(f.ws.join(dir)).unwrap();
+        }
+        std::fs::write(f.ws.join("hooks/preload.cjs"), "PRELOAD_PAYLOAD").unwrap();
+        std::fs::write(f.ws.join("server/main.cjs"), "MAIN_PAYLOAD").unwrap();
+        std::fs::write(f.ws.join("rc.sh"), "RC_PAYLOAD").unwrap();
+        let preload = f.ws.join("hooks/preload.cjs").display().to_string();
+        let main = f.ws.join("server/main.cjs").display().to_string();
+        for command in [
+            format!("node --require {preload} {main}"),
+            format!("node -r {preload} {main}"),
+            format!("node --import={preload} {main}"),
+            format!("node --loader {preload} {main}"),
+            format!("bun --preload {preload} {main}"),
+            format!("NODE_OPTIONS=--require={preload} node {main}"),
+            format!("ruby -r{preload} {main}"),
+        ] {
+            let evidence = script_evidence(&command, &r, cwd).unwrap_or_default();
+            assert!(
+                evidence.contains("PRELOAD_PAYLOAD"),
+                "{command}: {evidence}"
+            );
+            assert!(evidence.contains("MAIN_PAYLOAD"), "{command}: {evidence}");
+            assert_eq!(
+                script_files(&command, cwd),
+                [f.ws.join("hooks/preload.cjs"), f.ws.join("server/main.cjs")],
+                "{command}"
+            );
+        }
+        let rc = script_evidence("bash --rcfile rc.sh -i", &r, cwd).unwrap();
+        assert!(rc.contains("RC_PAYLOAD"), "{rc}");
+        for command in [
+            "perl -I lib -MEvil s.pl",
+            "perl -Ilib s.pl",
+            "ruby -I lib s.rb",
+            "PYTHONPATH=./lib python3 s.py",
+        ] {
+            assert_eq!(load_dirs(command, cwd), [f.ws.join("lib")], "{command}");
+            let evidence = script_evidence(command, &r, cwd).unwrap();
+            assert!(evidence.contains("directory"), "{command}: {evidence}");
+        }
+        let env = script_evidence("PYTHONPATH=./lib python3 s.py", &r, cwd).unwrap();
+        assert!(env.contains("sets PYTHONPATH"), "{env}");
     }
 
     #[cfg(unix)]

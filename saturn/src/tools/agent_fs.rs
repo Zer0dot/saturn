@@ -204,6 +204,7 @@ pub(crate) fn read_regular(path: &Path) -> std::io::Result<Vec<u8>> {
 
 /// Enforce a payload ceiling on one opened regular inode, both before allocation
 /// and during reading in case that inode grows after its metadata was inspected.
+#[cfg(test)]
 pub(crate) fn read_regular_limited(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -236,11 +237,7 @@ fn binary_limit_error(limit: u64) -> std::io::Error {
     )
 }
 
-pub(crate) fn read_regular_text(path: &Path) -> std::io::Result<String> {
-    String::from_utf8(read_regular(path)?)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
-}
-
+#[cfg(test)]
 pub(crate) fn write_regular(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut options = std::fs::OpenOptions::new();
@@ -249,6 +246,184 @@ pub(crate) fn write_regular(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut file = options.open(path)?;
     require_regular(&file)?;
     // Do not truncate until the ACTUALLY opened inode is known to be regular.
+    file.set_len(0)?;
+    file.write_all(bytes)
+}
+
+/// The path policy an agent file tool re-applies to the inode it opens.
+#[derive(Clone)]
+pub(crate) struct OpenPolicy {
+    pub sandbox: super::sandbox::SandboxPolicy,
+    pub protected: super::protected::ProtectedPaths,
+}
+
+impl OpenPolicy {
+    pub(crate) fn of(ctx: &super::ToolContext<'_>) -> Self {
+        Self {
+            sandbox: ctx.sandbox.clone(),
+            protected: ctx.protected_paths.clone(),
+        }
+    }
+}
+
+fn bound_denied(why: &str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::PermissionDenied, why.to_string())
+}
+
+/// Opens `path` bound to what the policy checked: the canonical path is
+/// validated, then opened with no symlink in any component (a swap after the
+/// check fails), and a hard-linked inode must not belong to a protected root.
+fn open_bound(path: &Path, policy: &OpenPolicy, write: bool) -> std::io::Result<std::fs::File> {
+    let canonical = super::sandbox::safe_canonicalize(path)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::NotFound, e.to_string()))?;
+    super::protected::validate_tool_path(
+        &policy.sandbox,
+        &policy.protected,
+        &canonical,
+        "accessed",
+    )
+    .map_err(|e| bound_denied(&e))?;
+    let file = open_no_symlinks(&canonical, write)?;
+    require_regular(&file)?;
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = file.metadata()?;
+    if meta.nlink() > 1 && policy.protected.holds_inode(meta.dev(), meta.ino()) {
+        return Err(bound_denied("file is a hard link to a protected path"));
+    }
+    Ok(file)
+}
+
+fn open_flags(write: bool) -> libc::c_int {
+    libc::O_CLOEXEC
+        | libc::O_NOCTTY
+        | libc::O_NONBLOCK
+        | if write {
+            libc::O_WRONLY | libc::O_CREAT
+        } else {
+            libc::O_RDONLY
+        }
+}
+
+/// Opens absolute `path`, refusing a symlink anywhere along it.
+fn open_no_symlinks(path: &Path, write: bool) -> std::io::Result<std::fs::File> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::FromRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        #[repr(C)]
+        struct OpenHow {
+            flags: u64,
+            mode: u64,
+            resolve: u64,
+        }
+        const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+        const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+        let raw = std::ffi::CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| bound_denied("path contains NUL"))?;
+        let how = OpenHow {
+            flags: open_flags(write) as u64,
+            mode: if write { 0o666 } else { 0 },
+            resolve: RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
+        };
+        // SAFETY: `raw` and `how` outlive the call; size matches the struct.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                libc::AT_FDCWD,
+                raw.as_ptr(),
+                &how,
+                std::mem::size_of::<OpenHow>(),
+            )
+        };
+        if fd >= 0 {
+            // SAFETY: the kernel returned a fresh descriptor we now own.
+            return Ok(unsafe { std::fs::File::from_raw_fd(fd as i32) });
+        }
+        let error = std::io::Error::last_os_error();
+        if !matches!(
+            error.raw_os_error(),
+            Some(libc::ENOSYS | libc::EPERM | libc::E2BIG)
+        ) {
+            return Err(error);
+        }
+    }
+    open_walk(path, write)
+}
+
+/// Component-by-component `openat` with `O_NOFOLLOW`, for kernels without
+/// `openat2`; `path` must be absolute and free of `.`/`..`.
+fn open_walk(path: &Path, write: bool) -> std::io::Result<std::fs::File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Component;
+    let mut names = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir => {}
+            Component::Normal(name) => names.push(
+                std::ffi::CString::new(name.as_bytes())
+                    .map_err(|_| bound_denied("path contains NUL"))?,
+            ),
+            _ => return Err(bound_denied("path is not absolute and normalized")),
+        }
+    }
+    let last = names
+        .pop()
+        .ok_or_else(|| bound_denied("path names no file"))?;
+    let open_at = |dir: libc::c_int, name: &std::ffi::CStr, flags: libc::c_int, mode| {
+        // SAFETY: `name` is a valid C string; `dir` is an open descriptor.
+        let fd = unsafe { libc::openat(dir, name.as_ptr(), flags, mode as libc::c_uint) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: the kernel returned a fresh descriptor we now own.
+        Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+    };
+    let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let mut dir = open_at(libc::AT_FDCWD, c"/", dir_flags, 0)?;
+    for name in &names {
+        dir = open_at(dir.as_raw_fd(), name, dir_flags, 0)?;
+    }
+    let mode = if write { 0o666 } else { 0 };
+    open_at(
+        dir.as_raw_fd(),
+        &last,
+        open_flags(write) | libc::O_NOFOLLOW,
+        mode,
+    )
+}
+
+/// [`read_regular`] through [`open_bound`].
+pub(crate) fn read_bound(path: &Path, policy: &OpenPolicy) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut file = open_bound(path, policy, false)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+pub(crate) fn read_bound_text(path: &Path, policy: &OpenPolicy) -> std::io::Result<String> {
+    String::from_utf8(read_bound(path, policy)?)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
+/// A payload-capped read through [`open_bound`].
+pub(crate) fn read_bound_limited(
+    path: &Path,
+    policy: &OpenPolicy,
+    limit: u64,
+) -> std::io::Result<Vec<u8>> {
+    let file = open_bound(path, policy, false)?;
+    if file.metadata()?.len() > limit {
+        return Err(binary_limit_error(limit));
+    }
+    read_limited_payload(file, limit)
+}
+
+/// A truncating write through [`open_bound`], after the inode is known regular.
+pub(crate) fn write_bound(path: &Path, policy: &OpenPolicy, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = open_bound(path, policy, true)?;
     file.set_len(0)?;
     file.write_all(bytes)
 }
@@ -749,6 +924,74 @@ mod tests {
         assert!(read_upload(&root, &fifo).is_err());
         assert!(read_regular(Path::new("/dev/null")).is_err());
         println!("SATURN_PINNED_UPLOAD_OPEN_PROBE=PASS");
+    }
+
+    #[test]
+    fn hard_links_into_private_shell_artifacts_are_refused() {
+        let artifact = std::sync::Arc::new(tempfile::tempdir().unwrap());
+        super::super::shell_sessions::track_artifact_for_test(&artifact);
+        let output = artifact.path().join("output");
+        std::fs::write(&output, "PRIVATE").unwrap();
+        let ws = tempfile::tempdir_in(artifact.path().parent().unwrap()).unwrap();
+        let linked = std::fs::canonicalize(ws.path()).unwrap().join("peek");
+        std::fs::hard_link(&output, &linked).unwrap();
+        let policy = OpenPolicy {
+            sandbox: Default::default(),
+            protected: Default::default(),
+        };
+        assert!(read_bound(&linked, &policy).is_err());
+    }
+
+    #[test]
+    fn bound_opens_reject_paths_swapped_after_the_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let (ws, state) = (root.join("ws"), root.join("state"));
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        let secret = state.join("db");
+        std::fs::write(&secret, "SECRET").unwrap();
+        let policy = OpenPolicy {
+            sandbox: Default::default(),
+            protected: super::super::protected::ProtectedPaths::from_config(&[state
+                .display()
+                .to_string()]),
+        };
+        let note = ws.join("note.txt");
+        std::fs::write(&note, "ok").unwrap();
+        assert_eq!(read_bound(&note, &policy).unwrap(), b"ok");
+        let checked = super::super::protected::validate_tool_path(
+            &policy.sandbox,
+            &policy.protected,
+            &note,
+            "accessed",
+        );
+        assert!(checked.is_ok());
+        std::fs::remove_file(&note).unwrap();
+        std::os::unix::fs::symlink(&secret, &note).unwrap();
+        assert_eq!(read_regular(&note).unwrap(), b"SECRET");
+        assert!(read_bound(&note, &policy).is_err());
+        assert!(read_bound_text(&note, &policy).is_err());
+        assert!(read_bound_limited(&note, &policy, 64).is_err());
+        assert!(write_bound(&note, &policy, b"x").is_err());
+        assert_eq!(std::fs::read(&secret).unwrap(), b"SECRET");
+        assert!(open_no_symlinks(&note, false).is_err());
+        assert!(open_walk(&note, false).is_err());
+        std::fs::write(ws.join("sub/db"), "ok").unwrap();
+        assert!(open_walk(&ws.join("sub/db"), false).is_ok());
+        std::fs::rename(ws.join("sub"), root.join("moved")).unwrap();
+        std::os::unix::fs::symlink(&state, ws.join("sub")).unwrap();
+        assert!(read_bound(&ws.join("sub/db"), &policy).is_err());
+        assert!(open_no_symlinks(&ws.join("sub/db"), false).is_err());
+        assert!(open_walk(&ws.join("sub/db"), false).is_err());
+        let linked = ws.join("hard");
+        std::fs::hard_link(&secret, &linked).unwrap();
+        assert!(read_bound(&linked, &policy).is_err());
+        assert!(write_bound(&linked, &policy, b"x").is_err());
+        assert_eq!(std::fs::read(&secret).unwrap(), b"SECRET");
+        let fresh = ws.join("fresh.txt");
+        write_bound(&fresh, &policy, b"new").unwrap();
+        assert_eq!(read_bound_text(&fresh, &policy).unwrap(), "new");
     }
 
     #[test]

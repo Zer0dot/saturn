@@ -42,6 +42,26 @@ pub(crate) fn private_artifact(path: &std::path::Path) -> bool {
         .any(|root| path.starts_with(root.path()))
 }
 
+#[cfg(test)]
+pub(crate) fn track_artifact_for_test(root: &Arc<tempfile::TempDir>) {
+    ARTIFACTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .push(Arc::downgrade(root));
+}
+
+/// Live private artifact roots, for inode checks that a path prefix misses.
+pub(crate) fn private_artifact_roots() -> Vec<std::path::PathBuf> {
+    let mut roots = ARTIFACTS.get_or_init(Default::default).lock().unwrap();
+    roots.retain(|root| root.strong_count() > 0);
+    roots
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .map(|root| root.path().to_path_buf())
+        .collect()
+}
+
 #[derive(Default)]
 pub(crate) struct Manager {
     owners: AsyncMutex<HashMap<String, Vec<Arc<Session>>>>,

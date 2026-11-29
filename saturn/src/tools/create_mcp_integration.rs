@@ -99,9 +99,9 @@ fn parse_env_credentials(args: &Value) -> Result<Vec<(String, String)>, String> 
     Ok(parsed)
 }
 
-/// Verifies the agent-supplied command canonicalizes to an allowlist entry:
-/// resolves relative commands via `PATH`, follows symlinks;
-/// empty allowlist blocks everything.
+/// Verifies the agent-supplied command canonicalizes to an allowlist entry
+/// spelled with that entry's own name: resolves relative commands via `PATH`,
+/// follows symlinks; an alias (`runner -> npx`) or empty allowlist is refused.
 pub(crate) fn validate_mcp_command(command: &str, allowlist: &[String]) -> Result<(), String> {
     let candidate = resolve_to_canonical(command).ok_or_else(|| {
         format!(
@@ -109,12 +109,23 @@ pub(crate) fn validate_mcp_command(command: &str, allowlist: &[String]) -> Resul
             command, allowlist
         )
     })?;
-
+    let name = |path: &str| {
+        std::path::Path::new(path)
+            .file_name()
+            .map(|n| n.to_os_string())
+    };
     for entry in allowlist {
         if let Ok(canon) = std::fs::canonicalize(entry) {
-            if canon == candidate {
+            if canon != candidate {
+                continue;
+            }
+            if name(command) == name(entry) {
                 return Ok(());
             }
+            return Err(format!(
+                "MCP command '{command}' is an alias of allowlisted '{entry}'; \
+                 call it by that name so auto mode can see what it runs."
+            ));
         }
         // Entry not installed on this host — skip and keep looking.
     }
@@ -130,18 +141,7 @@ pub(crate) fn validate_mcp_command(command: &str, allowlist: &[String]) -> Resul
 /// Resolves a command name to its canonical absolute path: canonicalizes
 /// directly if absolute, else walks `PATH`. `None` if nothing is found.
 fn resolve_to_canonical(command: &str) -> Option<std::path::PathBuf> {
-    let p = std::path::PathBuf::from(command);
-    if p.is_absolute() {
-        return std::fs::canonicalize(&p).ok();
-    }
-    let path_var = std::env::var("PATH").ok()?;
-    for dir in path_var.split(':') {
-        let candidate = std::path::PathBuf::from(dir).join(command);
-        if candidate.is_file() {
-            return std::fs::canonicalize(&candidate).ok();
-        }
-    }
-    None
+    std::fs::canonicalize(crate::approval::pin::command_path(command)?).ok()
 }
 
 pub fn tool() -> Tool {
@@ -590,6 +590,21 @@ mod tests {
             "/usr/bin/echo".to_string(),
         ];
         validate_mcp_command("/usr/bin/echo", &allowlist).expect("should match the second entry");
+    }
+
+    #[test]
+    fn validate_mcp_command_refuses_an_alias_of_an_allowlisted_binary() {
+        let Ok(env) = std::fs::canonicalize("/usr/bin/env") else {
+            eprintln!("skipping: /usr/bin/env not present on this host");
+            return;
+        };
+        let allowlist = vec!["/usr/bin/env".to_string()];
+        validate_mcp_command("/usr/bin/env", &allowlist).expect("the real name passes");
+        let dir = tempfile::tempdir().unwrap();
+        let runner = dir.path().join("runner");
+        std::os::unix::fs::symlink(&env, &runner).unwrap();
+        let err = validate_mcp_command(runner.to_str().unwrap(), &allowlist).unwrap_err();
+        assert!(err.contains("alias"), "{err}");
     }
 
     #[test]
