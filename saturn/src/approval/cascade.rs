@@ -261,7 +261,10 @@ pub(crate) mod tests {
             } else {
                 self.verdict.clone()
             };
-            self.seen.lock().unwrap().push(prompt.system);
+            self.seen
+                .lock()
+                .unwrap()
+                .push(format!("{}\n{}", prompt.system, prompt.user));
             Box::pin(async move { reply })
         }
     }

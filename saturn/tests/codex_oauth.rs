@@ -938,6 +938,26 @@ async fn removing_one_model_unpins_it() {
     assert_eq!(model, None);
 }
 
+/// A second layer pinned to a removed model keeps its pin; the gate refuses it.
+#[tokio::test]
+async fn removing_a_model_keeps_a_second_layer_pinned_to_it() {
+    let (_app, pool) = test_app_with_config(selfhost_config()).await;
+    let provider_id = seed_connected(&pool, &["gpt-5.5"]).await;
+    let models = saturn::db::list_custom_models(&pool, &provider_id)
+        .await
+        .unwrap();
+    let key = saturn::approval::SECOND_LAYER_KEY;
+    let pinned = r#"{"enabled":true,"model":"openai_resp::gpt-5.5"}"#;
+    saturn::db::set_setting(&pool, key, pinned).await.unwrap();
+    saturn::db::delete_custom_model(&pool, &models[0].id)
+        .await
+        .unwrap();
+    let layer = saturn::approval::load_second_layer(&pool).await.unwrap();
+    assert!(layer.enabled);
+    let gone = saturn::approval::SecondLayerModel::Model("openai_resp::gpt-5.5".into());
+    assert_eq!(layer.model, gone);
+}
+
 /// Changing the wire protocol renames every genai_name the provider offers;
 /// the old names must not stay pinned.
 #[tokio::test]

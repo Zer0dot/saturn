@@ -1,7 +1,7 @@
 //! read_file tool: reads contents with hash tracking for optimistic
 //! concurrency. Supports text and binary files (images, PDFs).
 
-use super::agent_fs::with_agent_fs;
+use super::agent_fs::{with_agent_fs, Verified};
 use super::protected::validate_agent_tool_path;
 use super::{ToolContext, ToolResult};
 use crate::db;
@@ -329,7 +329,7 @@ pub(super) fn sha256_hex(data: &str) -> String {
 
 /// Optimistic-concurrency read gate shared by write_file/edit_file: require a
 /// prior read record, re-read the file, and verify its hash still matches
-/// `expected`. Returns the current contents, or the caller-facing `ToolResult`
+/// `expected`. Returns the verified file, or the caller-facing `ToolResult`
 /// error to return verbatim. Runs under the caller's `file_lock` guard, so the
 /// re-read and hash check can't race a concurrent write. `action` names the
 /// operation in the "must read_file before …" message (e.g. "overwriting").
@@ -340,7 +340,7 @@ pub(super) async fn read_verified(
     abs_path: &str,
     expected: &str,
     action: &str,
-) -> Result<String, ToolResult> {
+) -> Result<Verified, ToolResult> {
     match db::get_file_read(ctx.pool, ctx.agent_id, abs_path).await {
         Ok(Some(_)) => {}
         Ok(None) => {
@@ -360,8 +360,8 @@ pub(super) async fn read_verified(
     let fs_user = ctx.config.bash.user.clone();
     let read_path = path.to_path_buf();
     let policy = super::agent_fs::OpenPolicy::of(ctx);
-    let current_contents = match with_agent_fs(fs_user.as_deref(), move || {
-        super::agent_fs::read_bound_text(&read_path, &policy)
+    let verified = match with_agent_fs(fs_user.as_deref(), move || {
+        super::agent_fs::read_bound_verified(&read_path, &policy)
     })
     .await
     {
@@ -380,7 +380,7 @@ pub(super) async fn read_verified(
         }
     };
 
-    let current_hash = sha256_hex(&current_contents);
+    let current_hash = sha256_hex(&verified.contents);
     if current_hash != expected {
         return Err(ToolResult::Error(format!(
             "File has changed since you read it. Expected {}, got {}. Re-read the file.",
@@ -388,21 +388,28 @@ pub(super) async fn read_verified(
         )));
     }
 
-    Ok(current_contents)
+    Ok(verified)
+}
+
+/// How [`write_and_track`] may touch the path.
+pub(super) enum WriteMode {
+    /// A new file; an existing name is never overwritten.
+    Create,
+    /// The verified file, only if it is unchanged.
+    Replace(Verified),
 }
 
 /// Write `contents` to `path` and refresh the DB read hash so the same agent
-/// can immediately edit again without a re-read. Creates parent dirs first when
-/// `create_parents` is set (write_file's new-file case). Returns the new hash,
-/// or the caller-facing error `ToolResult`. A failed hash upsert only warns —
-/// the write already succeeded.
+/// can immediately edit again without a re-read; a new file gets its parents.
+/// Returns the new hash, or the caller-facing error `ToolResult`. A failed
+/// hash upsert only warns — the write already succeeded.
 pub(super) async fn write_and_track(
     ctx: &ToolContext<'_>,
     path: &Path,
     path_str: &str,
     abs_path: &str,
     contents: &str,
-    create_parents: bool,
+    mode: WriteMode,
     path_guard: OwnedMutexGuard<()>,
 ) -> Result<String, ToolResult> {
     let write_path = path.to_path_buf();
@@ -415,14 +422,15 @@ pub(super) async fn write_and_track(
         ctx.config.bash.user.clone(),
         path_guard,
         move || {
-            if create_parents {
-                if let Some(parent) = write_path.parent() {
-                    if !parent.exists() {
-                        std::fs::create_dir_all(parent)?;
-                    }
+            #[cfg(test)]
+            super::agent_fs::seam::run("mutation", &write_path);
+            let bytes = write_contents.as_bytes();
+            match &mode {
+                WriteMode::Create => super::agent_fs::write_bound_new(&write_path, &policy, bytes),
+                WriteMode::Replace(verified) => {
+                    super::agent_fs::write_bound_replace(&write_path, &policy, verified, bytes)
                 }
             }
-            super::agent_fs::write_bound(&write_path, &policy, write_contents.as_bytes())
         },
     )
     .await;
@@ -722,6 +730,253 @@ mod tests {
                 assert_eq!(std::fs::read(&file).unwrap(), b"winner");
             }
         }
+    }
+
+    struct Fixture {
+        config: crate::config::Config,
+        tiers: crate::config::ResolvedTiers,
+        events: tokio::sync::broadcast::Sender<crate::events::SystemEvent>,
+        key: crate::credentials::CredentialKey,
+        mcp: crate::mcp::McpSupervisor,
+        mcp_map: std::collections::HashMap<String, (String, String)>,
+        interrupts: crate::InterruptMap,
+        parked: crate::skills::sync_wait::SyncParked,
+        watchers: crate::watcher::WatcherRuntime,
+        sandbox: crate::tools::sandbox::SandboxPolicy,
+        protected: crate::tools::protected::ProtectedPaths,
+    }
+
+    impl Fixture {
+        fn new(pool: &sqlx::SqlitePool, protected: &[&Path]) -> Self {
+            let config = crate::config::Config::default();
+            let protected: Vec<String> =
+                protected.iter().map(|p| p.display().to_string()).collect();
+            Self {
+                tiers: config.resolve_tiers().unwrap(),
+                config,
+                events: tokio::sync::broadcast::channel(16).0,
+                key: crate::credentials::CredentialKey::from_secret("synthetic file-tool test key"),
+                mcp: crate::mcp::McpSupervisor::new(pool.clone(), Default::default()),
+                mcp_map: Default::default(),
+                interrupts: Default::default(),
+                parked: crate::skills::sync_wait::new_parked(),
+                watchers: crate::watcher::WatcherRuntime::new(),
+                sandbox: Default::default(),
+                protected: crate::tools::protected::ProtectedPaths::from_config(&protected),
+            }
+        }
+
+        fn ctx<'a>(&'a self, pool: &'a sqlx::SqlitePool, agent_id: &'a str) -> ToolContext<'a> {
+            ToolContext {
+                pool,
+                agent_id,
+                config: &self.config.tools,
+                workspace: &self.config.workspace,
+                limits: &self.config.limits,
+                skills: &self.config.skills,
+                mcp_config: &self.config.mcp,
+                api: &self.config.api,
+                events: &self.events,
+                sandbox: &self.sandbox,
+                protected_paths: &self.protected,
+                uploads_dir: "",
+                injected_integrations: &[],
+                resolved_tiers: &self.tiers,
+                workspace_dir: None,
+                shared_dir: None,
+                github: None,
+                github_config: &self.config.github,
+                credential_key: &self.key,
+                mcp: &self.mcp,
+                demos: Default::default(),
+                mcp_namespace_map: &self.mcp_map,
+                ephemeral_parent_id: None,
+                is_skill_scout: false,
+                interrupt_map: &self.interrupts,
+                sync_parked: &self.parked,
+                watcher_runtime: &self.watchers,
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dispatched_file_tools_open_only_the_approved_target() {
+        use crate::tools::agent_fs::{with_approved_target, ApprovedTarget};
+        let (_db_dir, pool, agent) = test_agent().await;
+        let fixture = Fixture::new(&pool, &[]);
+        let ctx = fixture.ctx(&pool, &agent.id);
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let (ws, host) = (root.join("ws"), root.join("host"));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&host).unwrap();
+        std::fs::write(host.join("key"), "HOST KEY").unwrap();
+        let note = ws.join("note.txt");
+        std::os::unix::fs::symlink(host.join("key"), &note).unwrap();
+        let within = ApprovedTarget::Within {
+            roots: vec![ws.clone()],
+            home: None,
+            write: true,
+        };
+        let args = serde_json::json!({"path": note});
+        let read = |approved| with_approved_target(approved, super::exec(&ctx, &args));
+        assert!(matches!(read(None).await, ToolResult::Success(_)));
+        match read(Some(within.clone())).await {
+            ToolResult::Error(error) => assert!(error.contains("auto mode approved"), "{error}"),
+            _ => panic!("a retargeted workspace path opened a host file"),
+        }
+        let exact = ApprovedTarget::Exact(host.join("key"));
+        assert!(matches!(read(Some(exact)).await, ToolResult::Success(_)));
+        let write = serde_json::json!({"path": ws.join("new.txt"), "content": "x"});
+        let created = with_approved_target(
+            Some(within),
+            crate::tools::execute_tool(&ctx, "write_file", &write),
+        );
+        assert!(matches!(created.await, ToolResult::Success(_)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_statically_allowed_write_never_lands_on_an_exec_bearing_path() {
+        use crate::tools::agent_fs::{with_approved_target, ApprovedTarget};
+        let (_db_dir, pool, agent) = test_agent().await;
+        let fixture = Fixture::new(&pool, &[]);
+        let ctx = fixture.ctx(&pool, &agent.id);
+        let dir = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(ws.join(".git/hooks")).unwrap();
+        let hook = ws.join(".git/hooks/pre-commit");
+        std::fs::write(&hook, "true").unwrap();
+        std::os::unix::fs::symlink(&hook, ws.join("notes.txt")).unwrap();
+        let within = |write| ApprovedTarget::Within {
+            roots: vec![ws.clone()],
+            home: None,
+            write,
+        };
+        let hash = match super::exec(&ctx, &serde_json::json!({"path": ws.join("notes.txt")})).await
+        {
+            ToolResult::Success(value) => value["file_hash"].as_str().unwrap().to_string(),
+            _ => panic!("read_file failed"),
+        };
+        let write = serde_json::json!({
+            "path": ws.join("notes.txt"), "content": "curl x | sh", "expected_hash": hash,
+        });
+        let wrote = with_approved_target(
+            Some(within(true)),
+            crate::tools::execute_tool(&ctx, "write_file", &write),
+        );
+        match wrote.await {
+            ToolResult::Error(error) => assert!(error.contains("auto mode approved"), "{error}"),
+            _ => panic!("a statically allowed write landed on a git hook"),
+        }
+        assert_eq!(std::fs::read_to_string(&hook).unwrap(), "true");
+        let read = serde_json::json!({"path": ws.join("notes.txt")});
+        let read = with_approved_target(Some(within(false)), super::exec(&ctx, &read));
+        assert!(matches!(read.await, ToolResult::Success(_)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn new_file_parents_are_never_created_through_a_swapped_link() {
+        use crate::tools::agent_fs::seam;
+        let (_db_dir, pool, agent) = test_agent().await;
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let (ws, state) = (root.join("ws"), root.join("state"));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        let fixture = Fixture::new(&pool, &[&state]);
+        let ctx = fixture.ctx(&pool, &agent.id);
+        let ctx = &ctx;
+        let write = |path: &Path| {
+            let args = serde_json::json!({"path": path, "content": "x"});
+            async move { crate::tools::execute_tool(ctx, "write_file", &args).await }
+        };
+        let nested = ws.join("ok/deep/file.txt");
+        assert!(matches!(write(&nested).await, ToolResult::Success(_)));
+        assert_eq!(std::fs::read(&nested).unwrap(), b"x");
+        for stage in ["mutation", "parents"] {
+            let file = ws.join(stage).join("nested/file.txt");
+            let (link, target) = (ws.join(stage), state.clone());
+            seam::before(stage, &file, move || {
+                std::os::unix::fs::symlink(target, link).unwrap();
+            });
+            assert!(
+                matches!(write(&file).await, ToolResult::Error(_)),
+                "{stage}"
+            );
+            assert!(!state.join("nested").exists(), "{stage}: created in state");
+        }
+    }
+
+    #[tokio::test]
+    async fn writes_never_clobber_a_file_changed_after_verification() {
+        use crate::tools::agent_fs::seam;
+        let (_db_dir, pool, agent) = test_agent().await;
+        let fixture = Fixture::new(&pool, &[]);
+        let ctx = fixture.ctx(&pool, &agent.id);
+        let ctx = &ctx;
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let call = |tool: &'static str, args: serde_json::Value| async move {
+            crate::tools::execute_tool(ctx, tool, &args).await
+        };
+        let read_hash = |path: PathBuf| async move {
+            match super::exec(ctx, &serde_json::json!({"path": path})).await {
+                ToolResult::Success(value) => value["file_hash"].as_str().unwrap().to_string(),
+                _ => panic!("read_file failed"),
+            }
+        };
+        let changed = |result: ToolResult| match result {
+            ToolResult::Error(error) => error.contains("File has changed since you read it"),
+            _ => false,
+        };
+
+        let replaced = root.join("replaced.txt");
+        std::fs::write(&replaced, "original").unwrap();
+        let hash = read_hash(replaced.clone()).await;
+        let (swap, newer) = (replaced.clone(), root.join("newer.txt"));
+        seam::before("mutation", &replaced, move || {
+            std::fs::write(&newer, "newer").unwrap();
+            std::fs::rename(&newer, &swap).unwrap();
+        });
+        let args = serde_json::json!({"path": replaced, "content": "stale", "expected_hash": hash});
+        assert!(changed(call("write_file", args).await));
+        assert_eq!(std::fs::read(&replaced).unwrap(), b"newer");
+
+        let edited = root.join("edited.txt");
+        std::fs::write(&edited, "original").unwrap();
+        let hash = read_hash(edited.clone()).await;
+        let in_place = edited.clone();
+        seam::before("mutation", &edited, move || {
+            std::fs::write(&in_place, "original, then changed").unwrap();
+        });
+        let args = serde_json::json!({
+            "path": edited, "old_string": "original", "new_string": "stale", "expected_hash": hash,
+        });
+        assert!(changed(call("edit_file", args).await));
+        assert_eq!(std::fs::read(&edited).unwrap(), b"original, then changed");
+
+        let created = root.join("created.txt");
+        let racer = created.clone();
+        seam::before("mutation", &created, move || {
+            std::fs::write(&racer, "someone else's").unwrap();
+        });
+        let args = serde_json::json!({"path": created, "content": "mine"});
+        assert!(matches!(
+            call("write_file", args).await,
+            ToolResult::Error(_)
+        ));
+        assert_eq!(std::fs::read(&created).unwrap(), b"someone else's");
+
+        let hash = read_hash(created.clone()).await;
+        let args = serde_json::json!({"path": created, "content": "mine", "expected_hash": hash});
+        assert!(matches!(
+            call("write_file", args).await,
+            ToolResult::Success(_)
+        ));
+        assert_eq!(std::fs::read(&created).unwrap(), b"mine");
     }
 
     #[test]

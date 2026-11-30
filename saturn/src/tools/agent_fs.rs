@@ -5,7 +5,7 @@
 //! returning a compromised thread to the blocking pool. No arbitrary subprocess
 //! or agent callback may run in this narrowly mediated interval.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::sync::OnceLock;
 
@@ -250,18 +250,76 @@ pub(crate) fn write_regular(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.write_all(bytes)
 }
 
+/// Where auto-mode approval let a file call's path land.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ApprovedTarget {
+    /// Statically allowed: inside these canonical roots and not Saturn state;
+    /// a write must also not land on a path a later build or shell executes.
+    Within {
+        roots: Vec<PathBuf>,
+        home: Option<PathBuf>,
+        write: bool,
+    },
+    /// Judged by the classifier as exactly this canonical target.
+    Exact(PathBuf),
+}
+
+impl ApprovedTarget {
+    fn permits(&self, canonical: &Path, protected: &super::protected::ProtectedPaths) -> bool {
+        match self {
+            Self::Within { roots, home, write } => {
+                roots.iter().any(|root| canonical.starts_with(root))
+                    && !crate::approval::rules::is_state_path(canonical, protected, home.as_deref())
+                    && !(*write && crate::approval::rules::exec_bearing_canonical(canonical))
+            }
+            Self::Exact(target) => canonical == target,
+        }
+    }
+}
+
+tokio::task_local! {
+    static APPROVED: Option<ApprovedTarget>;
+}
+
+/// Runs one dispatched tool call bound to what its approval judged.
+pub async fn with_approved_target<F: std::future::Future>(
+    target: Option<ApprovedTarget>,
+    fut: F,
+) -> F::Output {
+    APPROVED.scope(target, fut).await
+}
+
 /// The path policy an agent file tool re-applies to the inode it opens.
 #[derive(Clone)]
 pub(crate) struct OpenPolicy {
     pub sandbox: super::sandbox::SandboxPolicy,
     pub protected: super::protected::ProtectedPaths,
+    pub approved: Option<ApprovedTarget>,
 }
 
 impl OpenPolicy {
     pub(crate) fn of(ctx: &super::ToolContext<'_>) -> Self {
+        // The gate resolves in the core view; a managed worker view differs.
+        let approved = match super::agent_ns::managed_config() {
+            Some(_) => None,
+            None => APPROVED.try_with(Clone::clone).ok().flatten(),
+        };
         Self {
             sandbox: ctx.sandbox.clone(),
             protected: ctx.protected_paths.clone(),
+            approved,
+        }
+    }
+
+    /// Re-applies every layer to `canonical`, the exact path about to be opened.
+    fn check(&self, canonical: &Path) -> std::io::Result<()> {
+        super::protected::validate_tool_path(&self.sandbox, &self.protected, canonical, "accessed")
+            .map_err(|e| bound_denied(&e))?;
+        match &self.approved {
+            Some(approved) if !approved.permits(canonical, &self.protected) => Err(bound_denied(
+                "path no longer resolves to the target auto mode approved",
+            )),
+            _ => Ok(()),
         }
     }
 }
@@ -273,17 +331,15 @@ fn bound_denied(why: &str) -> std::io::Error {
 /// Opens `path` bound to what the policy checked: the canonical path is
 /// validated, then opened with no symlink in any component (a swap after the
 /// check fails), and a hard-linked inode must not belong to a protected root.
-fn open_bound(path: &Path, policy: &OpenPolicy, write: bool) -> std::io::Result<std::fs::File> {
+fn open_bound(
+    path: &Path,
+    policy: &OpenPolicy,
+    access: libc::c_int,
+) -> std::io::Result<std::fs::File> {
     let canonical = super::sandbox::safe_canonicalize(path)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::NotFound, e.to_string()))?;
-    super::protected::validate_tool_path(
-        &policy.sandbox,
-        &policy.protected,
-        &canonical,
-        "accessed",
-    )
-    .map_err(|e| bound_denied(&e))?;
-    let file = open_no_symlinks(&canonical, write)?;
+    policy.check(&canonical)?;
+    let file = open_no_symlinks(&canonical, access)?;
     require_regular(&file)?;
     use std::os::unix::fs::MetadataExt as _;
     let meta = file.metadata()?;
@@ -293,19 +349,23 @@ fn open_bound(path: &Path, policy: &OpenPolicy, write: bool) -> std::io::Result<
     Ok(file)
 }
 
-fn open_flags(write: bool) -> libc::c_int {
-    libc::O_CLOEXEC
-        | libc::O_NOCTTY
-        | libc::O_NONBLOCK
-        | if write {
-            libc::O_WRONLY | libc::O_CREAT
-        } else {
-            libc::O_RDONLY
-        }
+const READ: libc::c_int = libc::O_RDONLY;
+const WRITE: libc::c_int = libc::O_WRONLY | libc::O_CREAT;
+
+fn open_flags(access: libc::c_int) -> libc::c_int {
+    libc::O_CLOEXEC | libc::O_NOCTTY | libc::O_NONBLOCK | access
+}
+
+fn open_mode(access: libc::c_int) -> libc::c_uint {
+    if access & libc::O_CREAT == 0 {
+        0
+    } else {
+        0o666
+    }
 }
 
 /// Opens absolute `path`, refusing a symlink anywhere along it.
-fn open_no_symlinks(path: &Path, write: bool) -> std::io::Result<std::fs::File> {
+fn open_no_symlinks(path: &Path, access: libc::c_int) -> std::io::Result<std::fs::File> {
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::FromRawFd;
@@ -321,8 +381,8 @@ fn open_no_symlinks(path: &Path, write: bool) -> std::io::Result<std::fs::File> 
         let raw = std::ffi::CString::new(path.as_os_str().as_bytes())
             .map_err(|_| bound_denied("path contains NUL"))?;
         let how = OpenHow {
-            flags: open_flags(write) as u64,
-            mode: if write { 0o666 } else { 0 },
+            flags: open_flags(access) as u64,
+            mode: open_mode(access) as u64,
             resolve: RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
         };
         // SAFETY: `raw` and `how` outlive the call; size matches the struct.
@@ -347,13 +407,13 @@ fn open_no_symlinks(path: &Path, write: bool) -> std::io::Result<std::fs::File> 
             return Err(error);
         }
     }
-    open_walk(path, write)
+    open_walk(path, access)
 }
 
 /// Component-by-component `openat` with `O_NOFOLLOW`, for kernels without
 /// `openat2`; `path` must be absolute and free of `.`/`..`.
-fn open_walk(path: &Path, write: bool) -> std::io::Result<std::fs::File> {
-    use std::os::fd::{AsRawFd, FromRawFd};
+fn open_walk(path: &Path, access: libc::c_int) -> std::io::Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
     use std::path::Component;
     let mut names = Vec::new();
@@ -370,33 +430,23 @@ fn open_walk(path: &Path, write: bool) -> std::io::Result<std::fs::File> {
     let last = names
         .pop()
         .ok_or_else(|| bound_denied("path names no file"))?;
-    let open_at = |dir: libc::c_int, name: &std::ffi::CStr, flags: libc::c_int, mode| {
-        // SAFETY: `name` is a valid C string; `dir` is an open descriptor.
-        let fd = unsafe { libc::openat(dir, name.as_ptr(), flags, mode as libc::c_uint) };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: the kernel returned a fresh descriptor we now own.
-        Ok(unsafe { std::fs::File::from_raw_fd(fd) })
-    };
     let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     let mut dir = open_at(libc::AT_FDCWD, c"/", dir_flags, 0)?;
     for name in &names {
         dir = open_at(dir.as_raw_fd(), name, dir_flags, 0)?;
     }
-    let mode = if write { 0o666 } else { 0 };
     open_at(
         dir.as_raw_fd(),
         &last,
-        open_flags(write) | libc::O_NOFOLLOW,
-        mode,
+        open_flags(access) | libc::O_NOFOLLOW,
+        open_mode(access),
     )
 }
 
 /// [`read_regular`] through [`open_bound`].
 pub(crate) fn read_bound(path: &Path, policy: &OpenPolicy) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
-    let mut file = open_bound(path, policy, false)?;
+    let mut file = open_bound(path, policy, READ)?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     Ok(bytes)
@@ -413,7 +463,7 @@ pub(crate) fn read_bound_limited(
     policy: &OpenPolicy,
     limit: u64,
 ) -> std::io::Result<Vec<u8>> {
-    let file = open_bound(path, policy, false)?;
+    let file = open_bound(path, policy, READ)?;
     if file.metadata()?.len() > limit {
         return Err(binary_limit_error(limit));
     }
@@ -421,11 +471,182 @@ pub(crate) fn read_bound_limited(
 }
 
 /// A truncating write through [`open_bound`], after the inode is known regular.
+#[cfg(test)]
 pub(crate) fn write_bound(path: &Path, policy: &OpenPolicy, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    let mut file = open_bound(path, policy, true)?;
+    let mut file = open_bound(path, policy, WRITE)?;
     file.set_len(0)?;
     file.write_all(bytes)
+}
+
+/// The bytes and inode an optimistic-concurrency check verified.
+#[derive(Debug)]
+pub(crate) struct Verified {
+    pub contents: String,
+    dev: u64,
+    ino: u64,
+}
+
+/// [`read_bound_text`] that also records which inode was read.
+pub(crate) fn read_bound_verified(path: &Path, policy: &OpenPolicy) -> std::io::Result<Verified> {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt as _;
+    let mut file = open_bound(path, policy, READ)?;
+    let meta = file.metadata()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let contents = String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    Ok(Verified {
+        contents,
+        dev: meta.dev(),
+        ino: meta.ino(),
+    })
+}
+
+fn changed_since_read() -> std::io::Error {
+    std::io::Error::other("File has changed since you read it. Re-read the file.")
+}
+
+/// Overwrites `verified` only while it is still the inode at `path` and still
+/// holds the verified bytes, both checked under the descriptor that writes.
+pub(crate) fn write_bound_replace(
+    path: &Path,
+    policy: &OpenPolicy,
+    verified: &Verified,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    use std::io::{Read, Seek, Write};
+    use std::os::unix::fs::MetadataExt as _;
+    let mut file = match open_bound(path, policy, libc::O_RDWR) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(changed_since_read())
+        }
+        opened => opened?,
+    };
+    let meta = file.metadata()?;
+    if (meta.dev(), meta.ino()) != (verified.dev, verified.ino) {
+        return Err(changed_since_read());
+    }
+    let mut current = Vec::new();
+    file.read_to_end(&mut current)?;
+    if current != verified.contents.as_bytes() {
+        return Err(changed_since_read());
+    }
+    file.rewind()?;
+    file.set_len(0)?;
+    file.write_all(bytes)
+}
+
+/// Writes a new file: the canonical path is checked, then missing parents
+/// are made under held directory descriptors that never follow a symlink.
+pub(crate) fn write_bound_new(
+    path: &Path,
+    policy: &OpenPolicy,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let canonical = super::sandbox::safe_canonicalize(path)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::NotFound, e.to_string()))?;
+    policy.check(&canonical)?;
+    #[cfg(test)]
+    seam::run("parents", path);
+    let (Some(parent), Some(name)) = (canonical.parent(), canonical.file_name()) else {
+        return Err(bound_denied("path names no file"));
+    };
+    let dir = open_dir_creating(parent)?;
+    let name =
+        std::ffi::CString::new(name.as_bytes()).map_err(|_| bound_denied("path contains NUL"))?;
+    let flags = open_flags(WRITE) | libc::O_EXCL | libc::O_NOFOLLOW;
+    let mut file = match open_at(dir.as_raw_fd(), &name, flags, open_mode(WRITE)) {
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "File already exists. Provide expected_hash from a read_file call.",
+            ))
+        }
+        opened => opened?,
+    };
+    file.write_all(bytes)
+}
+
+/// Opens absolute, normalized `dir`, creating missing components with
+/// `mkdirat`; every component is opened `O_NOFOLLOW` beneath its parent.
+fn open_dir_creating(dir: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Component;
+    let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let mut current = open_at(libc::AT_FDCWD, c"/", dir_flags, 0)?;
+    for component in dir.components() {
+        let name = match component {
+            Component::RootDir => continue,
+            Component::Normal(name) => std::ffi::CString::new(name.as_bytes())
+                .map_err(|_| bound_denied("path contains NUL"))?,
+            _ => return Err(bound_denied("path is not absolute and normalized")),
+        };
+        current = match open_at(current.as_raw_fd(), &name, dir_flags, 0) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // SAFETY: `name` is a valid C string; `current` is an open directory.
+                if unsafe { libc::mkdirat(current.as_raw_fd(), name.as_ptr(), 0o777) } != 0 {
+                    let error = std::io::Error::last_os_error();
+                    if error.kind() != std::io::ErrorKind::AlreadyExists {
+                        return Err(error);
+                    }
+                }
+                open_at(current.as_raw_fd(), &name, dir_flags, 0)?
+            }
+            opened => opened?,
+        };
+    }
+    Ok(current)
+}
+
+fn open_at(
+    dir: libc::c_int,
+    name: &std::ffi::CStr,
+    flags: libc::c_int,
+    mode: libc::c_uint,
+) -> std::io::Result<std::fs::File> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: `name` is a valid C string; `dir` is an open descriptor.
+    let fd = unsafe { libc::openat(dir, name.as_ptr(), flags, mode) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the kernel returned a fresh descriptor we now own.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+/// Deterministic check-to-use interleavings for race regression tests.
+#[cfg(test)]
+pub(crate) mod seam {
+    use std::path::{Path, PathBuf};
+    type Hook = Box<dyn FnOnce() + Send>;
+    static HOOKS: std::sync::Mutex<Vec<(&'static str, PathBuf, Hook)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    /// Runs `hook` once when `stage` is reached for `path`.
+    pub(crate) fn before(stage: &'static str, path: &Path, hook: impl FnOnce() + Send + 'static) {
+        let mut hooks = HOOKS.lock().unwrap();
+        hooks.push((stage, path.to_path_buf(), Box::new(hook)));
+    }
+
+    pub(crate) fn run(stage: &'static str, path: &Path) {
+        let due: Vec<Hook> = {
+            let mut hooks = HOOKS.lock().unwrap();
+            let (due, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut *hooks)
+                .into_iter()
+                .partition(|(s, p, _)| *s == stage && p == path);
+            *hooks = kept;
+            due.into_iter().map(|(_, _, hook)| hook).collect()
+        };
+        for hook in due {
+            hook();
+        }
+    }
 }
 
 fn regular_flags(options: &mut std::fs::OpenOptions) {
@@ -451,29 +672,42 @@ fn require_regular(file: &std::fs::File) -> std::io::Result<()> {
 /// There is no unsupported-kernel fallback in the production Linux guest.
 fn open_upload(root: &Path, path: &Path, write: bool) -> std::io::Result<std::fs::File> {
     let canonical_root = std::fs::canonicalize(root)?;
-    let relative = if write {
-        let requested = if path.is_absolute() {
-            path.strip_prefix(root).map_err(|_| upload_denied())?
-        } else {
-            path
-        };
-        if requested
-            .components()
-            .any(|part| !matches!(part, std::path::Component::Normal(_)))
-        {
-            return Err(upload_denied());
-        }
-        requested.to_path_buf()
-    } else {
-        let canonical_path = std::fs::canonicalize(path)?;
-        canonical_path
-            .strip_prefix(&canonical_root)
-            .map_err(|_| upload_denied())?
-            .to_path_buf()
-    };
+    let relative = upload_relative(root, &canonical_root, path, write)?;
     if relative.as_os_str().is_empty() {
         return Err(upload_denied());
     }
+    open_beneath(&canonical_root, &relative, write)
+}
+
+fn upload_relative(
+    root: &Path,
+    canonical_root: &Path,
+    path: &Path,
+    write: bool,
+) -> std::io::Result<PathBuf> {
+    if !write {
+        let canonical_path = std::fs::canonicalize(path)?;
+        let relative = canonical_path.strip_prefix(canonical_root);
+        return Ok(relative.map_err(|_| upload_denied())?.to_path_buf());
+    }
+    let requested = match path.is_absolute() {
+        true => path.strip_prefix(root).map_err(|_| upload_denied())?,
+        false => path,
+    };
+    if requested
+        .components()
+        .any(|part| !matches!(part, std::path::Component::Normal(_)))
+    {
+        return Err(upload_denied());
+    }
+    Ok(requested.to_path_buf())
+}
+
+fn open_beneath(
+    canonical_root: &Path,
+    relative: &Path,
+    write: bool,
+) -> std::io::Result<std::fs::File> {
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::{AsRawFd, FromRawFd};
@@ -484,7 +718,7 @@ fn open_upload(root: &Path, path: &Path, write: bool) -> std::io::Result<std::fs
             mode: u64,
             resolve: u64,
         }
-        let directory = std::fs::File::open(&canonical_root)?;
+        let directory = std::fs::File::open(canonical_root)?;
         let relative =
             std::ffi::CString::new(relative.as_os_str().as_bytes()).map_err(|_| upload_denied())?;
         let how = OpenHow {
@@ -545,6 +779,27 @@ fn upload_denied() -> std::io::Error {
 pub(crate) fn read_upload(root: &Path, path: &Path) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let mut file = open_upload(root, path, false)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// [`read_upload`] for an agent: the opened inode must not be protected.
+pub(crate) fn read_upload_protected(
+    root: &Path,
+    path: &Path,
+    protected: &super::protected::ProtectedPaths,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt as _;
+    let mut file = open_upload(root, path, false)?;
+    if protected.is_protected_canonical(&std::fs::canonicalize(path)?) {
+        return Err(bound_denied("upload path is protected"));
+    }
+    let meta = file.metadata()?;
+    if meta.nlink() > 1 && protected.holds_inode(meta.dev(), meta.ino()) {
+        return Err(bound_denied("file is a hard link to a protected path"));
+    }
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     Ok(bytes)
@@ -938,6 +1193,7 @@ mod tests {
         let policy = OpenPolicy {
             sandbox: Default::default(),
             protected: Default::default(),
+            approved: None,
         };
         assert!(read_bound(&linked, &policy).is_err());
     }
@@ -956,6 +1212,7 @@ mod tests {
             protected: super::super::protected::ProtectedPaths::from_config(&[state
                 .display()
                 .to_string()]),
+            approved: None,
         };
         let note = ws.join("note.txt");
         std::fs::write(&note, "ok").unwrap();
@@ -975,15 +1232,15 @@ mod tests {
         assert!(read_bound_limited(&note, &policy, 64).is_err());
         assert!(write_bound(&note, &policy, b"x").is_err());
         assert_eq!(std::fs::read(&secret).unwrap(), b"SECRET");
-        assert!(open_no_symlinks(&note, false).is_err());
-        assert!(open_walk(&note, false).is_err());
+        assert!(open_no_symlinks(&note, READ).is_err());
+        assert!(open_walk(&note, READ).is_err());
         std::fs::write(ws.join("sub/db"), "ok").unwrap();
-        assert!(open_walk(&ws.join("sub/db"), false).is_ok());
+        assert!(open_walk(&ws.join("sub/db"), READ).is_ok());
         std::fs::rename(ws.join("sub"), root.join("moved")).unwrap();
         std::os::unix::fs::symlink(&state, ws.join("sub")).unwrap();
         assert!(read_bound(&ws.join("sub/db"), &policy).is_err());
-        assert!(open_no_symlinks(&ws.join("sub/db"), false).is_err());
-        assert!(open_walk(&ws.join("sub/db"), false).is_err());
+        assert!(open_no_symlinks(&ws.join("sub/db"), READ).is_err());
+        assert!(open_walk(&ws.join("sub/db"), READ).is_err());
         let linked = ws.join("hard");
         std::fs::hard_link(&secret, &linked).unwrap();
         assert!(read_bound(&linked, &policy).is_err());
@@ -992,6 +1249,54 @@ mod tests {
         let fresh = ws.join("fresh.txt");
         write_bound(&fresh, &policy, b"new").unwrap();
         assert_eq!(read_bound_text(&fresh, &policy).unwrap(), "new");
+    }
+
+    #[test]
+    fn bound_opens_keep_the_target_auto_mode_approved() {
+        use crate::approval::rules;
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let (ws, host) = (root.join("ws"), root.join("host"));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&host).unwrap();
+        let (key, judged) = (host.join("id_key"), host.join("judged.txt"));
+        std::fs::write(&key, "HOST KEY").unwrap();
+        std::fs::write(&judged, "judged").unwrap();
+        let protected = Default::default();
+        let roots = rules::Roots::new([ws.clone()], Some(ws.clone()), &protected);
+        let note = ws.join("note.txt");
+        std::fs::write(&note, "ok").unwrap();
+        let rules = rules::Rules::default();
+        let (verdict, within) =
+            rules::evaluate_scoped("read_file", &json_args(&note), &rules, &roots);
+        assert_eq!(verdict, rules::Verdict::Allow);
+        let (verdict, exact) =
+            rules::evaluate_scoped("read_file", &json_args(&judged), &rules, &roots);
+        assert!(matches!(verdict, rules::Verdict::Judge(_)));
+        assert_eq!(exact, Some(ApprovedTarget::Exact(judged.clone())));
+        let policy = |approved| OpenPolicy {
+            sandbox: Default::default(),
+            protected: Default::default(),
+            approved,
+        };
+        assert_eq!(read_bound(&note, &policy(within.clone())).unwrap(), b"ok");
+        assert_eq!(
+            read_bound(&judged, &policy(exact.clone())).unwrap(),
+            b"judged"
+        );
+        std::fs::remove_file(&note).unwrap();
+        std::os::unix::fs::symlink(&key, &note).unwrap();
+        assert_eq!(read_bound(&note, &policy(None)).unwrap(), b"HOST KEY");
+        assert!(read_bound(&note, &policy(within.clone())).is_err());
+        assert!(write_bound(&note, &policy(within), b"x").is_err());
+        std::fs::remove_file(&judged).unwrap();
+        std::os::unix::fs::symlink(&key, &judged).unwrap();
+        assert!(read_bound(&judged, &policy(exact)).is_err());
+        assert_eq!(std::fs::read(&key).unwrap(), b"HOST KEY");
+    }
+
+    fn json_args(path: &Path) -> serde_json::Value {
+        serde_json::json!({ "path": path })
     }
 
     #[test]

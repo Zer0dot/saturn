@@ -482,10 +482,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         client.clone(),
         provider_keys.clone(),
         models_overrides.clone(),
+        discovered_models.clone(),
         config.clone(),
         resolved_tiers.clone(),
     );
     saturn::approval::set_launch_judges(launch_judges.clone());
+    saturn::approval::set_launch_protected(protected_paths.clone());
     mcp.set_judges(launch_judges);
 
     // Replay credentialed MCP integrations in the background so a slow

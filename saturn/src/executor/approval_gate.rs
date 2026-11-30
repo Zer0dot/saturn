@@ -2,6 +2,7 @@ use crate::approval::{self, ApprovalCtx, ClassifierModel, JudgeSource, OwnedAppr
 use crate::db::Agent;
 use crate::interrupt::InterruptCause;
 use crate::provider_keys::{ProviderKeys, ProviderName};
+use crate::tools::agent_fs::ApprovedTarget;
 use genai::chat::ChatMessage;
 use serde_json::Value;
 use std::future::Future;
@@ -39,17 +40,27 @@ fn judges(
     client: &genai::Client,
     keys: &Arc<RwLock<ProviderKeys>>,
     overrides: &Arc<RwLock<crate::config::ModelOverridesMap>>,
+    discovered: &Arc<RwLock<crate::model_discovery::DiscoveredModels>>,
     config: &Arc<crate::config::Config>,
     cheap_model: &str,
 ) -> JudgeSource {
     let cheap = classifier_for(client, keys, overrides, cheap_model);
-    let (client, resolve_keys, overrides, config) = (
+    let (client, resolve_keys, overrides, config, discovered) = (
         client.clone(),
         keys.clone(),
         overrides.clone(),
         config.clone(),
+        discovered.clone(),
     );
     let resolve: approval::ModelResolver = Arc::new(move |id: &str| {
+        let routable = config.pin_routable(
+            &overrides.read().unwrap_or_else(|e| e.into_inner()),
+            &discovered.read().unwrap_or_else(|e| e.into_inner()),
+            id,
+        );
+        if !routable {
+            return None;
+        }
         let model = config.resolve_model(id);
         classifier_for(&client, &resolve_keys, &overrides, &model)
             .map(|m| Arc::new(m) as Arc<dyn approval::Completer>)
@@ -71,6 +82,7 @@ pub fn launch_judges(
     client: genai::Client,
     keys: Arc<RwLock<ProviderKeys>>,
     overrides: Arc<RwLock<crate::config::ModelOverridesMap>>,
+    discovered: Arc<RwLock<crate::model_discovery::DiscoveredModels>>,
     config: Arc<crate::config::Config>,
     tiers: Arc<RwLock<crate::config::ResolvedTiers>>,
 ) -> Arc<dyn Fn() -> JudgeSource + Send + Sync> {
@@ -80,7 +92,7 @@ pub fn launch_judges(
             .unwrap_or_else(|e| e.into_inner())
             .cheap
             .clone();
-        judges(&client, &keys, &overrides, &config, &cheap)
+        judges(&client, &keys, &overrides, &discovered, &config, &cheap)
     })
 }
 
@@ -90,6 +102,7 @@ impl ExecutorContext {
             &self.client,
             &self.provider_keys,
             &self.models_overrides,
+            &self.discovered_models,
             &self.config,
             &self.resolved_tiers.cheap,
         )
@@ -119,17 +132,22 @@ impl ExecutorContext {
         }
     }
 
-    /// Auto-mode verdict for one call; `Some` is the tool error to return.
+    /// Auto-mode verdict for one call: the file target an allow binds the
+    /// tool's open to, or the tool error to return.
     pub(super) async fn approval_block(
         &self,
         agent: &Agent,
         tool: &str,
         args: &Value,
         transcript: &[ChatMessage],
-    ) -> Option<String> {
+    ) -> Result<Option<ApprovedTarget>, String> {
         let judges = self.approval_judges();
         let ctx = self.approval_ctx(agent, &judges, transcript);
-        approval::decide(&ctx, tool, args).await.blocked_message()
+        let (decision, target) = Box::pin(approval::decide_scoped(&ctx, tool, args)).await;
+        match decision.blocked_message() {
+            Some(blocked) => Err(blocked),
+            None => Ok(target),
+        }
     }
 
     /// Owned gate for actions a running tool brokers on the agent's behalf.
@@ -151,10 +169,10 @@ pub(super) enum Admitted<T> {
 
 /// Waits for the verdict, then rechecks the interrupt latch before `dispatch`
 /// starts, so a Stop ready alongside the verdict never loses to the tool.
-pub(super) async fn admit<T, F>(
+pub(super) async fn admit<S, T, F>(
     interrupt_rx: &mut watch::Receiver<Option<InterruptCause>>,
-    verdict: impl Future<Output = Option<T>>,
-    dispatch: impl FnOnce() -> F,
+    verdict: impl Future<Output = Result<S, T>>,
+    dispatch: impl FnOnce(S) -> F,
 ) -> Admitted<T>
 where
     F: Future<Output = T>,
@@ -162,21 +180,22 @@ where
     let cause = |rx: &watch::Receiver<Option<InterruptCause>>| {
         (*rx.borrow()).expect("interrupt::signal must always send Some(cause)")
     };
-    let blocked = tokio::select! {
+    let verdict = tokio::select! {
         biased;
-        blocked = verdict => blocked,
+        verdict = verdict => verdict,
         _ = interrupt_rx.changed() => return Admitted::Interrupted(cause(interrupt_rx)),
     };
     if let Some(latched) = super::llm_retry::latched_interrupt(interrupt_rx) {
         return Admitted::Interrupted(latched);
     }
-    if let Some(blocked) = blocked {
-        return Admitted::Done(blocked);
-    }
+    let approved = match verdict {
+        Ok(approved) => approved,
+        Err(blocked) => return Admitted::Done(blocked),
+    };
     // `biased` favors a finished tool over a same-tick interrupt.
     tokio::select! {
         biased;
-        done = dispatch() => Admitted::Done(done),
+        done = dispatch(approved) => Admitted::Done(done),
         _ = interrupt_rx.changed() => Admitted::Interrupted(cause(interrupt_rx)),
     }
 }
@@ -188,22 +207,27 @@ mod tests {
     #[tokio::test]
     async fn a_stop_ready_with_the_verdict_never_starts_the_tool() {
         let started = std::cell::Cell::new(false);
-        let dispatch = || {
+        let dispatch = |()| {
             started.set(true);
             async { "ran" }
         };
         let (tx, mut rx) = watch::channel(None);
         tx.send(Some(InterruptCause::OperatorStop)).unwrap();
-        let admitted = admit(&mut rx, std::future::ready(None), dispatch).await;
+        let admitted = admit(&mut rx, std::future::ready(Ok(())), dispatch).await;
         assert!(matches!(
             admitted,
             Admitted::Interrupted(InterruptCause::OperatorStop)
         ));
         assert!(!started.get());
         let (_tx, mut quiet) = watch::channel(None);
-        let ran = admit(&mut quiet, std::future::ready(None), || async { "ran" }).await;
-        assert!(matches!(ran, Admitted::Done("ran")));
-        let blocked = admit(&mut quiet, std::future::ready(Some("no")), || async {
+        let ran = admit(
+            &mut quiet,
+            std::future::ready(Ok("scope")),
+            |scope| async move { scope },
+        )
+        .await;
+        assert!(matches!(ran, Admitted::Done("scope")));
+        let blocked = admit(&mut quiet, std::future::ready(Err("no")), |()| async {
             "ran"
         })
         .await;
@@ -216,7 +240,16 @@ mod tests {
         let keys = Arc::new(RwLock::new(ProviderKeys::empty()));
         let overrides = Arc::new(RwLock::new(Default::default()));
         let config = Arc::new(crate::config::Config::default());
-        let build = |cheap: &str| judges(&client, &keys, &overrides, &config, cheap);
+        let build = |cheap: &str| {
+            judges(
+                &client,
+                &keys,
+                &overrides,
+                &Default::default(),
+                &config,
+                cheap,
+            )
+        };
         let none = build("claude-haiku-4-5");
         assert!(none.cheap.is_none() && none.jev.is_none());
         keys.write()
@@ -232,5 +265,64 @@ mod tests {
         assert!(resolve("gpt-4o").is_none(), "no OpenAI key");
         keys.write().unwrap().remove(ProviderName::Jev);
         assert!(build("claude-haiku-4-5").jev.is_none());
+    }
+
+    #[test]
+    fn a_pin_whose_custom_provider_is_gone_is_refused_not_rerouted() {
+        let client = genai::Client::new().unwrap();
+        let keys = Arc::new(RwLock::new(ProviderKeys::empty()));
+        keys.write()
+            .unwrap()
+            .set(ProviderName::OpenAI, "sk-test".into());
+        let overrides = Arc::new(RwLock::new(crate::config::ModelOverridesMap::new()));
+        let config = Arc::new(crate::config::Config::default());
+        let source = judges(
+            &client,
+            &keys,
+            &overrides,
+            &Default::default(),
+            &config,
+            "gpt-4o",
+        );
+        let resolve = source.resolve.as_ref().unwrap();
+        assert!(resolve("gpt-4o").is_some());
+        assert!(resolve("openai::private-model").is_none());
+        let entry = crate::config::ModelOverride {
+            endpoint: Some("http://10.0.0.5/v1".into()),
+            resolved_key: Some("k".into()),
+            ..Default::default()
+        };
+        overrides
+            .write()
+            .unwrap()
+            .insert("openai::private-model".into(), entry);
+        assert!(resolve("openai::private-model").is_some());
+    }
+
+    #[test]
+    fn a_discovered_pin_the_settings_accept_is_routed() {
+        let client = genai::Client::new().unwrap();
+        let keys = Arc::new(RwLock::new(ProviderKeys::empty()));
+        keys.write()
+            .unwrap()
+            .set(ProviderName::OpenAI, "sk-test".into());
+        let overrides = Arc::new(RwLock::new(crate::config::ModelOverridesMap::new()));
+        let discovered = Arc::new(RwLock::new(Vec::new()));
+        let config = Arc::new(crate::config::Config::default());
+        let source = judges(&client, &keys, &overrides, &discovered, &config, "gpt-4o");
+        let resolve = source.resolve.as_ref().unwrap();
+        assert!(resolve("openai::gpt-discovered").is_none());
+        discovered
+            .write()
+            .unwrap()
+            .push(crate::model_discovery::DiscoveredModel {
+                id: "openai::gpt-discovered".into(),
+                display_name: "GPT Discovered".into(),
+                provider: ProviderName::OpenAI,
+                max_input_tokens: None,
+                max_output_tokens: None,
+                supports_thinking: None,
+            });
+        assert!(resolve("openai::gpt-discovered").is_some());
     }
 }

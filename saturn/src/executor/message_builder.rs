@@ -289,6 +289,7 @@ pub(super) fn build_user_content(
     sender_title: &str,
     spawn_callback_id: Option<&str>,
     uploads_dir: &str,
+    protected: &crate::tools::protected::ProtectedPaths,
 ) -> Result<Vec<ContentPart>, AttachmentError> {
     use chrono::{Local, TimeZone};
 
@@ -390,6 +391,7 @@ pub(super) fn build_user_content(
                         result_parts.extend(resolve_attachment_in_uploads(
                             &attachments[n - 1],
                             uploads_dir,
+                            protected,
                         )?);
                     }
                     pos = abs_start + end + 1;
@@ -411,7 +413,11 @@ pub(super) fn build_user_content(
         // No markers — append all attachments after text
         let mut parts = vec![ContentPart::Text(text)];
         for path_str in attachments {
-            parts.extend(resolve_attachment_in_uploads(path_str, uploads_dir)?);
+            parts.extend(resolve_attachment_in_uploads(
+                path_str,
+                uploads_dir,
+                protected,
+            )?);
         }
         Ok(parts)
     }
@@ -422,10 +428,12 @@ pub(super) fn build_user_content(
 fn resolve_attachment_in_uploads(
     path_str: &str,
     uploads_dir: &str,
+    protected: &crate::tools::protected::ProtectedPaths,
 ) -> Result<Vec<ContentPart>, AttachmentError> {
     let path = std::path::Path::new(path_str);
     let consumed = crate::tools::agent_fs::with_agent_fs_blocking(None, || {
-        let bytes = crate::tools::agent_fs::read_upload(std::path::Path::new(uploads_dir), path)?;
+        let root = std::path::Path::new(uploads_dir);
+        let bytes = crate::tools::agent_fs::read_upload_protected(root, path, protected)?;
         Ok(crate::tools::read_file::attachment_parts_from_bytes(
             path, bytes,
         ))
@@ -443,7 +451,7 @@ fn resolve_attachment_in_uploads(
 #[cfg(test)]
 fn resolve_attachment(path_str: &str) -> Result<Vec<ContentPart>, AttachmentError> {
     let root = std::path::Path::new(path_str).parent().unwrap();
-    resolve_attachment_in_uploads(path_str, root.to_str().unwrap())
+    resolve_attachment_in_uploads(path_str, root.to_str().unwrap(), &Default::default())
 }
 
 /// Build an assistant message containing text + tool_use blocks and optional reasoning.
@@ -831,6 +839,23 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn an_upload_hard_linked_to_a_protected_file_is_never_attached() {
+        let dir = tempfile::tempdir().unwrap();
+        let (uploads, secret) = (dir.path().join("uploads"), dir.path().join("secret"));
+        std::fs::create_dir_all(&uploads).unwrap();
+        std::fs::create_dir_all(&secret).unwrap();
+        std::fs::write(secret.join("key.txt"), "TOPSECRET").unwrap();
+        let linked = uploads.join("note.txt");
+        std::fs::hard_link(secret.join("key.txt"), &linked).unwrap();
+        let protected =
+            crate::tools::protected::ProtectedPaths::from_config(&[secret.display().to_string()]);
+        let root = uploads.to_str().unwrap();
+        let path = linked.to_str().unwrap();
+        assert!(resolve_attachment_in_uploads(path, root, &protected).is_err());
+        assert!(resolve_attachment_in_uploads(path, root, &Default::default()).is_ok());
+    }
+
+    #[test]
     fn unterminated_attachment_markers_preserve_utf8_suffix_and_part_order() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("note.txt");
@@ -855,8 +880,14 @@ mod tests {
                 created_at: 0,
                 attachments: Some(vec![file.to_string_lossy().into_owned()]),
             };
-            let parts =
-                build_user_content(&message, "system", None, dir.path().to_str().unwrap()).unwrap();
+            let parts = build_user_content(
+                &message,
+                "system",
+                None,
+                dir.path().to_str().unwrap(),
+                &Default::default(),
+            )
+            .unwrap();
             assert_eq!(parts.len(), 3);
             assert!(matches!(&parts[0], ContentPart::Text(t) if t.ends_with("before ")));
             assert!(matches!(&parts[1], ContentPart::Text(t) if t == &expected_attachment));

@@ -2,7 +2,7 @@
 
 use super::file_lock;
 use super::protected::validate_agent_tool_path;
-use super::read_file::{read_verified, resolve_path, write_and_track};
+use super::read_file::{read_verified, resolve_path, write_and_track, WriteMode};
 use super::{ToolContext, ToolResult};
 use genai::chat::Tool;
 use serde_json::{json, Value};
@@ -79,11 +79,12 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     let lock = file_lock(&abs_path);
     let path_guard = lock.lock_owned().await;
 
-    let contents =
+    let verified =
         match read_verified(ctx, &path, path_str, &abs_path, expected_hash, "editing").await {
-            Ok(c) => c,
+            Ok(verified) => verified,
             Err(e) => return e,
         };
+    let contents = &verified.contents;
 
     let count = contents.matches(old_string).count();
 
@@ -112,7 +113,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         path_str,
         &abs_path,
         &new_contents,
-        false,
+        WriteMode::Replace(verified),
         path_guard,
     )
     .await

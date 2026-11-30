@@ -124,8 +124,13 @@ impl ExecutorContext {
                 self.input_budget(),
                 Some(self.archive()),
             )?;
-            let user_parts =
-                build_user_content(&bounded, &sender_title, spawn_ask, &self.uploads_dir)?;
+            let user_parts = build_user_content(
+                &bounded,
+                &sender_title,
+                spawn_ask,
+                &self.uploads_dir,
+                &self.protected_paths,
+            )?;
             items.push(BatchItem {
                 message,
                 user_parts,

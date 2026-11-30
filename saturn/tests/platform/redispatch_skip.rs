@@ -81,6 +81,7 @@ pub(super) fn executor_for(
         interrupt_map: crate::common::empty_interrupt_map(),
         provider_keys: Arc::new(std::sync::RwLock::new(Default::default())),
         models_overrides: Arc::new(std::sync::RwLock::new(Default::default())),
+        discovered_models: Default::default(),
         scout_tracker: saturn::skills::scout::new_tracker(),
         skills_prompt_cache: saturn::skills::prompt_cache::new_cache(),
         sync_parked: saturn::skills::sync_wait::new_parked(),

@@ -39,6 +39,22 @@ impl Config {
                 .any(|mc| format!("{}::{}", mc.adapter, mc.model_name) == genai_name)
     }
 
+    /// Whether a pinned model id still dispatches to a registered entry: a
+    /// namespaced name with no override, registry row or discovered listing
+    /// would fall to the adapter's own endpoint, so it is not routable.
+    pub fn pin_routable(
+        &self,
+        overrides: &ModelOverridesMap,
+        discovered: &[crate::model_discovery::DiscoveredModel],
+        id: &str,
+    ) -> bool {
+        let model = self.resolve_model(id);
+        !model.contains("::")
+            || overrides.contains_key(&model)
+            || self.genai_name_is_reserved(&model)
+            || crate::model_discovery::find_discovered(discovered, &model).is_some()
+    }
+
     /// True if `value` is a known built-in id/genai_name, operator `[models.*]`
     /// entry, or namespaced genai name — catches typos before dispatch.
     pub fn is_valid_model_value(&self, value: &str) -> bool {

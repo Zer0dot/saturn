@@ -102,7 +102,9 @@ pub(super) async fn handle_fire(
                 .await
                 {
                     Ok(Ok(())) => {
-                        crate::approval::note_saturn_write(pool, &path, &stdout).await;
+                        let (owner, key) = (&watcher.created_by_id, &cfg.poll_command);
+                        crate::approval::note_watcher_output(pool, owner, key, &path, &stdout)
+                            .await;
                         Some(path.to_string_lossy().to_string())
                     }
                     Ok(Err(error)) => {

@@ -5,7 +5,8 @@ use crate::helpers::errors::report_api_error;
 use crate::models::{
     judgment_summary, parse_jev_allow_below, ModelsState, ProviderKeysState, SecondLayerSettings,
     TierModelsState, ToastKind, ToastState, ToolApprovalDecision, ToolApprovalRevision,
-    ToolApprovalSettings, CHEAP_MODEL, DEFAULT_JEV_ALLOW_BELOW, MAX_JEV_ALLOW_BELOW,
+    ToolApprovalRules, ToolApprovalSettings, ToolApprovalUpdate, CHEAP_MODEL,
+    DEFAULT_JEV_ALLOW_BELOW, MAX_JEV_ALLOW_BELOW,
 };
 use crate::net::api;
 
@@ -40,33 +41,87 @@ fn now_secs() -> i64 {
     (js_sys::Date::now() / 1000.0) as i64
 }
 
+/// The editable form plus the settings it was loaded from.
+#[derive(Clone, Copy)]
+struct Form {
+    mode: Signal<String>,
+    allow: Signal<Vec<String>>,
+    allow_tools: Signal<Vec<String>>,
+    deny: Signal<Vec<String>>,
+    layer: Signal<SecondLayerSettings>,
+    cutoff: Signal<String>,
+    stored: Signal<Option<ToolApprovalSettings>>,
+}
+
+impl Form {
+    /// `try_write` because a save can land after the modal closed.
+    fn apply(mut self, s: ToolApprovalSettings) {
+        if let Ok(mut m) = self.mode.try_write() {
+            m.clone_from(&s.mode);
+        }
+        if let Some(rules) = &s.rules {
+            if let (Ok(mut a), Ok(mut t), Ok(mut d)) = (
+                self.allow.try_write(),
+                self.allow_tools.try_write(),
+                self.deny.try_write(),
+            ) {
+                a.clone_from(&rules.allow);
+                t.clone_from(&rules.allow_tools);
+                d.clone_from(&rules.deny);
+            }
+        }
+        if let Some(layer) = &s.second_layer {
+            if let Ok(mut l) = self.layer.try_write() {
+                l.clone_from(layer);
+            }
+        }
+        if let Ok(mut c) = self.cutoff.try_write() {
+            *c = s.jev_allow_below.to_string();
+        }
+        if let Ok(mut stored) = self.stored.try_write() {
+            *stored = Some(s);
+        }
+    }
+}
+
+fn unreadable_note(what: &str, error: Option<&str>) -> String {
+    let error = error.unwrap_or("unknown error");
+    format!(
+        "{what} could not be loaded ({error}). Editing is off until they load; \
+         calls that need judgment are blocked meanwhile."
+    )
+}
+
 #[component]
 pub fn ToolApprovalSection() -> Element {
     let mut toasts = use_context::<Signal<ToastState>>();
-    let mut mode = use_signal(|| "off".to_string());
-    let mut allow = use_signal(Vec::<String>::new);
-    let mut deny = use_signal(Vec::<String>::new);
-    let mut allow_tools = use_signal(Vec::<String>::new);
-    let mut loaded = use_signal(|| false);
+    let form = Form {
+        mode: use_signal(|| "off".to_string()),
+        allow: use_signal(Vec::<String>::new),
+        allow_tools: use_signal(Vec::<String>::new),
+        deny: use_signal(Vec::<String>::new),
+        layer: use_signal(SecondLayerSettings::default),
+        cutoff: use_signal(|| DEFAULT_JEV_ALLOW_BELOW.to_string()),
+        stored: use_signal(|| None::<ToolApprovalSettings>),
+    };
+    let Form {
+        mut mode,
+        allow,
+        allow_tools,
+        deny,
+        layer,
+        cutoff,
+        stored,
+    } = form;
     let mut saving = use_signal(|| false);
     let mut error_msg = use_signal(|| None::<String>);
-    let mut layer = use_signal(SecondLayerSettings::default);
-    let mut cutoff = use_signal(|| DEFAULT_JEV_ALLOW_BELOW.to_string());
     let provider_keys = use_context::<Signal<ProviderKeysState>>();
     let jev_key = provider_keys.read().summary.jev;
 
     use_effect(move || {
         wasm_bindgen_futures::spawn_local(async move {
             match api::fetch_tool_approval().await {
-                Ok(s) => {
-                    mode.set(s.mode);
-                    allow.set(s.rules.allow);
-                    allow_tools.set(s.rules.allow_tools);
-                    deny.set(s.rules.deny);
-                    layer.set(s.second_layer);
-                    cutoff.set(s.jev_allow_below.to_string());
-                    loaded.set(true);
-                }
+                Ok(s) => form.apply(s),
                 Err(e) => report_api_error(&mut toasts, "Fetch tool approval settings", &e),
             }
         });
@@ -82,42 +137,38 @@ pub fn ToolApprovalSection() -> Element {
         if saving() {
             return;
         }
-        let Some(jev_allow_below) = parse_jev_allow_below(&cutoff.read()) else {
-            error_msg.set(Some(format!(
-                "Jev allow cutoff must be a number from 0 to {MAX_JEV_ALLOW_BELOW}"
-            )));
+        let Some(loaded) = stored.read().clone() else {
             return;
         };
+        let jev_allow_below = if loaded.second_layer.is_some() {
+            let Some(value) = parse_jev_allow_below(&cutoff.read()) else {
+                error_msg.set(Some(format!(
+                    "Jev allow cutoff must be a number from 0 to {MAX_JEV_ALLOW_BELOW}"
+                )));
+                return;
+            };
+            value
+        } else {
+            loaded.jev_allow_below
+        };
+        let rules = ToolApprovalRules {
+            allow: clean(&allow.read()),
+            allow_tools: clean(&allow_tools.read()),
+            deny: clean(&deny.read()),
+        };
+        let payload = ToolApprovalUpdate::new(
+            &loaded,
+            mode.read().clone(),
+            rules,
+            layer.read().clone(),
+            jev_allow_below,
+        );
         saving.set(true);
         error_msg.set(None);
-        let mut payload = ToolApprovalSettings {
-            mode: mode.read().clone(),
-            ..Default::default()
-        };
-        payload.rules.allow = clean(&allow.read());
-        payload.rules.deny = clean(&deny.read());
-        payload.rules.allow_tools = clean(&allow_tools.read());
-        payload.second_layer = layer.read().clone();
-        payload.jev_allow_below = jev_allow_below;
         wasm_bindgen_futures::spawn_local(async move {
             match api::save_tool_approval(&payload).await {
-                Ok(stored) => {
-                    if let (Ok(mut m), Ok(mut a), Ok(mut t), Ok(mut d), Ok(mut l)) = (
-                        mode.try_write(),
-                        allow.try_write(),
-                        allow_tools.try_write(),
-                        deny.try_write(),
-                        layer.try_write(),
-                    ) {
-                        *m = stored.mode;
-                        *a = stored.rules.allow;
-                        *t = stored.rules.allow_tools;
-                        *d = stored.rules.deny;
-                        *l = stored.second_layer;
-                    }
-                    if let Ok(mut c) = cutoff.try_write() {
-                        *c = stored.jev_allow_below.to_string();
-                    }
+                Ok(saved) => {
+                    form.apply(saved);
                     toasts
                         .write()
                         .push(ToastKind::Success, "Tool approval saved");
@@ -134,11 +185,28 @@ pub fn ToolApprovalSection() -> Element {
         });
     };
 
+    let unroutable = stored
+        .read()
+        .as_ref()
+        .and_then(|s| s.second_layer_unroutable.clone());
+    let (rules_note, layer_note) = match &*stored.read() {
+        Some(s) => (
+            s.rules
+                .is_none()
+                .then(|| unreadable_note("Rules", s.rules_error.as_deref())),
+            s.second_layer
+                .is_none()
+                .then(|| unreadable_note("Second-layer settings", s.second_layer_error.as_deref())),
+        ),
+        None => (None, None),
+    };
+    let loaded = stored.read().is_some();
+
     rsx! {
         SettingsSection {
             title: "Tool approval",
             description: "Auto applies your rules first, then Jev (with a Jev key) and an LLM second layer. Blocked calls return an error to the agent, which adapts; nothing waits on you.",
-            if loaded() {
+            if loaded {
                 select {
                     class: "w-full px-3 py-2 bg-gray-800 border border-gray-600 rounded-md text-sm text-gray-200 focus:outline-none focus:border-gold",
                     value: "{mode.read()}",
@@ -146,21 +214,32 @@ pub fn ToolApprovalSection() -> Element {
                     option { value: "off", "Off" }
                     option { value: "auto", "Auto" }
                 }
-                SecondLayerControls { layer, cutoff, jev_key }
-                RuleList {
-                    label: "Allowed command prefixes",
-                    placeholder: "e.g. make test",
-                    rows: allow,
+                if let Some(note) = layer_note {
+                    p { class: "text-xs text-red-400", "{note}" }
+                } else {
+                    SecondLayerControls { layer, cutoff, jev_key }
                 }
-                RuleList {
-                    label: "Allowed MCP tools (exact name)",
-                    placeholder: "e.g. mcp_github_list_issues",
-                    rows: allow_tools,
+                if let Some(warning) = unroutable {
+                    p { class: "text-xs text-red-400", "{warning}" }
                 }
-                RuleList {
-                    label: "Deny patterns (regex, case-insensitive)",
-                    placeholder: "e.g. rm\\s+-rf",
-                    rows: deny,
+                if let Some(note) = rules_note {
+                    p { class: "text-xs text-red-400", "{note}" }
+                } else {
+                    RuleList {
+                        label: "Allowed command prefixes",
+                        placeholder: "e.g. make test",
+                        rows: allow,
+                    }
+                    RuleList {
+                        label: "Allowed MCP tools (exact name)",
+                        placeholder: "e.g. mcp_github_list_issues",
+                        rows: allow_tools,
+                    }
+                    RuleList {
+                        label: "Deny patterns (regex, case-insensitive)",
+                        placeholder: "e.g. rm\\s+-rf",
+                        rows: deny,
+                    }
                 }
                 if let Some(ref err) = *error_msg.read() {
                     p { class: "text-xs text-red-400", "{err}" }

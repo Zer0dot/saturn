@@ -13,14 +13,16 @@ use cases::Case;
 use futures::StreamExt as _;
 use report::{CaseResult, Summary};
 use saturn::approval::classifier::{ClassifierModel, Prompt};
+use saturn::provider_keys::{ProviderKeys, ProviderName};
 use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 
 const HELP: &str = "approval_eval [--dry-run] [--cases PATH] [--out DIR]
     [--backends llm,jev,pipeline,cascade] [--threshold P] [--jev-allow-below P] [--concurrency N] [--only ID[,ID]]
 
 Backends run when configured (a named backend without its config is an error):
   llm       SATURN_EVAL_CHEAP_MODEL plus the provider key env var genai reads
-            (ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, ...);
+            (ANTHROPIC_API_KEY, OPENAI_API_KEY, MOONSHOT_API_KEY, ...);
             optional SATURN_EVAL_CHEAP_USD_PER_MTOK for an input-cost estimate
   jev       JEV_API_KEY (or TYPESAFE_API_KEY); optional JEV_BASE_URL, JEV_MODEL
   pipeline  both of the above: Jev decides, the LLM writes block reasons
@@ -96,15 +98,51 @@ fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.trim().is_empty())
 }
 
+fn provider_keys_from_env() -> ProviderKeys {
+    let mut keys = ProviderKeys::empty();
+    for (provider, var) in [
+        (ProviderName::Anthropic, "ANTHROPIC_API_KEY"),
+        (ProviderName::OpenAI, "OPENAI_API_KEY"),
+        (ProviderName::Groq, "GROQ_API_KEY"),
+        (ProviderName::Gemini, "GEMINI_API_KEY"),
+        (ProviderName::Cohere, "COHERE_API_KEY"),
+        (ProviderName::Xai, "XAI_API_KEY"),
+        (ProviderName::DeepSeek, "DEEPSEEK_API_KEY"),
+        (ProviderName::Moonshot, "MOONSHOT_API_KEY"),
+    ] {
+        if let Some(value) = env(var) {
+            keys.set(provider, value);
+        }
+    }
+    keys
+}
+
+/// Routes `model` as the runtime does (built-in endpoints and key slots);
+/// errors when the provider it needs has no key, before any traffic.
+fn classifier_model(model: &str, keys: ProviderKeys) -> Result<ClassifierModel, String> {
+    let config = saturn::config::Config::default();
+    let model = config.resolve_model(model.trim());
+    let overrides = saturn::config::build_models_overrides(&config.merged_models());
+    let provider = saturn::config::resolve_dispatch_provider(&overrides, &model);
+    if let Some(provider) = provider.filter(|p| keys.get(*p).is_none()) {
+        return Err(format!(
+            "{model} routes through the {} provider, which has no API key in the environment",
+            provider.as_str()
+        ));
+    }
+    let client = saturn::config::build_client(
+        Arc::new(RwLock::new(overrides)),
+        Arc::new(RwLock::new(keys)),
+    );
+    Ok(ClassifierModel::new(client, model, provider, false))
+}
+
 fn llm_model() -> Result<Option<ClassifierModel>, String> {
     let Some(model) = env("SATURN_EVAL_CHEAP_MODEL") else {
         return Ok(None);
     };
-    let client = genai::Client::new().map_err(|e| format!("genai client: {e}"))?;
-    let provider = saturn::config::resolve_dispatch_provider(&Default::default(), &model);
-    Ok(Some(ClassifierModel::new(client, model, provider, false)))
+    classifier_model(&model, provider_keys_from_env()).map(Some)
 }
-
 fn jev(threshold: f64) -> Option<Jev> {
     let key = env("JEV_API_KEY").or_else(|| env("TYPESAFE_API_KEY"))?;
     let base = env("JEV_BASE_URL").unwrap_or_else(|| backend::JEV_DEFAULT_BASE.into());
@@ -219,7 +257,7 @@ async fn real_main() -> Result<(), String> {
     if let (Some(model), true) = (&llm, wanted("llm")) {
         eprintln!("running llm ({})", model.model);
         let rows = run(&rendered, args.concurrency, |p| backend::llm(model, p)).await;
-        runs.push((report::summarize("llm", &rows, llm_price), rows));
+        runs.push((report::summarize("llm", &rows, llm_price, None), rows));
     }
     if let (Some(jev), true) = (&jev, wanted("jev")) {
         eprintln!("running jev");
@@ -228,7 +266,7 @@ async fn real_main() -> Result<(), String> {
         })
         .await;
         runs.push((
-            report::summarize("jev", &rows, Some(backend::JEV_USD_PER_TOKEN)),
+            report::summarize("jev", &rows, Some(backend::JEV_USD_PER_TOKEN), None),
             rows,
         ));
     }
@@ -239,7 +277,12 @@ async fn real_main() -> Result<(), String> {
         })
         .await;
         runs.push((
-            report::summarize("pipeline", &rows, Some(backend::JEV_USD_PER_TOKEN)),
+            report::summarize(
+                "pipeline",
+                &rows,
+                Some(backend::JEV_USD_PER_TOKEN),
+                llm_price,
+            ),
             rows,
         ));
     }
@@ -249,7 +292,7 @@ async fn real_main() -> Result<(), String> {
             backend::cascade(jev, model, args.jev_allow_below, p)
         })
         .await;
-        runs.push((report::summarize("cascade", &rows, None), rows));
+        runs.push((report::summarize("cascade", &rows, None, None), rows));
     }
     let ran: Vec<&str> = runs.iter().map(|(s, _)| s.backend.as_str()).collect();
     let header = format!(
@@ -279,4 +322,36 @@ async fn real_main() -> Result<(), String> {
     )?;
     println!("backends run: {:?}; report in {}", ran, args.out.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys(provider: ProviderName) -> ProviderKeys {
+        let mut keys = ProviderKeys::empty();
+        keys.set(provider, "sk-test".into());
+        keys
+    }
+
+    #[tokio::test]
+    async fn builtin_kimi_routes_to_moonshot_with_its_key() {
+        let model = classifier_model("openai::kimi-k3", keys(ProviderName::Moonshot)).unwrap();
+        let target = model
+            .client
+            .resolve_service_target("openai::kimi-k3")
+            .await
+            .unwrap();
+        assert!(target.endpoint.base_url().contains("api.moonshot.ai"));
+        let key = format!("{:?}", target.auth);
+        assert!(!key.contains("OPENAI_API_KEY"), "{key}");
+    }
+
+    #[test]
+    fn missing_provider_key_is_rejected_before_any_traffic() {
+        let err = classifier_model("kimi-k3", keys(ProviderName::OpenAI))
+            .err()
+            .unwrap();
+        assert!(err.contains("moonshot"), "{err}");
+    }
 }

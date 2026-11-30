@@ -111,6 +111,7 @@ pub(crate) async fn run(bash: crate::config::BashConfig) {
             crate::provider_keys::ProviderKeys::empty(),
         )),
         models_overrides: Default::default(),
+        discovered_models: Default::default(),
         scout_tracker: crate::skills::scout::new_tracker(),
         skills_prompt_cache: crate::skills::prompt_cache::new_cache(),
         sync_parked: crate::skills::sync_wait::new_parked(),

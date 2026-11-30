@@ -207,7 +207,7 @@ async fn settings_round_trip_and_reject_invalid_rules() {
 
 #[tokio::test]
 async fn second_layer_round_trips_and_validates_its_model() {
-    let (app, _state) =
+    let (app, state) =
         crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
     let cookie = crate::common::make_test_cookie(&app, "approval-user")
         .await
@@ -242,6 +242,10 @@ async fn second_layer_round_trips_and_validates_its_model() {
     for (layer, code) in [
         (
             json!({"enabled": true, "model": "no-such-model"}),
+            "invalid_second_layer",
+        ),
+        (
+            json!({"enabled": true, "model": "openai::no-such-model"}),
             "invalid_second_layer",
         ),
         (
@@ -286,6 +290,32 @@ async fn second_layer_round_trips_and_validates_its_model() {
         cheap["second_layer"],
         json!({"enabled": true, "model": "cheap"})
     );
+
+    state.models_overrides.write().unwrap().insert(
+        "openai::custom-judge".into(),
+        saturn::config::ModelOverride::default(),
+    );
+    *state.discovered_models.write().unwrap() = vec![saturn::model_discovery::DiscoveredModel {
+        id: "openai::gpt-discovered".into(),
+        display_name: "GPT Discovered".into(),
+        provider: saturn::provider_keys::ProviderName::OpenAI,
+        max_input_tokens: None,
+        max_output_tokens: None,
+        supports_thinking: None,
+    }];
+    for model in ["openai::custom-judge", "openai::gpt-discovered"] {
+        let layer = json!({"enabled": true, "model": model});
+        let (status, stored) = request(
+            &app,
+            &cookie,
+            Method::PUT,
+            uri,
+            Some(json!({"mode":"auto","rules":rules,"second_layer":layer})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{model}: {stored}");
+        assert_eq!(stored["second_layer"], layer);
+    }
 }
 
 #[tokio::test]
@@ -573,4 +603,122 @@ async fn interrupt_does_not_wait_for_a_slow_classifier() {
     .await
     .expect("interrupt must cut the classifier wait short");
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn a_stale_second_layer_pin_is_kept_and_reported() {
+    let (app, state) =
+        crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
+    let cookie = crate::common::make_test_cookie(&app, "approval-user")
+        .await
+        .unwrap();
+    let pinned = r#"{"enabled":true,"model":"openai::removed-private-model"}"#;
+    db::set_setting(&state.pool, approval::SECOND_LAYER_KEY, pinned)
+        .await
+        .unwrap();
+    let uri = "/api/v1/settings/tool-approval";
+    let (status, body) = request(&app, &cookie, Method::GET, uri, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["second_layer"]["enabled"], true, "{body}");
+    assert_eq!(
+        body["second_layer"]["model"],
+        "openai::removed-private-model"
+    );
+    assert!(body["second_layer_unroutable"]
+        .as_str()
+        .unwrap()
+        .contains("no longer registered"));
+}
+
+#[tokio::test]
+async fn an_unreadable_second_layer_is_reported_not_defaulted() {
+    let (app, state) =
+        crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
+    let cookie = crate::common::make_test_cookie(&app, "approval-user")
+        .await
+        .unwrap();
+    db::set_setting(
+        &state.pool,
+        approval::SECOND_LAYER_KEY,
+        "{\"enabled\":false}",
+    )
+    .await
+    .unwrap();
+    let uri = "/api/v1/settings/tool-approval";
+    let (status, body) = request(&app, &cookie, Method::GET, uri, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["second_layer"], Value::Null, "{body}");
+    assert!(body["second_layer_error"]
+        .as_str()
+        .unwrap()
+        .contains("unreadable"));
+}
+
+#[tokio::test]
+async fn saves_never_replace_unreadable_rules_or_second_layer_unasked() {
+    let (app, state) =
+        crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
+    let cookie = crate::common::make_test_cookie(&app, "approval-user")
+        .await
+        .unwrap();
+    let uri = "/api/v1/settings/tool-approval";
+    let (rules_raw, layer_raw) = ("{\"deny\":[\"(unclosed\"]}", "{\"enabled\":false}");
+    db::set_setting(&state.pool, approval::RULES_KEY, rules_raw)
+        .await
+        .unwrap();
+    db::set_setting(&state.pool, approval::SECOND_LAYER_KEY, layer_raw)
+        .await
+        .unwrap();
+    let stored = |key: &'static str| {
+        let pool = state.pool.clone();
+        async move { db::get_setting(&pool, key).await.unwrap().unwrap() }
+    };
+    let (status, body) = request(&app, &cookie, Method::GET, uri, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        (&body["rules"], &body["second_layer"]),
+        (&Value::Null, &Value::Null)
+    );
+    assert!(body["rules_error"].as_str().unwrap().contains("invalid"));
+
+    let (status, saved) = request(
+        &app,
+        &cookie,
+        Method::PUT,
+        uri,
+        Some(json!({"mode":"auto","jev_allow_below":0.3})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["jev_allow_below"], json!(0.3));
+    assert_eq!(stored(approval::RULES_KEY).await, rules_raw);
+    assert_eq!(stored(approval::SECOND_LAYER_KEY).await, layer_raw);
+
+    let defaults = json!({"allow":["ls"],"deny":["sudo"]});
+    let cheap = json!({"enabled":true,"model":"cheap"});
+    for body in [
+        json!({"mode":"auto","rules":defaults}),
+        json!({"mode":"auto","second_layer":cheap}),
+    ] {
+        let (status, error) = request(&app, &cookie, Method::PUT, uri, Some(body.clone())).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(error["code"], "unreadable_setting");
+    }
+    assert_eq!(stored(approval::RULES_KEY).await, rules_raw);
+    assert_eq!(stored(approval::SECOND_LAYER_KEY).await, layer_raw);
+
+    let (status, replaced) = request(
+        &app,
+        &cookie,
+        Method::PUT,
+        uri,
+        Some(
+            json!({"mode":"auto","rules":defaults,"second_layer":cheap,"replace_unreadable":true}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{replaced}");
+    assert_eq!(replaced["rules"]["deny"], json!(["sudo"]));
+    assert_eq!(replaced["second_layer"], cheap);
+    assert!(replaced.get("rules_error").is_none());
 }

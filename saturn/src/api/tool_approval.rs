@@ -22,24 +22,36 @@ pub fn routes() -> axum::Router<AppState> {
 #[derive(Serialize)]
 struct Settings {
     mode: Mode,
-    rules: Rules,
-    second_layer: SecondLayer,
+    /// `None` when unreadable, so no client can echo defaults back over them.
+    rules: Option<Rules>,
+    /// `None` when unreadable; `second_layer_error` says why.
+    second_layer: Option<SecondLayer>,
     jev_allow_below: f64,
-    /// Why stored rules are unusable; `rules` then shows the defaults while
-    /// every judged call fails closed.
+    /// Why stored rules are unusable; every judged call then fails closed.
     #[serde(skip_serializing_if = "Option::is_none")]
     rules_error: Option<String>,
+    /// Why the stored second layer is unusable; judged calls then fail closed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    second_layer_error: Option<String>,
+    /// Set when the pinned model is no longer registered; judgments that
+    /// need the second layer are then denied until another model is chosen.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    second_layer_unroutable: Option<String>,
 }
 
-/// Optional fields keep their stored value when omitted.
+/// Optional fields keep their stored value when omitted or null.
 #[derive(Deserialize)]
 struct SettingsUpdate {
     mode: Mode,
-    rules: Rules,
+    #[serde(default)]
+    rules: Option<Rules>,
     #[serde(default)]
     second_layer: Option<SecondLayerUpdate>,
     #[serde(default)]
     jev_allow_below: Option<f64>,
+    /// Required to replace a rules or second-layer value that cannot be read.
+    #[serde(default)]
+    replace_unreadable: bool,
 }
 
 #[derive(Deserialize)]
@@ -51,23 +63,84 @@ struct SecondLayerUpdate {
 
 async fn current(state: &AppState) -> Settings {
     let (rules, rules_error) = match approval::load_rules(&state.pool).await {
-        Ok(rules) => (rules, None),
-        Err(e) => (Rules::default(), Some(e)),
+        Ok(rules) => (Some(rules), None),
+        Err(e) => (None, Some(e)),
+    };
+    let (second_layer, second_layer_error) = match approval::load_second_layer(&state.pool).await {
+        Ok(layer) => (Some(layer), None),
+        Err(e) => (None, Some(e)),
+    };
+    let second_layer_unroutable = match second_layer.as_ref().map(|l| &l.model) {
+        Some(SecondLayerModel::Model(id)) if !usable_pin(state, id) => Some(format!(
+            "the pinned model `{id}` is no longer registered, so judgments that need \
+             the second layer are denied; choose another model"
+        )),
+        _ => None,
     };
     Settings {
         mode: approval::effective_mode(&state.pool, &state.config).await,
         rules,
-        second_layer: approval::load_second_layer(&state.pool).await,
+        second_layer,
         jev_allow_below: approval::load_jev_allow_below(&state.pool).await,
         rules_error,
+        second_layer_error,
+        second_layer_unroutable,
     }
 }
 
-/// A pinned model must be one the registry knows, like a tier model.
-fn second_layer(state: &AppState, update: SecondLayerUpdate) -> Result<SecondLayer, String> {
+/// Whether `id` names a model the registry has an entry for right now:
+/// unlike a tier pin, a bare `<adapter>::<name>` is never accepted on its own.
+fn registered_model(state: &AppState, id: &str) -> bool {
+    if crate::config::BUILTIN_MODELS
+        .iter()
+        .any(|m| m.id == id || m.genai_name == id)
+    {
+        return true;
+    }
+    if state
+        .config
+        .merged_models()
+        .iter()
+        .any(|(key, mc)| key == id || format!("{}::{}", mc.adapter, mc.model_name) == id)
+    {
+        return true;
+    }
+    if state
+        .models_overrides
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains_key(id)
+    {
+        return true;
+    }
+    let discovered = state
+        .discovered_models
+        .read()
+        .unwrap_or_else(|p| p.into_inner());
+    crate::model_discovery::find_discovered(&discovered, id).is_some()
+}
+
+/// Registered now and routed to that entry the way the gate routes it.
+fn usable_pin(state: &AppState, id: &str) -> bool {
+    if !registered_model(state, id) {
+        return false;
+    }
+    let overrides = state
+        .models_overrides
+        .read()
+        .unwrap_or_else(|p| p.into_inner());
+    let discovered = state
+        .discovered_models
+        .read()
+        .unwrap_or_else(|p| p.into_inner());
+    state.config.pin_routable(&overrides, &discovered, id)
+}
+
+/// A pinned model must be one the registry knows.
+fn second_layer(state: &AppState, update: &SecondLayerUpdate) -> Result<SecondLayer, String> {
     let model = SecondLayerModel::parse(&update.model)?;
     if let SecondLayerModel::Model(id) = &model {
-        if !state.is_valid_model_value(id) {
+        if !usable_pin(state, id) {
             return Err(format!(
                 "second_layer.model `{id}` {}",
                 crate::config::UNKNOWN_MODEL_VALUE_DETAIL
@@ -78,6 +151,28 @@ fn second_layer(state: &AppState, update: SecondLayerUpdate) -> Result<SecondLay
         enabled: update.enabled,
         model,
     })
+}
+
+/// Refuses to overwrite a stored value nobody could read unless asked to.
+async fn unseen_replacement(state: &AppState, body: &SettingsUpdate) -> Option<String> {
+    if body.replace_unreadable {
+        return None;
+    }
+    if body.rules.is_some() {
+        if let Err(e) = approval::load_rules(&state.pool).await {
+            return Some(format!(
+                "{e}; resend with replace_unreadable: true to overwrite them"
+            ));
+        }
+    }
+    if body.second_layer.is_some() {
+        if let Err(e) = approval::load_second_layer(&state.pool).await {
+            return Some(format!(
+                "{e}; resend with replace_unreadable: true to overwrite it"
+            ));
+        }
+    }
+    None
 }
 
 async fn get_settings(State(state): State<AppState>) -> Response {
@@ -92,12 +187,12 @@ async fn put_settings(
         return error_response(
             StatusCode::BAD_REQUEST,
             "invalid_body",
-            "expected {mode: \"off\"|\"auto\", rules: {allow: [..], deny: [..]}, \
+            "expected {mode: \"off\"|\"auto\", rules?: {allow: [..], deny: [..]}, \
              second_layer?: {enabled: bool, model: \"cheap\"|\"<model id>\"}, \
-             jev_allow_below?: number}",
+             jev_allow_below?: number, replace_unreadable?: bool}",
         );
     };
-    if let Err(message) = body.rules.validate() {
+    if let Some(Err(message)) = body.rules.as_ref().map(Rules::validate) {
         return error_response(StatusCode::BAD_REQUEST, "invalid_rules", &message);
     }
     let native = state.config.selfhost.native;
@@ -108,6 +203,7 @@ async fn put_settings(
     }
     let layer = match body
         .second_layer
+        .as_ref()
         .map(|u| second_layer(&state, u))
         .transpose()
     {
@@ -119,10 +215,13 @@ async fn put_settings(
     if let Some(Err(message)) = body.jev_allow_below.map(approval::validate_jev_allow_below) {
         return error_response(StatusCode::BAD_REQUEST, "invalid_jev_threshold", &message);
     }
+    if let Some(message) = unseen_replacement(&state, &body).await {
+        return error_response(StatusCode::CONFLICT, "unreadable_setting", &message);
+    }
     if let Err(message) = approval::save_all_settings(
         &state.pool,
         body.mode,
-        &body.rules,
+        body.rules.as_ref(),
         layer.as_ref(),
         body.jev_allow_below,
     )

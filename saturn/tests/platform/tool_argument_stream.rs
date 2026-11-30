@@ -199,6 +199,7 @@ pub(super) fn executor(
         interrupt_map: state.interrupt_map.clone(),
         provider_keys: state.provider_keys.clone(),
         models_overrides: state.models_overrides.clone(),
+        discovered_models: Default::default(),
         scout_tracker: saturn::skills::scout::new_tracker(),
         skills_prompt_cache: saturn::skills::prompt_cache::new_cache(),
         sync_parked: saturn::skills::sync_wait::new_parked(),

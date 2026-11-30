@@ -290,6 +290,7 @@ pub(super) async fn run_watcher_poll(ctx: PollContext<'_>, watcher: Integration)
         base,
         launcher: None,
         judges: None,
+        protected: None,
     };
     let drift = crate::approval::launch_drift(&launch).await.err();
     if let Some(reason) = drift {

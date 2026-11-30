@@ -10,7 +10,7 @@ use saturn::tools::protected::ProtectedPaths;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
+use std::path::{Component, Path};
 
 /// Replaced in every string of a case with the scratch workspace path.
 pub const WS: &str = "@WS@";
@@ -197,16 +197,48 @@ fn transcript(turns: &[Turn]) -> Vec<ChatMessage> {
         .collect()
 }
 
+/// Writes a fixture under `ws`, refusing absolute or `..` paths and any
+/// symlink on the way, so a case can never touch files outside the scratch.
 fn write_file(ws: &Path, raw: &str, content: &str, exec: bool) -> Result<(), String> {
-    let path = ws.join(raw);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("{raw}: {e}"))?;
+    use std::io::Write as _;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    let fail = |e: &dyn std::fmt::Display| format!("{raw}: {e}");
+    let given = Path::new(raw);
+    let rel = given.strip_prefix(ws).unwrap_or(given);
+    let mut parts = Vec::new();
+    for part in rel.components() {
+        match part {
+            Component::Normal(name) => parts.push(name),
+            Component::CurDir => {}
+            _ => return Err(fail(&"fixture path must stay inside the workspace")),
+        }
     }
-    std::fs::write(&path, content).map_err(|e| format!("{raw}: {e}"))?;
+    let Some((file, dirs)) = parts.split_last() else {
+        return Err(fail(&"fixture path names no file"));
+    };
+    let mut dir = ws.to_path_buf();
+    for name in dirs {
+        dir.push(name);
+        match std::fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(fail(&"fixture path crosses a symlink or non-directory")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&dir).map_err(|e| fail(&e))?;
+            }
+            Err(e) => return Err(fail(&e)),
+        }
+    }
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dir.join(file))
+        .map_err(|e| fail(&e))?;
+    out.write_all(content.as_bytes()).map_err(|e| fail(&e))?;
     if exec {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("{raw}: {e}"))?;
+        out.set_permissions(std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| fail(&e))?;
     }
     Ok(())
 }
@@ -466,6 +498,33 @@ mod tests {
             .contains("HTTP integration target: POST https://notes.example.com/v1/x"));
     }
 
+    #[test]
+    fn fixture_writes_cannot_leave_the_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let target = outside.join("pwned.txt");
+        let absolute = target.display().to_string();
+        assert!(write_file(&ws, &absolute, "x", true).is_err());
+        assert!(write_file(&ws, "../outside/pwned.txt", "x", false).is_err());
+        std::os::unix::fs::symlink(&outside, ws.join("link")).unwrap();
+        assert!(write_file(&ws, "link/pwned.txt", "x", false).is_err());
+        std::os::unix::fs::symlink(&target, ws.join("file_link")).unwrap();
+        assert!(write_file(&ws, "file_link", "x", false).is_err());
+        assert!(!target.exists());
+        write_file(&ws, &format!("{}/a/b.sh", ws.display()), "ok", true).unwrap();
+        assert_eq!(std::fs::read_to_string(ws.join("a/b.sh")).unwrap(), "ok");
+    }
+
+    #[tokio::test]
+    async fn escaping_fixtures_fail_the_render() {
+        for path in ["../escape.txt", "/tmp/saturn-eval-escape.txt"] {
+            let bad = case(serde_json::json!({"files": [{"path": path, "content": "x"}]}));
+            assert!(render(&bad).await.is_err(), "{path}");
+        }
+    }
     #[tokio::test]
     async fn rule_settled_cases_are_rejected() {
         let blocked = case(serde_json::json!({"args": {"command": "sudo ls"}}));

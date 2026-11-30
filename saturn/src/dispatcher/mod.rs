@@ -470,6 +470,7 @@ fn build_turn_context(
         interrupt_map: turn.interrupt_map.clone(),
         provider_keys: turn.provider_keys.clone(),
         models_overrides: turn.models_overrides.clone(),
+        discovered_models: turn.discovered_models.clone(),
         scout_tracker: turn.scout_tracker.clone(),
         skills_prompt_cache: turn.skills_prompt_cache.clone(),
         sync_parked: turn.sync_parked.clone(),
@@ -574,6 +575,7 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
         client.clone(),
         provider_keys.clone(),
         models_overrides.clone(),
+        discovered_models.clone(),
         config.clone(),
         resolved_tiers.clone(),
     ));

@@ -3,7 +3,7 @@ use serde::Deserialize;
 use super::{api_call, api_call_unit, delete, get, post, put, BASE_URL};
 use crate::models::{
     DefaultTierResponse, ModelContextResponse, ModelEntry, ModelsResponse, ReasoningEffortResponse,
-    TierModels, TierName, ToolApprovalDecision, ToolApprovalSettings,
+    TierModels, TierName, ToolApprovalDecision, ToolApprovalSettings, ToolApprovalUpdate,
 };
 
 #[derive(Debug, Deserialize)]
@@ -310,7 +310,7 @@ pub async fn fetch_tool_approval() -> Result<ToolApprovalSettings, String> {
 
 /// Errors carry the response body (e.g. an invalid deny regex message).
 pub async fn save_tool_approval(
-    settings: &ToolApprovalSettings,
+    settings: &ToolApprovalUpdate,
 ) -> Result<ToolApprovalSettings, String> {
     let body = serde_json::to_value(settings).map_err(|e| e.to_string())?;
     api_call(

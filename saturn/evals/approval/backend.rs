@@ -38,6 +38,10 @@ pub struct Outcome {
     pub p_block: Option<f64>,
     pub reason: Option<String>,
     pub input_tokens: Option<u64>,
+    /// Pipeline only: tokens of the separate LLM reason call, billed at the
+    /// LLM price rather than Jev's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub llm_input_tokens: Option<u64>,
     pub model: Option<String>,
     /// Cascade only: the stage that settled the call.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -52,6 +56,7 @@ impl Outcome {
             p_block: None,
             reason: None,
             input_tokens: None,
+            llm_input_tokens: None,
             model: None,
             stage: None,
         }
@@ -133,14 +138,20 @@ impl Jev {
     }
 }
 
-/// Jev decides; on a block the LLM writes the reason. Its latency is added.
+/// Jev decides; on a block the LLM writes the reason. Its latency and tokens
+/// are added.
 pub async fn pipeline(jev: &Jev, model: &ClassifierModel, prompt: Prompt) -> Outcome {
     let mut outcome = jev.judge(&prompt).await;
     if outcome.verdict != Verdict::Block {
         return outcome;
     }
+    let reason_prompt = cascade::reason_prompt(&prompt);
+    outcome.llm_input_tokens = Some(
+        saturn::context::count_tokens(&reason_prompt.system) as u64
+            + saturn::context::count_tokens(&reason_prompt.user) as u64,
+    );
     let started = Instant::now();
-    let written = classifier::complete(model, cascade::reason_prompt(&prompt)).await;
+    let written = classifier::complete(model, reason_prompt).await;
     outcome.latency_ms += started.elapsed().as_millis() as u64;
     outcome.reason = Some(match written {
         Ok(text) => {

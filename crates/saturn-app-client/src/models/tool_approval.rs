@@ -45,24 +45,62 @@ impl Default for SecondLayerSettings {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Stored settings as served; `rules`/`second_layer` are `None` when the
+/// server could not read them, with the reason in the matching `_error`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct ToolApprovalSettings {
     pub mode: String,
     #[serde(default)]
-    pub rules: ToolApprovalRules,
+    pub rules: Option<ToolApprovalRules>,
     #[serde(default)]
-    pub second_layer: SecondLayerSettings,
+    pub second_layer: Option<SecondLayerSettings>,
     #[serde(default = "default_jev_allow_below")]
     pub jev_allow_below: f64,
+    #[serde(default)]
+    pub rules_error: Option<String>,
+    #[serde(default)]
+    pub second_layer_error: Option<String>,
+    /// The pinned second-layer model is gone; its judgments are denied.
+    #[serde(default)]
+    pub second_layer_unroutable: Option<String>,
 }
 
-impl Default for ToolApprovalSettings {
-    fn default() -> Self {
+/// A save; each section is sent only when it loaded readable and was edited,
+/// so saving never writes UI defaults over a value nobody could see.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ToolApprovalUpdate {
+    pub mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rules: Option<ToolApprovalRules>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub second_layer: Option<SecondLayerSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jev_allow_below: Option<f64>,
+}
+
+impl ToolApprovalUpdate {
+    pub fn new(
+        loaded: &ToolApprovalSettings,
+        mode: String,
+        rules: ToolApprovalRules,
+        layer: SecondLayerSettings,
+        jev_allow_below: f64,
+    ) -> Self {
+        let layer_readable = loaded.second_layer.is_some();
         Self {
-            mode: "off".into(),
-            rules: ToolApprovalRules::default(),
-            second_layer: SecondLayerSettings::default(),
-            jev_allow_below: DEFAULT_JEV_ALLOW_BELOW,
+            mode,
+            rules: loaded
+                .rules
+                .as_ref()
+                .filter(|r| **r != rules)
+                .map(|_| rules),
+            second_layer: loaded
+                .second_layer
+                .as_ref()
+                .filter(|l| **l != layer)
+                .map(|_| layer),
+            jev_allow_below: (layer_readable && loaded.jev_allow_below != jev_allow_below)
+                .then_some(jev_allow_below),
         }
     }
 }
@@ -119,29 +157,108 @@ pub fn blocked_toast_text(title: &str, tool: &str, reason: &str) -> String {
 mod tests {
     use super::*;
 
+    fn loaded(json: &str) -> ToolApprovalSettings {
+        serde_json::from_str(json).unwrap()
+    }
+
+    fn rules(deny: &[&str]) -> ToolApprovalRules {
+        ToolApprovalRules {
+            deny: deny.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    const READABLE: &str = r#"{"mode":"auto","rules":{"allow":["git status"],"allow_tools":["mcp_x"],"deny":["rm -rf"]},"second_layer":{"enabled":false,"model":"gpt-4o"},"jev_allow_below":0.35}"#;
+
     #[test]
-    fn settings_parse_and_roundtrip() {
-        let json = r#"{"mode":"auto","rules":{"allow":["git status"],"deny":["rm -rf"]}}"#;
-        let s: ToolApprovalSettings = serde_json::from_str(json).unwrap();
+    fn settings_parse() {
+        let s = loaded(READABLE);
         assert_eq!(s.mode, "auto");
-        assert_eq!(s.rules.allow, vec!["git status"]);
-        assert_eq!(s.rules.deny, vec!["rm -rf"]);
-        let back = serde_json::to_value(&s).unwrap();
-        assert_eq!(back["rules"]["deny"][0], "rm -rf");
+        let r = s.rules.unwrap();
+        assert_eq!(
+            (r.allow, r.allow_tools, r.deny),
+            (
+                vec!["git status".to_string()],
+                vec!["mcp_x".to_string()],
+                vec!["rm -rf".to_string()]
+            )
+        );
+        assert_eq!(s.second_layer.unwrap().model, "gpt-4o");
+        assert_eq!(s.jev_allow_below, 0.35);
+        assert_eq!(
+            loaded(r#"{"mode":"auto"}"#).jev_allow_below,
+            DEFAULT_JEV_ALLOW_BELOW
+        );
     }
 
     #[test]
-    fn allow_tools_survive_a_get_put_round_trip() {
-        let json = r#"{"mode":"auto","rules":{"allow":[],"allow_tools":["mcp_x"],"deny":[]}}"#;
-        let s: ToolApprovalSettings = serde_json::from_str(json).unwrap();
-        let back = serde_json::to_value(&s).unwrap();
-        assert_eq!(back["rules"]["allow_tools"][0], "mcp_x");
+    fn an_unroutable_pin_parses_with_its_warning() {
+        let s = loaded(
+            r#"{"mode":"auto","second_layer":{"enabled":true,"model":"openai::gone"},"second_layer_unroutable":"gone"}"#,
+        );
+        assert_eq!(s.second_layer_unroutable.as_deref(), Some("gone"));
+        assert!(loaded(r#"{"mode":"auto"}"#)
+            .second_layer_unroutable
+            .is_none());
     }
 
     #[test]
-    fn settings_missing_rules_default_empty() {
-        let s: ToolApprovalSettings = serde_json::from_str(r#"{"mode":"off"}"#).unwrap();
-        assert!(s.rules.allow.is_empty() && s.rules.deny.is_empty());
+    fn unreadable_sections_parse_as_missing_with_their_errors() {
+        let s = loaded(
+            r#"{"mode":"auto","rules":null,"second_layer":null,"jev_allow_below":0,"rules_error":"bad rules","second_layer_error":"bad layer"}"#,
+        );
+        assert_eq!((s.rules, s.second_layer), (None, None));
+        assert_eq!(s.rules_error.as_deref(), Some("bad rules"));
+        assert_eq!(s.second_layer_error.as_deref(), Some("bad layer"));
+        assert_eq!(loaded(r#"{"mode":"off"}"#).rules, None);
+    }
+
+    #[test]
+    fn a_save_sends_only_edited_readable_sections() {
+        let s = loaded(READABLE);
+        let (r, l) = (s.rules.clone().unwrap(), s.second_layer.clone().unwrap());
+        let same = ToolApprovalUpdate::new(&s, "off".into(), r.clone(), l.clone(), 0.35);
+        assert_eq!(
+            serde_json::to_value(&same).unwrap(),
+            serde_json::json!({"mode":"off"})
+        );
+        let on = SecondLayerSettings::default();
+        let edited = ToolApprovalUpdate::new(&s, "auto".into(), rules(&["sudo"]), on.clone(), 0.3);
+        let body = serde_json::to_value(&edited).unwrap();
+        assert_eq!(body["rules"]["deny"][0], "sudo");
+        assert_eq!(body["rules"]["allow_tools"], serde_json::json!([]));
+        assert_eq!(
+            body["second_layer"],
+            serde_json::json!({"enabled":true,"model":"cheap"})
+        );
+        assert_eq!(body["jev_allow_below"], 0.3);
+    }
+
+    #[test]
+    fn a_save_never_sends_ui_defaults_over_unreadable_sections() {
+        let s = loaded(
+            r#"{"mode":"auto","rules":null,"second_layer":null,"jev_allow_below":0,"rules_error":"x","second_layer_error":"y"}"#,
+        );
+        let update = ToolApprovalUpdate::new(
+            &s,
+            "auto".into(),
+            rules(&["sudo"]),
+            SecondLayerSettings::default(),
+            0.3,
+        );
+        assert_eq!(
+            serde_json::to_value(&update).unwrap(),
+            serde_json::json!({"mode":"auto"})
+        );
+    }
+
+    #[test]
+    fn jev_cutoff_parses_in_range() {
+        assert_eq!(parse_jev_allow_below(" 0.3 "), Some(0.3));
+        assert_eq!(parse_jev_allow_below("0.5"), Some(0.5));
+        for bad in ["", "x", "-0.1", "0.51"] {
+            assert_eq!(parse_jev_allow_below(bad), None, "{bad}");
+        }
     }
 
     #[test]
@@ -152,33 +269,6 @@ mod tests {
         assert_eq!(v[0].decision, "block");
         assert_eq!(v[0].source, "rule");
         assert_eq!(v[0].created_at, 1_700_000_000);
-    }
-
-    #[test]
-    fn second_layer_defaults_and_round_trips() {
-        let s: ToolApprovalSettings = serde_json::from_str(r#"{"mode":"auto"}"#).unwrap();
-        assert_eq!(s.second_layer, SecondLayerSettings::default());
-        assert_eq!(s.second_layer.model, CHEAP_MODEL);
-        let json =
-            r#"{"mode":"auto","rules":{},"second_layer":{"enabled":false,"model":"gpt-4o"}}"#;
-        let s: ToolApprovalSettings = serde_json::from_str(json).unwrap();
-        let back = serde_json::to_value(&s).unwrap();
-        assert_eq!(back["second_layer"]["enabled"], false);
-        assert_eq!(back["second_layer"]["model"], "gpt-4o");
-    }
-
-    #[test]
-    fn jev_cutoff_defaults_parses_and_round_trips() {
-        let s: ToolApprovalSettings = serde_json::from_str(r#"{"mode":"auto"}"#).unwrap();
-        assert_eq!(s.jev_allow_below, DEFAULT_JEV_ALLOW_BELOW);
-        let s: ToolApprovalSettings =
-            serde_json::from_str(r#"{"mode":"auto","jev_allow_below":0.35}"#).unwrap();
-        assert_eq!(serde_json::to_value(&s).unwrap()["jev_allow_below"], 0.35);
-        assert_eq!(parse_jev_allow_below(" 0.3 "), Some(0.3));
-        assert_eq!(parse_jev_allow_below("0.5"), Some(0.5));
-        for bad in ["", "x", "-0.1", "0.51"] {
-            assert_eq!(parse_jev_allow_below(bad), None, "{bad}");
-        }
     }
 
     #[test]

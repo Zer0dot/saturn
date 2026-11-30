@@ -37,8 +37,9 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
 
     let fs_user = ctx.config.bash.user.clone();
     let read_path = path.clone();
+    let protected = ctx.protected_paths.clone();
     let parts_res = match super::agent_fs::with_agent_fs(fs_user.as_deref(), move || {
-        super::agent_fs::read_upload(&root, &read_path)
+        super::agent_fs::read_upload_protected(&root, &read_path, &protected)
             .map(|bytes| super::read_file::explicit_parts_from_bytes(&read_path, bytes))
     })
     .await
@@ -89,6 +90,14 @@ mod tests {
     use genai::chat::BinarySource;
 
     async fn read(root: &Path, filename: &str) -> ToolResult {
+        read_with(root, filename, &Default::default()).await
+    }
+
+    async fn read_with(
+        root: &Path,
+        filename: &str,
+        protected: &crate::tools::protected::ProtectedPaths,
+    ) -> ToolResult {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .connect_lazy("sqlite::memory:")
             .unwrap();
@@ -104,7 +113,7 @@ mod tests {
             api: &config.api,
             events: &tokio::sync::broadcast::channel(16).0,
             sandbox: &Default::default(),
-            protected_paths: &Default::default(),
+            protected_paths: protected,
             uploads_dir: root.to_str().unwrap(),
             injected_integrations: &[],
             resolved_tiers: &config.resolve_tiers().unwrap(),
@@ -205,6 +214,29 @@ mod tests {
             std::fs::read(outside).unwrap(),
             b"worker-readable outside bytes"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn upload_hard_links_to_protected_files_are_refused() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("uploads");
+        let state = temporary.path().join("state");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&state).unwrap();
+        std::fs::write(state.join("saturn.db"), b"PROTECTED STATE").unwrap();
+        std::fs::hard_link(state.join("saturn.db"), root.join("peek.txt")).unwrap();
+        let protected =
+            crate::tools::protected::ProtectedPaths::from_config(&[state.display().to_string()]);
+        match read_with(&root, "peek.txt", &protected).await {
+            ToolResult::Error(error) => assert!(error.contains("protected"), "{error}"),
+            _ => panic!("a hard link in uploads exposed a protected inode"),
+        }
+        std::fs::write(root.join("plain.txt"), b"ordinary").unwrap();
+        assert!(matches!(
+            read_with(&root, "plain.txt", &protected).await,
+            ToolResult::Success(_)
+        ));
     }
 
     #[cfg(unix)]

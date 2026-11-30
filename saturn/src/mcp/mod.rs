@@ -159,6 +159,7 @@ impl McpSupervisor {
             base: None,
             launcher: Some(&spec.command),
             judges: self.inner.judges.get().map(|make| make()),
+            protected: None,
         };
         let reason = match crate::approval::launch_drift(&launch).await {
             Ok(exec) => return Ok(exec),

@@ -2,7 +2,7 @@
 
 use super::file_lock;
 use super::protected::validate_agent_tool_path;
-use super::read_file::{read_verified, resolve_path, write_and_track};
+use super::read_file::{read_verified, resolve_path, write_and_track, WriteMode};
 use super::{ToolContext, ToolResult};
 use genai::chat::Tool;
 use serde_json::{json, Value};
@@ -74,7 +74,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             Err(e) => return ToolResult::Error(e),
         };
 
-    if file_exists {
+    let mode = if file_exists {
         let Some(expected) = expected_hash else {
             return ToolResult::Error(
                 "File already exists. Provide expected_hash from a read_file call, \
@@ -83,27 +83,19 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             );
         };
 
-        if let Err(e) =
-            read_verified(ctx, &path, path_str, &abs_path, expected, "overwriting").await
-        {
-            return e;
+        match read_verified(ctx, &path, path_str, &abs_path, expected, "overwriting").await {
+            Ok(verified) => WriteMode::Replace(verified),
+            Err(e) => return e,
         }
-    }
-
-    let new_hash = match write_and_track(
-        ctx,
-        &path,
-        path_str,
-        &abs_path,
-        content,
-        !file_exists,
-        path_guard,
-    )
-    .await
-    {
-        Ok(h) => h,
-        Err(e) => return e,
+    } else {
+        WriteMode::Create
     };
+
+    let new_hash =
+        match write_and_track(ctx, &path, path_str, &abs_path, content, mode, path_guard).await {
+            Ok(h) => h,
+            Err(e) => return e,
+        };
 
     debug!(
         agent_id = %ctx.agent_id,

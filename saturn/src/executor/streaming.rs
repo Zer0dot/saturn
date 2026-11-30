@@ -928,19 +928,29 @@ impl ExecutorContext {
                 } else {
                     let transcript: &[ChatMessage] = messages;
                     let verdict = async {
-                        self.approval_block(agent, &call.fn_name, &dispatch_args, transcript)
-                            .await
-                            .map(ToolResult::Error)
+                        Box::pin(self.approval_block(
+                            agent,
+                            &call.fn_name,
+                            &dispatch_args,
+                            transcript,
+                        ))
+                        .await
+                        .map_err(ToolResult::Error)
                     };
                     let latch = interrupt_rx.clone();
-                    let dispatch = || async {
-                        let run = tools::execute_tool(&tool_ctx, &call.fn_name, &dispatch_args);
-                        if call.fn_name == "use_tool" {
-                            let mut gate = self.approval_broker(agent, transcript);
-                            gate.interrupt = Some(latch.clone());
-                            crate::approval::with_broker(gate, run).await
-                        } else {
-                            run.await
+                    let dispatch = |approved| {
+                        let run = Box::pin(tools::agent_fs::with_approved_target(
+                            approved,
+                            tools::execute_tool(&tool_ctx, &call.fn_name, &dispatch_args),
+                        ));
+                        async {
+                            if call.fn_name == "use_tool" {
+                                let mut gate = self.approval_broker(agent, transcript);
+                                gate.interrupt = Some(latch.clone());
+                                crate::approval::with_broker(gate, run).await
+                            } else {
+                                run.await
+                            }
                         }
                     };
                     // Dropping the tool future on interrupt cancels it. Caveat:

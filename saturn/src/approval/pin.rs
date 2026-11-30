@@ -4,8 +4,10 @@
 //! read, or is over a bound, is refused.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+
+use crate::tools::protected::ProtectedPaths;
 
 /// Bounds on one walk; a tree past any of them cannot be pinned. Bytes and
 /// time count only content hashed anew, not digests reused by stat identity.
@@ -15,6 +17,9 @@ struct Limits {
     hash_bytes: u64,
     hash_time: std::time::Duration,
 }
+
+static NO_PROTECTED: std::sync::LazyLock<ProtectedPaths> =
+    std::sync::LazyLock::new(ProtectedPaths::default);
 
 const LIMITS: Limits = Limits {
     entries: 500_000,
@@ -98,6 +103,16 @@ pub struct Manifest {
     error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launcher: Option<Launcher>,
+    /// The roots and base the scope was resolved against at approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<ScopeRoots>,
+}
+
+/// Where a launcher's scope is resolved: its allowed roots and base dir.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopeRoots {
+    pub roots: Vec<String>,
+    pub base: Option<String>,
 }
 
 fn ctime_ns(meta: &std::fs::Metadata) -> i64 {
@@ -111,11 +126,110 @@ fn fingerprint(meta: &std::fs::Metadata) -> Fingerprint {
     (meta.dev(), meta.ino(), meta.size(), mtime, ctime_ns(meta))
 }
 
+/// Protected roots plus the inodes beneath them, scanned once per walk, so a
+/// symlink or hard link into them is refused before any byte is read.
+pub struct Guard<'p> {
+    protected: &'p ProtectedPaths,
+    /// `None` when a root is unreadable or too large to scan: every hard
+    /// link then counts as protected.
+    inodes: Option<HashSet<(u64, u64)>>,
+}
+
+impl<'p> Guard<'p> {
+    pub fn new(protected: &'p ProtectedPaths) -> Self {
+        Self {
+            protected,
+            inodes: protected_inodes(protected),
+        }
+    }
+
+    /// `Err` when `path` (resolved as `canonical`, or freshly) or the inode
+    /// `followed` describes lies under a protected root.
+    fn check(
+        &self,
+        path: &Path,
+        canonical: Option<PathBuf>,
+        followed: &std::fs::Metadata,
+    ) -> Result<(), String> {
+        use std::os::unix::fs::MetadataExt as _;
+        let canonical = match canonical {
+            Some(canonical) => canonical,
+            None => std::fs::canonicalize(path).map_err(|e| unreadable(path, &e))?,
+        };
+        let linked = followed.nlink() > 1
+            && self
+                .inodes
+                .as_ref()
+                .is_none_or(|set| set.contains(&(followed.dev(), followed.ino())));
+        if self.protected.is_protected_canonical(&canonical) || linked {
+            return Err(format!("{} reaches a protected path", path.display()));
+        }
+        Ok(())
+    }
+
+    /// Reads at most `limit` bytes of `path` only once the opened file is
+    /// known to be the unprotected file the path names right now.
+    pub fn read(&self, path: &Path, limit: u64) -> Result<Vec<u8>, GuardedRead> {
+        use std::io::Read as _;
+        use std::os::unix::fs::MetadataExt as _;
+        let file = std::fs::File::open(path).map_err(|_| GuardedRead::Moved)?;
+        let opened = file.metadata().map_err(|_| GuardedRead::Moved)?;
+        let canonical = std::fs::canonicalize(path).map_err(|_| GuardedRead::Moved)?;
+        let named = std::fs::metadata(&canonical).map_err(|_| GuardedRead::Moved)?;
+        if !opened.is_file() || (named.dev(), named.ino()) != (opened.dev(), opened.ino()) {
+            return Err(GuardedRead::Moved);
+        }
+        self.check(path, Some(canonical), &opened)
+            .map_err(GuardedRead::Protected)?;
+        if opened.len() > limit {
+            return Err(GuardedRead::TooLarge);
+        }
+        let mut bytes = Vec::new();
+        file.take(limit + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| GuardedRead::Moved)?;
+        if bytes.len() as u64 > limit {
+            return Err(GuardedRead::TooLarge);
+        }
+        Ok(bytes)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum GuardedRead {
+    Moved,
+    TooLarge,
+    Protected(String),
+}
+
+fn protected_inodes(protected: &ProtectedPaths) -> Option<HashSet<(u64, u64)>> {
+    use std::os::unix::fs::MetadataExt as _;
+    const SCAN_ENTRIES: usize = 20_000;
+    let mut set = HashSet::new();
+    let mut stack: Vec<PathBuf> = protected.paths().to_vec();
+    stack.extend(crate::tools::shell_sessions::private_artifact_roots());
+    while let Some(path) = stack.pop() {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        set.insert((meta.dev(), meta.ino()));
+        if !meta.is_dir() {
+            continue;
+        }
+        for entry in std::fs::read_dir(&path).ok()? {
+            stack.push(entry.ok()?.path());
+            if set.len() + stack.len() > SCAN_ENTRIES {
+                return None;
+            }
+        }
+    }
+    Some(set)
+}
+
 struct Walk<'p> {
     limits: Limits,
+    guard: &'p Guard<'p>,
     previous: Option<&'p Manifest>,
-    /// Path to digest of files Saturn wrote itself; left out while unchanged.
-    saturn: &'p HashMap<String, String>,
     stamp_ns: i64,
     seen: usize,
     hashed: u64,
@@ -145,10 +259,12 @@ impl Walk<'_> {
     fn record(
         &mut self,
         path: &Path,
+        canonical: Option<PathBuf>,
         followed: &std::fs::Metadata,
         link: Option<String>,
     ) -> Result<(), String> {
         use sha2::{Digest, Sha256};
+        self.guard.check(path, canonical, followed)?;
         let key = path.display().to_string();
         let fp = fingerprint(followed);
         let prefix = link.map(|l| format!("link:{l}\0")).unwrap_or_default();
@@ -164,15 +280,16 @@ impl Walk<'_> {
                     return Ok(());
                 }
                 let started = std::time::Instant::now();
-                let bytes = std::fs::read(path).map_err(|e| unreadable(path, &e))?;
+                let bytes = match self.guard.read(path, u64::MAX / 2) {
+                    Ok(bytes) => bytes,
+                    Err(GuardedRead::Protected(why)) => return Err(why),
+                    Err(_) => return Err(format!("{} changed while hashed", path.display())),
+                };
                 let digest = format!("{prefix}{}", hex::encode(Sha256::digest(bytes)));
                 self.hashing += started.elapsed();
                 digest
             }
         };
-        if prefix.is_empty() && self.saturn.get(&key) == Some(&digest) {
-            return Ok(());
-        }
         // A change later in the stamp's tick could keep this ctime.
         let fp = (fp.4 < self.stamp_ns).then_some(fp);
         self.files.insert(key, Entry { digest, fp });
@@ -215,32 +332,34 @@ pub fn build(
     previous: Option<&Manifest>,
     stamp_ns: i64,
 ) -> Manifest {
-    build_within(LIMITS, dirs, files, previous, stamp_ns, &HashMap::new())
+    let guard = Guard::new(&NO_PROTECTED);
+    build_within(LIMITS, &guard, dirs, files, previous, stamp_ns)
 }
 
-/// [`build`], leaving out files whose content is what Saturn last wrote there.
-pub fn build_attributed(
+/// [`build`], refusing any entry that reaches `protected`.
+pub fn build_guarded(
+    protected: &ProtectedPaths,
     dirs: &[PathBuf],
     files: &[PathBuf],
     previous: Option<&Manifest>,
     stamp_ns: i64,
-    saturn: &HashMap<String, String>,
 ) -> Manifest {
-    build_within(LIMITS, dirs, files, previous, stamp_ns, saturn)
+    let guard = Guard::new(protected);
+    build_within(LIMITS, &guard, dirs, files, previous, stamp_ns)
 }
 
 fn build_within(
     limits: Limits,
+    guard: &Guard<'_>,
     dirs: &[PathBuf],
     files: &[PathBuf],
     previous: Option<&Manifest>,
     stamp_ns: i64,
-    saturn: &HashMap<String, String>,
 ) -> Manifest {
     let mut walk = Walk {
         limits,
+        guard,
         previous,
-        saturn,
         stamp_ns,
         seen: 0,
         hashed: 0,
@@ -256,13 +375,35 @@ fn build_within(
         },
         error,
         launcher: None,
+        scope: None,
     }
+}
+
+/// `path`'s symlink text and followed metadata; `None` once it is gone.
+type Inspected = Option<(Option<String>, Option<std::fs::Metadata>)>;
+
+fn inspect(path: &Path) -> Result<Inspected, String> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if absent(&e) => return Ok(None),
+        Err(e) => return Err(unreadable(path, &e)),
+    };
+    if !meta.file_type().is_symlink() {
+        return Ok(Some((None, Some(meta))));
+    }
+    let target = std::fs::read_link(path).map_err(|e| unreadable(path, &e))?;
+    let followed = match std::fs::metadata(path) {
+        Ok(meta) => Some(meta),
+        Err(e) if absent(&e) => None,
+        Err(e) => return Err(unreadable(path, &e)),
+    };
+    Ok(Some((Some(target.display().to_string()), followed)))
 }
 
 fn walk_dirs(walk: &mut Walk<'_>, dirs: &[PathBuf], files: &[PathBuf]) -> Result<(), String> {
     for file in files {
         match std::fs::metadata(file) {
-            Ok(meta) => walk.record(file, &meta, None)?,
+            Ok(meta) => walk.record(file, None, &meta, None)?,
             Err(e) if absent(&e) => {}
             Err(e) => return Err(unreadable(file, &e)),
         }
@@ -278,7 +419,10 @@ fn walk_dirs(walk: &mut Walk<'_>, dirs: &[PathBuf], files: &[PathBuf]) -> Result
             Err(e) if absent(&e) => continue,
             Err(e) => return Err(unreadable(&dir, &e)),
         };
-        if !visited.insert(canonical) {
+        if walk.guard.protected.is_protected_canonical(&canonical) {
+            return Err(format!("{} reaches a protected path", dir.display()));
+        }
+        if !visited.insert(canonical.clone()) {
             continue;
         }
         let entries = std::fs::read_dir(&dir).map_err(|e| unreadable(&dir, &e))?;
@@ -294,24 +438,8 @@ fn walk_dirs(walk: &mut Walk<'_>, dirs: &[PathBuf], files: &[PathBuf]) -> Result
             if in_git && is_git_state(&name) {
                 continue;
             }
-            let meta = match std::fs::symlink_metadata(&path) {
-                Ok(meta) => meta,
-                Err(e) if absent(&e) => continue,
-                Err(e) => return Err(unreadable(&path, &e)),
-            };
-            let link = if meta.file_type().is_symlink() {
-                let target = std::fs::read_link(&path).map_err(|e| unreadable(&path, &e))?;
-                Some(target.display().to_string())
-            } else {
-                None
-            };
-            let followed = match &link {
-                Some(_) => match std::fs::metadata(&path) {
-                    Ok(meta) => Some(meta),
-                    Err(e) if absent(&e) => None,
-                    Err(e) => return Err(unreadable(&path, &e)),
-                },
-                None => Some(meta),
+            let Some((link, followed)) = inspect(&path)? else {
+                continue;
             };
             match followed {
                 Some(target) if target.is_dir() => {
@@ -321,7 +449,8 @@ fn walk_dirs(walk: &mut Walk<'_>, dirs: &[PathBuf], files: &[PathBuf]) -> Result
                     stack.push(path);
                 }
                 Some(target) if target.is_file() => {
-                    walk.record(&path, &target, link)?;
+                    let canonical = link.is_none().then(|| canonical.join(entry.file_name()));
+                    walk.record(&path, canonical, &target, link)?;
                 }
                 _ => {
                     if let Some(link) = link {
@@ -374,6 +503,27 @@ impl Manifest {
             .cloned()
             .collect();
         Ok(changes)
+    }
+
+    /// Records Saturn's own write of `digest` to `path`, under the key form the
+    /// walk of its grandparent dir produces; `false` when no walk reaches it.
+    pub fn note_write(&mut self, path: &Path, digest: String) -> bool {
+        let canonical = path.parent().and_then(|p| std::fs::canonicalize(p).ok());
+        let forms = [
+            Some(path.to_path_buf()),
+            canonical.zip(path.file_name()).map(|(p, n)| p.join(n)),
+        ];
+        let walked = |form: &PathBuf| {
+            let root = form.parent().and_then(Path::parent);
+            self.files.contains_key(&form.display().to_string())
+                || root.is_some_and(|r| self.files.keys().any(|k| Path::new(k).starts_with(r)))
+        };
+        let Some(form) = forms.into_iter().flatten().find(walked) else {
+            return false;
+        };
+        let entry = Entry { digest, fp: None };
+        self.files.insert(form.display().to_string(), entry);
+        true
     }
 
     /// The SHA-256 recorded for `path`'s content, symlink text aside.
@@ -523,27 +673,6 @@ mod tests {
     }
 
     #[test]
-    fn files_saturn_wrote_are_left_out_only_while_unchanged() {
-        let dir = tempfile::tempdir().unwrap();
-        let ws = dir.path();
-        let output = ws.join(".watcher/w.last_output");
-        std::fs::create_dir_all(output.parent().unwrap()).unwrap();
-        let build_now = |previous| {
-            let saturn = HashMap::from([(
-                output.display().to_string(),
-                hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"fired")),
-            )]);
-            build_attributed(&[ws.to_path_buf()], &[], previous, i64::MAX, &saturn)
-        };
-        let approved = build_now(None);
-        std::fs::write(&output, "fired").unwrap();
-        assert_eq!(approved.drift(&build_now(Some(&approved))), None);
-        std::fs::write(&output, "require('child_process')").unwrap();
-        let drift = approved.drift(&build_now(Some(&approved))).unwrap();
-        assert!(drift.contains("w.last_output appeared"), "{drift}");
-    }
-
-    #[test]
     fn an_unreadable_directory_fails_the_manifest() {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
@@ -588,14 +717,27 @@ mod tests {
             hash_bytes: 150,
             ..LIMITS
         };
-        let none = HashMap::new();
-        let rebuilt = build_within(tight, &dirs, &[], Some(&approved), i64::MAX, &none);
+        let rebuilt = build_within(
+            tight,
+            &Guard::new(&NO_PROTECTED),
+            &dirs,
+            &[],
+            Some(&approved),
+            i64::MAX,
+        );
         assert_eq!(rebuilt.error, None);
         assert_eq!(approved.drift(&rebuilt), None);
         for i in 0..2 {
             std::fs::write(dir.path().join(format!("{i}.js")), "y".repeat(100)).unwrap();
         }
-        let rebuilt = build_within(tight, &dirs, &[], Some(&approved), i64::MAX, &none);
+        let rebuilt = build_within(
+            tight,
+            &Guard::new(&NO_PROTECTED),
+            &dirs,
+            &[],
+            Some(&approved),
+            i64::MAX,
+        );
         assert!(rebuilt.error.unwrap().contains("changed content to hash"));
     }
 
@@ -606,8 +748,16 @@ mod tests {
             std::fs::write(dir.path().join(format!("{i}.js")), "x").unwrap();
         }
         let dirs = [dir.path().to_path_buf()];
-        let none = HashMap::new();
-        let small = |limits| build_within(limits, &dirs, &[], None, i64::MAX, &none);
+        let small = |limits| {
+            build_within(
+                limits,
+                &Guard::new(&NO_PROTECTED),
+                &dirs,
+                &[],
+                None,
+                i64::MAX,
+            )
+        };
         for limits in [
             Limits {
                 entries: 3,
@@ -624,6 +774,39 @@ mod tests {
             assert!(capped.drift(&fine).unwrap().contains("could not be pinned"));
             assert!(fine.drift(&capped).unwrap().contains("cannot be verified"));
         }
+    }
+
+    #[test]
+    fn links_into_protected_paths_fail_the_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(secret.path().join("db"), "creds").unwrap();
+        let protected = ProtectedPaths::from_config(&[secret.path().display().to_string()]);
+        let built = |dirs: &[PathBuf], files: &[PathBuf]| {
+            build_guarded(&protected, dirs, files, None, i64::MAX)
+        };
+        let dirs = [ws.clone()];
+        assert_eq!(built(&dirs, &[]).error, None);
+        let link = ws.join("db.link");
+        std::os::unix::fs::symlink(secret.path().join("db"), &link).unwrap();
+        let symlinked = built(&dirs, &[]);
+        assert!(symlinked
+            .error
+            .unwrap()
+            .contains("reaches a protected path"));
+        assert!(built(&[], std::slice::from_ref(&link)).error.is_some());
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(secret.path(), &link).unwrap();
+        assert!(built(&dirs, &[]).error.is_some());
+        std::fs::remove_file(&link).unwrap();
+        std::fs::hard_link(secret.path().join("db"), ws.join("db.hard")).unwrap();
+        let hard = built(&dirs, &[]);
+        assert!(hard
+            .error
+            .unwrap()
+            .contains("db.hard reaches a protected path"));
     }
 
     #[cfg(unix)]
