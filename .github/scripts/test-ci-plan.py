@@ -141,6 +141,64 @@ class Selection(unittest.TestCase):
             self.assertEqual(checks.selection('missing'), checks.affected([]))
 
 
+class MacosSelection(unittest.TestCase):
+    def test_unrelated_runtime_path_skips_macos_on_pull_requests(self):
+        for path in ('saturn/src/scheduler.rs', 'saturn/migrations/001_initial.sql',
+                     'saturn/tests/schedules/main.rs'):
+            with self.subTest(path=path):
+                plan = checks.affected([path])
+                self.assertTrue(plan['runtime'] and plan['isolation'])
+                self.assertFalse(plan['macos'])
+
+    def test_paths_the_macos_tests_exercise_select_macos(self):
+        for path in ('saturn/src/workspace.rs', 'saturn/src/lifecycle.rs', 'saturn/src/tools/read_file.rs',
+                     'saturn/src/tools/agent_fs.rs', 'saturn/tests/agents/lifecycle.rs', 'saturn/tests/common/mod.rs',
+                     'saturn/Cargo.toml', 'saturn/Cargo.lock', 'rust-toolchain.toml', '.github/workflows/ci.yml',
+                     'scripts/check.py'):
+            with self.subTest(path=path):
+                self.assertTrue(checks.affected([path])['macos'])
+
+    def test_platform_cfg_or_deleted_runtime_sources_select_macos(self):
+        self.assertTrue(checks.affected(['saturn/src/tools/bash.rs'])['macos'])
+        self.assertTrue(checks.affected(['saturn/src/removed_since_base.rs'])['macos'])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'saturn/src/new.rs'
+            source.parent.mkdir(parents=True)
+            source.write_text('#[cfg(target_os = "macos")]\nfn only_on_mac() {}\n')
+            self.assertTrue(checks.macos_input('saturn/src/new.rs', root))
+            source.write_text('fn everywhere() {}\n')
+            self.assertFalse(checks.macos_input('saturn/src/new.rs', root))
+
+    def test_main_push_always_selects_macos(self):
+        for paths in (['saturn/src/scheduler.rs'], ['README.md'], ['crates/saturn-app-client/src/lib.rs']):
+            with self.subTest(paths=paths):
+                self.assertFalse(checks.affected(paths)['macos'])
+                self.assertTrue(checks.affected(paths, push=True)['macos'])
+        with patch.object(checks, 'changed_paths', return_value=['saturn/src/scheduler.rs']):
+            self.assertTrue(checks.selection('base', 'head', 'push')['macos'])
+            self.assertFalse(checks.selection('base', 'head', 'pull_request')['macos'])
+
+    def test_ci_passes_the_event_to_the_plan(self):
+        workflow = (ROOT / '.github/workflows/ci.yml').read_text()
+        self.assertIn('          EVENT: ${{ github.event_name }}\n', workflow)
+        self.assertIn('python3 scripts/check.py plan --base "$BASE" --head "$HEAD" --event "$EVENT"\n', workflow)
+
+    def test_every_macos_job_test_lives_in_a_macos_input(self):
+        workflow = (ROOT / '.github/workflows/ci.yml').read_text()
+        job = workflow.split('  runtime-macos-workspace:\n', 1)[1].split('\n  # ', 1)[0]
+        filters = re.findall(r'- run: cargo test (--lib|--test agents) (\S+)', job)
+        self.assertEqual(len(filters), 5)
+        for kind, name in filters:
+            with self.subTest(name=name):
+                module = [part for part in name.split('::')[:-1] if part != 'tests']
+                base = 'saturn/src' if kind == '--lib' else 'saturn/tests/agents'
+                candidates = [f'{base}/{"/".join(module)}.rs', f'{base}/{"/".join(module)}/mod.rs']
+                source = next(path for path in candidates if (ROOT / path).is_file())
+                self.assertIn(f'fn {name.split("::")[-1]}(', (ROOT / source).read_text())
+                self.assertTrue(any(checks.fnmatchcase(source, pattern) for pattern in checks.MACOS_INPUTS))
+
+
 ALL = ['saturn-app-auth', 'saturn-app-client', 'saturn-app-edge', 'saturn-app-server',
        'saturn-selfhost', 'saturn-supervisor']
 EVERY = (ALL, True, True, True, True)
@@ -339,7 +397,7 @@ class NativeBuilds(unittest.TestCase):
         saturn = (ROOT / 'saturn/Cargo.toml').read_text().replace(
             '[dependencies]\n', '[dependencies]\nsaturn-app-edge = { path = "../crates/saturn-app-edge" }\n', 1)
         check = ('scripts/check.py', (ROOT / 'scripts/check.py').read_text())
-        job = "    steps:\n      - run: python3 scripts/check.py runtime unit hosted\n"
+        job = "    steps:\n      - run: python3 scripts/check.py runtime lint-unit hosted\n"
         root, builds, roots, unrecognized = self.scan(job, [check, ('saturn/Cargo.toml', saturn)])
         self.assertEqual(unrecognized, [])
         self.assertEqual(roots['isolation'], {'saturn'})
@@ -554,7 +612,7 @@ class NativeBuilds(unittest.TestCase):
                  [('docker/tests/threading/__init__.py', '')]),
                 ("2: top-level statement that may run code", "import subprocess\nsubprocess.run(['docker', 'build'])\n", [])]],
             ('scripts/check.py:1: selectors.py beside the script shadows a standard-library module',
-             steps.format('python3 scripts/check.py runtime unit hosted'),
+             steps.format('python3 scripts/check.py runtime lint-unit hosted'),
              [('scripts/check.py', (ROOT / 'scripts/check.py').read_text()), ('scripts/selectors.py', '')]),
             # Round 4, gap 1: a `:-` default sets a new value; only CARGO_HOME/RUSTUP_HOME under $HOME may.
             ('export other than allowed assignments',
@@ -789,7 +847,7 @@ class NativeBuilds(unittest.TestCase):
                 patch.object(checks.os, 'system', side_effect=refuse), \
                 patch.object(checks, 'platform_shard', side_effect=lambda found, index: ['case'] if index == 0 else []), \
                 patch('sys.stdout', new_callable=io.StringIO):
-            for mode in ('lint', 'unit', 'tests', 'platform-0', 'platform-1', 'cap'):
+            for mode in ('lint-unit', 'tests', 'platform-0', 'platform-1', 'cap'):
                 for auth in ('hosted', 'open'):
                     checks.runtime(mode, auth)
         self.assertTrue(any(args[0] == 'cargo' for args, _ in calls))
@@ -812,7 +870,7 @@ class CacheKeys(unittest.TestCase):
         blocks = re.findall(r'- uses: Swatinem/rust-cache@v2\n        with:\n((?:          .*\n)+)', workflow)
         partitions = [block for block in blocks if 'shared-key: runtime-${{' in block]
         self.assertEqual(len(partitions), 2)  # PR consumer and main producer.
-        consumer = "runtime-${{ matrix.auth }}-${{ matrix.mode == 'lint' && 'lint' || 'tests' }}"
+        consumer = "runtime-${{ matrix.auth }}-${{ matrix.mode == 'lint-unit' && 'lint' || 'tests' }}"
         producer = 'runtime-${{ matrix.auth }}-${{ matrix.kind }}'
         self.assertTrue(any('shared-key: ' + consumer in block for block in partitions))
         self.assertTrue(any('shared-key: ' + producer in block for block in partitions))
@@ -832,29 +890,26 @@ class Commands(unittest.TestCase):
             '--test', 'api_rest', '--test', 'new_security'])
         self.assertEqual(run.call_count, 1)
 
-    def test_each_auth_keeps_unit_binary_and_documentation_tests(self):
+    def test_each_auth_lint_unit_lane_keeps_strict_lint_then_unit_and_documentation_tests(self):
         for auth in ('hosted', 'open'):
             with self.subTest(auth=auth), patch.object(checks, 'run') as run:
-                checks.runtime('unit', auth)
+                checks.runtime('lint-unit', auth)
                 flags = [] if auth == 'hosted' else ['--no-default-features']
                 self.assertEqual([call.args[0] for call in run.call_args_list], [
+                    ['cargo', 'fmt', '--check'],
+                    ['cargo', 'clippy', '--all-targets', *flags, '--', '-D', 'warnings'],
                     ['cargo', 'test', '--lib', '--bins', *flags],
                     ['cargo', 'test', '--doc', *flags]])
 
-    def test_each_auth_lint_lane_retains_strict_all_target_checks(self):
-        for auth in ('hosted', 'open'):
-            with self.subTest(auth=auth), patch.object(checks, 'run') as run:
-                checks.runtime('lint', auth)
-                self.assertEqual(run.call_args_list[0].args[0], ['cargo', 'fmt', '--check'])
-                expected = ['cargo', 'clippy', '--all-targets']
-                if auth == 'open':
-                    expected.append('--no-default-features')
-                self.assertEqual(run.call_args_list[1].args[0], expected + ['--', '-D', 'warnings'])
+    def test_runtime_matrix_runs_every_mode_for_both_auths(self):
+        workflow = (ROOT / '.github/workflows/ci.yml').read_text()
+        self.assertIn('        auth: [hosted, open]\n', workflow)
+        self.assertIn('        mode: [lint-unit, tests, platform-0, platform-1, cap, boundary]\n', workflow)
 
     def test_native_command_failure_propagates_instead_of_becoming_success(self):
         with patch.object(checks.subprocess, 'run', side_effect=subprocess.CalledProcessError(7, 'cargo')) as run, patch('sys.stdout', new_callable=io.StringIO):
             with self.assertRaises(subprocess.CalledProcessError):
-                checks.runtime('lint', 'open')
+                checks.runtime('lint-unit', 'open')
             self.assertTrue(run.call_args.kwargs['check'])
 
     def test_captured_test_failure_keeps_diagnostics_and_propagates(self):

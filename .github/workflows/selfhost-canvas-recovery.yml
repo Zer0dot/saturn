@@ -76,13 +76,24 @@ jobs:
             --expected-sha "$CANDIDATE_SHA" --workflow-sha "$WORKFLOW_SHA"
       - uses: docker/setup-buildx-action@v3
       - name: Build the exact-head tenant image without publishing
-        run: |
-          docker buildx build --platform linux/amd64 --target tenant --provenance=false \
-            --build-arg SATURN_CARGO_FLAGS=--no-default-features \
-            --build-arg 'DX_FLAGS=--no-default-features --features web,ui-production' \
-            --label "org.opencontainers.image.revision=$CANDIDATE_SHA" \
-            --label "org.opencontainers.image.version=candidate-$CANDIDATE_SHA" \
-            --output "type=oci,dest=$RUNNER_TEMP/recovery-image.tar,compression=gzip,force-compression=true" .
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: tenant
+          platforms: linux/amd64
+          provenance: false
+          build-args: |
+            SATURN_CARGO_FLAGS=--no-default-features
+            DX_FLAGS=--no-default-features --features web,ui-production
+          labels: |
+            org.opencontainers.image.revision=${{ env.CANDIDATE_SHA }}
+            org.opencontainers.image.version=candidate-${{ env.CANDIDATE_SHA }}
+          outputs: type=oci,dest=${{ runner.temp }}/recovery-image.tar,compression=gzip,force-compression=true
+          # Same target and build args as tenant-image.yml, so its layers apply.
+          cache-from: |
+            type=gha,scope=selfhost-canvas-recovery
+            type=gha,scope=tenant-amd64
+          cache-to: type=gha,mode=max,scope=selfhost-canvas-recovery
       - uses: actions/upload-artifact@v4
         with:
           name: recovery-image-${{ env.CANDIDATE_SHA }}

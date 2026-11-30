@@ -40,12 +40,13 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          EVENT: ${{ github.event_name }}
           GH_TOKEN: ${{ github.token }}
         run: |
           if ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
             git -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch --no-tags --depth=1 origin "$BASE" || true
           fi
-          python3 scripts/check.py plan --base "$BASE" --head "$HEAD"
+          python3 scripts/check.py plan --base "$BASE" --head "$HEAD" --event "$EVENT"
       - name: Test CI selection and image contracts
         run: |
           python3 .github/scripts/test-ci-plan.py
@@ -153,7 +154,7 @@ jobs:
       fail-fast: false
       matrix:
         auth: [hosted, open]
-        mode: [lint, unit, tests, platform-0, platform-1, cap, boundary]
+        mode: [lint-unit, tests, platform-0, platform-1, cap, boundary]
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
@@ -181,8 +182,8 @@ jobs:
         with:
           workspaces: saturn
           # shared-key replaces (rather than extends) rust-cache's key input.
-          shared-key: runtime-${{ matrix.auth }}-${{ matrix.mode == 'lint' && 'lint' || 'tests' }}
-          save-if: ${{ matrix.mode == 'tests' || matrix.mode == 'lint' }}
+          shared-key: runtime-${{ matrix.auth }}-${{ matrix.mode == 'lint-unit' && 'lint' || 'tests' }}
+          save-if: ${{ matrix.mode == 'tests' || matrix.mode == 'lint-unit' }}
       - name: Check native runtime configuration
         if: matrix.mode != 'boundary'
         run: python3 scripts/check.py runtime '${{ matrix.mode }}' '${{ matrix.auth }}'
@@ -231,6 +232,7 @@ jobs:
           if [ '${{ matrix.auth }}' = open ]; then flags+=(--no-default-features); fi
           if [ '${{ matrix.kind }}' = lint ]; then
             cargo clippy --all-targets "${flags[@]}" -- -D warnings
+            cargo test --no-run --lib --bins "${flags[@]}"
           else
             cargo test --no-run "${flags[@]}"
           fi

@@ -125,6 +125,28 @@ CONSUMERS = (
 )
 
 
+# Runtime sources the macOS cleanup job's tests exercise; other runtime paths
+# run it only on main pushes. Files with platform cfgs also select it.
+MACOS_INPUTS = (
+    'saturn/Cargo.toml', 'saturn/Cargo.lock', 'saturn/build.rs', 'saturn/.cargo/*',
+    'saturn/src/lib.rs', 'saturn/src/workspace.rs', 'saturn/src/lifecycle.rs', 'saturn/src/interrupt.rs',
+    'saturn/src/config/sections.rs', 'saturn/src/tools/read_file.rs', 'saturn/src/tools/agent_fs.rs',
+    'saturn/src/tools/agent_ns.rs', 'saturn/src/tools/native_exec.rs', 'saturn/src/tools/native_exec/*',
+    'saturn/tests/agents/main.rs', 'saturn/tests/agents/lifecycle.rs', 'saturn/tests/common/*',
+)
+PLATFORM_CFG = re.compile(r'target_(?:os|vendor|family)|consts::OS')
+
+
+def macos_input(path, root=ROOT):
+    """Whether a runtime path can change what the macOS cleanup job compiles or tests."""
+    if any(fnmatchcase(path, pattern) for pattern in MACOS_INPUTS):
+        return True
+    try:
+        return bool(PLATFORM_CFG.search((root / path).read_text(errors='replace')))
+    except OSError:
+        return True  # Deleted or unreadable: it may have held a platform cfg.
+
+
 def consumers(path):
     """The consumer set of a path outside the Cargo roots, or None if unknown."""
     return next((found for pattern, found in CONSUMERS if fnmatchcase(path, pattern)), None)
@@ -1613,7 +1635,7 @@ def native_builds(members, dependencies, root=ROOT):
     return scan.built, scan.roots, scan.unrecognized
 
 
-def affected(paths, root=ROOT):
+def affected(paths, root=ROOT, push=False):
     members, dependencies = workspace_graph(root)
     builds, roots, unrecognized = native_builds(members, dependencies, root)
     selected = set()
@@ -1627,13 +1649,15 @@ def affected(paths, root=ROOT):
     for path in paths:
         # A file inside a Cargo root a native job builds selects that job.
         rooted = {flag for flag, directories in roots.items()
-                  if any(directory == '.' or path.startswith(directory + '/') for directory in directories)}
+                  if any(directory == '.' or path.startswith(directory + '/') for directory in directories)
+                  and not (flag == 'macos' and directories == {'saturn'} and not macos_input(path, root))}
         runtime |= 'runtime' in rooted
         macos |= 'macos' in rooted
         harness |= 'harness' in rooted
         isolation |= 'isolation' in rooted
         if path.startswith('saturn/'):
-            runtime = macos = isolation = True
+            runtime = isolation = True
+            macos |= macos_input(path, root)
             if path.startswith(('saturn/src/api/', 'saturn/docs/api/')) or path in ('saturn/src/events.rs', 'saturn/src/db/models.rs'):
                 selected.add('saturn-app-client')
                 harness = True
@@ -1683,6 +1707,8 @@ def affected(paths, root=ROOT):
     if broad:
         selected.update(members)
         runtime = harness = isolation = macos = True
+    # Main pushes catch macOS-only regressions from paths PRs skip.
+    macos |= push
     while True:
         dependents = {name for name, deps in dependencies.items() if deps & selected}
         if dependents <= selected:
@@ -1710,12 +1736,13 @@ def changed_paths(base, head=None, root=ROOT):
     return [os.fsdecode(path) for path in data.split(b'\0') if path]
 
 
-def selection(base, head=None):
+def selection(base, head=None, event=None):
+    push = event == 'push'
     try:
-        return affected(changed_paths(base, head))
+        return affected(changed_paths(base, head), push=push)
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
         print(f'Cannot narrow native checks: {error}; selecting all components.', file=sys.stderr)
-        return affected([])
+        return affected([], push=push)
 
 
 def package_flags(packages):
@@ -1762,10 +1789,9 @@ def platform_shard(names, index):
 def runtime(mode, auth):
     cwd = ROOT / 'saturn'
     flags = [] if auth == 'hosted' else ['--no-default-features']
-    if mode == 'lint':
+    if mode == 'lint-unit':
         run(['cargo', 'fmt', '--check'], cwd)
         run(['cargo', 'clippy', '--all-targets', *flags, '--', '-D', 'warnings'], cwd)
-    elif mode == 'unit':
         run(['cargo', 'test', '--lib', '--bins', *flags], cwd)
         run(['cargo', 'test', '--doc', *flags], cwd)
     elif mode == 'tests':
@@ -1835,15 +1861,16 @@ def main():
         item = sub.add_parser(name)
         item.add_argument('--base', default='origin/main')
         item.add_argument('--head')
+        item.add_argument('--event', help='GitHub event name; push always selects the macOS job')
     item = sub.add_parser('workspace')
     item.add_argument('config', choices=('default', 'open', 'production-hosted', 'production-open'))
     item.add_argument('--packages', required=True, help='JSON package list from the canonical plan')
     item = sub.add_parser('runtime')
-    item.add_argument('mode', choices=('lint', 'unit', 'tests', 'platform-0', 'platform-1', 'cap'))
+    item.add_argument('mode', choices=('lint-unit', 'tests', 'platform-0', 'platform-1', 'cap'))
     item.add_argument('auth', choices=('hosted', 'open'))
     args = parser.parse_args()
     if args.command in ('plan', 'quick'):
-        plan = selection(args.base, args.head)
+        plan = selection(args.base, args.head, args.event)
         if args.command == 'quick':
             quick(plan)
         else:
