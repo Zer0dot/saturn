@@ -1,7 +1,11 @@
 use super::split::{ListInspector, ListRow};
 use crate::ui::{ActionButton, ButtonTone};
 use dioxus::prelude::*;
+pub mod checklist;
 pub mod ladder;
+#[cfg(feature = "ui-gallery")]
+pub mod preview;
+pub use checklist::{ChecklistView, ModelChecklist};
 pub use ladder::{LadderData, LadderModel, LadderRow, TierLadder};
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -54,13 +58,8 @@ pub struct ProviderRow {
     /// Takes a key but serves no models (Jev scores tool approvals).
     pub key_only: bool,
     pub status: FormStatus,
-}
-#[derive(Clone, Default, PartialEq)]
-pub struct CustomModelRow {
-    pub id: String,
-    pub model: String,
-    pub label: String,
-    pub status: FormStatus,
+    /// Present when the provider offers a checklist (keyed, discovery-capable).
+    pub checklist: Option<ChecklistView>,
 }
 #[derive(Clone, Default, PartialEq)]
 pub struct CustomProviderRow {
@@ -70,11 +69,9 @@ pub struct CustomProviderRow {
     pub protocol: String,
     pub configured: bool,
     pub key: String,
-    pub model_id: String,
-    pub model_label: String,
-    pub models: Vec<CustomModelRow>,
+    pub model_count: usize,
     pub status: FormStatus,
-    pub model_status: FormStatus,
+    pub checklist: ChecklistView,
 }
 #[derive(Clone, Default, PartialEq)]
 pub struct CustomProviderDraft {
@@ -153,9 +150,16 @@ pub enum ProviderIntent {
     CustomKey(String, String),
     SaveCustomKey(String),
     RemoveCustom(String),
-    ModelField(String, bool, String),
-    AddModel(String),
-    RemoveModel(String),
+    ModelChecked(String, String, bool),
+    UncheckAll(String),
+    CheckAllShown(String),
+    OtherQuery(String, String),
+    OtherSort(String, String),
+    OtherOpen(String, bool),
+    ManualModel(String, String),
+    AddManual(String),
+    SaveModels(String),
+    Rediscover(String),
     ClaudeCode(String),
     ClaudeStart,
     ClaudeComplete,
@@ -210,7 +214,7 @@ pub fn provider_rows(data: &ModelsProvidersData) -> Vec<ListRow> {
         name: row.label.clone(),
         status: format!(
             "Custom · {} models{}",
-            row.models.len(),
+            row.model_count,
             if row.configured { "" } else { " · keyless" }
         ),
         mark: mark(&row.label),
@@ -343,18 +347,20 @@ fn inspector(
                     ActionButton { label: "Discard key draft", disabled: !row.status.dirty || row.status.pending,
                         onclick: { let id = row.id.clone(); move |_| on_intent.call(ProviderIntent::Discard(format!("provider:{id}"))) } }
                     if row.configured {
-                        if row.can_discover { ActionButton { label: "Refresh models", disabled: row.status.pending,
+                        if row.can_discover && row.checklist.is_none() { ActionButton { label: "Refresh models", disabled: row.status.pending,
                             onclick: { let id = row.id.clone(); move |_| on_intent.call(ProviderIntent::Discover(id.clone())) } } }
                         ActionButton { label: "Remove stored key…", tone: ButtonTone::Danger, disabled: row.status.pending,
                             onclick: { let id = row.id.clone(); move |_| on_intent.call(ProviderIntent::RemoveKey(id.clone())) } }
                     }
                 }
-                if !row.key_only {
+                FormFeedback { status: row.status.clone() }
+                if let Some(view) = row.checklist.clone() {
+                    ModelChecklist { view, on_intent }
+                } else if !row.key_only {
                     details { summary { "View catalog models" }
                         ul { class: "provider-model-list", for model in row.models { li { "{model}" } } }
                     }
                 }
-                FormFeedback { status: row.status.clone() }
             }
         };
     }
@@ -365,31 +371,25 @@ fn inspector(
     {
         return rsx! {
             section { class: "provider-card", key: "{row.id}", "data-custom-provider": row.id.clone(),
-                h3 { "{row.label}" }
-                p { class: "settings-help", "{row.url} · {row.protocol} · " if row.configured { "Key configured" } else { "Keyless" } }
-                Field { id: format!("custom-key-{}", row.id), label: "Replacement API key", value: row.key.clone(), secret: true,
-                    disabled: row.status.pending, oninput: { let id = row.id.clone(); move |value| on_intent.call(ProviderIntent::CustomKey(id.clone(), value)) } }
-                div { class: "ui-actions",
-                    ActionButton { label: "Apply replacement key", busy: row.status.pending, disabled: row.key.trim().is_empty(),
-                        onclick: { let id = row.id.clone(); move |_| on_intent.call(ProviderIntent::SaveCustomKey(id.clone())) } }
+                div { class: "provider-card-head",
+                    div { class: "provider-card-title",
+                        h3 { "{row.label}" }
+                        p { class: "settings-help", "{row.url} · {row.protocol} protocol · "
+                            if row.configured { span { class: "provider-key-ok", "Key configured" } } else { "Keyless" } }
+                    }
                     ActionButton { label: "Remove provider…", tone: ButtonTone::Danger, disabled: row.status.pending,
                         onclick: { let id = row.id.clone(); move |_| on_intent.call(ProviderIntent::RemoveCustom(id.clone())) } }
                 }
+                div { class: "provider-keyrow",
+                    input { id: format!("custom-key-{}", row.id), class: "settings-input", r#type: "password", value: row.key.clone(),
+                        placeholder: "Replace API key", aria_label: "Replace API key", autocomplete: "off", spellcheck: "false",
+                        disabled: row.status.pending,
+                        oninput: { let id = row.id.clone(); move |event: FormEvent| on_intent.call(ProviderIntent::CustomKey(id.clone(), event.value())) } }
+                    ActionButton { label: "Apply", aria_label: "Apply replacement key".to_string(), busy: row.status.pending, disabled: row.key.trim().is_empty(),
+                        onclick: { let id = row.id.clone(); move |_| on_intent.call(ProviderIntent::SaveCustomKey(id.clone())) } }
+                }
                 FormFeedback { status: row.status.clone() }
-                ul { class: "provider-model-list", for model in row.models {
-                    li { key: "{model.id}", span { "{model.label} · {model.model}" }
-                        ActionButton { label: "Remove model…", tone: ButtonTone::Danger, busy: model.status.pending,
-                            onclick: { let id = model.id.clone(); move |_| on_intent.call(ProviderIntent::RemoveModel(id.clone())) } }
-                        FormFeedback { status: model.status.clone() }
-                    }
-                } }
-                Field { id: format!("custom-model-{}", row.id), label: "Model ID", value: row.model_id.clone(), disabled: row.model_status.pending,
-                    oninput: { let id = row.id.clone(); move |value| on_intent.call(ProviderIntent::ModelField(id.clone(), false, value)) } }
-                Field { id: format!("custom-label-{}", row.id), label: "Display label (optional)", value: row.model_label, disabled: row.model_status.pending,
-                    oninput: { let id = row.id.clone(); move |value| on_intent.call(ProviderIntent::ModelField(id.clone(), true, value)) } }
-                ActionButton { label: "Add model", disabled: row.model_id.trim().is_empty(), busy: row.model_status.pending,
-                    onclick: { let id = row.id.clone(); move |_| on_intent.call(ProviderIntent::AddModel(id.clone())) } }
-                FormFeedback { status: row.model_status.clone() }
+                ModelChecklist { view: row.checklist.clone(), on_intent }
             }
         };
     }

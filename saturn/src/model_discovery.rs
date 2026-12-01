@@ -7,6 +7,7 @@ use crate::events::{self, SystemEvent};
 use crate::provider_keys::ProviderName;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
+use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 use tokio::sync::broadcast;
 
@@ -43,6 +44,72 @@ pub struct DiscoveredModel {
 /// Latest successful refresh, grouped by provider; a refresh moves its own
 /// slice to the tail, preserving the provider's API order within it.
 pub type DiscoveredModels = Vec<DiscoveredModel>;
+
+/// One provider's discovery bookkeeping: when it last succeeded, which ids it
+/// newly listed, and every id it has ever listed (so a dropped id is retired).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DiscoveryMeta {
+    pub discovered_at: i64,
+    /// Latest listed ids in provider order; kept for custom providers only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub new_models: Vec<String>,
+    #[serde(default)]
+    pub seen: Vec<String>,
+}
+
+impl DiscoveryMeta {
+    /// The meta after a successful run listing `fetched` over `previous`.
+    /// A first run marks nothing new; an unchanged run keeps the last marks.
+    /// Unlisted ids stay in `seen` only while `keep` holds, bounding its size.
+    pub fn advance(
+        prior: Option<&DiscoveryMeta>,
+        previous: &[String],
+        fetched: &[String],
+        now: i64,
+        keep: impl Fn(&str) -> bool,
+    ) -> DiscoveryMeta {
+        let before: HashSet<&str> = previous.iter().map(String::as_str).collect();
+        let after: HashSet<&str> = fetched.iter().map(String::as_str).collect();
+        let new_models = if previous.is_empty() {
+            Vec::new()
+        } else if before == after {
+            prior.map(|m| m.new_models.clone()).unwrap_or_default()
+        } else {
+            fetched
+                .iter()
+                .filter(|id| !before.contains(id.as_str()))
+                .cloned()
+                .collect()
+        };
+        let prior_seen = prior.map(|m| m.seen.as_slice()).unwrap_or_default();
+        let mut seen = Vec::new();
+        let mut known = HashSet::new();
+        for id in prior_seen.iter().chain(previous).chain(fetched) {
+            let listed = after.contains(id.as_str());
+            if (listed || keep(id)) && known.insert(id.as_str()) {
+                seen.push(id.clone());
+            }
+        }
+        DiscoveryMeta {
+            discovered_at: now,
+            models: Vec::new(),
+            new_models,
+            seen,
+        }
+    }
+
+    /// Ids discovery listed before but not in `current`.
+    pub fn retired(&self, current: &[String]) -> Vec<String> {
+        let current: HashSet<&str> = current.iter().map(String::as_str).collect();
+        self.seen
+            .iter()
+            .filter(|id| !current.contains(id.as_str()))
+            .cloned()
+            .collect()
+    }
+}
 
 /// Look up a discovered model by id (= genai name for every discovered row).
 pub fn find_discovered<'a>(models: &'a [DiscoveredModel], id: &str) -> Option<&'a DiscoveredModel> {
@@ -135,6 +202,70 @@ pub fn seeded_max_output_tokens(
                 .and_then(cap)
         })
         .or_else(|| crate::config::builtin_max_output_tokens(resolved_model))
+}
+
+#[cfg(test)]
+mod meta_tests {
+    use super::DiscoveryMeta;
+
+    fn ids(values: &[&str]) -> Vec<String> {
+        values.iter().map(|v| v.to_string()).collect()
+    }
+
+    #[test]
+    fn first_run_marks_nothing_new_then_changes_mark_only_additions() {
+        let first = DiscoveryMeta::advance(None, &[], &ids(&["a", "b"]), 10, |_| true);
+        assert!(first.new_models.is_empty());
+        assert_eq!(first.seen, ids(&["a", "b"]));
+        assert_eq!(first.discovered_at, 10);
+
+        let second = DiscoveryMeta::advance(
+            Some(&first),
+            &ids(&["a", "b"]),
+            &ids(&["c", "a"]),
+            20,
+            |_| true,
+        );
+        assert_eq!(second.new_models, ids(&["c"]));
+        assert_eq!(second.seen, ids(&["a", "b", "c"]));
+        assert_eq!(second.retired(&ids(&["c", "a"])), ids(&["b"]));
+
+        let unchanged = DiscoveryMeta::advance(
+            Some(&second),
+            &ids(&["c", "a"]),
+            &ids(&["a", "c"]),
+            30,
+            |_| true,
+        );
+        assert_eq!(
+            unchanged.new_models,
+            ids(&["c"]),
+            "an unchanged rerun keeps marks"
+        );
+        assert_eq!(unchanged.discovered_at, 30);
+    }
+
+    #[test]
+    fn legacy_slice_without_meta_counts_as_seen() {
+        let meta = DiscoveryMeta::advance(None, &ids(&["old"]), &ids(&["new"]), 5, |_| true);
+        assert_eq!(meta.new_models, ids(&["new"]));
+        assert_eq!(meta.retired(&ids(&["new"])), ids(&["old"]));
+    }
+
+    #[test]
+    fn seen_drops_unlisted_ids_the_caller_no_longer_keeps() {
+        let first =
+            DiscoveryMeta::advance(None, &[], &ids(&["kept", "gone", "stay"]), 1, |_| false);
+        let next = DiscoveryMeta::advance(
+            Some(&first),
+            &ids(&["kept", "gone", "stay"]),
+            &ids(&["stay"]),
+            2,
+            |id| id == "kept",
+        );
+        assert_eq!(next.seen, ids(&["kept", "stay"]));
+        assert_eq!(next.retired(&ids(&["stay"])), ids(&["kept"]));
+    }
 }
 
 #[cfg(test)]
@@ -751,23 +882,30 @@ pub async fn refresh_provider_models(
         }
     }
 
-    let merged = {
+    let fetched_ids: Vec<String> = fetched.iter().map(|m| m.id.clone()).collect();
+    let (previous, merged) = {
         let guard = store.read().unwrap_or_else(|p| p.into_inner());
         let mine: Vec<DiscoveredModel> = guard
             .iter()
             .filter(|m| m.provider == provider)
             .cloned()
             .collect();
+        let previous: Vec<String> = mine.iter().map(|m| m.id.clone()).collect();
         if same_models_ignoring_order(&mine, &fetched) {
-            return Ok(false);
+            (previous, None)
+        } else {
+            let mut merged: Vec<DiscoveredModel> = guard
+                .iter()
+                .filter(|m| m.provider != provider)
+                .cloned()
+                .collect();
+            merged.extend(fetched);
+            (previous, Some(merged))
         }
-        let mut merged: Vec<DiscoveredModel> = guard
-            .iter()
-            .filter(|m| m.provider != provider)
-            .cloned()
-            .collect();
-        merged.extend(fetched);
-        merged
+    };
+    let Some(merged) = merged else {
+        record_discovery(pool, provider, &previous, &fetched_ids).await;
+        return Ok(false);
     };
     if let Err(e) = crate::db::set_discovered_models(pool, &merged).await {
         tracing::warn!(error = %e, "Failed to persist discovered models; keeping previous set");
@@ -777,6 +915,7 @@ pub async fn refresh_provider_models(
         Ok(mut guard) => *guard = merged,
         Err(poisoned) => *poisoned.into_inner() = merged,
     }
+    record_discovery(pool, provider, &previous, &fetched_ids).await;
     events::emit(
         events,
         SystemEvent::ModelsUpdated {
@@ -784,6 +923,38 @@ pub async fn refresh_provider_models(
         },
     );
     Ok(true)
+}
+
+/// Persist `provider`'s bookkeeping after a successful run; callers hold
+/// `COMMIT_LOCK`. A failed write only loses the new/retired marks.
+async fn record_discovery(
+    pool: &SqlitePool,
+    provider: ProviderName,
+    previous: &[String],
+    fetched: &[String],
+) {
+    let mut all = match crate::db::get_discovery_meta(pool).await {
+        Ok(all) => all,
+        Err(e) => {
+            tracing::warn!(error = %e, "Failed to read discovery meta");
+            return;
+        }
+    };
+    let next = DiscoveryMeta::advance(
+        all.get(provider.as_str()),
+        previous,
+        fetched,
+        chrono::Utc::now().timestamp(),
+        |id| {
+            crate::config::BUILTIN_MODELS.iter().any(|m| {
+                m.provider == provider && (m.id == id || id_matches_model(id, m.genai_name))
+            })
+        },
+    );
+    all.insert(provider.as_str().to_string(), next);
+    if let Err(e) = crate::db::set_discovery_meta(pool, &all).await {
+        tracing::warn!(error = %e, "Failed to persist discovery meta");
+    }
 }
 
 /// Startup wiring: seed the shared store from the persisted blob, then spawn

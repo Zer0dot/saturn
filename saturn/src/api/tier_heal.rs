@@ -181,19 +181,23 @@ async fn reload_tiers(state: &AppState) {
     }
 }
 
-/// `(tier value, tier_hint)` pre-candidates: built-in models whose BYOK slot
+/// `(tier value, tier_hint)` pre-candidates: unhidden built-in models whose BYOK slot
 /// is set (registry order = preference order), then keyed custom models. The
 /// caller re-checks each against the dispatch gate — this list alone is not
 /// authoritative.
 async fn candidate_rows(state: &AppState) -> Result<Vec<(String, Option<String>)>, sqlx::Error> {
     let mut out = Vec::new();
+    let hidden = db::get_hidden_models(&state.pool).await?;
     {
         let keys = state
             .provider_keys
             .read()
             .unwrap_or_else(|e| e.into_inner());
         for m in BUILTIN_MODELS.iter() {
-            if keys.get(m.provider).is_some() {
+            let is_hidden = hidden
+                .get(m.provider.as_str())
+                .is_some_and(|ids| ids.iter().any(|id| id == m.id));
+            if keys.get(m.provider).is_some() && !is_hidden {
                 out.push((m.id.to_string(), m.tier_hint.map(String::from)));
             }
         }

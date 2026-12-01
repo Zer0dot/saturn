@@ -18,6 +18,49 @@ pub struct CustomProvider {
     pub managed_by: Option<String>,
     #[serde(default)]
     pub models: Vec<CustomModel>,
+    /// Latest discovery result; absent before discovery or on older Saturn.
+    #[serde(default)]
+    #[cfg_attr(not(feature = "ui-production"), allow(dead_code))]
+    pub discovery: Option<CustomDiscovery>,
+}
+
+/// `POST /custom-providers/{id}/discover` result as listed per provider.
+#[cfg_attr(not(feature = "ui-production"), allow(dead_code))]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct CustomDiscovery {
+    pub discovered_at: i64,
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub new_models: Vec<String>,
+    #[serde(default)]
+    pub retired: Vec<String>,
+}
+
+/// `GET /provider-keys/{provider}/models`: a built-in provider's checklist.
+#[cfg_attr(not(feature = "ui-production"), allow(dead_code))]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct ProviderCatalog {
+    #[serde(default)]
+    pub discovered_at: Option<i64>,
+    #[serde(default)]
+    pub models: Vec<CatalogModel>,
+}
+
+#[cfg_attr(not(feature = "ui-production"), allow(dead_code))]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct CatalogModel {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub listed: bool,
+    #[serde(default)]
+    pub new: bool,
+    #[serde(default)]
+    pub retired: bool,
 }
 
 /// A model attached to a custom provider. Its dispatch value is the genai name

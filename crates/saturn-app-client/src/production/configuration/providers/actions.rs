@@ -1,5 +1,4 @@
 use super::*;
-use crate::helpers::provider_models::supports_discovery;
 use crate::models::parse_override_inputs;
 
 pub(crate) fn confirm(message: &str) -> bool {
@@ -14,8 +13,8 @@ fn target(action: &ProviderIntent) -> Option<String> {
             format!("provider:{id}")
         }
         SaveCustomKey(id) | RemoveCustom(id) => format!("custom:{id}"),
-        AddModel(id) => format!("custom-model:{id}"),
-        RemoveModel(id) => format!("model:{id}"),
+        SaveModels(row) => format!("models:{row}"),
+        Rediscover(row) => format!("discover:{row}"),
         CreateCustom | TestCustom => "custom:new".into(),
         ClaudeStart | ClaudeComplete | ClaudeRefresh | ClaudeLogout => "claude:login".into(),
         CodexStart | CodexComplete | CodexRefresh | CodexLogout => "codex:login".into(),
@@ -28,6 +27,33 @@ fn target(action: &ProviderIntent) -> Option<String> {
 struct Outcome {
     note: String,
     authorization: Option<String>,
+    /// Set by a rediscovery: whether the listed set changed.
+    discovered: Option<bool>,
+}
+
+/// Confirms a save that unregisters custom models, as removing one does;
+/// hiding a built-in model keeps it dispatchable, so it needs none.
+pub(super) fn removal_confirmation(state: &State, row: &str) -> Option<String> {
+    if !row.starts_with("custom:") {
+        return None;
+    }
+    let items = state.snapshot.as_ref()?.checklist(row)?.items;
+    let (_, remove) = state.checklists.get(row)?.payload(&items);
+    match remove.len() {
+        0 => None,
+        1 => Some("Remove 1 custom model? Saturn applies its existing reference-healing behavior to future requests.".into()),
+        n => Some(format!("Remove {n} custom models? Saturn applies its existing reference-healing behavior to future requests.")),
+    }
+}
+
+/// The server's own message from a verbose API error, when it carries one.
+fn server_message(error: &str) -> Option<String> {
+    let body = &error[error.find('{')?..];
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()?
+        .get("error")?
+        .as_str()
+        .map(String::from)
 }
 impl Context {
     pub(super) fn action(mut self, action: ProviderIntent) {
@@ -41,11 +67,15 @@ impl Context {
         let confirmation = match &action {
             RemoveKey(_) => Some("Remove Saturn's stored provider key? A deployment-supplied key may remain active. Models and future requests may be affected; this does not revoke the remote key."),
             RemoveCustom(_) => Some("Remove this custom provider and its models? Future requests using them may be affected. This does not revoke the upstream credential."),
-            RemoveModel(_) => Some("Remove this custom model? Saturn applies its existing reference-healing behavior to future requests."),
             CodexLogout => Some("Disconnect ChatGPT from Saturn? Future Codex requests will require sign-in again."),
             _ => None,
-        };
-        if confirmation.is_some_and(|message| !confirm(message)) || !self.live() {
+        }
+        .map(String::from)
+        .or_else(|| match &action {
+            SaveModels(row) => removal_confirmation(&self.state.peek(), row),
+            _ => None,
+        });
+        if confirmation.is_some_and(|message| !confirm(&message)) || !self.live() {
             return;
         }
         if matches!(action, CreateCustom) && self.state.peek().testing {
@@ -109,8 +139,17 @@ impl Context {
                                     state.created_provider = None;
                                     state.selected.clear();
                                 }
-                                if let Some(id) = target.strip_prefix("custom-model:") {
-                                    state.model_drafts.remove(id);
+                                if let Some(row) = target.strip_prefix("models:") {
+                                    state.checklists.remove(row);
+                                }
+                                if let (Some(row), Some(changed)) =
+                                    (target.strip_prefix("discover:"), outcome.discovered)
+                                {
+                                    let note =
+                                        state.snapshot.as_ref().and_then(|s| s.checklist(row)).map(
+                                            |source| checklist::rerun_note(&source.items, changed),
+                                        );
+                                    state.checklist_ui.entry(row.into()).or_default().note = note;
                                 }
                                 if let Some(key) = target.strip_prefix("context:") {
                                     state.contexts.remove(key);
@@ -189,14 +228,15 @@ impl Context {
                 } else {
                     String::new()
                 },
-                model_drafts: match &action {
-                    ProviderIntent::AddModel(id) => state
-                        .model_drafts
-                        .get(id)
-                        .map(|draft| [(id.clone(), draft.clone())].into_iter().collect())
+                checklists: match &action {
+                    ProviderIntent::SaveModels(row) => state
+                        .checklists
+                        .get(row)
+                        .map(|draft| [(row.clone(), draft.clone())].into_iter().collect())
                         .unwrap_or_default(),
                     _ => Default::default(),
                 },
+                snapshot: state.snapshot.clone(),
                 contexts: match &action {
                     ProviderIntent::SaveContext(key) => state
                         .contexts
@@ -313,38 +353,48 @@ impl Context {
                 }
                 api::delete_custom_provider(&id).await
             }
-            AddModel(id) => {
-                if !fresh
-                    .custom
-                    .iter()
-                    .any(|provider| provider.id == id && provider.managed_by.is_none())
-                {
-                    return Err("Provider no longer exists or is sign-in managed.".into());
+            SaveModels(row) => {
+                let seen = draft
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.checklist(&row))
+                    .ok_or("This provider's models are no longer listed. Reload.")?;
+                let now = fresh
+                    .checklist(&row)
+                    .ok_or("Provider no longer exists or is sign-in managed.")?;
+                let staged = draft
+                    .checklists
+                    .get(&row)
+                    .ok_or("No model changes to save.")?;
+                let (add, remove) = staged.reconcile(&seen.items, &now.items);
+                if add.is_empty() && remove.is_empty() {
+                    outcome.note = "Models already match.".into();
+                    return Ok(outcome);
                 }
-                let (model, label) = draft.model_drafts.get(&id).ok_or("Enter a model ID.")?;
-                if model.trim().is_empty() {
-                    return Err("Enter a model ID.".into());
-                }
-                api::add_custom_model(
-                    &id,
-                    model.trim(),
-                    if label.trim().is_empty() {
-                        model.trim()
-                    } else {
-                        label.trim()
-                    },
-                )
-                .await
-                .map(|_| ())
+                let saved = match row.strip_prefix("custom:") {
+                    Some(id) => api::batch_custom_models(id, &add, &remove).await,
+                    None => api::update_provider_catalog(&row, &remove, &add).await,
+                };
+                saved.map_err(|error| match server_message(&error) {
+                    Some(message) => format!("Nothing was saved: {message}"),
+                    None => "Save failed or its outcome is uncertain. Changes kept; reload before retrying.".into(),
+                })?;
+                outcome.note = "Models saved.".into();
+                return Ok(outcome);
             }
-            RemoveModel(id) => {
-                if !fresh.custom.iter().any(|provider| {
-                    provider.managed_by.is_none()
-                        && provider.models.iter().any(|model| model.id == id)
-                }) {
-                    return Err("Model no longer exists or is sign-in managed.".into());
+            Rediscover(row) => {
+                let changed = match row.strip_prefix("custom:") {
+                    Some(id) => api::discover_custom_provider(id).await,
+                    None if supports_discovery(&row) => api::discover_provider_models(&row).await,
+                    None => return Err("This provider does not support model discovery.".into()),
                 }
-                api::delete_custom_model(&id).await
+                .map_err(|error| match server_message(&error) {
+                    Some(message) => format!("Discovery failed; previous list kept. {message}"),
+                    None => "Discovery failed; previous list kept.".into(),
+                })?;
+                outcome.discovered = Some(changed);
+                outcome.note = "Discovery complete.".into();
+                return Ok(outcome);
             }
             ClaudeStart => {
                 self.state.write().claude_code.clear();
@@ -582,5 +632,18 @@ fn ladder_error(error: &str) -> String {
         "A chosen model isn't available. Nothing was applied; draft kept.".into()
     } else {
         "Apply failed or its outcome is uncertain. Draft kept; refresh before retrying.".into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn server_message_reads_the_runtime_error_field() {
+        let verbose = r#"batch_custom_models returned 409: {"error":"m1: name taken","code":"genai_name_taken"}"#;
+        assert_eq!(
+            super::server_message(verbose).as_deref(),
+            Some("m1: name taken")
+        );
+        assert_eq!(super::server_message("request failed"), None);
     }
 }

@@ -1,6 +1,9 @@
 use super::super::sections::{SectionSession, SectionTarget};
 use super::guard::Guards;
 use crate::models::*;
+use saturn_app_client::surfaces::settings::providers::checklist::{
+    CatalogItem, ChecklistDraft, ChecklistUi,
+};
 use saturn_app_client::surfaces::settings::providers::ladder::{
     effort_after_switch, middle_effort,
 };
@@ -17,6 +20,108 @@ pub struct LadderDraft {
     pub efforts: [Option<String>; 3],
     pub default_tier: TierName,
 }
+
+/// A provider row's checklist rows plus what applies to it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ChecklistSource {
+    pub items: Vec<CatalogItem>,
+    pub discovered_at: Option<i64>,
+    pub can_discover: bool,
+    pub can_add: bool,
+}
+
+impl Snapshot {
+    /// Checklist for a provider list row (`<builtin>` or `custom:<id>`);
+    /// `None` when that row has no model checklist.
+    pub fn checklist(&self, row: &str) -> Option<ChecklistSource> {
+        if let Some(id) = row.strip_prefix("custom:") {
+            let provider = self
+                .custom
+                .iter()
+                .find(|p| p.id == id && p.managed_by.is_none())?;
+            return Some(custom_checklist(provider));
+        }
+        let catalog = self.catalogs.get(row)?;
+        Some(ChecklistSource {
+            items: catalog
+                .models
+                .iter()
+                .map(|model| CatalogItem {
+                    id: model.id.clone(),
+                    label: model.label.clone(),
+                    saved: !model.hidden,
+                    listed: model.listed,
+                    new: model.new,
+                    retired: model.retired,
+                    manual: false,
+                })
+                .collect(),
+            discovered_at: catalog.discovered_at,
+            can_discover: crate::helpers::provider_models::supports_discovery(row),
+            can_add: false,
+        })
+    }
+}
+
+/// Wire protocols whose providers list models at OpenAI's `GET models`.
+pub fn lists_models(wire_protocol: &str) -> bool {
+    matches!(wire_protocol, "openai" | "openai_resp")
+}
+
+/// Discovered ids in listing order, then registered ids discovery lacks.
+pub(super) fn custom_checklist(provider: &CustomProvider) -> ChecklistSource {
+    use std::collections::{HashMap, HashSet};
+    let discovery = provider.discovery.as_ref();
+    let labels: HashMap<&str, &str> = provider
+        .models
+        .iter()
+        .map(|m| (m.model_id.as_str(), m.display_label.as_str()))
+        .collect();
+    let new: HashSet<&str> = discovery
+        .map(|d| d.new_models.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    let retired: HashSet<&str> = discovery
+        .map(|d| d.retired.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    let listed = discovery.map(|d| d.models.as_slice()).unwrap_or_default();
+    let mut placed: HashSet<&str> = HashSet::with_capacity(listed.len());
+    let mut items: Vec<CatalogItem> = Vec::with_capacity(listed.len() + provider.models.len());
+    for id in listed {
+        if !placed.insert(id.as_str()) {
+            continue;
+        }
+        let label = labels.get(id.as_str());
+        items.push(CatalogItem {
+            id: id.clone(),
+            label: label.map(|l| l.to_string()).unwrap_or_default(),
+            saved: label.is_some(),
+            listed: true,
+            new: new.contains(id.as_str()),
+            ..Default::default()
+        });
+    }
+    for model in &provider.models {
+        if !placed.insert(model.model_id.as_str()) {
+            continue;
+        }
+        let retired = retired.contains(model.model_id.as_str());
+        items.push(CatalogItem {
+            id: model.model_id.clone(),
+            label: model.display_label.clone(),
+            saved: true,
+            retired,
+            manual: discovery.is_some() && !retired,
+            ..Default::default()
+        });
+    }
+    ChecklistSource {
+        items,
+        discovered_at: discovery.map(|d| d.discovered_at),
+        can_discover: lists_models(&provider.wire_protocol),
+        can_add: true,
+    }
+}
+
 impl Snapshot {
     /// Effort levels for a catalog id; unknown ids get the older-server
     /// default (`low, medium, high`).
@@ -65,6 +170,8 @@ pub struct Snapshot {
     pub context: ModelContextResponse,
     pub codex: Option<CodexStatus>,
     pub claude: Option<ClaudeStatus>,
+    /// Checklists of keyed, discovery-capable built-in providers.
+    pub catalogs: BTreeMap<String, ProviderCatalog>,
 }
 #[derive(Clone, Default)]
 pub struct ContextDraft {
@@ -113,7 +220,9 @@ pub struct State {
     pub keys: BTreeMap<String, String>,
     pub custom: CustomProviderDraft,
     pub selected: BTreeSet<String>,
-    pub model_drafts: BTreeMap<String, (String, String)>,
+    /// Staged checklist edits per provider row id.
+    pub checklists: BTreeMap<String, ChecklistDraft>,
+    pub checklist_ui: BTreeMap<String, ChecklistUi>,
     pub contexts: BTreeMap<String, ContextDraft>,
     pub redirect: String,
     pub authorize_url: Option<String>,
@@ -140,6 +249,30 @@ impl State {
         let dirty = draft != base;
         self.ladder = dirty.then_some(draft);
         self.guards.edit("tier:ladder", dirty)
+    }
+    /// Apply one checklist edit; an emptied draft drops so nothing is pending.
+    pub fn edit_checklist(
+        &mut self,
+        row: &str,
+        edit: impl FnOnce(&mut ChecklistDraft, &[CatalogItem], &mut ChecklistUi),
+    ) -> bool {
+        if self.guards.busy() {
+            return false;
+        }
+        let Some(source) = self.snapshot.as_ref().and_then(|s| s.checklist(row)) else {
+            return false;
+        };
+        let mut draft = self.checklists.remove(row).unwrap_or_default();
+        edit(
+            &mut draft,
+            &source.items,
+            self.checklist_ui.entry(row.into()).or_default(),
+        );
+        let dirty = !draft.is_empty();
+        if dirty {
+            self.checklists.insert(row.into(), draft);
+        }
+        self.guards.edit(&format!("models:{row}"), dirty)
     }
     pub fn set_tier_model(&mut self, tier: TierName, model: &str) -> bool {
         let index = TIER_ORDER.iter().position(|t| *t == tier).unwrap_or(0);
@@ -242,8 +375,8 @@ impl State {
             self.redirect.clear();
             self.authorize_url = None;
         }
-        if let Some(provider) = id.strip_prefix("custom-model:") {
-            self.model_drafts.remove(provider);
+        if let Some(row) = id.strip_prefix("models:") {
+            self.checklists.remove(row);
         }
         if id == "claude:login" {
             self.claude_code.clear();
@@ -269,8 +402,10 @@ pub fn label(id: &str) -> String {
         "Provider key".into()
     } else if id.starts_with("custom:") {
         "Custom provider".into()
-    } else if id.starts_with("custom-model:") {
-        "Custom model".into()
+    } else if id.starts_with("models:") {
+        "Model checklist".into()
+    } else if id.starts_with("discover:") {
+        "Model discovery".into()
     } else if id.starts_with("tier:") {
         "Tier model setting".into()
     } else if id.starts_with("claude:") {

@@ -6,19 +6,25 @@
 //! Dispatchability reads in-memory `ProviderKeys` only, never `std::env`,
 //! to close a prompt-injection path via provider env vars.
 
-use super::{db_error, AppState};
+use super::auth::CurrentUser;
+use super::{db_error, error_response, AppState};
 use crate::config::{model_reasoning_efforts, BUILTIN_MODELS};
 use crate::db;
+use crate::events::{self, SystemEvent};
 use crate::model_discovery::{find_discovered_for_model, id_matches_model, DiscoveredModels};
 use crate::provider_keys::ProviderName;
-use axum::extract::State;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use std::collections::HashSet;
 
 pub fn routes() -> Router<AppState> {
-    Router::new().route("/models", get(get_models))
+    Router::new().route("/models", get(get_models)).route(
+        "/provider-keys/{provider}/models",
+        get(get_provider_catalog).put(put_provider_catalog),
+    )
 }
 
 #[derive(serde::Serialize)]
@@ -129,19 +135,42 @@ fn builtin_and_discovered_entries(
     models
 }
 
-async fn get_models(State(state): State<AppState>) -> Response {
-    // A DB name owns dispatch even when its key is unusable or it is withheld.
-    let mut claimed_names: HashSet<String> = state
+/// Names a DB custom/managed row or operator entry owns, even when its key
+/// is unusable or it is withheld.
+async fn claimed_names(state: &AppState) -> Result<HashSet<String>, sqlx::Error> {
+    let mut claimed: HashSet<String> = state
         .models_overrides
         .read()
         .unwrap_or_else(|p| p.into_inner())
         .keys()
         .cloned()
         .collect();
-    match db::all_custom_model_names(&state.pool).await {
-        Ok(names) => claimed_names.extend(names),
+    claimed.extend(db::all_custom_model_names(&state.pool).await?);
+    Ok(claimed)
+}
+
+/// A hidden model a tier names stays listed so tier pickers can render it.
+fn tier_aliases(state: &AppState) -> HashSet<String> {
+    let tiers = state.tiers.read().unwrap_or_else(|p| p.into_inner());
+    [
+        tiers.cheap_alias.clone(),
+        tiers.normal_alias.clone(),
+        tiers.powerful_alias.clone(),
+    ]
+    .into_iter()
+    .collect()
+}
+
+async fn get_models(State(state): State<AppState>) -> Response {
+    let claimed_names = match claimed_names(&state).await {
+        Ok(names) => names,
         Err(e) => return db_error(e),
-    }
+    };
+    let hidden = match db::get_hidden_models(&state.pool).await {
+        Ok(hidden) => hidden,
+        Err(e) => return db_error(e),
+    };
+    let tiers = tier_aliases(&state);
 
     let discovered_snapshot = state
         .discovered_models
@@ -160,6 +189,12 @@ async fn get_models(State(state): State<AppState>) -> Response {
             .unwrap_or_else(|p| p.into_inner());
         builtin_and_discovered_entries(&keys, &discovered, &claimed_names)
     };
+    models.retain(|m| {
+        tiers.contains(&m.id)
+            || !hidden
+                .get(&m.provider)
+                .is_some_and(|ids| ids.contains(&m.id))
+    });
 
     match db::list_custom_models_for_discovery(
         &state.pool,
@@ -212,4 +247,194 @@ async fn get_models(State(state): State<AppState>) -> Response {
     }
 
     Json(serde_json::json!({ "models": models })).into_response()
+}
+
+/// One row of a built-in provider's model checklist.
+#[derive(serde::Serialize)]
+struct CatalogEntry {
+    id: String,
+    label: String,
+    /// Unchecked by the user: omitted from `GET /models`, still dispatchable.
+    hidden: bool,
+    /// In the provider's latest discovery result.
+    listed: bool,
+    /// First listed by the latest discovery run that changed the set.
+    new: bool,
+    /// Listed by an earlier discovery run but not the latest.
+    retired: bool,
+}
+
+#[derive(serde::Serialize)]
+struct Catalog {
+    provider: String,
+    discovery: bool,
+    discovered_at: Option<i64>,
+    models: Vec<CatalogEntry>,
+}
+
+#[allow(clippy::result_large_err)]
+fn parse_provider(raw: &str) -> Result<ProviderName, Response> {
+    ProviderName::parse(raw).ok_or_else(|| {
+        error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_provider",
+            &format!("'{raw}' is not a recognized provider"),
+        )
+    })
+}
+
+fn names_entry(ids: Option<&Vec<String>>, entry: &ModelEntry) -> bool {
+    ids.is_some_and(|ids| {
+        ids.iter()
+            .any(|id| *id == entry.id || id_matches_model(id, &entry.genai_name))
+    })
+}
+
+async fn build_catalog(state: &AppState, provider: ProviderName) -> Result<Catalog, sqlx::Error> {
+    let claimed = claimed_names(state).await?;
+    let meta = db::get_discovery_meta(&state.pool)
+        .await?
+        .remove(provider.as_str());
+    let hidden: HashSet<String> = db::get_hidden_models(&state.pool)
+        .await?
+        .remove(provider.as_str())
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let (entries, mine) = {
+        let keys = state
+            .provider_keys
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        let discovered = state
+            .discovered_models
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        let mine: DiscoveredModels = discovered
+            .iter()
+            .filter(|m| m.provider == provider)
+            .cloned()
+            .collect();
+        (
+            builtin_and_discovered_entries(&keys, &discovered, &claimed),
+            mine,
+        )
+    };
+    let models = entries
+        .into_iter()
+        .filter(|entry| entry.provider == provider.as_str())
+        .map(|entry| {
+            let listed = entry.source == "discovered"
+                || find_discovered_for_model(&mine, &entry.genai_name).is_some();
+            CatalogEntry {
+                hidden: hidden.contains(&entry.id),
+                new: names_entry(meta.as_ref().map(|m| &m.new_models), &entry),
+                retired: !listed && names_entry(meta.as_ref().map(|m| &m.seen), &entry),
+                listed,
+                id: entry.id,
+                label: entry.label,
+            }
+        })
+        .collect();
+    Ok(Catalog {
+        provider: provider.as_str().to_string(),
+        discovery: crate::model_discovery::supports_discovery(provider),
+        discovered_at: meta.map(|m| m.discovered_at),
+        models,
+    })
+}
+
+async fn get_provider_catalog(
+    State(state): State<AppState>,
+    Path(provider): Path<String>,
+) -> Response {
+    let provider = match parse_provider(&provider) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    match build_catalog(&state, provider).await {
+        Ok(catalog) => Json(catalog).into_response(),
+        Err(e) => db_error(e),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CatalogEdit {
+    #[serde(default)]
+    hide: Vec<String>,
+    #[serde(default)]
+    show: Vec<String>,
+}
+
+static HIDDEN_MUTATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Upper bound on one hide/show edit, matching the custom-model batch cap.
+const MAX_CATALOG_EDIT: usize = 5000;
+
+async fn put_provider_catalog(
+    State(state): State<AppState>,
+    CurrentUser(_user): CurrentUser,
+    Path(provider): Path<String>,
+    Json(edit): Json<CatalogEdit>,
+) -> Response {
+    let provider = match parse_provider(&provider) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if edit.hide.len() + edit.show.len() > MAX_CATALOG_EDIT {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_body",
+            &format!("at most {MAX_CATALOG_EDIT} models per edit"),
+        );
+    }
+    let hide: HashSet<String> = edit.hide.into_iter().collect();
+    let show: HashSet<String> = edit.show.into_iter().collect();
+    if !hide.is_disjoint(&show) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_body",
+            "a model cannot be both hidden and shown",
+        );
+    }
+    let _serialized = HIDDEN_MUTATION.lock().await;
+    let catalog = match build_catalog(&state, provider).await {
+        Ok(catalog) => catalog,
+        Err(e) => return db_error(e),
+    };
+    let ids: HashSet<&str> = catalog.models.iter().map(|m| m.id.as_str()).collect();
+    if let Some(unknown) = hide.iter().find(|id| !ids.contains(id.as_str())) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "unknown_model",
+            &format!("'{unknown}' is not one of {}'s models", provider.as_str()),
+        );
+    }
+    let mut hidden = match db::get_hidden_models(&state.pool).await {
+        Ok(hidden) => hidden,
+        Err(e) => return db_error(e),
+    };
+    let mine = hidden.entry(provider.as_str().to_string()).or_default();
+    mine.retain(|id| !show.contains(id));
+    let kept: HashSet<String> = mine.iter().cloned().collect();
+    let mut added: Vec<String> = hide.into_iter().filter(|id| !kept.contains(id)).collect();
+    added.sort();
+    mine.extend(added);
+    if mine.is_empty() {
+        hidden.remove(provider.as_str());
+    }
+    if let Err(e) = db::set_hidden_models(&state.pool, &hidden).await {
+        return db_error(e);
+    }
+    events::emit(
+        &state.events,
+        SystemEvent::ModelsUpdated {
+            provider: provider.as_str().to_string(),
+        },
+    );
+    match build_catalog(&state, provider).await {
+        Ok(catalog) => Json(catalog).into_response(),
+        Err(e) => db_error(e),
+    }
 }

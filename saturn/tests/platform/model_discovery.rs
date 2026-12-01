@@ -2512,3 +2512,251 @@ async fn post_deepseek_key_triggers_background_refresh() {
     assert!(persisted.iter().any(|m| m.id == "deepseek::deepseek-nova"));
     assert!(persisted.iter().any(|m| m.id == "deepseek::deepseek-flash"));
 }
+
+#[tokio::test]
+async fn refresh_records_discovery_time_new_marks_and_seen_ids() {
+    let (url, _, _) = spawn_mock(vec![page(
+        &[
+            ("claude-nova-1", "Claude Nova 1", 500_000),
+            ("claude-old", "Claude Old", 200_000),
+        ],
+        false,
+        "claude-old",
+    )])
+    .await;
+    let pool = crate::common::test_pool().await;
+    let previous = vec![
+        discovered("claude-old", Some(200_000)),
+        discovered("claude-gone", Some(100_000)),
+        discovered("claude-haiku-4-5-20251001", Some(200_000)),
+    ];
+    let store = Arc::new(std::sync::RwLock::new(previous));
+    let (events, _) = tokio::sync::broadcast::channel::<SystemEvent>(16);
+    for _ in 0..2 {
+        refresh_provider_models(
+            &pool,
+            ProviderName::Anthropic,
+            &url,
+            "sk-ant-test",
+            &store,
+            &events,
+        )
+        .await
+        .unwrap();
+    }
+    let meta = saturn::db::get_discovery_meta(&pool).await.unwrap();
+    let meta = &meta["anthropic"];
+    assert!(meta.discovered_at > 0);
+    assert_eq!(
+        meta.new_models,
+        ["claude-nova-1"],
+        "unchanged rerun keeps marks"
+    );
+    assert_eq!(
+        meta.retired(&["claude-nova-1".into(), "claude-old".into()]),
+        ["claude-haiku-4-5-20251001"],
+        "only unlisted ids a built-in row names stay remembered"
+    );
+}
+
+#[tokio::test]
+async fn provider_catalog_flags_models_and_hiding_filters_get_models() {
+    let (app, state) = crate::common::test_app_with_config_and_state(Config::default()).await;
+    let cookie = crate::common::make_test_cookie(&app, "catalog")
+        .await
+        .unwrap();
+    state
+        .provider_keys
+        .write()
+        .unwrap()
+        .set(ProviderName::Anthropic, "sk-ant-test".to_string());
+    *state.discovered_models.write().unwrap() = vec![
+        discovered("claude-nova-1", Some(500_000)),
+        discovered("claude-opus-4-8", Some(300_000)),
+    ];
+    let unlisted = saturn::config::BUILTIN_MODELS
+        .iter()
+        .find(|m| m.provider == ProviderName::Anthropic && m.id != "claude-opus-4-8")
+        .unwrap()
+        .id;
+    let mut meta = saturn::db::DiscoveryMetaMap::new();
+    meta.insert(
+        "anthropic".into(),
+        saturn::model_discovery::DiscoveryMeta {
+            discovered_at: 1_700_000_000,
+            new_models: vec!["claude-nova-1".into()],
+            seen: vec!["claude-nova-1".into(), unlisted.into()],
+            ..Default::default()
+        },
+    );
+    saturn::db::set_discovery_meta(&state.pool, &meta)
+        .await
+        .unwrap();
+    const CATALOG: &str = "/api/v1/provider-keys/anthropic/models";
+
+    let body = crate::common::body_json(get(app.clone(), CATALOG, &cookie).await).await;
+    assert_eq!(body["discovered_at"], 1_700_000_000);
+    assert_eq!(body["discovery"], true);
+    let row = |body: &serde_json::Value, id: &str| {
+        body["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == id)
+            .cloned()
+            .unwrap_or_else(|| panic!("{id} missing"))
+    };
+    let nova = row(&body, "claude-nova-1");
+    assert_eq!(
+        (
+            nova["listed"].clone(),
+            nova["new"].clone(),
+            nova["hidden"].clone()
+        ),
+        (true.into(), true.into(), false.into())
+    );
+    let opus = row(&body, "claude-opus-4-8");
+    assert_eq!(
+        (opus["listed"].clone(), opus["new"].clone()),
+        (true.into(), false.into())
+    );
+    let old = row(&body, unlisted);
+    assert_eq!(
+        (old["listed"].clone(), old["retired"].clone()),
+        (false.into(), true.into())
+    );
+    assert!(body["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|m| m["id"] != "kimi-k2.6"));
+
+    let resp = put_json(
+        app.clone(),
+        CATALOG,
+        &cookie,
+        serde_json::json!({"hide": ["claude-nova-1", "claude-opus-4-8"]}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        row(&crate::common::body_json(resp).await, "claude-nova-1")["hidden"],
+        true
+    );
+    state.tiers.write().unwrap().cheap_alias = "claude-opus-4-8".into();
+    let listed = crate::common::body_json(get(app.clone(), "/api/v1/models", &cookie).await).await;
+    let ids: Vec<&str> = listed["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .collect();
+    assert!(
+        !ids.contains(&"claude-nova-1"),
+        "hidden model must leave pickers"
+    );
+    assert!(
+        ids.contains(&"claude-opus-4-8"),
+        "a tier's hidden model stays listed"
+    );
+
+    let resp = put_json(
+        app.clone(),
+        CATALOG,
+        &cookie,
+        serde_json::json!({"hide": ["kimi-k2.6"]}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let resp = put_json(
+        app.clone(),
+        CATALOG,
+        &cookie,
+        serde_json::json!({"hide": ["claude-nova-1"], "show": ["claude-nova-1"]}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    put_json(
+        app.clone(),
+        CATALOG,
+        &cookie,
+        serde_json::json!({"show": ["claude-nova-1"]}),
+    )
+    .await;
+    let listed = crate::common::body_json(get(app, "/api/v1/models", &cookie).await).await;
+    assert!(listed["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["id"] == "claude-nova-1"));
+}
+
+#[tokio::test]
+async fn hiding_keeps_unlisted_hidden_ids_caps_edits_and_stays_dispatchable() {
+    let (app, state) = crate::common::test_app_with_config_and_state(Config::default()).await;
+    let cookie = crate::common::make_test_cookie(&app, "hide").await.unwrap();
+    state
+        .provider_keys
+        .write()
+        .unwrap()
+        .set(ProviderName::Anthropic, "sk-ant-test".to_string());
+    let mut hidden = saturn::db::HiddenModels::new();
+    hidden.insert("anthropic".into(), vec!["claude-stale".into()]);
+    saturn::db::set_hidden_models(&state.pool, &hidden)
+        .await
+        .unwrap();
+    const CATALOG: &str = "/api/v1/provider-keys/anthropic/models";
+
+    let resp = put_json(
+        app.clone(),
+        CATALOG,
+        &cookie,
+        serde_json::json!({"hide": ["claude-opus-4-8", "claude-opus-4-8"]}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let stored = saturn::db::get_hidden_models(&state.pool).await.unwrap();
+    assert_eq!(
+        stored["anthropic"],
+        ["claude-stale", "claude-opus-4-8"],
+        "a save keeps hidden ids the catalog no longer lists, deduplicated"
+    );
+
+    let resolved = state.config.resolve_model("claude-opus-4-8");
+    let overrides = state.models_overrides.read().unwrap().clone();
+    assert!(
+        saturn::executor::check_provider_key_required(&resolved, &state.provider_keys, &overrides)
+            .is_none(),
+        "a hidden model stays dispatchable for pinned agents and tiers"
+    );
+
+    let many: Vec<String> = (0..5_001).map(|n| format!("m{n}")).collect();
+    let resp = put_json(app, CATALOG, &cookie, serde_json::json!({"show": many})).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn tier_heal_never_repoints_onto_a_hidden_model() {
+    let (_app, state) = crate::common::test_app_with_config_and_state(Config::default()).await;
+    state
+        .provider_keys
+        .write()
+        .unwrap()
+        .set(ProviderName::Anthropic, "sk-ant-test".to_string());
+    saturn::db::set_setting(&state.pool, saturn::db::TIER_KEY_CHEAP, "kimi-k2.6")
+        .await
+        .unwrap();
+    let mut hidden = saturn::db::HiddenModels::new();
+    hidden.insert("anthropic".into(), vec!["claude-haiku-4-5".into()]);
+    saturn::db::set_hidden_models(&state.pool, &hidden)
+        .await
+        .unwrap();
+    saturn::api::heal_broken_tiers(&state).await;
+    let cheap = saturn::db::get_setting(&state.pool, saturn::db::TIER_KEY_CHEAP)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(cheap, "kimi-k2.6", "the broken tier healed");
+    assert_ne!(cheap, "claude-haiku-4-5", "but not onto the hidden model");
+}

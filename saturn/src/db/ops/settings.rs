@@ -200,6 +200,96 @@ pub async fn set_discovered_models(
     set_setting(pool, DISCOVERED_MODELS_KEY, &json).await
 }
 
+/// Built-in discovery bookkeeping, keyed by provider slot.
+pub const DISCOVERY_META_KEY: &str = "discovery_meta";
+
+/// Ids a user unchecked per built-in provider; `GET /models` omits them.
+pub const HIDDEN_MODELS_KEY: &str = "hidden_models";
+
+/// Per-custom-provider discovery bookkeeping (`<prefix><provider id>`).
+pub const CUSTOM_DISCOVERY_PREFIX: &str = "custom_discovery:";
+
+/// Unparseable blobs degrade to empty (WARN), like the discovered set.
+async fn get_json<T: serde::de::DeserializeOwned + Default>(
+    pool: &SqlitePool,
+    key: &str,
+) -> Result<T, sqlx::Error> {
+    let Some(json) = get_setting(pool, key).await? else {
+        return Ok(T::default());
+    };
+    Ok(serde_json::from_str(&json).unwrap_or_else(|e| {
+        tracing::warn!("Stored {key} is not valid JSON ({e}); ignoring it");
+        T::default()
+    }))
+}
+
+async fn set_json<T: serde::Serialize>(
+    pool: &SqlitePool,
+    key: &str,
+    value: &T,
+) -> Result<(), sqlx::Error> {
+    let json = serde_json::to_string(value)
+        .map_err(|e| sqlx::Error::Protocol(format!("{key} serialization: {e}")))?;
+    set_setting(pool, key, &json).await
+}
+
+pub type DiscoveryMetaMap =
+    std::collections::BTreeMap<String, crate::model_discovery::DiscoveryMeta>;
+
+pub async fn get_discovery_meta(pool: &SqlitePool) -> Result<DiscoveryMetaMap, sqlx::Error> {
+    get_json(pool, DISCOVERY_META_KEY).await
+}
+
+pub async fn set_discovery_meta(
+    pool: &SqlitePool,
+    meta: &DiscoveryMetaMap,
+) -> Result<(), sqlx::Error> {
+    set_json(pool, DISCOVERY_META_KEY, meta).await
+}
+
+pub type HiddenModels = std::collections::BTreeMap<String, Vec<String>>;
+
+pub async fn get_hidden_models(pool: &SqlitePool) -> Result<HiddenModels, sqlx::Error> {
+    get_json(pool, HIDDEN_MODELS_KEY).await
+}
+
+pub async fn set_hidden_models(
+    pool: &SqlitePool,
+    hidden: &HiddenModels,
+) -> Result<(), sqlx::Error> {
+    set_json(pool, HIDDEN_MODELS_KEY, hidden).await
+}
+
+pub async fn get_custom_discovery(
+    pool: &SqlitePool,
+    provider_id: &str,
+) -> Result<Option<crate::model_discovery::DiscoveryMeta>, sqlx::Error> {
+    let key = format!("{CUSTOM_DISCOVERY_PREFIX}{provider_id}");
+    Ok(get_setting(pool, &key)
+        .await?
+        .and_then(|json| serde_json::from_str(&json).ok()))
+}
+
+pub async fn set_custom_discovery(
+    pool: &SqlitePool,
+    provider_id: &str,
+    meta: &crate::model_discovery::DiscoveryMeta,
+) -> Result<(), sqlx::Error> {
+    set_json(
+        pool,
+        &format!("{CUSTOM_DISCOVERY_PREFIX}{provider_id}"),
+        meta,
+    )
+    .await
+}
+
+pub async fn delete_custom_discovery(
+    pool: &SqlitePool,
+    provider_id: &str,
+) -> Result<(), sqlx::Error> {
+    delete_setting(pool, &format!("{CUSTOM_DISCOVERY_PREFIX}{provider_id}")).await
+}
+
 pub const CLAUDE_LOGIN_LIMITS_KEY: &str = "claude_login_model_limits";
 
 /// managed limits plus the shared catalog they were fetched for.

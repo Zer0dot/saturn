@@ -945,6 +945,10 @@ pub enum CustomModelMutationError {
     NameTaken,
     #[error("a built-in or operator-configured model already uses that name")]
     NameReserved,
+    #[error("that model_id is already registered for this provider")]
+    Duplicate,
+    #[error("no such model for this provider")]
+    MissingModel,
 }
 
 async fn editable_provider_protocol(
@@ -1027,4 +1031,123 @@ pub async fn update_custom_provider_checked(
     .await?;
     tx.commit().await?;
     Ok(updated)
+}
+
+/// An unmanaged provider's base URL and decrypted key (`None` = keyless).
+/// `Ok(None)` = no such provider. An undecryptable key is an error.
+pub async fn get_custom_provider_endpoint(
+    pool: &SqlitePool,
+    credential_key: &CredentialKey,
+    id: &str,
+) -> Result<Option<CustomEndpoint>, CustomModelMutationError> {
+    let row: Option<(String, String, Option<Vec<u8>>, Option<String>)> = sqlx::query_as(
+        "SELECT base_url, wire_protocol, encrypted_key, managed_by FROM custom_providers WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((base_url, wire_protocol, encrypted_key, managed_by)) = row else {
+        return Ok(None);
+    };
+    if managed_by.is_some() {
+        return Err(CustomModelMutationError::Managed);
+    }
+    let key = match encrypted_key {
+        None => None,
+        Some(blob) => Some(decrypt(credential_key, &blob).map_err(|_| {
+            sqlx::Error::Protocol("custom provider key could not be decrypted".into())
+        })?),
+    };
+    Ok(Some(CustomEndpoint {
+        base_url,
+        wire_protocol,
+        key,
+    }))
+}
+
+/// Where and how to reach an unmanaged custom provider.
+#[derive(Debug, Clone)]
+pub struct CustomEndpoint {
+    pub base_url: String,
+    pub wire_protocol: String,
+    pub key: Option<String>,
+}
+
+/// Which model a batch rejected, and why.
+#[derive(Debug)]
+pub struct BatchFailure {
+    pub model_id: Option<String>,
+    pub error: CustomModelMutationError,
+}
+
+impl From<sqlx::Error> for BatchFailure {
+    fn from(e: sqlx::Error) -> Self {
+        Self {
+            model_id: None,
+            error: CustomModelMutationError::Sqlx(e),
+        }
+    }
+}
+
+fn reject(model_id: &str, error: CustomModelMutationError) -> BatchFailure {
+    BatchFailure {
+        model_id: Some(model_id.to_string()),
+        error,
+    }
+}
+
+/// Adds and removes many models of one provider atomically. Removal unpins
+/// like [`delete_custom_model`]; additions take their id as label.
+pub async fn apply_custom_model_batch(
+    pool: &SqlitePool,
+    config: &crate::config::Config,
+    provider_id: &str,
+    add: &[String],
+    remove: &[String],
+) -> Result<(), BatchFailure> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let wire = editable_provider_protocol(&mut tx, provider_id)
+        .await
+        .map_err(|error| BatchFailure {
+            model_id: None,
+            error,
+        })?;
+    for model_id in remove {
+        let row: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM custom_models WHERE provider_id = ? AND model_id = ?",
+        )
+        .bind(provider_id)
+        .bind(model_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            return Err(reject(model_id, CustomModelMutationError::MissingModel));
+        };
+        unpin_models(&mut tx, &[format!("{wire}::{model_id}")]).await?;
+        sqlx::query("DELETE FROM custom_models WHERE id = ?")
+            .bind(row)
+            .execute(&mut *tx)
+            .await?;
+    }
+    for model_id in add {
+        if config.genai_name_is_reserved(&format!("{wire}::{model_id}")) {
+            return Err(reject(model_id, CustomModelMutationError::NameReserved));
+        }
+        if genai_name_taken_on(&mut tx, provider_id, model_id).await? {
+            return Err(reject(model_id, CustomModelMutationError::NameTaken));
+        }
+        let exists: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM custom_models WHERE provider_id = ? AND model_id = ?",
+        )
+        .bind(provider_id)
+        .bind(model_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if exists > 0 {
+            return Err(reject(model_id, CustomModelMutationError::Duplicate));
+        }
+        insert_custom_model_on(&mut tx, provider_id, model_id, model_id, None).await?;
+    }
+    tx.commit().await?;
+    Ok(())
 }

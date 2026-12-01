@@ -1,6 +1,8 @@
 use serde::Deserialize;
 
 use super::{api_call, api_call_unit, delete, get, post, put, BASE_URL};
+#[cfg(feature = "ui-production")]
+use crate::models::ProviderCatalog;
 use crate::models::{CustomProvider, ListProvidersResponse, ProviderKeysSummary, TestResult};
 
 pub async fn fetch_provider_keys() -> Result<ProviderKeysSummary, String> {
@@ -164,6 +166,74 @@ pub async fn test_custom_provider(base_url: &str, api_key: &str) -> Result<TestR
         post(&format!("{BASE_URL}/custom-providers/test")),
         Some(&body),
         "test_custom_provider",
+        true,
+    )
+    .await
+}
+
+/// A built-in provider's checklist; 404 (older Saturn) reads as `None`.
+#[cfg(feature = "ui-production")]
+pub async fn fetch_provider_catalog(provider: &str) -> Result<Option<ProviderCatalog>, String> {
+    let resp = get(&format!("{BASE_URL}/provider-keys/{provider}/models"))
+        .send()
+        .await
+        .map_err(|e| format!("fetch_provider_catalog request failed: {e}"))?;
+    if resp.status() == 404 {
+        return Ok(None);
+    }
+    if !resp.ok() {
+        return Err(format!("fetch_provider_catalog returned {}", resp.status()));
+    }
+    resp.json::<ProviderCatalog>()
+        .await
+        .map(Some)
+        .map_err(|e| format!("fetch_provider_catalog parse failed: {e}"))
+}
+
+#[cfg(feature = "ui-production")]
+pub async fn update_provider_catalog(
+    provider: &str,
+    hide: &[String],
+    show: &[String],
+) -> Result<(), String> {
+    let body = serde_json::json!({ "hide": hide, "show": show });
+    api_call_unit(
+        put(&format!("{BASE_URL}/provider-keys/{provider}/models")),
+        Some(&body),
+        "update_provider_catalog",
+        true,
+    )
+    .await
+}
+
+/// Rerun a custom provider's discovery with its stored key; `Ok(changed)`.
+#[cfg(feature = "ui-production")]
+pub async fn discover_custom_provider(provider_id: &str) -> Result<bool, String> {
+    let resp: DiscoverResponse = api_call(
+        post(&format!(
+            "{BASE_URL}/custom-providers/{provider_id}/discover"
+        )),
+        None,
+        "discover_custom_provider",
+        true,
+    )
+    .await?;
+    Ok(resp.changed)
+}
+
+#[cfg(feature = "ui-production")]
+pub async fn batch_custom_models(
+    provider_id: &str,
+    add: &[String],
+    remove: &[String],
+) -> Result<(), String> {
+    let body = serde_json::json!({ "add": add, "remove": remove });
+    api_call_unit(
+        post(&format!(
+            "{BASE_URL}/custom-providers/{provider_id}/models/batch"
+        )),
+        Some(&body),
+        "batch_custom_models",
         true,
     )
     .await

@@ -573,3 +573,131 @@ fn pre_llm_gate_passes_for_custom_provider_resolved_key() {
         "custom-provider model must pass the pre-LLM gate on its own key"
     );
 }
+
+#[tokio::test]
+async fn batch_applies_atomically_unpins_removals_and_names_the_failure() {
+    let (app, pool, cookie) = crate::common::test_app_authed().await;
+    let id = create_provider(&app, &cookie, "Router", "sk-router").await;
+    let batch = format!("{PROVIDERS}/{id}/models/batch");
+    let model_ids = |body: serde_json::Value| -> Vec<String> {
+        body["providers"][0]["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["model_id"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    let resp = post(
+        app.clone(),
+        &batch,
+        &cookie,
+        serde_json::json!({"add": ["a", "b"]}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let listed = crate::common::body_json(get(app.clone(), PROVIDERS, &cookie).await).await;
+    assert_eq!(model_ids(listed.clone()), ["a", "b"]);
+    assert_eq!(listed["providers"][0]["models"][0]["display_label"], "a");
+
+    saturn::db::set_setting(&pool, "tier_cheap", "openai::b")
+        .await
+        .unwrap();
+    let resp = post(
+        app.clone(),
+        &batch,
+        &cookie,
+        serde_json::json!({"add": ["c"], "remove": ["b"]}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_ne!(
+        saturn::db::get_setting(&pool, "tier_cheap").await.unwrap(),
+        Some("openai::b".to_string()),
+        "removal unpins like DELETE /custom-models"
+    );
+
+    let resp = post(
+        app.clone(),
+        &batch,
+        &cookie,
+        serde_json::json!({"add": ["d", "c"]}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let body = crate::common::body_json(resp).await;
+    assert!(body.to_string().contains("c:"), "{body}");
+    let resp = post(
+        app.clone(),
+        &batch,
+        &cookie,
+        serde_json::json!({"remove": ["zzz"]}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    for bad in [
+        serde_json::json!({"add": ["x::y"]}),
+        serde_json::json!({"add": ["e"], "remove": ["e"]}),
+        serde_json::json!({"add": [" "]}),
+    ] {
+        let resp = post(app.clone(), &batch, &cookie, bad).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+    let listed = crate::common::body_json(get(app.clone(), PROVIDERS, &cookie).await).await;
+    assert_eq!(
+        model_ids(listed),
+        ["a", "c"],
+        "failed batches change nothing"
+    );
+
+    let resp = post(
+        app.clone(),
+        &format!("{PROVIDERS}/missing/models/batch"),
+        &cookie,
+        serde_json::json!({"add": ["a"]}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn list_carries_recorded_discovery_and_delete_drops_it() {
+    let (app, pool, cookie) = crate::common::test_app_authed().await;
+    let id = create_provider(&app, &cookie, "Router", "sk-router").await;
+    let listed = crate::common::body_json(get(app.clone(), PROVIDERS, &cookie).await).await;
+    assert!(listed["providers"][0].get("discovery").is_none());
+
+    saturn::db::set_custom_discovery(
+        &pool,
+        &id,
+        &saturn::model_discovery::DiscoveryMeta {
+            discovered_at: 42,
+            models: vec!["x".into(), "z".into()],
+            new_models: vec!["z".into()],
+            seen: vec!["x".into(), "y".into(), "z".into()],
+        },
+    )
+    .await
+    .unwrap();
+    let listed = crate::common::body_json(get(app.clone(), PROVIDERS, &cookie).await).await;
+    assert_eq!(
+        listed["providers"][0]["discovery"],
+        serde_json::json!({"discovered_at": 42, "models": ["x", "z"], "new_models": ["z"], "retired": ["y"]})
+    );
+
+    let resp = post(
+        app.clone(),
+        &format!("{PROVIDERS}/missing/discover"),
+        &cookie,
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    let resp = delete(app.clone(), &format!("{PROVIDERS}/{id}"), &cookie).await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert!(saturn::db::get_custom_discovery(&pool, &id)
+        .await
+        .unwrap()
+        .is_none());
+}

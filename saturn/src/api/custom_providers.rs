@@ -34,6 +34,8 @@ pub fn routes() -> axum::Router<AppState> {
             put(update_provider).delete(delete_provider),
         )
         .route("/custom-providers/{id}/models", post(add_model))
+        .route("/custom-providers/{id}/models/batch", post(batch_models))
+        .route("/custom-providers/{id}/discover", post(discover_models))
         .route("/custom-models/{id}", delete(remove_model))
 }
 
@@ -87,6 +89,29 @@ struct ProviderResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     managed_by: Option<String>,
     models: Vec<db::CustomModel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    discovery: Option<DiscoveryView>,
+}
+
+/// A custom provider's latest discovery result, as clients see it.
+#[derive(Serialize)]
+struct DiscoveryView {
+    discovered_at: i64,
+    models: Vec<String>,
+    new_models: Vec<String>,
+    /// Ids an earlier run listed that the latest one does not.
+    retired: Vec<String>,
+}
+
+impl From<crate::model_discovery::DiscoveryMeta> for DiscoveryView {
+    fn from(meta: crate::model_discovery::DiscoveryMeta) -> Self {
+        Self {
+            retired: meta.retired(&meta.models),
+            discovered_at: meta.discovered_at,
+            models: meta.models,
+            new_models: meta.new_models,
+        }
+    }
 }
 
 /// What a caller may do to an OAuth-owned provider row.
@@ -273,6 +298,10 @@ async fn list_providers(State(state): State<AppState>) -> Response {
             Ok(m) => m,
             Err(e) => return db_error(e),
         };
+        let discovery = match db::get_custom_discovery(&state.pool, &p.id).await {
+            Ok(meta) => meta.map(DiscoveryView::from),
+            Err(e) => return db_error(e),
+        };
         out.push(ProviderResponse {
             id: p.id,
             display_name: p.display_name,
@@ -282,6 +311,7 @@ async fn list_providers(State(state): State<AppState>) -> Response {
             created_at: p.created_at,
             managed_by: p.managed_by,
             models,
+            discovery,
         });
     }
     Json(serde_json::json!({ "providers": out })).into_response()
@@ -405,6 +435,11 @@ async fn delete_provider(
     if !removed {
         return error_response(StatusCode::NOT_FOUND, "not_found", "no such provider");
     }
+    let serialized = CUSTOM_DISCOVERY.lock().await;
+    if let Err(e) = db::delete_custom_discovery(&state.pool, &id).await {
+        tracing::warn!(error = %e, "failed to drop custom provider discovery meta");
+    }
+    drop(serialized);
     if let Err(e) = rebuild_and_swap(&state).await {
         return db_error(e);
     }
@@ -519,41 +554,23 @@ async fn test_provider(
     if let Err(resp) = validate_base_url(body.base_url.trim()).await {
         return resp;
     }
-    let client = match reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => return db_error_like("client_build_failed", &e.to_string()),
-    };
-    let url = format!("{}models", normalize_base_url(body.base_url.trim()));
-    let resp = client
-        .get(&url)
-        .bearer_auth(body.api_key.trim())
-        .send()
-        .await;
-    let out = match resp {
-        Ok(r) => {
-            let status = r.status().as_u16();
+    let listing = guarded_listing(
+        body.base_url.trim(),
+        Some(body.api_key.trim()),
+        std::time::Duration::from_secs(10),
+    )
+    .await;
+    let out = match listing {
+        Ok((status, bytes)) => {
             let ok = (200..300).contains(&status);
-            let models = if ok {
-                let body: serde_json::Value = r.json().await.unwrap_or(serde_json::Value::Null);
-                body.get("data")
-                    .and_then(|d| d.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|m| m.get("id").and_then(|i| i.as_str()).map(String::from))
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
             TestResponse {
                 ok,
                 status: Some(status),
-                models,
+                models: if ok {
+                    parse_model_ids(&bytes).unwrap_or_default()
+                } else {
+                    Vec::new()
+                },
                 error: (!ok).then(|| format!("provider returned HTTP {status}")),
             }
         }
@@ -561,15 +578,283 @@ async fn test_provider(
             ok: false,
             status: None,
             models: Vec::new(),
-            error: Some(e.to_string()),
+            error: Some(e),
         },
     };
     Json(out).into_response()
 }
 
-/// 500 helper for non-DB failure paths.
-fn db_error_like(code: &str, msg: &str) -> Response {
-    error_response(StatusCode::INTERNAL_SERVER_ERROR, code, msg)
+/// Largest models listing read; a bigger one fails the fetch.
+const MAX_LISTING_BYTES: usize = 8 * 1024 * 1024;
+
+/// Wire protocols whose providers list models at OpenAI's `GET models`.
+fn lists_models(wire_protocol: &str) -> bool {
+    matches!(wire_protocol, "openai" | "openai_resp")
+}
+
+/// `GET {base}models`, re-checked against the SSRF guard at request time and
+/// pinned to the checked addresses. Any HTTP status is `Ok((status, body))`.
+async fn guarded_listing(
+    base_url: &str,
+    key: Option<&str>,
+    timeout: std::time::Duration,
+) -> Result<(u16, Vec<u8>), String> {
+    let url = format!("{}models", normalize_base_url(base_url));
+    let addrs = ssrf_guard::validate_url_resolving_async(&url, &ssrf_guard::HostGrants::none())
+        .await
+        .map_err(|e| format!("URL rejected at request time: {e}"))?;
+    pinned_listing(&url, key, &addrs, timeout).await
+}
+
+/// The listing request itself, connecting only to `addrs`; body capped at
+/// [`MAX_LISTING_BYTES`].
+async fn pinned_listing(
+    url: &str,
+    key: Option<&str>,
+    addrs: &[std::net::IpAddr],
+    timeout: std::time::Duration,
+) -> Result<(u16, Vec<u8>), String> {
+    let builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout);
+    let client = ssrf_guard::pin_resolution(builder, url, addrs)
+        .build()
+        .map_err(|e| format!("HTTP client init failed: {}", e.without_url()))?;
+    let mut request = client.get(url);
+    if let Some(key) = key.map(str::trim).filter(|k| !k.is_empty()) {
+        request = request.bearer_auth(key);
+    }
+    let mut resp = request
+        .send()
+        .await
+        .map_err(|e| e.without_url().to_string())?;
+    let too_large = || format!("models listing exceeds {} MB", MAX_LISTING_BYTES >> 20);
+    if resp
+        .content_length()
+        .is_some_and(|n| n > MAX_LISTING_BYTES as u64)
+    {
+        return Err(too_large());
+    }
+    let status = resp.status().as_u16();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| e.without_url().to_string())?
+    {
+        if bytes.len() + chunk.len() > MAX_LISTING_BYTES {
+            return Err(too_large());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok((status, bytes))
+}
+
+/// OpenAI-shaped `data[].id` values in listing order, duplicates and `::`
+/// ids dropped. A body that lists nothing is an error, never an empty set.
+fn parse_model_ids(bytes: &[u8]) -> Result<Vec<String>, String> {
+    let body: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| "models response is not JSON".to_string())?;
+    let data = body
+        .get("data")
+        .and_then(|d| d.as_array())
+        .ok_or("models response has no data list")?;
+    let mut seen = std::collections::HashSet::new();
+    let ids: Vec<String> = data
+        .iter()
+        .filter_map(|m| m.get("id").and_then(|i| i.as_str()))
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && !id.contains("::") && seen.insert(id.to_string()))
+        .map(String::from)
+        .collect();
+    if ids.is_empty() {
+        return Err("provider listed no models".into());
+    }
+    Ok(ids)
+}
+
+/// Lists a provider's model ids with an optional bearer key. Non-2xx,
+/// transport, guard and parse failures are `Err`.
+async fn fetch_model_ids(base_url: &str, key: Option<&str>) -> Result<Vec<String>, String> {
+    let (status, bytes) =
+        guarded_listing(base_url, key, std::time::Duration::from_secs(20)).await?;
+    if !(200..300).contains(&status) {
+        return Err(format!("provider returned HTTP {status}"));
+    }
+    parse_model_ids(&bytes)
+}
+
+/// Serializes read→write of discovery meta against provider deletion.
+static CUSTOM_DISCOVERY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Why a listing was not recorded.
+#[derive(Debug)]
+pub(crate) enum RecordError {
+    /// The provider was deleted while its listing was in flight.
+    Gone,
+    Failed(String),
+}
+
+/// Records a successful, non-empty listing over the stored meta. Retired ids
+/// stay remembered only while the provider still registers them.
+pub(crate) async fn record_custom_discovery(
+    pool: &db::SqlitePool,
+    provider_id: &str,
+    fetched: Vec<String>,
+) -> Result<(crate::model_discovery::DiscoveryMeta, bool), RecordError> {
+    let failed = |e: sqlx::Error| RecordError::Failed(e.to_string());
+    if fetched.is_empty() {
+        return Err(RecordError::Failed("provider listed no models".into()));
+    }
+    let _serialized = CUSTOM_DISCOVERY.lock().await;
+    if db::get_custom_provider(pool, provider_id)
+        .await
+        .map_err(failed)?
+        .is_none()
+    {
+        return Err(RecordError::Gone);
+    }
+    let registered: std::collections::HashSet<String> = db::list_custom_models(pool, provider_id)
+        .await
+        .map_err(failed)?
+        .into_iter()
+        .map(|m| m.model_id)
+        .collect();
+    let prior = db::get_custom_discovery(pool, provider_id)
+        .await
+        .map_err(failed)?;
+    let previous = prior.as_ref().map(|m| m.models.clone()).unwrap_or_default();
+    let changed = prior.is_none() || previous != fetched;
+    let mut next = crate::model_discovery::DiscoveryMeta::advance(
+        prior.as_ref(),
+        &previous,
+        &fetched,
+        chrono::Utc::now().timestamp(),
+        |id| registered.contains(id),
+    );
+    next.models = fetched;
+    db::set_custom_discovery(pool, provider_id, &next)
+        .await
+        .map_err(failed)?;
+    Ok((next, changed))
+}
+
+/// Lists the provider's models with its stored key and records the result;
+/// nothing is enabled or removed. 502 keeps the previous result.
+async fn discover_models(
+    State(state): State<AppState>,
+    CurrentUser(_user): CurrentUser,
+    Path(id): Path<String>,
+) -> Response {
+    let endpoint = match db::get_custom_provider_endpoint(&state.pool, &state.credential_key, &id)
+        .await
+    {
+        Ok(Some(endpoint)) => endpoint,
+        Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found", "no such provider"),
+        Err(e) => return model_mutation_error(e),
+    };
+    if !lists_models(&endpoint.wire_protocol) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "discovery_unsupported",
+            "only OpenAI-protocol providers list their models; add model IDs by hand",
+        );
+    }
+    if let Err(resp) = validate_base_url(&endpoint.base_url).await {
+        return resp;
+    }
+    let fetched = match fetch_model_ids(&endpoint.base_url, endpoint.key.as_deref()).await {
+        Ok(ids) => ids,
+        Err(e) => return error_response(StatusCode::BAD_GATEWAY, "discovery_failed", &e),
+    };
+    match record_custom_discovery(&state.pool, &id, fetched).await {
+        Ok((meta, changed)) => Json(serde_json::json!({
+            "changed": changed,
+            "discovery": DiscoveryView::from(meta),
+        }))
+        .into_response(),
+        Err(RecordError::Gone) => {
+            error_response(StatusCode::NOT_FOUND, "not_found", "no such provider")
+        }
+        Err(RecordError::Failed(e)) => {
+            error_response(StatusCode::BAD_GATEWAY, "discovery_failed", &e)
+        }
+    }
+}
+
+/// Upper bound on one batch; a discovered catalog fits well inside it.
+const MAX_BATCH: usize = 5000;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchRequest {
+    #[serde(default)]
+    add: Vec<String>,
+    #[serde(default)]
+    remove: Vec<String>,
+}
+
+/// Adds and removes many models in one transaction with one rebuild, event
+/// and tier heal; removal unpins exactly like `DELETE /custom-models/{id}`.
+async fn batch_models(
+    State(state): State<AppState>,
+    CurrentUser(_user): CurrentUser,
+    Path(provider_id): Path<String>,
+    Json(body): Json<BatchRequest>,
+) -> Response {
+    let add: Vec<String> = body.add.iter().map(|m| m.trim().to_string()).collect();
+    let remove: Vec<String> = body.remove.iter().map(|m| m.trim().to_string()).collect();
+    if add.len() + remove.len() > MAX_BATCH {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_batch",
+            &format!("at most {MAX_BATCH} models per batch"),
+        );
+    }
+    for model_id in add.iter().chain(&remove) {
+        if model_id.is_empty() || model_id.contains("::") {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_model_id",
+                "model_id must be non-empty and must not contain '::'",
+            );
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    if !add.iter().chain(&remove).all(|m| seen.insert(m.as_str())) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_batch",
+            "each model_id may appear once across add and remove",
+        );
+    }
+    if let Err(failure) =
+        db::apply_custom_model_batch(&state.pool, &state.config, &provider_id, &add, &remove).await
+    {
+        return batch_error(failure);
+    }
+    if let Err(e) = rebuild_and_swap(&state).await {
+        return db_error(e);
+    }
+    emit_models_updated(&state);
+    super::heal_broken_tiers(&state).await;
+    Json(serde_json::json!({ "added": add.len(), "removed": remove.len() })).into_response()
+}
+
+/// Like [`model_mutation_error`], naming the model that failed the batch.
+fn batch_error(failure: db::BatchFailure) -> Response {
+    use db::CustomModelMutationError::*;
+    let Some(model_id) = failure.model_id else {
+        return model_mutation_error(failure.error);
+    };
+    let (status, code) = match &failure.error {
+        NameTaken => (StatusCode::CONFLICT, "genai_name_taken"),
+        NameReserved => (StatusCode::CONFLICT, "genai_name_reserved"),
+        Duplicate => (StatusCode::CONFLICT, "duplicate_model"),
+        MissingModel => (StatusCode::NOT_FOUND, "not_found"),
+        _ => return model_mutation_error(failure.error),
+    };
+    error_response(status, code, &format!("{model_id}: {}", failure.error))
 }
 
 fn model_mutation_error(error: db::CustomModelMutationError) -> Response {
@@ -584,5 +869,208 @@ fn model_mutation_error(error: db::CustomModelMutationError) -> Response {
             "genai_name_reserved",
             &error.to_string(),
         ),
+        Duplicate => error_response(StatusCode::CONFLICT, "duplicate_model", &error.to_string()),
+        MissingModel => error_response(StatusCode::NOT_FOUND, "not_found", &error.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+
+    async fn pool() -> db::SqlitePool {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        db::run_migrations(&pool).await.unwrap();
+        pool
+    }
+
+    async fn serve(status: u16, body: serde_json::Value) -> (String, Arc<Mutex<Vec<String>>>) {
+        let auth = Arc::new(Mutex::new(Vec::new()));
+        let seen = auth.clone();
+        let app = axum::Router::new().route(
+            "/v1/models",
+            get(move |headers: axum::http::HeaderMap| {
+                let seen = seen.clone();
+                let body = body.clone();
+                async move {
+                    let value = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    seen.lock().unwrap().push(value);
+                    (StatusCode::from_u16(status).unwrap(), Json(body))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}/v1/"), auth)
+    }
+
+    use std::sync::{Arc, Mutex};
+
+    /// Runs `body` with the SSRF loopback bypass set (`true`) or cleared.
+    fn with_bypass<T>(bypass: bool, body: impl std::future::Future<Output = T>) -> T {
+        let _env = ssrf_guard::tests::env_guard();
+        // SAFETY: env mutation; every env-touching test holds the ENV_LOCK.
+        unsafe {
+            if bypass {
+                std::env::set_var(ssrf_guard::TEST_BYPASS_ENV, "1");
+            } else {
+                std::env::remove_var(ssrf_guard::TEST_BYPASS_ENV);
+            }
+        }
+        let out = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(body);
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(ssrf_guard::TEST_BYPASS_ENV) };
+        out
+    }
+
+    async fn serve_raw(body: Vec<u8>) -> String {
+        let app = axum::Router::new().route("/v1/models", get(move || async move { body }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}/v1/")
+    }
+
+    async fn provider(pool: &db::SqlitePool) -> String {
+        let key = crate::credentials::CredentialKey::from_secret("discovery-tests");
+        db::insert_custom_provider(pool, &key, "P", "https://1.1.1.1/v1/", "openai", None)
+            .await
+            .unwrap()
+    }
+
+    #[test]
+    fn fetch_sends_the_stored_key_and_dedupes_in_listing_order() {
+        with_bypass(true, async {
+            let body = serde_json::json!({"data": [{"id": "b"}, {"id": "a"}, {"id": "b"}, {"id": "x::y"}, {"id": " "}]});
+            let (url, auth) = serve(200, body).await;
+            assert_eq!(
+                fetch_model_ids(&url, Some("sk-test")).await.unwrap(),
+                ["b", "a"]
+            );
+            assert_eq!(fetch_model_ids(&url, None).await.unwrap(), ["b", "a"]);
+            assert_eq!(*auth.lock().unwrap(), ["Bearer sk-test", ""]);
+            let (failing, _) = serve(401, serde_json::json!({})).await;
+            assert!(fetch_model_ids(&failing, Some("bad")).await.is_err());
+        });
+    }
+
+    #[test]
+    fn fetch_rechecks_the_guard_so_a_loopback_host_is_refused() {
+        with_bypass(false, async {
+            let (url, auth) = serve(200, serde_json::json!({"data": [{"id": "a"}]})).await;
+            let rebound = url.replace("127.0.0.1", "localhost");
+            let error = fetch_model_ids(&rebound, Some("sk")).await.unwrap_err();
+            assert!(error.contains("URL rejected at request time"), "{error}");
+            assert!(auth.lock().unwrap().is_empty(), "no request may leave");
+        });
+    }
+
+    #[tokio::test]
+    async fn listing_connects_only_to_the_checked_addresses() {
+        let (url, _) = serve(200, serde_json::json!({"data": [{"id": "a"}]})).await;
+        let port = url.split(':').nth(2).unwrap().split('/').next().unwrap();
+        let pinned = format!("http://rebound.invalid:{port}/v1/models");
+        let loopback = [std::net::IpAddr::from([127, 0, 0, 1])];
+        let timeout = std::time::Duration::from_secs(5);
+        let (status, bytes) = pinned_listing(&pinned, None, &loopback, timeout)
+            .await
+            .expect("the pin routes the unresolvable host to the checked address");
+        assert_eq!(status, 200);
+        assert_eq!(parse_model_ids(&bytes).unwrap(), ["a"]);
+    }
+
+    #[test]
+    fn oversized_listing_fails_instead_of_buffering() {
+        with_bypass(true, async {
+            let mut body = br#"{"data":[{"id":"a"}],"pad":""#.to_vec();
+            body.resize(MAX_LISTING_BYTES + 16, b'x');
+            body.extend_from_slice(br#""}"#);
+            let url = serve_raw(body).await;
+            let error = fetch_model_ids(&url, None).await.unwrap_err();
+            assert!(error.contains("exceeds 8 MB"), "{error}");
+        });
+    }
+
+    #[test]
+    fn listings_without_models_are_errors_not_empty_sets() {
+        for body in [
+            &b"{}"[..],
+            br#"{"data": []}"#,
+            br#"{"data": [{"id": "x::y"}]}"#,
+            b"<html>",
+        ] {
+            assert!(
+                parse_model_ids(body).is_err(),
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+        assert!(lists_models("openai") && lists_models("openai_resp"));
+        assert!(!lists_models("anthropic") && !lists_models("gemini"));
+    }
+
+    #[tokio::test]
+    async fn record_marks_additions_retires_registered_drops_and_refuses_empty() {
+        let pool = pool().await;
+        let id = provider(&pool).await;
+        db::insert_custom_model(&pool, &id, "b", "b", None)
+            .await
+            .unwrap();
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(matches!(
+            record_custom_discovery(&pool, &id, Vec::new()).await,
+            Err(RecordError::Failed(_))
+        ));
+        let (first, changed) = record_custom_discovery(&pool, &id, ids(&["a", "b", "z"]))
+            .await
+            .unwrap();
+        assert!(changed && first.new_models.is_empty());
+        let (second, changed) = record_custom_discovery(&pool, &id, ids(&["a", "c"]))
+            .await
+            .unwrap();
+        assert!(changed);
+        assert_eq!(
+            second.seen,
+            ids(&["a", "b", "c"]),
+            "unregistered z is pruned"
+        );
+        let view = DiscoveryView::from(second);
+        assert_eq!(view.models, ids(&["a", "c"]));
+        assert_eq!(view.new_models, ids(&["c"]));
+        assert_eq!(view.retired, ids(&["b"]));
+        let (_, changed) = record_custom_discovery(&pool, &id, ids(&["a", "c"]))
+            .await
+            .unwrap();
+        assert!(!changed);
+        assert!(record_custom_discovery(&pool, &id, Vec::new())
+            .await
+            .is_err());
+        let kept = db::get_custom_discovery(&pool, &id).await.unwrap().unwrap();
+        assert_eq!(kept.models, ids(&["a", "c"]));
+        assert_eq!(kept.new_models, ids(&["c"]));
+    }
+
+    #[tokio::test]
+    async fn a_listing_for_a_deleted_provider_is_not_recorded() {
+        let pool = pool().await;
+        let result = record_custom_discovery(&pool, "gone", vec!["a".into()]).await;
+        assert!(matches!(result, Err(RecordError::Gone)));
+        assert!(db::get_custom_discovery(&pool, "gone")
+            .await
+            .unwrap()
+            .is_none());
     }
 }

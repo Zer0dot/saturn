@@ -3,6 +3,9 @@ use crate::helpers::provider_models::{
     key_only, label_for, prefill_tiers, supports_discovery, PROVIDERS,
 };
 use crate::models::{placeholder_defaults_for, ModelEntry, TierName};
+use saturn_app_client::surfaces::settings::providers::checklist::{
+    project_checklist, ChecklistContext,
+};
 use saturn_app_client::surfaces::settings::providers::ladder::cost_rank;
 use saturn_app_client::surfaces::settings::providers::*;
 
@@ -82,6 +85,46 @@ pub fn ladder(state: &State, snapshot: &Snapshot) -> LadderData {
     }
 }
 
+fn now_secs() -> i64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        (js_sys::Date::now() / 1000.0) as i64
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or_default()
+    }
+}
+
+/// The checklist panel for a provider list row, when it has one.
+pub fn checklist_view(state: &State, snapshot: &Snapshot, row: &str) -> Option<ChecklistView> {
+    let source = snapshot.checklist(row)?;
+    let save = state.guards.targets.get(&format!("models:{row}"));
+    let discover = state.guards.targets.get(&format!("discover:{row}"));
+    let draft = state.checklists.get(row).cloned().unwrap_or_default();
+    let ui = state.checklist_ui.get(row).cloned().unwrap_or_default();
+    let mut view = project_checklist(
+        &source.items,
+        &draft,
+        &ui,
+        ChecklistContext {
+            row: row.into(),
+            can_discover: source.can_discover,
+            can_add: source.can_add,
+            discovered_at: source.discovered_at,
+            now: now_secs(),
+            rediscovering: discover.is_some_and(|t| t.pending),
+            status: state.status(&format!("models:{row}")),
+            discover_error: discover.and_then(|t| t.error.clone()),
+        },
+    );
+    view.saving = save.is_some_and(|t| t.pending);
+    Some(view)
+}
+
 pub fn project(state: &State) -> ModelsProvidersData {
     let mut data = ModelsProvidersData {
         loaded: state.snapshot.is_some(),
@@ -115,6 +158,7 @@ pub fn project(state: &State) -> ModelsProvidersData {
                 .cloned()
                 .unwrap_or_default(),
             can_discover: supports_discovery(id),
+            checklist: checklist_view(state, snapshot, id),
             models: snapshot
                 .models
                 .iter()
@@ -138,36 +182,17 @@ pub fn project(state: &State) -> ModelsProvidersData {
                     || provider.models.iter().any(|model| matches(&model.model_id)))
         })
         .map(|provider| {
-            let draft = state
-                .model_drafts
-                .get(&provider.id)
-                .cloned()
-                .unwrap_or_default();
+            let row = format!("custom:{}", provider.id);
             CustomProviderRow {
                 id: provider.id.clone(),
                 label: provider.display_name.clone(),
                 url: provider.base_url.clone(),
                 protocol: provider.wire_protocol.clone(),
                 configured: provider.has_key,
-                key: state
-                    .keys
-                    .get(&format!("custom:{}", provider.id))
-                    .cloned()
-                    .unwrap_or_default(),
-                model_id: draft.0,
-                model_label: draft.1,
-                models: provider
-                    .models
-                    .iter()
-                    .map(|model| CustomModelRow {
-                        id: model.id.clone(),
-                        model: model.model_id.clone(),
-                        label: model.display_label.clone(),
-                        status: state.status(&format!("model:{}", model.id)),
-                    })
-                    .collect(),
-                status: state.status(&format!("custom:{}", provider.id)),
-                model_status: state.status(&format!("custom-model:{}", provider.id)),
+                key: state.keys.get(&row).cloned().unwrap_or_default(),
+                model_count: provider.models.len(),
+                status: state.status(&row),
+                checklist: checklist_view(state, snapshot, &row).unwrap_or_default(),
             }
         })
         .collect();
@@ -426,5 +451,179 @@ mod tests {
         assert!(
             super::super::actions::ladder_body(state.ladder.as_ref().unwrap(), &fresh).is_err()
         );
+    }
+
+    fn custom_provider() -> crate::models::CustomProvider {
+        serde_json::from_value(serde_json::json!({
+            "id": "or", "display_name": "OpenRouter", "base_url": "https://openrouter.ai/api/v1/",
+            "wire_protocol": "openai", "has_key": true, "created_at": 0,
+            "models": [
+                {"id": "r1", "provider_id": "or", "model_id": "qwen/coder", "display_label": "qwen/coder", "created_at": 0},
+                {"id": "r2", "provider_id": "or", "model_id": "sakana/fugu", "display_label": "Fugu", "created_at": 0},
+                {"id": "r3", "provider_id": "or", "model_id": "mine/typed", "display_label": "mine/typed", "created_at": 0}
+            ],
+            "discovery": {
+                "discovered_at": 100, "models": ["new/one", "qwen/coder", "zed/other"],
+                "new_models": ["new/one"], "retired": ["sakana/fugu"]
+            }
+        }))
+        .unwrap()
+    }
+
+    fn with_custom() -> State {
+        let mut state = loaded(None);
+        let snapshot = state.snapshot.as_mut().unwrap();
+        snapshot.custom = vec![custom_provider()];
+        state.row = "custom:or".into();
+        state
+    }
+
+    #[test]
+    fn custom_provider_checklist_groups_tags_and_counts() {
+        let state = with_custom();
+        let data = project(&state);
+        let row = &data.custom[0];
+        assert_eq!(row.model_count, 3);
+        let view = &row.checklist;
+        let enabled: Vec<_> = view
+            .enabled
+            .iter()
+            .map(|r| (r.id.as_str(), r.tag, r.label.as_deref()))
+            .collect();
+        assert_eq!(
+            enabled,
+            [
+                ("mine/typed", Some(checklist::ModelTag::Manual), None),
+                ("qwen/coder", None, None),
+                (
+                    "sakana/fugu",
+                    Some(checklist::ModelTag::Retired),
+                    Some("Fugu")
+                ),
+            ]
+        );
+        assert_eq!(view.other_total, 2);
+        assert!(view.discovery.starts_with("Discovered 3 models · "));
+        assert!(view.can_add && view.can_discover);
+        let html = html(data);
+        assert!(html.contains("Rediscover models"));
+        assert!(html.contains("Replace API key"));
+        assert!(html.contains("Remove provider…"));
+        assert!(!html.contains("Remove model…"));
+        assert!(!html.contains("Display label"));
+    }
+
+    #[test]
+    fn checklist_edits_guard_close_and_discard_reverts() {
+        let mut state = with_custom();
+        assert!(state.edit_checklist("custom:or", |draft, items, _| {
+            draft.set_checked(items, "zed/other", true);
+            draft.set_checked(items, "qwen/coder", false);
+        }));
+        let targets = state.targets();
+        let target = targets.iter().find(|t| t.id == "models:custom:or").unwrap();
+        assert!(target.dirty, "staged checklist edits trip the close prompt");
+        assert_eq!(target.label, "Model checklist");
+        let view = project(&state).custom[0].checklist.clone();
+        assert_eq!((view.added, view.removed), (1, 1));
+        let confirmation = super::super::actions::removal_confirmation(&state, "custom:or");
+        assert!(confirmation.unwrap().starts_with("Remove 1 custom model?"));
+        assert!(state.discard("models:custom:or"));
+        assert!(state.checklists.is_empty());
+        let view = project(&state).custom[0].checklist.clone();
+        assert_eq!((view.added, view.removed), (0, 0));
+        state.edit_checklist("custom:or", |draft, items, _| {
+            draft.set_checked(items, "zed/other", true);
+            draft.set_checked(items, "zed/other", false);
+        });
+        assert!(
+            state.checklists.is_empty(),
+            "a net-zero edit leaves nothing staged"
+        );
+        assert!(!state.targets().iter().any(|t| t.dirty));
+    }
+
+    #[test]
+    fn builtin_catalog_becomes_a_hide_show_checklist() {
+        let mut state = loaded(None);
+        let snapshot = state.snapshot.as_mut().unwrap();
+        snapshot.keys.openai = true;
+        snapshot.catalogs.insert(
+            "openai".into(),
+            serde_json::from_value(serde_json::json!({
+                "discovered_at": 50,
+                "models": [
+                    {"id": "openai::a", "label": "A", "hidden": false, "listed": true, "new": false, "retired": false},
+                    {"id": "openai::b", "label": "openai::b", "hidden": true, "listed": true, "new": true, "retired": false}
+                ]
+            }))
+            .unwrap(),
+        );
+        state.edit_checklist("openai", |draft, items, _| {
+            draft.set_checked(items, "openai::b", true);
+            draft.set_checked(items, "openai::a", false);
+        });
+        let data = project(&state);
+        let row = data.builtins.iter().find(|r| r.id == "openai").unwrap();
+        let view = row.checklist.clone().unwrap();
+        assert!(!view.can_add, "built-ins have no add-by-ID");
+        assert_eq!(view.enabled[0].label.as_deref(), Some("A"));
+        assert_eq!(view.other_total, 1);
+        let source = state
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .checklist("openai")
+            .unwrap();
+        let (add, remove) = state.checklists["openai"].reconcile(&source.items, &source.items);
+        assert_eq!(
+            (add, remove),
+            (vec!["openai::b".to_string()], vec!["openai::a".to_string()])
+        );
+        assert!(super::super::actions::removal_confirmation(&state, "openai").is_none());
+        let jev_like = project(&loaded(None));
+        assert!(jev_like.builtins.iter().all(|r| r.checklist.is_none()));
+    }
+
+    #[test]
+    fn only_openai_wire_custom_providers_offer_rediscovery() {
+        for (protocol, discover) in [
+            ("openai", true),
+            ("openai_resp", true),
+            ("anthropic", false),
+            ("gemini", false),
+        ] {
+            let mut state = with_custom();
+            state.snapshot.as_mut().unwrap().custom[0].wire_protocol = protocol.into();
+            let view = project(&state).custom[0].checklist.clone();
+            assert_eq!(view.can_discover, discover, "{protocol}");
+            assert_eq!(
+                html(project(&state)).contains("Rediscover models"),
+                discover
+            );
+        }
+    }
+
+    #[test]
+    fn large_custom_catalog_projects_in_linear_time() {
+        let mut provider = custom_provider();
+        let ids: Vec<String> = (0..20_000).map(|n| format!("vendor/model-{n}")).collect();
+        provider.models = ids
+            .iter()
+            .rev()
+            .map(|id| crate::models::CustomModel {
+                model_id: id.clone(),
+                display_label: id.clone(),
+                ..provider.models[0].clone()
+            })
+            .collect();
+        let discovery = provider.discovery.as_mut().unwrap();
+        discovery.models = ids.clone();
+        discovery.new_models = ids.clone();
+        let started = std::time::Instant::now();
+        let source = super::super::state::custom_checklist(&provider);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(source.items.len(), 20_000);
+        assert!(source.items.iter().all(|item| item.saved && item.new));
     }
 }

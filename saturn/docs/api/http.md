@@ -2261,11 +2261,41 @@ Every other provider keeps the static registry.
 
 ### POST /provider-keys/{provider}/discover
 
-Rerun model discovery for one provider, synchronously — the response waits for the provider's models API. Only discovery-capable providers (`anthropic`, `gemini`, `openai`, `deepseek`) accept it. In Settings → Providers & Models, expand a keyed provider and select **View all models** to run this refresh.
+Rerun model discovery for one provider, synchronously — the response waits for the provider's models API. Only discovery-capable providers (`anthropic`, `gemini`, `openai`, `deepseek`) accept it. In Settings → Models & providers, select a keyed provider and choose **Rediscover models** to run this refresh.
+
+Every successful run (background or rerun) records the provider's discovery time, the ids that run newly listed (an unchanged rerun keeps the previous marks; a first run marks none), and the ids ever listed that a built-in model row names (other unlisted ids are forgotten); `GET /provider-keys/{provider}/models` exposes them.
 
 **Response:** `{ "changed": bool }` — whether the discovered set changed (a change also emits `models.updated`).
 
 **Status:** 200 (refresh ran), 400 (unknown provider, or provider without discovery), 401 (no session), 404 (no key stored for this provider), 502 (the refresh failed — the provider's models API call errored, returned no models while a previous set existed, or the result couldn't be persisted; the previous set is kept either way).
+
+### GET /provider-keys/{provider}/models
+
+The provider's model checklist: its built-in and discovered-only `GET /models` rows (same ids, same order), with discovery bookkeeping and the user's hidden set.
+
+**Response:**
+```json
+{
+  "provider": "openai",
+  "discovery": true,
+  "discovered_at": 1764547200,
+  "models": [
+    { "id": "openai::gpt-5.2", "label": "gpt-5.2", "hidden": false, "listed": true, "new": true, "retired": false }
+  ]
+}
+```
+
+`discovery` = the provider has a discovery fetcher. `discovered_at` (unix seconds) is the last successful discovery, `null` before any. Per model: `hidden` = unchecked by the user; `listed` = in the latest discovery result; `new` = first listed by the latest run that changed the set; `retired` = listed by an earlier run but not the latest.
+
+**Status:** 200, 400 (`invalid_provider`), 401.
+
+### PUT /provider-keys/{provider}/models
+
+**Body:** `{ "hide": ["<id>", ...], "show": ["<id>", ...] }` (both optional). Hides or re-shows models of this provider. A hidden model is omitted from `GET /models` (so pickers stop offering it) unless a tier currently names it; it stays dispatchable, so agents, skills and tiers already pinned to it keep working. Hidden ids are per canvas. A save keeps hidden ids the catalog no longer lists, so a model that drops out and returns stays hidden. Tier self-heal never re-points a tier onto a hidden model. Emits `models.updated` with this provider.
+
+**Response:** the updated checklist (same shape as GET).
+
+**Status:** 200, 400 (`invalid_provider`; `unknown_model` when a `hide` id is not one of this provider's models; `invalid_body` when an id is in both lists, the lists hold more than 5000 ids together, or an unknown field is sent), 401.
 
 ### GET /models
 
@@ -2319,7 +2349,7 @@ Rerun model discovery for one provider, synchronously — the response waits for
 - `supports_images` — whether Saturn routes supported image MIME types natively for this resolved model family and declared wire adapter. Recognized families include future versions subject to explicit exceptions; `false` also covers unknown/unverified combinations; it does **not** claim the model intrinsically cannot see images or hear audio. Files remain accepted and use a reference to the original artifact when native routing is unverified. This PNG-derived routing hint does not guarantee native delivery for animated PNG or other image variants, nor does it promise GIF, PDF or audio support. Always present here; older Saturn omits it, so clients must default it to `true`.
 - `max_input_tokens` / `max_output_tokens` — context window and output cap from provider discovery or the managed catalog; **absent** when unknown (other custom models, non-discovered built-ins, OpenAI-discovered entries, older Saturn). Clients must treat missing fields as unknown.
 
-Order matches the compile-time registry (grouped by family, newest mainline first — the same order tier-heal prefers), then discovered-only models (every discovering provider, per-provider slices in store order), then custom-provider models. Visualizer regroups for display.
+Order matches the compile-time registry (grouped by family, newest mainline first — the same order tier-heal prefers), then discovered-only models (every discovering provider, per-provider slices in store order), then custom-provider models. Visualizer regroups for display. Built-in and discovered models a user hid with `PUT /provider-keys/{provider}/models` are omitted unless a tier names them.
 
 **Status:** 200 on success, 401 without session.
 
@@ -2339,7 +2369,7 @@ Per-tier model values (cheap/normal/powerful) and the default-tier selector live
 
 Stored values are **model strings as POSTed** (e.g. `"kimi-k2.6"`, `"claude-haiku-4-5"`, or a namespaced `"openai::kimi-k3"`). The runtime resolves values to genai model strings via the merged-built-ins-plus-`[models.*]` map.
 
-**Tier self-heal:** after every provider-key or custom-provider mutation (and once at startup), any tier pointing at a model that can no longer dispatch is re-pointed deterministically. Removing a catalog model first deletes that stale tier override, revealing the `saturn.toml` / compile default. If that default cannot dispatch, self-heal chooses built-in models whose BYOK slot is set first (registry order = preference order), then keyed custom models (each re-checked against the dispatch auth gate — a keyed row that still can't dispatch, e.g. a built-in genai-name collision, is never picked), preferring a `tier_hint` match. Every effective tier change emits `settings.tier_models_updated` with `set_by_user_id: "system"`, which makes the visualizer refetch the authoritative setting and show an auto-switch notice. Healed candidates persist to `settings`; falling back to the configured default leaves the removed override absent. No-op while every tier dispatches or when nothing is dispatchable, so explicit choices are never overwritten with a working key in place.
+**Tier self-heal:** after every provider-key or custom-provider mutation (and once at startup), any tier pointing at a model that can no longer dispatch is re-pointed deterministically. Removing a catalog model first deletes that stale tier override, revealing the `saturn.toml` / compile default. If that default cannot dispatch, self-heal chooses built-in models whose BYOK slot is set and that the user has not hidden first (registry order = preference order), then keyed custom models (each re-checked against the dispatch auth gate — a keyed row that still can't dispatch, e.g. a built-in genai-name collision, is never picked), preferring a `tier_hint` match. Every effective tier change emits `settings.tier_models_updated` with `set_by_user_id: "system"`, which makes the visualizer refetch the authoritative setting and show an auto-switch notice. Healed candidates persist to `settings`; falling back to the configured default leaves the removed override absent. No-op while every tier dispatches or when nothing is dispatchable, so explicit choices are never overwritten with a working key in place.
 
 ### GET /settings/tier-models
 
@@ -2689,6 +2719,12 @@ and permitted when it is not (otherwise the row would need DB surgery). `base_ur
       "has_key": true,
       "created_at": 0,
       "managed_by": "codex",          // omitted unless an OAuth sign-in owns the row
+      "discovery": {                  // omitted until discovery has run on this canvas
+        "discovered_at": 0,
+        "models": ["model-id"],
+        "new_models": ["model-id"],
+        "retired": ["model-id"]
+      },
       "models": [
         {
           "id": "string",
@@ -2704,7 +2740,7 @@ and permitted when it is not (otherwise the row would need DB surgery). `base_ur
 }
 ```
 
-`has_key` is a boolean only — the encrypted key value is never returned. `wire_protocol` is one of `openai`, `openai_resp`, `anthropic`, `gemini`.
+`has_key` is a boolean only — the encrypted key value is never returned. `wire_protocol` is one of `openai`, `openai_resp`, `anthropic`, `gemini`. `discovery` is the latest `POST /custom-providers/{id}/discover` result: `models` in listing order (discovered, not necessarily registered), `new_models` first listed by the latest run that changed the set (a first run marks none; an unchanged rerun keeps the previous marks), `retired` listed by an earlier run but not the latest. Discovery results are per canvas.
 
 **Status:** 200 (success), 401 (no session).
 
@@ -2746,11 +2782,11 @@ and permitted when it is not (otherwise the row would need DB surgery). `base_ur
 
 Deletes the provider and, via FK cascade, its registered custom models.
 
-**Status:** 204 (success), 401 (no session), 404 (`not_found`, no such provider), 409 (`provider_managed`, an OAuth sign-in owns this row and is enabled).
+**Status:** 204 (success), 401 (no session), 404 (`not_found`, no such provider), 409 (`provider_managed`, an OAuth sign-in owns this row and is enabled). Deleting also drops the provider's recorded discovery result.
 
 ### POST /custom-providers/test
 
-Connection test used by the add-provider flow: calls `GET {base_url}models` with the given key as a bearer token and parses an OpenAI-shaped model list. Does not persist anything.
+Connection test used by the add-provider flow: calls `GET {base_url}models` with the given key as a bearer token and parses an OpenAI-shaped model list. The URL passes the SSRF guard again at request time and the connection is pinned to the checked addresses; a response over 8 MB fails. Does not persist anything.
 
 **Body:**
 ```json
@@ -2767,7 +2803,7 @@ Connection test used by the add-provider flow: calls `GET {base_url}models` with
 }
 ```
 
-`status` is the upstream HTTP status code, or `null` if the request never completed (network/connect error). `models` is parsed from a `{"data": [{"id": "..."}]}` response body; empty on any non-2xx status or a body that doesn't match that shape. `error` is set whenever `ok` is `false`.
+`status` is the upstream HTTP status code, or `null` if the request never completed (network/connect error, request-time SSRF refusal, oversized body). `models` is parsed from a `{"data": [{"id": "..."}]}` response body; empty on any non-2xx status or a body that doesn't match that shape. `error` is set whenever `ok` is `false`.
 
 **Status:** 200 (test ran, check `ok` for the outcome), 400 (`invalid_base_url` when not `https://`, `ssrf_blocked`), 401 (no session).
 
@@ -2783,6 +2819,24 @@ Connection test used by the add-provider flow: calls `GET {base_url}models` with
 **Response:** `{ "id": "string" }`
 
 **Status:** 201 (created), 400 (`invalid_model_id`/`invalid_display_label` on empty field after trim, `invalid_model_id` when it contains `::`), 401 (no session), 404 (`not_found`, no such provider), 409 (`duplicate_model`, that `model_id` is already registered for this provider; `provider_managed`, an OAuth sign-in owns this row; `genai_name_taken`, another provider registers this model under the same wire protocol; `genai_name_reserved`, a built-in or operator-configured model already uses that name).
+
+### POST /custom-providers/{id}/models/batch
+
+**Body:** `{ "add": ["model-id", ...], "remove": ["model-id", ...] }` (both optional, at most 5000 ids in total).
+
+Registers and removes many models of one provider in one transaction: all apply or none do. Added models take their id as `display_label`. Removal unpins exactly like `DELETE /custom-models/{id}`. One `models.updated` and one tier self-heal follow the whole batch.
+
+**Response:** `{ "added": 2, "removed": 1 }`
+
+**Status:** 200, 400 (`invalid_model_id` for an empty id or one containing `::`; `invalid_batch` for a repeated id or an oversized batch), 401, 404 (`not_found`: no such provider, or a `remove` id is not registered), 409 (`duplicate_model`, `genai_name_taken`, `genai_name_reserved`, `provider_managed`). A per-model error message starts with the offending id (`"<id>: …"`).
+
+### POST /custom-providers/{id}/discover
+
+Lists the provider's models with its stored key (`GET {base_url}models`, OpenAI-shaped `{"data":[{"id":…}]}`, bearer auth when a key is set) and records the result; it registers and removes nothing. Only `openai` and `openai_resp` providers list models this way. The stored `base_url` passes the SSRF guard again, the connection is pinned to the checked addresses, and a listing over 8 MB fails. `retired` keeps only ids the provider still registers. A listing that finishes after its provider was deleted is not recorded; other canvases keep an unreachable copy of a deleted provider's result.
+
+**Response:** `{ "changed": bool, "discovery": { … } }` — `discovery` as in `GET /custom-providers`.
+
+**Status:** 200, 400 (`discovery_unsupported` for an `anthropic` or `gemini` provider; `ssrf_blocked`/`invalid_base_url`), 401, 404 (`not_found`, including a provider deleted mid-listing), 409 (`provider_managed`), 502 (`discovery_failed`: the upstream call failed, was refused at request time, returned non-2xx, exceeded 8 MB, or listed no models; the previous result is kept), 500 (the stored key cannot be decrypted).
 
 ### DELETE /custom-models/{id}
 

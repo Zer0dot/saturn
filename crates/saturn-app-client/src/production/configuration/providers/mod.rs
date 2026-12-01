@@ -5,11 +5,11 @@ pub(super) mod state;
 pub(super) use guard::Guards;
 
 use super::sections::{SectionGuardCommand, SectionSession, SectionsInput, SectionsOutput};
-use crate::helpers::provider_models::is_builtin;
+use crate::helpers::provider_models::{is_builtin, supports_discovery};
 use crate::net::api;
 use dioxus::prelude::*;
 use saturn_app_client::surfaces::settings::{
-    providers::{ModelsProvidersView, ProviderIntent},
+    providers::{checklist, ModelsProvidersView, ProviderIntent},
     Category,
 };
 use state::{Snapshot, State};
@@ -72,6 +72,15 @@ impl Context {
             match result { Ok(fresh) => { state.snapshot = Some(fresh); state.error = None; }
                 Err(_) => state.error = Some("Could not load provider/model settings. Existing drafts are retained; refresh to retry.".into()) }
         });
+    }
+    fn checklist_ui(mut self, row: &str, edit: impl FnOnce(&mut checklist::ChecklistUi)) {
+        edit(
+            self.state
+                .write()
+                .checklist_ui
+                .entry(row.into())
+                .or_default(),
+        );
     }
     fn discard(mut self, target: &str) -> bool {
         self.live() && self.state.write().discard(target)
@@ -176,21 +185,36 @@ impl Context {
                 }
                 state.guards.edit("custom:new", true);
             }
-            ModelField(id, label, value) => {
-                let mut state = self.state;
-                let mut state = state.write();
-                if state.guards.busy() {
-                    return;
-                }
-                let draft = state.model_drafts.entry(id.clone()).or_default();
-                if label {
-                    draft.1 = value;
-                } else {
-                    draft.0 = value;
-                }
-                let dirty = !draft.0.is_empty() || !draft.1.is_empty();
-                state.guards.edit(&format!("custom-model:{id}"), dirty);
+            ModelChecked(row, id, checked) => {
+                self.state.write().edit_checklist(&row, |draft, items, _| {
+                    draft.set_checked(items, &id, checked)
+                });
             }
+            UncheckAll(row) => {
+                self.state
+                    .write()
+                    .edit_checklist(&row, |draft, items, _| draft.uncheck_saved(items));
+            }
+            CheckAllShown(row) => {
+                self.state.write().edit_checklist(&row, |draft, items, ui| {
+                    for id in checklist::shown_ids(items, ui) {
+                        draft.set_checked(items, &id, true);
+                    }
+                });
+            }
+            AddManual(row) => {
+                self.state.write().edit_checklist(&row, |draft, items, ui| {
+                    if draft.add_manual(items, &ui.manual_input) {
+                        ui.manual_input.clear();
+                    }
+                });
+            }
+            OtherQuery(row, value) => self.checklist_ui(&row, |ui| ui.query = value),
+            OtherSort(row, value) => self.checklist_ui(&row, |ui| {
+                ui.sort = checklist::ChecklistSort::parse(&value);
+            }),
+            OtherOpen(row, open) => self.checklist_ui(&row, |ui| ui.open = open),
+            ManualModel(row, value) => self.checklist_ui(&row, |ui| ui.manual_input = value),
             ContextField(key, field, value) => {
                 let mut state = self.state;
                 let mut state = state.write();
@@ -235,8 +259,17 @@ impl Context {
     }
 }
 async fn fetch() -> Result<Snapshot, String> {
+    let keys = api::fetch_provider_keys().await?;
+    let mut catalogs = std::collections::BTreeMap::new();
+    for provider in crate::helpers::provider_models::PROVIDERS {
+        if keys.get(provider.id) && supports_discovery(provider.id) {
+            if let Some(catalog) = api::fetch_provider_catalog(provider.id).await? {
+                catalogs.insert(provider.id.to_string(), catalog);
+            }
+        }
+    }
     Ok(Snapshot {
-        keys: api::fetch_provider_keys().await?,
+        keys,
         custom: api::fetch_custom_providers().await?,
         models: api::fetch_models().await?,
         tiers: api::fetch_tier_models().await?,
@@ -245,6 +278,7 @@ async fn fetch() -> Result<Snapshot, String> {
         context: api::fetch_model_context().await?,
         codex: api::fetch_codex_status().await?,
         claude: api::fetch_claude_status().await?,
+        catalogs,
     })
 }
 
@@ -307,13 +341,12 @@ pub fn use_sections(input: SectionsInput) -> SectionsOutput {
         };
         if target.starts_with("provider:")
             || target.starts_with("custom:")
-            || target.starts_with("custom-model:")
             || target.starts_with("context:")
             || target.starts_with("tier:")
             || target.starts_with("codex:")
             || target.starts_with("claude:")
             || target.starts_with("models:")
-            || target.starts_with("model:")
+            || target.starts_with("discover:")
         {
             model_guard.call(command)
         } else {

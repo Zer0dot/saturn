@@ -7,6 +7,7 @@ pub(super) enum Surface {
     Shell,
     Conversation,
     Settings,
+    Providers,
     Loadout,
     Composed,
 }
@@ -19,6 +20,7 @@ impl Surface {
             Self::Shell,
             Self::Conversation,
             Self::Settings,
+            Self::Providers,
             Self::Loadout,
             Self::Composed,
         ]
@@ -30,6 +32,7 @@ impl Surface {
             Self::Shell => "shell",
             Self::Conversation => "conversation",
             Self::Settings => "settings",
+            Self::Providers => "providers",
             Self::Loadout => "loadout",
             Self::Composed => "composed",
         }
@@ -41,6 +44,7 @@ impl Surface {
             Self::Shell => "Shell",
             Self::Conversation => "Conversation",
             Self::Settings => "Settings",
+            Self::Providers => "Provider models",
             Self::Loadout => "Loadout",
             Self::Composed => "Composed app",
         }
@@ -51,6 +55,7 @@ impl Surface {
             Some("shell") => Self::Shell,
             Some("conversation") => Self::Conversation,
             Some("settings") => Self::Settings,
+            Some("providers") => Self::Providers,
             Some("loadout") => Self::Loadout,
             Some("composed") => Self::Composed,
             _ => Self::Foundation,
@@ -84,6 +89,12 @@ impl Surface {
                 rsx! { saturn_app_client::surfaces::loadout::preview::LoadoutPreview {} }
             }
             Self::Settings => rsx! { super::composed::SettingsWithEditor {} },
+            Self::Providers => rsx! {
+                document::Stylesheet { href: asset!("/assets/ui-settings.css") }
+                div { class: "saturn-ui",
+                    saturn_app_client::surfaces::settings::providers::preview::ProviderModelsPreview {}
+                }
+            },
             Self::Composed => rsx! { super::composed::ComposedPreview {} },
         }
     }
@@ -100,6 +111,7 @@ mod tests {
             Surface::Shell,
             Surface::Conversation,
             Surface::Settings,
+            Surface::Providers,
             Surface::Loadout,
             Surface::Composed,
         ] {
@@ -117,6 +129,7 @@ mod tests {
             Surface::Shell,
             Surface::Conversation,
             Surface::Settings,
+            Surface::Providers,
             Surface::Loadout,
             Surface::Composed,
         ] {
