@@ -635,6 +635,64 @@ impl ConversationFixture {
     }
 }
 
+/// Gallery picker: `(binding, effort)` where effort `""` is Default.
+pub fn model_picker_fixture(binding: &str, effort: &str) -> ModelPickerDisplay {
+    let row = |value: &str, title: &str, detail: Option<&str>, selected: bool| ModelPickerRow {
+        value: value.into(),
+        title: title.into(),
+        detail: detail.map(String::from),
+        selected,
+    };
+    let tiers = [
+        ("cheap", "Fast", "flash-lite"),
+        ("normal", "Normal", "gemini-4-neon"),
+        ("powerful", "Powerful", "opus-9"),
+    ];
+    let label = tiers
+        .iter()
+        .find(|(value, _, _)| *value == binding)
+        .map_or_else(
+            || binding.to_string(),
+            |(_, title, model)| format!("{title} · {model}"),
+        );
+    let mut efforts: Vec<_> = [("low", "Low"), ("medium", "Medium"), ("high", "High")]
+        .iter()
+        .map(|(value, title)| row(value, title, None, effort == *value))
+        .collect();
+    efforts.push(row("", "Default", None, effort.is_empty()));
+    let models = |names: &[&str]| {
+        names
+            .iter()
+            .map(|id| row(id, id, None, binding == *id))
+            .collect()
+    };
+    ModelPickerDisplay {
+        id: "conversation-fixture-model-picker".into(),
+        label,
+        effort: Some(
+            efforts
+                .iter()
+                .find(|row| row.selected)
+                .map_or("Default".into(), |row| row.title.clone()),
+        ),
+        tiers: tiers
+            .iter()
+            .map(|(value, title, model)| row(value, title, Some(model), binding == *value))
+            .collect(),
+        efforts,
+        groups: vec![
+            ModelPickerGroup {
+                name: "Google".into(),
+                models: models(&["gemini-4-neon", "flash-lite"]),
+            },
+            ModelPickerGroup {
+                name: "Anthropic".into(),
+                models: models(&["opus-9"]),
+            },
+        ],
+        disabled: false,
+    }
+}
 pub fn selected_names(selection: AttachmentSelection) -> Vec<String> {
     match selection {
         AttachmentSelection::Files { files, .. } => files.iter().map(|file| file.name()).collect(),
@@ -664,6 +722,7 @@ pub fn selected_names(selection: AttachmentSelection) -> Vec<String> {
 pub fn ConversationPreview() -> Element {
     let mut fixture = use_signal(|| ConversationFixture::new("Working"));
     let clipboard = use_signal(ClipboardFixture::default);
+    let mut picked = use_signal(|| ("normal".to_string(), String::new()));
     rsx! {
         document::Stylesheet { href: asset!("/assets/ui-conversation.css") }
         div { class: "ui-conversation cv-preview",
@@ -734,6 +793,13 @@ pub fn ConversationPreview() -> Element {
             Composer { display: fixture.read().composer.clone(), on_intent: move |intent| fixture.write().composer_intent(intent),
                 on_attachments: move |selection| fixture.write().select_attachments(selection)
             }
+            ModelPicker { display: model_picker_fixture(&picked.read().0, &picked.read().1), on_intent: move |intent| {
+                let mut picked = picked.write();
+                match intent {
+                    ModelPickerIntent::Tier(value) | ModelPickerIntent::Model(value) => picked.0 = value,
+                    ModelPickerIntent::Effort(value) => picked.1 = value,
+                }
+            } }
             if let Some(attachment) = fixture.read().attachment_preview.clone() {
                 AttachmentPreview { id: "conversation-fixture-image-preview", attachment,
                     on_close: move |_| fixture.write().attachment_preview = None }

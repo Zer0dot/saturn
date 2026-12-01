@@ -453,10 +453,11 @@ impl Actions {
                                 == Some(options)
                     },
                     || {
-                        api::create_agent(
+                        api::create_bound_agent(
                             &title,
                             options.system_prompt.as_deref(),
                             options.model.as_deref(),
+                            options.model_tier.as_deref(),
                             options.reasoning_effort.as_deref(),
                         )
                     },

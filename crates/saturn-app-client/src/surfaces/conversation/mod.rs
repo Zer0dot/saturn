@@ -4,12 +4,16 @@ mod commands;
 mod content;
 mod focus;
 mod model;
+mod model_picker;
 mod scroll;
 mod sizing;
 mod views;
 
 pub use asks::InlineAsk;
 pub use model::*;
+pub use model_picker::{
+    ModelPicker, ModelPickerDisplay, ModelPickerGroup, ModelPickerIntent, ModelPickerRow,
+};
 pub use views::{
     ActivityView, AgentErrorNotice, AttachmentPreview, Composer, Conversation, RequestView,
 };

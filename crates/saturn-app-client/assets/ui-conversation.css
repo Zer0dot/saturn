@@ -294,3 +294,27 @@
 .saturn-ui .ui-conversation .cv-agent-error-body { flex: 1; min-width: 0; }
 .saturn-ui .ui-conversation .cv-agent-error-title { margin: 0 0 2px; font-size: 11px; font-weight: 600; color: var(--ui-danger); }
 .saturn-ui .ui-conversation .cv-agent-error-message { margin: 0; max-height: 30vh; overflow-y: auto; font: 12px/1.45 var(--ui-mono); white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ui-text); }
+.saturn-ui .cv-model-pick { display: flex; justify-content: flex-end; max-width: 740px; margin: 6px auto 0; }
+.saturn-ui [data-production-ui] .ui-shell-composer .cv-model-pick { max-width: none; }
+.saturn-ui .cv-model-trigger { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; min-width: 0; height: 28px; padding: 0 8px; border: 0; border-radius: 6px; background: transparent; font: inherit; font-size: 12px; cursor: pointer; }
+.saturn-ui .cv-model-trigger:hover:not(:disabled), .saturn-ui .cv-model-trigger:focus-visible { background: #1f1f1e; }
+.saturn-ui .cv-model-trigger:focus-visible { outline: 2px solid var(--ui-focus); outline-offset: 1px; }
+.saturn-ui .cv-model-trigger:disabled { opacity: .5; cursor: default; }
+.saturn-ui .cv-model-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ui-text); }
+.saturn-ui .cv-model-effort { flex: none; color: var(--ui-muted); }
+.saturn-ui .cv-model-caret { flex: none; color: #918b82; font-size: 11px; line-height: 1; transform: translateY(-2px); }
+.saturn-ui .cv-model-menu { position: fixed; inset: auto; margin: 0; width: 264px; max-width: calc(100vw - 16px); max-height: min(440px, calc(100dvh - 16px)); overflow: auto; flex-direction: column; padding: 5px; border: 1px solid var(--ui-border); border-radius: 10px; background: #18191a; color: var(--ui-text); box-shadow: 0 14px 36px rgb(0 0 0 / .48); font: 12px/1.35 var(--ui-font); scrollbar-width: thin; }
+.saturn-ui .cv-model-menu:popover-open { display: flex; }
+.saturn-ui .cv-model-submenu { width: 240px; }
+.saturn-ui .cv-model-row { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 32px; padding: 6px 9px; border: 0; border-radius: 6px; background: transparent; color: #d8d2c8; font: inherit; text-align: left; cursor: pointer; }
+.saturn-ui .cv-model-row:hover, .saturn-ui .cv-model-row:focus-visible { background: var(--ui-raised); outline: none; }
+.saturn-ui .cv-model-row-text { display: flex; flex: 1 1 auto; flex-direction: column; min-width: 0; }
+.saturn-ui .cv-model-row-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ui-text); }
+.saturn-ui .cv-model-row-detail { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ui-muted); font-size: 11px; }
+.saturn-ui .cv-model-check { flex: 0 0 14px; color: var(--ui-accent); text-align: center; }
+.saturn-ui .cv-model-sub .cv-model-row-title { flex: 1 1 auto; }
+.saturn-ui .cv-model-sub-value { flex: none; color: var(--ui-muted); }
+.saturn-ui .cv-model-chevron { flex: none; color: #918b82; }
+.saturn-ui .cv-model-divider { flex: none; height: 1px; margin: 5px 4px; background: #302e2a; }
+.saturn-ui .cv-model-group + .cv-model-group { margin-top: 4px; padding-top: 4px; border-top: 1px solid #302e2a; }
+.saturn-ui .cv-model-group-name { padding: 6px 9px 3px; color: #6f6b64; font-size: 10px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; }

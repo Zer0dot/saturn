@@ -32,6 +32,7 @@ impl Draft {
             title: sparse(&self.title),
             system_prompt: sparse(&self.prompt),
             model: self.model.clone(),
+            model_tier: None,
             reasoning_effort: self.effort.clone(),
             revision: self.revision,
         })

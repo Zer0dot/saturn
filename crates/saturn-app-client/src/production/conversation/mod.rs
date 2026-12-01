@@ -13,6 +13,7 @@ mod files;
 mod flow;
 mod handoff;
 mod history;
+mod model_pick;
 mod projection;
 mod queue;
 mod reconciliation;
@@ -27,7 +28,8 @@ use super::contract::{
 };
 use crate::models::{
     AgentStatus, AskUserState, CurrentUserState, DraftsState, GraphState, ModelsState,
-    ProviderKeysState, StreamingState, ToastKind, ToastState, UiState, UploadStatus,
+    ProviderKeysState, StreamingState, TierModelsState, ToastKind, ToastState, UiState,
+    UploadStatus,
 };
 use actions::{Actions, UploadFiles};
 use answers::{AnswerState, Answers, AnswersProps, SecureForm};
@@ -61,6 +63,14 @@ pub(super) fn use_conversation(
     let mut preview = use_signal(|| None::<AttachmentDisplay>);
     let streaming = use_context::<Signal<StreamingState>>();
     let mut clipboard = use_signal(clipboard::Clipboard::default);
+    let tiers = use_context::<Signal<TierModelsState>>();
+    let mut pick = use_signal(model_pick::Pick::load);
+    let picked_create = use_callback(move |target: CreateTarget| {
+        let options = create_resolver.peek().call(target)?;
+        let current = model_pick::effective(&pick.peek(), &models.peek(), &tiers.peek());
+        Some(model_pick::apply(options, &current))
+    });
+    let create_resolver = use_signal(|| picked_create);
     let identity = user.read().user.as_ref().map(|user| user.id.clone());
     // Synchronous admission closes the render→effect window for action callbacks.
     if flow.peek().session.user != identity || flow.peek().new_key.is_empty() {
@@ -515,6 +525,29 @@ pub(super) fn use_conversation(
     let session_revision = flow.read().session.revision;
     let mut retry_history = history.clone();
     let create_key = actions.flow.read().new_key.clone();
+    let picker = selected.is_none().then(|| {
+        let disabled = busy || waiting || actions.flow.read().busy(&create_key);
+        let (models, tiers) = (models.read(), tiers.read());
+        let current = model_pick::effective(&pick.read(), &models, &tiers);
+        model_pick::display(
+            "production-model-picker",
+            &current,
+            &models,
+            &tiers,
+            disabled,
+        )
+    });
+    let on_pick = use_callback(move |intent: ModelPickerIntent| {
+        let new_key = flow.peek().new_key.clone();
+        if flow.peek().busy(&new_key) {
+            return;
+        }
+        let (models, tiers) = (models.peek(), tiers.peek());
+        let current = model_pick::effective(&pick.peek(), &models, &tiers);
+        let next = model_pick::choose(&current, intent, &models, &tiers);
+        next.persist();
+        pick.set(next);
+    });
     let create_controls = CreateControls {
         target: selected
             .is_none()
@@ -545,6 +578,7 @@ pub(super) fn use_conversation(
                 } }
             }
             Composer { display, commands, ask_available, command_target, placeholder: if selected.is_none() { "What will you build next?" } else { "Message…" }, on_intent: on_composer, on_attachments }
+            if let Some(display) = picker { ModelPicker { display, on_intent: on_pick } }
         },
         overlays: rsx! {
             {controls.overlays}

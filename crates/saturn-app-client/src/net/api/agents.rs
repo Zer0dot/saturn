@@ -10,16 +10,19 @@ pub async fn create_agent(
     model: Option<&str>,
     reasoning_effort: Option<&str>,
 ) -> Result<AgentResponse, String> {
-    let mut body = serde_json::json!({ "title": title });
-    if let Some(sp) = system_prompt {
-        body["system_prompt"] = serde_json::json!(sp);
-    }
-    if let Some(m) = model {
-        body["model"] = serde_json::json!(m);
-    }
-    if let Some(e) = reasoning_effort {
-        body["reasoning_effort"] = serde_json::json!(e);
-    }
+    create_bound_agent(title, system_prompt, model, None, reasoning_effort).await
+}
+
+/// `create_agent` that may bind a symbolic `model_tier` instead of a pin.
+#[cfg_attr(not(feature = "ui-production"), allow(dead_code))]
+pub async fn create_bound_agent(
+    title: &str,
+    system_prompt: Option<&str>,
+    model: Option<&str>,
+    model_tier: Option<&str>,
+    reasoning_effort: Option<&str>,
+) -> Result<AgentResponse, String> {
+    let body = create_agent_body(title, system_prompt, model, model_tier, reasoning_effort);
     api_call(
         post(&format!("{BASE_URL}/agents")),
         Some(&body),
@@ -28,6 +31,29 @@ pub async fn create_agent(
         true,
     )
     .await
+}
+
+pub fn create_agent_body(
+    title: &str,
+    system_prompt: Option<&str>,
+    model: Option<&str>,
+    model_tier: Option<&str>,
+    reasoning_effort: Option<&str>,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({ "title": title });
+    if let Some(sp) = system_prompt {
+        body["system_prompt"] = serde_json::json!(sp);
+    }
+    if let Some(m) = model {
+        body["model"] = serde_json::json!(m);
+    }
+    if let Some(tier) = model_tier {
+        body["model_tier"] = serde_json::json!(tier);
+    }
+    if let Some(e) = reasoning_effort {
+        body["reasoning_effort"] = serde_json::json!(e);
+    }
+    body
 }
 
 /// Update an existing agent via PUT /agents/{id}. Partial update.

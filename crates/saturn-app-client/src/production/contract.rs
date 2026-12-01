@@ -59,6 +59,8 @@ pub(super) struct CreateOptions {
     pub title: Option<String>,
     pub system_prompt: Option<String>,
     pub model: Option<String>,
+    /// Symbolic tier binding; exclusive with `model`.
+    pub model_tier: Option<String>,
     pub reasoning_effort: Option<String>,
     pub revision: u64,
 }
