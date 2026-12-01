@@ -427,7 +427,11 @@ fn AssistantMessageView(
     rsx! {
         article { class: if latest { "cv-assistant cv-latest-assistant" } else { "cv-assistant" }, aria_label: agent_name,
             MessageBody { text: text.clone(), attachments, on_intent }
-            if streaming { span { class: "cv-streaming", role: "status", "Writing…" } }
+            if streaming {
+                div { class: "cv-message-actions cv-message-status",
+                    span { class: "cv-streaming", role: "status", "Writing…" }
+                }
+            }
             else {
                 div { class: "cv-message-actions",
                     MessageDate { date: recorded_date }

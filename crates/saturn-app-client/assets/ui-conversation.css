@@ -25,6 +25,8 @@
 .saturn-ui .ui-conversation :is(.cv-human,.cv-assistant):is(:hover,:focus-within) > .cv-message-actions { opacity: 1; pointer-events: auto; }
 .saturn-ui .ui-conversation .cv-assistant > .cv-message-actions { left: 0; right: auto; }
 .saturn-ui .ui-conversation .cv-latest-assistant > .cv-message-actions { opacity: 1; pointer-events: auto; }
+/* Streaming status uses the out-of-flow action slot: no resize on settle. */
+.saturn-ui .ui-conversation .cv-assistant > .cv-message-status { align-items: center; opacity: 1; }
 .saturn-ui .ui-conversation .cv-message-actions .cv-edit-button { display: grid; place-items: center; width: 27px; height: 27px; min-height: 27px; padding: 0; border-radius: 5px; color: #8a857d; }
 .saturn-ui .ui-conversation .cv-message-actions .cv-edit-button svg { width: 14px; height: 14px; }
 .saturn-ui .ui-conversation .cv-message-actions .cv-edit-button:is(:hover,:focus-visible) { background: #292722; color: #eedbb9; outline: 1px solid #625640; outline-offset: 0; }

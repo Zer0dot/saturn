@@ -1656,3 +1656,67 @@ fn ordinary_delivering_answer_keeps_submit_disabled_without_spinner() {
     assert!(!html.contains("Submitting answer…"));
     assert!(!html.contains("aria-busy=\"true\""));
 }
+
+#[test]
+fn streaming_status_and_settled_actions_share_the_out_of_flow_footer_slot() {
+    fn assistant(streaming: bool) -> String {
+        let html = if streaming {
+            render(|| {
+                let mut display = conversation();
+                display.entries = vec![TranscriptEntry::Assistant {
+                    id: "reply".into(),
+                    text: "Reading the file".into(),
+                    attachments: vec![],
+                    streaming: true,
+                }];
+                rsx! { Conversation { display, on_intent: |_| {}, on_copy: |_| {} } }
+            })
+        } else {
+            render(|| {
+                let mut display = conversation();
+                display.entries = vec![TranscriptEntry::Assistant {
+                    id: "reply".into(),
+                    text: "Reading the file".into(),
+                    attachments: vec![],
+                    streaming: false,
+                }];
+                rsx! { Conversation { display, on_intent: |_| {}, on_copy: |_| {} } }
+            })
+        };
+        let start = html.find("<article").unwrap();
+        let end = html[start..].find("</article>").unwrap() + start;
+        html[start..end].to_owned()
+    }
+    let footer = |article: &str| {
+        let body = article.find("cv-markdown").unwrap();
+        let slot = article.find("<div class=\"cv-message-actions").unwrap();
+        assert!(body < slot, "{article}");
+        assert_eq!(
+            article.matches("cv-message-actions").count(),
+            1,
+            "{article}"
+        );
+        article[body..slot].to_owned()
+    };
+    let streaming = assistant(true);
+    let settled = assistant(false);
+    assert!(
+        streaming.contains(
+            "<div class=\"cv-message-actions cv-message-status\"><span class=\"cv-streaming\""
+        ),
+        "{streaming}"
+    );
+    assert!(!footer(&streaming).contains("cv-streaming"), "{streaming}");
+    assert!(settled.contains("cv-message-date") || settled.contains("Copy message"));
+    assert_eq!(footer(&streaming), footer(&settled));
+    let css = include_str!("../../../assets/ui-conversation.css");
+    let rule = |selector: &str| {
+        let start = css.find(&format!("{selector} {{")).unwrap();
+        css[start..start + css[start..].find('}').unwrap()].to_owned()
+    };
+    assert!(rule(".saturn-ui .ui-conversation .cv-message-actions").contains("position: absolute"));
+    assert!(
+        !rule(".saturn-ui .ui-conversation .cv-assistant > .cv-message-status")
+            .contains("position")
+    );
+}
