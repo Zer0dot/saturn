@@ -796,7 +796,8 @@ fn resolve_bundle(cfg: &Config, ncfg: &NativeConfig) -> Result<Bundle> {
     }
 }
 
-/// Protected from agent file tools: launcher secrets, run dir and state.
+/// Protected from agent file tools: launcher secrets, run dir, state, logs,
+/// Caddy's keys and any microVM data image left beside the native tree.
 fn protected_paths(cfg: &Config, layout: &Layout) -> Vec<PathBuf> {
     let mut paths = vec![
         layout.state(),
@@ -804,6 +805,11 @@ fn protected_paths(cfg: &Config, layout: &Layout) -> Vec<PathBuf> {
         layout.config(),
         layout.caddyfile(),
         layout.bundles(),
+        layout.logs(),
+        layout.caddy_home(),
+        cfg.data_image(),
+        cfg.data_dir.join("data-locked.img"),
+        cfg.data_dir.join(MODE_FILE),
         cfg.run_dir.clone(),
     ];
     paths.extend(cfg.secrets_file.parent().map(Path::to_path_buf));

@@ -517,10 +517,20 @@ fn protected_paths_cover_secrets_state_and_generated_config() {
     for want in [
         layout.state(),
         layout.config(),
+        layout.logs(),
+        layout.root.join("caddy"),
+        cfg.data_dir.join("data.img"),
+        cfg.data_dir.join("data-locked.img"),
         cfg.run_dir.clone(),
         cfg.secrets_file.parent().unwrap().to_path_buf(),
     ] {
         assert!(paths.contains(&want), "{want:?} not in {paths:?}");
+    }
+    for readable in [layout.workspace(), layout.uploads()] {
+        assert!(
+            !paths.iter().any(|p| readable.starts_with(p)),
+            "{readable:?} must stay readable"
+        );
     }
 }
 

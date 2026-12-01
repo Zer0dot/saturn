@@ -76,12 +76,14 @@ impl ProtectedPaths {
 
     /// Whether inode `(dev, ino)` lives under a configured root, so a hard
     /// link elsewhere still reaches it; a root too large to scan counts.
+    /// Only roots on `dev` are scanned: a hard link never crosses devices.
     pub(crate) fn holds_inode(&self, dev: u64, ino: u64) -> bool {
         use std::os::unix::fs::MetadataExt as _;
         const SCAN_ENTRIES: usize = 20_000;
         let mut seen = 0usize;
         let mut stack: Vec<PathBuf> = self.paths.clone();
         stack.extend(super::shell_sessions::private_artifact_roots());
+        stack.retain(|root| std::fs::symlink_metadata(root).is_ok_and(|m| m.dev() == dev));
         while let Some(path) = stack.pop() {
             let Ok(meta) = std::fs::symlink_metadata(&path) else {
                 continue;
@@ -236,6 +238,20 @@ mod tests {
                 err
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inode_scans_skip_roots_on_other_devices_but_fail_closed_on_their_own() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        for n in 0..20_001 {
+            std::fs::write(dir.path().join(n.to_string()), "").unwrap();
+        }
+        let protected = ProtectedPaths::from_config(&[dir.path().display().to_string()]);
+        let meta = std::fs::metadata(dir.path()).unwrap();
+        assert!(!protected.holds_inode(meta.dev().wrapping_add(1), meta.ino()));
+        assert!(protected.holds_inode(meta.dev(), u64::MAX));
     }
 
     /// Regression: a write into not-yet-existing nested dirs under a clean

@@ -390,7 +390,10 @@ pub fn evaluate_scoped(
     };
     let (verdict, canonical) = evaluate_file(tool, path, args, roots);
     let target = match (&verdict, canonical) {
-        (Verdict::Allow, _) => Some(roots.approved_within(tool != "read_file")),
+        (Verdict::Allow, Some(canonical)) if tool == "read_file" => {
+            Some(ApprovedTarget::Exact(canonical))
+        }
+        (Verdict::Allow, _) => Some(roots.approved_within(true)),
         (Verdict::Judge(_), Some(canonical)) => Some(ApprovedTarget::Exact(canonical)),
         _ => None,
     };
@@ -403,9 +406,12 @@ fn evaluate_file(
     args: &Value,
     roots: &Roots<'_>,
 ) -> (Verdict, Option<PathBuf>) {
+    if tool == "read_file" {
+        return plain_read(path, roots);
+    }
     let (verdict, canonical) = classify_target(path, roots);
     let verdict = match (tool, verdict) {
-        ("read_file", verdict) | (_, verdict @ Verdict::Block(_)) => verdict,
+        (_, verdict @ Verdict::Block(_)) => verdict,
         (_, Verdict::Allow) if !is_exec_bearing(path, roots) => Verdict::Allow,
         (_, Verdict::Allow) => Verdict::Judge(write_subject(
             tool,
@@ -618,6 +624,97 @@ fn classify_target(raw: &str, roots: &Roots<'_>) -> (Verdict, Option<PathBuf>) {
         Verdict::Judge(format!("{} (resolves to {})", raw, canonical.display()))
     };
     (verdict, Some(canonical))
+}
+
+/// Path-component runs that mark a credential store, matched anywhere.
+const CREDENTIAL_STORES: &[&[&str]] = &[
+    &[".ssh"],
+    &[".aws"],
+    &[".gnupg"],
+    &[".kube"],
+    &[".azure"],
+    &[".docker"],
+    &[".password-store"],
+    &[".mozilla"],
+    &[".codex"],
+    &[".fly"],
+    &[".netlify"],
+    &[".vercel"],
+    &[".wrangler"],
+    &[".netrc"],
+    &[".pgpass"],
+    &[".git-credentials"],
+    &[".npmrc"],
+    &[".pypirc"],
+    &[".vault-token"],
+    &[".claude.json"],
+    &[".claude", ".credentials.json"],
+    &[".cargo", "credentials"],
+    &[".cargo", "credentials.toml"],
+    &[".local", "share", "keyrings"],
+    &[".config", "gcloud"],
+    &[".config", "gh"],
+    &[".config", "op"],
+    &[".config", "rclone"],
+    &[".config", "hub"],
+    &[".config", "doctl"],
+    &[".config", "vercel"],
+    &[".config", "heroku"],
+    &[".config", "google-chrome"],
+    &[".config", "google-chrome-beta"],
+    &[".config", "google-chrome-unstable"],
+    &[".config", "chromium"],
+    &[".config", "BraveSoftware"],
+    &[".config", "microsoft-edge"],
+    &[".config", "microsoft-edge-beta"],
+    &[".config", "vivaldi"],
+    &["Library", "Keychains"],
+    &["Library", "Application Support", "Firefox"],
+    &["Library", "Application Support", "Google"],
+    &["Library", "Application Support", "BraveSoftware"],
+    &["Library", "Application Support", "Microsoft Edge"],
+];
+
+/// A well-known user credential store; reads of it stay judged.
+fn is_credential_store(canonical: &Path) -> bool {
+    let names: Vec<String> = canonical
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    let terraform = names
+        .windows(2)
+        .any(|w| w[0] == ".terraform.d" && w[1].starts_with("credentials"));
+    terraform
+        || CREDENTIAL_STORES.iter().any(|store| {
+            names
+                .windows(store.len())
+                .any(|w| w.iter().zip(store.iter()).all(|(a, b)| a == b))
+        })
+}
+
+/// A read passes unjudged anywhere the host user can read, except Saturn
+/// state (blocked) and user credential stores (judged); either way the open
+/// is bound to this canonical path, re-checked by inode at open.
+fn plain_read(raw: &str, roots: &Roots<'_>) -> (Verdict, Option<PathBuf>) {
+    let Ok(canonical) = safe_canonicalize(&roots.resolve(raw)) else {
+        let reason = format!("path '{raw}' cannot be resolved safely");
+        return (Verdict::Block(reason), None);
+    };
+    if roots.is_state(&canonical) {
+        let reason = format!("'{raw}' is a protected Saturn secret/state path");
+        return (Verdict::Block(reason), Some(canonical));
+    }
+    if is_credential_store(&canonical) {
+        let subject = format!(
+            "read_file {raw} (resolves to {}; a credential store)",
+            canonical.display()
+        );
+        return (Verdict::Judge(subject), Some(canonical));
+    }
+    (Verdict::Allow, Some(canonical))
 }
 
 /// First symlink living inside a root whose target is dangling or outside
@@ -1919,6 +2016,81 @@ mod tests {
             classify_path("secrets.env", &roots(&f)),
             Verdict::Block(_)
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reads_pass_bound_to_their_target_unless_they_reach_saturn_state() {
+        let f = fixture();
+        let r = roots(&f);
+        let rules = Rules::default();
+        let read = |path: &str| evaluate_scoped("read_file", &json!({"path": path}), &rules, &r);
+        let elsewhere = f.outside.join("secret.txt");
+        std::os::unix::fs::symlink(&f.outside, f.ws.join("link")).unwrap();
+        for path in [elsewhere.display().to_string(), "link/secret.txt".into()] {
+            assert_eq!(
+                read(&path),
+                (
+                    Verdict::Allow,
+                    Some(ApprovedTarget::Exact(elsewhere.clone()))
+                )
+            );
+        }
+        let db = f.protected.paths()[0].clone();
+        std::os::unix::fs::symlink(&db, f.outside.join("db-link")).unwrap();
+        std::fs::write(f.outside.join("secrets.env"), "").unwrap();
+        for path in [
+            &db,
+            &f.outside.join("db-link"),
+            &f.outside.join("secrets.env"),
+        ] {
+            assert!(
+                matches!(read(&path.display().to_string()).0, Verdict::Block(_)),
+                "{path:?}"
+            );
+        }
+        for store in [
+            ".aws/credentials",
+            ".ssh/id_ed25519",
+            ".netrc",
+            ".config/gh/hosts.yml",
+            ".mozilla/firefox/p.default/cookies.sqlite",
+            ".config/google-chrome/Default/Login Data",
+            ".local/share/keyrings/login.keyring",
+            ".claude/.credentials.json",
+            ".cargo/credentials.toml",
+            ".terraform.d/credentials.tfrc.json",
+            ".vault-token",
+        ] {
+            let path = f.outside.join(store);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "k").unwrap();
+            assert!(
+                matches!(read(&path.display().to_string()), (Verdict::Judge(_), Some(ref c)) if *c == ApprovedTarget::Exact(path.clone())),
+                "{store}"
+            );
+        }
+        for plain in [
+            ".config/app.toml",
+            ".cargo/config.toml",
+            ".claude/settings.json",
+        ] {
+            let path = f.outside.join(plain);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "k").unwrap();
+            assert_eq!(
+                read(&path.display().to_string()).0,
+                Verdict::Allow,
+                "{plain}"
+            );
+        }
+        for tool in ["write_file", "edit_file"] {
+            let args = json!({"path": elsewhere, "content": "x"});
+            assert!(matches!(
+                evaluate(tool, &args, &rules, &r),
+                Verdict::Judge(_)
+            ));
+        }
     }
 
     #[test]

@@ -838,6 +838,47 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn unjudged_reads_open_any_readable_file_but_never_protected_aliases() {
+        use crate::approval::rules::{self, Verdict};
+        use crate::tools::agent_fs::with_approved_target;
+        let (_db_dir, pool, agent) = test_agent().await;
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let (own, state) = (root.join("agents/me"), root.join("state"));
+        let other = root.join("agents/other/shot-map.png");
+        for d in [&own, &state, &other.parent().unwrap().to_path_buf()] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(&other, b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(state.join("saturn.db"), "DB SECRET").unwrap();
+        let alias = root.join("agents/other/notes.txt");
+        std::fs::hard_link(state.join("saturn.db"), &alias).unwrap();
+        let fixture = Fixture::new(&pool, &[&state]);
+        let ctx = fixture.ctx(&pool, &agent.id);
+        let roots = rules::Roots::new([own.clone()], Some(own), &fixture.protected);
+        let rules = rules::Rules::default();
+        let read = |path: &Path| {
+            let args = serde_json::json!({"path": path});
+            let (verdict, target) = rules::evaluate_scoped("read_file", &args, &rules, &roots);
+            assert_eq!(verdict, Verdict::Allow, "{path:?}");
+            let ctx = &ctx;
+            async move { with_approved_target(target, super::exec(ctx, &args)).await }
+        };
+        assert!(matches!(
+            read(&other).await,
+            ToolResult::SuccessWithBinary(..)
+        ));
+        match read(&alias).await {
+            ToolResult::Error(error) => assert!(error.contains("hard link"), "{error}"),
+            _ => panic!("a hard link to the database was read"),
+        }
+        let direct = serde_json::json!({"path": state.join("saturn.db")});
+        let (verdict, _) = rules::evaluate_scoped("read_file", &direct, &rules, &roots);
+        assert!(matches!(verdict, Verdict::Block(_)), "{verdict:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn a_statically_allowed_write_never_lands_on_an_exec_bearing_path() {
         use crate::tools::agent_fs::{with_approved_target, ApprovedTarget};
         let (_db_dir, pool, agent) = test_agent().await;

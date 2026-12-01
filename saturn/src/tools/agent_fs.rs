@@ -1268,12 +1268,16 @@ mod tests {
         std::fs::write(&note, "ok").unwrap();
         let rules = rules::Rules::default();
         let (verdict, within) =
-            rules::evaluate_scoped("read_file", &json_args(&note), &rules, &roots);
+            rules::evaluate_scoped("write_file", &json_args(&note), &rules, &roots);
         assert_eq!(verdict, rules::Verdict::Allow);
         let (verdict, exact) =
             rules::evaluate_scoped("read_file", &json_args(&judged), &rules, &roots);
-        assert!(matches!(verdict, rules::Verdict::Judge(_)));
+        assert_eq!(verdict, rules::Verdict::Allow);
         assert_eq!(exact, Some(ApprovedTarget::Exact(judged.clone())));
+        let (verdict, judged_write) =
+            rules::evaluate_scoped("write_file", &json_args(&judged), &rules, &roots);
+        assert!(matches!(verdict, rules::Verdict::Judge(_)));
+        assert_eq!(judged_write, Some(ApprovedTarget::Exact(judged.clone())));
         let policy = |approved| OpenPolicy {
             sandbox: Default::default(),
             protected: Default::default(),

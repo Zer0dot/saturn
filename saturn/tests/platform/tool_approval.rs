@@ -517,7 +517,13 @@ async fn classifier_timeout_and_garbage_fail_closed() {
     assert_eq!(
         approval::classifier::judge(
             Some(&model),
-            approval::classifier::build_prompt("r", &[], &[], &[], "t", "call")
+            approval::classifier::judged_prompt(
+                "r",
+                &approval::Authority::default(),
+                &[],
+                "t",
+                "call"
+            )
         )
         .await,
         approval::Decision::Block {
@@ -538,7 +544,13 @@ async fn classifier_timeout_and_garbage_fail_closed() {
     assert!(matches!(
         approval::classifier::judge(
             Some(&model),
-            approval::classifier::build_prompt("r", &[], &[], &[], "t", "call")
+            approval::classifier::judged_prompt(
+                "r",
+                &approval::Authority::default(),
+                &[],
+                "t",
+                "call"
+            )
         )
         .await,
         approval::Decision::Block {
