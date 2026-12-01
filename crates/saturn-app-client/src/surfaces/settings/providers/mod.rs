@@ -4,7 +4,7 @@ use dioxus::prelude::*;
 pub mod ladder;
 pub use ladder::{LadderData, LadderModel, LadderRow, TierLadder};
 
-#[derive(Clone, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct FormStatus {
     pub pending: bool,
     pub dirty: bool,
@@ -51,6 +51,8 @@ pub struct ProviderRow {
     pub model_count: usize,
     pub models: Vec<String>,
     pub can_discover: bool,
+    /// Takes a key but serves no models (Jev scores tool approvals).
+    pub key_only: bool,
     pub status: FormStatus,
 }
 #[derive(Clone, Default, PartialEq)]
@@ -192,7 +194,9 @@ pub fn provider_rows(data: &ModelsProvidersData) -> Vec<ListRow> {
         .map(|row| ListRow {
             id: row.id.clone(),
             name: row.label.clone(),
-            status: if row.configured {
+            status: if row.configured && row.key_only {
+                "Key set · tool approval scoring".into()
+            } else if row.configured {
                 format!("Key set · {} models", row.model_count)
             } else {
                 "Needs key".into()
@@ -326,7 +330,10 @@ fn inspector(
             section { class: "provider-card", key: "{row.id}", "data-provider": row.id.clone(),
                 h3 { "{row.label}" }
                 p { class: "settings-help", if row.configured { "Key configured · not connection-tested" } else { "No key configured" }
-                    " · {row.model_count} catalog models" }
+                    if !row.key_only { " · {row.model_count} catalog models" } }
+                if row.key_only {
+                    p { class: "settings-help", "Scores auto-mode tool calls (Settings → Tool approval); serves no models." }
+                }
                 p { class: "settings-help", "Keys are write-only. Saved means configured, not verified. Provider changes apply to later model requests." }
                 Field { id: format!("provider-key-{}", row.id), label: "New API key", value: row.key.clone(), secret: true,
                     disabled: row.status.pending, oninput: { let id = row.id.clone(); move |value| on_intent.call(ProviderIntent::Key(id.clone(), value)) } }
@@ -342,8 +349,10 @@ fn inspector(
                             onclick: { let id = row.id.clone(); move |_| on_intent.call(ProviderIntent::RemoveKey(id.clone())) } }
                     }
                 }
-                details { summary { "View catalog models" }
-                    ul { class: "provider-model-list", for model in row.models { li { "{model}" } } }
+                if !row.key_only {
+                    details { summary { "View catalog models" }
+                        ul { class: "provider-model-list", for model in row.models { li { "{model}" } } }
+                    }
                 }
                 FormFeedback { status: row.status.clone() }
             }

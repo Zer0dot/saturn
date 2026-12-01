@@ -3,39 +3,13 @@ use dioxus::prelude::*;
 use super::SettingsSection;
 use crate::helpers::errors::report_api_error;
 use crate::models::{
-    judgment_summary, parse_jev_allow_below, ModelsState, ProviderKeysState, SecondLayerSettings,
+    clean_rules as clean, judgment_summary, parse_jev_allow_below, relative_time,
+    save_error_message as parse_api_error, ModelsState, ProviderKeysState, SecondLayerSettings,
     TierModelsState, ToastKind, ToastState, ToolApprovalDecision, ToolApprovalRevision,
-    ToolApprovalRules, ToolApprovalSettings, ToolApprovalUpdate, CHEAP_MODEL,
+    ToolApprovalRules, ToolApprovalSettings, ToolApprovalUpdate, CHEAP_MODEL, DECISIONS_LIMIT,
     DEFAULT_JEV_ALLOW_BELOW, MAX_JEV_ALLOW_BELOW,
 };
 use crate::net::api;
-
-const DECISIONS_LIMIT: u32 = 20;
-
-fn parse_api_error(raw: &str) -> String {
-    let body = raw.split_once(": ").map(|(_, b)| b).unwrap_or(raw);
-    serde_json::from_str::<serde_json::Value>(body)
-        .ok()
-        .and_then(|v| v["error"].as_str().map(str::to_owned))
-        .unwrap_or_else(|| body.to_owned())
-}
-
-fn clean(rows: &[String]) -> Vec<String> {
-    rows.iter()
-        .map(|r| r.trim().to_owned())
-        .filter(|r| !r.is_empty())
-        .collect()
-}
-
-fn relative_time(now_secs: i64, then_secs: i64) -> String {
-    let d = (now_secs - then_secs).max(0);
-    match d {
-        0..=59 => "just now".into(),
-        60..=3599 => format!("{}m ago", d / 60),
-        3600..=86399 => format!("{}h ago", d / 3600),
-        _ => format!("{}d ago", d / 86400),
-    }
-}
 
 fn now_secs() -> i64 {
     (js_sys::Date::now() / 1000.0) as i64
@@ -451,35 +425,5 @@ fn DecisionRow(row: ToolApprovalDecision) -> Element {
             p { class: "text-gray-400 font-mono break-all", "{row.summary}" }
             p { class: "text-mute", "{row.reason}" }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn api_error_extracts_json_error_field() {
-        let raw = r#"save_tool_approval returned 400: {"error":"invalid deny regex: (["}"#;
-        assert_eq!(parse_api_error(raw), "invalid deny regex: ([");
-    }
-
-    #[test]
-    fn api_error_falls_back_to_body() {
-        assert_eq!(parse_api_error("x returned 500: boom"), "boom");
-    }
-
-    #[test]
-    fn clean_trims_and_drops_blank_rows() {
-        let rows = vec![" git status ".to_string(), "  ".to_string()];
-        assert_eq!(clean(&rows), vec!["git status"]);
-    }
-
-    #[test]
-    fn relative_time_buckets() {
-        assert_eq!(relative_time(100, 100), "just now");
-        assert_eq!(relative_time(300, 100), "3m ago");
-        assert_eq!(relative_time(100 + 7200, 100), "2h ago");
-        assert_eq!(relative_time(100 + 172800, 100), "2d ago");
     }
 }

@@ -10,7 +10,7 @@ pub(crate) fn confirm(message: &str) -> bool {
 fn target(action: &ProviderIntent) -> Option<String> {
     use ProviderIntent::*;
     Some(match action {
-        SaveKey(id) | RemoveKey(id) | Discover(id) if BUILTIN_IDS.contains(&id.as_str()) => {
+        SaveKey(id) | RemoveKey(id) | Discover(id) if is_builtin(id) => {
             format!("provider:{id}")
         }
         SaveCustomKey(id) | RemoveCustom(id) => format!("custom:{id}"),

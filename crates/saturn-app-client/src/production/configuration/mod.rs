@@ -13,13 +13,17 @@ mod providers;
 #[allow(dead_code)]
 pub(super) mod sections;
 mod skills;
+mod tool_approval;
 mod transport;
 mod work;
 
 use dioxus::prelude::*;
 use saturn_app_client::surfaces::{
     loadout::{CommitMode, LoadoutCapabilities, LoadoutView, SharedEditor},
-    settings::{Category, FormId, SettingsCapabilities, SettingsView},
+    settings::{
+        tool_approval::{ToolApprovalIntent, ToolApprovalView},
+        Category, FormId, SettingsCapabilities, SettingsIntent, SettingsView,
+    },
     shell::{AgentAction, ShellIntent},
     EditorKind, EditorRequest,
 };
@@ -213,11 +217,13 @@ pub(super) fn use_configuration_with_controls(
     let precreate = precreate::use_precreate(section_input.clone(), create);
     let management = management::use_management(section_input.clone(), on_management_committed);
     let members = members::use_members(section_input.clone());
-    let provider_sections = providers::use_sections(section_input);
+    let provider_sections = providers::use_sections(section_input.clone());
+    let approval = tool_approval::use_tool_approval(section_input);
     let section_targets: Vec<_> = personal
         .targets
         .iter()
         .chain(provider_sections.targets.iter())
+        .chain(approval.targets.iter())
         .chain(precreate.targets.iter())
         .chain(management.targets.iter())
         .cloned()
@@ -241,12 +247,14 @@ pub(super) fn use_configuration_with_controls(
         readers: vec![
             personal.read_targets,
             provider_sections.read_targets,
+            approval.read_targets,
             precreate.read_targets,
             management.read_targets,
         ],
         guards: vec![
             personal.on_guard,
             provider_sections.on_guard,
+            approval.on_guard,
             precreate.on_guard,
             management.on_guard,
         ],
@@ -391,6 +399,15 @@ pub(super) fn use_configuration_with_controls(
     let category_content = match settings_data.category {
         Category::Models => Some(provider_sections.models),
         Category::Connections => Some(provider_sections.connections),
+        Category::ToolApproval => {
+            let forward = approval.on_intent;
+            Some(rsx! {
+                ToolApprovalView { data: approval.data, on_intent: move |intent| match intent {
+                    ToolApprovalIntent::OpenProviders => on_settings.call(SettingsIntent::Navigate(Category::Models)),
+                    intent => forward.call(intent),
+                } }
+            })
+        }
         Category::Skills => Some(
             rsx! { skills::InventoryActions { context, data: settings_data.clone(), session, on_intent: on_settings, on_editor_request: request_editor } },
         ),
@@ -505,6 +522,7 @@ fn personal_controls() -> Vec<saturn_app_client::surfaces::settings::ControlDest
                 "search",
                 "github",
                 "hosts",
+                "tool-approval",
                 "execution",
                 "backup",
                 "diagnostics",

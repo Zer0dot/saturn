@@ -195,22 +195,3 @@ fn resolve_actor(
     let short: String = user_id.chars().take(8).collect();
     format!("user {short}")
 }
-
-pub(super) fn handle_tool_blocked(ctx: SseSignals, agent_id: String, tool: String, reason: String) {
-    let SseSignals {
-        mut toasts,
-        graph,
-        tool_approval_rev,
-        ..
-    } = ctx;
-    let title = graph
-        .read()
-        .nodes
-        .get(&agent_id)
-        .map(|n| n.title.clone())
-        .unwrap_or_else(|| "An agent".into());
-    toasts
-        .write()
-        .push(ToastKind::Info, blocked_toast_text(&title, &tool, &reason));
-    super::bump_rev(tool_approval_rev, |r| r.0 = r.0.wrapping_add(1));
-}

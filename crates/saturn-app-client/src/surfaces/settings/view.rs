@@ -153,6 +153,8 @@ pub fn SettingsView(
                                         Category::Models => rsx! { Models { data: data.clone(), on_intent, capabilities: capabilities.clone() } },
                                         Category::Instructions if capabilities.allows_form(FormId::Instructions) => rsx! { Instructions { data: data.clone(), on_intent } },
                                         Category::Connections => rsx! { Connections { data: data.clone(), on_intent } },
+                                        Category::ToolApproval => rsx! { tool_approval::ToolApprovalView { data: data.tool_approval.clone(),
+                                            on_intent: move |intent| on_intent.call(SettingsIntent::ToolApproval(intent)) } },
                                         Category::Runtime => rsx! { Runtime { data: data.clone(), on_intent } },
                                         Category::Account | Category::Instructions | Category::Files | Category::Agents => rsx! { p { "Not available on this backend" } },
                                         _ => rsx! { InventoryView { data: data.clone(), show_associations: capabilities.inventory_associations, on_intent, on_editor_request } },

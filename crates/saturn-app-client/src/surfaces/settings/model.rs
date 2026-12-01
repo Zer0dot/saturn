@@ -10,6 +10,7 @@ pub enum Category {
     Models,
     Instructions,
     Connections,
+    ToolApproval,
     Integrations,
     Skills,
     GeneratedTools,
@@ -19,7 +20,7 @@ pub enum Category {
 }
 
 impl Category {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::General,
         Self::Account,
         Self::Keyboard,
@@ -27,6 +28,7 @@ impl Category {
         Self::Models,
         Self::Instructions,
         Self::Connections,
+        Self::ToolApproval,
         Self::Integrations,
         Self::Skills,
         Self::GeneratedTools,
@@ -44,6 +46,7 @@ impl Category {
             Self::Models => "Models & providers",
             Self::Instructions => "Instructions",
             Self::Connections => "Connections",
+            Self::ToolApproval => "Tool approval",
             Self::Integrations => "Integrations",
             Self::Skills => "Skills",
             Self::GeneratedTools => "Generated tools",
@@ -62,6 +65,7 @@ impl Category {
             Self::Models => "models",
             Self::Instructions => "instructions",
             Self::Connections => "connections",
+            Self::ToolApproval => "tool-approval",
             Self::Integrations => "integrations",
             Self::Skills => "skills",
             Self::GeneratedTools => "generated",
@@ -356,6 +360,7 @@ pub struct SettingsData {
     pub deleted_agents: Vec<(String, String)>,
     pub confirmation: Option<Confirmation>,
     pub protected_request: Option<String>,
+    pub tool_approval: super::tool_approval::ToolApprovalData,
 }
 
 impl SettingsData {
@@ -438,6 +443,7 @@ pub enum SettingsIntent {
     ConfirmDanger,
     CancelDanger,
     RetryLoad,
+    ToolApproval(super::tool_approval::ToolApprovalIntent),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -550,6 +556,12 @@ pub const CONTROLS: &[ControlDestination] = &[
         id: "hosts",
         label: "Private-host access",
         keywords: "network pinned ip revoke",
+    },
+    ControlDestination {
+        category: Category::ToolApproval,
+        id: "tool-approval",
+        label: "Tool approval",
+        keywords: "auto mode jev rules deny allow second layer blocked decisions",
     },
     ControlDestination {
         category: Category::Runtime,

@@ -679,12 +679,10 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
         }
         SseEvent::ModelContextUpdated { .. } => handle_model_context_updated(ctx),
         SseEvent::WebSearchUpdated { .. } => handle_web_search_updated(ctx),
-        SseEvent::ToolBlocked {
-            agent_id,
-            tool,
-            reason,
-            ..
-        } => handle_tool_blocked(ctx, agent_id, tool, reason),
+        // Blocks are logged in Settings → Tool approval, never toasted.
+        SseEvent::ToolBlocked { .. } => {
+            bump_rev(ctx.tool_approval_rev, |r| r.0 = r.0.wrapping_add(1))
+        }
         SseEvent::SkillInvoked { caller_id, fork_id } => {
             if let Some(fork_id) = fork_id {
                 let target = ctx
@@ -809,5 +807,60 @@ mod tests {
         ] {
             assert!(EVENT_NAMES.contains(&name), "{name} is not subscribed");
         }
+    }
+
+    #[test]
+    fn tool_blocked_refreshes_decisions_without_a_toast() {
+        use super::*;
+        fn root() -> Element {
+            use_context_provider(|| Signal::new(GraphState::default()));
+            use_context_provider(|| Signal::new(NodePositions::default()));
+            use_context_provider(|| Signal::new(SimState::default()));
+            use_context_provider(|| Signal::new(ConnectionState::default()));
+            use_context_provider(|| Signal::new(DispatcherState::default()));
+            use_context_provider(|| Signal::new(WorkstreamState::default()));
+            use_context_provider(|| Signal::new(UiState::default()));
+            use_context_provider(|| Signal::new(ParticleState::default()));
+            use_context_provider(|| Signal::new(HistoryStreamState::default()));
+            use_context_provider(|| Signal::new(InboxStreamState::default()));
+            use_context_provider(|| Signal::new(StreamingState::default()));
+            use_context_provider(|| Signal::new(AskUserState::default()));
+            use_context_provider(|| Signal::new(AskedEdgesState::default()));
+            use_context_provider(|| Signal::new(AskedQuestionsState::default()));
+            use_context_provider(|| Signal::new(FilesState::default()));
+            use_context_provider(|| Signal::new(GithubAuthState::default()));
+            use_context_provider(|| Signal::new(GithubPatState::default()));
+            let user = use_context_provider(|| Signal::new(CurrentUserState::default()));
+            use_context_provider(|| GithubGrantStatus::new(user));
+            let toasts = use_context_provider(|| Signal::new(ToastState::default()));
+            use_context_provider(|| Signal::new(UsersState::default()));
+            use_context_provider(|| Signal::new(IntegrationsState::default()));
+            use_context_provider(|| Signal::new(ProviderKeysState::default()));
+            use_context_provider(|| Signal::new(TierModelsState::default()));
+            use_context_provider(|| Signal::new(ModelsState::default()));
+            use_context_provider(|| Signal::new(None::<CodexStatus>));
+            use_context_provider(|| Signal::new(CodexStatusRequestRevision::default()));
+            use_context_provider(|| Signal::new(None::<ClaudeStatus>));
+            use_context_provider(|| Signal::new(ClaudeStatusRequestRevision::default()));
+            use_context_provider(|| Signal::new(ModelContextState::default()));
+            use_context_provider(|| Signal::new(WebSearchState::default()));
+            use_context_provider(|| Signal::new(PresenceState::default()));
+            use_context_provider(|| Signal::new(None::<web_sys::WebSocket>));
+            use_context_provider(|| Signal::new(DraftsState::default()));
+            use_context_provider(|| Signal::new(HostGrantsRevision::default()));
+            use_context_provider(|| Signal::new(SkillLoadoutRevision::default()));
+            let rev = use_context_provider(|| Signal::new(ToolApprovalRevision::default()));
+            use_context_provider(|| Signal::new(WorkState::default()));
+            use_context_provider(|| Signal::new(RecentSendsState::default()));
+            let event: SseEvent = serde_json::from_str(
+                r#"{"type":"tool_blocked","agent_id":"a","tool":"bash","reason":"denied"}"#,
+            )
+            .unwrap();
+            dispatch(event, SseSignals::from_context());
+            assert!(toasts.peek().toasts.is_empty());
+            assert_eq!(rev.peek().0, 1);
+            rsx! {}
+        }
+        VirtualDom::new(root).rebuild_in_place();
     }
 }

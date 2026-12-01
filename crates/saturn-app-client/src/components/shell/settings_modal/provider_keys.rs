@@ -7,7 +7,7 @@ use crate::helpers::errors::report_api_error;
 use crate::helpers::format::truncate_text;
 use crate::helpers::hooks::{call_if_mounted, use_mounted};
 use crate::helpers::provider_catalog::{search_catalog, CatalogAction};
-use crate::helpers::provider_models::{label_for, supports_discovery, PROVIDERS};
+use crate::helpers::provider_models::{key_only, label_for, supports_discovery, PROVIDERS};
 use crate::models::{
     builtin_row_visible, placeholder_defaults_for, provider_search_view, wire_transport_label,
     CustomProvider, DiscoveredContextDefaults, GlobalContextConfig, ModelContextOverride,
@@ -399,7 +399,7 @@ fn ProviderRow(
                     if !has_key {
                         ProviderKeyInput { provider_id, provider_label }
                     } else {
-                        if provider_id == "jev" {
+                        if key_only(provider_id) {
                             p { class: "text-[10px] text-mute", "Scores auto-mode tool approvals (Settings → Tool approval); serves no models." }
                         } else if rows.is_empty() {
                             p { class: "text-[10px] text-mute", "No usable models from this provider yet." }

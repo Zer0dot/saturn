@@ -1,4 +1,6 @@
 //! Local-only deterministic Settings controller; no runtime or browser storage.
+use super::providers::FormStatus;
+use super::tool_approval::*;
 use super::*;
 use crate::surfaces::{EditorKind, EditorRequest};
 use crate::ui::{ActionButton, ButtonTone, EditorState, FeedbackState, UiTheme};
@@ -143,9 +145,52 @@ impl Default for SettingsFixture {
                 base_instructions: "Read-only base reference fixture. This is not the full effective per-agent prompt.".into(),
                 paused: false, concurrency: "4".into(), cleanup: true, cleanup_days: "30".into(), browser_connection: "Connected · Fixture".into(), rtk_estimate: None,
                 deleted_agents: vec![("deleted-tree".into(), "Example spawn tree · 89 days remaining".into())],
-                confirmation: None, protected_request: None,
+                confirmation: None, protected_request: None, tool_approval: tool_approval_fixture(),
             }, outcome: SaveOutcome::Success, archive_result: "valid".into(), scenario: "ready".into(), editor_request: None, pending_shortcut: None, signout_pending: false, pending_immediate: None,
         }
+    }
+}
+
+fn tool_approval_fixture() -> ToolApprovalData {
+    ToolApprovalData {
+        loaded: true,
+        mode: "auto".into(),
+        rules: Some(RuleRows {
+            allow: ["ls", "pwd", "cat", "git status"]
+                .map(String::from)
+                .to_vec(),
+            allow_tools: Vec::new(),
+            deny: vec![r"rm\s+-rf\s+/".into()],
+        }),
+        layer_enabled: true,
+        layer_model: CHEAP_MODEL.into(),
+        cheap_label: "Fixture cheap model".into(),
+        models: vec![(
+            "Fixture provider".into(),
+            vec![("fixture-model-not-deployed".into(), "Fixture model".into())],
+        )],
+        cutoff: "0.2".into(),
+        cutoff_hint: "Default 0.2; scores from here to 0.5 go to the LLM.".into(),
+        summary: Some("No Jev key: the LLM judges every call.".into()),
+        decisions: DecisionsView::Ready(vec![
+            DecisionView {
+                id: "fixture-block".into(),
+                blocked: true,
+                tool: "bash".into(),
+                summary: "rm -rf ~/example".into(),
+                reason: "Deletes files outside the workspace.".into(),
+                detail: "llm · 2m ago".into(),
+            },
+            DecisionView {
+                id: "fixture-allow".into(),
+                blocked: false,
+                tool: "bash".into(),
+                summary: "cargo test".into(),
+                reason: "Runs the project's tests.".into(),
+                detail: "jev · p=0.04 · 5m ago".into(),
+            },
+        ]),
+        ..Default::default()
     }
 }
 
@@ -749,6 +794,7 @@ impl SettingsFixture {
                     }
                 }
             }
+            ToolApproval(intent) => self.tool_approval(intent),
             _ => (),
         }
         self.refresh_context();
@@ -763,6 +809,55 @@ impl SettingsFixture {
         }
         if !self.data.dirty() && !self.data.saving() {
             self.data.close_guard = false;
+        }
+    }
+    fn tool_approval(&mut self, intent: ToolApprovalIntent) {
+        use ToolApprovalIntent::*;
+        let data = &mut self.data.tool_approval;
+        match intent {
+            Reload | Discard => *data = tool_approval_fixture(),
+            OpenProviders => self.data.category = Category::Models,
+            RefreshDecisions => {}
+            Save => {
+                data.status = FormStatus {
+                    note: Some("Saved to the local fixture only.".into()),
+                    ..Default::default()
+                };
+            }
+            edit => {
+                match edit {
+                    Mode(mode) => data.mode = mode,
+                    LayerEnabled(enabled) => data.layer_enabled = enabled,
+                    LayerModel(model) => data.layer_model = model,
+                    Cutoff(value) => data.cutoff = value,
+                    RuleAdd(list) => {
+                        if let Some(rows) = &mut data.rules {
+                            rows.list_mut(list).push(String::new());
+                        }
+                    }
+                    RuleEdit(list, index, value) => {
+                        if let Some(slot) = data
+                            .rules
+                            .as_mut()
+                            .and_then(|rows| rows.list_mut(list).get_mut(index))
+                        {
+                            *slot = value;
+                        }
+                    }
+                    RuleRemove(list, index) => {
+                        if let Some(rows) = &mut data.rules {
+                            if index < rows.list(list).len() {
+                                rows.list_mut(list).remove(index);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                data.status = FormStatus {
+                    dirty: true,
+                    ..Default::default()
+                };
+            }
         }
     }
     fn confirm_danger(&mut self) {

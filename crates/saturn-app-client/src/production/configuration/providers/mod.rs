@@ -5,6 +5,7 @@ pub(super) mod state;
 pub(super) use guard::Guards;
 
 use super::sections::{SectionGuardCommand, SectionSession, SectionsInput, SectionsOutput};
+use crate::helpers::provider_models::is_builtin;
 use crate::net::api;
 use dioxus::prelude::*;
 use saturn_app_client::surfaces::settings::{
@@ -134,7 +135,7 @@ impl Context {
                 self.discard(&target);
             }
             Key(id, value) | CustomKey(id, value) => {
-                let target = if BUILTIN_IDS.contains(&id.as_str()) {
+                let target = if is_builtin(&id) {
                     format!("provider:{id}")
                 } else {
                     format!("custom:{id}")
@@ -233,16 +234,6 @@ impl Context {
         }
     }
 }
-const BUILTIN_IDS: [&str; 8] = [
-    "anthropic",
-    "openai",
-    "gemini",
-    "groq",
-    "cohere",
-    "xai",
-    "deepseek",
-    "moonshot",
-];
 async fn fetch() -> Result<Snapshot, String> {
     Ok(Snapshot {
         keys: api::fetch_provider_keys().await?,

@@ -59,6 +59,18 @@ pub fn supports_discovery(provider_id: &str) -> bool {
     DISCOVERY_PROVIDERS.contains(&provider_id)
 }
 
+/// Providers that take a key but serve no models.
+const KEY_ONLY_PROVIDERS: &[&str] = &["jev"];
+
+pub fn key_only(provider_id: &str) -> bool {
+    KEY_ONLY_PROVIDERS.contains(&provider_id)
+}
+
+#[cfg_attr(not(feature = "ui-production"), allow(dead_code))]
+pub fn is_builtin(provider_id: &str) -> bool {
+    PROVIDERS.iter().any(|p| p.id == provider_id)
+}
+
 pub fn label_for(provider_id: &str) -> &'static str {
     PROVIDERS
         .iter()
@@ -198,6 +210,15 @@ mod tests {
     fn providers_list_the_eight_llms_and_jev() {
         assert_eq!(PROVIDERS.len(), 9);
         assert_eq!(PROVIDERS.last().unwrap().id, "jev");
+    }
+
+    #[test]
+    fn jev_is_the_only_key_only_builtin() {
+        let key_only: Vec<_> = PROVIDERS.iter().filter(|p| key_only(p.id)).collect();
+        assert_eq!(key_only.len(), 1);
+        assert_eq!(key_only[0].id, "jev");
+        assert!(is_builtin("jev") && !supports_discovery("jev"));
+        assert!(!is_builtin("custom"));
     }
 
     #[test]

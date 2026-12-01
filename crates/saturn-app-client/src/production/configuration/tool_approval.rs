@@ -1,0 +1,688 @@
+use super::sections::{SectionGuardCommand, SectionSession, SectionTarget, SectionsInput};
+use crate::models::{
+    clean_rules, judgment_summary, parse_jev_allow_below, relative_time, save_error_message,
+    ModelsState, SecondLayerSettings, TierModelsState, ToolApprovalDecision, ToolApprovalRevision,
+    ToolApprovalRules, ToolApprovalSettings, ToolApprovalUpdate, DECISIONS_LIMIT,
+    DEFAULT_JEV_ALLOW_BELOW, MAX_JEV_ALLOW_BELOW,
+};
+use crate::net::api;
+use dioxus::prelude::*;
+use saturn_app_client::surfaces::settings::{
+    providers::FormStatus,
+    tool_approval::{
+        DecisionView, DecisionsView, RuleList, RuleRows, ToolApprovalData, ToolApprovalIntent,
+        CHEAP_MODEL,
+    },
+    Category,
+};
+
+pub const TARGET: &str = "tool-approval";
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Draft {
+    pub mode: String,
+    pub rules: ToolApprovalRules,
+    pub layer: SecondLayerSettings,
+    pub cutoff: String,
+}
+
+impl Draft {
+    fn from_stored(stored: &ToolApprovalSettings) -> Self {
+        Self {
+            mode: stored.mode.clone(),
+            rules: stored.rules.clone().unwrap_or_default(),
+            layer: stored.second_layer.clone().unwrap_or_default(),
+            cutoff: stored.jev_allow_below.to_string(),
+        }
+    }
+}
+
+fn rules_mut(rules: &mut ToolApprovalRules, list: RuleList) -> &mut Vec<String> {
+    match list {
+        RuleList::Allow => &mut rules.allow,
+        RuleList::AllowTools => &mut rules.allow_tools,
+        RuleList::Deny => &mut rules.deny,
+    }
+}
+
+/// Section state; `draft` is `Some` only while it differs from `stored`.
+#[derive(Clone, Default)]
+pub struct State {
+    pub session: Option<SectionSession>,
+    pub stored: Option<ToolApprovalSettings>,
+    pub draft: Option<Draft>,
+    pub jev_key: bool,
+    pub loading: bool,
+    pub generation: u64,
+    pub load_error: Option<String>,
+    pub pending: bool,
+    pub save_ticket: u64,
+    pub save_error: Option<String>,
+    pub note: Option<String>,
+    pub decisions: Option<Result<Vec<ToolApprovalDecision>, ()>>,
+    pub decisions_generation: u64,
+}
+
+impl State {
+    pub fn current(&self) -> Option<Draft> {
+        let stored = self.stored.as_ref()?;
+        Some(
+            self.draft
+                .clone()
+                .unwrap_or_else(|| Draft::from_stored(stored)),
+        )
+    }
+
+    /// Applies one edit intent; unreadable sections and pending saves refuse.
+    pub fn edit(&mut self, intent: ToolApprovalIntent) -> bool {
+        use ToolApprovalIntent::*;
+        let Some(stored) = self.stored.clone() else {
+            return false;
+        };
+        let Some(mut draft) = self.current() else {
+            return false;
+        };
+        if self.pending {
+            return false;
+        }
+        let rules = stored.rules.is_some();
+        let layer = stored.second_layer.is_some();
+        match intent {
+            Mode(mode) if mode == "off" || mode == "auto" => draft.mode = mode,
+            LayerEnabled(enabled) if layer => draft.layer.enabled = enabled,
+            LayerModel(model) if layer => draft.layer.model = model,
+            Cutoff(value) if layer => draft.cutoff = value,
+            RuleAdd(list) if rules => rules_mut(&mut draft.rules, list).push(String::new()),
+            RuleEdit(list, index, value) if rules => {
+                match rules_mut(&mut draft.rules, list).get_mut(index) {
+                    Some(slot) => *slot = value,
+                    None => return false,
+                }
+            }
+            RuleRemove(list, index) if rules => {
+                let rows = rules_mut(&mut draft.rules, list);
+                if index >= rows.len() {
+                    return false;
+                }
+                rows.remove(index);
+            }
+            _ => return false,
+        }
+        self.draft = (draft != Draft::from_stored(&stored)).then_some(draft);
+        self.note = None;
+        true
+    }
+
+    /// The PUT body for the current draft, or why it cannot be sent.
+    pub fn update(&self) -> Result<ToolApprovalUpdate, String> {
+        let stored = self.stored.as_ref().ok_or("Settings are not loaded.")?;
+        let draft = self.current().ok_or("Settings are not loaded.")?;
+        let cutoff = if stored.second_layer.is_some() {
+            parse_jev_allow_below(&draft.cutoff).ok_or_else(|| {
+                format!("Jev allow cutoff must be a number from 0 to {MAX_JEV_ALLOW_BELOW}.")
+            })?
+        } else {
+            stored.jev_allow_below
+        };
+        let rules = ToolApprovalRules {
+            allow: clean_rules(&draft.rules.allow),
+            allow_tools: clean_rules(&draft.rules.allow_tools),
+            deny: clean_rules(&draft.rules.deny),
+        };
+        Ok(ToolApprovalUpdate::new(
+            stored,
+            draft.mode,
+            rules,
+            draft.layer,
+            cutoff,
+        ))
+    }
+
+    pub fn begin_save(&mut self) -> Option<(u64, ToolApprovalUpdate)> {
+        if self.pending || self.draft.is_none() {
+            return None;
+        }
+        match self.update() {
+            Ok(update) => {
+                self.pending = true;
+                self.save_ticket += 1;
+                self.save_error = None;
+                self.note = None;
+                Some((self.save_ticket, update))
+            }
+            Err(error) => {
+                self.save_error = Some(error);
+                None
+            }
+        }
+    }
+
+    pub fn finish_save(&mut self, ticket: u64, result: Result<ToolApprovalSettings, String>) {
+        if !self.pending || ticket != self.save_ticket {
+            return;
+        }
+        self.pending = false;
+        match result {
+            Ok(saved) => {
+                self.stored = Some(saved);
+                self.draft = None;
+                self.note = Some("Saved.".into());
+            }
+            Err(error) => self.save_error = Some(error),
+        }
+    }
+
+    pub fn discard(&mut self) -> bool {
+        if self.pending {
+            return false;
+        }
+        self.draft = None;
+        self.save_error = None;
+        true
+    }
+
+    pub fn targets(&self) -> Vec<SectionTarget> {
+        if self.draft.is_none() && !self.pending && self.save_error.is_none() {
+            return Vec::new();
+        }
+        vec![SectionTarget {
+            id: TARGET.into(),
+            label: "Tool approval".into(),
+            dirty: self.draft.is_some(),
+            pending: self.pending,
+            needs_guard: false,
+            error: self.save_error.clone(),
+        }]
+    }
+
+    pub fn reset_session(&mut self, session: Option<SectionSession>) {
+        *self = Self {
+            session,
+            generation: self.generation + 1,
+            decisions_generation: self.decisions_generation + 1,
+            save_ticket: self.save_ticket + 1,
+            ..Default::default()
+        };
+    }
+}
+
+fn unreadable_note(what: &str, error: Option<&str>) -> String {
+    let error = error.unwrap_or("unknown error");
+    format!(
+        "{what} could not be loaded ({error}). Editing is off until they load; \
+         calls that need judgment are blocked meanwhile."
+    )
+}
+
+pub fn project(
+    state: &State,
+    models: &ModelsState,
+    tiers: &TierModelsState,
+    now_secs: i64,
+) -> ToolApprovalData {
+    let decisions = match &state.decisions {
+        None => DecisionsView::Loading,
+        Some(Err(())) => DecisionsView::Failed,
+        Some(Ok(rows)) => DecisionsView::Ready(
+            rows.iter()
+                .map(|row| DecisionView {
+                    id: row.id.clone(),
+                    blocked: row.decision == "block",
+                    tool: row.tool.clone(),
+                    summary: row.summary.clone(),
+                    reason: row.reason.clone(),
+                    detail: format!(
+                        "{} · {}",
+                        row.provenance(),
+                        relative_time(now_secs, row.created_at)
+                    ),
+                })
+                .collect(),
+        ),
+    };
+    let mut data = ToolApprovalData {
+        error: state.load_error.clone(),
+        jev_key: state.jev_key,
+        decisions,
+        ..Default::default()
+    };
+    let (Some(stored), Some(draft)) = (&state.stored, state.current()) else {
+        return data;
+    };
+    let cheap = tiers.tiers.cheap.clone();
+    let listed = models.dispatchable_ids().contains(&draft.layer.model);
+    data.loaded = true;
+    data.mode = draft.mode.clone();
+    data.rules = stored.rules.as_ref().map(|_| RuleRows {
+        allow: draft.rules.allow.clone(),
+        allow_tools: draft.rules.allow_tools.clone(),
+        deny: draft.rules.deny.clone(),
+    });
+    data.rules_note = stored
+        .rules
+        .is_none()
+        .then(|| unreadable_note("Rules", stored.rules_error.as_deref()));
+    data.layer_note = stored.second_layer.is_none().then(|| {
+        unreadable_note(
+            "Second-layer settings",
+            stored.second_layer_error.as_deref(),
+        )
+    });
+    data.layer_enabled = draft.layer.enabled;
+    data.cheap_label = models.picker_label_for(&cheap).unwrap_or(cheap);
+    data.pinned_missing = (draft.layer.model != CHEAP_MODEL && !listed).then(|| {
+        models
+            .picker_label_for(&draft.layer.model)
+            .unwrap_or_else(|| draft.layer.model.clone())
+    });
+    data.layer_model = draft.layer.model.clone();
+    data.models = models.dispatchable_grouped();
+    data.cutoff = draft.cutoff.clone();
+    data.cutoff_hint = format!(
+        "Default {DEFAULT_JEV_ALLOW_BELOW}; Jev scores from here to {MAX_JEV_ALLOW_BELOW} go to the LLM."
+    );
+    data.summary = judgment_summary(state.jev_key, &draft.layer).map(str::to_string);
+    data.unroutable = stored.second_layer_unroutable.clone();
+    data.status = FormStatus {
+        pending: state.pending || state.loading,
+        dirty: state.draft.is_some(),
+        error: state.save_error.clone(),
+        note: state.note.clone(),
+    };
+    data
+}
+
+#[derive(Clone, Copy)]
+struct Context {
+    state: Signal<State>,
+    input: Signal<SectionsInput>,
+}
+
+impl Context {
+    fn live(&self) -> bool {
+        let input = self.input.peek();
+        self.state
+            .peek()
+            .session
+            .as_ref()
+            .is_some_and(|session| input.accepts(session))
+    }
+    fn accepts(&self, expected: &SectionSession) -> bool {
+        self.state.peek().session.as_ref() == Some(expected) && self.input.peek().accepts(expected)
+    }
+    fn load(self) {
+        if !self.live() || self.state.peek().loading || self.state.peek().pending {
+            return;
+        }
+        let Some(expected) = self.state.peek().session.clone() else {
+            return;
+        };
+        let mut state = self.state;
+        let generation = {
+            let mut state = state.write();
+            state.loading = true;
+            state.generation += 1;
+            state.generation
+        };
+        spawn(async move {
+            let settings = api::fetch_tool_approval().await;
+            let keys = api::fetch_provider_keys().await;
+            if !self.accepts(&expected) || self.state.peek().generation != generation {
+                return;
+            }
+            let mut state = self.state;
+            let mut state = state.write();
+            state.loading = false;
+            match (settings, keys) {
+                (Ok(settings), Ok(keys)) => {
+                    state.stored = Some(settings);
+                    state.jev_key = keys.jev;
+                    state.load_error = None;
+                    if state.draft.as_ref().is_some_and(|draft| {
+                        Some(draft) == state.stored.as_ref().map(Draft::from_stored).as_ref()
+                    }) {
+                        state.draft = None;
+                    }
+                }
+                _ => {
+                    state.load_error = Some(
+                        "Could not load tool approval settings. Existing drafts are retained; refresh to retry."
+                            .into(),
+                    )
+                }
+            }
+        });
+    }
+    fn load_decisions(self) {
+        if !self.live() {
+            return;
+        }
+        let Some(expected) = self.state.peek().session.clone() else {
+            return;
+        };
+        let mut state = self.state;
+        let generation = {
+            let mut state = state.write();
+            state.decisions_generation += 1;
+            state.decisions_generation
+        };
+        spawn(async move {
+            let result = api::fetch_tool_approval_decisions(DECISIONS_LIMIT).await;
+            if !self.accepts(&expected) || self.state.peek().decisions_generation != generation {
+                return;
+            }
+            let mut state = self.state;
+            state.write().decisions = Some(result.map_err(|_| ()));
+        });
+    }
+    fn save(self) {
+        if !self.live() {
+            return;
+        }
+        let Some(expected) = self.state.peek().session.clone() else {
+            return;
+        };
+        let mut state = self.state;
+        let Some((ticket, update)) = state.write().begin_save() else {
+            return;
+        };
+        spawn(async move {
+            let result = api::save_tool_approval(&update)
+                .await
+                .map_err(|e| save_error_message(&e));
+            if !self.accepts(&expected) {
+                return;
+            }
+            let mut state = self.state;
+            state.write().finish_save(ticket, result);
+            self.load_decisions();
+        });
+    }
+    fn intent(self, intent: ToolApprovalIntent) {
+        if !self.live() {
+            return;
+        }
+        use ToolApprovalIntent::*;
+        match intent {
+            Reload => {
+                self.load();
+                self.load_decisions();
+            }
+            RefreshDecisions => self.load_decisions(),
+            Save => self.save(),
+            Discard => {
+                let mut state = self.state;
+                state.write().discard();
+            }
+            OpenProviders => {}
+            edit => {
+                let mut state = self.state;
+                state.write().edit(edit);
+            }
+        }
+    }
+}
+
+pub(super) struct ToolApprovalOutput {
+    pub data: ToolApprovalData,
+    pub on_intent: Callback<ToolApprovalIntent>,
+    pub targets: Vec<SectionTarget>,
+    pub read_targets: Callback<(), Vec<SectionTarget>>,
+    pub on_guard: Callback<SectionGuardCommand, bool>,
+}
+
+pub(super) fn use_tool_approval(input: SectionsInput) -> ToolApprovalOutput {
+    let mut latest = use_signal(|| input.clone());
+    if *latest.peek() != input {
+        latest.set(input.clone());
+    }
+    let state = use_signal(State::default);
+    let context = Context {
+        state,
+        input: latest,
+    };
+    let models = use_context::<Signal<ModelsState>>();
+    let tiers = use_context::<Signal<TierModelsState>>();
+    let revision = use_context::<Signal<ToolApprovalRevision>>();
+    use_effect(use_reactive(
+        (&input.session, &input.active),
+        move |(session, active)| {
+            if state.peek().session != session {
+                let mut state = state;
+                state.write().reset_session(session);
+            }
+            if active == Some(Category::ToolApproval) {
+                context.load();
+                context.load_decisions();
+            }
+        },
+    ));
+    use_effect(move || {
+        let _ = revision.read().0;
+        if latest.peek().active == Some(Category::ToolApproval) {
+            context.load_decisions();
+        }
+    });
+    let active = input.active == Some(Category::ToolApproval);
+    let data = if active && context.live() {
+        let current = state.read();
+        let now = if matches!(current.decisions, Some(Ok(_))) {
+            (js_sys::Date::now() / 1000.0) as i64
+        } else {
+            0
+        };
+        project(&current, &models.read(), &tiers.read(), now)
+    } else {
+        ToolApprovalData::default()
+    };
+    let targets = if state.peek().session == input.session {
+        state.read().targets()
+    } else {
+        Vec::new()
+    };
+    ToolApprovalOutput {
+        data,
+        on_intent: use_callback(move |intent| context.intent(intent)),
+        targets,
+        read_targets: use_callback(move |_| {
+            if context.live() {
+                state.peek().targets()
+            } else {
+                Vec::new()
+            }
+        }),
+        on_guard: use_callback(move |command: SectionGuardCommand| {
+            if !context.live() {
+                return false;
+            }
+            match command {
+                SectionGuardCommand::Discard(id) if id == TARGET => {
+                    let mut state = state;
+                    let discarded = state.write().discard();
+                    discarded
+                }
+                SectionGuardCommand::Reload(id) if id == TARGET => {
+                    let mut state = state;
+                    let discarded = state.write().discard();
+                    if discarded {
+                        context.load();
+                    }
+                    discarded
+                }
+                _ => false,
+            }
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::ModelEntry;
+
+    fn stored(json: &str) -> ToolApprovalSettings {
+        serde_json::from_str(json).unwrap()
+    }
+
+    const READABLE: &str = r#"{"mode":"auto","rules":{"allow":["git status"],"allow_tools":[],"deny":["rm -rf"]},"second_layer":{"enabled":true,"model":"cheap"},"jev_allow_below":0.2}"#;
+
+    fn loaded(json: &str) -> State {
+        State {
+            stored: Some(stored(json)),
+            ..Default::default()
+        }
+    }
+
+    fn models() -> ModelsState {
+        let entry: ModelEntry = serde_json::from_value(serde_json::json!({
+            "id": "haiku", "genai_name": "haiku", "provider": "anthropic",
+            "label": "Haiku", "group": "Anthropic", "dispatchable": true,
+        }))
+        .unwrap();
+        ModelsState {
+            models: vec![entry],
+            loaded: true,
+        }
+    }
+
+    fn tiers() -> TierModelsState {
+        let mut tiers = TierModelsState::default();
+        tiers.tiers.cheap = "haiku".into();
+        tiers
+    }
+
+    #[test]
+    fn edits_track_dirty_and_reverting_drops_the_draft() {
+        let mut state = loaded(READABLE);
+        assert!(state.targets().is_empty());
+        assert!(state.edit(ToolApprovalIntent::RuleAdd(RuleList::Deny)));
+        assert!(state.edit(ToolApprovalIntent::RuleEdit(
+            RuleList::Deny,
+            1,
+            "sudo".into()
+        )));
+        assert!(state.targets()[0].blocks_close());
+        assert!(state.edit(ToolApprovalIntent::RuleRemove(RuleList::Deny, 1)));
+        assert!(state.draft.is_none());
+        assert!(state.targets().is_empty());
+        assert!(!state.edit(ToolApprovalIntent::Mode("sometimes".into())));
+    }
+
+    #[test]
+    fn save_sends_only_edited_sections_with_cleaned_rules() {
+        let mut state = loaded(READABLE);
+        state.edit(ToolApprovalIntent::Mode("off".into()));
+        state.edit(ToolApprovalIntent::RuleAdd(RuleList::Allow));
+        state.edit(ToolApprovalIntent::RuleEdit(
+            RuleList::Allow,
+            1,
+            "  make test ".into(),
+        ));
+        state.edit(ToolApprovalIntent::RuleAdd(RuleList::Allow));
+        let (ticket, update) = state.begin_save().unwrap();
+        assert_eq!(
+            serde_json::to_value(&update).unwrap(),
+            serde_json::json!({"mode":"off","rules":{"allow":["git status","make test"],"allow_tools":[],"deny":["rm -rf"]}})
+        );
+        assert!(state.targets()[0].pending && !state.targets()[0].can_discard());
+        assert!(state.begin_save().is_none());
+        assert!(!state.edit(ToolApprovalIntent::Mode("auto".into())));
+        state.finish_save(ticket, Err("Native mode requires approval: x".into()));
+        let target = &state.targets()[0];
+        assert!(target.dirty && !target.pending);
+        assert_eq!(
+            target.error.as_deref(),
+            Some("Native mode requires approval: x")
+        );
+        assert_eq!(state.current().unwrap().mode, "off");
+    }
+
+    #[test]
+    fn stale_save_ticket_cannot_settle_a_newer_save() {
+        let mut state = loaded(READABLE);
+        state.edit(ToolApprovalIntent::Mode("off".into()));
+        let (old, _) = state.begin_save().unwrap();
+        state.finish_save(old, Err("x".into()));
+        let (new, _) = state.begin_save().unwrap();
+        state.finish_save(old, Ok(stored(READABLE)));
+        assert!(state.pending);
+        state.finish_save(new, Ok(stored(&READABLE.replace("auto", "off"))));
+        assert!(!state.pending && state.draft.is_none());
+        assert_eq!(state.note.as_deref(), Some("Saved."));
+        assert_eq!(state.stored.unwrap().mode, "off");
+    }
+
+    #[test]
+    fn invalid_cutoff_is_refused_before_sending() {
+        let mut state = loaded(READABLE);
+        state.edit(ToolApprovalIntent::Cutoff("0.7".into()));
+        assert!(state.begin_save().is_none());
+        assert!(!state.pending);
+        assert!(state.save_error.as_deref().unwrap().contains("0 to 0.5"));
+        state.edit(ToolApprovalIntent::Cutoff("0.35".into()));
+        let (_, update) = state.begin_save().unwrap();
+        assert_eq!(update.jev_allow_below, Some(0.35));
+    }
+
+    #[test]
+    fn unreadable_sections_refuse_edits_and_are_never_sent() {
+        let mut state = loaded(
+            r#"{"mode":"auto","rules":null,"second_layer":null,"jev_allow_below":0,"rules_error":"bad rules","second_layer_error":"bad layer"}"#,
+        );
+        assert!(!state.edit(ToolApprovalIntent::RuleAdd(RuleList::Allow)));
+        assert!(!state.edit(ToolApprovalIntent::LayerEnabled(false)));
+        assert!(!state.edit(ToolApprovalIntent::Cutoff("0.3".into())));
+        assert!(state.edit(ToolApprovalIntent::Mode("off".into())));
+        let (_, update) = state.begin_save().unwrap();
+        assert_eq!(
+            serde_json::to_value(&update).unwrap(),
+            serde_json::json!({"mode":"off"})
+        );
+        let data = project(&state, &models(), &tiers(), 0);
+        assert!(data.rules.is_none());
+        assert!(data.rules_note.unwrap().contains("bad rules"));
+        assert!(data.layer_note.unwrap().contains("bad layer"));
+    }
+
+    #[test]
+    fn projection_covers_jev_key_cheap_tier_unroutable_pin_and_decisions() {
+        let mut state = loaded(
+            r#"{"mode":"auto","second_layer":{"enabled":true,"model":"openai::gone"},"second_layer_unroutable":"gone"}"#,
+        );
+        state.decisions = Some(Ok(serde_json::from_str(
+            r#"[{"id":"d","agent_id":"a","tool":"bash","summary":"s","decision":"block","reason":"r","source":"classifier","stage":"jev","jev_p":0.834,"created_at":100}]"#,
+        )
+        .unwrap()));
+        let data = project(&state, &models(), &tiers(), 400);
+        assert!(data.loaded && !data.jev_key);
+        assert_eq!(data.cheap_label, "Haiku");
+        assert_eq!(data.pinned_missing.as_deref(), Some("openai::gone"));
+        assert_eq!(data.unroutable.as_deref(), Some("gone"));
+        assert_eq!(data.cutoff, "0.2");
+        assert!(data.summary.unwrap().contains("No Jev key"));
+        assert_eq!(data.models[0].1[0].0, "haiku");
+        let DecisionsView::Ready(rows) = data.decisions else {
+            panic!("decisions should be ready");
+        };
+        assert!(rows[0].blocked);
+        assert_eq!(rows[0].detail, "jev · p=0.83 · 5m ago");
+        state.jev_key = true;
+        state.edit(ToolApprovalIntent::LayerEnabled(false));
+        let data = project(&state, &models(), &tiers(), 0);
+        assert!(data.summary.unwrap().contains("Jev alone"));
+        assert!(data.status.dirty);
+    }
+
+    #[test]
+    fn cold_and_failed_loads_render_no_editor() {
+        let state = State {
+            load_error: Some("Could not load".into()),
+            decisions: Some(Err(())),
+            ..Default::default()
+        };
+        let data = project(&state, &models(), &tiers(), 0);
+        assert!(!data.loaded);
+        assert_eq!(data.error.as_deref(), Some("Could not load"));
+        assert_eq!(data.decisions, DecisionsView::Failed);
+    }
+}

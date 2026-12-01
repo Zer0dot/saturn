@@ -26,8 +26,10 @@ pub fn parse_jev_allow_below(raw: &str) -> Option<f64> {
         .filter(|v| (0.0..=MAX_JEV_ALLOW_BELOW).contains(v))
 }
 
-/// Model value that follows the canvas cheap tier.
-pub const CHEAP_MODEL: &str = "cheap";
+/// Rows shown in the Recent decisions list.
+pub const DECISIONS_LIMIT: u32 = 20;
+
+pub use saturn_app_client::surfaces::settings::tool_approval::CHEAP_MODEL;
 
 /// The LLM layer behind Jev; `model` is `"cheap"` or a model id.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -145,13 +147,42 @@ impl ToolApprovalDecision {
     }
 }
 
+/// Readable save failure from an `api_call` error (`name returned N: body`).
+pub fn save_error_message(raw: &str) -> String {
+    let body = raw.split_once(": ").map(|(_, b)| b).unwrap_or(raw);
+    let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
+    let message = parsed
+        .as_ref()
+        .and_then(|v| v["error"].as_str())
+        .unwrap_or(body)
+        .to_owned();
+    match parsed.as_ref().and_then(|v| v["code"].as_str()) {
+        Some("native_requires_approval") => format!("Native mode requires approval: {message}"),
+        _ => message,
+    }
+}
+
+/// Trims rule rows and drops blank ones.
+pub fn clean_rules(rows: &[String]) -> Vec<String> {
+    rows.iter()
+        .map(|r| r.trim().to_owned())
+        .filter(|r| !r.is_empty())
+        .collect()
+}
+
+pub fn relative_time(now_secs: i64, then_secs: i64) -> String {
+    let d = (now_secs - then_secs).max(0);
+    match d {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{}m ago", d / 60),
+        3600..=86399 => format!("{}h ago", d / 3600),
+        _ => format!("{}d ago", d / 86400),
+    }
+}
+
 /// Bumped on `tool.blocked`; the Recent decisions list refetches on it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ToolApprovalRevision(pub u32);
-
-pub fn blocked_toast_text(title: &str, tool: &str, reason: &str) -> String {
-    format!("{title} blocked {tool}: {reason}")
-}
 
 #[cfg(test)]
 mod tests {
@@ -295,10 +326,28 @@ mod tests {
     }
 
     #[test]
-    fn toast_text_names_agent_tool_and_reason() {
+    fn save_errors_surface_the_server_message_and_native_refusal() {
+        let raw = r#"save_tool_approval returned 400: {"error":"invalid deny regex: (["}"#;
+        assert_eq!(save_error_message(raw), "invalid deny regex: ([");
+        assert_eq!(save_error_message("x returned 500: boom"), "boom");
+        let native = r#"save_tool_approval returned 409: {"error":"set it to auto","code":"native_requires_approval"}"#;
         assert_eq!(
-            blocked_toast_text("Scout", "bash", "denied by rule"),
-            "Scout blocked bash: denied by rule"
+            save_error_message(native),
+            "Native mode requires approval: set it to auto"
         );
+    }
+
+    #[test]
+    fn clean_rules_trims_and_drops_blank_rows() {
+        let rows = vec![" git status ".to_string(), "  ".to_string()];
+        assert_eq!(clean_rules(&rows), vec!["git status"]);
+    }
+
+    #[test]
+    fn relative_time_buckets() {
+        assert_eq!(relative_time(100, 100), "just now");
+        assert_eq!(relative_time(300, 100), "3m ago");
+        assert_eq!(relative_time(100 + 7200, 100), "2h ago");
+        assert_eq!(relative_time(100 + 172800, 100), "2d ago");
     }
 }

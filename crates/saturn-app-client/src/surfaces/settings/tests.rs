@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn settings_has_exact_confirmed_categories_and_controls_only_search() {
-    assert_eq!(Category::ALL.len(), 13);
+    assert_eq!(Category::ALL.len(), 14);
     assert_eq!(
         Category::ALL
             .iter()

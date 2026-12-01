@@ -34,13 +34,14 @@ pub(super) fn live_settings_categories() -> Vec<Category> {
     categories
 }
 
-const LIVE_SETTINGS_CATEGORIES: [Category; 11] = [
+const LIVE_SETTINGS_CATEGORIES: [Category; 12] = [
     Category::General,
     Category::Account,
     Category::Keyboard,
     Category::Models,
     Category::Instructions,
     Category::Connections,
+    Category::ToolApproval,
     Category::Integrations,
     Category::Skills,
     Category::Files,
@@ -591,6 +592,7 @@ fn settings_data() -> SettingsData {
         deleted_agents: Vec::new(),
         confirmation: None,
         protected_request: None,
+        tool_approval: Default::default(),
     }
 }
 

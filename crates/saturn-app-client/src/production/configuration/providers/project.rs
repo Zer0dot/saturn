@@ -1,5 +1,7 @@
 use super::state::*;
-use crate::helpers::provider_models::{label_for, prefill_tiers, supports_discovery};
+use crate::helpers::provider_models::{
+    key_only, label_for, prefill_tiers, supports_discovery, PROVIDERS,
+};
 use crate::models::{placeholder_defaults_for, ModelEntry, TierName};
 use saturn_app_client::surfaces::settings::providers::ladder::cost_rank;
 use saturn_app_client::surfaces::settings::providers::*;
@@ -93,15 +95,17 @@ pub fn project(state: &State) -> ModelsProvidersData {
     };
     let query = state.query.trim().to_lowercase();
     let matches = |value: &str| query.is_empty() || value.to_lowercase().contains(&query);
-    data.catalog = BUILTINS
+    data.catalog = PROVIDERS
         .iter()
-        .filter(|(_, label)| matches(label))
-        .map(|(id, label)| (id.to_string(), label.to_string()))
+        .filter(|p| matches(p.label))
+        .map(|p| (p.id.to_string(), p.label.to_string()))
         .collect();
-    data.builtins = BUILTINS
+    data.builtins = PROVIDERS
         .iter()
+        .map(|p| (p.id, p.label))
         .filter(|(id, label)| (snapshot.keys.get(id) || state.chosen == *id) && matches(label))
         .map(|(id, label)| ProviderRow {
+            key_only: key_only(id),
             id: id.to_string(),
             label: label.to_string(),
             configured: snapshot.keys.get(id),
@@ -388,6 +392,30 @@ mod tests {
         });
         assert!(state.ladder.is_none());
         assert_eq!(project(&state).ladder.changes, 0);
+    }
+
+    #[test]
+    fn catalog_lists_every_builtin_and_jev_is_a_key_only_row() {
+        let mut state = loaded(None);
+        let catalog: Vec<_> = project(&state).catalog.into_iter().map(|c| c.0).collect();
+        let builtins: Vec<_> = PROVIDERS.iter().map(|p| p.id.to_string()).collect();
+        assert_eq!(catalog, builtins);
+        assert!(catalog.contains(&"jev".to_string()));
+        state.snapshot.as_mut().unwrap().keys.jev = true;
+        state.row = "jev".into();
+        let data = project(&state);
+        let jev = data.builtins.iter().find(|row| row.id == "jev").unwrap();
+        assert!(jev.key_only && jev.configured && !jev.can_discover);
+        assert!(jev.models.is_empty());
+        assert!(data
+            .ladder
+            .models
+            .iter()
+            .all(|m| m.group != "Jev (TypeSafe)"));
+        let html = html(data);
+        assert!(html.contains("Key set · tool approval scoring"));
+        assert!(html.contains("serves no models"));
+        assert!(!html.contains("View catalog models"));
     }
 
     #[test]

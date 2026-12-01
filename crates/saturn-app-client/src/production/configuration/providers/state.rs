@@ -54,16 +54,6 @@ impl Snapshot {
     }
 }
 
-pub const BUILTINS: [(&str, &str); 8] = [
-    ("anthropic", "Anthropic"),
-    ("openai", "OpenAI"),
-    ("gemini", "Gemini"),
-    ("groq", "Groq"),
-    ("cohere", "Cohere"),
-    ("xai", "xAI"),
-    ("deepseek", "DeepSeek"),
-    ("moonshot", "Moonshot"),
-];
 #[derive(Clone, Default)]
 pub struct Snapshot {
     pub keys: ProviderKeysSummary,
