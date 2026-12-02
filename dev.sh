@@ -5,12 +5,14 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 VM=0
 REBUILD=0
+PROFILE=debug
+PROFILE_FLAG=()
 ARGS=()
 for arg in "$@"; do
   case "$arg" in
     --vm) VM=1 ;;
     --rebuild) REBUILD=1 VM=1 ;;
-    --release) ;;
+    --release) PROFILE=release PROFILE_FLAG=(--release) ;;
     *) ARGS+=("$arg") ;;
   esac
 done
@@ -46,18 +48,18 @@ if [[ -z "$BUNDLE" ]]; then
   fi
   TARGET="${CARGO_TARGET_DIR:-$ROOT/target}"
   RT_TARGET="${CARGO_TARGET_DIR:-$ROOT/saturn/target}"
-  (cd "$ROOT/saturn" && cargo build --release --bin saturn --no-default-features)
-  (cd "$ROOT" && cargo build --release -p saturn-app-server --no-default-features)
-  rm -rf "$TARGET/dx/saturn-app-client/release/web/public"
+  (cd "$ROOT/saturn" && cargo build "${PROFILE_FLAG[@]}" --bin saturn --no-default-features)
+  (cd "$ROOT" && cargo build "${PROFILE_FLAG[@]}" -p saturn-app-server --no-default-features)
+  rm -rf "$TARGET/dx/saturn-app-client/$PROFILE/web/public"
   (cd "$ROOT/crates/saturn-app-client" &&
-    dx build --release --platform web --no-default-features --features web,ui-production)
+    dx build "${PROFILE_FLAG[@]}" --platform web --no-default-features --features web,ui-production)
   BUNDLE="$TARGET/native-bundle"
   rm -rf "$BUNDLE"
   mkdir -p "$BUNDLE/bin" "$BUNDLE/web"
-  cp "$RT_TARGET/release/saturn" "$BUNDLE/bin/saturn"
-  cp "$TARGET/release/saturn-app-server" "$BUNDLE/bin/saturn-app-server"
+  cp "$RT_TARGET/$PROFILE/saturn" "$BUNDLE/bin/saturn"
+  cp "$TARGET/$PROFILE/saturn-app-server" "$BUNDLE/bin/saturn-app-server"
   ln -s "$CADDY" "$BUNDLE/bin/caddy"
-  cp -R "$TARGET/dx/saturn-app-client/release/web/public/." "$BUNDLE/web/"
+  cp -R "$TARGET/dx/saturn-app-client/$PROFILE/web/public/." "$BUNDLE/web/"
   cp "$ROOT/saturn/saturn.native.toml" "$BUNDLE/saturn.native.toml"
 fi
 export SATURN_NATIVE_BUNDLE="$BUNDLE" SATURN_MODE=native
@@ -74,4 +76,4 @@ if [[ -n "$LAUNCHER" ]]; then
   exec "$LAUNCHER" up "${ARGS[@]}"
 fi
 cd "$ROOT"
-exec cargo run --quiet --release -p saturn-selfhost -- up "${ARGS[@]}"
+exec cargo run --quiet "${PROFILE_FLAG[@]}" -p saturn-selfhost -- up "${ARGS[@]}"

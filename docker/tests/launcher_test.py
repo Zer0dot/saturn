@@ -70,6 +70,43 @@ class Launchers(unittest.TestCase):
                 subprocess.run(['bash', str(ROOT / script), '--mount', '/tmp/project'], env=env, check=True)
             self.assertEqual(calls.read_text().splitlines(), ['native /opt/bundle up --mount /tmp/project'] * 2)
 
+    def build_bundle(self, temp, *flags):
+        root, bin_dir, target = Path(temp) / 'repo', Path(temp) / 'bin', Path(temp) / 'target'
+        (root / 'saturn').mkdir(parents=True)
+        (root / 'crates/saturn-app-client').mkdir(parents=True)
+        (root / 'dev.sh').write_text((ROOT / 'dev.sh').read_text())
+        (root / 'saturn/saturn.native.toml').write_text('')
+        bin_dir.mkdir()
+        builds = Path(temp) / 'builds'
+        tool = ('#!/bin/sh\nprintf "%s\\n" "$*" >> "$BUILDS"\n'
+                'p=debug; case " $* " in *" --release "*) p=release ;; esac\n'
+                'mkdir -p "$CARGO_TARGET_DIR/$p" "$CARGO_TARGET_DIR/dx/saturn-app-client/$p/web/public"\n'
+                'touch "$CARGO_TARGET_DIR/$p/saturn" "$CARGO_TARGET_DIR/$p/saturn-app-server"\n'
+                'echo "$p" > "$CARGO_TARGET_DIR/dx/saturn-app-client/$p/web/public/index.html"\n')
+        for name in ('cargo', 'dx', 'caddy'):
+            (bin_dir / name).write_text(tool)
+            (bin_dir / name).chmod(0o700)
+        launcher, calls = self.fake_launcher(temp)
+        env = {**os.environ, 'PATH': f'{bin_dir}:{os.environ["PATH"]}', 'BUILDS': str(builds),
+               'CARGO_TARGET_DIR': str(target), 'SATURN_LAUNCHER': str(launcher), 'CALLS': str(calls)}
+        env.pop('SATURN_NATIVE_BUNDLE', None)
+        subprocess.run(['bash', str(root / 'dev.sh'), *flags], env=env, check=True)
+        index = (target / 'native-bundle/web/index.html').read_text().strip()
+        return builds.read_text().splitlines(), index, calls.read_text().split()
+
+    def test_native_build_defaults_to_debug_and_release_opts_in(self):
+        with tempfile.TemporaryDirectory() as temp:
+            builds, index, call = self.build_bundle(temp)
+            self.assertEqual(len(builds), 3)
+            self.assertFalse(any('--release' in b.split() for b in builds), builds)
+            self.assertEqual(index, 'debug')
+            self.assertNotIn('--release', call)
+        with tempfile.TemporaryDirectory() as temp:
+            builds, index, call = self.build_bundle(temp, '--release')
+            self.assertTrue(all('--release' in b.split() for b in builds), builds)
+            self.assertEqual(index, 'release')
+            self.assertNotIn('--release', call)
+
     def test_missing_vm_backend_is_not_a_host_fallback(self):
         env = {**os.environ, 'SATURN_VM_LAUNCHER': '/missing/backend'}
         for script in ('dev.sh', 'run.sh'):
