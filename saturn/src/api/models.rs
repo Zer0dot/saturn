@@ -217,7 +217,9 @@ async fn get_models(State(state): State<AppState>) -> Response {
                 // name; the built-in keeps the override slot, so picking it
                 // would spend that entry's key instead of this provider's.
                 let reserved = state.config.genai_name_is_reserved(&row.genai_name);
-                let supports_images = crate::media_capabilities::supports_images(&row.genai_name);
+                let supports_images = crate::media_capabilities::supports_images(
+                    crate::config::ModelOverride::media_target(&overrides, &row.genai_name),
+                );
                 let reasoning_efforts =
                     model_reasoning_efforts(&row.genai_name, &discovered_snapshot);
                 let limits = overrides

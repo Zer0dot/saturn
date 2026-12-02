@@ -129,6 +129,21 @@ pub struct ModelOverride {
     pub deny: bool,
     /// Limits the managed catalog reported for this model.
     pub limits: ModelLimits,
+    /// What the custom provider's model listing reported; `None` = unreported.
+    pub input_modalities: Option<crate::media_capabilities::InputModalities>,
+}
+
+impl ModelOverride {
+    /// `model` as native-media decisions see it under this override map.
+    pub fn media_target<'a>(
+        map: &ModelOverridesMap,
+        model: &'a str,
+    ) -> crate::media_capabilities::MediaTarget<'a> {
+        crate::media_capabilities::MediaTarget {
+            model,
+            reported: map.get(model).and_then(|o| o.input_modalities),
+        }
+    }
 }
 
 /// Provider-reported token limits for one model.
@@ -434,6 +449,7 @@ pub fn build_models_overrides(models: &HashMap<String, ModelConfig>) -> ModelOve
                     resolved_key: None,
                     deny: false,
                     limits: ModelLimits::default(),
+                    input_modalities: None,
                 },
             )
         })

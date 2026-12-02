@@ -167,6 +167,15 @@ pub struct ExecutorContext {
 }
 
 impl ExecutorContext {
+    /// This turn's model with any modalities its custom provider reported.
+    fn media_target(&self) -> crate::media_capabilities::MediaTarget<'_> {
+        let overrides = self
+            .models_overrides
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::config::ModelOverride::media_target(&overrides, self.model.as_str())
+    }
+
     /// Mint (or reuse cached) a GitHub credential + commit identity; an
     /// unconfigured App or a mint failure degrades to "no GitHub".
     async fn resolve_github_access(&self, agent_id: &str) -> github_auth::GithubAccess {

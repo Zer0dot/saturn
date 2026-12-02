@@ -7,7 +7,7 @@ use crate::events::{self, SystemEvent};
 use crate::provider_keys::ProviderName;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, RwLock};
 use tokio::sync::broadcast;
 
@@ -57,6 +57,12 @@ pub struct DiscoveryMeta {
     pub new_models: Vec<String>,
     #[serde(default)]
     pub seen: Vec<String>,
+    /// Input modalities per latest listed id; ids that reported none are absent.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub input_modalities: BTreeMap<String, Vec<String>>,
+    /// Normalized base_url the latest listing came from; reports bind to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
 }
 
 impl DiscoveryMeta {
@@ -97,6 +103,8 @@ impl DiscoveryMeta {
             models: Vec::new(),
             new_models,
             seen,
+            input_modalities: BTreeMap::new(),
+            base_url: None,
         }
     }
 

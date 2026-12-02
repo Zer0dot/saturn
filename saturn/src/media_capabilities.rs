@@ -226,11 +226,81 @@ fn rank(pattern: &str) -> Specificity {
     }
 }
 
-fn effective_profile(model: &str) -> Option<&'static MediaProfile> {
+static REPORTED_IMAGE: MediaProfile = MediaProfile {
+    kinds: IMAGE_GIF,
+    animated: &[],
+};
+static REPORTED_IMAGE_PDF: MediaProfile = MediaProfile {
+    kinds: IMAGE_PDF_GIF,
+    animated: &[],
+};
+static REPORTED_PDF: MediaProfile = MediaProfile {
+    kinds: &[MediaKind::Pdf],
+    animated: &[],
+};
+
+/// Input modalities a custom provider's model listing reported for a model.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InputModalities {
+    image: bool,
+    file: bool,
+}
+
+impl InputModalities {
+    pub fn from_reported<S: AsRef<str>>(reported: &[S]) -> Self {
+        let has = |name: &str| reported.iter().any(|m| m.as_ref() == name);
+        Self {
+            image: has("image"),
+            file: has("file"),
+        }
+    }
+
+    fn profile(self) -> Option<&'static MediaProfile> {
+        match (self.image, self.file) {
+            (true, true) => Some(&REPORTED_IMAGE_PDF),
+            (true, false) => Some(&REPORTED_IMAGE),
+            (false, true) => Some(&REPORTED_PDF),
+            (false, false) => None,
+        }
+    }
+}
+
+/// A resolved model name plus what its custom provider reported, if anything.
+/// Reported modalities replace the static table for that model.
+#[derive(Clone, Copy, Debug)]
+pub struct MediaTarget<'a> {
+    pub model: &'a str,
+    pub reported: Option<InputModalities>,
+}
+
+impl<'a> From<&'a str> for MediaTarget<'a> {
+    fn from(model: &'a str) -> Self {
+        Self {
+            model,
+            reported: None,
+        }
+    }
+}
+
+impl<'a> From<&'a String> for MediaTarget<'a> {
+    fn from(model: &'a String) -> Self {
+        model.as_str().into()
+    }
+}
+
+fn effective_profile(target: MediaTarget<'_>) -> Option<&'static MediaProfile> {
+    let model = target.model;
     if model.len() > MAX_MEDIA_MODEL_ID_BYTES + "openai_resp::".len() {
         return None;
     }
     let adapter = AdapterKind::from_model(model).ok()?;
+    // Only the OpenAI wires serialize these as `image_url`/`file` parts.
+    if let Some(reported) = target
+        .reported
+        .filter(|_| matches!(adapter, AdapterKind::OpenAI | AdapterKind::OpenAIResp))
+    {
+        return reported.profile();
+    }
     let id = match adapter {
         AdapterKind::Anthropic => model.strip_prefix("anthropic::").unwrap_or(model),
         AdapterKind::Gemini => model.strip_prefix("gemini::").unwrap_or(model),
@@ -303,21 +373,24 @@ fn media_kind(mime: &str) -> Option<MediaKind> {
 
 /// Whether Saturn can serialize this MIME natively for this resolved model.
 /// File byte signatures and animated-container validity are checked separately.
-pub fn supports_native(model: &str, mime: &str) -> bool {
+pub fn supports_native<'a>(model: impl Into<MediaTarget<'a>>, mime: &str) -> bool {
     let Some(kind) = media_kind(mime) else {
         return false;
     };
-    effective_profile(model).is_some_and(|profile| profile.kinds.contains(&kind))
+    effective_profile(model.into()).is_some_and(|profile| profile.kinds.contains(&kind))
 }
 
-pub(crate) fn animation_mode(model: &str, mime: &str) -> Option<AnimationMode> {
+pub(crate) fn animation_mode<'a>(
+    model: impl Into<MediaTarget<'a>>,
+    mime: &str,
+) -> Option<AnimationMode> {
     let kind = match mime {
         "image/png" => MediaKind::Png,
         "image/webp" => MediaKind::WebP,
         "image/gif" => MediaKind::Gif,
         _ => return None,
     };
-    let profile = effective_profile(model)?;
+    let profile = effective_profile(model.into())?;
     if !profile.kinds.contains(&kind) {
         return None;
     }
@@ -329,13 +402,80 @@ pub(crate) fn animation_mode(model: &str, mime: &str) -> Option<AnimationMode> {
 }
 
 /// Picker hint for native PNG routing, not a promise for every image MIME.
-pub fn supports_images(model: &str) -> bool {
+pub fn supports_images<'a>(model: impl Into<MediaTarget<'a>>) -> bool {
     supports_native(model, "image/png")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MIMES: [&str; 7] = [
+        "image/png",
+        "image/jpeg",
+        "image/webp",
+        "image/gif",
+        "application/pdf",
+        "audio/mpeg",
+        "audio/wav",
+    ];
+
+    fn reported<'a>(model: &'a str, modalities: &[&str]) -> MediaTarget<'a> {
+        MediaTarget {
+            model,
+            reported: Some(InputModalities::from_reported(modalities)),
+        }
+    }
+
+    #[test]
+    fn reported_modalities_decide_native_media_on_openai_wires() {
+        let id = "openai::anthropic/claude-sonnet-4.5";
+        for (modalities, expected) in [
+            (
+                &["text", "image", "file"][..],
+                [true, true, true, true, true, false, false],
+            ),
+            (
+                &["text", "image", "audio", "video"][..],
+                [true, true, true, true, false, false, false],
+            ),
+            (
+                &["text", "file"][..],
+                [false, false, false, false, true, false, false],
+            ),
+            (&["text"][..], [false; 7]),
+            (&[][..], [false; 7]),
+        ] {
+            for (mime, native) in MIMES.into_iter().zip(expected) {
+                assert_eq!(
+                    supports_native(reported(id, modalities), mime),
+                    native,
+                    "{modalities:?}: {mime}"
+                );
+            }
+            assert_eq!(supports_images(reported(id, modalities)), expected[0]);
+        }
+        let vision = reported("openai_resp::vendor/vision", &["image"]);
+        assert!(supports_images(vision));
+        for mime in ["image/gif", "image/png", "image/webp"] {
+            assert_eq!(
+                animation_mode(vision, mime),
+                Some(AnimationMode::StaticOnly)
+            );
+        }
+        for mime in MIMES {
+            assert!(!supports_native(id, mime), "unreported stays reference");
+        }
+    }
+
+    #[test]
+    fn reported_modalities_never_reach_non_openai_wires() {
+        let flash = reported("deepseek::deepseek-flash", &["text", "file"]);
+        assert!(supports_images(flash));
+        assert!(!supports_native(flash, "application/pdf"));
+        let opus = reported("claude-opus-4-8", &["text"]);
+        assert!(supports_native(opus, "application/pdf"));
+    }
 
     #[test]
     fn overlong_registered_model_ids_reference_without_matching_family() {

@@ -120,3 +120,107 @@ async fn discover_lists_records_refuses_empty_and_gates_on_wire_protocol() {
     assert_eq!(body_json(resp).await["code"], "discovery_unsupported");
     assert_eq!(upstream.received_requests().await.unwrap().len(), hits);
 }
+
+async fn send(
+    app: &axum::Router,
+    cookie: &str,
+    method: Method,
+    uri: &str,
+    body: Option<serde_json::Value>,
+) -> axum::response::Response {
+    let body = body.map_or_else(Body::empty, |b| Body::from(b.to_string()));
+    app.clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .header("cookie", cookie)
+                .body(body)
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+async fn supports_images(app: &axum::Router, cookie: &str, genai: &str) -> bool {
+    let resp = send(app, cookie, Method::GET, "/api/v1/models", None).await;
+    body_json(resp).await["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["genai_name"] == genai)
+        .unwrap_or_else(|| panic!("{genai} listed"))["supports_images"]
+        .as_bool()
+        .unwrap()
+}
+
+async fn pdf_native(pool: &sqlx::SqlitePool, genai: &str) -> bool {
+    let key = saturn::credentials::CredentialKey::from_secret("modalities-test");
+    let overrides = saturn::db::list_custom_model_overrides(pool, &key, false)
+        .await
+        .unwrap();
+    let (_, entry) = overrides.iter().find(|(name, _)| name == genai).unwrap();
+    let target = saturn::media_capabilities::MediaTarget {
+        model: genai,
+        reported: entry.input_modalities,
+    };
+    saturn::media_capabilities::supports_native(target, "application/pdf")
+}
+
+#[tokio::test]
+async fn rediscovery_flips_media_routing_and_a_base_url_edit_drops_it() {
+    // SAFETY: env mutation; this binary's tests all run with the bypass set.
+    unsafe {
+        std::env::set_var("SATURN_TEST_ALLOW_LOOPBACK_SSRF", "1");
+    }
+    let upstream = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": [{
+                "id": "vendor/reader",
+                "architecture": {"input_modalities": ["text", "image", "file"]},
+            }]})),
+        )
+        .mount(&upstream)
+        .await;
+    let (app, pool, cookie) = test_app_authed().await;
+    let id = create(&app, &cookie, &format!("{}/v1/", upstream.uri()), "openai").await;
+    let resp = post(
+        &app,
+        &cookie,
+        &format!("/api/v1/custom-providers/{id}/models"),
+        serde_json::json!({"model_id": "vendor/reader", "display_label": "Reader"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let genai = "openai::vendor/reader";
+    assert!(!supports_images(&app, &cookie, genai).await);
+
+    let discover = format!("/api/v1/custom-providers/{id}/discover");
+    let resp = post(&app, &cookie, &discover, serde_json::json!({})).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(supports_images(&app, &cookie, genai).await);
+    assert!(pdf_native(&pool, genai).await);
+
+    let resp = send(
+        &app,
+        &cookie,
+        Method::PUT,
+        &format!("/api/v1/custom-providers/{id}"),
+        Some(serde_json::json!({
+            "display_name": "Moved",
+            "base_url": format!("{}/v2/", upstream.uri()),
+            "wire_protocol": "openai",
+        })),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert!(!supports_images(&app, &cookie, genai).await);
+    assert!(!pdf_native(&pool, genai).await);
+    assert!(saturn::db::get_custom_discovery(&pool, &id)
+        .await
+        .unwrap()
+        .is_none());
+}

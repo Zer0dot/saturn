@@ -538,6 +538,7 @@ fn build_overrides(
                     resolved_key: None,
                     deny: false,
                     limits: Default::default(),
+                    input_modalities: None,
                 },
             )
         })
@@ -921,6 +922,7 @@ fn pre_llm_gate_passes_when_custom_api_key_env_routes_through_mapped_adapter() {
             resolved_key: None,
             deny: false,
             limits: Default::default(),
+            input_modalities: None,
         },
     );
     let keys = empty_keys();
@@ -945,6 +947,7 @@ fn pre_llm_gate_still_halts_for_mapped_adapter_without_custom_env_override() {
             resolved_key: None,
             deny: false,
             limits: Default::default(),
+            input_modalities: None,
         },
     );
     let keys = empty_keys();
@@ -1078,6 +1081,7 @@ fn kimi_alias_overrides() -> HashMap<String, saturn::config::ModelOverride> {
             resolved_key: None,
             deny: false,
             limits: Default::default(),
+            input_modalities: None,
         },
     );
     overrides

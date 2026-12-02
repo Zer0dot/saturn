@@ -271,8 +271,16 @@ pub async fn list_custom_model_overrides(
     // Managed rows are fetched even when withheld: they are emitted as an
     // explicit deny below, never omitted. An absent name resolves to the
     // adapter's BYOK slot, which is the misbilling this whole feature avoids.
-    let rows: Vec<(String, String, Option<Vec<u8>>, String, Option<String>)> = sqlx::query_as(
-        "SELECT p.wire_protocol, p.base_url, p.encrypted_key, m.model_id, p.managed_by \
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(
+        String,
+        String,
+        String,
+        Option<Vec<u8>>,
+        String,
+        Option<String>,
+    )> = sqlx::query_as(
+        "SELECT p.id, p.wire_protocol, p.base_url, p.encrypted_key, m.model_id, p.managed_by \
          FROM custom_models m JOIN custom_providers p ON m.provider_id = p.id \
          ORDER BY p.created_at, p.rowid, m.created_at, m.rowid",
     )
@@ -280,8 +288,9 @@ pub async fn list_custom_model_overrides(
     .await?;
 
     let claude_limits = super::get_claude_login_limits(pool).await?;
+    let mut discoveries = std::collections::HashMap::new();
     let mut out = Vec::with_capacity(rows.len());
-    for (wire_protocol, base_url, encrypted_key, model_id, managed_by) in rows {
+    for (provider_id, wire_protocol, base_url, encrypted_key, model_id, managed_by) in rows {
         if managed_by
             .as_deref()
             .is_some_and(|owner| !include_managed.enabled(owner))
@@ -311,6 +320,16 @@ pub async fn list_custom_model_overrides(
                 .unwrap_or_default(),
             false => Default::default(),
         };
+        if !discoveries.contains_key(&provider_id) {
+            let meta = super::get_custom_discovery(pool, &provider_id).await?;
+            discoveries.insert(provider_id.clone(), meta);
+        }
+        let current_base = crate::config::normalize_base_url(&base_url);
+        let input_modalities = discoveries[&provider_id]
+            .as_ref()
+            .filter(|meta| meta.base_url.as_deref() == Some(current_base.as_str()))
+            .and_then(|meta| meta.input_modalities.get(&model_id))
+            .map(|reported| crate::media_capabilities::InputModalities::from_reported(reported));
         out.push((
             format!("{}::{}", wire_protocol, model_id),
             crate::config::ModelOverride {
@@ -320,6 +339,7 @@ pub async fn list_custom_model_overrides(
                 resolved_key,
                 deny,
                 limits,
+                input_modalities,
             },
         ));
     }

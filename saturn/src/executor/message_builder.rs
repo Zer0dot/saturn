@@ -5,6 +5,7 @@
 
 use super::github_auth::GithubAccess;
 use crate::db::{Agent, AttachedSkill, Message, MessageSender, MessageType};
+use crate::media_capabilities::MediaTarget;
 use genai::chat::{ChatMessage, ChatRole, ContentPart, MessageContent, ToolCall, ToolResponse};
 use tracing::debug;
 
@@ -508,9 +509,9 @@ pub(super) fn strip_binary_parts(msg: &ChatMessage, paths: &[String]) -> ChatMes
 /// Build the two `ChatMessage`s a binary-bearing user turn needs: history
 /// (binaries → filename placeholders, never base64) and outgoing (kept for
 /// adapters that accept them, else prepared for that provider).
-pub(super) fn split_binary_message(
+pub(super) fn split_binary_message<'m>(
     parts: Vec<ContentPart>,
-    model: &str,
+    model: impl Into<MediaTarget<'m>>,
     uploads_dir: &str,
     strip_labels: &[String],
     source_paths: &[String],
@@ -562,12 +563,13 @@ pub(super) fn tool_binary_history_references(
 }
 
 /// Prepare live binary parts for the selected provider before any request.
-pub(super) fn prepare_binaries_for_provider(
+pub(super) fn prepare_binaries_for_provider<'m>(
     parts: Vec<ContentPart>,
-    model: &str,
+    model: impl Into<MediaTarget<'m>>,
     uploads_dir: &str,
     source_paths: &[String],
 ) -> Vec<ContentPart> {
+    let model = model.into();
     let mut bin_idx = 0;
     parts
         .into_iter()
@@ -587,7 +589,7 @@ pub(super) fn prepare_binaries_for_provider(
 /// The part `model` reads natively, or the untouched binary for a fallback.
 fn native_binary_part(
     mut binary: genai::chat::Binary,
-    model: &str,
+    model: MediaTarget<'_>,
 ) -> Result<ContentPart, genai::chat::Binary> {
     use base64::Engine as _;
     if !crate::media_capabilities::supports_native(model, &binary.content_type) {
@@ -603,9 +605,13 @@ fn native_binary_part(
         return Err(binary);
     }
     if !matches!(
-        genai::adapter::AdapterKind::from_model(model),
+        genai::adapter::AdapterKind::from_model(model.model),
         Ok(genai::adapter::AdapterKind::Anthropic)
     ) {
+        // Non-Anthropic wires name PDF file parts; OpenAI chat rejects null.
+        if binary.is_pdf() && binary.name.is_none() {
+            binary.name = Some("document.pdf".to_string());
+        }
         return Ok(ContentPart::Binary(binary));
     }
     if is_pdf_bytes(&bytes) {
@@ -618,7 +624,7 @@ fn native_binary_part(
     Err(binary)
 }
 
-fn binary_type_matches_content(content_type: &str, bytes: &[u8], model: &str) -> bool {
+fn binary_type_matches_content(content_type: &str, bytes: &[u8], model: MediaTarget<'_>) -> bool {
     match content_type.to_ascii_lowercase().as_str() {
         "application/pdf" => is_pdf_bytes(bytes),
         "image/png" => match super::png::classify(bytes) {
@@ -648,7 +654,7 @@ fn binary_type_matches_content(content_type: &str, bytes: &[u8], model: &str) ->
     }
 }
 
-fn animation_allowed(model: &str, mime: &str) -> bool {
+fn animation_allowed(model: MediaTarget<'_>, mime: &str) -> bool {
     matches!(
         crate::media_capabilities::animation_mode(model, mime),
         Some(crate::media_capabilities::AnimationMode::AnimatedAllowed)
@@ -665,11 +671,12 @@ fn is_pdf_bytes(bytes: &[u8]) -> bool {
 }
 
 /// Normalize legacy embedded binaries for every destination adapter.
-pub(super) fn normalize_replayed_binaries_for_provider(
+pub(super) fn normalize_replayed_binaries_for_provider<'m>(
     messages: &mut [ChatMessage],
-    model: &str,
+    model: impl Into<MediaTarget<'m>>,
     uploads_dir: &str,
 ) -> usize {
+    let model = model.into();
     let mut replaced = 0;
     for message in messages {
         let parts = std::mem::take(&mut message.content).into_parts();
@@ -2679,7 +2686,7 @@ mod tests {
             std::fs::write(&path, bytes).unwrap();
             let parts = resolve_attachment(&path.to_string_lossy()).unwrap();
             let (_, outgoing) =
-                split_binary_message(parts, model, uploads.path().to_str().unwrap(), &[], &[]);
+                split_binary_message(parts, *model, uploads.path().to_str().unwrap(), &[], &[]);
             assert_eq!(
                 outgoing.content.parts()[0].as_binary().is_some(),
                 *native,
@@ -2715,6 +2722,150 @@ mod tests {
                 assert!(wire.contains(filename), "{model}: {wire}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn reported_modalities_reach_the_openai_chat_wire() {
+        use crate::media_capabilities::{InputModalities, MediaTarget};
+        use base64::Engine as _;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let uploads = tempfile::tempdir().unwrap();
+        let png = include_bytes!("../../tests/fixtures/deepseek_image/one_pixel.png");
+        let pdf = include_bytes!("../../tests/fixtures/anthropic_attachments/minimal.pdf");
+        let animated = include_bytes!("../../tests/fixtures/media/animated.gif");
+        let sonnet = "openai::anthropic/claude-sonnet-4.5";
+        let target = |model, modalities: &[&str]| MediaTarget {
+            model,
+            reported: Some(InputModalities::from_reported(modalities)),
+        };
+        let all = target(sonnet, &["text", "image", "file"]);
+        let vision = target("openai::vendor/vision", &["text", "image"]);
+        let text = target("openai::meta-llama/llama-3.1-8b-instruct", &["text"]);
+        let unreported = MediaTarget::from(sonnet);
+        let resp = target("openai_resp::vendor/reader", &["image", "file"]);
+        let cases: &[(MediaTarget, &str, &[u8], Option<&str>)] = &[
+            (resp, "picture.png", png, Some("input_image")),
+            (resp, "paper.pdf", pdf, Some("input_file")),
+            (all, "picture.png", png, Some("image_url")),
+            (all, "paper.pdf", pdf, Some("file")),
+            (all, "moving.gif", animated, None),
+            (vision, "picture.png", png, Some("image_url")),
+            (vision, "paper.pdf", pdf, None),
+            (text, "picture.png", png, None),
+            (unreported, "picture.png", png, None),
+            (unreported, "paper.pdf", pdf, None),
+        ];
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400))
+            .mount(&server)
+            .await;
+        let endpoint = format!("{}/", server.uri());
+        let resolver = genai::resolver::ServiceTargetResolver::from_resolver_fn(
+            move |mut target: genai::ServiceTarget| {
+                target.endpoint = genai::resolver::Endpoint::from_owned(endpoint.clone());
+                target.auth = genai::resolver::AuthData::from_single("hermetic-test-key");
+                Ok(target)
+            },
+        );
+        let client = genai::Client::builder()
+            .with_service_target_resolver(resolver)
+            .build()
+            .expect("genai client builds");
+        for (target, filename, bytes, _) in cases {
+            let path = uploads.path().join(filename);
+            std::fs::write(&path, bytes).unwrap();
+            let parts = resolve_attachment(&path.to_string_lossy()).unwrap();
+            let (_, outgoing) =
+                split_binary_message(parts, *target, uploads.path().to_str().unwrap(), &[], &[]);
+            let _ = client
+                .exec_chat(
+                    target.model,
+                    genai::chat::ChatRequest::new(vec![outgoing]),
+                    None,
+                )
+                .await;
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), cases.len());
+        for ((target, filename, bytes, native), request) in cases.iter().zip(requests) {
+            let model = target.model;
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+            let content = &body["messages"][0]["content"];
+            let resp_part = |kind: &str| {
+                body["input"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|item| item["content"].as_array())
+                    .flatten()
+                    .find(|part| part["type"] == kind)
+                    .cloned()
+                    .unwrap_or_else(|| panic!("{model}: no {kind} in {body}"))
+            };
+            match native {
+                Some("input_image") => {
+                    assert_eq!(
+                        resp_part("input_image")["image_url"],
+                        format!("data:image/png;base64,{encoded}"),
+                        "{model}"
+                    );
+                }
+                Some("input_file") => {
+                    let part = resp_part("input_file");
+                    assert_eq!(part["filename"], *filename, "{model}");
+                    assert_eq!(
+                        part["file_data"],
+                        format!("data:application/pdf;base64,{encoded}"),
+                        "{model}"
+                    );
+                }
+                Some("image_url") => {
+                    assert_eq!(content[0]["type"], "image_url", "{model}: {body}");
+                    assert_eq!(
+                        content[0]["image_url"]["url"],
+                        format!("data:image/png;base64,{encoded}"),
+                        "{model}"
+                    );
+                }
+                Some(_) => {
+                    assert_eq!(content[0]["type"], "file", "{model}: {body}");
+                    assert_eq!(content[0]["file"]["filename"], *filename, "{model}");
+                    assert_eq!(
+                        content[0]["file"]["file_data"],
+                        format!("data:application/pdf;base64,{encoded}"),
+                        "{model}"
+                    );
+                }
+                None => {
+                    let wire = body.to_string();
+                    assert!(!wire.contains(&encoded), "{model}: {wire}");
+                    assert!(wire.contains(filename), "{model}: {wire}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unnamed_native_pdf_gets_a_filename_for_openai_file_parts() {
+        use base64::Engine as _;
+        let pdf = include_bytes!("../../tests/fixtures/anthropic_attachments/minimal.pdf");
+        let part = ContentPart::Binary(genai::chat::Binary::from_base64(
+            "application/pdf",
+            base64::engine::general_purpose::STANDARD.encode(pdf),
+            None,
+        ));
+        let target = crate::media_capabilities::MediaTarget {
+            model: "openai::vendor/reader",
+            reported: Some(crate::media_capabilities::InputModalities::from_reported(
+                &["file"],
+            )),
+        };
+        let out = prepare_binaries_for_provider(vec![part], target, "/unused", &[]);
+        let binary = out[0].as_binary().expect("reported file reads natively");
+        assert_eq!(binary.name.as_deref(), Some("document.pdf"));
     }
 
     #[tokio::test]

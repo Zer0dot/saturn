@@ -357,6 +357,7 @@ fn resolve_byok_auth_uses_custom_resolved_key_over_adapter_slot() {
             resolved_key: Some("sk-custom-wins".to_string()),
             deny: false,
             limits: Default::default(),
+            input_modalities: None,
         },
     );
     let mut store = ProviderKeys::empty();
@@ -564,6 +565,7 @@ fn pre_llm_gate_passes_for_custom_provider_resolved_key() {
             resolved_key: Some("sk-go".to_string()),
             deny: false,
             limits: Default::default(),
+            input_modalities: None,
         },
     );
     // OpenAI BYOK slot intentionally EMPTY — the gate must still pass.
@@ -675,6 +677,8 @@ async fn list_carries_recorded_discovery_and_delete_drops_it() {
             models: vec!["x".into(), "z".into()],
             new_models: vec!["z".into()],
             seen: vec!["x".into(), "y".into(), "z".into()],
+            input_modalities: Default::default(),
+            base_url: None,
         },
     )
     .await
@@ -700,4 +704,67 @@ async fn list_carries_recorded_discovery_and_delete_drops_it() {
         .await
         .unwrap()
         .is_none());
+}
+
+#[tokio::test]
+async fn get_models_supports_images_follows_reported_modalities() {
+    let (app, pool, cookie) = crate::common::test_app_authed().await;
+    let id = create_provider(&app, &cookie, "Router", "sk-router").await;
+    let reported = |m: &[&str]| m.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let meta = |base_url: &str| saturn::model_discovery::DiscoveryMeta {
+        discovered_at: 1,
+        models: vec!["vendor/vision".into(), "vendor/text".into()],
+        new_models: Vec::new(),
+        seen: Vec::new(),
+        input_modalities: [
+            ("vendor/vision".to_string(), reported(&["text", "image"])),
+            ("vendor/text".to_string(), reported(&["text"])),
+        ]
+        .into(),
+        base_url: Some(base_url.to_string()),
+    };
+    saturn::db::set_custom_discovery(&pool, &id, &meta("https://1.1.1.1/v1/"))
+        .await
+        .unwrap();
+    for model_id in ["vendor/vision", "vendor/text", "vendor/unlisted"] {
+        let resp = post(
+            app.clone(),
+            &format!("{PROVIDERS}/{id}/models"),
+            &cookie,
+            serde_json::json!({"model_id": model_id, "display_label": model_id}),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+    let body = crate::common::body_json(get(app.clone(), "/api/v1/models", &cookie).await).await;
+    let supports = |body: &serde_json::Value, genai: &str| {
+        body["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["genai_name"] == genai)
+            .unwrap_or_else(|| panic!("{genai} present"))["supports_images"]
+            .clone()
+    };
+    assert_eq!(supports(&body, "openai::vendor/vision"), true);
+    assert_eq!(supports(&body, "openai::vendor/text"), false);
+    assert_eq!(supports(&body, "openai::vendor/unlisted"), false);
+
+    saturn::db::set_custom_discovery(&pool, &id, &meta("https://8.8.8.8/v1/"))
+        .await
+        .unwrap();
+    let resp = post(
+        app.clone(),
+        &format!("{PROVIDERS}/{id}/models"),
+        &cookie,
+        serde_json::json!({"model_id": "vendor/rebuild", "display_label": "r"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let body = crate::common::body_json(get(app, "/api/v1/models", &cookie).await).await;
+    assert_eq!(
+        supports(&body, "openai::vendor/vision"),
+        false,
+        "a report from another base_url is ignored"
+    );
 }

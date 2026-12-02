@@ -391,6 +391,10 @@ async fn update_provider(
         .map(str::trim)
         .filter(|k| !k.is_empty());
     let base_url = normalize_base_url(body.base_url.trim());
+    let previous_base = match db::get_custom_provider(&state.pool, &id).await {
+        Ok(row) => row.map(|p| normalize_base_url(&p.base_url)),
+        Err(e) => return db_error(e),
+    };
     let updated = match db::update_custom_provider_checked(
         &state.pool,
         &state.config,
@@ -408,6 +412,12 @@ async fn update_provider(
     };
     if !updated {
         return error_response(StatusCode::NOT_FOUND, "not_found", "no such provider");
+    }
+    if previous_base.is_some_and(|previous| previous != base_url) {
+        let _serialized = CUSTOM_DISCOVERY.lock().await;
+        if let Err(e) = db::delete_custom_discovery(&state.pool, &id).await {
+            return db_error(e);
+        }
     }
     if let Err(e) = rebuild_and_swap(&state).await {
         return db_error(e);
@@ -650,38 +660,74 @@ async fn pinned_listing(
     Ok((status, bytes))
 }
 
+/// A provider's listed ids plus the input modalities any of them reported.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Listing {
+    pub ids: Vec<String>,
+    pub input_modalities: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+const KNOWN_MODALITIES: &[&str] = &["text", "image", "file", "audio", "video"];
+
+/// `architecture.input_modalities` (OpenRouter's shape) or a top-level
+/// `input_modalities`, restricted to known names; `None` = not reported.
+fn reported_modalities(model: &serde_json::Value) -> Option<Vec<String>> {
+    let list = model
+        .pointer("/architecture/input_modalities")
+        .or_else(|| model.get("input_modalities"))?
+        .as_array()?;
+    let mut out: Vec<String> = Vec::new();
+    for name in list.iter().filter_map(|m| m.as_str()) {
+        let name = name.trim().to_ascii_lowercase();
+        if KNOWN_MODALITIES.contains(&name.as_str()) && !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    Some(out)
+}
+
 /// OpenAI-shaped `data[].id` values in listing order, duplicates and `::`
 /// ids dropped. A body that lists nothing is an error, never an empty set.
-fn parse_model_ids(bytes: &[u8]) -> Result<Vec<String>, String> {
+fn parse_listing(bytes: &[u8]) -> Result<Listing, String> {
     let body: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|_| "models response is not JSON".to_string())?;
     let data = body
         .get("data")
         .and_then(|d| d.as_array())
         .ok_or("models response has no data list")?;
+    let mut listing = Listing::default();
     let mut seen = std::collections::HashSet::new();
-    let ids: Vec<String> = data
-        .iter()
-        .filter_map(|m| m.get("id").and_then(|i| i.as_str()))
-        .map(str::trim)
-        .filter(|id| !id.is_empty() && !id.contains("::") && seen.insert(id.to_string()))
-        .map(String::from)
-        .collect();
-    if ids.is_empty() {
+    for model in data {
+        let Some(id) = model.get("id").and_then(|i| i.as_str()).map(str::trim) else {
+            continue;
+        };
+        if id.is_empty() || id.contains("::") || !seen.insert(id.to_string()) {
+            continue;
+        }
+        if let Some(modalities) = reported_modalities(model) {
+            listing.input_modalities.insert(id.to_string(), modalities);
+        }
+        listing.ids.push(id.to_string());
+    }
+    if listing.ids.is_empty() {
         return Err("provider listed no models".into());
     }
-    Ok(ids)
+    Ok(listing)
 }
 
-/// Lists a provider's model ids with an optional bearer key. Non-2xx,
+fn parse_model_ids(bytes: &[u8]) -> Result<Vec<String>, String> {
+    parse_listing(bytes).map(|listing| listing.ids)
+}
+
+/// Lists a provider's models with an optional bearer key. Non-2xx,
 /// transport, guard and parse failures are `Err`.
-async fn fetch_model_ids(base_url: &str, key: Option<&str>) -> Result<Vec<String>, String> {
+async fn fetch_listing(base_url: &str, key: Option<&str>) -> Result<Listing, String> {
     let (status, bytes) =
         guarded_listing(base_url, key, std::time::Duration::from_secs(20)).await?;
     if !(200..300).contains(&status) {
         return Err(format!("provider returned HTTP {status}"));
     }
-    parse_model_ids(&bytes)
+    parse_listing(&bytes)
 }
 
 /// Serializes read→write of discovery meta against provider deletion.
@@ -695,24 +741,35 @@ pub(crate) enum RecordError {
     Failed(String),
 }
 
-/// Records a successful, non-empty listing over the stored meta. Retired ids
-/// stay remembered only while the provider still registers them.
+/// Records a successful, non-empty listing fetched from `base_url` over the
+/// stored meta. Retired ids stay remembered only while the provider still
+/// registers them; a listing from a since-edited base_url is refused.
 pub(crate) async fn record_custom_discovery(
     pool: &db::SqlitePool,
     provider_id: &str,
-    fetched: Vec<String>,
+    base_url: &str,
+    listing: Listing,
 ) -> Result<(crate::model_discovery::DiscoveryMeta, bool), RecordError> {
+    let Listing {
+        ids: fetched,
+        input_modalities,
+    } = listing;
+    let base_url = normalize_base_url(base_url);
     let failed = |e: sqlx::Error| RecordError::Failed(e.to_string());
     if fetched.is_empty() {
         return Err(RecordError::Failed("provider listed no models".into()));
     }
     let _serialized = CUSTOM_DISCOVERY.lock().await;
-    if db::get_custom_provider(pool, provider_id)
+    let Some(provider) = db::get_custom_provider(pool, provider_id)
         .await
         .map_err(failed)?
-        .is_none()
-    {
+    else {
         return Err(RecordError::Gone);
+    };
+    if normalize_base_url(&provider.base_url) != base_url {
+        return Err(RecordError::Failed(
+            "provider base_url changed during discovery".into(),
+        ));
     }
     let registered: std::collections::HashSet<String> = db::list_custom_models(pool, provider_id)
         .await
@@ -724,7 +781,10 @@ pub(crate) async fn record_custom_discovery(
         .await
         .map_err(failed)?;
     let previous = prior.as_ref().map(|m| m.models.clone()).unwrap_or_default();
-    let changed = prior.is_none() || previous != fetched;
+    let changed = prior.is_none()
+        || previous != fetched
+        || prior.as_ref().map(|m| &m.input_modalities) != Some(&input_modalities)
+        || prior.as_ref().and_then(|m| m.base_url.as_deref()) != Some(base_url.as_str());
     let mut next = crate::model_discovery::DiscoveryMeta::advance(
         prior.as_ref(),
         &previous,
@@ -733,6 +793,8 @@ pub(crate) async fn record_custom_discovery(
         |id| registered.contains(id),
     );
     next.models = fetched;
+    next.input_modalities = input_modalities;
+    next.base_url = Some(base_url);
     db::set_custom_discovery(pool, provider_id, &next)
         .await
         .map_err(failed)?;
@@ -763,16 +825,25 @@ async fn discover_models(
     if let Err(resp) = validate_base_url(&endpoint.base_url).await {
         return resp;
     }
-    let fetched = match fetch_model_ids(&endpoint.base_url, endpoint.key.as_deref()).await {
-        Ok(ids) => ids,
+    let fetched = match fetch_listing(&endpoint.base_url, endpoint.key.as_deref()).await {
+        Ok(listing) => listing,
         Err(e) => return error_response(StatusCode::BAD_GATEWAY, "discovery_failed", &e),
     };
-    match record_custom_discovery(&state.pool, &id, fetched).await {
-        Ok((meta, changed)) => Json(serde_json::json!({
-            "changed": changed,
-            "discovery": DiscoveryView::from(meta),
-        }))
-        .into_response(),
+    match record_custom_discovery(&state.pool, &id, &endpoint.base_url, fetched).await {
+        Ok((meta, changed)) => {
+            if changed {
+                // Reported modalities live on the override entries.
+                if let Err(e) = rebuild_and_swap(&state).await {
+                    return db_error(e);
+                }
+                emit_models_updated(&state);
+            }
+            Json(serde_json::json!({
+                "changed": changed,
+                "discovery": DiscoveryView::from(meta),
+            }))
+            .into_response()
+        }
         Err(RecordError::Gone) => {
             error_response(StatusCode::NOT_FOUND, "not_found", "no such provider")
         }
@@ -944,9 +1015,18 @@ mod discovery_tests {
         format!("http://{addr}/v1/")
     }
 
+    const BASE: &str = "https://1.1.1.1/v1/";
+
+    fn listed(ids: &[&str]) -> Listing {
+        Listing {
+            ids: ids.iter().map(|id| id.to_string()).collect(),
+            input_modalities: Default::default(),
+        }
+    }
+
     async fn provider(pool: &db::SqlitePool) -> String {
         let key = crate::credentials::CredentialKey::from_secret("discovery-tests");
-        db::insert_custom_provider(pool, &key, "P", "https://1.1.1.1/v1/", "openai", None)
+        db::insert_custom_provider(pool, &key, "P", BASE, "openai", None)
             .await
             .unwrap()
     }
@@ -957,13 +1037,13 @@ mod discovery_tests {
             let body = serde_json::json!({"data": [{"id": "b"}, {"id": "a"}, {"id": "b"}, {"id": "x::y"}, {"id": " "}]});
             let (url, auth) = serve(200, body).await;
             assert_eq!(
-                fetch_model_ids(&url, Some("sk-test")).await.unwrap(),
+                fetch_listing(&url, Some("sk-test")).await.unwrap().ids,
                 ["b", "a"]
             );
-            assert_eq!(fetch_model_ids(&url, None).await.unwrap(), ["b", "a"]);
+            assert_eq!(fetch_listing(&url, None).await.unwrap().ids, ["b", "a"]);
             assert_eq!(*auth.lock().unwrap(), ["Bearer sk-test", ""]);
             let (failing, _) = serve(401, serde_json::json!({})).await;
-            assert!(fetch_model_ids(&failing, Some("bad")).await.is_err());
+            assert!(fetch_listing(&failing, Some("bad")).await.is_err());
         });
     }
 
@@ -972,7 +1052,7 @@ mod discovery_tests {
         with_bypass(false, async {
             let (url, auth) = serve(200, serde_json::json!({"data": [{"id": "a"}]})).await;
             let rebound = url.replace("127.0.0.1", "localhost");
-            let error = fetch_model_ids(&rebound, Some("sk")).await.unwrap_err();
+            let error = fetch_listing(&rebound, Some("sk")).await.unwrap_err();
             assert!(error.contains("URL rejected at request time"), "{error}");
             assert!(auth.lock().unwrap().is_empty(), "no request may leave");
         });
@@ -999,7 +1079,7 @@ mod discovery_tests {
             body.resize(MAX_LISTING_BYTES + 16, b'x');
             body.extend_from_slice(br#""}"#);
             let url = serve_raw(body).await;
-            let error = fetch_model_ids(&url, None).await.unwrap_err();
+            let error = fetch_listing(&url, None).await.unwrap_err();
             assert!(error.contains("exceeds 8 MB"), "{error}");
         });
     }
@@ -1031,14 +1111,14 @@ mod discovery_tests {
             .unwrap();
         let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert!(matches!(
-            record_custom_discovery(&pool, &id, Vec::new()).await,
+            record_custom_discovery(&pool, &id, BASE, Listing::default()).await,
             Err(RecordError::Failed(_))
         ));
-        let (first, changed) = record_custom_discovery(&pool, &id, ids(&["a", "b", "z"]))
+        let (first, changed) = record_custom_discovery(&pool, &id, BASE, listed(&["a", "b", "z"]))
             .await
             .unwrap();
         assert!(changed && first.new_models.is_empty());
-        let (second, changed) = record_custom_discovery(&pool, &id, ids(&["a", "c"]))
+        let (second, changed) = record_custom_discovery(&pool, &id, BASE, listed(&["a", "c"]))
             .await
             .unwrap();
         assert!(changed);
@@ -1051,22 +1131,194 @@ mod discovery_tests {
         assert_eq!(view.models, ids(&["a", "c"]));
         assert_eq!(view.new_models, ids(&["c"]));
         assert_eq!(view.retired, ids(&["b"]));
-        let (_, changed) = record_custom_discovery(&pool, &id, ids(&["a", "c"]))
+        let (_, changed) = record_custom_discovery(&pool, &id, BASE, listed(&["a", "c"]))
             .await
             .unwrap();
         assert!(!changed);
-        assert!(record_custom_discovery(&pool, &id, Vec::new())
-            .await
-            .is_err());
+        assert!(
+            record_custom_discovery(&pool, &id, BASE, Listing::default())
+                .await
+                .is_err()
+        );
         let kept = db::get_custom_discovery(&pool, &id).await.unwrap().unwrap();
         assert_eq!(kept.models, ids(&["a", "c"]));
         assert_eq!(kept.new_models, ids(&["c"]));
     }
 
+    fn openrouter_page() -> serde_json::Value {
+        let model = |id: &str, modalities: &[&str]| {
+            serde_json::json!({
+                "id": id,
+                "architecture": {
+                    "modality": "text->text",
+                    "input_modalities": modalities,
+                    "output_modalities": ["text"],
+                },
+                "supported_parameters": ["tools"],
+            })
+        };
+        serde_json::json!({"data": [
+            model("anthropic/claude-sonnet-4.5", &["text", "image", "file"]),
+            model("meta-llama/llama-3.1-8b-instruct", &["text"]),
+            model("vendor/vision", &["Image", "text", "hologram", "image"]),
+            {"id": "vendor/flat", "input_modalities": ["file"]},
+            {"id": "vendor/silent"},
+        ]})
+    }
+
+    #[test]
+    fn openrouter_listing_reports_input_modalities_per_model() {
+        with_bypass(true, async {
+            let (url, _) = serve(200, openrouter_page()).await;
+            let listing = fetch_listing(&url, Some("sk-or")).await.unwrap();
+            assert_eq!(listing.ids.len(), 5);
+            let reported = |id: &str| listing.input_modalities.get(id).cloned();
+            assert_eq!(
+                reported("anthropic/claude-sonnet-4.5").unwrap(),
+                ["text", "image", "file"]
+            );
+            assert_eq!(
+                reported("meta-llama/llama-3.1-8b-instruct").unwrap(),
+                ["text"]
+            );
+            assert_eq!(reported("vendor/vision").unwrap(), ["image", "text"]);
+            assert_eq!(reported("vendor/flat").unwrap(), ["file"]);
+            assert_eq!(reported("vendor/silent"), None);
+        });
+    }
+
+    async fn override_targets(
+        pool: &db::SqlitePool,
+        provider_id: &str,
+        model_ids: &[&str],
+    ) -> crate::config::ModelOverridesMap {
+        let key = crate::credentials::CredentialKey::from_secret("discovery-tests");
+        for id in model_ids {
+            db::insert_custom_model(pool, provider_id, id, id, None)
+                .await
+                .unwrap();
+        }
+        let mut map = crate::config::build_models_overrides(
+            &crate::config::Config::default().merged_models(),
+        );
+        let custom = db::list_custom_model_overrides(pool, &key, true)
+            .await
+            .unwrap();
+        crate::config::overlay_custom_models(&mut map, custom);
+        map
+    }
+
+    #[test]
+    fn recorded_modalities_reach_the_override_entries_media_decisions_read() {
+        use crate::config::ModelOverride;
+        use crate::media_capabilities::{supports_images, supports_native};
+        with_bypass(true, async {
+            let pool = pool().await;
+            let id = provider(&pool).await;
+            let (url, _) = serve(200, openrouter_page()).await;
+            let listing = fetch_listing(&url, None).await.unwrap();
+            let (meta, changed) = record_custom_discovery(&pool, &id, BASE, listing)
+                .await
+                .unwrap();
+            assert!(changed);
+            assert_eq!(meta.input_modalities.len(), 4);
+            let map = override_targets(
+                &pool,
+                &id,
+                &[
+                    "anthropic/claude-sonnet-4.5",
+                    "meta-llama/llama-3.1-8b-instruct",
+                    "vendor/vision",
+                    "vendor/silent",
+                ],
+            )
+            .await;
+            let target = |name| ModelOverride::media_target(&map, name);
+            let sonnet = target("openai::anthropic/claude-sonnet-4.5");
+            assert!(supports_images(sonnet));
+            assert!(supports_native(sonnet, "application/pdf"));
+            let llama = target("openai::meta-llama/llama-3.1-8b-instruct");
+            assert!(!supports_images(llama));
+            assert!(!supports_native(llama, "application/pdf"));
+            let vision = target("openai::vendor/vision");
+            assert!(supports_images(vision));
+            assert!(!supports_native(vision, "application/pdf"));
+            let silent = target("openai::vendor/silent");
+            assert_eq!(silent.reported, None);
+            assert!(!supports_images(silent));
+        });
+    }
+
+    #[tokio::test]
+    async fn builtin_entries_keep_the_static_table_over_a_custom_report() {
+        use crate::media_capabilities::{supports_images, supports_native};
+        let pool = pool().await;
+        let id = provider(&pool).await;
+        let listing = Listing {
+            ids: vec!["kimi-k3".into()],
+            input_modalities: [("kimi-k3".to_string(), vec!["text".to_string()])].into(),
+        };
+        record_custom_discovery(&pool, &id, BASE, listing)
+            .await
+            .unwrap();
+        let map = override_targets(&pool, &id, &["kimi-k3"]).await;
+        let kimi = crate::config::ModelOverride::media_target(&map, "openai::kimi-k3");
+        assert_eq!(kimi.reported, None, "the built-in entry owns the name");
+        assert!(supports_images(kimi));
+        assert!(!supports_native(kimi, "application/pdf"));
+    }
+
+    #[tokio::test]
+    async fn stored_meta_without_modalities_reads_as_unreported() {
+        let pool = pool().await;
+        let id = provider(&pool).await;
+        let legacy = r#"{"discovered_at":7,"models":["anthropic/claude-sonnet-4.5"],"new_models":[],"seen":["anthropic/claude-sonnet-4.5"]}"#;
+        let meta: crate::model_discovery::DiscoveryMeta = serde_json::from_str(legacy).unwrap();
+        assert!(meta.input_modalities.is_empty());
+        assert!(!serde_json::to_string(&meta)
+            .unwrap()
+            .contains("input_modalities"));
+        db::set_custom_discovery(&pool, &id, &meta).await.unwrap();
+        let map = override_targets(&pool, &id, &["anthropic/claude-sonnet-4.5"]).await;
+        let target =
+            crate::config::ModelOverride::media_target(&map, "openai::anthropic/claude-sonnet-4.5");
+        assert_eq!(target.reported, None);
+        assert!(!crate::media_capabilities::supports_images(target));
+    }
+
+    #[tokio::test]
+    async fn a_modalities_only_change_counts_as_changed() {
+        let pool = pool().await;
+        let id = provider(&pool).await;
+        let listing = |modalities: &[&str]| Listing {
+            ids: vec!["m".into()],
+            input_modalities: [(
+                "m".to_string(),
+                modalities.iter().map(|m| m.to_string()).collect(),
+            )]
+            .into(),
+        };
+        record_custom_discovery(&pool, &id, BASE, listing(&["text"]))
+            .await
+            .unwrap();
+        let (_, changed) = record_custom_discovery(&pool, &id, BASE, listing(&["text"]))
+            .await
+            .unwrap();
+        assert!(!changed);
+        let (meta, changed) =
+            record_custom_discovery(&pool, &id, BASE, listing(&["text", "image"]))
+                .await
+                .unwrap();
+        assert!(changed);
+        assert_eq!(meta.input_modalities["m"], ["text", "image"]);
+        let moved = record_custom_discovery(&pool, &id, "https://9.9.9.9/v1/", listed(&["m"]));
+        assert!(matches!(moved.await, Err(RecordError::Failed(_))));
+    }
+
     #[tokio::test]
     async fn a_listing_for_a_deleted_provider_is_not_recorded() {
         let pool = pool().await;
-        let result = record_custom_discovery(&pool, "gone", vec!["a".into()]).await;
+        let result = record_custom_discovery(&pool, "gone", BASE, listed(&["a"])).await;
         assert!(matches!(result, Err(RecordError::Gone)));
         assert!(db::get_custom_discovery(&pool, "gone")
             .await

@@ -648,7 +648,7 @@ impl ExecutorContext {
         }
         let binary_replacements = super::message_builder::normalize_replayed_binaries_for_provider(
             messages,
-            &self.model,
+            self.media_target(),
             &self.uploads_dir,
         );
         if binary_replacements > 0 {

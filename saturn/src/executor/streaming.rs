@@ -1081,7 +1081,7 @@ impl ExecutorContext {
                 let outgoing = ChatMessage::user(MessageContent::from_parts(
                     super::message_builder::prepare_binaries_for_provider(
                         pending_binary_parts,
-                        self.model.as_str(),
+                        self.media_target(),
                         &self.uploads_dir,
                         &pending_binary_src_paths,
                     ),
