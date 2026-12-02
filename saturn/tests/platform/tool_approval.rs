@@ -54,7 +54,7 @@ struct Script {
 impl Respond for Script {
     fn respond(&self, request: &ModelRequest) -> ResponseTemplate {
         let body = String::from_utf8_lossy(&request.body).into_owned();
-        if body.contains("safety reviewer") {
+        if body.contains("Judge an agent's tool call") {
             self.classifier_calls.fetch_add(1, Ordering::SeqCst);
             let approved = body
                 .rfind("<user_messages_")
@@ -560,6 +560,121 @@ async fn classifier_timeout_and_garbage_fail_closed() {
     ));
 }
 
+#[derive(Clone)]
+struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+    type Writer = LogBuf;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// Sole test reaching the truncated-verdict `warn!`; siblings poison its capture.
+#[tokio::test]
+async fn openrouter_classifier_disables_reasoning_and_fails_closed_when_cut_off() {
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(LogBuf(buf.clone()))
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let server = MockServer::start().await;
+    let mut cut = completion("{\"allow\":true,\"reason\":\"abc");
+    cut["choices"][0]["finish_reason"] = json!("length");
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(cut))
+        .mount(&server)
+        .await;
+    let client = super::tool_argument_stream::client_builder(format!("{}/", server.uri()))
+        .build()
+        .unwrap();
+    let model = "openai::z-ai/glm-5.3-flash";
+    let classifier = approval::ClassifierModel::new(client, model.into(), None, false)
+        .with_endpoint(Some("https://openrouter.ai/api/v1/"));
+    let prompt =
+        approval::classifier::judged_prompt("r", &approval::Authority::default(), &[], "t", "x");
+    assert_eq!(
+        approval::classifier::judge(Some(&classifier), prompt).await,
+        approval::Decision::Block {
+            reason: "classifier verdict was cut off".into(),
+            source: approval::DecisionSource::FailClosed,
+        }
+    );
+    let body: Value = serde_json::from_slice(&server.received_requests().await.unwrap()[0].body)
+        .expect("json request");
+    assert_eq!(body["reasoning"], json!({"effort": "none"}));
+    assert_eq!(body["max_tokens"], json!(4096));
+    let logs = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+    assert!(logs.contains("WARN"), "{logs}");
+    assert!(
+        logs.contains("approval classifier verdict truncated"),
+        "{logs}"
+    );
+    assert!(logs.contains(model), "{logs}");
+}
+
+/// Reasoning-only models reject `effort: none`; the judge retries without it.
+#[derive(Clone)]
+struct MandatoryReasoning(Arc<Mutex<Vec<Value>>>);
+
+impl Respond for MandatoryReasoning {
+    fn respond(&self, request: &ModelRequest) -> ResponseTemplate {
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        let disabled = body.get("reasoning").is_some();
+        self.0.lock().unwrap().push(body);
+        if disabled {
+            return ResponseTemplate::new(400).set_body_json(json!({"error":{
+                "message":"Reasoning is mandatory for this endpoint and cannot be disabled."}}));
+        }
+        ResponseTemplate::new(200).set_body_json(completion("{\"allow\":true,\"reason\":\"ok\"}"))
+    }
+}
+
+#[tokio::test]
+async fn classifier_retries_without_reasoning_off_when_the_provider_rejects_it() {
+    for (endpoint, sent) in [(Some("https://openrouter.ai/api/v1/"), 2), (None, 1)] {
+        let server = MockServer::start().await;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        Mock::given(method("POST"))
+            .respond_with(MandatoryReasoning(seen.clone()))
+            .mount(&server)
+            .await;
+        let client = super::tool_argument_stream::client_builder(format!("{}/", server.uri()))
+            .build()
+            .unwrap();
+        let classifier =
+            approval::ClassifierModel::new(client, "openai::openai/o4-mini".into(), None, false)
+                .with_endpoint(endpoint);
+        let prompt = approval::classifier::judged_prompt(
+            "r",
+            &approval::Authority::default(),
+            &[],
+            "t",
+            "x",
+        );
+        assert_eq!(
+            approval::classifier::judge(Some(&classifier), prompt).await,
+            approval::Decision::Allow,
+            "{endpoint:?}"
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), sent, "{endpoint:?}");
+        assert!(seen.last().unwrap().get("reasoning").is_none());
+    }
+}
+
 #[tokio::test]
 async fn interrupt_does_not_wait_for_a_slow_classifier() {
     let (app, state) =
@@ -587,10 +702,12 @@ async fn interrupt_does_not_wait_for_a_slow_classifier() {
         }
     }
     let reached = Arc::new(tokio::sync::Notify::new());
-    Mock::given(wiremock::matchers::body_string_contains("safety reviewer"))
-        .respond_with(Slow(reached.clone()))
-        .mount(&server)
-        .await;
+    Mock::given(wiremock::matchers::body_string_contains(
+        "Judge an agent's tool call",
+    ))
+    .respond_with(Slow(reached.clone()))
+    .mount(&server)
+    .await;
     Mock::given(method("POST"))
         .respond_with(Script {
             call: ("weather_tool".into(), json!({})),

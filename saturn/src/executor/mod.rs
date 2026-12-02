@@ -23,7 +23,8 @@ pub use setup::check_provider_key_required;
 pub(crate) use setup::managed_probe;
 pub(crate) use utilities::is_refusal_stop;
 pub use utilities::{
-    output_budget, provider_chat_options, COMPACTION_MAX_OUTPUT_TOKENS, TURN_MAX_OUTPUT_TOKENS,
+    output_budget, provider_chat_options, with_openrouter_reasoning_off,
+    COMPACTION_MAX_OUTPUT_TOKENS, TURN_MAX_OUTPUT_TOKENS,
 };
 
 /// System prompt for a default agent; `workspace_mode` picks isolated vs legacy.

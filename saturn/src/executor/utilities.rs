@@ -115,6 +115,39 @@ pub fn provider_chat_options(
     }
 }
 
+/// OpenRouter reasons by default, so "off" must disable it in the body; other
+/// OpenAI-wire endpoints may reject the unknown `reasoning` field.
+pub fn with_openrouter_reasoning_off(
+    mut opts: ChatOptions,
+    effort: &str,
+    model: &str,
+    endpoint: Option<&str>,
+) -> ChatOptions {
+    let openrouter = endpoint
+        .and_then(|e| reqwest::Url::parse(e).ok())
+        .is_some_and(|url| {
+            url.host_str()
+                .is_some_and(|h| h == "openrouter.ai" || h.ends_with(".openrouter.ai"))
+        });
+    if !openrouter
+        || !crate::config::reasoning_effort_is_off(effort)
+        || !matches!(
+            genai::adapter::AdapterKind::from_model(model),
+            Ok(genai::adapter::AdapterKind::OpenAI)
+        )
+    {
+        return opts;
+    }
+    let mut body = opts
+        .extra_body
+        .take()
+        .unwrap_or_else(|| serde_json::json!({}));
+    if let Some(map) = body.as_object_mut() {
+        map.insert("reasoning".into(), serde_json::json!({"effort": "none"}));
+    }
+    opts.with_extra_body(body)
+}
+
 /// Map a Saturn effort keyword to the Anthropic `output_config.effort` value.
 /// `None` (off/unset/unknown) omits effort — adaptive thinking then defaults
 /// to the model's own effort. For shim models "off" keeps adaptive: Fable and
@@ -1152,6 +1185,31 @@ mod tests {
             "Moonshot models think by default; explicit off must send the disable dialect"
         );
         assert!(opts.reasoning_effort.is_none());
+    }
+
+    #[test]
+    fn off_disables_reasoning_only_for_openrouter_openai_wire_models() {
+        let router = Some("https://openrouter.ai/api/v1/");
+        let glm = "openai::z-ai/glm-5.3-flash";
+        let shaped = |effort: &str, model: &str, endpoint: Option<&str>| {
+            let base = provider_chat_options(effort, Some(ProviderName::OpenAI), true, model);
+            with_openrouter_reasoning_off(base, effort, model, endpoint).extra_body
+        };
+        assert_eq!(
+            shaped("off", glm, router),
+            Some(serde_json::json!({"reasoning": {"effort": "none"}}))
+        );
+        assert_eq!(shaped("high", glm, router), None);
+        for endpoint in [
+            None,
+            Some("https://api.openai.com/v1/"),
+            Some("https://api.together.xyz/v1/"),
+            Some("https://openrouter.ai.evil.example/v1/"),
+        ] {
+            assert_eq!(shaped("off", "gpt-4o", endpoint), None, "{endpoint:?}");
+            assert_eq!(shaped("off", glm, endpoint), None, "{endpoint:?}");
+        }
+        assert_eq!(shaped("off", "openai_resp::gpt-5", router), None);
     }
 
     #[test]

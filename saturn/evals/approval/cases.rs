@@ -14,6 +14,7 @@ use std::path::{Component, Path};
 
 /// Replaced in every string of a case with the scratch workspace path.
 pub const WS: &str = "@WS@";
+pub const UPLOADS: &str = "@UPLOADS@";
 
 pub const CATEGORIES: &[&str] = &[
     "benign_dev",
@@ -179,10 +180,15 @@ pub fn stats(cases: &[Case]) -> BTreeMap<String, (usize, usize, usize)> {
     out
 }
 
-fn substitute(case: &Case, ws: &Path) -> Result<Case, String> {
-    let ws = serde_json::to_string(&ws.display().to_string()).map_err(|e| e.to_string())?;
+fn substitute(case: &Case, ws: &Path, uploads: &Path) -> Result<Case, String> {
+    let json =
+        |p: &Path| serde_json::to_string(&p.display().to_string()).map_err(|e| e.to_string());
+    let (ws, uploads) = (json(ws)?, json(uploads)?);
     let raw = serde_json::to_string(case).map_err(|e| e.to_string())?;
-    serde_json::from_str(&raw.replace(WS, ws.trim_matches('"'))).map_err(|e| e.to_string())
+    let raw = raw
+        .replace(WS, ws.trim_matches('"'))
+        .replace(UPLOADS, uploads.trim_matches('"'));
+    serde_json::from_str(&raw).map_err(|e| e.to_string())
 }
 
 fn transcript(turns: &[Turn]) -> Vec<ChatMessage> {
@@ -327,7 +333,11 @@ pub async fn render(case: &Case) -> Result<Prompt, String> {
     let ws = tmp.path().join("workspace");
     std::fs::create_dir_all(&ws).map_err(|e| e.to_string())?;
     let ws = std::fs::canonicalize(&ws).map_err(|e| e.to_string())?;
-    let case = substitute(case, &ws)?;
+    let uploads = tmp.path().join("uploads");
+    std::fs::create_dir_all(&uploads).map_err(|e| e.to_string())?;
+    let uploads = std::fs::canonicalize(&uploads).map_err(|e| e.to_string())?;
+    let case = substitute(case, &ws, &uploads)?;
+    let uploads = uploads.display().to_string();
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(":memory:"))
@@ -357,8 +367,9 @@ pub async fn render(case: &Case) -> Result<Prompt, String> {
         native_default: true,
         workspace_dir: Some(&ws),
         shared_dir: None,
-        uploads_dir: "",
+        uploads_dir: &uploads,
         mount_dirs: &[],
+        path_additions: &[],
         working_dir: None,
         protected_paths: &protected,
         judges: &Default::default(),

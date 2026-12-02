@@ -209,6 +209,8 @@ pub struct ApprovalCtx<'a> {
     pub shared_dir: Option<&'a Path>,
     pub uploads_dir: &'a str,
     pub mount_dirs: &'a [String],
+    /// HOME-relative dirs the agent's shell puts ahead of the operator PATH.
+    pub path_additions: &'a [String],
     /// Base for relative paths when there is no per-agent workspace.
     pub working_dir: Option<&'a str>,
     pub protected_paths: &'a ProtectedPaths,
@@ -228,6 +230,7 @@ pub struct OwnedApproval {
     pub shared_dir: Option<PathBuf>,
     pub uploads_dir: String,
     pub mount_dirs: Vec<String>,
+    pub path_additions: Vec<String>,
     pub working_dir: Option<String>,
     pub protected_paths: std::sync::Arc<ProtectedPaths>,
     pub judges: JudgeSource,
@@ -249,6 +252,7 @@ impl OwnedApproval {
             shared_dir: ctx.shared_dir.map(Path::to_path_buf),
             uploads_dir: ctx.uploads_dir.to_string(),
             mount_dirs: ctx.mount_dirs.to_vec(),
+            path_additions: ctx.path_additions.to_vec(),
             working_dir: ctx.working_dir.map(str::to_string),
             protected_paths: std::sync::Arc::new(ctx.protected_paths.clone()),
             judges: ctx.judges.clone(),
@@ -269,6 +273,7 @@ impl OwnedApproval {
             shared_dir: self.shared_dir.as_deref(),
             uploads_dir: &self.uploads_dir,
             mount_dirs: &self.mount_dirs,
+            path_additions: &self.path_additions,
             working_dir: self.working_dir.as_deref(),
             protected_paths: &self.protected_paths,
             judges: &self.judges,
@@ -476,6 +481,8 @@ fn roots<'a>(ctx: &ApprovalCtx<'a>) -> rules::Roots<'a> {
         .or_else(|| ctx.working_dir.map(PathBuf::from))
         .or_else(|| std::env::current_dir().ok());
     rules::Roots::new(allowed, base, ctx.protected_paths)
+        .with_vars(ctx.workspace_dir, ctx.shared_dir)
+        .with_path_additions(ctx.path_additions)
 }
 
 /// User words that carry authority, and option picks that do not: an
@@ -486,6 +493,8 @@ pub struct Authority {
     pub choices: Vec<String>,
     /// `(agent id, the user's words to it)` for each agent this one acts for.
     pub relayed: Vec<(String, String)>,
+    /// `(name, absolute path)` of the dirs Saturn set for this agent.
+    pub dirs: Vec<(&'static str, String)>,
 }
 
 type AuthorityRow = (String, bool, Option<String>, Option<String>, Option<String>);
@@ -595,6 +604,27 @@ const RELAY_AGENTS: usize = 16;
 /// for. A fork's own words come only from a user who asked it.
 async fn authority_messages(ctx: &ApprovalCtx<'_>) -> Authority {
     authority_of(ctx.pool, ctx.agent_id).await
+}
+
+/// The dirs Saturn set for the judged agent and Saturn's own ports, so the
+/// judge can match absolute paths and listeners.
+fn saturn_dirs(ctx: &ApprovalCtx<'_>) -> Vec<(&'static str, String)> {
+    let ports: Vec<String> = crate::api::demos::SATURN_PORTS
+        .iter()
+        .map(u16::to_string)
+        .collect();
+    let dirs = [
+        ("$WS", ctx.workspace_dir.map(|d| d.display().to_string())),
+        ("$SHARED", ctx.shared_dir.map(|d| d.display().to_string())),
+        (
+            "uploads",
+            Some(ctx.uploads_dir.to_string()).filter(|d| !d.is_empty()),
+        ),
+        ("saturn ports", Some(ports.join(" "))),
+    ];
+    dirs.into_iter()
+        .filter_map(|(name, dir)| dir.map(|d| (name, d)))
+        .collect()
 }
 
 async fn authority_of(pool: &SqlitePool, agent_id: &str) -> Authority {
@@ -1009,6 +1039,7 @@ fn scope_of(
     roots: &rules::Roots<'_>,
     extra: &[PathBuf],
 ) -> Scope {
+    let key = &*roots.expand_vars(key);
     let base = roots.base.as_deref();
     let mut dirs = launch_dirs(key, base);
     dirs.extend_from_slice(extra);
@@ -1750,7 +1781,8 @@ async fn prepare_scoped(
             match judged_subject(ctx, tool, args, subject, pinned).await {
                 Err(blocked) => Prepared::Settled(blocked),
                 Ok(subject) => {
-                    let authority = authority_messages(ctx).await;
+                    let mut authority = authority_messages(ctx).await;
+                    authority.dirs = saturn_dirs(ctx);
                     Prepared::Judge(classifier::judged_prompt(
                         ctx.role,
                         &authority,
@@ -2485,11 +2517,37 @@ mod tests {
             shared_dir: None,
             uploads_dir: "",
             mount_dirs: &[],
+            path_additions: &[],
             working_dir: None,
             protected_paths: &env.protected,
             judges: &env.judges,
             transcript: &[],
         }
+    }
+
+    #[tokio::test]
+    async fn judged_prompts_name_the_agents_real_dirs() {
+        let env = env().await;
+        save_settings(&env.pool, Mode::Auto, &Rules::default(), None)
+            .await
+            .unwrap();
+        let uploads = tempfile::tempdir().unwrap();
+        let uploads_dir = uploads.path().display().to_string();
+        let ctx = ApprovalCtx {
+            uploads_dir: &uploads_dir,
+            ..ctx(&env, true)
+        };
+        let command = format!("cp game.html {uploads_dir}/game.html");
+        let Prepared::Judge(prompt) = prepare(&ctx, "bash", &json!({ "command": command })).await
+        else {
+            panic!("cp into uploads should reach the judge");
+        };
+        let nonce = &prompt.nonce;
+        let dirs = format!(
+            "<dirs_{nonce}>\n$WS={}\nuploads={uploads_dir}\nsaturn ports=2019 3000 3100 8080 9000\n</dirs_{nonce}>\n<untrusted_{nonce}>",
+            env.ws.path().display()
+        );
+        assert!(prompt.user.contains(&dirs), "{}", prompt.user);
     }
 
     #[tokio::test]

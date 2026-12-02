@@ -338,8 +338,11 @@ impl DemoRegistry {
     }
 }
 
+/// Ports Saturn and its proxy, visualizer and admin endpoints listen on.
+pub(crate) const SATURN_PORTS: &[u16] = &[2019, 3000, 3100, 8080, 9000];
+
 fn reserved_port(port: u16) -> bool {
-    port < 1024 || matches!(port, 2019 | 3000 | 3100 | 8080 | 9000)
+    port < 1024 || SATURN_PORTS.contains(&port)
 }
 
 #[derive(Clone)]

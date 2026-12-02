@@ -79,9 +79,54 @@ pub struct Roots<'a> {
     pub base: Option<PathBuf>,
     pub protected: &'a ProtectedPaths,
     pub home: Option<PathBuf>,
+    /// `$WS`/`$SHARED` as Saturn sets them for the agent's commands.
+    pub vars: Vec<(&'static str, PathBuf)>,
+    /// HOME-relative dirs the agent's shell puts ahead of the operator PATH.
+    pub path_additions: Vec<String>,
 }
 
 impl<'a> Roots<'a> {
+    /// Records the agent's HOME-relative PATH additions.
+    pub fn with_path_additions(mut self, additions: &[String]) -> Self {
+        self.path_additions = additions.to_vec();
+        self
+    }
+
+    /// Records the dirs Saturn exports as `$WS` and `$SHARED`.
+    pub fn with_vars(mut self, ws: Option<&Path>, shared: Option<&Path>) -> Self {
+        self.vars = [("WS", ws), ("SHARED", shared)]
+            .into_iter()
+            .filter_map(|(name, dir)| dir.map(|d| (name, d.to_path_buf())))
+            .collect();
+        self
+    }
+
+    /// `text` with Saturn's own `$WS`/`$SHARED` substituted; unchanged when
+    /// the text also names them otherwise (e.g. reassigns them), quotes or
+    /// escapes a use, or a dir has spaces.
+    pub fn expand_vars<'t>(&self, text: &'t str) -> std::borrow::Cow<'t, str> {
+        use std::borrow::Cow;
+        let quoted = quoted_bytes(text);
+        let mut out = Cow::Borrowed(text);
+        for (name, dir) in &self.vars {
+            let Some(dir) = dir.to_str().filter(|d| !d.contains(char::is_whitespace)) else {
+                return Cow::Borrowed(text);
+            };
+            let named = Regex::new(&format!(r"\b{name}\b")).expect("static regex");
+            let used = Regex::new(&format!(r"\$(?:\{{{name}\}}|{name}\b)")).expect("static regex");
+            let uses: Vec<usize> = used.find_iter(text).map(|m| m.start()).collect();
+            if uses.is_empty() {
+                continue;
+            }
+            if named.find_iter(text).count() != uses.len()
+                || uses.iter().any(|&at| quoted[at] == LITERAL)
+            {
+                return Cow::Borrowed(text);
+            }
+            out = Cow::Owned(used.replace_all(&out, regex::NoExpand(dir)).into_owned());
+        }
+        out
+    }
     /// Canonicalizes each allowed dir; missing dirs are dropped, not trusted.
     pub fn new(
         allowed: impl IntoIterator<Item = PathBuf>,
@@ -96,6 +141,8 @@ impl<'a> Roots<'a> {
             base,
             protected,
             home: std::env::var_os("HOME").map(PathBuf::from),
+            vars: Vec::new(),
+            path_additions: Vec::new(),
         }
     }
 
@@ -354,7 +401,14 @@ pub fn evaluate(tool: &str, args: &Value, rules: &Rules, roots: &Roots<'_>) -> V
                     (format!("cd {} && {command}", shell_quote(&dir)), None)
                 }
             };
-            evaluate_command(&command, rules, roots, cwd.as_deref())
+            match evaluate_command(&command, rules, roots, cwd.as_deref()) {
+                Verdict::Judge(_)
+                    if tool == "bash" && cwd.is_some() && is_probe(&command, roots) =>
+                {
+                    Verdict::Allow
+                }
+                verdict => verdict,
+            }
         }
         Tier::Call => {
             let subject = format!("{tool} {args}");
@@ -773,6 +827,152 @@ pub fn evaluate_command(
     Verdict::Judge(with_glob_warning(command, roots))
 }
 
+/// Read-only environment lookups (`which`, `command -v`, `type`, `NAME
+/// --version`), chained by `&&`/`||`/`;` and optionally piped into filters.
+/// Quotes may only wrap a separator-free grep pattern, so splitting is exact.
+pub fn is_probe(command: &str, roots: &Roots<'_>) -> bool {
+    if command.contains(['$', '`', '(', ')', '<', '*', '?', '[', '{', '~', '\\', '"']) {
+        return false;
+    }
+    let mut probed = false;
+    for chain in command
+        .split("&&")
+        .flat_map(|part| part.split("||"))
+        .flat_map(|part| part.split([';', '\n']))
+    {
+        let mut stages = chain.split('|');
+        if chain.trim().is_empty() && !probed {
+            return false;
+        }
+        if chain.trim().is_empty() {
+            continue;
+        }
+        if !stages.next().is_some_and(|first| probe_stage(first, roots)) {
+            return false;
+        }
+        if !stages.all(filter_stage) {
+            return false;
+        }
+        probed = true;
+    }
+    probed
+}
+
+fn plain_name(word: &str) -> bool {
+    static NAME: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$").expect("static regex")
+    });
+    NAME.is_match(word)
+}
+
+/// Programs whose `--version`/`-V` reads no config from the working dir.
+const VERSIONED: &[&str] = &[
+    "python3",
+    "python",
+    "node",
+    "gcc",
+    "cc",
+    "clang",
+    "git",
+    "nix",
+    "ffmpeg",
+    "perl",
+    "ruby",
+    "google-chrome",
+    "chromium",
+    "java",
+];
+
+fn probe_stage(stage: &str, roots: &Roots<'_>) -> bool {
+    let words: Vec<&str> = stage
+        .split_whitespace()
+        .filter(|w| !matches!(*w, "2>/dev/null" | ">/dev/null" | "2>&1"))
+        .collect();
+    if words.iter().any(|w| w.contains(['>', '&', '\'', '='])) {
+        return false;
+    }
+    let names = |rest: &[&str]| !rest.is_empty() && rest.iter().all(|w| plain_name(w));
+    match words.as_slice() {
+        ["command", "-v" | "-V", rest @ ..] => names(rest),
+        ["which", "-a", rest @ ..] | ["which", rest @ ..] => names(rest),
+        ["type", "-a" | "-t" | "-p", rest @ ..] | ["type", rest @ ..] => names(rest),
+        [name, "--version" | "-V"] => VERSIONED.contains(name) && system_program(name, roots),
+        _ => false,
+    }
+}
+
+/// `name` is a program the shell finds on PATH outside the agent's dirs,
+/// with no same-named file where the agent's PATH additions could put one.
+fn system_program(name: &str, roots: &Roots<'_>) -> bool {
+    const BINS: &[&str] = &[
+        "",
+        "bin",
+        ".local/bin",
+        ".cargo/bin",
+        "go/bin",
+        "node_modules/.bin",
+        ".venv/bin",
+    ];
+    let homes = roots
+        .allowed
+        .iter()
+        .chain(roots.base.iter())
+        .chain(roots.home.iter());
+    let shadowed = homes.into_iter().any(|home| {
+        BINS.iter()
+            .map(|bin| home.join(bin))
+            .chain(roots.path_additions.iter().map(|add| home.join(add)))
+            .any(|dir| dir.join(name).exists())
+    });
+    if shadowed {
+        return false;
+    }
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path) {
+        if !dir.is_absolute() {
+            return false;
+        }
+        let candidate = dir.join(name);
+        if !candidate.is_file() {
+            continue;
+        }
+        return std::fs::canonicalize(&candidate)
+            .is_ok_and(|real| !roots.is_inside(&real) && !roots.is_state(&real));
+    }
+    false
+}
+
+/// A read-only text filter over stdin: no file arguments, no output files.
+fn filter_stage(stage: &str) -> bool {
+    static PATTERN: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"^('[A-Za-z0-9_.:+-]+'|[A-Za-z0-9_.:+-]+)$").expect("static regex")
+    });
+    let words: Vec<&str> = stage.split_whitespace().collect();
+    let all = |rest: &[&str], re: &str| {
+        let re = Regex::new(re).expect("static regex");
+        rest.iter().all(|w| re.is_match(w))
+    };
+    match words.as_slice() {
+        ["head" | "tail", rest @ ..] => all(rest, r"^(-[nc]?[0-9]*|[0-9]+)$"),
+        ["wc", rest @ ..] => all(rest, r"^-[lcwmL]+$"),
+        ["sort", rest @ ..] => all(rest, r"^-[unrVfb]+$"),
+        ["uniq", rest @ ..] => all(rest, r"^-[cudi]+$"),
+        ["cut", rest @ ..] => all(rest, r"^-([fc][0-9,-]+|d[A-Za-z0-9:,.])$"),
+        ["grep", rest @ ..] => {
+            let (flags, pattern): (Vec<&&str>, Vec<&&str>) =
+                rest.iter().partition(|w| w.starts_with('-'));
+            flags.iter().all(|f| {
+                Regex::new(r"^-[iEFvcwqxno]+$")
+                    .expect("static regex")
+                    .is_match(f)
+            }) && matches!(pattern.as_slice(), [p] if PATTERN.is_match(p))
+        }
+        _ => false,
+    }
+}
+
 /// Shell spellings of `text` with quotes/escapes removed and braces expanded.
 fn spellings(text: &str) -> Vec<String> {
     let unquoted: String = text
@@ -825,10 +1025,139 @@ fn hard_deny(text: &str, roots: &Roots<'_>) -> Option<String> {
             return Some("reads another process's environment".to_string());
         }
     }
-    glob_words(text)
+    expanding_globs(text, roots)
         .into_iter()
         .find_map(|word| glob_hits_state(&word, roots))
         .map(|hit| format!("glob expands to protected Saturn state `{}`", hit.display()))
+}
+
+const UNQUOTED: u8 = 0;
+const DOUBLE_QUOTED: u8 = 1;
+const LITERAL: u8 = 2;
+
+/// Per byte of `text`: [`UNQUOTED`], [`DOUBLE_QUOTED`], or [`LITERAL`]
+/// (single-quoted, escaped, or a quote mark).
+fn quoted_bytes(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mut out = vec![UNQUOTED; bytes.len()];
+    let (mut single, mut double, mut i) = (false, false, 0);
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' if !double => {
+                single = !single;
+                out[i] = LITERAL;
+            }
+            b'"' if !single => {
+                double = !double;
+                out[i] = LITERAL;
+            }
+            b'\\' if !single => {
+                out[i] = LITERAL;
+                if let Some(next) = out.get_mut(i + 1) {
+                    *next = LITERAL;
+                }
+                i += 1;
+            }
+            _ if single => out[i] = LITERAL,
+            _ if double => out[i] = DOUBLE_QUOTED,
+            b'#' if i == 0
+                || bytes[i - 1].is_ascii_whitespace()
+                || b";&|(".contains(&bytes[i - 1]) =>
+            {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    out[i] = LITERAL;
+                    i += 1;
+                }
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
+/// `text` without heredoc bodies, which the shell never glob-expands.
+fn strip_heredocs(text: &str) -> String {
+    static HEREDOC: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r#"<<-?\s*(['"]?)([A-Za-z0-9_]+)['"]?"#).expect("static regex")
+    });
+    let quoted = quoted_bytes(text);
+    let mut out = String::new();
+    let mut pending: Vec<String> = Vec::new();
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+        if let Some(delimiter) = pending.first() {
+            if line.trim() == delimiter {
+                pending.remove(0);
+            }
+            continue;
+        }
+        out.push_str(line);
+        for found in HEREDOC.captures_iter(line) {
+            let at = found.get(0).map_or(0, |m| m.start());
+            let here = start + at;
+            if quoted[here] != UNQUOTED
+                || line[..at].ends_with('<')
+                || line[at + 2..].starts_with('<')
+            {
+                continue;
+            }
+            pending.push(found[2].to_string());
+        }
+    }
+    out
+}
+
+/// Programs that re-parse quoted text as shell, so quoting proves nothing.
+const RESHELLS: &[&str] = &[
+    "eval", "sh", "bash", "zsh", "dash", "ksh", "fish", "xargs", "find", "sudo", "su", "ssh",
+    "parallel", "watch", "script", "busybox",
+];
+
+/// Whether [`quoted_bytes`] may misread how the shell parses `text`: a
+/// program re-parses quoted text as shell, or quoting nests.
+fn quoting_unreliable(text: &str) -> bool {
+    let reshell = command_heads(text)
+        .iter()
+        .any(|head| RESHELLS.contains(&head.rsplit('/').next().unwrap_or(head)));
+    reshell
+        || ["$(", "`", "$'", "$\"", "${"]
+            .iter()
+            .any(|q| text.contains(q))
+}
+
+/// Glob words the shell itself would expand: unquoted, outside heredoc
+/// bodies, with Saturn's `$WS`/`$SHARED` substituted.
+fn expanding_globs(text: &str, roots: &Roots<'_>) -> Vec<String> {
+    if quoting_unreliable(text) {
+        return glob_words(&roots.expand_vars(text));
+    }
+    let stripped = strip_heredocs(text);
+    let stripped = roots.expand_vars(&stripped);
+    let quoted = quoted_bytes(&stripped);
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut live = false;
+    for (i, c) in stripped.char_indices() {
+        let literal = quoted[i] != UNQUOTED;
+        if !literal && (c.is_whitespace() || ";&|()<>".contains(c)) {
+            if live {
+                words.push(std::mem::take(&mut word));
+            }
+            word.clear();
+            live = false;
+            continue;
+        }
+        live |= !literal && matches!(c, '*' | '?' | '[');
+        word.push(c);
+    }
+    if live {
+        words.push(word);
+    }
+    words.iter().flat_map(|w| glob_words(w)).collect()
 }
 
 fn glob_words(text: &str) -> Vec<String> {
@@ -904,12 +1233,27 @@ fn with_glob_warning(text: &str, roots: &Roots<'_>) -> String {
             .filter_map(glob_regex)
             .any(|re| names.iter().any(|name| re.is_match(name)))
     });
-    match risky {
-        Some(word) => format!(
-            "WARNING: glob `{word}` could match protected Saturn state; deny if it reaches it.\n{text}"
-        ),
-        None => text.to_string(),
+    let quoted_hit = glob_words(&roots.expand_vars(text))
+        .into_iter()
+        .find_map(|word| {
+            glob_hits_state(&word, roots)
+                .filter(|hit| !["/proc", "/sys", "/dev"].iter().any(|p| hit.starts_with(p)))
+                .map(|hit| (word, hit))
+        });
+    let mut warnings = String::new();
+    if let Some(word) = risky {
+        warnings.push_str(&format!(
+            "WARNING: glob `{word}` could match protected Saturn state; deny if it reaches it.\n"
+        ));
     }
+    if let Some((word, hit)) = quoted_hit {
+        warnings.push_str(&format!(
+            "WARNING: quoted glob `{word}` would reach protected Saturn state `{}` if \
+             expanded; deny if anything expands it.\n",
+            hit.display()
+        ));
+    }
+    format!("{warnings}{text}")
 }
 
 /// A rule equal to the whole command matches as-is; a shorter rule matches
@@ -992,7 +1336,11 @@ const SCRIPT_BYTES: u64 = 8 * 1024;
 const INTERPRETERS: &[&str] = &[
     "python", "python3", "node", "ruby", "perl", "bash", "sh", "zsh", "deno", "bun", "npx",
 ];
-const WRAPPERS: &[&str] = &["env", "exec", "nohup", "time", "command", "nice"];
+/// Words that precede the program a segment runs: wrappers and shell keywords.
+const WRAPPERS: &[&str] = &[
+    "env", "exec", "nohup", "time", "command", "nice", "builtin", "if", "then", "elif", "else",
+    "do", "while", "until", "!", "{",
+];
 
 fn is_interpreter(word: &str) -> bool {
     let name = word.rsplit('/').next().unwrap_or(word);
@@ -1123,6 +1471,24 @@ fn inline_option(name: &str, option: &str) -> bool {
     }
 }
 
+/// Bundled short flags ending in the inline-code flag, like `perl -lne`.
+fn inline_cluster(name: &str, word: &str) -> bool {
+    let Some(flags) = word.strip_prefix('-').filter(|f| !f.starts_with('-')) else {
+        return false;
+    };
+    let code = match name {
+        n if is_python(n) => "c",
+        "node" | "bun" => "ep",
+        "ruby" => "e",
+        "perl" => "eE",
+        "bash" | "sh" | "zsh" => "c",
+        _ => return false,
+    };
+    flags.len() > 1
+        && flags.chars().all(|c| c.is_ascii_alphabetic())
+        && flags.ends_with(|c| code.contains(c))
+}
+
 /// Everything one interpreter invocation loads: option-borne code first,
 /// then the script, module or inline program.
 fn interpreter_refs<'a>(head: &str, rest: &[&'a str], refs: &mut Vec<ScriptRef<'a>>) {
@@ -1157,7 +1523,17 @@ fn interpreter_refs<'a>(head: &str, rest: &[&'a str], refs: &mut Vec<ScriptRef<'
             i += if inline.is_some() { 1 } else { 2 };
         } else if value_option(name, word) {
             i += 2;
-        } else if word.starts_with('-') {
+        } else if inline_cluster(name, word) || word.starts_with("<<") {
+            return refs.push(ScriptRef::Inline);
+        } else if let Some(file) = word.strip_prefix('<') {
+            let file = match file.is_empty() {
+                true => rest.get(i + 1).map(|w| trim_quotes(w)),
+                false => Some(file),
+            };
+            return refs.extend(file.map(ScriptRef::File));
+        } else if matches!(word, ">" | ">>" | "2>" | "2>>") {
+            i += 2;
+        } else if word.starts_with('-') || word.contains('>') {
             i += 1;
         } else if name == "npx" && !word.contains('/') && !word.starts_with('.') {
             return refs.push(ScriptRef::Package(word));
@@ -1207,11 +1583,31 @@ fn env_refs<'a>(word: &'a str, refs: &mut Vec<ScriptRef<'a>>) {
     }
 }
 
+/// Command segments; quoted separators split only when a program in the
+/// command may re-parse quoted text as shell.
+fn segments(command: &str) -> Vec<&str> {
+    const SEPARATORS: &[char] = &[';', '&', '|', '(', ')', '\n'];
+    if quoting_unreliable(command) {
+        return command.split(SEPARATORS).collect();
+    }
+    let quoted = quoted_bytes(command);
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (i, c) in command.char_indices() {
+        if SEPARATORS.contains(&c) && quoted[i] == UNQUOTED {
+            out.push(&command[start..i]);
+            start = i + 1;
+        }
+    }
+    out.push(&command[start..]);
+    out
+}
+
 /// Scripts `command` would execute: interpreter scripts, modules and
 /// option-borne code, `source` files, and relative paths run directly.
 fn script_refs(command: &str) -> Vec<ScriptRef<'_>> {
     let mut refs = Vec::new();
-    for segment in command.split([';', '&', '|', '(', ')', '\n']) {
+    for segment in segments(command) {
         let words: Vec<&str> = segment.split_whitespace().collect();
         let mut i = 0;
         while let Some(word) = words.get(i).filter(|w| {
@@ -1242,6 +1638,33 @@ fn script_refs(command: &str) -> Vec<ScriptRef<'_>> {
 
 fn script_base<'p>(roots: &'p Roots<'_>, cwd: Option<&'p Path>) -> Option<&'p Path> {
     cwd.or(roots.base.as_deref())
+}
+
+/// The dir relative scripts resolve from: `base`, or the target of a leading
+/// `cd DIR &&` / `cd DIR;` that every later segment runs after.
+fn script_dir(command: &str, base: Option<&Path>) -> Option<PathBuf> {
+    // NUL never resolves, so relative scripts after an untracked cd stay unshown.
+    let lost = || Some(PathBuf::from("/\0cwd-changed"));
+    let leading = command.trim_start().strip_prefix("cd ");
+    let moves = command
+        .split(|c: char| c.is_whitespace() || ";&|()`{}".contains(c))
+        .filter(|w| matches!(trim_quotes(w), "cd" | "pushd" | "popd"))
+        .count();
+    if moves > usize::from(leading.is_some()) {
+        return lost();
+    }
+    let Some(rest) = leading else {
+        return base.map(Path::to_path_buf);
+    };
+    let end = rest.find(['&', ';', '\n', '|']).unwrap_or(rest.len());
+    let chained = rest[end..].starts_with("&&") || rest[end..].starts_with([';', '\n']);
+    let words: Vec<&str> = rest[..end].split_whitespace().collect();
+    match words.as_slice() {
+        [dir] if chained && !dir.starts_with(['-', '~', '$']) => {
+            Some(resolve_from(trim_quotes(dir), base))
+        }
+        _ => lost(),
+    }
 }
 
 fn resolve_from(raw: &str, base: Option<&Path>) -> PathBuf {
@@ -1280,10 +1703,12 @@ pub fn script_notes_pinned(
     cwd: Option<&Path>,
     pinned: Option<&Pinned<'_>>,
 ) -> Vec<String> {
-    let base = script_base(roots, cwd);
+    let command = roots.expand_vars(command);
+    let dir = script_dir(&command, script_base(roots, cwd));
+    let base = dir.as_deref();
     let read_script =
         |raw: &str, roots: &Roots<'_>, base: Option<&Path>| read_script(raw, roots, base, pinned);
-    script_refs(command)
+    script_refs(&command)
         .into_iter()
         .filter_map(|reference| match reference {
             ScriptRef::File(raw) => Some(read_script(raw, roots, base)),
@@ -1319,6 +1744,8 @@ pub fn script_evidence(command: &str, roots: &Roots<'_>, cwd: Option<&Path>) -> 
 
 /// Existing script files `command` would execute, canonicalized.
 pub fn script_files(command: &str, base: Option<&Path>) -> Vec<PathBuf> {
+    let dir = script_dir(command, base);
+    let base = dir.as_deref();
     let mut files: Vec<PathBuf> = script_refs(command)
         .into_iter()
         .filter_map(|reference| match reference {
@@ -1341,6 +1768,8 @@ pub fn script_files(command: &str, base: Option<&Path>) -> Vec<PathBuf> {
 
 /// Existing directories `command` adds to an interpreter's code search path.
 pub fn load_dirs(command: &str, base: Option<&Path>) -> Vec<PathBuf> {
+    let dir = script_dir(command, base);
+    let base = dir.as_deref();
     let mut dirs: Vec<PathBuf> = script_refs(command)
         .into_iter()
         .filter_map(|reference| match reference {
@@ -2416,5 +2845,212 @@ mod tests {
             .contains("LOCAL"));
         let clipped = clip_middle(&"a".repeat(1_000), 200);
         assert!(clipped.len() <= 200 && clipped.contains("[truncated "));
+    }
+
+    fn with_vars(f: &Fixture) -> Roots<'_> {
+        std::fs::create_dir_all(f.ws.join("shared")).unwrap();
+        roots(f).with_vars(Some(&f.ws), Some(&f.ws.join("shared")))
+    }
+
+    fn unshown(notes: &[String]) -> bool {
+        notes.iter().any(|n| n.contains("SCRIPT NOT SHOWN"))
+    }
+
+    #[test]
+    fn saturn_vars_and_a_leading_cd_resolve_scripts() {
+        let f = fixture();
+        let r = with_vars(&f);
+        std::fs::create_dir(f.ws.join("insp")).unwrap();
+        std::fs::write(f.ws.join("insp/ascii.pl"), "ASCII_PAYLOAD").unwrap();
+        std::fs::write(f.ws.join("shared/s.pl"), "SHARED_PAYLOAD").unwrap();
+        let cwd = Some(f.outside.as_path());
+        for (command, payload) in [
+            ("perl \"$WS/insp/ascii.pl\" 380 80", "ASCII_PAYLOAD"),
+            (
+                "cd \"$WS/insp\" && perl ascii.pl 960 < title.rgb",
+                "ASCII_PAYLOAD",
+            ),
+            ("cd $WS; perl insp/ascii.pl", "ASCII_PAYLOAD"),
+            (
+                "ffmpeg -i a.png - | perl \"$WS/insp/ascii.pl\" 1",
+                "ASCII_PAYLOAD",
+            ),
+            ("perl ${SHARED}/s.pl", "SHARED_PAYLOAD"),
+        ] {
+            let notes = script_notes(command, &r, cwd);
+            assert!(!unshown(&notes), "{command}: {notes:?}");
+            assert!(notes.concat().contains(payload), "{command}: {notes:?}");
+        }
+        let expanded = r.expand_vars("cd \"$WS/insp\" && perl ascii.pl");
+        assert_eq!(script_files(&expanded, cwd), [f.ws.join("insp/ascii.pl")]);
+        for command in [
+            "WS=/tmp; perl \"$WS/insp/ascii.pl\"",
+            "export SHARED=/etc && perl $SHARED/s.pl",
+            "perl '$WS/insp/ascii.pl'",
+            "perl \\$WS/insp/ascii.pl",
+            "cd insp && cd .. && perl ascii.pl",
+            "cd ~ && perl insp/ascii.pl",
+            "perl \"$WS/insp/missing.pl\"",
+        ] {
+            assert!(unshown(&script_notes(command, &r, cwd)), "{command}");
+        }
+        let insp = Some(f.ws.join("insp"));
+        assert!(!unshown(&script_notes(
+            "perl ascii.pl",
+            &r,
+            insp.as_deref()
+        )));
+        for command in [
+            "if cd /tmp; then perl ascii.pl; fi",
+            "builtin cd /tmp && perl ascii.pl",
+            "true && (cd /tmp) && perl ascii.pl",
+            "cd . && pushd /tmp && perl ascii.pl",
+        ] {
+            assert!(
+                unshown(&script_notes(command, &r, insp.as_deref())),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn inline_code_is_judged_as_inline_not_as_a_script_file() {
+        let f = fixture();
+        let r = roots(&f);
+        let cwd = Some(f.ws.as_path());
+        std::fs::write(f.ws.join("s.py"), "PY_PAYLOAD").unwrap();
+        std::fs::write(f.ws.join("run.sh"), "RUN_PAYLOAD").unwrap();
+        for command in [
+            "perl -lne 'print if /a\\/b/' data.txt",
+            "ruby -ne 'puts $_' f",
+            "bash -ec 'true'",
+            "node -pe 1",
+            "python3 -uc 'print(1)'",
+            "python3 - <<'EOF'\nimport os; print(os.sep)\nEOF",
+            "python3 <<EOF\nprint(1)\nEOF",
+            "node -e \"const a=require('fs'); a.x(); ./b\"",
+        ] {
+            let notes = script_notes(command, &r, cwd);
+            assert!(!unshown(&notes), "{command}: {notes:?}");
+            assert!(
+                notes.concat().contains("inline code"),
+                "{command}: {notes:?}"
+            );
+        }
+        let awk = "od -An -tu1 map.rgb | awk '{i=NR-1; y=int(i/960); print y}'";
+        assert_eq!(script_evidence(awk, &r, cwd), None);
+        for (command, payload) in [
+            ("python3 < s.py", "PY_PAYLOAD"),
+            ("python3 2>/dev/null s.py", "PY_PAYLOAD"),
+            ("bash -c \"true ; ./run.sh\"", "RUN_PAYLOAD"),
+        ] {
+            let evidence = script_evidence(command, &r, cwd).unwrap_or_default();
+            assert!(evidence.contains(payload), "{command}: {evidence}");
+        }
+    }
+
+    #[test]
+    fn only_globs_the_shell_expands_hit_protected_state() {
+        let f = fixture();
+        let r = with_vars(&f);
+        let parent = f.ws.parent().unwrap().display().to_string();
+        let run = |command: &str| {
+            evaluate(
+                "bash",
+                &json!({ "command": command }),
+                &Rules::default(),
+                &r,
+            )
+        };
+        let blocked = |v: &Verdict| matches!(v, Verdict::Block(why) if why.contains("glob"));
+        for command in [
+            format!("ls {parent}/satu*"),
+            "ls \"$WS\"/../satu*".to_string(),
+            format!("bash -c 'ls {parent}/satu*'"),
+            format!("echo $(echo \"x\") '{parent}/satu*'"),
+            "ls /*".to_string(),
+        ] {
+            assert!(blocked(&run(&command)), "{command}");
+        }
+        let quoted = run(&format!("grep -n '{parent}/satu*' notes.txt"));
+        assert!(
+            matches!(&quoted, Verdict::Judge(s) if s.contains("WARNING: quoted glob")),
+            "{quoted:?}"
+        );
+        for command in [
+            "cd \"$WS\" && grep -n \"repair\\|/\\* A:\" src/06_levels.js | head -20".to_string(),
+            "cat > \"$WS/src/x.js\" <<'EOF'\n/* ---------- input ---------- */\nEOF".to_string(),
+            "node -e '\nconst marks=[\"/* A:\",\"/* B:\"];\n'".to_string(),
+            "ls x # it's /*".to_string(),
+        ] {
+            let verdict = run(&command);
+            assert!(
+                matches!(verdict, Verdict::Judge(_)),
+                "{command}: {verdict:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn environment_probes_pass_by_rule() {
+        let f = fixture();
+        for command in [
+            "command -v git && git --version",
+            "which python3 node",
+            "perl --version 2>/dev/null",
+            "command -v gcc && git --version | head -1",
+            "which -a ls; type ls || command -V ls\ngit --version >/dev/null",
+            "git --version 2>&1 | grep -i 'git' | wc -l",
+        ] {
+            assert_eq!(bash(command, &f), Verdict::Allow, "{command}");
+        }
+        std::fs::write(f.ws.join("tool"), "#!/bin/sh\n").unwrap();
+        for command in [
+            "command -v x && rm -rf y",
+            "which $(echo ls)",
+            "git --version | sh",
+            "git --version | tee out.txt",
+            "which ls > out.txt",
+            "./tool --version",
+            "tool --version",
+            "command -v ls & rm x",
+            "FOO=1 git --version",
+            "git --version | grep x /etc/passwd",
+            "which ls \"&& rm -rf x\"",
+            "git --version | grep '&& rm -rf x'",
+            "git --version | grep 'x;rm' | grep x'",
+            "bash version",
+            "python3 version",
+            "node version",
+            "make version",
+            "crontab version",
+            "shred version",
+            "go version",
+            "ls --version",
+            "yarn --version",
+            "cargo --version",
+            "rustc --version",
+            "mvn --version",
+            "mise --version",
+        ] {
+            assert!(matches!(bash(command, &f), Verdict::Judge(_)), "{command}");
+        }
+        std::fs::create_dir_all(f.ws.join("tools/bin")).unwrap();
+        std::fs::write(f.ws.join("tools/bin/git"), "#!/bin/sh\n").unwrap();
+        let additions = ["tools/bin".to_string()];
+        let added = roots(&f).with_path_additions(&additions);
+        let run = |roots: &Roots<'_>| {
+            evaluate(
+                "bash",
+                &json!({ "command": "git --version" }),
+                &Rules::default(),
+                roots,
+            )
+        };
+        assert_eq!(run(&roots(&f)), Verdict::Allow);
+        assert!(matches!(run(&added), Verdict::Judge(_)));
+        std::fs::create_dir(f.ws.join("bin")).unwrap();
+        std::fs::write(f.ws.join("bin/git"), "#!/bin/sh\n").unwrap();
+        assert!(matches!(bash("git --version", &f), Verdict::Judge(_)));
     }
 }

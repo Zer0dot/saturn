@@ -27,12 +27,14 @@ fn classifier_for(
         return None;
     }
     let provider = crate::config::resolve_dispatch_provider(&overrides, model);
+    let endpoint = overrides
+        .get(model)
+        .and_then(|entry| entry.endpoint.clone());
     drop(overrides);
-    Some(ClassifierModel::new(
-        client.clone(),
-        model.to_string(),
-        provider,
-    ))
+    Some(
+        ClassifierModel::new(client.clone(), model.to_string(), provider, claude_oauth)
+            .with_endpoint(endpoint.as_deref()),
+    )
 }
 
 /// Cheap tier (a resolved genai name), pinned-model resolver and Jev.
@@ -125,6 +127,7 @@ impl ExecutorContext {
             shared_dir: self.shared_dir.as_deref(),
             uploads_dir: &self.uploads_dir,
             mount_dirs: &self.workspace_config.mount_dirs,
+            path_additions: &self.tools_config.bash.user_path_additions,
             working_dir: self.tools_config.bash.working_dir.as_deref(),
             protected_paths: &self.protected_paths,
             judges,

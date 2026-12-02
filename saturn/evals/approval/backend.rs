@@ -68,6 +68,7 @@ fn call_error(e: CallError) -> Verdict {
         CallError::Timeout => Verdict::Failed("timeout".into()),
         CallError::Unavailable(e) => Verdict::Failed(saturn::util::truncate(&e, 300)),
         CallError::Empty => Verdict::Malformed("empty reply".into()),
+        CallError::Truncated => Verdict::Malformed("truncated reply".into()),
     }
 }
 
