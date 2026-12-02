@@ -689,6 +689,14 @@ pub fn model_picker_fixture(binding: &str, effort: &str) -> ModelPickerDisplay {
                 name: "Anthropic".into(),
                 models: models(&["opus-9"]),
             },
+            ModelPickerGroup {
+                name: "OpenRouter".into(),
+                models: models(&[
+                    "thinkingmachines/inkling-2-mini-preview-0925",
+                    "google/gemini-4-neon — Chat (experimental long context)",
+                    "qwen/qwen-4",
+                ]),
+            },
         ],
         disabled: false,
     }

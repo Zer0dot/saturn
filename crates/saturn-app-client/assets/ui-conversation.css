@@ -310,7 +310,15 @@
 .saturn-ui .cv-model-row:hover, .saturn-ui .cv-model-row:focus-visible { background: var(--ui-raised); outline: none; }
 .saturn-ui .cv-model-row-text { display: flex; flex: 1 1 auto; flex-direction: column; min-width: 0; }
 .saturn-ui .cv-model-row-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ui-text); }
-.saturn-ui .cv-model-row-detail { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ui-muted); font-size: 11px; }
+.saturn-ui .cv-model-row-detail { min-width: 0; overflow: hidden; white-space: nowrap; color: var(--ui-muted); font-size: 11px; }
+.saturn-ui .cv-marquee { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (prefers-reduced-motion: no-preference) {
+  .saturn-ui .cv-model-row[data-tip] .cv-marquee[data-overflow] { overflow: visible; width: max-content; text-overflow: clip; animation: cv-marquee var(--cv-marquee-time) linear 400ms infinite alternate; }
+}
+@keyframes cv-marquee { 0%, 12% { transform: translateX(0); } 88%, 100% { transform: translateX(var(--cv-marquee-shift)); } }
+.saturn-ui .cv-model-tip { position: fixed; top: 0; left: 0; display: flex; flex-direction: column; gap: 2px; width: max-content; max-width: min(340px, calc(100vw - 16px)); padding: 6px 9px; border: 1px solid rgb(214 161 78 / .38); border-radius: 8px; background: rgb(17 18 19 / .9); -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); box-shadow: 0 10px 28px rgb(0 0 0 / .5), inset 0 1px 0 rgb(238 233 224 / .06); color: var(--ui-text); font-size: 12px; line-height: 1.35; overflow-wrap: anywhere; pointer-events: none; visibility: hidden; opacity: 0; transition: opacity var(--ui-fast, 140ms), visibility 0s var(--ui-fast, 140ms); }
+.saturn-ui .cv-model-row[data-overflow][data-tip] .cv-model-tip { visibility: visible; opacity: 1; transition: opacity var(--ui-fast, 140ms) 250ms, visibility 0s 250ms; }
+.saturn-ui .cv-model-tip-detail { color: var(--ui-accent); font-size: 11px; }
 .saturn-ui .cv-model-check { flex: 0 0 14px; color: var(--ui-accent); text-align: center; }
 .saturn-ui .cv-model-sub .cv-model-row-title { flex: 1 1 auto; }
 .saturn-ui .cv-model-sub-value { flex: none; color: var(--ui-muted); }
