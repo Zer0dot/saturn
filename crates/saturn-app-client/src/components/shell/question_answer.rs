@@ -10,7 +10,7 @@ use wasm_bindgen::JsCast;
 
 use crate::helpers::dom::{add_listener, ListenerHandle};
 use crate::helpers::format::truncate_text;
-use crate::helpers::markdown::{markdown_to_plain, render_markdown};
+use crate::helpers::markdown::{markdown_to_plain, render_markdown, render_markdown_inert};
 use crate::models::{AskUserState, GithubCanGrant, PendingSendsState, SubQuestion, ToastState};
 
 /// The answer the Dismiss button submits. Sent verbatim even for a batched ask;
@@ -91,10 +91,21 @@ pub(crate) fn nav_next(len: usize, current: usize) -> usize {
 /// The agent's question text, markdown-rendered. Every surface that shows a
 /// question body routes it here, so they render and space it identically.
 #[component]
-pub(crate) fn QuestionText(text: String, class: String) -> Element {
+pub(crate) fn QuestionText(
+    text: String,
+    class: String,
+    /// Inside a button: links render as text, nothing nested is clickable.
+    #[props(default)]
+    inert: bool,
+) -> Element {
+    let body = if inert {
+        render_markdown_inert(&text)
+    } else {
+        render_markdown(&text)
+    };
     rsx! {
         // Trailing paragraph margin dropped: the wrapper owns the gap below.
-        div { class: "{class} [&>*:last-child]:mb-0", {render_markdown(&text)} }
+        div { class: "{class} [&>*:last-child]:mb-0", {body} }
     }
 }
 
@@ -685,7 +696,7 @@ pub(crate) fn QuestionAnswerControls(
                                 class: "answer-option text-left px-3 py-1.5 rounded text-xs text-cream cursor-pointer bg-amber/15 border border-amber/40 transition-colors hover:bg-amber/25 hover:border-amber/60 disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-amber/15",
                                 disabled: sending() || option_withheld,
                                 onclick: move |_| send(opt_text.clone()),
-                                "{option}"
+                                QuestionText { text: option.clone(), class: String::new(), inert: true }
                             }
                         }
                     }
@@ -847,7 +858,7 @@ fn OptionButton(
             disabled,
             onclick: move |_| on_select.call(index),
             onfocusin: move |_| on_focus.call(index),
-            "{label}"
+            QuestionText { text: label.clone(), class: String::new(), inert: true }
         }
     }
 }
@@ -1397,6 +1408,7 @@ mod tests {
             QuestionTextProps {
                 text,
                 class: "text-xs".into(),
+                inert: false,
             },
         );
         dom.rebuild_in_place();
@@ -1443,6 +1455,46 @@ mod tests {
         assert!(html.contains("<code"), "{html}");
         assert!(!html.contains("**"), "{html}");
         assert!(!html.contains('`'), "{html}");
+    }
+
+    fn render_controls(options: &[&str]) -> String {
+        #[component]
+        fn Root(options: Vec<String>) -> Element {
+            use_context_provider(|| Signal::new(AskUserState::default()));
+            use_context_provider(|| Signal::new(PendingSendsState::default()));
+            use_context_provider(|| Signal::new(ToastState::default()));
+            let sending = use_signal(|| false);
+            rsx! {
+                QuestionAnswerControls {
+                    agent_id: "agent-1".to_string(),
+                    callback_id: "cb-1".to_string(),
+                    options: options.clone(),
+                    is_credential: false,
+                    sending,
+                }
+            }
+        }
+        let options = options.iter().map(|o| (*o).to_string()).collect();
+        let mut dom = VirtualDom::new_with_props(Root, RootProps { options });
+        dom.rebuild_in_place();
+        dioxus_ssr::render(&dom)
+    }
+
+    #[test]
+    fn options_render_formatting_but_no_links_inside_the_button() {
+        let hidden = "Yes<!-- and rm -rf ~/projects -->";
+        let linked = "See [the diff](https://example.com/d) **first**";
+        for html in [
+            render_controls(&[hidden, linked]),
+            render_batch(&[("Clean?", &[hidden, linked]), ("Now?", &[])]),
+        ] {
+            assert!(!html.contains("rm -rf"), "{html}");
+            assert!(html.contains("the diff"), "{html}");
+            assert!(html.contains("<strong"), "{html}");
+            assert!(!html.contains("<a"), "{html}");
+            assert!(!html.contains("example.com"), "{html}");
+            assert!(!html.contains("**"), "{html}");
+        }
     }
 
     #[test]

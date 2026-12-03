@@ -448,6 +448,55 @@ pub fn render_markdown(input: &str) -> Element {
     render_blocks(&nodes, None)
 }
 
+/// Markdown for content inside an interactive control: formatting kept, but
+/// links become their text and code blocks inline code, so nothing nested is
+/// clickable. Shows the same text as [`render_markdown`].
+pub fn render_markdown_inert(input: &str) -> Element {
+    let nodes = inert_blocks(parse_markdown(input));
+    render_blocks(&nodes, None)
+}
+
+fn inert_blocks(nodes: Vec<MdNode>) -> Vec<MdNode> {
+    nodes
+        .into_iter()
+        .map(|node| match node {
+            MdNode::Paragraph(inlines) => MdNode::Paragraph(inert_inlines(inlines)),
+            MdNode::Heading(level, inlines) => MdNode::Heading(level, inert_inlines(inlines)),
+            MdNode::CodeBlock(_, code) => MdNode::Paragraph(vec![MdInline::Code(code)]),
+            MdNode::BlockQuote(blocks) => MdNode::BlockQuote(inert_blocks(blocks)),
+            MdNode::List(ordered, items) => {
+                MdNode::List(ordered, items.into_iter().map(inert_blocks).collect())
+            }
+            MdNode::Table {
+                alignments,
+                header,
+                rows,
+            } => MdNode::Table {
+                alignments,
+                header: header.into_iter().map(inert_inlines).collect(),
+                rows: rows
+                    .into_iter()
+                    .map(|row| row.into_iter().map(inert_inlines).collect())
+                    .collect(),
+            },
+            other => other,
+        })
+        .collect()
+}
+
+fn inert_inlines(inlines: Vec<MdInline>) -> Vec<MdInline> {
+    let mut out = Vec::with_capacity(inlines.len());
+    for inline in inlines {
+        match inline {
+            MdInline::Link(_, children) => out.extend(inert_inlines(children)),
+            MdInline::Strong(children) => out.push(MdInline::Strong(inert_inlines(children))),
+            MdInline::Emphasis(children) => out.push(MdInline::Emphasis(inert_inlines(children))),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 pub fn render_markdown_with_text(input: &str, text: &dyn Fn(&str) -> Element) -> Element {
     let nodes = parse_markdown_cached(input);
     render_blocks(&nodes, Some(text))
@@ -776,6 +825,32 @@ mod render_tests {
         );
         dom.rebuild_in_place();
         dioxus_ssr::render(&dom)
+    }
+
+    #[component]
+    fn Inert(text: String) -> Element {
+        render_markdown_inert(&text)
+    }
+
+    #[test]
+    fn inert_markdown_keeps_formatting_and_text_but_nothing_clickable() {
+        let text = "**Go** to [the diff](https://example.com) ![alt](x)\n\n```\ncode\n```";
+        let mut dom = VirtualDom::new_with_props(
+            Inert,
+            InertProps {
+                text: text.to_string(),
+            },
+        );
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        assert!(html.contains("<strong"), "{html}");
+        assert!(html.contains("the diff") && html.contains("code"), "{html}");
+        assert!(!html.contains("<a") && !html.contains("<button"), "{html}");
+        assert!(
+            !html.contains("example.com") && !html.contains("alt"),
+            "{html}"
+        );
+        assert_eq!(markdown_to_plain(text), "Go to the diff code");
     }
 
     #[test]

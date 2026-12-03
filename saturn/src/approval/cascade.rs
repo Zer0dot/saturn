@@ -271,7 +271,7 @@ pub(crate) mod tests {
     }
 
     fn prompt() -> Prompt {
-        classifier::build_prompt("r", &["tidy logs".into()], &[], &[], "bash", "rm x")
+        classifier::build_prompt("r", &["tidy logs".into()], &[], "bash", "rm x")
     }
 
     async fn run(jev: Option<&FakeJev>, llm: Option<&FakeLlm>, on: bool) -> Judgment {
