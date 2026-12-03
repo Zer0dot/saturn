@@ -746,7 +746,8 @@ async fn get_model_context(State(state): State<AppState>) -> Response {
             }
             let (own, inherited) = crate::config::both_spellings(&overrides, name);
             let seeded = crate::model_discovery::seeded_context_window(&guard, &models, name);
-            if inherited.is_none() && seeded.is_none() {
+            let reported = crate::model_discovery::seeded_max_output_tokens(&guard, &models, name);
+            if inherited.is_none() && seeded.is_none() && reported.is_none() {
                 continue;
             }
             let own = own.cloned().unwrap_or_default();
@@ -761,12 +762,26 @@ async fn get_model_context(State(state): State<AppState>) -> Response {
                     seeded,
                 )
             };
+            let output_context = blank(|o| o.max_output_tokens = None);
+            let blank_output = crate::executor::output_reservation(
+                &crate::executor::OutputLimits {
+                    model: name,
+                    context: &output_context,
+                    reported,
+                    user: inherited.max_output_tokens,
+                    effort: "off",
+                    codex: crate::executor::routes_to_codex(&models, name),
+                },
+                crate::executor::OutputPurpose::Turn,
+                crate::executor::TURN_MAX_OUTPUT_TOKENS,
+            );
             map.insert(
                 name.to_string(),
                 serde_json::json!({
                     "max_tokens": blank(|o| o.max_tokens = None).max_tokens,
                     "compact_threshold": blank(|o| o.compact_threshold = None).compact_threshold,
                     "compact_tail_tokens": blank(|o| o.retain_percent = None).compact_tail_tokens,
+                    "max_output_tokens": blank_output,
                 }),
             );
         }
@@ -794,6 +809,8 @@ struct PostModelContextRequest {
     // u64 (not u8) so 91–255+ get the documented 400, not a serde reject.
     #[serde(default)]
     retain_percent: Option<u64>,
+    #[serde(default)]
+    max_output_tokens: Option<u64>,
 }
 
 async fn post_model_context(
@@ -828,16 +845,30 @@ async fn post_model_context(
         },
         None => None,
     };
+    let max_output_tokens = match body.max_output_tokens {
+        Some(n) => match u32::try_from(n) {
+            Ok(n) if (1..=crate::config::MAX_OUTPUT_TOKENS_OVERRIDE).contains(&n) => Some(n),
+            _ => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_max_output_tokens",
+                    "`max_output_tokens` must be between 1 and 1000000.",
+                );
+            }
+        },
+        None => None,
+    };
     let ovr = crate::config::ModelContextOverride {
         max_tokens: body.max_tokens,
         compact_threshold: body.compact_threshold,
         retain_percent,
+        max_output_tokens,
     };
     if ovr.is_empty() {
         return error_response(
             StatusCode::BAD_REQUEST,
             "empty_override",
-            "Provide at least one of `max_tokens`, `compact_threshold`, `retain_percent` (DELETE removes an override).",
+            "Provide at least one of `max_tokens`, `compact_threshold`, `retain_percent`, `max_output_tokens` (DELETE removes an override).",
         );
     }
     if matches!(ovr.max_tokens, Some(v) if v < crate::config::MIN_CONTEXT_TOKENS) {
@@ -867,33 +898,70 @@ async fn post_model_context(
     // same max dispatch resolves: the body's, else the other spelling's
     // override, else the model's seeded window, else global — or the stored
     // value is silently clamped at dispatch while GET reports it verbatim.
-    if let Some(threshold) = ovr.compact_threshold {
-        let seeded_max = {
-            let guard = state
-                .discovered_models
-                .read()
-                .unwrap_or_else(|p| p.into_inner());
-            let models = state
-                .models_overrides
-                .read()
-                .unwrap_or_else(|p| p.into_inner());
-            crate::model_discovery::seeded_context_window(&guard, &models, &canonical)
-        };
+    let (seeded_max, reported_output) = {
+        let guard = state
+            .discovered_models
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        let models = state
+            .models_overrides
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        (
+            crate::model_discovery::seeded_context_window(&guard, &models, &canonical),
+            crate::model_discovery::seeded_max_output_tokens(&guard, &models, &canonical),
+        )
+    };
+    let effective_max = {
         let inherited_max = crate::config::both_spellings(&overrides, &canonical)
             .1
             .and_then(|o| o.max_tokens);
-        let effective_max = ovr
-            .max_tokens
+        ovr.max_tokens
             .or(inherited_max)
             .or(seeded_max)
-            .unwrap_or(state.config.context.max_tokens);
-        if threshold >= effective_max {
+            .unwrap_or(state.config.context.max_tokens)
+    };
+    if matches!(ovr.compact_threshold, Some(threshold) if threshold >= effective_max) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "contradictory_override",
+            "`compact_threshold` must be less than `max_tokens` (the override's, else the model's other spelling's, else the discovered window, else the global default).",
+        );
+    }
+    if let (Some(out), Some(reported)) = (ovr.max_output_tokens, reported_output) {
+        if out > reported {
             return error_response(
                 StatusCode::BAD_REQUEST,
-                "contradictory_override",
-                "`compact_threshold` must be less than `max_tokens` (the override's, else the model's other spelling's, else the discovered window, else the global default).",
+                "invalid_max_output_tokens",
+                &format!(
+                    "`max_output_tokens` exceeds the model's reported output limit ({reported})."
+                ),
             );
         }
+    }
+    // Dispatch clamps output to threshold headroom; reject, don't clamp.
+    let headroom = {
+        let inherited = crate::config::both_spellings(&overrides, &canonical)
+            .1
+            .cloned();
+        let context = crate::config::effective_context_config(
+            &canonical,
+            &state.config.context,
+            Some(&ovr.or(&inherited.unwrap_or_default())),
+            seeded_max,
+        );
+        // Dispatch never sends less than the floor, so the floor always fits.
+        context
+            .max_tokens
+            .saturating_sub(context.compact_threshold)
+            .max(crate::executor::MIN_OUTPUT_TOKENS as usize)
+    };
+    if matches!(ovr.max_output_tokens, Some(out) if out as usize > headroom) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "contradictory_override",
+            &format!("`max_output_tokens` must be at most the window above the compaction threshold ({headroom}; `max_tokens` − `compact_threshold`, resolved as for dispatch)."),
+        );
     }
 
     overrides.insert(canonical.clone(), ovr.clone());

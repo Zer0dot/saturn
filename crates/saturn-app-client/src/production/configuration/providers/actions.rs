@@ -509,22 +509,16 @@ impl Context {
                 {
                     return Err("This model's saved overrides changed. Reload this draft before applying; input retained.".into());
                 }
-                let fallback = fresh
-                    .context
-                    .discovered
-                    .get(&key)
-                    .map(|value| value.max_tokens)
-                    .unwrap_or(fresh.context.global.max_tokens);
                 let value = parse_override_inputs(
+                    &key,
                     &context.max,
                     &context.threshold,
                     &context.retain,
-                    fallback,
+                    &context.output,
+                    &fresh.context.global,
+                    fresh.context.discovered.get(&key),
                 )?;
-                if value.max_tokens.is_none()
-                    && value.compact_threshold.is_none()
-                    && value.retain_percent.is_none()
-                {
+                if value.is_unset() {
                     api::delete_model_context(&key).await
                 } else {
                     api::set_model_context(
@@ -532,6 +526,7 @@ impl Context {
                         value.max_tokens,
                         value.compact_threshold,
                         value.retain_percent,
+                        value.max_output_tokens,
                     )
                     .await
                 }

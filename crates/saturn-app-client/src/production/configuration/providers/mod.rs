@@ -235,6 +235,7 @@ impl Context {
                     0 => draft.max = value,
                     1 => draft.threshold = value,
                     2 => draft.retain = value,
+                    3 => draft.output = value,
                     _ => return,
                 }
                 let dirty = draft.dirty();

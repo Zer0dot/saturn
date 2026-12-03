@@ -285,6 +285,22 @@ pub async fn latest_history_entry(
     Ok(row)
 }
 
+/// Newest `limit` rows as `(message_json, from_label)`, newest first.
+pub async fn latest_history_entries(
+    pool: &SqlitePool,
+    agent_id: &str,
+    limit: i64,
+) -> Result<Vec<(String, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT message_json, from_label FROM agent_history
+         WHERE agent_id = ? ORDER BY rowid DESC LIMIT ?",
+    )
+    .bind(agent_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
 /// Snapshot rowid excluding the target's in-flight turn (avoids seeding a
 /// fork mid-turn); anchor = the row still `processed = 0`, returns `anchor - 1`,
 /// or latest rowid when idle. At most one anchor can exist: queued messages
@@ -342,18 +358,23 @@ pub async fn has_delivery_after_batch(
     Ok(count > 0)
 }
 
-/// Drop trailing inherited rows whose `from_label` isn't `self`/`system` —
-/// else a dangling parent prompt + the fork's question yield two consecutive
-/// user-role messages, confusing the LLM.
+/// Drop trailing inherited rows whose `from_label` isn't `self`/`system`, and
+/// a trailing truncation notice — else a dangling parent prompt + the fork's
+/// question yield two consecutive user-role messages, confusing the LLM.
 fn trim_trailing_non_self(rows: &mut Vec<(String, Option<String>)>) {
-    while let Some((_, label)) = rows.last() {
+    while let Some((json, label)) = rows.last() {
         match label.as_deref() {
-            Some("self") | Some("system") => break,
+            Some("self") | Some("system") if !is_notice_json(json) => break,
             _ => {
                 rows.pop();
             }
         }
     }
+}
+
+fn is_notice_json(json: &str) -> bool {
+    serde_json::from_str::<ChatMessage>(json)
+        .is_ok_and(|msg| crate::executor::is_truncation_notice(&msg))
 }
 
 pub(super) async fn load_history_snapshot_on(
@@ -444,7 +465,7 @@ pub(super) async fn load_history_snapshot_on(
     let mut visible_parent = parent_rows.clone();
     while let Some(row) = visible_parent.last() {
         match row.from_label.as_deref() {
-            Some("self") | Some("system") => break,
+            Some("self") | Some("system") if !is_notice_json(&row.message_json) => break,
             _ => {
                 visible_parent.pop();
             }
@@ -1113,4 +1134,24 @@ pub async fn get_own_history_rowids(
             .fetch_all(pool)
             .await?;
     Ok(rows.into_iter().map(|(r,)| r).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fork_seeding_drops_a_trailing_truncation_notice() {
+        let row = |msg: &ChatMessage, label: &str| {
+            (serde_json::to_string(msg).unwrap(), Some(label.to_string()))
+        };
+        let mut rows = vec![
+            row(&ChatMessage::user("ask"), "user:u1:t"),
+            row(&ChatMessage::assistant("half"), "self"),
+            row(&crate::executor::truncation_notice(), "system"),
+        ];
+        trim_trailing_non_self(&mut rows);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].1.as_deref(), Some("self"));
+    }
 }

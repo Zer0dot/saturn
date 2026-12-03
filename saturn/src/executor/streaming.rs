@@ -19,7 +19,8 @@ use super::message_builder::build_tool_results_message;
 use super::utilities::{
     args_fingerprint, cap_tool_response, check_failed_call_cap, check_send_message_dup_cap,
     interrupted_tool_result_payload, is_refusal_stop, is_truncated_stop, partial_turn_to_save,
-    prepare_request_messages, record_tool_outcome, redact_tool_args, TURN_MAX_OUTPUT_TOKENS,
+    prepare_request_messages, record_tool_outcome, redact_tool_args, stub_cut_off_tool_calls,
+    truncation_notice, CUT_OFF_TOOL_ERROR, TURN_MAX_OUTPUT_TOKENS,
 };
 use super::{ExecutorContext, ExecutorError};
 
@@ -539,6 +540,7 @@ impl ExecutorContext {
         // long tool loops legitimately compact more often within one turn.
         let mut mid_turn_compactions: u32 = 0;
         const MAX_MID_TURN_COMPACTIONS: u32 = 2;
+        let mut continued = false;
 
         loop {
             if tool_round >= max_tool_rounds {
@@ -772,14 +774,20 @@ impl ExecutorContext {
                 info!("[{}] {}", agent.title, final_text);
             }
 
-            let tool_calls = stream_end
+            let mut tool_calls = stream_end
                 .captured_tool_calls()
                 .unwrap_or_default()
                 .into_iter()
                 .cloned()
                 .collect::<Vec<_>>();
-            let assistant_msg =
+            let mut assistant_msg =
                 crate::reasoning::captured_message(stream_end, dispatch_provider, source_adapter);
+            let truncated = is_truncated_stop(stop_reason.as_ref());
+            let cut_off = if truncated {
+                stub_cut_off_tool_calls(&mut assistant_msg, &mut tool_calls)
+            } else {
+                Default::default()
+            };
 
             crate::ask_snapshot::tools(
                 &self.interrupt_map,
@@ -794,29 +802,45 @@ impl ExecutorContext {
             // No tool calls = LLM is done with this message
             if tool_calls.is_empty() {
                 let finalization_guard = outcome_guard;
-
-                if assistant_msg
-                    .content
-                    .parts()
+                let parts = assistant_msg.content.parts();
+                let has_text = parts
                     .iter()
-                    .any(|part| !matches!(part, ContentPart::Text(text) if text.is_empty()))
-                {
+                    .any(|part| matches!(part, ContentPart::Text(text) if !text.is_empty()));
+                let has_content = parts
+                    .iter()
+                    .any(|part| !matches!(part, ContentPart::Text(text) if text.is_empty()));
+                // A cut fragment without text (e.g. unsigned thinking) would
+                // replay as an empty assistant turn, which providers reject.
+                let keep = has_content && (has_text || !truncated);
+                if keep {
                     self.history_append_and_emit(&agent.id, &assistant_msg, None, "self")
                         .await?;
+                }
+                if truncated {
+                    warn!(
+                        agent_id = %agent.id,
+                        model = %self.model,
+                        continuing = !continued,
+                        "LLM output hit the token ceiling; turn was truncated"
+                    );
+                    self.append_truncation_notice(&agent.id).await?;
+                    if !continued && tool_round < max_tool_rounds {
+                        continued = true;
+                        drop(finalization_guard);
+                        if keep {
+                            messages.push(assistant_msg);
+                        }
+                        messages.push(truncation_notice());
+                        continue;
+                    }
+                }
+                if keep {
                     // The one exit that leaves the model's own words last.
                     end = TurnEnd::Answered(finalization_guard);
-                    if is_truncated_stop(stop_reason.as_ref()) {
-                        warn!(
-                            agent_id = %agent.id,
-                            model = %self.model,
-                            "LLM output hit the token ceiling; turn was truncated"
-                        );
-                        self.append_truncation_notice(&agent.id).await?;
-                    }
                 } else {
                     end = TurnEnd::Aborted(finalization_guard);
-                    // Fully-empty completion: nothing to persist, but the
-                    // message still gets consumed — leave a diagnosable trace.
+                    // Nothing usable to persist, but the message still gets
+                    // consumed — leave a diagnosable trace.
                     warn!(
                         agent_id = %agent.id,
                         stop_reason = ?stop_reason,
@@ -914,7 +938,9 @@ impl ExecutorContext {
                 );
 
                 let call_fp = args_fingerprint(&call.fn_name, &dispatch_args);
-                let result = if let Some(err) = check_send_message_dup_cap(
+                let result = if cut_off.contains(&call.call_id) {
+                    ToolResult::Error(CUT_OFF_TOOL_ERROR.to_string())
+                } else if let Some(err) = check_send_message_dup_cap(
                     &mut send_message_dup_counter,
                     &call.fn_name,
                     &dispatch_args,
@@ -1133,6 +1159,14 @@ impl ExecutorContext {
                     agent_id = %agent.id,
                     "tool catalog refreshed mid-turn (integration-mutating tool was called)"
                 );
+            }
+
+            if !cut_off.is_empty() {
+                if continued {
+                    self.append_truncation_notice(&agent.id).await?;
+                    break;
+                }
+                continued = true;
             }
         }
 

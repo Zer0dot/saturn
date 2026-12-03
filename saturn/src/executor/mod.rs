@@ -16,6 +16,9 @@ mod streaming;
 mod webp;
 use streaming::TurnEnd;
 mod utilities;
+pub(crate) use utilities::is_truncation_notice;
+#[cfg(test)]
+pub(crate) use utilities::truncation_notice;
 
 pub(crate) use github_auth::resolve_github_auth;
 pub use setup::check_provider_key_required;
@@ -23,8 +26,9 @@ pub use setup::check_provider_key_required;
 pub(crate) use setup::managed_probe;
 pub(crate) use utilities::is_refusal_stop;
 pub use utilities::{
-    output_budget, provider_chat_options, with_openrouter_reasoning_off,
-    COMPACTION_MAX_OUTPUT_TOKENS, TURN_MAX_OUTPUT_TOKENS,
+    output_budget, output_reservation, provider_chat_options, routes_to_codex,
+    with_openrouter_reasoning_off, OutputLimits, OutputPurpose, COMPACTION_MAX_OUTPUT_TOKENS,
+    MIN_OUTPUT_TOKENS, TURN_MAX_OUTPUT_TOKENS,
 };
 
 /// System prompt for a default agent; `workspace_mode` picks isolated vs legacy.
@@ -116,6 +120,8 @@ pub struct ExecutorContext {
     /// reservation, which window headroom alone would let exceed it. `None` =
     /// undiscovered, so genai's model-aware default is used instead.
     pub max_output_tokens: Option<u32>,
+    /// User's per-model output limit; wins over `max_output_tokens`.
+    pub max_output_override: Option<u32>,
     /// Directory path for uploaded files.
     pub uploads_dir: String,
     /// Broadcast channel for SSE events.

@@ -2,7 +2,7 @@ use super::state::*;
 use crate::helpers::provider_models::{
     key_only, label_for, prefill_tiers, supports_discovery, PROVIDERS,
 };
-use crate::models::{placeholder_defaults_for, ModelEntry, TierName};
+use crate::models::{placeholder_defaults_for, DiscoveredContextDefaults, ModelEntry, TierName};
 use saturn_app_client::surfaces::settings::providers::checklist::{
     project_checklist, ChecklistContext,
 };
@@ -268,9 +268,13 @@ pub fn project(state: &State) -> ModelsProvidersData {
                 max_tokens: draft.max,
                 compact_threshold: draft.threshold,
                 retain_percent: draft.retain,
+                max_output_tokens: draft.output,
                 defaults: format!(
-                    "Inherited window {}, compact {}, retained tail {} tokens",
-                    defaults.max_tokens, defaults.compact_threshold, defaults.compact_tail_tokens
+                    "Inherited window {}, compact {}, retained tail {} tokens, output {}",
+                    defaults.max_tokens,
+                    defaults.compact_threshold,
+                    defaults.compact_tail_tokens,
+                    output_limit_label(snapshot.context.discovered.get(key))
                 ),
                 has_override: snapshot.context.overrides.contains_key(key),
                 status: state.status(&format!("context:{key}")),
@@ -288,6 +292,13 @@ pub fn tier(value: &str) -> Option<TierName> {
     }
 }
 
+/// Blank output-limit default: the reported limit, else the provider's.
+fn output_limit_label(discovered: Option<&DiscoveredContextDefaults>) -> String {
+    match discovered.and_then(|d| d.max_output_tokens) {
+        Some(n) => format!("{n} tokens (reported)"),
+        None => "provider default".into(),
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

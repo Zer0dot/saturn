@@ -337,7 +337,10 @@ pub(crate) fn bound_messages(
     let receipt = archive_receipt(&source, archive, "Aggregate history archive")?;
     let latest = history
         .iter()
-        .rfind(|message| message.role == genai::chat::ChatRole::User)
+        .rfind(|message| {
+            message.role == genai::chat::ChatRole::User
+                && !crate::executor::is_truncation_notice(message)
+        })
         .map(|message| compaction_source(std::slice::from_ref(message)))
         .transpose()?
         .unwrap_or_default();
@@ -443,9 +446,10 @@ pub(crate) fn recover_request(
         .collect::<Vec<_>>();
     let source = compaction_source(&messages[1..])?;
     let receipt = archive_receipt(&source, archive, "Recovered history archive")?;
-    let latest = messages[1..]
-        .iter()
-        .rfind(|message| message.role == genai::chat::ChatRole::User);
+    let latest = messages[1..].iter().rfind(|message| {
+        message.role == genai::chat::ChatRole::User
+            && !crate::executor::is_truncation_notice(message)
+    });
     let recent = latest
         .map(|message| compaction_source(std::slice::from_ref(message)))
         .transpose()?
@@ -696,6 +700,52 @@ mod tests {
         assert_eq!(serde_json::to_value(&messages).unwrap(), original);
     }
 
+    #[test]
+    fn recovery_keeps_the_request_not_the_truncation_notice() {
+        let latest_context = |messages: &[ChatMessage]| {
+            let text = messages.last().unwrap().content.parts()[0]
+                .as_text()
+                .unwrap()
+                .to_string();
+            text.split("Latest user context:")
+                .nth(1)
+                .unwrap_or_else(|| panic!("{text}"))
+                .to_string()
+        };
+        let history = || {
+            let mut rows = vec![ChatMessage::system("policy")];
+            rows.extend(
+                (0..6_000).map(|i| ChatMessage::assistant(format!("step {i} {}", "x".repeat(200)))),
+            );
+            rows.extend([
+                ChatMessage::user("THE_REAL_REQUEST"),
+                ChatMessage::assistant("half an ans"),
+                crate::executor::truncation_notice(),
+            ]);
+            rows
+        };
+        let archive = tempfile::tempdir().unwrap();
+        let mut recovered = history();
+        recover_request(
+            &mut recovered,
+            &RequestTools::NONE,
+            5_000,
+            Archive::Workspace(archive.path()),
+        )
+        .unwrap();
+        let mut aggregated = history();
+        assert!(bound_messages(
+            &mut aggregated,
+            5_000,
+            Some(Archive::Workspace(archive.path())),
+        )
+        .unwrap());
+        for messages in [recovered, aggregated] {
+            let latest = latest_context(&messages);
+            assert!(latest.contains("THE_REAL_REQUEST"), "{latest}");
+            assert!(!latest.contains("cut off"), "{latest}");
+        }
+    }
     #[test]
     fn last_resort_history_projection_preserves_policy_media_and_exact_source() {
         let archive = tempfile::tempdir().unwrap();

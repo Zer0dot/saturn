@@ -588,3 +588,94 @@ async fn corrupt_stored_blob_degrades_to_no_overrides() {
         "corrupt blob must degrade to empty, not error"
     );
 }
+
+#[tokio::test]
+async fn max_output_tokens_round_trips_and_is_validated() {
+    let (app, _pool, cookie) = crate::common::test_app_authed().await;
+    let resp = post_json(
+        app.clone(),
+        MODEL_CONTEXT,
+        &cookie,
+        serde_json::json!({"model": "claude-opus-4-8", "max_output_tokens": 32000}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let body = crate::common::body_json(get_uri(app.clone(), MODEL_CONTEXT, &cookie).await).await;
+    assert_eq!(
+        body["overrides"]["claude-opus-4-8"],
+        serde_json::json!({"max_output_tokens": 32000})
+    );
+    assert_eq!(
+        body["discovered"]["claude-opus-4-8"]["max_output_tokens"], 64_000,
+        "the blank default is what a turn sends, not the raw 128K cap"
+    );
+
+    for (model, value, code) in [
+        (
+            "claude-opus-4-8",
+            serde_json::json!(0),
+            "invalid_max_output_tokens",
+        ),
+        (
+            "claude-haiku-4-5",
+            serde_json::json!(100_000),
+            "invalid_max_output_tokens",
+        ),
+        (
+            "claude-opus-4-8",
+            serde_json::json!(5_000_000_000u64),
+            "invalid_max_output_tokens",
+        ),
+        (
+            "claude-opus-4-8",
+            serde_json::json!(600_000),
+            "invalid_max_output_tokens",
+        ),
+    ] {
+        let resp = post_json(
+            app.clone(),
+            MODEL_CONTEXT,
+            &cookie,
+            serde_json::json!({"model": model, "max_output_tokens": value}),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{value}");
+        assert_eq!(
+            crate::common::body_json(resp).await["code"],
+            code,
+            "{value}"
+        );
+    }
+    let resp = post_json(
+        app.clone(),
+        MODEL_CONTEXT,
+        &cookie,
+        serde_json::json!({"model": "claude-opus-4-8", "max_tokens": 200_000,
+            "compact_threshold": 136_000, "max_output_tokens": 64_001}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        crate::common::body_json(resp).await["code"],
+        "contradictory_override",
+        "output must fit the window above the threshold"
+    );
+    for (out, status) in [
+        (1_024, StatusCode::NO_CONTENT),
+        (1_025, StatusCode::BAD_REQUEST),
+    ] {
+        let resp = post_json(
+            app.clone(),
+            MODEL_CONTEXT,
+            &cookie,
+            serde_json::json!({"model": "claude-opus-4-8", "max_tokens": 10_000,
+                "compact_threshold": 9_500, "max_output_tokens": out}),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            status,
+            "thin headroom still admits the floor: {out}"
+        );
+    }
+}

@@ -18,6 +18,7 @@ mod llm_reconnect;
 mod mcp_supervisor;
 mod model_context_settings;
 mod model_discovery;
+mod output_limit;
 mod per_agent_model;
 mod reasoning_continuity;
 mod redispatch_skip;

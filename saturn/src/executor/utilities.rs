@@ -36,14 +36,46 @@ pub(super) const TRUNCATED_TURN_NOTICE: &str =
     "[Your previous reply hit the model's output-token limit and was cut off \
      mid-answer. Continue from where it stopped; keep replies shorter.]";
 
-/// The notice as a history row. `System` role keeps it out of the model's own
-/// voice, so it can never be harvested as a fork's answer.
-pub(super) fn truncation_notice() -> ChatMessage {
+/// The notice as a history row. User role keeps it out of the model's voice
+/// and out of Anthropic's cached top-level system prompt.
+pub(crate) fn truncation_notice() -> ChatMessage {
     ChatMessage {
-        role: genai::chat::ChatRole::System,
+        role: genai::chat::ChatRole::User,
         content: MessageContent::from_text(TRUNCATED_TURN_NOTICE),
         options: None,
     }
+}
+
+/// Whether `msg` is the truncation notice, which must never stand in for the
+/// user's latest request.
+pub(crate) fn is_truncation_notice(msg: &ChatMessage) -> bool {
+    msg.role == genai::chat::ChatRole::User
+        && matches!(msg.content.parts().as_slice(), [ContentPart::Text(text)] if text == TRUNCATED_TURN_NOTICE)
+}
+
+/// Tool result for a call whose arguments the output limit cut off.
+pub(super) const CUT_OFF_TOOL_ERROR: &str =
+    "arguments were cut off by the output limit; resend the call with smaller arguments";
+
+/// On a length stop, replaces every tool call whose arguments are not a parsed
+/// object with `{}` (in both the message and `calls`); returns their call ids.
+/// Raw-string arguments replay as a string `input`, which providers reject.
+pub(super) fn stub_cut_off_tool_calls(
+    msg: &mut ChatMessage,
+    calls: &mut [ToolCall],
+) -> std::collections::HashSet<String> {
+    let in_message = msg.content.iter_mut().filter_map(|part| match part {
+        ContentPart::ToolCall(call) => Some(call),
+        _ => None,
+    });
+    let mut cut_off = std::collections::HashSet::new();
+    for call in in_message.chain(calls.iter_mut()) {
+        if !call.fn_arguments.is_object() {
+            call.fn_arguments = serde_json::json!({});
+            cut_off.insert(call.call_id.clone());
+        }
+    }
+    cut_off
 }
 
 /// Provider-shaped ChatOptions: adaptive-thinking shim, refusal fallback,
@@ -168,9 +200,10 @@ pub(super) fn prepare_request_messages(
     provider: Option<crate::provider_keys::ProviderName>,
     model: &str,
 ) -> Vec<ChatMessage> {
-    super::prompt_cache::with_cache_breakpoints(ensure_trailing_user(normalize_replayed_reasoning(
-        messages, provider, model,
-    )))
+    let mut messages =
+        ensure_trailing_user(normalize_replayed_reasoning(messages, provider, model));
+    coalesce_consecutive_user_messages(&mut messages);
+    super::prompt_cache::with_cache_breakpoints(messages)
 }
 
 /// Per-tool-response char cap so one chatty response can't blow the round's
@@ -322,12 +355,12 @@ pub const TURN_MAX_OUTPUT_TOKENS: u32 = 64_000;
 pub const COMPACTION_MAX_OUTPUT_TOKENS: u32 = 32_000;
 
 /// Floor for any reservation — below this even a refusal notice won't fit.
-const MIN_OUTPUT_TOKENS: u32 = 1_024;
+pub const MIN_OUTPUT_TOKENS: u32 = 1_024;
 
-/// True when we hand this model an explicit output reservation. Only
-/// Anthropic needs one (`input + max_tokens` must fit the window); the
-/// OpenAI-family adapters omit the field unless set, and some (DeepSeek)
-/// reject any value above their own output cap.
+/// True when this model always gets an explicit output reservation. Only
+/// Anthropic needs one (`input + max_tokens` must fit the window); other
+/// adapters get one only from a known cap, since some (DeepSeek) reject any
+/// value above their own output cap.
 fn reserves_output(model: &str) -> bool {
     use genai::adapter::AdapterKind;
     matches!(AdapterKind::from_model(model), Ok(AdapterKind::Anthropic))
@@ -341,7 +374,7 @@ fn reserves_output(model: &str) -> bool {
 /// Window headroom says nothing about how much the model will emit: an older
 /// model caps output far below it (8K on claude-3-5), and a reservation over
 /// that cap is its own 400. Callers must clamp with the model's own limit —
-/// see [`ExecutorContext::with_reservation`].
+/// see [`output_reservation`].
 pub fn output_budget(context_config: &ContextConfig, ceiling: u32) -> u32 {
     let headroom = context_config
         .max_tokens
@@ -350,6 +383,77 @@ pub fn output_budget(context_config: &ContextConfig, ceiling: u32) -> u32 {
         .unwrap_or(u32::MAX)
         .min(ceiling)
         .max(MIN_OUTPUT_TOKENS)
+}
+
+/// Whether `model` dispatches to the Codex backend.
+pub fn routes_to_codex(overrides: &crate::config::ModelOverridesMap, model: &str) -> bool {
+    overrides
+        .get(model)
+        .and_then(|entry| entry.endpoint.as_deref())
+        .is_some_and(crate::codex_oauth::is_endpoint)
+}
+
+/// Which request an output reservation is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputPurpose {
+    Turn,
+    Compaction,
+}
+
+/// What decides a request's output limit.
+pub struct OutputLimits<'a> {
+    pub model: &'a str,
+    pub context: &'a ContextConfig,
+    /// The model's reported output cap.
+    pub reported: Option<u32>,
+    /// The user's per-model limit; turns only.
+    pub user: Option<u32>,
+    pub effort: &'a str,
+    /// The Codex backend rejects any output limit in the request body.
+    pub codex: bool,
+}
+
+/// Output limit to send, `None` for the provider default. Precedence for a
+/// turn: user limit (never above the reported cap or threshold headroom) >
+/// reported cap > default. Anthropic always gets one (see [`reserves_output`]).
+pub fn output_reservation(
+    limits: &OutputLimits,
+    purpose: OutputPurpose,
+    ceiling: u32,
+) -> Option<u32> {
+    if limits.codex {
+        return None;
+    }
+    let anthropic = reserves_output(limits.model);
+    let reported = limits.reported;
+    // Anthropic rejects a `max_tokens` at or under the legacy
+    // `thinking.budget_tokens` genai derives for pre-effort models.
+    let floor = if anthropic {
+        crate::config::anthropic_legacy_thinking_budget(limits.model, limits.effort)
+            .saturating_add(1)
+    } else {
+        0
+    };
+    match (purpose, limits.user) {
+        (OutputPurpose::Turn, Some(user)) => {
+            Some(output_budget(limits.context, user.min(reported.unwrap_or(u32::MAX))).max(floor))
+        }
+        _ if anthropic => Some(
+            output_budget(limits.context, ceiling)
+                .max(floor)
+                .min(reported.unwrap_or(u32::MAX)),
+        ),
+        _ => {
+            let reported = reported?;
+            let target = match purpose {
+                OutputPurpose::Turn => reported,
+                OutputPurpose::Compaction => ceiling.min(reported),
+            };
+            let budget = output_budget(limits.context, target).min(target);
+            // Thin headroom would starve every reply; the default is better.
+            (budget >= target / 4).then_some(budget)
+        }
+    }
 }
 
 impl ExecutorContext {
@@ -504,23 +608,33 @@ impl ExecutorContext {
         )
     }
 
-    /// Attach the output reservation — Anthropic only, see [`reserves_output`].
-    /// Raised to clear the legacy thinking budget, then clamped by the model's
-    /// own output cap, which has the last word.
-    fn with_reservation(&self, opts: ChatOptions, ceiling: u32, effort: &str) -> ChatOptions {
-        if !reserves_output(self.model.as_str()) {
-            return opts;
+    fn on_codex_endpoint(&self) -> bool {
+        let overrides = self
+            .models_overrides
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        routes_to_codex(&overrides, self.model.as_str())
+    }
+
+    fn with_reservation(
+        &self,
+        opts: ChatOptions,
+        ceiling: u32,
+        effort: &str,
+        purpose: OutputPurpose,
+    ) -> ChatOptions {
+        let limits = OutputLimits {
+            model: self.model.as_str(),
+            context: &self.context_config,
+            reported: self.max_output_tokens,
+            user: self.max_output_override,
+            effort,
+            codex: self.on_codex_endpoint(),
+        };
+        match output_reservation(&limits, purpose, ceiling) {
+            Some(reservation) => opts.with_max_tokens(reservation),
+            None => opts,
         }
-        // Anthropic rejects a `max_tokens` at or under the legacy
-        // `thinking.budget_tokens` genai derives for pre-effort models, so
-        // raise to clear it — then the provider's own cap has the last word.
-        // Never skip: an absent reservation hands the window back to the
-        // adapter's 64K/128K default, the overflow this exists to prevent.
-        let budget = crate::config::anthropic_legacy_thinking_budget(self.model.as_str(), effort);
-        let reservation = output_budget(&self.context_config, ceiling)
-            .max(budget.saturating_add(1))
-            .min(self.max_output_tokens.unwrap_or(u32::MAX));
-        opts.with_max_tokens(reservation)
     }
 
     /// Options for the streamed turn.
@@ -529,6 +643,7 @@ impl ExecutorContext {
             self.provider_options(&self.reasoning_effort),
             ceiling,
             &self.reasoning_effort,
+            OutputPurpose::Turn,
         )
     }
 
@@ -657,6 +772,7 @@ impl ExecutorContext {
             self.provider_options("off"),
             COMPACTION_MAX_OUTPUT_TOKENS,
             "off",
+            OutputPurpose::Compaction,
         )
     }
 
@@ -1715,30 +1831,37 @@ mod tests {
         assert!(!is_refusal_stop(None));
     }
 
-    /// The classifier is inert unless the answer path acts on it, and the
-    /// notice must land after the reply so the fragment stays in history.
     #[test]
-    fn the_answer_path_appends_the_notice_on_a_truncated_stop() {
-        let src = include_str!("streaming.rs");
-        let persist = src
-            .find("end = TurnEnd::Answered(")
-            .expect("answer path must persist the reply");
-        let guard = src[persist..]
-            .find("is_truncated_stop(stop_reason.as_ref())")
-            .expect("answer path must check for a truncated stop");
-        let notice = src[persist..]
-            .find("append_truncation_notice")
-            .expect("a truncated answer must append the notice");
-        assert!(
-            guard < notice,
-            "the notice must be gated on the truncated-stop check"
-        );
+    fn cut_off_tool_arguments_become_an_empty_object() {
+        let whole = ToolCall {
+            call_id: "whole".into(),
+            fn_name: "bash".into(),
+            fn_arguments: serde_json::json!({"command": "ls"}),
+            thought_signatures: None,
+        };
+        let cut = ToolCall {
+            call_id: "cut".into(),
+            fn_name: "write_file".into(),
+            fn_arguments: serde_json::json!("{\"path\":\"a\",\"content\":\"hal"),
+            thought_signatures: None,
+        };
+        let mut calls = vec![whole.clone(), cut.clone()];
+        let mut msg = ChatMessage::assistant(MessageContent::from_parts(vec![
+            ContentPart::ToolCall(whole),
+            ContentPart::ToolCall(cut),
+        ]));
+        let ids = stub_cut_off_tool_calls(&mut msg, &mut calls);
+        assert_eq!(ids.into_iter().collect::<Vec<_>>(), vec!["cut".to_string()]);
+        assert_eq!(calls[1].fn_arguments, serde_json::json!({}));
+        assert_eq!(calls[0].fn_arguments, serde_json::json!({"command": "ls"}));
+        let stored: Vec<_> = msg.content.tool_calls().into_iter().cloned().collect();
+        assert_eq!(stored[1].fn_arguments, serde_json::json!({}));
     }
 
     #[test]
-    fn truncation_notice_is_a_system_row_not_the_models_voice() {
+    fn truncation_notice_is_a_user_row_not_the_models_voice() {
         let notice = truncation_notice();
-        assert_eq!(notice.role, genai::chat::ChatRole::System);
+        assert_eq!(notice.role, genai::chat::ChatRole::User);
         let text: String = notice
             .content
             .parts()

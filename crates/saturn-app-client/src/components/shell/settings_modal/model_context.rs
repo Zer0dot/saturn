@@ -7,7 +7,7 @@ use crate::models::{
 use crate::net::api;
 
 /// One model's context overrides, rendered under a provider group. A chevron
-/// header reveals the three labeled inputs; blank fields fall back to globals.
+/// header reveals the four labeled inputs; blank fields fall back to globals.
 #[component]
 pub fn ModelRowEditor(
     model_key: String,
@@ -25,6 +25,7 @@ pub fn ModelRowEditor(
     let mut max_input = use_signal(String::new);
     let mut threshold_input = use_signal(String::new);
     let mut retain_input = use_signal(String::new);
+    let mut output_input = use_signal(String::new);
     // Dioxus reuses component instances on prop change — resync inputs when the
     // row identity moves or the saved override changes with no pending edits.
     let mut synced: Signal<Option<(String, Option<ModelContextOverride>)>> = use_signal(|| None);
@@ -32,13 +33,17 @@ pub fn ModelRowEditor(
     let max_now = max_input.read().clone();
     let threshold_now = threshold_input.read().clone();
     let retain_now = retain_input.read().clone();
+    let output_now = output_input.read().clone();
     let prev = synced.read().clone();
     if should_resync(
         prev.as_ref(),
         &model_key,
         &current,
-        (&max_now, &threshold_now, &retain_now),
+        (&max_now, &threshold_now, &retain_now, &output_now),
     ) {
+        output_input.set(opt_to_string(
+            current.as_ref().and_then(|o| o.max_output_tokens),
+        ));
         max_input.set(opt_to_string(current.as_ref().and_then(|o| o.max_tokens)));
         threshold_input.set(opt_to_string(
             current.as_ref().and_then(|o| o.compact_threshold),
@@ -57,6 +62,7 @@ pub fn ModelRowEditor(
     let max_val = max_input.read().clone();
     let threshold_val = threshold_input.read().clone();
     let retain_val = retain_input.read().clone();
+    let output_val = output_input.read().clone();
 
     let save_key = model_key.clone();
     let on_save = move |_| {
@@ -77,6 +83,7 @@ pub fn ModelRowEditor(
                 max_input,
                 threshold_input,
                 retain_input,
+                output_input,
                 model_context,
                 toasts,
                 saving,
@@ -116,6 +123,13 @@ pub fn ModelRowEditor(
     );
     let max_placeholder = fmt_thousands(global.max_tokens);
     let threshold_placeholder = fmt_thousands(global.compact_threshold);
+    let output_placeholder = model_context
+        .read()
+        .discovered
+        .get(&model_key)
+        .and_then(|d| d.max_output_tokens)
+        .map(fmt_thousands)
+        .unwrap_or_else(|| "Provider default".into());
 
     rsx! {
         div {
@@ -196,10 +210,24 @@ pub fn ModelRowEditor(
                                 placeholder: "1–90",
                                 value: "{retain_val}",
                                 oninput: move |evt| retain_input.set(evt.value()),
-                                onchange: on_save,
+                                onchange: on_save.clone(),
                             }
                         }
                         p { class: "text-[10px] text-gray-500 text-right", "{caption}" }
+                    }
+                    div {
+                        class: "flex items-center justify-between gap-3",
+                        label { class: "text-[11px] text-gray-400 flex-shrink-0", "Max output (tokens)" }
+                        input {
+                            class: "w-28 flex-shrink-0 bg-gray-800 border border-gray-700 text-cream text-xs rounded px-2 py-1 focus:outline-none focus:border-gold disabled:opacity-50",
+                            r#type: "number",
+                            min: "1",
+                            title: "Longest reply per request; at most half the context limit",
+                            placeholder: "{output_placeholder}",
+                            value: "{output_val}",
+                            oninput: move |evt| output_input.set(evt.value()),
+                            onchange: on_save,
+                        }
                     }
                     if let Some(ref err) = *error_msg.read() {
                         p { class: "text-xs text-red-400", "{err}" }
@@ -218,7 +246,7 @@ fn should_resync(
     prev: Option<&(String, Option<ModelContextOverride>)>,
     model_key: &str,
     current: &Option<ModelContextOverride>,
-    inputs: (&str, &str, &str),
+    inputs: (&str, &str, &str, &str),
 ) -> bool {
     let Some((prev_key, prev_current)) = prev else {
         return true;
@@ -229,7 +257,7 @@ fn should_resync(
     if prev_current == current {
         return false;
     }
-    let (max, threshold, retain) = inputs;
+    let (max, threshold, retain, output) = inputs;
     max == opt_to_string(prev_current.as_ref().and_then(|o| o.max_tokens))
         && threshold == opt_to_string(prev_current.as_ref().and_then(|o| o.compact_threshold))
         && retain
@@ -238,6 +266,7 @@ fn should_resync(
                     .as_ref()
                     .and_then(|o| o.retain_percent.map(u64::from)),
             )
+        && output == opt_to_string(prev_current.as_ref().and_then(|o| o.max_output_tokens))
 }
 
 /// Grouped signals threaded into `save_loop` (keeps the arg list sane).
@@ -245,6 +274,7 @@ struct SaveSignals {
     max_input: Signal<String>,
     threshold_input: Signal<String>,
     retain_input: Signal<String>,
+    output_input: Signal<String>,
     model_context: Signal<ModelContextState>,
     toasts: Signal<ToastState>,
     saving: Signal<bool>,
@@ -262,6 +292,7 @@ async fn save_loop(model: String, has_override: bool, sig: SaveSignals) {
         max_input,
         threshold_input,
         retain_input,
+        output_input,
         mut model_context,
         mut toasts,
         mut saving,
@@ -283,19 +314,22 @@ async fn save_loop(model: String, has_override: bool, sig: SaveSignals) {
         let max_s = max_input.read().clone();
         let threshold_s = threshold_input.read().clone();
         let retain_s = retain_input.read().clone();
-        // Blank-max fallback mirrors dispatch: discovered window, else global.
-        let fallback_max = {
+        let output_s = output_input.read().clone();
+        let parsed = {
             let st = model_context.read();
-            st.discovered
-                .get(&model)
-                .map(|d| d.max_tokens)
-                .unwrap_or(st.global.max_tokens)
+            parse_override_inputs(
+                &model,
+                &max_s,
+                &threshold_s,
+                &retain_s,
+                &output_s,
+                &st.global,
+                st.discovered.get(&model),
+            )
         };
-        match parse_override_inputs(&max_s, &threshold_s, &retain_s, fallback_max) {
+        match parsed {
             Ok(ovr) => {
-                let all_unset = ovr.max_tokens.is_none()
-                    && ovr.compact_threshold.is_none()
-                    && ovr.retain_percent.is_none();
+                let all_unset = ovr.is_unset();
                 if all_unset && !has_override {
                     decrement_pending(&mut model_context);
                     committed = Some(None);
@@ -308,6 +342,7 @@ async fn save_loop(model: String, has_override: bool, sig: SaveSignals) {
                             ovr.max_tokens,
                             ovr.compact_threshold,
                             ovr.retain_percent,
+                            ovr.max_output_tokens,
                         )
                         .await
                     };
@@ -402,6 +437,7 @@ mod tests {
             max_tokens: max,
             compact_threshold: threshold,
             retain_percent: retain,
+            max_output_tokens: None,
         }
     }
 
@@ -416,16 +452,16 @@ mod tests {
 
     #[test]
     fn should_resync_on_first_mount_and_identity_change() {
-        assert!(should_resync(None, "k", &None, ("", "", "")));
+        assert!(should_resync(None, "k", &None, ("", "", "", "")));
         let prev = ("old".to_string(), None);
-        assert!(should_resync(Some(&prev), "new", &None, ("", "", "")));
+        assert!(should_resync(Some(&prev), "new", &None, ("", "", "", "")));
     }
 
     #[test]
     fn should_resync_skips_when_override_unchanged() {
         let cur = Some(ovr(Some(1000), None, None));
         let prev = ("k".to_string(), cur.clone());
-        assert!(!should_resync(Some(&prev), "k", &cur, ("1000", "", "")));
+        assert!(!should_resync(Some(&prev), "k", &cur, ("1000", "", "", "")));
     }
 
     #[test]
@@ -433,7 +469,7 @@ mod tests {
         // Inputs still equal the last-synced override → safe to adopt the new one.
         let prev = ("k".to_string(), None);
         let next = Some(ovr(Some(2000), None, None));
-        assert!(should_resync(Some(&prev), "k", &next, ("", "", "")));
+        assert!(should_resync(Some(&prev), "k", &next, ("", "", "", "")));
     }
 
     #[test]
@@ -441,7 +477,12 @@ mod tests {
         // Add persisted an override (synced advanced to Some); Clear deletes it,
         // so current→None while inputs still hold the saved value — resync clears.
         let prev = ("k".to_string(), Some(ovr(Some(50000), None, None)));
-        assert!(should_resync(Some(&prev), "k", &None, ("50000", "", "")));
+        assert!(should_resync(
+            Some(&prev),
+            "k",
+            &None,
+            ("50000", "", "", "")
+        ));
     }
 
     #[test]
@@ -454,7 +495,19 @@ mod tests {
             Some(&prev),
             "k",
             &next,
-            ("2000", "1500", "20")
+            ("2000", "1500", "20", "")
+        ));
+    }
+
+    #[test]
+    fn should_resync_keeps_an_uncommitted_output_limit() {
+        let prev = ("k".to_string(), None);
+        let next = Some(ovr(Some(2000), None, None));
+        assert!(!should_resync(
+            Some(&prev),
+            "k",
+            &next,
+            ("2000", "", "", "8000")
         ));
     }
 }

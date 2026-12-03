@@ -363,6 +363,7 @@ pub(crate) async fn compact_history_with_reconciliation(
     let mut history_text = String::new();
     for (msg, content) in pretail.iter().zip(pretail_texts.iter()) {
         let role = match msg.role {
+            _ if crate::executor::is_truncation_notice(msg) => "System",
             ChatRole::System => "System",
             ChatRole::User => "User",
             ChatRole::Assistant => "Assistant",

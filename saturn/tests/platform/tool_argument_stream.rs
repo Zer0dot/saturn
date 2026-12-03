@@ -183,6 +183,7 @@ pub(super) fn executor(
         api_config: state.config.api.clone(),
         context_config: state.config.context.clone(),
         max_output_tokens: None,
+        max_output_override: None,
         uploads_dir: state.config.uploads.dir.clone(),
         events: state.events.clone(),
         sandbox,

@@ -686,6 +686,7 @@ mod tests {
                 max_tokens: Some(131_072),
                 compact_threshold: None,
                 retain_percent: Some(20),
+                max_output_tokens: None,
             }),
             set_by_user_id: "user-xyz".to_string(),
         };

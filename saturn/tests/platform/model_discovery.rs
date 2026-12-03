@@ -591,8 +591,10 @@ async fn get_model_context_exposes_discovered_defaults() {
     let seeded = &body["discovered"]["claude-nova-1"];
     assert_eq!(seeded["max_tokens"], 500_000);
     assert_eq!(seeded["compact_threshold"], 400_000);
-    // No window → no seeded defaults (global placeholders apply).
-    assert!(body["discovered"].get("claude-mystery").is_none());
+    // No window: global window defaults, but the reported output limit shows.
+    let mystery = &body["discovered"]["claude-mystery"];
+    assert_eq!(mystery["max_tokens"], body["global"]["max_tokens"]);
+    assert!(mystery["max_output_tokens"].is_u64(), "{mystery}");
 }
 
 #[tokio::test]

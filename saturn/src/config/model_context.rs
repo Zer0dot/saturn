@@ -13,6 +13,9 @@ pub const RETAIN_PERCENT_RANGE: std::ops::RangeInclusive<u8> = 1..=90;
 /// into a per-turn no-op loop.
 pub const MIN_CONTEXT_TOKENS: usize = 1000;
 
+/// Ceiling for a user-set `max_output_tokens`.
+pub const MAX_OUTPUT_TOKENS_OVERRIDE: u32 = 1_000_000;
+
 /// Sparse per-model override; unset fields fall back to the global config.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ModelContextOverride {
@@ -24,6 +27,9 @@ pub struct ModelContextOverride {
     /// replaces the absolute global `compact_tail_tokens` when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retain_percent: Option<u8>,
+    /// Output-token limit sent with each turn; wins over the reported cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
 }
 
 impl ModelContextOverride {
@@ -31,6 +37,7 @@ impl ModelContextOverride {
         self.max_tokens.is_none()
             && self.compact_threshold.is_none()
             && self.retain_percent.is_none()
+            && self.max_output_tokens.is_none()
     }
 
     /// Per field: this override's value, else `fallback`'s.
@@ -39,6 +46,7 @@ impl ModelContextOverride {
             max_tokens: self.max_tokens.or(fallback.max_tokens),
             compact_threshold: self.compact_threshold.or(fallback.compact_threshold),
             retain_percent: self.retain_percent.or(fallback.retain_percent),
+            max_output_tokens: self.max_output_tokens.or(fallback.max_output_tokens),
         }
     }
 }
@@ -392,6 +400,7 @@ mod tests {
             max_tokens: Some(usize::MAX),
             compact_threshold: Some(usize::MAX - 1),
             retain_percent: Some(90),
+            max_output_tokens: None,
         };
         let eff = effective_context_config("gpt-test", &global(), Some(&ovr), None);
         assert_eq!(
@@ -407,6 +416,7 @@ mod tests {
             max_tokens: Some(1_000_000),
             compact_threshold: Some(800_000),
             retain_percent: Some(25),
+            max_output_tokens: None,
         };
         let eff = effective_context_config("gpt-test", &global(), Some(&ovr), None);
         assert_eq!(eff.max_tokens, 1_000_000);

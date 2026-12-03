@@ -412,7 +412,7 @@ fn build_turn_context(
             &discovered,
         )
     };
-    let (agent_context_config, agent_max_output_tokens) = {
+    let (agent_context_config, agent_max_output_tokens, agent_output_override) = {
         let overrides = turn
             .model_context
             .read()
@@ -438,6 +438,8 @@ fn build_turn_context(
                 &turn.config.context,
             ),
             cap,
+            crate::config::context_override_for(&overrides, &agent_model)
+                .and_then(|o| o.max_output_tokens),
         )
     };
     let token_ratio = crate::context::calibration::TokenRatio::for_agent(
@@ -456,6 +458,7 @@ fn build_turn_context(
         api_config: turn.config.api.clone(),
         context_config: agent_context_config,
         max_output_tokens: agent_max_output_tokens,
+        max_output_override: agent_output_override,
         uploads_dir: canonicalize_uploads_dir(&turn.config.uploads.dir),
         events: turn.events.clone(),
         sandbox: agent_sandbox,
@@ -1319,6 +1322,7 @@ mod tests {
         let ctx = build_turn_context(&deps, &agent, tiers.clone(), sandbox.clone(), None, None);
         assert_eq!(*ctx.model, "openai::kimi-k2.6");
         assert_eq!(ctx.context_config, config.context);
+        assert_eq!(ctx.max_output_override, None);
 
         // Settings-API-style write via a clone of the same Arc (AppState's view).
         model_context.write().unwrap().insert(
@@ -1327,11 +1331,13 @@ mod tests {
                 max_tokens: Some(131_072),
                 compact_threshold: Some(100_000),
                 retain_percent: Some(20),
+                max_output_tokens: Some(16_000),
             },
         );
 
         let ctx = build_turn_context(&deps, &agent, tiers, sandbox, None, None);
         assert_eq!(ctx.context_config.max_tokens, 131_072);
+        assert_eq!(ctx.max_output_override, Some(16_000));
         assert_eq!(ctx.context_config.compact_threshold, 100_000);
         assert_eq!(ctx.context_config.compact_tail_tokens, 20_000);
     }
@@ -1436,6 +1442,7 @@ mod tests {
                 max_tokens: Some(131_072),
                 compact_threshold: Some(100_000),
                 retain_percent: Some(20),
+                max_output_tokens: None,
             },
         );
 

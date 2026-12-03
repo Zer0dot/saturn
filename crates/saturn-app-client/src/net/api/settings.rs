@@ -236,8 +236,13 @@ pub async fn set_model_context(
     max_tokens: Option<u64>,
     compact_threshold: Option<u64>,
     retain_percent: Option<u8>,
+    max_output_tokens: Option<u64>,
 ) -> Result<(), String> {
-    if max_tokens.is_none() && compact_threshold.is_none() && retain_percent.is_none() {
+    if max_tokens.is_none()
+        && compact_threshold.is_none()
+        && retain_percent.is_none()
+        && max_output_tokens.is_none()
+    {
         return Err("set_model_context called with no fields".into());
     }
     let mut body = serde_json::json!({ "model": model });
@@ -249,6 +254,9 @@ pub async fn set_model_context(
     }
     if let Some(v) = retain_percent {
         body["retain_percent"] = serde_json::json!(v);
+    }
+    if let Some(v) = max_output_tokens {
+        body["max_output_tokens"] = serde_json::json!(v);
     }
     api_call_unit(
         post(&format!("{BASE_URL}/settings/model-context")),

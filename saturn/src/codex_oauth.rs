@@ -40,6 +40,12 @@ const SCOPE: &str = "openid profile email offline_access";
 /// genai `openai_resp` endpoint for the subscription backend. Trailing slash
 /// is required: genai joins `responses` relative to it.
 pub const BASE_URL: &str = "https://chatgpt.com/backend-api/codex/";
+
+/// Whether `endpoint` is the Codex backend.
+pub fn is_endpoint(endpoint: &str) -> bool {
+    endpoint.trim_end_matches('/') == BASE_URL.trim_end_matches('/')
+}
+
 /// The model catalog is gated on this required query param; the value picks
 /// which generation of slugs the backend will admit.
 const MODELS_CLIENT_VERSION: &str = "1.0.0";

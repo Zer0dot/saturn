@@ -435,6 +435,7 @@ fn executor_for(
         api_config: config.api.clone(),
         context_config: cfg,
         max_output_tokens: Some(64_000),
+        max_output_override: None,
         uploads_dir: config.uploads.dir.clone(),
         events: broadcast::channel(8).0,
         sandbox: sandbox.clone(),
@@ -660,12 +661,36 @@ async fn turn_and_compaction_reservations_use_their_own_budgets() {
 }
 
 #[tokio::test]
-async fn non_anthropic_models_get_no_reservation() {
-    // Only Anthropic counts `input + max_tokens` against the window; sending
-    // one to DeepSeek exceeds its own output cap and 400s.
+async fn non_anthropic_models_get_a_reservation_only_from_a_known_cap() {
+    // A guessed value can exceed a provider's own output cap (DeepSeek 400s).
     let pool = test_pool().await;
-    let ctx = executor_for(pool, "openai::kimi-k2.6", context_config());
+    let mut ctx = executor_for(pool, "openai::kimi-k2.6", context_config());
+    ctx.max_output_tokens = None;
     assert_eq!(ctx.compaction_chat_options().max_tokens, None);
+    assert_eq!(
+        ctx.chat_options(saturn::executor::TURN_MAX_OUTPUT_TOKENS)
+            .max_tokens,
+        None
+    );
+    ctx.max_output_tokens = Some(16_000);
+    assert_eq!(ctx.compaction_chat_options().max_tokens, Some(16_000));
+}
+
+#[tokio::test]
+async fn the_codex_backend_never_gets_an_output_limit() {
+    let pool = test_pool().await;
+    let model = "openai_resp::gpt-5.6";
+    let mut ctx = executor_for(pool, model, context_config());
+    ctx.max_output_override = Some(16_000);
+    ctx.models_overrides.write().unwrap().insert(
+        model.into(),
+        saturn::config::ModelOverride {
+            endpoint: Some(saturn::codex_oauth::BASE_URL.into()),
+            ..Default::default()
+        },
+    );
+    let turn = ctx.chat_options(saturn::executor::TURN_MAX_OUTPUT_TOKENS);
+    assert_eq!(turn.max_tokens, None);
 }
 
 #[tokio::test]
@@ -2849,4 +2874,61 @@ async fn summary_and_turn_errors_cannot_multiply_the_retry_budget() {
     assert_eq!(requests[0].body, requests[1].body);
     assert_eq!(requests[1].body, requests[2].body);
     assert_eq!(requests[3].body, requests[4].body);
+}
+
+#[tokio::test]
+async fn compaction_keeps_its_own_budget_under_a_small_user_limit() {
+    let pool = test_pool().await;
+    let mut ctx = executor_for(pool, MODEL, context_config());
+    ctx.max_output_override = Some(4_000);
+    assert_eq!(
+        ctx.chat_options(saturn::executor::TURN_MAX_OUTPUT_TOKENS)
+            .max_tokens,
+        Some(4_000)
+    );
+    assert_eq!(ctx.compaction_chat_options().max_tokens, Some(32_000));
+}
+
+#[tokio::test]
+async fn a_user_limit_never_exceeds_the_reported_cap() {
+    let pool = test_pool().await;
+    let mut ctx = executor_for(pool, "claude-haiku-4-5", context_config());
+    ctx.max_output_tokens = Some(64_000);
+    ctx.max_output_override = Some(100_000);
+    assert_eq!(
+        ctx.chat_options(saturn::executor::TURN_MAX_OUTPUT_TOKENS)
+            .max_tokens,
+        Some(64_000)
+    );
+}
+
+#[test]
+fn thin_headroom_leaves_a_reported_cap_to_the_provider_default() {
+    use saturn::executor::{output_reservation, OutputLimits, OutputPurpose};
+    let limits = |context: &saturn::config::ContextConfig| {
+        output_reservation(
+            &OutputLimits {
+                model: "gemini::gemini-3.7-flash",
+                context,
+                reported: Some(65_536),
+                user: None,
+                effort: "off",
+                codex: false,
+            },
+            OutputPurpose::Turn,
+            saturn::executor::TURN_MAX_OUTPUT_TOKENS,
+        )
+    };
+    let roomy = saturn::config::ContextConfig {
+        max_tokens: 1_000_000,
+        compact_threshold: 800_000,
+        compact_tail_tokens: 30_000,
+    };
+    assert_eq!(limits(&roomy), Some(65_536));
+    let tight = saturn::config::ContextConfig {
+        max_tokens: 1_000_000,
+        compact_threshold: 990_000,
+        compact_tail_tokens: 30_000,
+    };
+    assert_eq!(limits(&tight), None, "1K-ish replies would truncate");
 }

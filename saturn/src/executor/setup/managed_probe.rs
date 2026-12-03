@@ -93,6 +93,7 @@ pub(crate) async fn run(bash: crate::config::BashConfig) {
         api_config: config.api.clone(),
         context_config: config.context.clone(),
         max_output_tokens: None,
+        max_output_override: None,
         uploads_dir: config.uploads.dir.clone(),
         events: tokio::sync::broadcast::channel(64).0,
         sandbox: Default::default(),

@@ -179,6 +179,7 @@ pub struct ContextDraft {
     pub max: String,
     pub threshold: String,
     pub retain: String,
+    pub output: String,
 }
 impl ContextDraft {
     pub fn new(baseline: ModelContextOverride) -> Self {
@@ -195,13 +196,22 @@ impl ContextDraft {
                 .retain_percent
                 .map(|value| value.to_string())
                 .unwrap_or_default(),
+            output: baseline
+                .max_output_tokens
+                .map(|value| value.to_string())
+                .unwrap_or_default(),
             baseline,
         }
     }
     pub fn dirty(&self) -> bool {
         let original = Self::new(self.baseline.clone());
-        (&self.max, &self.threshold, &self.retain)
-            != (&original.max, &original.threshold, &original.retain)
+        (&self.max, &self.threshold, &self.retain, &self.output)
+            != (
+                &original.max,
+                &original.threshold,
+                &original.retain,
+                &original.output,
+            )
     }
 }
 #[derive(Clone, Default)]

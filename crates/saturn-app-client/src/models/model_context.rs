@@ -12,6 +12,17 @@ pub struct ModelContextOverride {
     pub compact_threshold: Option<u64>,
     #[serde(default)]
     pub retain_percent: Option<u8>,
+    #[serde(default)]
+    pub max_output_tokens: Option<u64>,
+}
+
+impl ModelContextOverride {
+    pub fn is_unset(&self) -> bool {
+        self.max_tokens.is_none()
+            && self.compact_threshold.is_none()
+            && self.retain_percent.is_none()
+            && self.max_output_tokens.is_none()
+    }
 }
 
 /// Global `[context]` values riding along on the GET — UI placeholders.
@@ -43,6 +54,9 @@ pub struct DiscoveredContextDefaults {
     /// override; absent on older Saturn, whose threshold ignores a saved max.
     #[serde(default)]
     pub compact_tail_tokens: Option<u64>,
+    /// The model's reported output limit; `None` = provider default.
+    #[serde(default)]
+    pub max_output_tokens: Option<u64>,
 }
 
 /// Wire shape of `GET /settings/model-context`.
@@ -127,6 +141,43 @@ pub fn discovered_threshold(max_tokens: u64) -> u64 {
     }
 }
 
+/// Floor of any output limit dispatch sends; mirrors the server.
+const MIN_OUTPUT_TOKENS: u64 = 1_024;
+
+/// Seeded Claude thresholds never exceed this; mirrors the server.
+const CLAUDE_SEEDED_THRESHOLD_CAP: u64 = 400_000;
+
+/// Mirrors the server's `seeded_threshold`.
+fn seeded_threshold(model: &str, max_tokens: u64) -> u64 {
+    let bare = model.rsplit("::").next().unwrap_or(model);
+    let name = bare.rsplit('/').next().unwrap_or(bare);
+    let threshold = discovered_threshold(max_tokens);
+    if name.starts_with("claude-") || name.contains(".claude-") {
+        threshold.min(CLAUDE_SEEDED_THRESHOLD_CAP)
+    } else {
+        threshold
+    }
+}
+
+/// Effective threshold dispatch uses for a typed max and blank threshold:
+/// reseeded from that max when the model has a window, else the global one.
+fn typed_max_threshold(
+    model: &str,
+    global: &GlobalContextConfig,
+    seeded: bool,
+    max_tokens: u64,
+) -> u64 {
+    let threshold = if seeded {
+        seeded_threshold(model, max_tokens)
+    } else {
+        global.compact_threshold
+    };
+    if threshold < max_tokens {
+        return threshold;
+    }
+    seeded_threshold(model, max_tokens).max(MIN_CONTEXT_TOKENS.min(max_tokens.saturating_sub(1)))
+}
+
 /// Apply a refetched `GET /settings/model-context` payload; skipped while a
 /// local POST/DELETE is in flight (its own refetch supersedes this one).
 pub fn apply_model_context_refetch(
@@ -205,17 +256,25 @@ pub fn builtin_row_visible(has_key: bool, pending: bool) -> bool {
 /// Server floor for override token fields (mirrors the POST 400 validation).
 const MIN_CONTEXT_TOKENS: u64 = 1000;
 
-/// Parse the three override inputs (empty = unset) and apply the same
+/// Server ceiling for a user-set output limit.
+const MAX_OUTPUT_TOKENS: u64 = 1_000_000;
+
+/// Parse the four override inputs (empty = unset) and apply the same
 /// validation the server enforces, so bad values fail before the POST.
 pub fn parse_override_inputs(
+    model: &str,
     max_tokens: &str,
     compact_threshold: &str,
     retain_percent: &str,
-    fallback_max: u64,
+    max_output_tokens: &str,
+    global: &GlobalContextConfig,
+    discovered: Option<&DiscoveredContextDefaults>,
 ) -> Result<ModelContextOverride, String> {
+    let fallback_max = discovered.map_or(global.max_tokens, |d| d.max_tokens);
     let max_tokens = parse_field(max_tokens, "Context limit")?;
     let compact_threshold = parse_field(compact_threshold, "Compact threshold")?;
     let retain = parse_field(retain_percent, "Retained history %")?;
+    let max_output_tokens = parse_field(max_output_tokens, "Max output")?;
     if matches!(max_tokens, Some(v) if v < MIN_CONTEXT_TOKENS) {
         return Err("Context limit must be at least 1000".into());
     }
@@ -238,10 +297,30 @@ pub fn parse_override_inputs(
             return Err("Compact threshold must be below the context limit".into());
         }
     }
+    // Mirrors the server: output must fit the window above the threshold.
+    if let Some(out) = max_output_tokens {
+        let effective_max = max_tokens.unwrap_or(fallback_max);
+        let threshold = compact_threshold.unwrap_or_else(|| match max_tokens {
+            Some(max) => typed_max_threshold(model, global, discovered.is_some(), max),
+            None => placeholder_defaults_for(global, discovered, None).compact_threshold,
+        });
+        if !(1..=MAX_OUTPUT_TOKENS).contains(&out)
+            || out
+                > effective_max
+                    .saturating_sub(threshold)
+                    .max(MIN_OUTPUT_TOKENS)
+        {
+            return Err(
+                "Max output must be between 1 and the context limit minus the compact threshold"
+                    .into(),
+            );
+        }
+    }
     Ok(ModelContextOverride {
         max_tokens,
         compact_threshold,
         retain_percent,
+        max_output_tokens,
     })
 }
 
@@ -338,9 +417,89 @@ mod tests {
         assert!(!builtin_row_visible(false, false));
     }
 
+    fn global_of(max_tokens: u64) -> GlobalContextConfig {
+        GlobalContextConfig {
+            max_tokens,
+            compact_threshold: max_tokens / 5 * 4,
+            ..GlobalContextConfig::default()
+        }
+    }
+
+    #[test]
+    fn parse_override_inputs_bounds_max_output_by_threshold_headroom() {
+        let parse = |max, threshold, out| {
+            parse_override_inputs("m", max, threshold, "", out, &global_of(200_000), None)
+        };
+        let ovr = parse("", "", "32000").unwrap();
+        assert_eq!(ovr.max_output_tokens, Some(32_000));
+        assert!(!ovr.is_unset());
+        assert!(parse("", "", "0").is_err());
+        assert!(parse("", "", "40000").is_ok());
+        assert!(
+            parse("", "", "40001").is_err(),
+            "200K window, 160K threshold"
+        );
+        assert!(parse("", "100000", "100000").is_ok());
+        assert!(parse("", "100000", "100001").is_err());
+        assert!(parse("", "", "lots").is_err());
+        let discovered = DiscoveredContextDefaults {
+            max_tokens: 200_000,
+            compact_threshold: 136_000,
+            compact_tail_tokens: Some(30_000),
+            max_output_tokens: Some(64_000),
+        };
+        let global = global_of(200_000);
+        let opus = |out| {
+            parse_override_inputs(
+                "claude-opus-4-8",
+                "",
+                "",
+                "",
+                out,
+                &global,
+                Some(&discovered),
+            )
+        };
+        assert!(opus("64000").is_ok());
+        assert!(opus("100000").is_err());
+        let typed = |max, out| {
+            parse_override_inputs(
+                "claude-opus-4-8",
+                max,
+                "",
+                "",
+                out,
+                &global,
+                Some(&discovered),
+            )
+        };
+        assert!(typed("1000000", "600000").is_ok());
+        assert!(
+            typed("1000000", "600001").is_err(),
+            "reseeded at Claude's 400K"
+        );
+        assert!(typed("150000", "64000").is_ok());
+        assert!(typed("150000", "64001").is_err(), "reseeded at 86K");
+        let thin = |out| parse_override_inputs("m", "10000", "9500", "", out, &global, None);
+        assert!(thin("1024").is_ok(), "dispatch sends the floor");
+        assert!(thin("1025").is_err());
+    }
+
+    #[test]
+    fn deserializes_output_limit_fields() {
+        let json = r#"{
+            "overrides": { "gemini::g": { "max_output_tokens": 16000 } },
+            "discovered": { "gemini::g": { "max_tokens": 1000000, "compact_threshold": 800000,
+                "max_output_tokens": 65536 } }
+        }"#;
+        let resp: ModelContextResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(resp.overrides["gemini::g"].max_output_tokens, Some(16_000));
+        assert_eq!(resp.discovered["gemini::g"].max_output_tokens, Some(65_536));
+    }
+
     #[test]
     fn parse_override_inputs_empty_fields_are_unset() {
-        let ovr = parse_override_inputs("", "  ", "", 200_000).unwrap();
+        let ovr = parse_override_inputs("m", "", "  ", "", "", &global_of(200_000), None).unwrap();
         assert!(ovr.max_tokens.is_none());
         assert!(ovr.compact_threshold.is_none());
         assert!(ovr.retain_percent.is_none());
@@ -348,24 +507,31 @@ mod tests {
 
     #[test]
     fn parse_override_inputs_parses_and_validates() {
-        let ovr = parse_override_inputs("131072", "100000", "20", 200_000).unwrap();
+        let ovr =
+            parse_override_inputs("m", "131072", "100000", "20", "", &global_of(200_000), None)
+                .unwrap();
         assert_eq!(ovr.max_tokens, Some(131_072));
         assert_eq!(ovr.compact_threshold, Some(100_000));
         assert_eq!(ovr.retain_percent, Some(20));
 
-        assert!(parse_override_inputs("abc", "", "", 200_000).is_err());
-        assert!(parse_override_inputs("0", "", "", 200_000).is_err());
-        assert!(parse_override_inputs("", "0", "", 200_000).is_err());
+        assert!(parse_override_inputs("m", "abc", "", "", "", &global_of(200_000), None).is_err());
+        assert!(parse_override_inputs("m", "0", "", "", "", &global_of(200_000), None).is_err());
+        assert!(parse_override_inputs("m", "", "0", "", "", &global_of(200_000), None).is_err());
         // Server floor is 1000; 1–999 must fail locally, not as a server 400.
-        assert!(parse_override_inputs("999", "", "", 200_000).is_err());
-        assert!(parse_override_inputs("", "999", "", 200_000).is_err());
-        assert!(parse_override_inputs("1000", "", "", 200_000).is_ok());
-        assert!(parse_override_inputs("2000", "1000", "", 200_000).is_ok());
-        assert!(parse_override_inputs("", "", "0", 200_000).is_err());
-        assert!(parse_override_inputs("", "", "91", 200_000).is_err());
-        assert!(parse_override_inputs("", "", "300", 200_000).is_err());
-        assert!(parse_override_inputs("100000", "100000", "", 200_000).is_err());
-        assert!(parse_override_inputs("", "", "90", 200_000).is_ok());
+        assert!(parse_override_inputs("m", "999", "", "", "", &global_of(200_000), None).is_err());
+        assert!(parse_override_inputs("m", "", "999", "", "", &global_of(200_000), None).is_err());
+        assert!(parse_override_inputs("m", "1000", "", "", "", &global_of(200_000), None).is_ok());
+        assert!(
+            parse_override_inputs("m", "2000", "1000", "", "", &global_of(200_000), None).is_ok()
+        );
+        assert!(parse_override_inputs("m", "", "", "0", "", &global_of(200_000), None).is_err());
+        assert!(parse_override_inputs("m", "", "", "91", "", &global_of(200_000), None).is_err());
+        assert!(parse_override_inputs("m", "", "", "300", "", &global_of(200_000), None).is_err());
+        assert!(
+            parse_override_inputs("m", "100000", "100000", "", "", &global_of(200_000), None)
+                .is_err()
+        );
+        assert!(parse_override_inputs("m", "", "", "90", "", &global_of(200_000), None).is_ok());
     }
 
     #[test]
@@ -373,11 +539,20 @@ mod tests {
         // Threshold-only replaces the override, so it pairs with the caller's
         // fallback max (discovered window, else global); an explicit max in
         // the same save wins over the fallback.
-        assert!(parse_override_inputs("", "250000", "", 200_000).is_err());
-        assert!(parse_override_inputs("", "150000", "", 200_000).is_ok());
-        assert!(parse_override_inputs("300000", "250000", "", 200_000).is_ok());
+        assert!(
+            parse_override_inputs("m", "", "250000", "", "", &global_of(200_000), None).is_err()
+        );
+        assert!(
+            parse_override_inputs("m", "", "150000", "", "", &global_of(200_000), None).is_ok()
+        );
+        assert!(
+            parse_override_inputs("m", "300000", "250000", "", "", &global_of(200_000), None)
+                .is_ok()
+        );
         // Discovered window as fallback admits thresholds past the global.
-        assert!(parse_override_inputs("", "250000", "", 400_000).is_ok());
+        assert!(
+            parse_override_inputs("m", "", "250000", "", "", &global_of(400_000), None).is_ok()
+        );
     }
 
     #[test]
@@ -416,6 +591,7 @@ mod tests {
             max_tokens: 500_000,
             compact_threshold: 400_000,
             compact_tail_tokens: None,
+            max_output_tokens: None,
         };
         let seeded = placeholder_defaults_for(&global, Some(&d), None);
         assert_eq!(seeded.max_tokens, 500_000);
@@ -433,6 +609,7 @@ mod tests {
             max_tokens: 200_000,
             compact_threshold: 136_000,
             compact_tail_tokens: Some(30_000),
+            max_output_tokens: None,
         };
         let shown = placeholder_defaults_for(&global, Some(&d), None);
         assert_eq!(shown.max_tokens, 200_000);
@@ -454,6 +631,7 @@ mod tests {
             max_tokens: 200_000,
             compact_threshold: 136_000,
             compact_tail_tokens: None,
+            max_output_tokens: None,
         };
         let shown = placeholder_defaults_for(&global, Some(&old), None);
         assert_eq!(shown.compact_threshold, 136_000);
@@ -476,6 +654,7 @@ mod tests {
             max_tokens: 500_000,
             compact_threshold: 400_000,
             compact_tail_tokens: None,
+            max_output_tokens: None,
         };
         // Older Saturn: seed the threshold off the *effective* max (the
         // override) the way the server does.
@@ -511,6 +690,7 @@ mod tests {
                     max_tokens: 500_000,
                     compact_threshold: 400_000,
                     compact_tail_tokens: None,
+                    max_output_tokens: None,
                 },
             )]),
         };

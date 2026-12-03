@@ -256,28 +256,77 @@ fn settles_this_turn(end: &TurnEnd) -> bool {
     }
 }
 
-/// The text of the agent's own last turn — what it "said" this round. `None`
-/// when the turn said nothing (tool row, inbound message, reasoning-only
-/// completion): silence is not an answer anyone can use.
+/// The text of the agent's own last turn — what it "said" this round, joined
+/// across output-limit continuations. `None` when the turn said nothing (tool
+/// row, inbound message, reasoning-only completion).
 async fn last_assistant_text(
     pool: &sqlx::SqlitePool,
     agent_id: &str,
 ) -> Result<Option<String>, ExecutorError> {
-    let Some((json, from_label)) = db::latest_history_entry(pool, agent_id).await? else {
-        return Ok(None);
-    };
-    if from_label.as_deref() != Some("self") {
-        return Ok(None);
+    let rows = db::latest_history_entries(pool, agent_id, 8).await?;
+    Ok(turn_answer(&rows))
+}
+
+/// Appended to an answer whose reply still ended at the output limit.
+const CUT_SHORT_MARKER: &str = "[Reply cut off at the output limit.]";
+
+/// Joins the newest `rows` (newest first) back through truncation notices and
+/// cut-off tool results into one answer.
+fn turn_answer(rows: &[(String, Option<String>)]) -> Option<String> {
+    let rows: Vec<(Option<ChatMessage>, Option<&str>)> = rows
+        .iter()
+        .map(|(json, label)| (serde_json::from_str(json).ok(), label.as_deref()))
+        .collect();
+    let mut rows = rows.iter().peekable();
+    let mut cut_short = false;
+    while rows.next_if(|row| is_truncation_notice(row)).is_some() {
+        cut_short = true;
     }
-    let Ok(msg) = serde_json::from_str::<ChatMessage>(&json) else {
-        return Ok(None);
-    };
-    if msg.role != ChatRole::Assistant {
-        return Ok(None);
+    let mut via_cut_call = rows.next_if(|row| is_cut_off_result(row)).is_some();
+    let mut segments = Vec::new();
+    while let Some((Some(msg), Some("self"))) = rows.next() {
+        let has_calls = !msg.content.tool_calls().is_empty();
+        if msg.role != ChatRole::Assistant || (has_calls && !via_cut_call) {
+            break;
+        }
+        let text: Vec<&str> = msg.content.iter().filter_map(|p| p.as_text()).collect();
+        let text = text.join("\n").trim().to_string();
+        if !text.is_empty() {
+            segments.push(text);
+        }
+        via_cut_call = false;
+        if rows.next_if(|row| is_truncation_notice(row)).is_none() {
+            via_cut_call = rows.next_if(|row| is_cut_off_result(row)).is_some();
+            if !via_cut_call {
+                break;
+            }
+        }
     }
-    let text: Vec<&str> = msg.content.iter().filter_map(|p| p.as_text()).collect();
-    let text = text.join("\n").trim().to_string();
-    Ok((!text.is_empty()).then_some(text))
+    if segments.is_empty() {
+        return None;
+    }
+    segments.reverse();
+    if cut_short {
+        segments.push(CUT_SHORT_MARKER.to_string());
+    }
+    Some(segments.join("\n"))
+}
+
+fn is_truncation_notice((msg, label): &&(Option<ChatMessage>, Option<&str>)) -> bool {
+    *label == Some("system")
+        && msg
+            .as_ref()
+            .is_some_and(super::utilities::is_truncation_notice)
+}
+
+fn is_cut_off_result((msg, label): &&(Option<ChatMessage>, Option<&str>)) -> bool {
+    *label == Some("self")
+        && msg.as_ref().is_some_and(|m| {
+            m.content
+                .tool_responses()
+                .iter()
+                .any(|r| r.content.contains(super::utilities::CUT_OFF_TOOL_ERROR))
+        })
 }
 
 #[cfg(test)]
@@ -372,27 +421,86 @@ mod tests {
         );
     }
 
-    /// A truncated turn ends on the notice row, not the model's fragment —
-    /// delivering half an answer as if complete is worse than delivering none.
-    #[tokio::test]
-    async fn a_truncated_turn_yields_no_answer() {
-        use crate::executor::utilities::TRUNCATED_TURN_NOTICE;
-
+    async fn answer_for(rows: &[(ChatMessage, &str)]) -> Option<String> {
         let pool = mem_pool().await;
         let id = agent(&pool).await;
-        append(&pool, &id, &ChatMessage::assistant("half an ans"), "self").await;
-        let notice = ChatMessage {
-            role: ChatRole::System,
-            content: MessageContent::from_text(TRUNCATED_TURN_NOTICE),
-            options: None,
-        };
-        append(&pool, &id, &notice, "system").await;
+        append(&pool, &id, &ChatMessage::user("explain"), "user:u1:t").await;
+        for (msg, from) in rows {
+            append(&pool, &id, msg, from).await;
+        }
+        last_assistant_text(&pool, &id).await.unwrap()
+    }
 
-        let answer = last_assistant_text(&pool, &id).await.unwrap();
-        assert!(
-            answer.is_none(),
-            "a cut-off fragment must not settle the ask as a real answer"
-        );
+    fn notice() -> (ChatMessage, &'static str) {
+        (crate::executor::utilities::truncation_notice(), "system")
+    }
+
+    fn said(text: &str) -> (ChatMessage, &'static str) {
+        (ChatMessage::assistant(text), "self")
+    }
+
+    /// `text` then a tool call whose arguments the limit cut off, and its error.
+    fn cut_call(text: &str) -> [(ChatMessage, &'static str); 2] {
+        let call = genai::chat::ToolCall {
+            call_id: "cut".into(),
+            fn_name: "write_file".into(),
+            fn_arguments: serde_json::json!({}),
+            thought_signatures: None,
+        };
+        let error = serde_json::json!({"error": crate::executor::utilities::CUT_OFF_TOOL_ERROR});
+        [
+            (
+                ChatMessage::assistant(MessageContent::from_parts(vec![
+                    genai::chat::ContentPart::Text(text.into()),
+                    genai::chat::ContentPart::ToolCall(call),
+                ])),
+                "self",
+            ),
+            (
+                ChatMessage::tool(MessageContent::from_tool_responses(vec![
+                    ToolResponse::new("cut", error.to_string()),
+                ])),
+                "self",
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_continued_reply_answers_with_every_segment() {
+        let cut = CUT_SHORT_MARKER;
+        let [call, error] = cut_call("before the call");
+        let cases = [
+            (vec![said("A"), notice(), said("B")], "A\nB".to_string()),
+            (vec![said("A"), notice()], format!("A\n{cut}")),
+            (
+                vec![said("A"), notice(), said("B"), notice()],
+                format!("A\nB\n{cut}"),
+            ),
+            (
+                vec![call.clone(), error.clone(), said("B")],
+                "before the call\nB".to_string(),
+            ),
+            (
+                vec![call.clone(), error.clone(), said("B"), notice()],
+                format!("before the call\nB\n{cut}"),
+            ),
+            (
+                vec![said("A"), notice(), call, error, notice()],
+                format!("A\nbefore the call\n{cut}"),
+            ),
+        ];
+        for (rows, expected) in cases {
+            assert_eq!(answer_for(&rows).await.as_deref(), Some(expected.as_str()));
+        }
+    }
+
+    #[tokio::test]
+    async fn only_continuations_join_earlier_replies() {
+        let tool = ChatMessage::tool(MessageContent::from_tool_responses(vec![
+            ToolResponse::new("call-1", "{}"),
+        ]));
+        let rows = [said("earlier turn"), (tool, "self"), said("final")];
+        assert_eq!(answer_for(&rows).await.as_deref(), Some("final"));
     }
 
     #[tokio::test]

@@ -19,7 +19,7 @@ pub use auth::{
 pub use model_context::{
     alternate_model_spelling, both_spellings, context_override_for, discovered_threshold,
     effective_context_config, is_claude_model, seeded_threshold, ModelContextOverride,
-    ModelContextOverrides, MIN_CONTEXT_TOKENS, RETAIN_PERCENT_RANGE,
+    ModelContextOverrides, MAX_OUTPUT_TOKENS_OVERRIDE, MIN_CONTEXT_TOKENS, RETAIN_PERCENT_RANGE,
 };
 pub use models::{
     build_models_overrides, builtin_context_window, builtin_max_output_tokens,

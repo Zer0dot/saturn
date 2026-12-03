@@ -45,9 +45,7 @@ pub(super) fn with_affinity(
     ) {
         return options;
     }
-    let codex = endpoint.is_some_and(|endpoint| {
-        endpoint.trim_end_matches('/') == crate::codex_oauth::BASE_URL.trim_end_matches('/')
-    });
+    let codex = endpoint.is_some_and(crate::codex_oauth::is_endpoint);
     let public = endpoint.is_none_or(|endpoint| {
         reqwest::Url::parse(endpoint).is_ok_and(|url| {
             url.scheme() == "https"

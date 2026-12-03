@@ -89,6 +89,7 @@ pub struct ContextRow {
     pub max_tokens: String,
     pub compact_threshold: String,
     pub retain_percent: String,
+    pub max_output_tokens: String,
     pub defaults: String,
     pub has_override: bool,
     pub status: FormStatus,
@@ -507,7 +508,7 @@ fn inspector(
                     for row in contexts {
                         details { class: "provider-context", key: "{row.key}", summary { "{row.label}" }
                             p { class: "settings-help", "{row.key} · {row.defaults}" }
-                            for (index, label, value) in [(0usize, "Context token limit", row.max_tokens.clone()), (1, "Compact threshold tokens", row.compact_threshold.clone()), (2, "Retained history %", row.retain_percent.clone())] {
+                            for (index, label, value) in [(0usize, "Context token limit", row.max_tokens.clone()), (1, "Compact threshold tokens", row.compact_threshold.clone()), (2, "Retained history %", row.retain_percent.clone()), (3, "Max output tokens", row.max_output_tokens.clone())] {
                                 Field { id: format!("context-{}-{index}", row.key), label, value, disabled: row.status.pending,
                                     oninput: { let key = row.key.clone(); move |value| on_intent.call(ProviderIntent::ContextField(key.clone(), index, value)) } }
                             }

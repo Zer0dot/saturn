@@ -52,13 +52,15 @@ fn optional_codex_route_absence_hides_signin_while_available_status_retains_expi
 fn pending_context_retains_controlled_sibling_fields_and_disables_mutations() {
     let html = render(|| {
         rsx! { ModelsProvidersView { data: ModelsProvidersData { loaded: true,
-            contexts: vec![ContextRow { key: "openai::synthetic".into(), label: "Synthetic".into(), max_tokens: "8000".into(), compact_threshold: "6000".into(), retain_percent: "30".into(), has_override: true,
+            contexts: vec![ContextRow { key: "openai::synthetic".into(), label: "Synthetic".into(), max_tokens: "8000".into(), compact_threshold: "6000".into(), retain_percent: "30".into(), max_output_tokens: "16000".into(), has_override: true,
                 status: FormStatus { pending: true, dirty: true, ..Default::default() }, ..Default::default() }], ..Default::default()
         }, on_intent: |_| {} } }
     });
     assert!(html.contains("value=\"8000\""));
     assert!(html.contains("value=\"6000\""));
     assert!(html.contains("value=\"30\""));
+    assert!(html.contains("value=\"16000\""));
+    assert!(html.contains("Max output tokens"));
     assert!(html.contains("aria-busy=\"true\""));
     assert!(html.contains("Working…"));
 }
