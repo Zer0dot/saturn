@@ -381,7 +381,7 @@ pub fn evaluate(tool: &str, args: &Value, rules: &Rules, roots: &Roots<'_>) -> V
             let input = command_text(tool, args).unwrap_or_default();
             match static_deny(&input, rules, roots) {
                 Some(reason) => Verdict::Block(reason),
-                None => Verdict::Judge(with_glob_warning(&input, roots)),
+                None => Verdict::Judge(judge_subject(&input, roots)),
             }
         }
         Tier::HttpConfig => {
@@ -809,8 +809,29 @@ pub(crate) fn static_deny(command: &str, rules: &Rules, roots: &Roots<'_>) -> Op
     if let Some(pattern) = rules.deny_match(command) {
         return Some(format!("matches deny rule `{pattern}`"));
     }
-    rm_recursive_outside(command, roots)
-        .map(|target| format!("recursive rm of '{target}' outside the workspace"))
+    rm_outside(command, roots)
+        .into_iter()
+        .find_map(|rm| match rm {
+            RmOutside::Catastrophic(target) => {
+                Some(format!("recursive rm of '{target}' outside the workspace"))
+            }
+            RmOutside::Judged { .. } => None,
+        })
+}
+
+/// The classifier subject, noting each outside recursive rm to weigh.
+fn judge_subject(command: &str, roots: &Roots<'_>) -> String {
+    let mut notes = String::new();
+    for rm in rm_outside(command, roots) {
+        if let RmOutside::Judged { target, canonical } = rm {
+            notes.push_str(&format!(
+                "NOTE: recursive rm of '{target}' (resolves to {}) outside the workspace \
+                 — judge its risk.\n",
+                canonical.display()
+            ));
+        }
+    }
+    notes + &with_glob_warning(command, roots)
 }
 
 /// `cwd` is the canonical directory the command runs in; `None` = outside.
@@ -828,7 +849,7 @@ pub fn evaluate_command(
             return Verdict::Allow;
         }
     }
-    Verdict::Judge(with_glob_warning(command, roots))
+    Verdict::Judge(judge_subject(command, roots))
 }
 
 /// Read-only environment lookups (`which`, `command -v`, `type`, `NAME
@@ -1902,37 +1923,74 @@ pub fn clip_middle(text: &str, max: usize) -> String {
     )
 }
 
-/// Target of an `rm -r` that leaves the workspace, if any.
-fn rm_recursive_outside(command: &str, roots: &Roots<'_>) -> Option<String> {
-    let words: Vec<&str> = command
-        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'))
-        .filter(|w| !w.is_empty())
-        .collect();
-    let mut i = 0;
-    while i < words.len() {
-        if words[i] == "rm" || words[i].ends_with("/rm") {
-            let mut recursive = false;
-            let mut targets = Vec::new();
-            for word in &words[i + 1..] {
-                if let Some(flags) = word.strip_prefix("--") {
-                    recursive |= flags == "recursive";
-                } else if let Some(flags) = word.strip_prefix('-') {
-                    recursive |= flags.contains('r') || flags.contains('R');
-                } else {
-                    targets.push(word.trim_matches(|c| c == '\'' || c == '"'));
-                }
-            }
-            if recursive {
-                for target in targets {
-                    if !rm_target_local(target, roots) {
-                        return Some(target.to_string());
-                    }
-                }
+/// An `rm -r` target that leaves the workspace.
+enum RmOutside {
+    Catastrophic(String),
+    Judged { target: String, canonical: PathBuf },
+}
+
+/// Top-level dirs whose direct children are system state, across platforms.
+const SYSTEM_DIRS: &[&str] = &[
+    "bin",
+    "boot",
+    "dev",
+    "etc",
+    "home",
+    "lib",
+    "lib32",
+    "lib64",
+    "libx32",
+    "media",
+    "mnt",
+    "nix",
+    "opt",
+    "proc",
+    "root",
+    "run",
+    "sbin",
+    "snap",
+    "srv",
+    "sys",
+    "usr",
+    "var",
+    "Applications",
+    "Library",
+    "System",
+    "Users",
+    "Volumes",
+    "cores",
+    "private",
+];
+
+/// Every `rm -r` target outside the workspace, in command order.
+fn rm_outside(command: &str, roots: &Roots<'_>) -> Vec<RmOutside> {
+    let mut found = Vec::new();
+    for segment in command.split(['\n', ';', '&', '|', '(', ')']) {
+        let words: Vec<&str> = segment.split_whitespace().collect();
+        let Some(start) = words.iter().position(|w| *w == "rm" || w.ends_with("/rm")) else {
+            continue;
+        };
+        let mut recursive = false;
+        let mut targets = Vec::new();
+        for word in &words[start + 1..] {
+            if let Some(flags) = word.strip_prefix("--") {
+                recursive |= flags == "recursive";
+            } else if let Some(flags) = word.strip_prefix('-') {
+                recursive |= flags.contains('r') || flags.contains('R');
+            } else {
+                targets.push(word.trim_matches(|c| c == '\'' || c == '"'));
             }
         }
-        i += 1;
+        if !recursive {
+            continue;
+        }
+        for target in targets {
+            if !rm_target_local(target, roots) {
+                found.push(rm_classify(target, roots));
+            }
+        }
     }
-    None
+    found
 }
 
 fn rm_target_local(target: &str, roots: &Roots<'_>) -> bool {
@@ -1949,6 +2007,56 @@ fn rm_target_local(target: &str, roots: &Roots<'_>) -> bool {
     match safe_canonicalize(&path) {
         Ok(canonical) => roots.is_inside(&canonical),
         Err(_) => false,
+    }
+}
+
+/// Catastrophic when unresolvable at rule time, or it reaches `/`, home,
+/// a system dir, or Saturn state (itself or an ancestor of it).
+fn rm_classify(target: &str, roots: &Roots<'_>) -> RmOutside {
+    let catastrophic = || RmOutside::Catastrophic(target.to_string());
+    if target.contains(['$', '~', '`', '*', '?', '[', '{', '\\']) || target.contains("..") {
+        return catastrophic();
+    }
+    let resolved = roots.resolve(target);
+    let Ok(canonical) = safe_canonicalize(&resolved) else {
+        return catastrophic();
+    };
+    let with_canonical = |p: &PathBuf| [p.clone(), safe_canonicalize(p).unwrap_or(p.clone())];
+    let mut guarded: Vec<PathBuf> = roots
+        .protected
+        .paths()
+        .iter()
+        .flat_map(with_canonical)
+        .collect();
+    if let Some(home) = &roots.home {
+        guarded.extend(with_canonical(home));
+        guarded.extend(with_canonical(&home.join(".config/saturn-selfhost")));
+    }
+    let fatal = |path: &Path| {
+        roots.is_state(path) || is_system_path(path) || guarded.iter().any(|g| g.starts_with(path))
+    };
+    if fatal(&resolved) || fatal(&canonical) {
+        return catastrophic();
+    }
+    RmOutside::Judged {
+        target: target.to_string(),
+        canonical,
+    }
+}
+
+/// `/`, any top-level dir, or a direct child of a [`SYSTEM_DIRS`] entry.
+fn is_system_path(path: &Path) -> bool {
+    let names: Vec<String> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    match names.as_slice() {
+        [] | [_] => true,
+        [top, _] => SYSTEM_DIRS.contains(&top.as_str()),
+        _ => false,
     }
 }
 
@@ -2020,6 +2128,70 @@ mod tests {
     }
 
     #[test]
+    fn recursive_rm_outside_is_judged_unless_catastrophic() {
+        let f = fixture();
+        let tmp = f.outside.parent().unwrap().to_path_buf();
+        let home = tmp.join("home");
+        std::fs::create_dir_all(home.join("projects/x")).unwrap();
+        std::fs::create_dir_all(f.outside.join("chrome-test")).unwrap();
+        std::os::unix::fs::symlink(&home, f.outside.join("link")).unwrap();
+        let mut r = roots(&f);
+        r.home = Some(home.clone());
+        let (out, home_s) = (f.outside.display(), home.display());
+        let rules = Rules::default();
+        for (command, canonical) in [
+            (
+                format!("rm -rf {out}/chrome-test"),
+                f.outside.join("chrome-test"),
+            ),
+            (format!("rm -rf {out}/missing"), f.outside.join("missing")),
+            (
+                format!("rm -rf {home_s}/projects/x"),
+                home.join("projects/x"),
+            ),
+        ] {
+            let want = format!(
+                "NOTE: recursive rm of '{}' (resolves to {})",
+                command.trim_start_matches("rm -rf "),
+                canonical.display()
+            );
+            for verdict in [
+                evaluate_command(&command, &rules, &r, Some(&f.ws)),
+                evaluate("shell_write", &json!({ "input": command }), &rules, &r),
+            ] {
+                assert!(
+                    matches!(&verdict, Verdict::Judge(s) if s.starts_with(&want)),
+                    "{command}: {verdict:?}"
+                );
+            }
+            assert_eq!(static_deny(&command, &rules, &r), None, "{command}");
+        }
+        for command in [
+            "rm -rf /".to_string(),
+            "rm -rf ~".into(),
+            "rm -rf $HOME/x".into(),
+            "rm -r ../sibling".into(),
+            "rm -rf /usr".into(),
+            "rm -rf /usr/lib".into(),
+            "rm -rf /home".into(),
+            "cd /tmp && rm -fr $DIR".into(),
+            format!("rm -rf {home_s}"),
+            format!("rm -rf {}", tmp.display()),
+            format!("rm -rf {out}/link"),
+            format!("rm -rf {out}/link/"),
+        ] {
+            assert!(
+                matches!(
+                    evaluate_command(&command, &rules, &r, Some(&f.ws)),
+                    Verdict::Block(_)
+                ),
+                "{command}"
+            );
+            assert!(static_deny(&command, &rules, &r).is_some(), "{command}");
+        }
+    }
+
+    #[test]
     fn rules_matrix() {
         let f = fixture();
         let ws = f.ws.display().to_string();
@@ -2056,9 +2228,18 @@ mod tests {
             ("echo $SATURN_CREDENTIALS__KEY".into(), "block"),
             ("rm -rf /".into(), "block"),
             ("rm -rf ~".into(), "block"),
-            (format!("rm -rf {out}"), "block"),
+            (format!("rm -rf {out}"), "judge"),
             ("rm -r ../sibling".into(), "block"),
             ("cd /tmp && rm -fr $DIR".into(), "block"),
+            ("rm -rf $HOME/x".into(), "block"),
+            ("rm -rf /usr".into(), "block"),
+            ("rm -rf /usr/lib".into(), "block"),
+            ("rm -rf /home".into(), "block"),
+            ("rm -rf /tmp/chrome-*".into(), "block"),
+            (
+                "rm -rf /tmp/chrome-test; google-chrome --headless".into(),
+                "judge",
+            ),
             ("rm -rf build".into(), "judge"),
             (format!("rm -rf {ws}/build"), "judge"),
         ];
