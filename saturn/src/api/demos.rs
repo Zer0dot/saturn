@@ -10,6 +10,7 @@ use axum::http::{HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use axum_extra::extract::cookie::Key;
 use base64::Engine;
 use futures::{SinkExt, StreamExt};
 use hyper_util::rt::TokioIo;
@@ -19,6 +20,8 @@ use std::path::Path as FilePath;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
+
+pub mod origin;
 
 const MAX_APPS: usize = 64;
 const MAX_BODY: usize = 512 * 1024;
@@ -31,6 +34,8 @@ struct RegistryData {
     targets: HashMap<String, Arc<Target>>,
     epochs: HashMap<String, u64>,
     global_epoch: u64,
+    tickets: origin::Tickets,
+    private_origins: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -350,6 +355,8 @@ pub struct DemoState {
     registry: DemoRegistry,
     /// `{path_prefix}/api/v1`; the viewer's broker URLs hang off it.
     api_base: String,
+    /// Cookie key when previews use private `app-<id>.localhost` origins.
+    app_origin: Option<Key>,
 }
 
 impl FromRef<AppState> for DemoState {
@@ -357,8 +364,20 @@ impl FromRef<AppState> for DemoState {
         Self {
             registry: state.demos.clone(),
             api_base: state.config.api.api_base(),
+            app_origin: origin::enabled(&state.config).then(|| state.session_key.clone()),
         }
     }
+}
+
+/// Outermost layer: every `*.localhost` Host is an app origin or refused, so
+/// Saturn's own routes are never served to one.
+pub async fn app_host_gate(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let demos = DemoState::from_ref(&state);
+    origin::gate(&demos.registry, demos.app_origin.as_ref(), req, next).await
 }
 
 pub fn routes<S>() -> Router<S>
@@ -397,9 +416,32 @@ async fn stop(State(state): State<DemoState>, Path(id): Path<String>) -> Respons
     }
 }
 
-async fn view(State(state): State<DemoState>, Path(id): Path<String>) -> Response {
+async fn view(
+    State(state): State<DemoState>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Response {
     if state.registry.target(&id).is_none() {
         return unavailable();
+    }
+    if let Some(app) = state
+        .app_origin
+        .as_ref()
+        .and_then(|_| origin::app_origin_for(&headers, &id))
+    {
+        let Some(ticket) = state.registry.mint_ticket(&id) else {
+            return unavailable();
+        };
+        let location = format!("{app}{}?ticket={ticket}", origin::ENTER_PATH);
+        return (
+            StatusCode::SEE_OTHER,
+            [
+                ("location", location.as_str()),
+                ("referrer-policy", "no-referrer"),
+                ("cache-control", "no-store"),
+            ],
+        )
+            .into_response();
     }
     let script_json = |source: &str| {
         serde_json::to_string(source)

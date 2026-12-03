@@ -164,6 +164,14 @@ Saturn on `:3000`, or a stray `dx serve`) — otherwise the host process would
 shadow the guest and serve host data on the Saturn tab. Stop the conflicting
 process or pass `--port <free port>`.
 
+App previews (`publish_app`) open on a private per-app origin,
+`http://app-<id>.localhost:<port>`, so ES modules, cookies and the allow-listed
+CDNs work. Caddy routes `*.localhost` to Saturn, which admits only a browser
+holding that app's one-time capability; see
+[ISOLATION.md](ISOLATION.md#private-app-origins-native-and-vm). Browsers on
+another machine (`--bind`, Tailnet) and non-default canvases get the sandboxed
+in-page viewer instead, where modules, cookies and storage do not work.
+
 ### Tailnet browsers (no pairing)
 
 - Set `SATURN_API__EXTERNAL_BASE_URL=https://<this-node>.<tailnet>.ts.net` for both

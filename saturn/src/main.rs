@@ -529,6 +529,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // polls) and AppState (cancels an in-flight poll on REST delete).
     let watcher = saturn::watcher::WatcherRuntime::new();
     let demos = saturn::api::demos::DemoRegistry::default();
+    demos.set_private_origins(saturn::api::demos::origin::enabled(&config));
     let _demo_lifecycle = demos.bind_lifecycle(pool.clone(), events_tx.subscribe());
     let github_reconcile = saturn::github_reconcile::ReconcileCache::new();
     let github_pat_reconcile = saturn::github_reconcile::PatReconcileCache::new();

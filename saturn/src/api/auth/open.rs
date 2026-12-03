@@ -27,24 +27,34 @@ fn is_reserved_identity(id: &str) -> bool {
     id.eq_ignore_ascii_case(crate::db::SYSTEM_USER_ID)
 }
 
+/// The identity cookie value, or `None` when absent or sent more than once: a
+/// second copy could be a planted `Domain` cookie shadowing the real one.
+fn single_identity(headers: &HeaderMap) -> Option<String> {
+    let mut found = headers
+        .get_all(axum::http::header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .filter(|(name, _)| name.trim() == OPEN_COOKIE_NAME)
+        .map(|(_, value)| value.trim().to_string());
+    let first = found.next()?;
+    found.next().is_none().then_some(first)
+}
+
 /// Gates authed routes: the cookie's id must name an existing user.
-pub async fn require_auth(
-    State(state): State<AppState>,
-    jar: CookieJar,
-    mut req: Request,
-    next: Next,
-) -> Response {
-    let Some(cookie) = jar.get(OPEN_COOKIE_NAME) else {
+pub async fn require_auth(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
+    let Some(id) = single_identity(req.headers()) else {
         return error_response(StatusCode::UNAUTHORIZED, "unauthorized", "Not logged in");
     };
-    if is_reserved_identity(cookie.value()) {
+    if is_reserved_identity(&id) {
         return error_response(
             StatusCode::FORBIDDEN,
             "forbidden",
             "'system' is a reserved identity",
         );
     }
-    let user = match db::get_user(&state.pool, cookie.value()).await {
+    let user = match db::get_user(&state.pool, &id).await {
         Ok(Some(u)) => u,
         Ok(None) => {
             return error_response(
@@ -65,14 +75,13 @@ pub async fn session_user(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<Option<User>, sqlx::Error> {
-    let jar = CookieJar::from_headers(headers);
-    let Some(cookie) = jar.get(OPEN_COOKIE_NAME) else {
+    let Some(id) = single_identity(headers) else {
         return Ok(None);
     };
-    if is_reserved_identity(cookie.value()) {
+    if is_reserved_identity(&id) {
         return Ok(None);
     }
-    db::get_user(&state.pool, cookie.value()).await
+    db::get_user(&state.pool, &id).await
 }
 
 pub fn public_routes() -> Router<AppState> {
@@ -158,7 +167,30 @@ async fn logout(jar: CookieJar) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_reserved_identity, OPEN_COOKIE_NAME};
+    use super::{is_reserved_identity, single_identity, OPEN_COOKIE_NAME};
+
+    #[test]
+    fn duplicate_identity_cookies_are_unauthenticated() {
+        let headers = |cookies: &[&str]| {
+            let mut map = axum::http::HeaderMap::new();
+            for cookie in cookies {
+                map.append("cookie", cookie.parse().unwrap());
+            }
+            map
+        };
+        assert_eq!(
+            single_identity(&headers(&["a=1; saturn_user=u1"])).as_deref(),
+            Some("u1")
+        );
+        for planted in [
+            &["saturn_user=u1; saturn_user=planted"][..],
+            &["saturn_user=u1", "saturn_user=planted"][..],
+            &["saturn_userx=1"][..],
+            &[][..],
+        ] {
+            assert!(single_identity(&headers(planted)).is_none(), "{planted:?}");
+        }
+    }
 
     /// The viz-server pins the same literal; drift breaks WS presence.
     #[test]

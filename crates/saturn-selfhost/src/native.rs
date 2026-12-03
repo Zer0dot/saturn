@@ -330,7 +330,8 @@ fn app_binds(bind: Ipv4Addr) -> Vec<Ipv4Addr> {
     }
 }
 
-/// The native Caddyfile: the tenant routes minus the multi-canvas supervisor.
+/// The native Caddyfile: the tenant routes minus the multi-canvas supervisor,
+/// plus `*.localhost` app-preview origins that only Saturn may answer.
 pub fn caddyfile(
     port: u16,
     bind: Ipv4Addr,
@@ -349,6 +350,9 @@ pub fn caddyfile(
         .join(" ");
     Ok(format!(
         "{{\n\tadmin off\n\tauto_https off\n}}\n\n\
+         http://*.localhost:{port} {{\n\
+         \tbind {binds}\n\
+         \treverse_proxy 127.0.0.1:{api_port} {{\n\t\tflush_interval -1\n\t}}\n}}\n\n\
          :{port} {{\n\
          \tbind {binds}\n\n\
          \thandle /health {{\n\t\treverse_proxy 127.0.0.1:{api_port}\n\t}}\n\n\

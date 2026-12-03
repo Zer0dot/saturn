@@ -1255,3 +1255,39 @@ async fn protected_serve_socket_authorizes_name_login_but_denies_agent_hairpin()
     );
     proxy.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vm_proxy_sends_every_app_host_path_to_the_saturn_gate() {
+    let client = client();
+    let mut config = common::test_config();
+    config.selfhost.managed_vm = true;
+    let (_compat, state) = common::test_app_with_config_and_state(config).await;
+    let fixture = Fixture::start("docker/Caddyfile", None, saturn::api::router(state)).await;
+    let port = fixture.base.rsplit(':').next().unwrap().to_string();
+    let app = format!("app-0b3c8f0e-7a6d-4e7b-9c1a-2f3e4d5c6b7a.localhost:{port}");
+    for path in ["/", "/ws", "/api/v1/me", "/health", "/c/x/api/v1/me"] {
+        let response = fixture
+            .request_host(&client, reqwest::Method::GET, path, "", &app)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+        assert!(response
+            .text()
+            .await
+            .unwrap()
+            .contains("This app preview is private"));
+    }
+    let other = fixture
+        .request_host(
+            &client,
+            reqwest::Method::GET,
+            "/api/v1/me",
+            "",
+            &format!("foo.localhost:{port}"),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other.status(), StatusCode::NOT_FOUND);
+}

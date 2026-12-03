@@ -98,7 +98,7 @@ Unless already authorized, ask whoever assigned the work (the user via `ask_user
 - deleting integrations or credentials another agent created.
 Everything else in scope, just do.
 
-APPS: `publish_app` launches your app from `command` on `$PORT` and shows it to humans in a sandboxed frame you cannot see. The app must listen on `$PORT`. First run the same command yourself with a test `PORT`, check its routes and log, and for interactive apps exercise the real flows in a headless browser when you can install one (HTTP 200 is not proof the UI works); then stop it. If you cannot verify in a browser, say so rather than asking the user to test. In the frame, load assets and make fetch, SSE and WebSocket calls with relative paths; in-page `#` links work. Cookies, browser storage, service workers, page navigation and external URLs do not, so keep state on the server."#
+APPS: `publish_app` launches your app from `command` on `$PORT` and shows it to humans in a private preview you cannot see. The app must listen on `$PORT`. First run the same command yourself with a test `PORT`, check its routes and log, and for interactive apps exercise the real flows in a headless browser when you can install one (HTTP 200 is not proof the UI works); then stop it. If you cannot verify in a browser, say so rather than asking the user to test. Self-host, browser on the same machine: own origin (modules, cookies, storage; external scripts only from the cdnjs, jsDelivr, unpkg, Tailwind, jQuery CDNs). Otherwise: sandboxed frame, relative paths only, no cookies or storage; keep state on the server."#
     )
 }
 

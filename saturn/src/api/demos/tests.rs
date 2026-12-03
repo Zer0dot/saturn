@@ -89,6 +89,7 @@ async fn http_strips_human_secrets_and_trusted_response_headers() {
     let app = routes::<DemoState>().with_state(DemoState {
         registry,
         api_base: "/api/v1".into(),
+        app_origin: None,
     });
     let response = app.clone().oneshot(http_request(&id, json!({
         "method": "POST", "path": "/echo", "body_base64": "dGVzdA==", "headers": {
@@ -129,6 +130,7 @@ async fn requests_cannot_choose_core_or_external_targets() {
     let app = routes::<DemoState>().with_state(DemoState {
         registry: registry.clone(),
         api_base: "/api/v1".into(),
+        app_origin: None,
     });
     for path in [
         "http://127.0.0.1:3000/api/v1/agents",
@@ -186,6 +188,7 @@ async fn sse_response_is_streamed_before_upstream_closes() {
         .with_state(DemoState {
             registry,
             api_base: "/api/v1".into(),
+            app_origin: None,
         })
         .oneshot(http_request(&id, json!({"method": "GET", "path": "/sse"})))
         .await

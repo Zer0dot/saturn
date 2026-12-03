@@ -418,7 +418,12 @@ pub fn router(state: AppState) -> Router {
     if !prefix.is_empty() {
         public = public.route(&format!("{prefix}/health"), axum::routing::get(health));
     }
-    public.with_state(state)
+    public
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            demos::app_host_gate,
+        ))
+        .with_state(state)
 }
 
 /// Start the HTTP API server.

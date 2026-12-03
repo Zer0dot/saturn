@@ -2075,13 +2075,50 @@ connections, is dropped and every route returns `404 demo_unavailable`
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | /demos/{id}/view | Sandboxed viewer page (HTML) |
+| GET | /demos/{id}/view | Private app origin redirect (self-host) or sandboxed viewer page (HTML) |
 | POST | /demos/{id}/http | One app-relative HTTP request through the broker |
 | GET | /demos/{id}/ws?path=... | WebSocket relay to the app |
 | DELETE | /demos/{id} | Stop the preview |
 
 `GET /demos/{id}/view` → `text/html` with a restrictive CSP and
 `cache-control: no-store`; the viewer then calls the routes below.
+
+**Private app origins (self-host).** Native and managed-VM runtimes serve the
+default canvas's previews on their own origin instead of the viewer, when the
+browser reached Saturn on a loopback HTTP host (`localhost`, `127.0.0.1`,
+`[::1]`). Remote (`--bind`/Tailnet) browsers, non-default canvases and hosted
+tenants keep the viewer above.
+
+- `GET /demos/{id}/view` → `303` to
+  `http://app-{id}.localhost:{port}/__saturn/enter?ticket=…` with
+  `referrer-policy: no-referrer`. The ticket is 256 random bits, bound to that
+  preview, valid for 60 s and spent on first presentation; at most 256 stay
+  pending, the oldest evicted first.
+- `GET /__saturn/enter?ticket=…` on the app host sets `saturn_app` (signed with
+  a key derived from the session key for grants only,
+  `HttpOnly; SameSite=Strict; Path=/`, no `Domain`, 12 h) and
+  meta-refreshes to `/`; a missing, spent, expired or foreign ticket is `403`.
+- Every other request on `app-{id}.localhost` needs that cookie for exactly that
+  `{id}` (`403` otherwise, `404` once the app stops) and is proxied unchanged to
+  the app, including streaming responses (SSE) and `Upgrade` (WebSocket). The
+  app never sees `saturn_app`, `x-saturn-*` or `Connection`-listed headers; its
+  `Set-Cookie` headers with a `Domain` attribute are dropped. Requests carrying
+  `Service-Worker` (worker script fetches) are `403`.
+- Every app response carries Saturn's CSP in place of the app's:
+  `default-src 'self'`; scripts and styles also from `cdnjs.cloudflare.com`,
+  `cdn.jsdelivr.net/npm/`, `unpkg.com`, `cdn.tailwindcss.com`,
+  `code.jquery.com` (styles and fonts also from Google Fonts); `img-src` any
+  HTTPS; `connect-src` only the app's own origin (`ws://` included);
+  `frame-ancestors` the loopback Saturn origins. Plus
+  `x-content-type-options: nosniff`, `cross-origin-opener-policy: same-origin`
+  and `referrer-policy: no-referrer`.
+- Saturn answers no API, webhook or health route on any `*.localhost` host;
+  names other than `app-{uuid}.localhost` are `404`. Saturn's own cookies are
+  host-only, so browsers never send them to app hosts, and the API's origin
+  checks refuse requests whose `Origin` or `Sec-Fetch-Site` is an app origin.
+  Chromium refuses `Domain=localhost` cookies set by app script (verified;
+  other browsers expected via public-suffix handling, untested). In open auth a
+  request with more than one `saturn_user` cookie gets `401`.
 
 `POST /demos/{id}/http` body: `{method, path, headers?, body_base64?}`
 (unknown fields rejected). `method` is GET/HEAD/POST/PUT/PATCH/DELETE/OPTIONS;

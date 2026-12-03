@@ -16,6 +16,14 @@
 # bound to 8080 + serving from the in-container static asset path.
 # `flush_interval -1` on /api/* keeps SSE streams un-buffered.
 
+# Self-host private app-preview origins (app-<id>.localhost): every path goes
+# to Saturn, which gates them by capability cookie and refuses other names.
+http://*.localhost:8080 {
+	reverse_proxy localhost:3000 {
+		flush_interval -1
+	}
+}
+
 :8080 {
 	# Proxied, not self-answered: health must mean the runtime listens, else
 	# selfhost opens the browser (and Fly routes traffic) onto /api 502s.

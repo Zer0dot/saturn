@@ -578,8 +578,33 @@ PY"#
         .oneshot(common::get_req(viewer, &human))
         .await
         .unwrap();
-    assert_eq!(allowed.status(), StatusCode::OK);
+    assert_eq!(allowed.status(), StatusCode::SEE_OTHER);
     let id = publication["id"].as_str().unwrap();
+    let location = allowed.headers()["location"].to_str().unwrap();
+    let app_host = format!("app-{id}.localhost");
+    let enter = location
+        .strip_prefix(&format!("http://{app_host}"))
+        .expect(location);
+    let app_get = |path: &str, cookie: &str| {
+        axum::http::Request::get(path)
+            .header("host", &app_host)
+            .header("cookie", cookie)
+            .body(axum::body::Body::empty())
+            .unwrap()
+    };
+    let entered = app.clone().oneshot(app_get(enter, "")).await.unwrap();
+    assert_eq!(entered.status(), StatusCode::OK);
+    let capability = cookie(&entered);
+    let page = app
+        .clone()
+        .oneshot(app_get("/", &capability))
+        .await
+        .unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(page.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    assert_eq!(&bytes[..], b"hello managed app");
     let proxied = app.clone().oneshot(common::json_req(Method::POST,&format!("/api/v1/demos/{id}/http"),&human,
         &json!({"method":"GET","path":"/","headers":{"cookie":"fake-human-cookie","authorization":"secret","x-forwarded-host":"core","x-saturn-tailnet-proof":"must-not-reach-app"},"body_base64":""}))).await.unwrap();
     assert_eq!(proxied.status(), StatusCode::OK);

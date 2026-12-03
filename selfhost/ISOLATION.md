@@ -160,6 +160,39 @@ no public-sharing route or toggle. Any future public exposure must remain a
 separate human-only decision. A shared worker does not isolate demos from
 other agents inside that worker.
 
+### Private app origins (native and VM)
+
+On a loopback browser, self-host previews of the default canvas instead open on
+their own origin, `http://app-<id>.localhost:<port>`; browsers resolve
+`*.localhost` to loopback, so no DNS or TLS is involved. Caddy sends every
+`*.localhost` request to Saturn, which proxies only to the registered app and
+refuses its own API, webhook and health routes on those hosts.
+
+- **Capability.** Only the authenticated, same-origin `/demos/<id>/view` route
+  mints a random one-time ticket (60 s, bound to that app). The app host trades
+  it for a signed, host-only, `HttpOnly`, `SameSite=Strict` cookie that admits
+  only that app. It is signed with a key derived only for grants, and Saturn
+  removes it before proxying, so the app never sees it.
+- **Saturn credentials stay home.** `saturn_user`, `__Host-saturn_session` and
+  `saturn_operator` carry no `Domain`, so browsers never send them to an app
+  host. `localhost` and `app-<id>.localhost` are different sites, and the
+  API's `Origin`/`Sec-Fetch-Site` checks reject app-origin requests. App
+  `Set-Cookie` headers with a `Domain` attribute are dropped. Chromium was
+  verified to refuse `Domain=localhost` cookies set from app script; other
+  browsers are expected to by public-suffix handling but are untested. In
+  open auth, a request carrying two `saturn_user` cookies is unauthenticated.
+- **Containment.** Saturn replaces the app's CSP: same-origin content, scripts
+  and styles from five public CDNs only (cdnjs, jsDelivr `/npm/`, unpkg,
+  Tailwind CDN, jQuery CDN), connections only to the app's own origin, and
+  framing only by the loopback Saturn origin. Each app's cookies stay on its
+  own host, so one app cannot act on another with credentials. Service-worker
+  script requests are refused, so no worker can serve pages without Saturn's
+  headers.
+- **Limits.** The tab is top-level: a `SameSite=Strict` cookie is not sent
+  inside a cross-site frame. Remote browsers, non-default canvases and hosted
+  tenants keep the opaque viewer, where modules, cookies and storage do not
+  work.
+
 ## Required verification
 
 `docker/tests/packaging-smoke.py` must run on a disposable namespace-capable

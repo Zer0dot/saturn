@@ -936,3 +936,160 @@ mod local_canvas {
         .await;
     }
 }
+
+const APP_HOST: &str = "app-0b3c8f0e-7a6d-4e7b-9c1a-2f3e4d5c6b7a.localhost";
+
+fn browser_req(
+    method: Method,
+    path: &str,
+    host: &str,
+    cookie: &str,
+    origin: Option<&str>,
+    site: Option<&str>,
+) -> Request<Body> {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", host)
+        .header("cookie", cookie)
+        .header("content-type", "application/json");
+    if let Some(origin) = origin {
+        request = request.header("origin", origin);
+    }
+    if let Some(site) = site {
+        request = request.header("sec-fetch-site", site);
+    }
+    request
+        .body(Body::from(
+            serde_json::json!({"display_name": "app", "existing": true}).to_string(),
+        ))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn saturn_session_cookies_are_host_only_so_app_hosts_never_receive_them() {
+    let (app, _) = test_app().await;
+    let response = app
+        .clone()
+        .oneshot(json_req(
+            Method::POST,
+            "/api/v1/login",
+            "",
+            &serde_json::json!({ "display_name": "human", "existing": true }),
+        ))
+        .await
+        .unwrap();
+    let identity = response.headers()["set-cookie"].to_str().unwrap();
+    let operator = exchange(&app, &cookie(&response), TEST_OPERATOR_TOKEN).await;
+    let operator = operator.headers()["set-cookie"].to_str().unwrap();
+    for header in [identity, operator] {
+        let lowered = header.to_ascii_lowercase();
+        assert!(!lowered.contains("domain"), "{header}");
+        assert!(lowered.contains("httponly"), "{header}");
+    }
+    #[cfg(feature = "hosted")]
+    assert!(identity.starts_with("__Host-saturn_session="));
+    #[cfg(not(feature = "hosted"))]
+    assert!(identity.starts_with("saturn_user="));
+}
+
+#[tokio::test]
+async fn app_origins_cannot_drive_or_read_the_saturn_api() {
+    let mut config = common::test_config();
+    config.selfhost.native = true;
+    let (app, pool) = common::test_app_with_config(config).await;
+    let authority = human_cookie(&app).await;
+    let app_origin = format!("http://{APP_HOST}:8080");
+    for (origin, site) in [
+        (Some(app_origin.as_str()), Some("same-site")),
+        (Some(app_origin.as_str()), Some("cross-site")),
+        (Some(app_origin.as_str()), None),
+        (None, Some("same-site")),
+    ] {
+        for (method, path) in [
+            (Method::POST, "/api/v1/agents"),
+            (Method::POST, "/api/v1/dispatcher/pause"),
+            (Method::POST, "/api/v1/login"),
+            (Method::GET, "/api/v1/graph"),
+            (Method::GET, "/api/v1/demos/x/view"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(browser_req(
+                    method,
+                    path,
+                    "localhost:8080",
+                    &authority,
+                    origin,
+                    site,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path} {site:?}");
+            assert_eq!(
+                body_json(response).await["code"],
+                "management_origin_required"
+            );
+        }
+    }
+    let app_host = format!("{APP_HOST}:8080");
+    for host in [
+        app_host.as_str(),
+        "foo.localhost:8080",
+        "LOCALHOST.localhost",
+    ] {
+        for (method, path) in [
+            (Method::GET, "/api/v1/graph"),
+            (Method::POST, "/api/v1/agents"),
+            (Method::GET, "/health"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(browser_req(
+                    method,
+                    path,
+                    host,
+                    &authority,
+                    Some(&format!("http://{host}")),
+                    Some("same-origin"),
+                ))
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    response.status(),
+                    StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+                ),
+                "{host}{path}"
+            );
+            let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+                .await
+                .unwrap();
+            assert!(serde_json::from_slice::<serde_json::Value>(&body).is_err());
+        }
+    }
+    assert!(saturn::db::list_agents(&pool, None, false)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[cfg(not(feature = "hosted"))]
+#[tokio::test]
+async fn a_planted_second_identity_cookie_is_unauthenticated() {
+    let (app, _) = test_app().await;
+    let authority = human_cookie(&app).await;
+    let ok = app
+        .clone()
+        .oneshot(get_req("/api/v1/me", &authority))
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    let planted = format!("saturn_user=planted; {authority}");
+    let response = app
+        .clone()
+        .oneshot(get_req("/api/v1/me", &planted))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}

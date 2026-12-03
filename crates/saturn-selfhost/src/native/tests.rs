@@ -243,6 +243,12 @@ fn caddyfile_binds_loopback_and_routes_like_the_tenant() {
     assert!(file.contains("try_files {path} /index.html"));
     assert!(file.contains("admin off"));
     assert!(!file.contains("3200"), "no multi-canvas supervisor route");
+    assert!(
+        file.contains(
+            "http://*.localhost:8080 {\n\tbind 127.0.0.1\n\treverse_proxy 127.0.0.1:3000 {"
+        ),
+        "{file}"
+    );
 
     let lan = Ipv4Addr::new(192, 168, 1, 5);
     let file = caddyfile(9000, lan, 3000, 3100, web).unwrap();
@@ -284,6 +290,95 @@ fn caddyfile_is_accepted_by_a_real_caddy() {
     );
     let json = String::from_utf8_lossy(&out.stdout);
     assert!(json.contains("127.0.0.1:18080"), "{json}");
+}
+
+fn canned_upstream(reply: &'static str) -> u16 {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+        }
+    });
+    port
+}
+
+fn get_via(port: u16, host: &str, path: &str) -> String {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut out = String::new();
+    stream.read_to_string(&mut out).unwrap();
+    out
+}
+
+#[test]
+fn real_caddy_sends_every_app_host_path_to_saturn_only() {
+    let Some(caddy) = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|d| d.join("caddy"))
+        .find(|p| p.is_file())
+    else {
+        eprintln!("caddy not on PATH; skipping routing check");
+        return;
+    };
+    let dir = scratch();
+    let web = dir.join("web");
+    fs::create_dir_all(&web).unwrap();
+    fs::write(web.join("index.html"), "spa").unwrap();
+    let (api, viz) = (canned_upstream("api"), canned_upstream("viz"));
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let path = dir.join("Caddyfile");
+    fs::write(
+        &path,
+        caddyfile(port, Ipv4Addr::LOCALHOST, api, viz, &web).unwrap(),
+    )
+    .unwrap();
+    let mut child = Command::new(caddy)
+        .args(["run", "--adapter", "caddyfile", "--config"])
+        .arg(&path)
+        .env("XDG_CONFIG_HOME", dir.join("xdg-config"))
+        .env("XDG_DATA_HOME", dir.join("xdg-data"))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let ready = (0..200).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+    });
+    let app = format!("app-0b3c8f0e-7a6d-4e7b-9c1a-2f3e4d5c6b7a.localhost:{port}");
+    let saturn = format!("localhost:{port}");
+    let results = ready.then(|| {
+        [
+            (app.as_str(), "/", "api"),
+            (app.as_str(), "/ws", "api"),
+            (app.as_str(), "/x.js", "api"),
+            (saturn.as_str(), "/ws", "viz"),
+            (saturn.as_str(), "/api/v1/graph", "api"),
+            (saturn.as_str(), "/", "spa"),
+        ]
+        .map(|(host, path, want)| (host, path, want, get_via(port, host, path)))
+    });
+    let _ = child.kill();
+    let _ = child.wait();
+    for (host, path, want, got) in results.expect("caddy did not start") {
+        assert!(got.ends_with(want), "{host}{path}: {got}");
+    }
 }
 
 #[test]

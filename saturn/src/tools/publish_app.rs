@@ -9,7 +9,7 @@ use std::path::PathBuf;
 pub fn tool() -> Tool {
     Tool::new("publish_app")
         .with_description(
-            "Show a running app to humans in a private opaque-origin frame you cannot see; verify it yourself (curl, server log) first. Relative assets/fetch/SSE/WS and in-frame fragment links work; no cookies/storage/SW/document navigation/external URLs.",
+            "Show a running app to humans in a private preview you cannot see; verify it yourself first. Local self-host browser: own origin (modules, cookies, storage); external scripts only from cdnjs.cloudflare.com, cdn.jsdelivr.net/npm, unpkg.com, cdn.tailwindcss.com, code.jquery.com. Otherwise: opaque frame, relative assets/fetch/SSE/WS only.",
         )
         .with_schema(json!({
             "type": "object", "additionalProperties": false,
@@ -83,11 +83,19 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             ToolResult::Success(json!({
                 "id": id,
                 "viewer_path": format!("{}/demos/{id}/view", ctx.api.api_base()),
-                "markdown": format!("[Open isolated app preview]({}/demos/{id}/view)", ctx.api.api_base()),
-                "limitations": "Private human-authenticated preview only; no public sharing toggle. App-relative HTTP/SSE/WS and in-frame fragment links only; no cookies/storage/SW/document navigation. Shared agent network domain, not strong per-agent listener isolation."
+                "markdown": format!("[Open app preview]({}/demos/{id}/view)", ctx.api.api_base()),
+                "limitations": limitations(ctx.demos.private_origins()),
             }))
         }
         Err(error) => ToolResult::Error(format!("App publication failed: {error}")),
+    }
+}
+
+fn limitations(private_origin: bool) -> &'static str {
+    if private_origin {
+        "Private human-authenticated preview; no public sharing toggle. Opened from a browser on the Saturn machine it gets its own origin: same-app HTTP/SSE/WS, ES modules, cookies and storage work; external scripts/styles only from cdnjs.cloudflare.com, cdn.jsdelivr.net/npm, unpkg.com, cdn.tailwindcss.com, code.jquery.com and Google Fonts; connections only to the app itself. Remote browsers get a sandboxed frame without modules, cookies or storage. Shared agent network domain, not strong per-agent listener isolation."
+    } else {
+        "Private human-authenticated preview only; no public sharing toggle. App-relative HTTP/SSE/WS and in-frame fragment links only; no cookies/storage/SW/document navigation. Shared agent network domain, not strong per-agent listener isolation."
     }
 }
 
@@ -123,6 +131,18 @@ pub(crate) async fn finish_publication(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn description_and_private_origin_result_name_every_allowed_cdn() {
+        let description = tool().description.unwrap();
+        for cdn in crate::api::demos::origin::SCRIPT_CDNS {
+            let host = cdn.trim_start_matches("https://").trim_end_matches('/');
+            assert!(description.contains(host), "{host}");
+            assert!(limitations(true).contains(host), "{host}");
+            assert!(!limitations(false).contains(host), "{host}");
+        }
+        assert!(limitations(false).contains("no cookies/storage"));
+    }
 
     #[test]
     fn no_destination_or_caller_attribution_can_be_registered() {
