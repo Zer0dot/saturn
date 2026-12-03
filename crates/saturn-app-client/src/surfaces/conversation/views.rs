@@ -190,7 +190,7 @@ pub fn Conversation(
                         }
                     }
                 }
-                if display.entries.is_empty() && matches!(display.history, HistoryState::Ready { .. }) {
+                if display.entries.is_empty() && display.queue.is_empty() && matches!(display.history, HistoryState::Ready { .. }) {
                     p { class: "cv-empty", "Start a conversation" }
                 }
                 for (index, entry) in display.entries.iter().enumerate() {
@@ -243,25 +243,9 @@ pub fn Conversation(
                 if display.working && !trailing_requests {
                     WorkingStatus { working: true }
                 }
-                }
-            }
-            if let ScrollState::Reading { unseen } = display.scroll {
-                div { class: "cv-jump",
-                    ActionButton { label: if unseen > 0 { format!("Jump to latest · {unseen} new") } else { "Jump to latest".into() },
-                        onclick: move |_| {
-                            scroll.jump(&jump_id);
-                            on_intent.call(ConversationIntent::JumpLatest);
-                        } }
-                }
-            }
-            }
-            div { class: "cv-sr-only cv-queue-status", role: "status", aria_live: "polite", aria_atomic: "true", "{queue_notice}" }
-            if !display.queue.is_empty() {
-                section { class: "cv-queue", id: queue_id.clone(), aria_label: "Queued messages",
-                    h2 { "Queued · {display.queue.len()}" }
-                    if can_clear_queue {
-                        ActionButton { label: "Clear all", onclick: move |_| on_intent.call(ConversationIntent::ClearQueue) }
-                    }
+                if !display.queue.is_empty() {
+                section { class: "cv-entry cv-queue", id: queue_id.clone(), aria_label: "Queued messages",
+                    h2 { class: "cv-sr-only", "Queued · {display.queue.len()}" }
                     for queued in &display.queue {
                         div { class: "cv-queue-item", key: "{queued.message.id}", id: format!("{queue_id}-{}", queued.message.id),
                             "data-queue-id": queued.message.id.clone(), tabindex: "-1", role: "group",
@@ -289,8 +273,26 @@ pub fn Conversation(
                             }
                         }
                     }
+                    if can_clear_queue && display.queue.len() > 1 {
+                        div { class: "cv-actions",
+                            ActionButton { label: "Clear all", onclick: move |_| on_intent.call(ConversationIntent::ClearQueue) }
+                        }
+                    }
+                }
+                }
                 }
             }
+            if let ScrollState::Reading { unseen } = display.scroll {
+                div { class: "cv-jump",
+                    ActionButton { label: if unseen > 0 { format!("Jump to latest · {unseen} new") } else { "Jump to latest".into() },
+                        onclick: move |_| {
+                            scroll.jump(&jump_id);
+                            on_intent.call(ConversationIntent::JumpLatest);
+                        } }
+                }
+            }
+            }
+            div { class: "cv-sr-only cv-queue-status", role: "status", aria_live: "polite", aria_atomic: "true", "{queue_notice}" }
         }
     }
 }

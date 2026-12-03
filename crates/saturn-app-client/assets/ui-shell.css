@@ -154,7 +154,6 @@
 .saturn-ui .ui-shell-menu-error { margin: 7px 10px; font-size: 11px; color: var(--ui-danger); }
 .saturn-ui .ui-shell-action-error { position: absolute; right: 0; top: 42px; color: var(--ui-danger); font-size: 12px; }
 .saturn-ui .ui-shell-conversation { position: relative; grid-row: 2; left: var(--ui-shell-content-start); width: calc(100% - var(--ui-shell-content-start) - var(--ui-shell-drawer)); top: auto; bottom: auto; min-width: 0; min-height: 0; margin-bottom: 0; overflow: hidden; transition: opacity 400ms; }
-.saturn-ui .ui-shell-conversation > .ui-conversation.cv-fill-parent > .cv-queue { width: var(--ui-shell-column); max-width: none; margin-left: var(--ui-shell-transcript-inset); margin-right: 0; }
 .saturn-ui .ui-shell-conversation .cv-message-actions { max-width: 100%; align-items: center; }
 .saturn-ui .ui-shell-conversation .cv-message-actions > button { flex-shrink: 0; }
 .saturn-ui .ui-shell-conversation .cv-message-date { flex: 0 1 auto; min-width: 0; color: var(--ui-muted); font-size: 10px; line-height: 14px; overflow-wrap: anywhere; }

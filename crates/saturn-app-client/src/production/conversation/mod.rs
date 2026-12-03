@@ -215,9 +215,7 @@ pub(super) fn use_conversation(
                 conv_history.retry += 1;
             }
             ConversationIntent::JumpLatest => {
-                let id = conv_history.view.peek().id.clone();
-                conv_history.view.write().following.insert(id, true);
-                conv_history.view.write().unseen = 0;
+                conv_history.view.write().follow_latest();
             }
             ConversationIntent::ReadingPositionChanged {
                 conversation_id,
@@ -292,6 +290,7 @@ pub(super) fn use_conversation(
         }
     });
     let composer_actions = actions;
+    let history_follow = history.clone();
     let composer_key = actions.key();
     let on_composer = use_callback(move |intent: ComposerIntent| {
         let key = composer_actions.key();
@@ -319,7 +318,7 @@ pub(super) fn use_conversation(
                 if ask_question(&source).is_some() {
                     asks.submit(key, source);
                 } else {
-                    composer_actions.submit(key);
+                    submit_and_follow(history_follow.view, || composer_actions.submit(key));
                 }
             }
             ComposerIntent::CancelUploadWait => {
@@ -659,4 +658,50 @@ fn focus_request(id: &str) {
     }
     #[cfg(not(target_arch = "wasm32"))]
     let _ = id;
+}
+
+fn submit_and_follow(mut view: Signal<history::View>, submit: impl FnOnce() -> bool) {
+    if submit() {
+        view.write().follow_latest();
+    }
+}
+
+#[cfg(test)]
+mod submit_follow_tests {
+    use super::*;
+
+    fn run(accepted: bool) -> (Option<bool>, usize) {
+        #[component]
+        fn Root(accepted: bool) -> Element {
+            let view = use_signal(|| {
+                let mut view = history::View::default();
+                view.id = "a".into();
+                view.unseen = 2;
+                view.following.insert("a".into(), false);
+                view
+            });
+            submit_and_follow(view, || accepted);
+            let view = view.peek();
+            let out = format!("{:?}|{}", view.following.get("a"), view.unseen);
+            rsx! { "{out}" }
+        }
+        let mut dom = VirtualDom::new_with_props(Root, RootProps { accepted });
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        let (following, unseen) = html.split_once('|').unwrap();
+        (
+            match following {
+                "Some(true)" => Some(true),
+                "Some(false)" => Some(false),
+                _ => None,
+            },
+            unseen.parse().unwrap(),
+        )
+    }
+
+    #[test]
+    fn accepted_submit_follows_latest_and_rejected_does_not() {
+        assert_eq!(run(true), (Some(true), 0));
+        assert_eq!(run(false), (Some(false), 2));
+    }
 }

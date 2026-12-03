@@ -7,7 +7,6 @@
 .saturn-ui .ui-conversation.cv-fill-parent > .cv-scrollport { flex:1 1 0; min-height:0; overflow:hidden; }
 .saturn-ui .ui-conversation.cv-fill-parent > .cv-scrollport > .cv-transcript { position:relative; height:100%; min-height:0; max-height:none; }
 .saturn-ui .ui-conversation.cv-fill-parent > :is(.cv-connection,.cv-queue-status) { flex: 0 0 auto; }
-.saturn-ui .ui-conversation.cv-fill-parent > .cv-queue { flex: 0 1 auto; min-height: 0; max-height: 45%; width: 100%; overflow-y: auto; }
 .saturn-ui .ui-conversation .cv-transcript:focus-visible, .saturn-ui .ui-conversation.cv-request:focus-visible { outline: 2px solid var(--ui-focus); outline-offset: 2px; }
 .saturn-ui .ui-conversation .cv-entry { max-width: 740px; margin: 0 auto 24px; min-width: 0; }
 .saturn-ui .ui-conversation .cv-message-entry { margin-bottom: 39px; }
@@ -36,11 +35,8 @@
 .saturn-ui .ui-conversation .cv-jump { position:absolute; left:0; right:0; bottom:8px; display:flex; justify-content:center; pointer-events:none; }
 .saturn-ui .ui-conversation .cv-jump > button { pointer-events:auto; }
 .saturn-ui .ui-conversation .cv-connection { text-align: center; background: var(--ui-surface); padding: 8px; color: var(--ui-muted); font-size: 12px; }
-.saturn-ui .ui-conversation .cv-queue { border-top: 1px solid var(--ui-divider); max-width: 740px; margin: auto; padding: 12px 16px; }
-.saturn-ui .ui-conversation .cv-queue h2 { font-size: 11px; font-weight: 600; color: var(--ui-muted); margin: 0 0 8px; }
-.saturn-ui .ui-conversation .cv-queue-item { border-left: 2px solid var(--ui-border); padding: 0 0 12px 12px; margin-bottom: 12px; }
-.saturn-ui .ui-conversation .cv-queue-item .cv-human { margin: 0; align-items: stretch; }
-.saturn-ui .ui-conversation .cv-queue-item .cv-human-bubble { max-width: 100%; background: var(--ui-surface); border-radius: var(--ui-radius-control); }
+.saturn-ui .ui-conversation .cv-queue-item { margin-bottom: 12px; }
+.saturn-ui .ui-conversation .cv-queue-item .cv-human-bubble .cv-prose { opacity: .65; }
 .saturn-ui .ui-conversation .cv-queue-item .cv-edit-button { align-self: end; }
 .saturn-ui .ui-conversation .cv-actions { display: flex; gap: 8px; align-items: center; justify-content: flex-end; flex-wrap: wrap; }
 .saturn-ui .ui-conversation .cv-inline-edit { width: min(100%, 650px); border: 1px solid var(--ui-border); border-radius: var(--ui-radius-panel); padding: 12px; background: var(--ui-panel); }

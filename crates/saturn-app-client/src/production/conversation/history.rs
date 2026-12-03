@@ -38,6 +38,12 @@ pub(super) struct View {
 }
 
 impl View {
+    pub fn follow_latest(&mut self) {
+        let id = self.id.clone();
+        self.following.insert(id, true);
+        self.unseen = 0;
+    }
+
     fn older_cursor(&self) -> Option<OlderCursor> {
         self.epoch.map(|epoch| OlderCursor {
             session: epoch.session,
@@ -2485,5 +2491,23 @@ mod projection_tests {
             assert!(!selected.live);
             assert!(selected.reasoning.is_none());
         });
+    }
+}
+
+#[cfg(test)]
+mod follow_latest_tests {
+    use super::View;
+
+    #[test]
+    fn sending_while_scrolled_up_resumes_following_and_clears_unseen() {
+        let mut view = View {
+            id: "a".into(),
+            unseen: 3,
+            ..View::default()
+        };
+        view.following.insert("a".into(), false);
+        view.follow_latest();
+        assert_eq!(view.following.get("a"), Some(&true));
+        assert_eq!(view.unseen, 0);
     }
 }

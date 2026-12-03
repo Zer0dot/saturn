@@ -324,8 +324,9 @@ impl Actions {
         }
     }
 
-    pub fn submit(self, key: String) {
-        self.submit_kind(key, false);
+    pub fn submit(self, key: String) -> bool {
+        self.submit_kind(key.clone(), false);
+        self.flow.peek().busy(&key)
     }
 
     fn submit_kind(mut self, key: String, only_create: bool) {

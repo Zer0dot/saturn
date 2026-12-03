@@ -1720,3 +1720,109 @@ fn streaming_status_and_settled_actions_share_the_out_of_flow_footer_slot() {
             .contains("position")
     );
 }
+
+fn queued(id: &str) -> QueuedMessage {
+    QueuedMessage {
+        can_delete: false,
+        message: HumanMessage {
+            id: id.into(),
+            ..message("viewer")
+        },
+        state: QueueState::Queued,
+        can_send_now: false,
+    }
+}
+
+#[test]
+fn queued_messages_render_as_ghost_bubbles_after_history_without_separator() {
+    let html = render(|| {
+        let mut display = conversation();
+        display
+            .entries
+            .push(TranscriptEntry::Human(message("viewer")));
+        display.queue.push(queued("queued-a"));
+        rsx! { Conversation { display, on_intent: |_| {} } }
+    });
+    let history = html.find("data-entry-id=\"human-1\"").unwrap();
+    let item = html.find("data-queue-id=\"queued-a\"").unwrap();
+    let status = html.find("cv-queue-status").unwrap();
+    assert!(history < item && item < status);
+    assert!(html[item..status].contains("cv-human-bubble"));
+    assert!(html.contains("class=\"cv-entry cv-queue\""));
+    assert!(!html.contains("Start a conversation"));
+}
+
+#[test]
+fn queued_message_moves_to_history_once_when_processed() {
+    let queued_html = render(|| {
+        let mut display = conversation();
+        display.queue.push(queued("m1"));
+        rsx! { Conversation { display, on_intent: |_| {} } }
+    });
+    assert_eq!(queued_html.matches("data-message-id=\"m1\"").count(), 1);
+    assert!(queued_html.contains("data-queue-id=\"m1\""));
+    let processed = render(|| {
+        let mut display = conversation();
+        display.entries.push(TranscriptEntry::Human(HumanMessage {
+            id: "m1".into(),
+            ..message("viewer")
+        }));
+        rsx! { Conversation { display, on_intent: |_| {} } }
+    });
+    assert_eq!(processed.matches("data-message-id=\"m1\"").count(), 1);
+    assert!(processed.contains("data-entry-id=\"m1\""));
+    assert!(!processed.contains("data-queue-id"));
+    assert!(!processed.contains("class=\"cv-entry cv-queue\""));
+}
+
+#[test]
+fn clear_all_needs_two_queued_messages() {
+    let one = render(|| {
+        let mut display = conversation();
+        display.queue.push(queued("a"));
+        rsx! { Conversation { display, can_clear_queue: true, on_intent: |_| {} } }
+    });
+    assert!(!one.contains(">Clear all<"));
+    let two = render(|| {
+        let mut display = conversation();
+        display.queue.push(queued("a"));
+        display.queue.push(queued("b"));
+        rsx! { Conversation { display, can_clear_queue: true, on_intent: |_| {} } }
+    });
+    assert!(two.contains(">Clear all<"));
+}
+
+#[test]
+fn queue_css_has_no_separator_and_dims_only_the_bubble() {
+    let css = include_str!("../../../assets/ui-conversation.css");
+    let shell = include_str!("../../../assets/ui-shell.css");
+    for line in css.lines().chain(shell.lines()) {
+        if line.contains(".cv-queue") {
+            assert!(!line.contains("border-top"), "{line}");
+        }
+    }
+    let item = css
+        .lines()
+        .find(|l| l.contains(".cv-queue-item {"))
+        .unwrap();
+    assert!(!item.contains("opacity"));
+    let bubble = css
+        .lines()
+        .find(|l| l.contains(".cv-queue-item .cv-human-bubble .cv-prose"))
+        .unwrap();
+    assert!(bubble.contains("opacity"));
+}
+
+#[test]
+fn queued_messages_render_in_send_order() {
+    let html = render(|| {
+        let mut display = conversation();
+        display.queue.push(queued("first"));
+        display.queue.push(queued("second"));
+        rsx! { Conversation { display, on_intent: |_| {} } }
+    });
+    assert!(
+        html.find("data-queue-id=\"first\"").unwrap()
+            < html.find("data-queue-id=\"second\"").unwrap()
+    );
+}
