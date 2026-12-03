@@ -243,6 +243,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Seed sentinel system user: owns BYOK provider-key rows (owner_user_id
     // FK), filtered from GET /users so it's never an assignable participant.
     saturn::db::ensure_system_user(&pool).await?;
+    if let Err(error) = saturn::agent_processes::instance(&pool).await {
+        tracing::warn!(%error, "process owner marker unavailable; the sweep retries");
+    }
     saturn::tools::agent_ns::require_native_approval(&pool, &config)
         .await
         .map_err(|e| format!("FATAL: native startup refused: {e}"))?;

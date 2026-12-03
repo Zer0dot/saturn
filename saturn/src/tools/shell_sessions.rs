@@ -89,6 +89,20 @@ impl ShellRuntime {
             .map(|s| s.prompt_state())
             .collect()
     }
+    /// Leader pids of the owner's running shell sessions.
+    pub(crate) fn live_leaders(&self, owner: &str) -> Vec<u32> {
+        self.0
+            .live
+            .lock()
+            .unwrap()
+            .get(owner)
+            .into_iter()
+            .flatten()
+            .filter_map(std::sync::Weak::upgrade)
+            .filter(|s| !s.done.load(Ordering::SeqCst))
+            .filter_map(|s| s.leader)
+            .collect()
+    }
     pub(crate) fn manager(&self) -> Arc<Manager> {
         self.0.clone()
     }
@@ -113,6 +127,7 @@ struct CapturedOutput {
 pub(crate) struct Session {
     pub id: String,
     owner: String,
+    leader: Option<u32>,
     last_used: Mutex<Instant>,
     pub managed: AtomicBool,
     pushed: AtomicBool,
@@ -338,6 +353,7 @@ impl Manager {
         let session = Arc::new(Session {
             id: uuid::Uuid::new_v4().to_string(),
             owner: ctx.agent_id.into(),
+            leader: child.id(),
             last_used: Mutex::new(Instant::now()),
             managed: AtomicBool::new(false),
             pushed: AtomicBool::new(false),
@@ -436,6 +452,7 @@ mod tests {
         let session = Arc::new(Session {
             id: uuid::Uuid::new_v4().to_string(),
             owner: agent.id.clone(),
+            leader: None,
             last_used: Mutex::new(Instant::now()),
             managed: AtomicBool::new(false),
             pushed: AtomicBool::new(false),

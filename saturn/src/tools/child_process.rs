@@ -34,7 +34,7 @@ impl OwnedProcess {
         }
     }
 
-    #[cfg(test)]
+    /// Leader pid for display filtering only; never a signalling authority.
     pub(crate) fn id(&self) -> Option<u32> {
         self.child.as_ref().and_then(Child::id)
     }

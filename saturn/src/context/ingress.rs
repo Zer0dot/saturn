@@ -156,6 +156,31 @@ pub(crate) fn archive_receipt(
     ))
 }
 
+/// The newest user turn without runtime process or truncation notices, which
+/// are not the user's request.
+fn latest_user_turn(messages: &[ChatMessage]) -> Option<ChatMessage> {
+    messages
+        .iter()
+        .rev()
+        .filter(|message| message.role == genai::chat::ChatRole::User)
+        .find_map(|message| {
+            let parts: Vec<ContentPart> = message
+                .content
+                .parts()
+                .iter()
+                .filter(|part| !matches!(part, ContentPart::Text(text) if is_runtime_notice(text)))
+                .cloned()
+                .collect();
+            (!parts.is_empty())
+                .then(|| ChatMessage::user(genai::chat::MessageContent::from_parts(parts)))
+        })
+}
+
+fn is_runtime_notice(text: &str) -> bool {
+    crate::agent_processes::is_note_text(text)
+        || crate::executor::is_truncation_notice(&ChatMessage::user(text))
+}
+
 pub(crate) fn compaction_source(messages: &[ChatMessage]) -> std::io::Result<String> {
     // Opaque protocol state must never become readable archive or summary text.
     let mut source = messages.to_vec();
@@ -335,13 +360,8 @@ pub(crate) fn bound_messages(
         .collect::<Vec<_>>();
     let source = compaction_source(&history)?;
     let receipt = archive_receipt(&source, archive, "Aggregate history archive")?;
-    let latest = history
-        .iter()
-        .rfind(|message| {
-            message.role == genai::chat::ChatRole::User
-                && !crate::executor::is_truncation_notice(message)
-        })
-        .map(|message| compaction_source(std::slice::from_ref(message)))
+    let latest = latest_user_turn(&history)
+        .map(|message| compaction_source(std::slice::from_ref(&message)))
         .transpose()?
         .unwrap_or_default();
     let text = bound_text(&format!("[Bounded aggregate historical context; prior tool records are not live calls.]\n{receipt}\nLatest user context:\n{latest}"), input_budget, Some(archive))?;
@@ -446,12 +466,8 @@ pub(crate) fn recover_request(
         .collect::<Vec<_>>();
     let source = compaction_source(&messages[1..])?;
     let receipt = archive_receipt(&source, archive, "Recovered history archive")?;
-    let latest = messages[1..].iter().rfind(|message| {
-        message.role == genai::chat::ChatRole::User
-            && !crate::executor::is_truncation_notice(message)
-    });
-    let recent = latest
-        .map(|message| compaction_source(std::slice::from_ref(message)))
+    let recent = latest_user_turn(&messages[1..])
+        .map(|message| compaction_source(std::slice::from_ref(&message)))
         .transpose()?
         .unwrap_or_default();
     let text = format!("[Bounded historical context after compaction; prior tool records are not live calls.]\n{receipt}\nLatest user context:\n{recent}");
@@ -527,6 +543,23 @@ pub(crate) fn check_request_accounting(
 mod tests {
     use super::*;
     use genai::chat::{MessageContent, ToolCall, ToolResponse};
+
+    #[test]
+    fn latest_user_context_is_never_a_process_or_truncation_notice() {
+        let note = "[runtime] Your background processes still running (1): 7 `sleep`.";
+        let merged = ChatMessage::user(MessageContent::from_parts(vec![
+            ContentPart::from_text("deploy it"),
+            ContentPart::from_text(note),
+        ]));
+        let messages = [
+            merged,
+            ChatMessage::assistant("done"),
+            ChatMessage::user(note),
+            crate::executor::truncation_notice(),
+        ];
+        let latest = latest_user_turn(&messages).unwrap();
+        assert_eq!(latest.content.joined_texts().as_deref(), Some("deploy it"));
+    }
 
     #[test]
     fn provenance_index_preserves_exact_typed_shape_and_first_match() {

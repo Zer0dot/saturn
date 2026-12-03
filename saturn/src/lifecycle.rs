@@ -341,6 +341,8 @@ fn terminate_inner<'a>(
             )
             .await
             .unwrap_or(0);
+            // After waiters are released; before the workspace they may hold.
+            crate::agent_processes::reap_terminated(&owned_pool, &id).await;
             let (workspace_cleaned, workspace_removed) =
                 cleanup_workspace_locked(&owned_pool, &owned_workspace, &id).await;
             Ok::<_, sqlx::Error>(TerminateOutcome {

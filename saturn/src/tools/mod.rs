@@ -39,6 +39,7 @@ mod list_watchers;
 pub mod mcp_catalog;
 pub(crate) mod native_exec;
 pub mod oneshot;
+pub mod processes;
 pub mod protected;
 pub mod publish_app;
 pub mod read_file;

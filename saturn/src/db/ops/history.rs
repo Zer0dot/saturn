@@ -545,11 +545,15 @@ pub async fn get_history_messages(
     .await?;
 
     let mut out = Vec::with_capacity(parent_rows.len() + own_rows.len());
-    for (json, _) in parent_rows {
+    for (json, from_label) in parent_rows {
         if let Ok(m) = serde_json::from_str(&json).map_err(|e| {
             warn!(agent_id = %agent_id, error = %e, "Corrupted inherited history entry, skipping");
             e
         }) {
+            // The parent's process notes describe the parent's processes.
+            if from_label.as_deref() == Some("system") && crate::agent_processes::is_note(&m) {
+                continue;
+            }
             out.push(m);
         }
     }

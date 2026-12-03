@@ -106,12 +106,38 @@ impl ExecutorContext {
             .await?;
             messages.push(outgoing);
         }
+        if !to_append.is_empty() {
+            let leaders = self.workspace_config.shells.live_leaders(&agent.id);
+            let idle = self.tools_config.bash.idle_process_reap_secs;
+            let note =
+                crate::agent_processes::changed_note(&self.pool, &agent.id, &leaders, idle).await;
+            // Its own runtime row, so later turns replay it at the same spot and
+            // the cached prefix holds.
+            if let Some(note) = note {
+                let note = ChatMessage::user(note);
+                match self
+                    .history_append_and_emit(&agent.id, &note, None, "system")
+                    .await
+                {
+                    Ok(()) => messages.push(note),
+                    Err(error) => warn!(agent_id = %agent.id, %error, "process note dropped"),
+                }
+            }
+        }
 
         // Merge adjacent user turns: a silent priority interrupt can leave two
         // consecutive user roles, which some providers reject. Content-blind.
+        // Process notes always follow a user turn; merging those is expected.
+        let note_merges = messages
+            .windows(2)
+            .filter(|pair| {
+                pair[0].role == genai::chat::ChatRole::User
+                    && crate::agent_processes::is_note(&pair[1])
+            })
+            .count();
         let merges = coalesce_consecutive_user_messages(&mut messages);
-        if merges > 0 {
-            warn!(agent_id = %agent.id, count = merges, "Coalesced adjacent user turns before LLM call");
+        if merges > note_merges {
+            warn!(agent_id = %agent.id, count = merges - note_merges, "Coalesced adjacent user turns before LLM call");
         }
 
         Ok((messages, to_append.len(), standing))
@@ -426,3 +452,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "prompt/process_note_tests.rs"]
+mod process_note_tests;

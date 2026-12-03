@@ -511,6 +511,8 @@ pub async fn claim_dispatch_turn(
     }
 }
 
+const PROCESS_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+
 fn spawn_idle_expiry_worker(
     pool: SqlitePool,
     events: broadcast::Sender<SystemEvent>,
@@ -628,6 +630,9 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
     // Exactly one owned expiry worker may wait on filesystem teardown. The
     // dispatcher continues schedules, watchers and readiness while it runs.
     let mut idle_expiry_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut process_sweep_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut next_process_sweep = std::time::Instant::now();
+    let runtime_started_at = chrono::Utc::now().timestamp();
     loop {
         // Pause gate: skip every per-tick step; executing turns finish
         // naturally. In-memory only (no restart persistence).
@@ -715,6 +720,20 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
                 interrupt_map,
                 idle_timeout_secs,
             ));
+        }
+
+        if process_sweep_task
+            .as_ref()
+            .is_none_or(|task| task.is_finished())
+            && std::time::Instant::now() >= next_process_sweep
+        {
+            next_process_sweep = std::time::Instant::now() + PROCESS_SWEEP_INTERVAL;
+            let pool = pool.clone();
+            let idle_secs = config.tools.bash.idle_process_reap_secs;
+            process_sweep_task = Some(tokio::spawn(async move {
+                let now = chrono::Utc::now().timestamp();
+                crate::agent_processes::sweep(&pool, now, runtime_started_at, idle_secs).await;
+            }));
         }
 
         match db::list_idle_workstreams(&pool).await {

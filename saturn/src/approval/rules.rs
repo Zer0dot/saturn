@@ -257,6 +257,7 @@ pub fn tier(tool: &str) -> Tier {
         | "shell_read"
         | "shell_kill"
         | "shell_list"
+        | "processes"
         | "read_upload"
         | "search_web"
         | "search_integrations"

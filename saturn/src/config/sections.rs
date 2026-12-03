@@ -198,6 +198,11 @@ pub struct BashConfig {
 
     #[serde(default)]
     pub rtk: BashRtkConfig,
+
+    /// Idle seconds before an agent's unkept background processes are
+    /// stopped; 0 disables. Termination always stops all of them.
+    #[serde(default = "default_idle_process_reap")]
+    pub idle_process_reap_secs: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -973,6 +978,9 @@ fn default_bash_yield() -> u64 {
 fn default_shell_cap() -> usize {
     64
 }
+fn default_idle_process_reap() -> u64 {
+    1800
+}
 fn default_bash_timeout() -> u64 {
     900_000 // hard deadline; yielding is independent
 }
@@ -1246,6 +1254,7 @@ impl Default for BashConfig {
             home: None,
             user_path_additions: Vec::new(),
             rtk: BashRtkConfig::default(),
+            idle_process_reap_secs: default_idle_process_reap(),
         }
     }
 }

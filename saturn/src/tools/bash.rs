@@ -111,6 +111,14 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     extra_env.extend(workspace_env(ctx.workspace_dir, ctx.shared_dir));
     let rtk_env = super::bash_rtk::stats_env(ctx.workspace_dir);
     extra_env.extend(rtk_env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    let owner_marker = crate::agent_processes::cached_marker(ctx.pool, ctx.agent_id);
+    match &owner_marker {
+        Some(marker) => extra_env.push((crate::agent_processes::OWNER_ENV, marker.as_str())),
+        None => tracing::warn!(
+            agent_id = ctx.agent_id,
+            "process owner unresolved; leftover processes will not be reaped"
+        ),
+    }
 
     let agent_ns = match super::agent_ns::try_from_bash_config(&ctx.config.bash) {
         Ok(ns) => ns,

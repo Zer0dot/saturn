@@ -2989,3 +2989,36 @@ sessions kill remaining group members when the leader exits, preserving its exit
 code. Deliberately preserved legacy gap: a command that completes before yielding
 can still leave a redirected `cmd &` child behind, as before. Named services and
 readiness management are not part of this phase.
+
+### Leftover background processes
+
+Every `bash` child carries a non-secret `AGENT_PROCESS_OWNER=<instance>/<agent id>`
+marker. The instance id is resolved once at startup, stored in `settings` and
+regenerated when the database file path changes, so a copied database never
+claims live processes; until it resolves, `bash` runs unmarked with a warning.
+Only a process whose environ is unreadable (e.g. a non-dumpable browser child)
+inherits its parent's owner. Never attributed, listed or reaped: processes with
+a controlling terminal other than the runtime's, a `DISPLAY`/`WAYLAND_DISPLAY`
+environment, or a shared-server comm (tmux, screen, emacs, catatonit, …), and any
+marked process with a readable descendant that is unmarked, foreign or
+interactive, together with its subtree, and everything a marked terminal, GUI or
+shared-server process spawns.
+
+The `processes` tool (`action`: `list` \| `stop` \| `keep` \| `unkeep`, `pids`)
+lists pid, ppid, command, age, lifetime-average CPU and the kept flag, plus
+`idle_stop_after_secs`; it only resolves the caller's processes. Kept flags
+persist in `settings` keyed by (pid, start ticks) and extend to each descendant,
+so a daemon stays kept after its kept parent exits.
+Termination (after its callbacks are failed) SIGTERMs all of an agent's processes, then SIGKILLs survivors and new
+forks after 3 s (via pidfd where available). A 30 s dispatcher sweep does the
+same for terminated agents and for this instance's processes whose agent row is
+gone, and to unkept processes of idle or errored agents once
+`[tools.bash] idle_process_reap_secs` (default 1800; 0 disables) has passed since
+the later of `last_activity` and runtime start, unless they have a pending ask or
+unprocessed inbox; SIGKILL is skipped if the agent changed state meanwhile. When a
+turn starts and the set of live processes outside running shell handles differs
+from the agent's last note, a one-line `[runtime]` note (or an all-exited note)
+is appended as its own history row: user role for the model, `from: "system"`,
+`origin: "runtime"`, no message id, so it renders as a runtime update, never
+enters the inbox, and later turns replay it in place. publish_app apps, MCP servers and
+watcher polls never carry the marker. Linux only; elsewhere a no-op.
