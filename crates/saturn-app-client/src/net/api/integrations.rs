@@ -297,3 +297,26 @@ pub async fn fetch_safe_integration_detail(id: &str) -> Result<SafeIntegrationDe
     )
     .await
 }
+
+/// A prepared remote MCP authorization: the consent URL and the hosts the
+/// user is about to trust.
+#[derive(Deserialize)]
+pub struct McpAuthorization {
+    pub authorization_url: String,
+    #[serde(default)]
+    pub authorization_server: String,
+    #[serde(default)]
+    pub server: String,
+}
+
+/// `POST /integrations/{id}/mcp/authorize`: prepares the provider consent
+/// link; also sets the browser nonce cookie the callback checks.
+pub async fn authorize_mcp_integration(id: &str) -> Result<McpAuthorization, String> {
+    api_call(
+        post(&format!("{BASE_URL}/integrations/{id}/mcp/authorize")),
+        None,
+        "authorize_mcp_integration",
+        true,
+    )
+    .await
+}

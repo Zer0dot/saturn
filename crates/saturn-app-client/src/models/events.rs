@@ -380,6 +380,14 @@ pub enum SseEvent {
     #[serde(rename = "integration_test_failed")]
     IntegrationTestFailed { reason: String },
 
+    /// A remote MCP server waits for the user to click Authorize.
+    #[serde(rename = "integration_authorization_required")]
+    IntegrationAuthorizationRequired {
+        id: String,
+        agent_id: String,
+        integration_name: String,
+    },
+
     /// Schedule/webhook/watcher fired into the inbox; invalidates the
     /// integrations-summary cache for fresh timestamps.
     #[serde(rename = "trigger_fired")]

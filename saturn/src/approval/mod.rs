@@ -217,6 +217,9 @@ pub struct ApprovalCtx<'a> {
     pub protected_paths: &'a ProtectedPaths,
     pub judges: &'a JudgeSource,
     pub transcript: &'a [ChatMessage],
+    /// The turn's `mcp_*` dispatch map (name to integration id and tool), so
+    /// approval attributes a call exactly as dispatch will.
+    pub mcp_tools: Option<&'a std::collections::HashMap<String, (String, String)>>,
 }
 
 /// Owned copy of an [`ApprovalCtx`] for calls brokered from inside a tool.
@@ -236,6 +239,7 @@ pub struct OwnedApproval {
     pub protected_paths: std::sync::Arc<ProtectedPaths>,
     pub judges: JudgeSource,
     pub transcript: Vec<ChatMessage>,
+    pub mcp_tools: Option<std::collections::HashMap<String, (String, String)>>,
     /// The calling turn's interrupt latch; a set latch blocks brokered actions.
     pub interrupt: Option<tokio::sync::watch::Receiver<Option<crate::interrupt::InterruptCause>>>,
 }
@@ -258,6 +262,7 @@ impl OwnedApproval {
             protected_paths: std::sync::Arc::new(ctx.protected_paths.clone()),
             judges: ctx.judges.clone(),
             transcript: ctx.transcript.to_vec(),
+            mcp_tools: ctx.mcp_tools.cloned(),
             interrupt: None,
         }
     }
@@ -279,6 +284,7 @@ impl OwnedApproval {
             protected_paths: &self.protected_paths,
             judges: &self.judges,
             transcript: &self.transcript,
+            mcp_tools: self.mcp_tools.as_ref(),
         }
     }
 }
@@ -1017,8 +1023,9 @@ async fn judged_subject(
     Ok(notes.join("\n"))
 }
 
-/// `METHOD scheme://host/path` when `tool` is an attached HTTP integration.
-async fn http_target(ctx: &ApprovalCtx<'_>, tool: &str) -> Option<String> {
+/// `METHOD scheme://host/path` when `tool` is an attached HTTP integration,
+/// `MCP <url>` for a remote MCP tool; `Err` when the owner is ambiguous.
+async fn http_target(ctx: &ApprovalCtx<'_>, tool: &str) -> Option<Result<String, String>> {
     if rules::tier(tool) != rules::Tier::Call || matches!(tool, "use_tool" | "save_tool") {
         return None;
     }
@@ -1027,7 +1034,7 @@ async fn http_target(ctx: &ApprovalCtx<'_>, tool: &str) -> Option<String> {
             Ok(rows) => rows,
             Err(e) => {
                 tracing::warn!(agent_id = %owner, error = %e, "approval: integrations unreadable");
-                return Some("unknown (integration lookup failed)".into());
+                return Some(Ok("unknown (integration lookup failed)".into()));
             }
         };
         let http = rows.iter().find(|row| {
@@ -1035,14 +1042,38 @@ async fn http_target(ctx: &ApprovalCtx<'_>, tool: &str) -> Option<String> {
         });
         if let Some(row) = http {
             let field = |key: &str| row.config.get(key).and_then(Value::as_str);
-            return Some(format!(
+            return Some(Ok(format!(
                 "{} {}",
                 field("method").unwrap_or("POST"),
                 rules::url_target(field("url").unwrap_or(""))
-            ));
+            )));
+        }
+        let owner = ctx
+            .mcp_tools
+            .and_then(|map| map.get(tool))
+            .map(|(id, _)| id.as_str());
+        if let Some(target) = mcp_target(&rows, owner) {
+            return target;
         }
     }
     None
+}
+
+/// The judged target for a call dispatch sends to integration `owner`:
+/// `Some(None)` for a stdio server, the server URL for a remote one.
+fn mcp_target(
+    rows: &[crate::db::Integration],
+    owner: Option<&str>,
+) -> Option<Option<Result<String, String>>> {
+    let row = rows.iter().find(|row| Some(row.id.as_str()) == owner)?;
+    if !crate::mcp::remote::is_remote(row) {
+        return Some(None);
+    }
+    let url = row.config.get("server_target").and_then(Value::as_str);
+    Some(Some(Ok(format!(
+        "MCP {}",
+        rules::url_target(url.unwrap_or(""))
+    ))))
 }
 
 fn note_allowed(ctx: &ApprovalCtx<'_>, tool: &str, args: &Value) {
@@ -1842,10 +1873,11 @@ async fn prepare_scoped(
     };
     let roots = roots(ctx);
     let (verdict, target) = match http_target(ctx, tool).await {
-        Some(target) => (
+        Some(Ok(target)) => (
             rules::evaluate_http_call(tool, args, &rules, &roots, &target),
             None,
         ),
+        Some(Err(reason)) => return (Prepared::Settled(fail_closed(reason)), None),
         None => rules::evaluate_scoped(tool, args, &rules, &roots),
     };
     let prepared = match verdict {
@@ -2599,6 +2631,7 @@ mod tests {
             protected_paths: &env.protected,
             judges: &env.judges,
             transcript: &[],
+            mcp_tools: None,
         }
     }
 
@@ -4104,7 +4137,10 @@ mod tests {
         let mut ctx = ctx(&env, true);
         ctx.agent_id = &id;
         assert_eq!(
-            http_target(&ctx, "post_status").await.as_deref(),
+            http_target(&ctx, "post_status")
+                .await
+                .and_then(Result::ok)
+                .as_deref(),
             Some("POST https://hooks.example.com/v1/{{channel}}")
         );
         assert!(matches!(
@@ -4115,6 +4151,80 @@ mod tests {
             }
         ));
         assert_eq!(http_target(&ctx, "mcp_github_list").await, None);
+    }
+
+    #[tokio::test]
+    async fn mcp_calls_are_judged_against_the_turns_dispatch_map() {
+        let env = env().await;
+        let id = agent(&env.pool, "caller").await;
+        let mut rows = Vec::new();
+        for (title, config) in [
+            (
+                "lin",
+                json!({"server_kind": "http", "server_target": "https://mcp.linear.app:8443/mcp?k=v", "auth": "oauth"}),
+            ),
+            (
+                "lin_x",
+                json!({"server_kind": "stdio", "server_target": "npx"}),
+            ),
+        ] {
+            rows.push(
+                crate::db::create_integration(
+                    &env.pool,
+                    "mcp",
+                    "mcp",
+                    title,
+                    &config.to_string(),
+                    true,
+                    "self_only",
+                    "agent",
+                    &id,
+                )
+                .await
+                .unwrap(),
+            );
+        }
+        for row in &rows {
+            crate::db::create_agent_integration(&env.pool, &id, &row.id)
+                .await
+                .unwrap();
+        }
+        save_settings(&env.pool, Mode::Auto, &Rules::default(), None)
+            .await
+            .unwrap();
+        let entry = |row: &crate::db::Integration| (row.id.clone(), "issues".to_string());
+        let turn: std::collections::HashMap<String, (String, String)> = [
+            ("mcp_lin_issues".to_string(), entry(&rows[0])),
+            ("mcp_lin_x_issues".to_string(), entry(&rows[1])),
+        ]
+        .into();
+        let mut ctx = ctx(&env, true);
+        ctx.agent_id = &id;
+        ctx.mcp_tools = Some(&turn);
+        assert_eq!(
+            http_target(&ctx, "mcp_lin_issues").await,
+            Some(Ok("MCP https://mcp.linear.app:8443/mcp".to_string()))
+        );
+        assert_eq!(
+            http_target(&ctx, "mcp_lin_x_issues").await,
+            None,
+            "an upgraded lin + lin_x pair without a real clash stays callable"
+        );
+        let swapped: std::collections::HashMap<String, (String, String)> =
+            [("mcp_lin_x_issues".to_string(), entry(&rows[0]))].into();
+        ctx.mcp_tools = Some(&swapped);
+        assert_eq!(
+            http_target(&ctx, "mcp_lin_x_issues").await,
+            Some(Ok("MCP https://mcp.linear.app:8443/mcp".to_string())),
+            "approval follows the turn's dispatch map, not a fresh catalog read"
+        );
+        assert_eq!(http_target(&ctx, "mcp_lin_other").await, None);
+        let create =
+            json!({"name": "lin", "url": "https://mcp.linear.app:8443/mcp", "auth": "oauth"});
+        assert!(matches!(
+            rules::evaluate("create_remote_mcp_integration", &create, &Rules::default(), &roots(&ctx)),
+            rules::Verdict::Judge(ref s) if s.contains("target: https://mcp.linear.app:8443/mcp")
+        ));
     }
 
     #[tokio::test]

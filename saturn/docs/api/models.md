@@ -309,7 +309,7 @@ Note: no `credential_handling` field — HTTP integrations are always Saturn-sub
   "server_target": "npx",
   "server_kind": "stdio",
   "available_tools": ["send_message", "list_chats"],
-  "status": "pending_credentials | connecting | connected | disconnected | error",
+  "status": "pending_credentials | needs_authorization | connecting | connected | disconnected | error",
   "credential_status": "missing | n_a",
   "command": "npx",
   "args": ["-y", "@modelcontextprotocol/server-telegram"],
@@ -328,6 +328,14 @@ exposed next turn as `mcp_<integration_name>_<tool>`; `error` records a failed h
 `env_var_names` contains names only; values live encrypted under `mcp:{integration_id}:{env_var}`
 and are decrypted into the child environment. `available_tools` is a handshake snapshot:
 `tools/list_changed` is unsupported, so later additions require recreation.
+
+**Remote servers** (`create_remote_mcp_integration`) use `server_kind: "http"` (Streamable HTTP),
+`server_target` = the server URL, and `auth: "oauth" | "bearer"`. `needs_authorization` means the
+server answered 401 and only a user OAuth grant can fix it — see `POST
+/integrations/{id}/mcp/authorize`. Bearer servers collect one `MCP_BEARER_TOKEN` credential like a
+stdio env var. OAuth metadata, client registration and tokens live in one encrypted record per
+integration, never in `config`, never shown to agents or the approval judge, and are revoked
+(RFC 7009, best effort) when the integration is deleted.
 
 ### `ScheduleConfig`
 

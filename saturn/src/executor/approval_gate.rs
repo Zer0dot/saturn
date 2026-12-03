@@ -115,6 +115,7 @@ impl ExecutorContext {
         agent: &'a Agent,
         judges: &'a JudgeSource,
         transcript: &'a [ChatMessage],
+        mcp_tools: &'a std::collections::HashMap<String, (String, String)>,
     ) -> ApprovalCtx<'a> {
         ApprovalCtx {
             pool: &self.pool,
@@ -132,6 +133,7 @@ impl ExecutorContext {
             protected_paths: &self.protected_paths,
             judges,
             transcript,
+            mcp_tools: Some(mcp_tools),
         }
     }
 
@@ -143,9 +145,10 @@ impl ExecutorContext {
         tool: &str,
         args: &Value,
         transcript: &[ChatMessage],
+        mcp_tools: &std::collections::HashMap<String, (String, String)>,
     ) -> Result<Option<ApprovedTarget>, String> {
         let judges = self.approval_judges();
-        let ctx = self.approval_ctx(agent, &judges, transcript);
+        let ctx = self.approval_ctx(agent, &judges, transcript, mcp_tools);
         let (decision, target) = Box::pin(approval::decide_scoped(&ctx, tool, args)).await;
         match decision.blocked_message() {
             Some(blocked) => Err(blocked),
@@ -158,9 +161,10 @@ impl ExecutorContext {
         &self,
         agent: &Agent,
         transcript: &[ChatMessage],
+        mcp_tools: &std::collections::HashMap<String, (String, String)>,
     ) -> OwnedApproval {
         let judges = self.approval_judges();
-        OwnedApproval::from_ctx(&self.approval_ctx(agent, &judges, transcript))
+        OwnedApproval::from_ctx(&self.approval_ctx(agent, &judges, transcript, mcp_tools))
     }
 }
 

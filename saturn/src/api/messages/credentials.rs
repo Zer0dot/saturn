@@ -125,6 +125,32 @@ async fn register_mcp_after_last_credential(
         }
         Err(e) => return Err(db_error(e)),
     };
+    if crate::mcp::remote::is_remote(&integration) {
+        let started = match crate::mcp::remote::spec_from_row(
+            &state.pool,
+            &state.credential_key,
+            &integration,
+        )
+        .await
+        {
+            Ok(spec) => state.mcp.register_remote(spec).await.map(|_| ()),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = started {
+            tracing::warn!(integration_id, error = %e, "remote mcp connect failed after credential");
+        }
+        events::emit(
+            &state.events,
+            SystemEvent::IntegrationUpdated {
+                id: integration_id.to_string(),
+                agent_id: agent_id.to_string(),
+                kind: "mcp".to_string(),
+                fields_changed: vec!["status".to_string()],
+                by: crate::events::IntegrationActor::User(user.id.clone()),
+            },
+        );
+        return Ok(());
+    }
     let command = match integration.config.get("command").and_then(|v| v.as_str()) {
         Some(c) if !c.is_empty() => c.to_string(),
         _ => {

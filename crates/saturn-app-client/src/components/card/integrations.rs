@@ -640,6 +640,14 @@ fn render_status_pill(summary: &IntegrationSummary) -> Element {
         (IntegrationKind::Mcp, "connected") => ("connected", "text-good", ""),
         (IntegrationKind::Mcp, "disconnected") => ("disconnected", "text-mute", ""),
         (IntegrationKind::Mcp, "error") => ("error", "text-hot", ""),
+        (IntegrationKind::Mcp, "needs_authorization") => (
+            "authorize",
+            "text-amber",
+            "Open this integration and click Authorize to sign in",
+        ),
+        (IntegrationKind::Mcp, "pending_credentials") => {
+            ("waiting for credentials", "text-amber", "")
+        }
         (IntegrationKind::Watcher, "idle") => ("idle", "text-mute", ""),
         (IntegrationKind::Watcher, "enabled") => ("enabled", "text-good", ""),
         (IntegrationKind::Watcher, "errors") => ("errors", "text-amber", ""),
@@ -721,5 +729,22 @@ mod tests {
     fn short_id_handles_shorter_input() {
         assert_eq!(short_id("abc"), "abc");
         assert_eq!(short_id(""), "");
+    }
+
+    #[test]
+    fn a_remote_server_awaiting_a_grant_shows_an_authorize_badge() {
+        let summary: IntegrationSummary = serde_json::from_value(serde_json::json!({
+            "id": "i1", "agent_id": "a1", "kind": "mcp", "name": "linear",
+            "scope": "self_only", "created_at": 0, "status": "needs_authorization"
+        }))
+        .unwrap();
+        let mut dom = VirtualDom::new_with_props(
+            |summary: IntegrationSummary| render_status_pill(&summary),
+            summary,
+        );
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        assert!(html.contains(">authorize<"), "{html}");
+        assert!(html.contains("click Authorize"), "{html}");
     }
 }

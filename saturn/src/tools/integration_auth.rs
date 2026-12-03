@@ -216,6 +216,7 @@ pub struct TeardownHandles<'a> {
     pub events: &'a broadcast::Sender<SystemEvent>,
     pub watcher: &'a crate::watcher::WatcherRuntime,
     pub mcp: &'a crate::mcp::McpSupervisor,
+    pub credential_key: &'a crate::credentials::CredentialKey,
 }
 
 impl<'a> TeardownHandles<'a> {
@@ -225,6 +226,7 @@ impl<'a> TeardownHandles<'a> {
             events: ctx.events,
             watcher: ctx.watcher_runtime,
             mcp: ctx.mcp,
+            credential_key: ctx.credential_key,
         }
     }
 }
@@ -243,7 +245,10 @@ pub async fn teardown_deleted_integration(
     }
     match row.kind.as_str() {
         "watcher" => handles.watcher.cancel(&row.id),
-        "mcp" => handles.mcp.deregister(&row.id).await,
+        "mcp" => {
+            handles.mcp.deregister(&row.id).await;
+            crate::mcp::remote::oauth::forget(handles.pool, handles.credential_key, &row.id).await;
+        }
         _ => {}
     }
     if matches!(row.kind.as_str(), "watcher" | "schedule" | "webhook") {

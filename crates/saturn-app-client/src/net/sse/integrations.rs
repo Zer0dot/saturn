@@ -390,3 +390,54 @@ mod tier_heal_notice_tests {
         assert_eq!(tier_heal_notice("cheap", None, "system"), None);
     }
 }
+
+fn authorization_toast(name: &str) -> String {
+    format!(
+        "“{name}” needs you to sign in. Open it from its agent card or Settings → \
+         Integrations and click Authorize."
+    )
+}
+
+pub(super) fn handle_integration_authorization_required(
+    ctx: SseSignals,
+    id: String,
+    agent_id: String,
+    integration_name: String,
+) {
+    let SseSignals {
+        mut integrations,
+        mut toasts,
+        ..
+    } = ctx;
+    {
+        let mut s = integrations.write();
+        s.details.remove(&id);
+        s.invalidate_agent(&agent_id);
+    }
+    toasts
+        .write()
+        .push(ToastKind::Info, authorization_toast(&integration_name));
+}
+
+#[cfg(test)]
+mod authorization_tests {
+    use super::*;
+
+    #[test]
+    fn the_authorization_event_parses_and_names_the_integration() {
+        let event: SseEvent = serde_json::from_str(
+            r#"{"type":"integration_authorization_required","id":"i1","agent_id":"a1","integration_name":"linear"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            event,
+            SseEvent::IntegrationAuthorizationRequired { ref integration_name, .. }
+                if integration_name == "linear"
+        ));
+        let toast = authorization_toast("linear");
+        assert!(
+            toast.contains("linear") && toast.contains("Authorize"),
+            "{toast}"
+        );
+    }
+}

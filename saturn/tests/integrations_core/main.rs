@@ -5,3 +5,5 @@ mod integrations;
 mod tools_catalog;
 
 mod membership;
+
+mod mcp_remote_oauth;

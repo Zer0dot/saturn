@@ -5,14 +5,15 @@ use genai::chat::Tool;
 
 use super::{
     ask_agent, ask_user, attach_integration, attach_skill, bash, browse_skills,
-    create_http_integration, create_inbound_webhook, create_mcp_integration, create_schedule,
-    create_skill, create_watcher, defer_callback_reminders, delete_http_integration,
-    delete_schedule, delete_skill, delete_watcher, detach_skill, edit_file, fork_skill,
-    get_timezone, install_common_integration, list_common_integrations, list_http_integrations,
-    list_pending_callbacks, list_schedules, list_watchers, publish_app, read_file, read_skill,
-    read_upload, request_github_repo, request_private_host, search_agents, search_integrations,
-    send_message, spawn_agent, uninstall_common_integration, update_http_integration,
-    update_schedule, update_skill, update_watcher, use_skill, web_search, workstream, write_file,
+    create_http_integration, create_inbound_webhook, create_mcp_integration,
+    create_remote_mcp_integration, create_schedule, create_skill, create_watcher,
+    defer_callback_reminders, delete_http_integration, delete_schedule, delete_skill,
+    delete_watcher, detach_skill, edit_file, fork_skill, get_timezone, install_common_integration,
+    list_common_integrations, list_http_integrations, list_pending_callbacks, list_schedules,
+    list_watchers, publish_app, read_file, read_skill, read_upload, request_github_repo,
+    request_private_host, search_agents, search_integrations, send_message, spawn_agent,
+    uninstall_common_integration, update_http_integration, update_schedule, update_skill,
+    update_watcher, use_skill, web_search, workstream, write_file,
 };
 
 /// Get all tool definitions for the LLM.
@@ -46,6 +47,7 @@ pub fn get_tool_definitions() -> Vec<Tool> {
         delete_http_integration::tool(),
         create_inbound_webhook::tool(),
         create_mcp_integration::tool(),
+        create_remote_mcp_integration::tool(),
         create_schedule::tool(),
         list_schedules::tool(),
         update_schedule::tool(),
@@ -109,6 +111,7 @@ pub fn builtin_tool_names() -> &'static [&'static str] {
         "delete_http_integration",
         "create_inbound_webhook",
         "create_mcp_integration",
+        "create_remote_mcp_integration",
         "create_schedule",
         "list_schedules",
         "update_schedule",
@@ -168,6 +171,7 @@ pub fn is_ephemeral_disabled(name: &str) -> bool {
             | "list_http_integrations"
             | "create_inbound_webhook"
             | "create_mcp_integration"
+            | "create_remote_mcp_integration"
             | "list_common_integrations"
             | "install_common_integration"
             | "uninstall_common_integration"
@@ -247,6 +251,7 @@ mod tests {
             "list_http_integrations",
             "create_inbound_webhook",
             "create_mcp_integration",
+            "create_remote_mcp_integration",
             "list_common_integrations",
             "install_common_integration",
             "uninstall_common_integration",

@@ -203,13 +203,14 @@ pub fn tool() -> Tool {
         }))
 }
 
-pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
+/// The agent-supplied MCP `name`: non-empty, ≤32 chars, `[A-Za-z0-9_-]`.
+pub(crate) fn mcp_name(args: &Value) -> Result<&str, String> {
     let name = match args.get("name").and_then(|v| v.as_str()) {
         Some(n) if !n.is_empty() => n,
-        _ => return ToolResult::Error("Missing or empty 'name'".into()),
+        _ => return Err("Missing or empty 'name'".into()),
     };
     if name.len() > 32 {
-        return ToolResult::Error(
+        return Err(
             "name must be 32 characters or fewer (becomes part of tool names which are capped at 64)".into(),
         );
     }
@@ -217,10 +218,93 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         .chars()
         .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
     {
-        return ToolResult::Error(
+        return Err(
             "name must contain only alphanumeric characters, underscores, and hyphens".into(),
         );
     }
+    Ok(name)
+}
+
+/// Namespaced names `candidate`'s live catalog shares with another MCP
+/// integration in `rows`; those dispatch to neither.
+pub(crate) async fn clashing_tool_names(
+    mcp: &crate::mcp::McpSupervisor,
+    rows: &[db::Integration],
+    candidate: &db::Integration,
+) -> Vec<String> {
+    let mut all: Vec<db::Integration> = rows
+        .iter()
+        .filter(|row| row.id != candidate.id)
+        .cloned()
+        .collect();
+    all.push(candidate.clone());
+    let namespace = mcp.namespace(&all).await;
+    let mut clashes: Vec<String> = mcp
+        .list_tools(&candidate.id)
+        .await
+        .unwrap_or_default()
+        .iter()
+        .map(|t| format!("mcp_{}_{}", candidate.title, t.name))
+        .filter(|name| namespace.ambiguous.contains(name))
+        .collect();
+    clashes.dedup();
+    clashes
+}
+
+/// Success-note suffix naming tools another integration also produces.
+pub(crate) fn clash_note(clashes: &[String]) -> String {
+    if clashes.is_empty() {
+        return String::new();
+    }
+    format!(
+        " Unavailable because another MCP integration produces the same name: {}.",
+        clashes.join(", ")
+    )
+}
+
+/// Refuses a name already used by the caller's MCP integrations or one whose
+/// `mcp_<name>_` prefix would shadow an HTTP-integration tool.
+pub(crate) async fn check_mcp_name_free(ctx: &ToolContext<'_>, name: &str) -> Result<(), String> {
+    let existing = db::get_integrations_for_agent(ctx.pool, ctx.agent_id)
+        .await
+        .map_err(|e| format!("DB error checking name collision: {}", e))?;
+    for existing_int in &existing {
+        if existing_int.kind == "mcp" && existing_int.title == name {
+            return Err(format!(
+                "You already have an MCP integration named '{}'. Names must be \
+                 unique among your MCP integrations because they form the tool-name \
+                 prefix (`mcp_<name>_<tool>`). Pick a different name or delete the \
+                 existing one first.",
+                name
+            ));
+        }
+    }
+    let derived_prefix = format!("{}{}_", MCP_TOOL_PREFIX, name);
+    for existing_int in &existing {
+        if existing_int.kind == "http" {
+            if let Some(tn) = existing_int
+                .config
+                .get("tool_name")
+                .and_then(|v| v.as_str())
+            {
+                if tn.starts_with(&derived_prefix) {
+                    return Err(format!(
+                        "MCP name '{}' would namespace-collide with your existing HTTP \
+                         integration tool '{}'. Pick a different name.",
+                        name, tn
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
+    let name = match mcp_name(args) {
+        Ok(n) => n,
+        Err(msg) => return ToolResult::Error(msg),
+    };
 
     let command = match args.get("command").and_then(|v| v.as_str()) {
         Some(c) if !c.is_empty() => c.to_string(),
@@ -245,42 +329,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         Err(msg) => return ToolResult::Error(msg),
     };
 
-    // Name collision check, per-agent, kind='mcp' only.
-    let existing = match db::get_integrations_for_agent(ctx.pool, ctx.agent_id).await {
-        Ok(rows) => rows,
-        Err(e) => return ToolResult::Error(format!("DB error checking name collision: {}", e)),
-    };
-    for existing_int in &existing {
-        if existing_int.kind == "mcp" && existing_int.title == name {
-            return ToolResult::Error(format!(
-                "You already have an MCP integration named '{}'. Names must be \
-                 unique among your MCP integrations because they form the tool-name \
-                 prefix (`mcp_<name>_<tool>`). Pick a different name or delete the \
-                 existing one first.",
-                name
-            ));
-        }
-    }
-
-    // Guard against a derived `mcp_<name>_` prefix colliding with an existing
-    // HTTP-integration tool name (mirrors validate_tool_name's mcp_* reservation).
-    let derived_prefix = format!("{}{}_", MCP_TOOL_PREFIX, name);
-    for existing_int in &existing {
-        if existing_int.kind == "http" {
-            if let Some(tn) = existing_int
-                .config
-                .get("tool_name")
-                .and_then(|v| v.as_str())
-            {
-                if tn.starts_with(&derived_prefix) {
-                    return ToolResult::Error(format!(
-                        "MCP name '{}' would namespace-collide with your existing HTTP \
-                         integration tool '{}'. Pick a different name.",
-                        name, tn
-                    ));
-                }
-            }
-        }
+    if let Err(msg) = check_mcp_name_free(ctx, name).await {
+        return ToolResult::Error(msg);
     }
 
     let server_kind = McpServerKind::Stdio;
@@ -341,9 +391,14 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                     tool_count = tools.len(),
                     "create_mcp_integration: registered (no credentials needed)"
                 );
+                let rows = db::get_integrations_for_agent(ctx.pool, ctx.agent_id)
+                    .await
+                    .unwrap_or_default();
+                let clashes = clashing_tool_names(ctx.mcp, &rows, &integration).await;
                 let prefixed: Vec<String> = tools
                     .iter()
                     .map(|t| format!("mcp_{}_{}", name, t.name))
+                    .filter(|n| !clashes.contains(n))
                     .collect();
                 ToolResult::Success(json!({
                     "status": "connected",
@@ -351,10 +406,11 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                     "tool_names": prefixed,
                     "note": format!(
                         "MCP integration '{}' connected. {} tool(s) available immediately — \
-                         you can call `mcp_{}_<tool>` in this same turn.",
+                         you can call `mcp_{}_<tool>` in this same turn.{}",
                         name,
                         prefixed.len(),
-                        name
+                        name,
+                        clash_note(&clashes)
                     ),
                 }))
             }

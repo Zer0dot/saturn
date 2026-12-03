@@ -299,7 +299,7 @@ fn embedded_ipv4s(v6: &std::net::Ipv6Addr) -> Vec<std::net::Ipv4Addr> {
 
 /// Whether this process is a Fly Machine, so `fdaa::/16` means the 6PN fleet
 /// rather than a self-hoster's own randomly-numbered ULA prefix.
-fn running_on_fly() -> bool {
+pub(crate) fn running_on_fly() -> bool {
     std::env::var_os("FLY_APP_NAME").is_some() || std::env::var_os("FLY_ALLOC_ID").is_some()
 }
 

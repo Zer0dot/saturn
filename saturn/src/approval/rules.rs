@@ -297,7 +297,9 @@ pub fn tier(tool: &str) -> Tier {
         | "update_watcher"
         | "create_mcp_integration"
         | "install_common_integration" => Tier::Command,
-        "create_http_integration" | "update_http_integration" => Tier::HttpConfig,
+        "create_http_integration" | "update_http_integration" | "create_remote_mcp_integration" => {
+            Tier::HttpConfig
+        }
         "use_tool" | "save_tool" => Tier::Call,
         _ if crate::tools::builtin_tool_names().contains(&tool) => Tier::Unlisted,
         _ => Tier::Call,
@@ -509,6 +511,7 @@ pub(crate) fn http_config_subject(tool: &str, args: &Value) -> String {
         "tool_name",
         "method",
         "auth_kind",
+        "auth",
         "response_mode",
     ] {
         if let Some(value) = args.get(key) {

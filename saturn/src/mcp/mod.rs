@@ -3,12 +3,13 @@
 //! One long-lived child process per MCP integration, shared canvas-wide —
 //! not per-agent (no isolation gain, shared trust boundary) or per-call
 //! (handshake cost kills latency). Crash recovery is per-integration.
-//! Stdio transport only — no HTTP/SSE gateways, no OAuth (static bot tokens).
+//! Stdio children, plus remote Streamable HTTP servers (`remote`) with OAuth.
 
 mod dispatch;
+pub mod remote;
 mod spawn;
 
-pub use dispatch::{translate_tool, translate_tool_namespaced};
+pub use dispatch::{translate_tool, translate_tool_as, translate_tool_namespaced, McpNamespace};
 pub use spawn::{McpServerSpec, McpSpawnConfig};
 
 use std::collections::HashMap;
@@ -34,11 +35,36 @@ pub mod status {
     pub const DISCONNECTED: &str = "disconnected";
     pub const ERROR: &str = "error";
     pub const PENDING_CREDENTIALS: &str = "pending_credentials";
+    pub const NEEDS_AUTHORIZATION: &str = "needs_authorization";
 }
 
 /// Handshake timeout before giving up; the MCP spec doesn't bound this and
 /// some servers do non-trivial startup work. 10s is generous for v1.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Time limits for remote servers and tool calls.
+#[derive(Clone, Debug)]
+pub struct McpTiming {
+    /// Bounds a remote handshake together with its tool listing.
+    pub handshake: Duration,
+    /// Bounds one `tools/call`.
+    pub call: Duration,
+    /// Waits between reconnect attempts; the last one repeats.
+    pub retry_backoff: Vec<Duration>,
+}
+
+impl Default for McpTiming {
+    fn default() -> Self {
+        Self {
+            handshake: Duration::from_secs(30),
+            call: Duration::from_secs(600),
+            retry_backoff: [5, 30, 120, 600, 1800]
+                .into_iter()
+                .map(Duration::from_secs)
+                .collect(),
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum McpError {
@@ -52,6 +78,11 @@ pub enum McpError {
     SpawnFailed(#[from] std::io::Error),
     #[error("MCP service error: {0}")]
     Service(#[from] ServiceError),
+    /// A remote server needs the user to complete an OAuth grant.
+    #[error("{0}")]
+    NeedsAuthorization(String),
+    #[error("MCP tool call exceeded {0}s")]
+    CallTimeout(u64),
     /// Auto mode refused to start an agent-created server whose code changed.
     #[error("{0}")]
     Unapproved(String),
@@ -89,6 +120,8 @@ struct McpSupervisorInner {
     events: Option<tokio::sync::broadcast::Sender<crate::events::SystemEvent>>,
     /// Judges for re-judging drifted servers; process-wide ones when unset.
     judges: std::sync::OnceLock<crate::approval::JudgeFactory>,
+    timing: std::sync::RwLock<McpTiming>,
+    retrying: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
 }
 
 impl McpSupervisor {
@@ -96,6 +129,19 @@ impl McpSupervisor {
     /// replaying, so a replayed server is judged rather than refused.
     pub fn set_judges(&self, judges: crate::approval::JudgeFactory) {
         let _ = self.inner.judges.set(judges);
+    }
+
+    /// Overrides remote handshake, call and reconnect timing.
+    pub fn set_timing(&self, timing: McpTiming) {
+        *self.inner.timing.write().unwrap_or_else(|p| p.into_inner()) = timing;
+    }
+
+    pub(crate) fn timing(&self) -> McpTiming {
+        self.inner
+            .timing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     pub fn new(pool: SqlitePool, spawn_config: McpSpawnConfig) -> Self {
@@ -123,6 +169,8 @@ impl McpSupervisor {
                 spawn_config,
                 events,
                 judges: std::sync::OnceLock::new(),
+                timing: Default::default(),
+                retrying: Default::default(),
             }),
         }
     }
@@ -254,6 +302,15 @@ impl McpSupervisor {
     /// Stop and unregister an integration; idempotent. Dropping the handle's
     /// `RunningService` cancels the I/O loop, closing the transport and killing the child.
     pub async fn deregister(&self, integration_id: &str) {
+        let retry = self
+            .inner
+            .retrying
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(integration_id);
+        if let Some(stop) = retry {
+            stop.notify_one();
+        }
         let removed = self.inner.handles.write().await.remove(integration_id);
         if removed.is_some() {
             let _ =
@@ -261,6 +318,15 @@ impl McpSupervisor {
                     .await;
             info!(integration_id, "mcp: deregistered");
         }
+    }
+
+    /// Whether a background reconnect loop is running for `integration_id`.
+    pub fn is_retrying(&self, integration_id: &str) -> bool {
+        self.inner
+            .retrying
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(integration_id)
     }
 
     /// Number of currently-registered integrations. Test-only / observability.
@@ -308,6 +374,7 @@ pub async fn replay_existing_integrations(
     supervisor: McpSupervisor,
     credential_key: Arc<crate::credentials::CredentialKey>,
 ) {
+    remote::oauth::sweep_orphans(&pool, &credential_key).await;
     let integrations = match db::list_integrations(&pool).await {
         Ok(rows) => rows,
         Err(e) => {
@@ -328,6 +395,30 @@ pub async fn replay_existing_integrations(
                 integration_id = %int_id,
                 "mcp replay: skipping integration awaiting credential collection"
             );
+            continue;
+        }
+
+        if status == status::NEEDS_AUTHORIZATION {
+            continue;
+        }
+        if remote::is_remote(&integration) {
+            let (pool, supervisor, key) =
+                (pool.clone(), supervisor.clone(), credential_key.clone());
+            // Detached so one unresponsive server cannot hold up the rest.
+            tokio::spawn(async move {
+                let outcome = match remote::spec_from_row(&pool, &key, &integration).await {
+                    Ok(spec) => supervisor.register_remote(spec).await.map(|t| t.len()),
+                    Err(e) => Err(e),
+                };
+                match outcome {
+                    Ok(tool_count) => {
+                        info!(integration_id = %int_id, tool_count, "mcp replay: remote online")
+                    }
+                    Err(e) => {
+                        warn!(integration_id = %int_id, error = %e, "mcp replay: remote not connected")
+                    }
+                }
+            });
             continue;
         }
 
@@ -484,6 +575,7 @@ mod tests {
             (status::DISCONNECTED, McpStatus::Disconnected),
             (status::ERROR, McpStatus::Error),
             (status::PENDING_CREDENTIALS, McpStatus::PendingCredentials),
+            (status::NEEDS_AUTHORIZATION, McpStatus::NeedsAuthorization),
         ];
         for (raw, variant) in cases {
             let serialized = serde_json::to_value(variant).unwrap();

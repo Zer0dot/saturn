@@ -24,6 +24,7 @@ mod integrations;
 mod legacy_compat;
 #[cfg(test)]
 mod managed_auth_tests;
+mod mcp_oauth;
 mod messages;
 mod provider_keys;
 mod rtk;
@@ -51,6 +52,7 @@ pub use host_grants::*;
 pub use integration_runtime::*;
 pub use integrations::*;
 pub use legacy_compat::*;
+pub use mcp_oauth::*;
 pub use messages::*;
 pub use provider_keys::*;
 pub use rtk::*;

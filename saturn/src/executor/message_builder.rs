@@ -1402,7 +1402,7 @@ mod tests {
     // Ceilings on the static prefix re-read every turn; raise deliberately.
     const SYSTEM_PROMPT_LEGACY_CEILING: usize = 1_750;
     const SYSTEM_PROMPT_WORKSPACE_CEILING: usize = 2_125;
-    const TOOL_DESCRIPTIONS_DEFAULT_CEILING: usize = 4_600;
+    const TOOL_DESCRIPTIONS_DEFAULT_CEILING: usize = 4_675;
     const SCOUT_TOOL_DESCRIPTIONS_CEILING: usize = 185;
 
     fn workspace_prompt() -> String {

@@ -374,6 +374,7 @@ pub async fn render(case: &Case) -> Result<Prompt, String> {
         protected_paths: &protected,
         judges: &Default::default(),
         transcript: &transcript,
+        mcp_tools: None,
     };
     for call in &case.prior {
         let arg = |key: &str| call.args.get(key).and_then(Value::as_str);

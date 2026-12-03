@@ -75,6 +75,9 @@ pub enum McpStatus {
     Connected,
     Disconnected,
     Error,
+    PendingCredentials,
+    /// A remote server waits for the user to authorize Saturn via OAuth.
+    NeedsAuthorization,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

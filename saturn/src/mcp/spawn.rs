@@ -46,6 +46,8 @@ pub(super) struct McpHandle {
     /// Refreshed at handshake; future `tools/list_changed` notifications
     /// would re-fetch (deferred).
     pub(super) tools: Vec<McpTool>,
+    /// Set by a remote server when only a new user grant can fix its auth.
+    pub(super) needs_auth: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 fn apply_server_environment(
@@ -250,19 +252,30 @@ impl McpHandle {
         T: IntoTransport<RoleClient, E, A>,
         E: std::error::Error + Send + Sync + 'static,
     {
-        let running = tokio::time::timeout(HANDSHAKE_TIMEOUT, ().serve(transport))
-            .await
-            .map_err(|_| {
-                McpError::Handshake(format!(
-                    "handshake exceeded {}s timeout",
-                    HANDSHAKE_TIMEOUT.as_secs()
-                ))
-            })?
-            .map_err(|e| McpError::Handshake(e.to_string()))?;
+        Self::start_within(spec, transport, HANDSHAKE_TIMEOUT).await
+    }
 
-        // Pull the tool catalog. `list_all_tools` paginates internally so
-        // catalogs of any size land here in one call.
-        let tools = running.list_all_tools().await.map_err(McpError::Service)?;
+    /// Handshake plus the paginated tool listing, bounded together by `limit`.
+    pub(super) async fn start_within<T, E, A>(
+        spec: McpServerSpec,
+        transport: T,
+        limit: std::time::Duration,
+    ) -> Result<Self, McpError>
+    where
+        T: IntoTransport<RoleClient, E, A>,
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        let connect = async {
+            let running =
+                ().serve(transport)
+                    .await
+                    .map_err(|e| McpError::Handshake(e.to_string()))?;
+            let tools = running.list_all_tools().await.map_err(McpError::Service)?;
+            Ok::<_, McpError>((running, tools))
+        };
+        let (running, tools) = tokio::time::timeout(limit, connect).await.map_err(|_| {
+            McpError::Handshake(format!("handshake exceeded {}s timeout", limit.as_secs()))
+        })??;
 
         info!(
             integration_id = %spec.integration_id,
@@ -270,7 +283,11 @@ impl McpHandle {
             "mcp: connected and snapshotted tools"
         );
 
-        Ok(Self { running, tools })
+        Ok(Self {
+            running,
+            tools,
+            needs_auth: None,
+        })
     }
 }
 

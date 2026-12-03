@@ -42,6 +42,7 @@ pub(super) async fn attach(
         &agent_id,
         &int_id,
         &state.events,
+        &state.mcp,
         IntegrationActor::User(user.id),
     )
     .await
@@ -126,6 +127,7 @@ pub(super) async fn finish_delete(
         events: &state.events,
         watcher: &state.watcher,
         mcp: &state.mcp,
+        credential_key: &state.credential_key,
     };
     tools::integration_auth::teardown_deleted_integration(&handles, row, agent_id, by, true).await;
 }

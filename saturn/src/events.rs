@@ -387,6 +387,12 @@ pub enum SystemEvent {
         kind: String,
         reason: String,
     },
+    /// A remote MCP server needs the user to click Authorize; carries no secrets.
+    IntegrationAuthorizationRequired {
+        id: String,
+        agent_id: String,
+        integration_name: String,
+    },
     /// BYOK key set/removed via `/api/v1/provider-keys`. Wire carries provider
     /// and user only — the value is NEVER included (API never echoes it back).
     /// Visualizer refreshes the settings panel inline without re-polling.
@@ -540,6 +546,7 @@ impl SystemEvent {
             Self::HostGrantRevoked { .. } => "host_grant.revoked",
             Self::TriggerFired { .. } => "trigger.fired",
             Self::IntegrationTestFailed { .. } => "integration.test_failed",
+            Self::IntegrationAuthorizationRequired { .. } => "integration.authorization_required",
             Self::ProviderKeyUpdated { .. } => "provider_key.updated",
             Self::ModelsUpdated { .. } => "models.updated",
             Self::SettingsTierModelsUpdated { .. } => "settings.tier_models_updated",

@@ -1,5 +1,6 @@
 use super::*;
-use crate::models::AgentStatus;
+use crate::components::integrations::mcp_form::McpAuthorize;
+use crate::models::{AgentStatus, McpStatus};
 use dioxus::prelude::*;
 use saturn_app_client::{
     surfaces::settings::{InventoryView, SettingsData, SettingsIntent},
@@ -28,6 +29,13 @@ pub(crate) fn InventoryActions(
     let id = target.read().clone();
     let target_valid = agents.iter().any(|a| a.0 == id);
     let create_id = id.clone();
+    let awaiting_grant = data
+        .inventories
+        .iter()
+        .flat_map(|inventory| inventory.items.iter())
+        .filter(|item| item.kind == "mcp" && item.status == "needs_authorization")
+        .map(|item| (item.id.clone(), item.name.clone()))
+        .collect::<Vec<_>>();
     rsx! {
         InventoryView { data, show_associations: true, on_intent, on_editor_request,
             toolbar_extra: rsx! {
@@ -41,6 +49,9 @@ pub(crate) fn InventoryActions(
                     onclick: move |_| { if context.in_session(session) { context.navigate(super::super::data::Destination::Editor(EditorRequest { kind: EditorKind::Http, item_id: String::new(), agent_id: Some(create_id.clone()) })); } } }
             },
             item_actions: move |id: String| rsx! {
+                if let Some((_, name)) = awaiting_grant.iter().find(|(item, _)| *item == id) {
+                    McpAuthorize { integration_id: id.clone(), name: name.clone(), status: McpStatus::NeedsAuthorization }
+                }
                 ActionButton { label: "Delete integration definition…", tone: ButtonTone::Danger,
                     onclick: move |_| { if context.in_session(session) { context.confirm_integration(Mutation::Delete(id.clone())); } } }
             },

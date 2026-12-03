@@ -199,6 +199,8 @@ pub enum McpStatus {
     /// spawn the child. `replay_existing_integrations` skips these on startup.
     #[serde(rename = "pending_credentials")]
     PendingCredentials,
+    /// A remote server awaits the user's OAuth grant (`POST …/mcp/authorize`).
+    NeedsAuthorization,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -529,7 +531,10 @@ fn derive_status(kind: &str, config: &serde_json::Value) -> String {
             Err(_) => "unknown".into(),
         },
         "mcp" => match serde_json::from_value::<McpIntegrationConfig>(config.clone()) {
-            Ok(c) => format!("{:?}", c.status).to_lowercase(),
+            Ok(c) => serde_json::to_value(c.status)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_else(|| "unknown".into()),
             Err(_) => "unknown".into(),
         },
         "schedule" => match serde_json::from_value::<ScheduleConfig>(config.clone()) {

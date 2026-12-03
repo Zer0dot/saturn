@@ -110,35 +110,32 @@ impl ExecutorContext {
                 tools_def.push(tool);
             }
         }
-        // Pull each kind='mcp' integration's tool snapshot from the
-        // supervisor; not-yet-registered ones are skipped and retried later.
+        // Unregistered MCP integrations are skipped and retried next build.
+        let namespace = self.mcp.namespace(&injected_integrations).await;
+        for name in &namespace.ambiguous {
+            tracing::warn!(
+                agent_id = %agent.id,
+                tool_name = %name,
+                "two MCP integrations both produce this tool name; dropping it"
+            );
+        }
         let mut mcp_namespace_map: std::collections::HashMap<String, (String, String)> =
             std::collections::HashMap::new();
-        for integration in &injected_integrations {
-            if integration.kind != "mcp" {
+        for (namespaced, integration_id, t) in &namespace.tools {
+            if !seen_tool_names.insert(namespaced.clone()) {
+                tracing::warn!(
+                    agent_id = %agent.id,
+                    integration_id = %integration_id,
+                    tool_name = %namespaced,
+                    "MCP tool name shadows another tool; dropping it"
+                );
                 continue;
             }
-            let mcp_tools = match self.mcp.list_tools(&integration.id).await {
-                Ok(t) => t,
-                Err(_) => continue,
-            };
-            for t in &mcp_tools {
-                let namespaced = format!("mcp_{}_{}", integration.title, t.name);
-                if !seen_tool_names.insert(namespaced.clone()) {
-                    tracing::warn!(
-                        agent_id = %agent.id,
-                        integration_id = %integration.id,
-                        integration_title = %integration.title,
-                        tool_name = %namespaced,
-                        "duplicate MCP tool name in agent's integration list — dropping; \
-                         two MCP integrations share `name`, which produces colliding \
-                         `mcp_<name>_<tool>` namespaced tool names"
-                    );
-                    continue;
-                }
-                tools_def.push(crate::mcp::translate_tool_namespaced(&integration.title, t));
-                mcp_namespace_map.insert(namespaced, (integration.id.clone(), t.name.to_string()));
-            }
+            tools_def.push(crate::mcp::translate_tool_as(namespaced, t));
+            mcp_namespace_map.insert(
+                namespaced.clone(),
+                (integration_id.clone(), t.name.to_string()),
+            );
         }
         if matches!(
             genai::adapter::AdapterKind::from_model(self.model.as_str()),
@@ -959,6 +956,7 @@ impl ExecutorContext {
                             &call.fn_name,
                             &dispatch_args,
                             transcript,
+                            &mcp_namespace_map,
                         ))
                         .await
                         .map_err(ToolResult::Error)
@@ -971,7 +969,8 @@ impl ExecutorContext {
                         ));
                         async {
                             if call.fn_name == "use_tool" {
-                                let mut gate = self.approval_broker(agent, transcript);
+                                let mut gate =
+                                    self.approval_broker(agent, transcript, &mcp_namespace_map);
                                 gate.interrupt = Some(latch.clone());
                                 crate::approval::with_broker(gate, run).await
                             } else {
@@ -1138,6 +1137,7 @@ impl ExecutorContext {
                 "delete_http_integration",
                 "create_inbound_webhook",
                 "create_mcp_integration",
+                "create_remote_mcp_integration",
                 "create_schedule",
                 "attach_integration",
                 "delete_schedule",

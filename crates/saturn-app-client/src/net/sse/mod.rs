@@ -196,6 +196,7 @@ const EVENT_NAMES: &[&str] = &[
     "integration.detached",
     "integration.deleted",
     "integration.test_failed",
+    "integration.authorization_required",
     "trigger.fired",
     "dispatcher.paused",
     "dispatcher.resumed",
@@ -657,6 +658,11 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
         SseEvent::IntegrationTestFailed { reason, .. } => {
             handle_integration_test_failed(ctx, reason)
         }
+        SseEvent::IntegrationAuthorizationRequired {
+            id,
+            agent_id,
+            integration_name,
+        } => handle_integration_authorization_required(ctx, id, agent_id, integration_name),
         SseEvent::TriggerFired { agent_id, .. } => handle_trigger_fired(ctx, agent_id),
         SseEvent::DispatcherPaused { paused_since } => handle_dispatcher_paused(ctx, paused_since),
         SseEvent::DispatcherResumed => handle_dispatcher_resumed(ctx),

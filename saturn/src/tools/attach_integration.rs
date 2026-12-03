@@ -44,6 +44,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         ctx.agent_id,
         integration_id,
         ctx.events,
+        ctx.mcp,
         IntegrationActor::Agent(ctx.agent_id.to_owned()),
     )
     .await
@@ -56,6 +57,7 @@ pub(crate) async fn attach(
     agent_id: &str,
     integration_id: &str,
     events: &tokio::sync::broadcast::Sender<SystemEvent>,
+    mcp: &crate::mcp::McpSupervisor,
     by: IntegrationActor,
 ) -> ToolResult {
     let integration = match db::get_integration(pool, integration_id).await {
@@ -124,6 +126,17 @@ pub(crate) async fn attach(
                         integration.title, integration.title
                     ));
                 }
+            }
+            let clashes =
+                super::create_mcp_integration::clashing_tool_names(mcp, &existing, &integration)
+                    .await;
+            if !clashes.is_empty() {
+                return ToolResult::Error(format!(
+                    "Attaching '{}' would give two MCP integrations the same tool name ({}). \
+                     Detach the other integration first.",
+                    integration.title,
+                    clashes.join(", ")
+                ));
             }
             // Surface status: tools ready now, or upstream still collecting credentials.
             let status = integration
@@ -243,9 +256,10 @@ mod tests {
         .await
         .unwrap();
         let (events, mut receiver) = tokio::sync::broadcast::channel(8);
+        let mcp = crate::mcp::McpSupervisor::new(pool.clone(), Default::default());
         let by = IntegrationActor::Agent(agent.id.clone());
         assert!(matches!(
-            attach(&pool, &agent.id, &integration.id, &events, by.clone()).await,
+            attach(&pool, &agent.id, &integration.id, &events, &mcp, by.clone()).await,
             ToolResult::Success(_)
         ));
         let event = receiver.try_recv().unwrap();
@@ -254,7 +268,7 @@ mod tests {
             if id == integration.id && agent_id == agent.id && kind == "webhook" && fields_changed == ["attachments"] && actor == agent.id)
         );
         assert!(matches!(
-            attach(&pool, &agent.id, &integration.id, &events, by).await,
+            attach(&pool, &agent.id, &integration.id, &events, &mcp, by).await,
             ToolResult::Success(_)
         ));
         assert!(receiver.try_recv().is_err());

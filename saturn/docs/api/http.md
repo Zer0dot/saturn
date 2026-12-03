@@ -1916,6 +1916,7 @@ The `/agents/{id}/integrations` family is the kind-discriminated home for HTTP, 
 - **`schedule`**: live via the agent tool path (`create_schedule`, plus `list_schedules` / `update_schedule` / `delete_schedule` CRUD tools). REST POST returns 422 — agent tool is the headline path.
 - **`webhook`**: live via the agent tool path (`create_inbound_webhook`). The receiver lives at `POST /webhooks/{token}` (public, un-authenticated; URL token is the capability — see below). REST POST against `/agents/{id}/integrations` for `kind=webhook` returns 422 — agent tool is the headline path.
 - **`mcp`**: live via the agent tool path (`create_mcp_integration`). Saturn spawns the MCP server as a long-lived child process; tool catalog is exposed to the agent on the next turn prefixed `mcp_<name>_<tool>` (e.g. `mcp_telegram_send_message`). Credentials collected via per-env-var `ask_user` callbacks (`purpose='mcp_credential'`) and injected into the server's env at spawn. REST POST against `/agents/{id}/integrations` for `kind=mcp` returns 422 — agent tool is the headline path.
+- **`mcp` (remote)**: `create_remote_mcp_integration` connects a Streamable HTTP server by URL (`auth: "oauth"` default, or `"bearer"`). See **Remote MCP OAuth** below.
 - **`watcher`**: live via agent tools (`create_watcher` / `list_watchers` / `update_watcher` / `delete_watcher`, plus the catalog one-shot `install_common_integration`). Polling primitive — fires the agent only on non-empty stdout (no LLM cost while idle). `interval_seconds=0` is continuous-mode for HTTP long-polls (Telegram-style sub-3s latency). Credentials collected via per-env-var `ask_user` callbacks (`purpose='watcher_credential'`) or reused from sibling MCP integrations (`env_credentials_to_reuse`); injected into the spawn env at poll time. REST POST returns 422 — see the **Watchers** section below for the runtime surface (inbox payload framing, overflow file, auto-disable system messages, deletion semantics).
 
 | Method | Path | Description |
@@ -2030,6 +2031,71 @@ HTTP integrations only. Runs the configured HTTP request once (no template subst
 The `integration.test_failed` SSE event is emitted on any failure, but its `reason` is the coarse `failure_category` only — verbatim upstream content is never broadcast to all subscribers.
 
 **SSRF guards:** the URL must be `http`/`https` and resolve to a public IP, or to an address the user has approved for this agent (see [Private-host approvals](#private-host-approvals)). Redirects are disabled. The headers `Authorization`, `Cookie`, `Host`, and any `Proxy-*` are stripped from the configured `headers` map before the upstream call.
+
+### Remote MCP OAuth
+
+`POST /integrations/{id}/mcp/authorize` (session + operator authority, same-origin) starts an
+OAuth 2.1 grant for a remote MCP integration in `needs_authorization` (also allowed to
+re-authorize a connected one). Saturn discovers the protected-resource metadata (RFC 9728, via
+the server's `WWW-Authenticate` challenge or `/.well-known/oauth-protected-resource`), the
+authorization server metadata (RFC 8414 / OIDC), registers a public client dynamically (RFC 7591,
+reused on later grants), and mints a PKCE (S256) authorization URL with `resource` set to the
+server URL.
+
+```json
+{ "authorization_url": "https://auth.example/authorize?...", "expires_in": 600,
+  "authorization_server": "auth.example", "server": "mcp.example" }
+```
+
+`authorization_server` and `server` are the hosts the user is about to trust; clients show both.
+Discovery is bound: the metadata `issuer` must equal the issuer the protected-resource metadata
+names (RFC 8414 §3.3), the protected-resource `resource` must name this server (RFC 9728), every
+endpoint must pass the outbound policy, and `code_challenge_methods_supported` must include
+`S256`. Authorization, token and registration endpoints must share the issuer's origin unless
+the server advertises `authorization_response_iss_parameter_supported`, in which case the
+callback must carry a matching `iss`; a revocation endpoint off the issuer's origin is
+ignored. Client registration (RFC 7591) and every metadata read are size-capped. A changed
+issuer, redirect URI or endpoint set revokes and discards the stored grant and registration.
+
+It also sets an `HttpOnly; SameSite=Lax` nonce cookie `saturn_mcp_oauth_<id>`. The client shows
+`authorization_url` as a `noopener` link. Errors: `404 not_found`; `409 not_oauth` (stdio or bearer
+integration); `409 callback_base_unavailable` (no usable public base URL); `501
+oauth_unsupported_hosted` (hosted Fly); `502 authorization_unavailable` (discovery/registration
+failed, or a metadata endpoint failed the outbound policy).
+
+`GET /mcp/oauth/callback?code&state[&iss]` (operator authority; no JSON) is the redirect URI,
+built from the browser's Saturn origin (else `[api] external_base_url`). The state is
+single-use, expires after 10 minutes, and must match the nonce cookie of the browser that
+started it; a wrong, replayed, expired or foreign state answers `400` with an HTML page and
+stores nothing, and a callback without the matching nonce does not consume the state. When the
+authorization server advertises `authorization_response_iss_parameter_supported`, `iss` is
+required and must equal the bound issuer (RFC 9207). A link started before the issuer or client
+registration changed is refused. On success the code is exchanged (with the
+PKCE verifier) on Saturn's guarded client, the grant is stored encrypted, the server reconnects,
+and `integration.updated` fires. Access tokens refresh automatically (before expiry, and once on
+a 401); refreshes are single-flight per integration and stored compare-and-swap, so a rotated
+refresh token is never replayed. A refresh refused with `invalid_grant`, `invalid_client`,
+`unauthorized_client` or `invalid_scope` parks the integration back in `needs_authorization` and
+emits `integration.authorization_required`; other failures (`temporarily_unavailable`, 5xx,
+network) are retried.
+
+**Remote MCP limits:** the handshake (initialize + `tools/list`) is bounded at 30s and each tool
+call at 600s (a silent POST response may stay open that long); the standalone GET event stream
+reconnects after 30 minutes of silence, OAuth requests after 120s. One JSON-RPC message (body or
+SSE event) is capped at 16 MiB; an oversized event answers its call with an error. A remote
+server that fails to connect for any reason other than authorization is retried in the
+background with backoff (5s, 30s, 2m, 10m, then every 30m) until it connects or is deleted.
+
+**MCP tool names:** tools are exposed as `mcp_<name>_<tool>`. A name two attached integrations'
+live catalogs both produce dispatches to neither; approval attributes each call through the same per-turn map dispatch
+uses; attaching an
+integration that would cause such a clash is refused.
+
+**Outbound policy for remote MCP:** every request (transport, discovery, registration, token,
+revocation) resolves through a guard that refuses non-public addresses, IP-literal hosts are
+checked the same way, redirects are disabled, and `https` is required. A server configured on
+loopback (`localhost`/`127.0.0.1`/`::1`, never on hosted) may use `http` and reach loopback
+endpoints; nothing reaches link-local/metadata or private ranges.
 
 <a id="private-host-approvals"></a>
 **Private-host approvals:** non-public addresses split two ways.
