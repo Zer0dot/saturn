@@ -1,6 +1,6 @@
 //! Tool approval: mode, rules, Jev and LLM second layer, recent decisions.
 use super::providers::{FormFeedback, FormStatus};
-use crate::ui::{ActionButton, ButtonTone, ToggleField};
+use crate::ui::{ActionButton, ButtonTone, Disclosure, ToggleField};
 use dioxus::prelude::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,7 +122,110 @@ pub enum ToolApprovalIntent {
     RefreshDecisions,
 }
 
-/// Second-layer model value that follows the canvas cheap tier.
+/// Persistence keys shared by every tool-approval surface.
+pub mod section {
+    pub const MODE: &str = "tool-approval-mode";
+    pub const JUDGMENT: &str = "tool-approval-judgment";
+    pub const RULES: &str = "tool-approval-rules";
+    pub const DECISIONS: &str = "tool-approval-decisions";
+}
+
+pub fn mode_summary(mode: &str) -> String {
+    match mode {
+        "auto" => "Auto".into(),
+        "off" => "Off".into(),
+        other => other.into(),
+    }
+}
+
+/// `2 allow · 0 MCP tools · 1 deny`; blank rows are dropped on save.
+pub fn rules_summary(allow: &[String], allow_tools: &[String], deny: &[String]) -> String {
+    let count = |rows: &[String]| rows.iter().filter(|row| !row.trim().is_empty()).count();
+    format!(
+        "{} allow · {} MCP tools · {} deny",
+        count(allow),
+        count(allow_tools),
+        count(deny)
+    )
+}
+
+/// `Jev on · second layer: <model>`; `layer` is `None` when unreadable.
+pub fn judgment_summary_line(jev_key: bool, layer: Option<(bool, &str)>) -> String {
+    let jev = if jev_key { "Jev on" } else { "No Jev key" };
+    match layer {
+        None => format!("{jev} · second layer unreadable"),
+        Some((false, _)) => format!("{jev} · second layer off"),
+        Some((true, model)) => format!("{jev} · second layer: {model}"),
+    }
+}
+
+pub fn decisions_summary(total: usize, blocked: usize) -> String {
+    if total == 0 {
+        "None yet".into()
+    } else {
+        format!("{total} recent · {blocked} blocked")
+    }
+}
+
+impl ToolApprovalData {
+    fn layer_model_label(&self) -> String {
+        if self.layer_model == CHEAP_MODEL {
+            return format!("cheap tier ({})", self.cheap_label);
+        }
+        if let Some(label) = &self.pinned_missing {
+            return format!("{label} (unavailable)");
+        }
+        self.models
+            .iter()
+            .flat_map(|(_, entries)| entries)
+            .find(|(id, _)| *id == self.layer_model)
+            .map_or_else(|| self.layer_model.clone(), |(_, label)| label.clone())
+    }
+    fn judgment_header(&self) -> String {
+        let label = self.layer_model_label();
+        let layer = self
+            .layer_note
+            .is_none()
+            .then_some((self.layer_enabled, label.as_str()));
+        let line = judgment_summary_line(self.jev_key, layer);
+        if self.unroutable.is_some() {
+            format!("{line} · model unavailable")
+        } else if self.layer_note.is_none() && self.summary.is_none() {
+            format!("{line} · judged calls blocked")
+        } else {
+            line
+        }
+    }
+    fn rules_header(&self) -> String {
+        match &self.rules {
+            Some(rows) => rules_summary(&rows.allow, &rows.allow_tools, &rows.deny),
+            None => "Unreadable".into(),
+        }
+    }
+    fn mode_header(&self) -> String {
+        if self.loaded {
+            mode_summary(&self.mode)
+        } else if self.error.is_some() {
+            "Unavailable".into()
+        } else {
+            "Loading…".into()
+        }
+    }
+}
+
+impl DecisionsView {
+    fn header(&self) -> String {
+        match self {
+            Self::Loading => "Loading…".into(),
+            Self::Failed => "Unavailable".into(),
+            Self::Ready(rows) => {
+                decisions_summary(rows.len(), rows.iter().filter(|row| row.blocked).count())
+            }
+        }
+    }
+}
+
+/// Second-layer value that follows the canvas cheap tier.
 pub const CHEAP_MODEL: &str = "cheap";
 
 #[component]
@@ -134,11 +237,12 @@ pub fn ToolApprovalView(
     rsx! {
         document::Stylesheet { href: asset!("/assets/ui-providers.css") }
         div { class: "tool-approval-settings", id: "settings-tool-approval", "data-testid": "settings-tool-approval",
-            section { class: "settings-section", id: "settings-tool-approval-mode",
-                div { class: "provider-heading", h3 { "Approval mode" }
+            p { class: "ui-secondary", "Auto applies your rules first, then Jev (with a Jev key) and an LLM second layer. Blocked calls return an error to the agent, which adapts; nothing waits on you." }
+            Disclosure { id: "settings-tool-approval-mode", storage_key: section::MODE, title: "Approval mode",
+                summary: data.mode_header(), default_open: true,
+                div { class: "ui-actions",
                     ActionButton { label: "Refresh tool approval", disabled: busy, onclick: move |_| on_intent.call(ToolApprovalIntent::Reload) }
                 }
-                p { class: "ui-secondary", "Auto applies your rules first, then Jev (with a Jev key) and an LLM second layer. Blocked calls return an error to the agent, which adapts; nothing waits on you." }
                 if let Some(error) = data.error.clone() { p { class: "ui-error", role: "alert", "{error}" } }
                 if !data.loaded {
                     if data.error.is_none() { p { role: "status", "Loading tool approval…" } }
@@ -153,8 +257,14 @@ pub fn ToolApprovalView(
                 }
             }
             if data.loaded {
-                {judgment(&data, on_intent)}
-                {rules(&data, on_intent)}
+                Disclosure { id: "settings-tool-approval-judgment", storage_key: section::JUDGMENT, title: "Judgment",
+                    summary: data.judgment_header(),
+                    {judgment(&data, on_intent)}
+                }
+                Disclosure { id: "settings-tool-approval-rules", storage_key: section::RULES, title: "Rules",
+                    summary: data.rules_header(),
+                    {rules(&data, on_intent)}
+                }
                 section { class: "settings-section", id: "settings-tool-approval-apply",
                     div { class: "ui-actions",
                         ActionButton { label: "Discard changes", disabled: !data.status.dirty || busy,
@@ -165,7 +275,10 @@ pub fn ToolApprovalView(
                     FormFeedback { status: data.status.clone() }
                 }
             }
-            {decisions(&data.decisions, on_intent)}
+            Disclosure { id: "settings-tool-approval-decisions", storage_key: section::DECISIONS, title: "Recent decisions",
+                summary: data.decisions.header(), default_open: true,
+                {decisions(&data.decisions, on_intent)}
+            }
         }
     }
 }
@@ -178,8 +291,7 @@ fn judgment(data: &ToolApprovalData, on_intent: EventHandler<ToolApprovalIntent>
         "No Jev key"
     };
     rsx! {
-        section { class: "settings-section", id: "settings-tool-approval-judgment",
-            h3 { "Judgment" }
+        div { class: "tool-approval-judgment",
             div { class: "ui-setting-row", span { "{jev}" }
                 ActionButton { label: if data.jev_key { "Manage in Models & providers" } else { "Add a Jev key in Models & providers" },
                     onclick: move |_| on_intent.call(ToolApprovalIntent::OpenProviders) }
@@ -231,8 +343,7 @@ fn judgment(data: &ToolApprovalData, on_intent: EventHandler<ToolApprovalIntent>
 fn rules(data: &ToolApprovalData, on_intent: EventHandler<ToolApprovalIntent>) -> Element {
     let busy = data.status.pending;
     rsx! {
-        section { class: "settings-section", id: "settings-tool-approval-rules",
-            h3 { "Rules" }
+        div { class: "tool-approval-rules",
             if let Some(rows) = data.rules.clone() {
                 for list in RuleList::ALL {
                     div { class: "settings-field", key: "{list.key()}",
@@ -261,8 +372,8 @@ fn rules(data: &ToolApprovalData, on_intent: EventHandler<ToolApprovalIntent>) -
 
 fn decisions(state: &DecisionsView, on_intent: EventHandler<ToolApprovalIntent>) -> Element {
     rsx! {
-        section { class: "settings-section", id: "settings-tool-approval-decisions",
-            div { class: "provider-heading", h3 { "Recent decisions" }
+        div { class: "tool-approval-decisions",
+            div { class: "ui-actions",
                 ActionButton { label: "Refresh decisions", onclick: move |_| on_intent.call(ToolApprovalIntent::RefreshDecisions) }
             }
             match state {
@@ -380,5 +491,95 @@ mod tests {
         });
         assert!(html.contains("gone (unavailable)"));
         assert!(html.contains("Jev key configured"));
+    }
+
+    fn region<'a>(html: &'a str, name: &str) -> &'a str {
+        let id = format!("id=\"settings-tool-approval-{name}\"");
+        let at = html.find(&id).unwrap_or_else(|| panic!("{name} missing"));
+        let start = html[..at].rfind("<details").unwrap();
+        let end = html[start..].find("</details>").unwrap();
+        &html[start..start + end]
+    }
+
+    fn is_open(html: &str, name: &str) -> bool {
+        let region = region(html, name);
+        let tag = &region[..region.find('>').unwrap()];
+        tag.contains("open=true")
+    }
+
+    fn header<'a>(html: &'a str, name: &str) -> &'a str {
+        let region = region(html, name);
+        let start = region.find("class=\"ui-disclosure-meta\">").unwrap() + 27;
+        let end = region[start..].find("</span>").unwrap();
+        &region[start..start + end]
+    }
+
+    #[test]
+    fn mode_and_decisions_open_while_long_editors_start_collapsed() {
+        let html = html(ready());
+        assert!(is_open(&html, "mode"));
+        assert!(is_open(&html, "decisions"));
+        assert!(!is_open(&html, "judgment"));
+        assert!(!is_open(&html, "rules"));
+        assert!(region(&html, "rules").contains("value=\"git status\""));
+    }
+
+    #[test]
+    fn collapsed_headers_summarise_their_section() {
+        let mut data = ready();
+        data.rules.as_mut().unwrap().deny = vec!["sudo".into(), " ".into()];
+        let page = html(data);
+        assert_eq!(header(&page, "mode"), "Auto");
+        assert_eq!(
+            header(&page, "judgment"),
+            "No Jev key · second layer: cheap tier (Haiku)"
+        );
+        assert_eq!(header(&page, "rules"), "1 allow · 0 MCP tools · 1 deny");
+        assert_eq!(header(&page, "decisions"), "1 recent · 1 blocked");
+
+        let page = html(ToolApprovalData {
+            jev_key: true,
+            layer_enabled: false,
+            rules: None,
+            decisions: DecisionsView::Ready(Vec::new()),
+            ..ready()
+        });
+        assert_eq!(header(&page, "judgment"), "Jev on · second layer off");
+        assert_eq!(header(&page, "rules"), "Unreadable");
+        assert_eq!(header(&page, "decisions"), "None yet");
+    }
+
+    #[test]
+    fn judgment_header_flags_unusable_judgment_while_collapsed() {
+        let page = html(ToolApprovalData {
+            layer_model: "openai::gone".into(),
+            pinned_missing: Some("gone".into()),
+            unroutable: Some("openai::gone".into()),
+            ..ready()
+        });
+        assert_eq!(
+            header(&page, "judgment"),
+            "No Jev key · second layer: gone (unavailable) · model unavailable"
+        );
+        let page = html(ToolApprovalData {
+            layer_enabled: false,
+            summary: None,
+            ..ready()
+        });
+        assert_eq!(
+            header(&page, "judgment"),
+            "No Jev key · second layer off · judged calls blocked"
+        );
+    }
+
+    #[test]
+    fn remembered_open_state_overrides_section_defaults() {
+        crate::ui::store_open(section::MODE, false);
+        crate::ui::store_open(section::RULES, true);
+        let html = html(ready());
+        assert!(!is_open(&html, "mode"));
+        assert!(is_open(&html, "rules"));
+        assert!(is_open(&html, "decisions"));
+        assert!(!is_open(&html, "judgment"));
     }
 }

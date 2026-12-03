@@ -673,6 +673,39 @@ mod tests {
         assert!(data.status.dirty);
     }
 
+    fn render(data: ToolApprovalData) -> String {
+        use saturn_app_client::surfaces::settings::tool_approval::ToolApprovalView;
+        let mut dom = VirtualDom::new_with_props(
+            |data: ToolApprovalData| rsx! { ToolApprovalView { data, on_intent: |_| {} } },
+            data,
+        );
+        dom.rebuild_in_place();
+        dioxus_ssr::render(&dom)
+    }
+
+    #[test]
+    fn staged_rule_edits_survive_collapsing_and_reopening_rules() {
+        use saturn_app_client::surfaces::settings::tool_approval::section;
+        let mut state = loaded(READABLE);
+        state.edit(ToolApprovalIntent::RuleAdd(RuleList::Deny));
+        state.edit(ToolApprovalIntent::RuleEdit(
+            RuleList::Deny,
+            1,
+            "sudo".into(),
+        ));
+        for open in [true, false, true] {
+            saturn_app_client::ui::store_open(section::RULES, open);
+            let html = render(project(&state, &models(), &tiers(), 0));
+            let at = html.find("id=\"settings-tool-approval-rules\"").unwrap();
+            let tag =
+                &html[html[..at].rfind("<details").unwrap()..at + html[at..].find('>').unwrap()];
+            assert_eq!(tag.contains("open=true"), open);
+            assert!(html.contains("value=\"sudo\""));
+            assert!(html.contains("1 allow · 0 MCP tools · 2 deny"));
+        }
+        assert!(state.targets()[0].dirty);
+    }
+
     #[test]
     fn cold_and_failed_loads_render_no_editor() {
         let state = State {

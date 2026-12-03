@@ -10,6 +10,10 @@ use crate::models::{
     DEFAULT_JEV_ALLOW_BELOW, MAX_JEV_ALLOW_BELOW,
 };
 use crate::net::api;
+use saturn_app_client::surfaces::settings::tool_approval::{
+    decisions_summary, judgment_summary_line, mode_summary, rules_summary, section,
+};
+use saturn_app_client::ui::Disclosure;
 
 fn now_secs() -> i64 {
     (js_sys::Date::now() / 1000.0) as i64
@@ -91,6 +95,8 @@ pub fn ToolApprovalSection() -> Element {
     let mut error_msg = use_signal(|| None::<String>);
     let provider_keys = use_context::<Signal<ProviderKeysState>>();
     let jev_key = provider_keys.read().summary.jev;
+    let models_registry = use_context::<Signal<ModelsState>>();
+    let tier_models = use_context::<Signal<TierModelsState>>();
 
     use_effect(move || {
         wasm_bindgen_futures::spawn_local(async move {
@@ -175,44 +181,85 @@ pub fn ToolApprovalSection() -> Element {
         None => (None, None),
     };
     let loaded = stored.read().is_some();
+    let mode_header = mode_summary(&mode.read());
+    let judgment_header = {
+        let current = layer.read();
+        let label = layer_label(&models_registry.read(), &tier_models.read(), &current.model);
+        let line = judgment_summary_line(
+            jev_key,
+            layer_note
+                .is_none()
+                .then_some((current.enabled, label.as_str())),
+        );
+        if unroutable.is_some() {
+            format!("{line} · model unavailable")
+        } else {
+            line
+        }
+    };
+    let rules_header = if rules_note.is_some() {
+        "Unreadable".to_string()
+    } else {
+        rules_summary(&allow.read(), &allow_tools.read(), &deny.read())
+    };
+    let decisions_header = match &*decisions.read_unchecked() {
+        None => "Loading…".to_string(),
+        Some(Err(_)) => "Unavailable".into(),
+        Some(Ok(rows)) => decisions_summary(
+            rows.len(),
+            rows.iter().filter(|row| row.decision == "block").count(),
+        ),
+    };
 
     rsx! {
         SettingsSection {
             title: "Tool approval",
             description: "Auto applies your rules first, then Jev (with a Jev key) and an LLM second layer. Blocked calls return an error to the agent, which adapts; nothing waits on you.",
             if loaded {
-                select {
-                    class: "w-full px-3 py-2 bg-gray-800 border border-gray-600 rounded-md text-sm text-gray-200 focus:outline-none focus:border-gold",
-                    value: "{mode.read()}",
-                    onchange: move |evt| mode.set(evt.value()),
-                    option { value: "off", "Off" }
-                    option { value: "auto", "Auto" }
-                }
-                if let Some(note) = layer_note {
-                    p { class: "text-xs text-red-400", "{note}" }
-                } else {
-                    SecondLayerControls { layer, cutoff, jev_key }
-                }
-                if let Some(warning) = unroutable {
-                    p { class: "text-xs text-red-400", "{warning}" }
-                }
-                if let Some(note) = rules_note {
-                    p { class: "text-xs text-red-400", "{note}" }
-                } else {
-                    RuleList {
-                        label: "Allowed command prefixes",
-                        placeholder: "e.g. make test",
-                        rows: allow,
+                Disclosure { id: "legacy-tool-approval-mode", storage_key: section::MODE, title: "Mode",
+                    summary: mode_header, default_open: true,
+                    select {
+                        class: "w-full px-3 py-2 bg-gray-800 border border-gray-600 rounded-md text-sm text-gray-200 focus:outline-none focus:border-gold",
+                        value: "{mode.read()}",
+                        onchange: move |evt| mode.set(evt.value()),
+                        option { value: "off", "Off" }
+                        option { value: "auto", "Auto" }
                     }
-                    RuleList {
-                        label: "Allowed MCP tools (exact name)",
-                        placeholder: "e.g. mcp_github_list_issues",
-                        rows: allow_tools,
+                }
+                Disclosure { id: "legacy-tool-approval-judgment", storage_key: section::JUDGMENT, title: "Judgment",
+                    summary: judgment_header,
+                    if let Some(note) = layer_note {
+                        p { class: "text-xs text-red-400", "{note}" }
+                    } else {
+                        SecondLayerControls { layer, cutoff, jev_key }
                     }
-                    RuleList {
-                        label: "Deny patterns (regex, case-insensitive)",
-                        placeholder: "e.g. rm\\s+-rf",
-                        rows: deny,
+                    if let Some(warning) = unroutable {
+                        p { class: "text-xs text-red-400", "{warning}" }
+                    }
+                }
+                Disclosure { id: "legacy-tool-approval-rules", storage_key: section::RULES, title: "Rules",
+                    summary: rules_header,
+                    if let Some(note) = rules_note {
+                        p { class: "text-xs text-red-400", "{note}" }
+                    } else {
+                        div {
+                            class: "flex flex-col gap-3",
+                            RuleList {
+                                label: "Allowed command prefixes",
+                                placeholder: "e.g. make test",
+                                rows: allow,
+                            }
+                            RuleList {
+                                label: "Allowed MCP tools (exact name)",
+                                placeholder: "e.g. mcp_github_list_issues",
+                                rows: allow_tools,
+                            }
+                            RuleList {
+                                label: "Deny patterns (regex, case-insensitive)",
+                                placeholder: "e.g. rm\\s+-rf",
+                                rows: deny,
+                            }
+                        }
                     }
                 }
                 if let Some(ref err) = *error_msg.read() {
@@ -228,25 +275,37 @@ pub fn ToolApprovalSection() -> Element {
             } else {
                 p { class: "text-xs text-mute", "Loading…" }
             }
-            h5 {
-                class: "text-[11px] font-semibold uppercase tracking-wide text-gray-400 mt-2",
-                "Recent decisions"
-            }
-            match &*decisions.read_unchecked() {
-                None => rsx! { p { class: "text-xs text-mute", "Loading…" } },
-                Some(Err(_)) => rsx! { p { class: "text-xs text-rose-400", "Could not load decisions." } },
-                Some(Ok(rows)) if rows.is_empty() => rsx! { p { class: "text-xs text-mute", "No decisions yet." } },
-                Some(Ok(rows)) => rsx! {
-                    div {
-                        class: "flex flex-col gap-1.5",
-                        for row in rows.iter() {
-                            DecisionRow { key: "{row.id}", row: row.clone() }
+            Disclosure { id: "legacy-tool-approval-decisions", storage_key: section::DECISIONS, title: "Recent decisions",
+                summary: decisions_header, default_open: true,
+                match &*decisions.read_unchecked() {
+                    None => rsx! { p { class: "text-xs text-mute", "Loading…" } },
+                    Some(Err(_)) => rsx! { p { class: "text-xs text-rose-400", "Could not load decisions." } },
+                    Some(Ok(rows)) if rows.is_empty() => rsx! { p { class: "text-xs text-mute", "No decisions yet." } },
+                    Some(Ok(rows)) => rsx! {
+                        div {
+                            class: "flex flex-col gap-1.5",
+                            for row in rows.iter() {
+                                DecisionRow { key: "{row.id}", row: row.clone() }
+                            }
                         }
-                    }
-                },
+                    },
+                }
             }
         }
     }
+}
+
+fn layer_label(models: &ModelsState, tiers: &TierModelsState, model: &str) -> String {
+    if model == CHEAP_MODEL {
+        let cheap = &tiers.tiers.cheap;
+        let label = models
+            .picker_label_for(cheap)
+            .unwrap_or_else(|| cheap.clone());
+        return format!("cheap tier ({label})");
+    }
+    models
+        .picker_label_for(model)
+        .unwrap_or_else(|| model.to_string())
 }
 
 /// Toggle and model picker for the LLM layer, with what the choice means.
