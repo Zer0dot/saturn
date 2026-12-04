@@ -386,7 +386,7 @@ pub fn evaluate(tool: &str, args: &Value, rules: &Rules, roots: &Roots<'_>) -> V
         }
         Tier::HttpConfig => {
             let subject = http_config_subject(tool, args);
-            if let Some(reason) = hard_deny(&args.to_string(), roots) {
+            if let Some(reason) = state_deny(&args.to_string(), roots) {
                 return Verdict::Block(reason);
             }
             if let Some(pattern) = rules.deny_match(&subject) {
@@ -415,20 +415,19 @@ pub fn evaluate(tool: &str, args: &Value, rules: &Rules, roots: &Roots<'_>) -> V
         }
         Tier::Call => {
             let subject = format!("{tool} {args}");
-            if let Some(reason) = hard_deny(&subject, roots) {
+            if let Some(reason) = state_deny(&subject, roots) {
                 return Verdict::Block(reason);
             }
             if let Some(pattern) = rules.deny_match(&subject) {
                 return Verdict::Block(format!("matches deny rule `{pattern}`"));
             }
-            let warned = with_glob_warning(&subject, roots);
-            if warned == subject
-                && !matches!(tool, "save_tool" | "use_tool")
+            if !matches!(tool, "save_tool" | "use_tool")
                 && rules.allow_tools.iter().any(|name| name.trim() == tool)
+                && with_glob_warning(&subject, roots) == subject
             {
                 return Verdict::Allow;
             }
-            Verdict::Judge(warned)
+            Verdict::Judge(subject)
         }
         Tier::Unlisted => Verdict::Judge(format!("{tool} {args}")),
     }
@@ -489,16 +488,13 @@ pub fn evaluate_http_call(
     target: &str,
 ) -> Verdict {
     let subject = format!("{tool} {args}");
-    if let Some(reason) = hard_deny(&subject, roots) {
+    if let Some(reason) = state_deny(&subject, roots) {
         return Verdict::Block(reason);
     }
     if let Some(pattern) = rules.deny_match(&format!("{subject} {target}")) {
         return Verdict::Block(format!("matches deny rule `{pattern}`"));
     }
-    Verdict::Judge(format!(
-        "HTTP integration target: {target}\n{}",
-        with_glob_warning(&subject, roots)
-    ))
+    Verdict::Judge(format!("HTTP integration target: {target}\n{subject}"))
 }
 
 /// Request shape an HTTP-integration config would send; header values and
@@ -1035,7 +1031,8 @@ fn expand_one_brace(text: &str) -> Option<Vec<String>> {
     )
 }
 
-fn hard_deny(text: &str, roots: &Roots<'_>) -> Option<String> {
+/// Literal state references in any text; [`hard_deny`] adds shell globs.
+fn state_deny(text: &str, roots: &Roots<'_>) -> Option<String> {
     static ENVIRON: std::sync::LazyLock<Regex> =
         std::sync::LazyLock::new(|| Regex::new(r"/proc/[^\s/]+/environ").expect("static regex"));
     let needles = roots.state_needles();
@@ -1049,6 +1046,14 @@ fn hard_deny(text: &str, roots: &Roots<'_>) -> Option<String> {
         if ENVIRON.is_match(&spelling) {
             return Some("reads another process's environment".to_string());
         }
+    }
+    None
+}
+
+/// [`state_deny`] plus globs the shell would expand into protected state.
+fn hard_deny(text: &str, roots: &Roots<'_>) -> Option<String> {
+    if let Some(reason) = state_deny(text, roots) {
+        return Some(reason);
     }
     expanding_globs(text, roots)
         .into_iter()
@@ -1087,7 +1092,7 @@ fn quoted_bytes(text: &str) -> Vec<u8> {
             _ if double => out[i] = DOUBLE_QUOTED,
             b'#' if i == 0
                 || bytes[i - 1].is_ascii_whitespace()
-                || b";&|(".contains(&bytes[i - 1]) =>
+                || b";&|()".contains(&bytes[i - 1]) =>
             {
                 while i < bytes.len() && bytes[i] != b'\n' {
                     out[i] = LITERAL;
@@ -1102,35 +1107,83 @@ fn quoted_bytes(text: &str) -> Vec<u8> {
     out
 }
 
-/// `text` without heredoc bodies, which the shell never glob-expands.
+/// Whether a heredoc body `line` ends the heredoc as bash decides; `None`
+/// when it matches only after trimming bash does not do.
+fn closes_heredoc(line: &str, delimiter: &str, tabs: bool) -> Option<bool> {
+    let bare = line.strip_suffix('\n').unwrap_or(line);
+    let bare = if tabs {
+        bare.trim_start_matches('\t')
+    } else {
+        bare
+    };
+    match (bare == delimiter, line.trim() == delimiter) {
+        (true, _) => Some(true),
+        (false, true) => None,
+        (false, false) => Some(false),
+    }
+}
+
+/// Text the line-based heredoc parsers cannot follow: a command line
+/// continued by a backslash, or arithmetic where `<<` is a shift.
+fn unparseable(text: &str, line: &str) -> bool {
+    text.contains("((") || line.strip_suffix('\n').unwrap_or(line).ends_with('\\')
+}
+
+/// The delimiter word after a `<<`/`<<-` at `rest`, with whether `<<-` strips
+/// tabs; `None` unless it is plain or wholly quoted `[A-Za-z0-9_]+`.
+fn heredoc_word(rest: &str) -> Option<(String, bool)> {
+    let tabs = rest.starts_with('-');
+    let rest = rest
+        .strip_prefix('-')
+        .unwrap_or(rest)
+        .trim_start_matches([' ', '\t']);
+    let end = rest
+        .find(|c: char| c.is_whitespace() || ";&|<>()".contains(c))
+        .unwrap_or(rest.len());
+    let word = &rest[..end];
+    let inner = ['\'', '"']
+        .iter()
+        .find_map(|q| word.strip_prefix(*q)?.strip_suffix(*q))
+        .unwrap_or(word);
+    let plain = !inner.is_empty() && inner.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    plain.then(|| (inner.to_string(), tabs))
+}
+
+/// `text` without heredoc bodies, which the shell never glob-expands;
+/// unchanged where the line-based parse may disagree with bash.
 fn strip_heredocs(text: &str) -> String {
-    static HEREDOC: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-        Regex::new(r#"<<-?\s*(['"]?)([A-Za-z0-9_]+)['"]?"#).expect("static regex")
-    });
     let quoted = quoted_bytes(text);
     let mut out = String::new();
-    let mut pending: Vec<String> = Vec::new();
+    let mut pending: Vec<(String, bool)> = Vec::new();
     let mut offset = 0;
     for line in text.split_inclusive('\n') {
         let start = offset;
         offset += line.len();
-        if let Some(delimiter) = pending.first() {
-            if line.trim() == delimiter {
-                pending.remove(0);
+        if let Some((delimiter, tabs)) = pending.first() {
+            match closes_heredoc(line, delimiter, *tabs) {
+                Some(true) => {
+                    pending.remove(0);
+                }
+                Some(false) => {}
+                None => return text.to_string(),
             }
             continue;
         }
+        if unparseable(text, line) {
+            return text.to_string();
+        }
         out.push_str(line);
-        for found in HEREDOC.captures_iter(line) {
-            let at = found.get(0).map_or(0, |m| m.start());
-            let here = start + at;
-            if quoted[here] != UNQUOTED
+        for (at, _) in line.match_indices("<<") {
+            if quoted[start + at] != UNQUOTED
                 || line[..at].ends_with('<')
                 || line[at + 2..].starts_with('<')
             {
                 continue;
             }
-            pending.push(found[2].to_string());
+            match heredoc_word(&line[at + 2..]) {
+                Some(word) => pending.push(word),
+                None => return text.to_string(),
+            }
         }
     }
     out
@@ -1140,22 +1193,29 @@ fn strip_heredocs(text: &str) -> String {
 /// blanked to spaces (offsets kept); unchanged if any other heredoc exists.
 fn blank_heredocs(text: &str) -> String {
     static HEREDOC: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-        Regex::new(r#"<<-?\s*(?:'([A-Za-z0-9_]+)'|"([A-Za-z0-9_]+)")?"#).expect("static regex")
+        Regex::new(r#"<<(-?)\s*(?:'([A-Za-z0-9_]+)'|"([A-Za-z0-9_]+)")?"#).expect("static regex")
     });
     if quoting_unreliable(text) {
         return text.to_string();
     }
     let mut out = String::with_capacity(text.len());
-    let mut pending: Vec<String> = Vec::new();
+    let mut pending: Vec<(String, bool)> = Vec::new();
     for line in text.split_inclusive('\n') {
-        if let Some(delimiter) = pending.first() {
-            if line.trim() == delimiter {
-                pending.remove(0);
-                out.push_str(line);
-            } else {
-                out.extend(line.bytes().map(|b| if b == b'\n' { '\n' } else { ' ' }));
+        if let Some((delimiter, tabs)) = pending.first() {
+            match closes_heredoc(line, delimiter, *tabs) {
+                Some(true) => {
+                    pending.remove(0);
+                    out.push_str(line);
+                }
+                Some(false) => {
+                    out.extend(line.bytes().map(|b| if b == b'\n' { '\n' } else { ' ' }));
+                }
+                None => return text.to_string(),
             }
             continue;
+        }
+        if unparseable(text, line) {
+            return text.to_string();
         }
         let quoted = quoted_bytes(&format!("{out}{line}"));
         let start = out.len();
@@ -1173,7 +1233,8 @@ fn blank_heredocs(text: &str) -> String {
                 .chars()
                 .next()
                 .is_none_or(|c| c.is_whitespace() || "<>|;&)".contains(c));
-            let delimiter = found.get(1).or(found.get(2)).filter(|_| alone);
+            let tabs = found.get(1).is_some_and(|dash| !dash.is_empty());
+            let delimiter = found.get(2).or(found.get(3)).filter(|_| alone);
             let sep =
                 |i: usize| quoted[start + i] == UNQUOTED && b";&|()".contains(&line.as_bytes()[i]);
             let from = (0..at).rev().find(|&i| sep(i)).map_or(0, |i| i + 1);
@@ -1183,7 +1244,7 @@ fn blank_heredocs(text: &str) -> String {
                 Some("cat" | "tee")
             ) && !line[to..].starts_with('|');
             match (sink, delimiter) {
-                (true, Some(d)) => pending.push(d.as_str().to_string()),
+                (true, Some(d)) => pending.push((d.as_str().to_string(), tabs)),
                 _ => return text.to_string(),
             }
         }
@@ -1191,19 +1252,64 @@ fn blank_heredocs(text: &str) -> String {
     out
 }
 
-/// Programs that re-parse quoted text as shell, so quoting proves nothing.
+/// `text` with its body blanked when the whole command is one `cat`/`tee`
+/// writing a quoted-delimiter heredoc to one plain path; `None` otherwise.
+fn literal_write(text: &str) -> Option<String> {
+    static OPENER: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        let path = r"[A-Za-z0-9_./~$][A-Za-z0-9_./~$-]*";
+        let here = r#"<<-?[ \t]*(?:'[A-Za-z0-9_]+'|"[A-Za-z0-9_]+")"#;
+        Regex::new(&format!(
+            r"^(?:cat[ \t]+>>?[ \t]*{path}[ \t]+{here}|cat[ \t]+{here}[ \t]+>>?[ \t]*{path}|tee[ \t]+(?:-a[ \t]+)?{path}[ \t]+{here})$"
+        ))
+        .expect("static regex")
+    });
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    let (opener, rest) = text.split_once('\n')?;
+    if !OPENER.is_match(opener) {
+        return None;
+    }
+    let at = opener.find("<<")?;
+    let (delimiter, tabs) = heredoc_word(&opener[at + 2..])?;
+    let mut out = format!("{opener}\n");
+    let lines: Vec<&str> = rest.split('\n').collect();
+    let (last, body) = lines.split_last()?;
+    if closes_heredoc(last, &delimiter, tabs) != Some(true) {
+        return None;
+    }
+    for line in body {
+        if closes_heredoc(line, &delimiter, tabs) != Some(false) {
+            return None;
+        }
+        out.extend(line.chars().map(|_| ' '));
+        out.push('\n');
+    }
+    out.push_str(last);
+    Some(out)
+}
+
+/// Programs that run text as shell, so quoting proves nothing.
 const RESHELLS: &[&str] = &[
     "eval", "sh", "bash", "zsh", "dash", "ksh", "fish", "xargs", "find", "sudo", "su", "ssh",
     "parallel", "watch", "script", "busybox",
 ];
 
 /// Whether [`quoted_bytes`] may misread how the shell parses `text`: a
-/// program re-parses quoted text as shell, or quoting nests.
+/// program that may run shell appears anywhere, a script is sourced, or
+/// quoting nests.
 fn quoting_unreliable(text: &str) -> bool {
-    let reshell = command_heads(text)
+    let named = |word: &str| {
+        let word = trim_quotes(word);
+        RESHELLS.contains(&word.rsplit('/').next().unwrap_or(word))
+    };
+    let reshell = text
+        .split([';', '&', '|', '(', ')', '\n'])
+        .flat_map(str::split_whitespace)
+        .any(named);
+    let sourced = command_heads(text)
         .iter()
-        .any(|head| RESHELLS.contains(&head.rsplit('/').next().unwrap_or(head)));
+        .any(|head| matches!(*head, "." | "source"));
     reshell
+        || sourced
         || ["$(", "`", "$'", "$\"", "${"]
             .iter()
             .any(|q| text.contains(q))
@@ -1212,7 +1318,8 @@ fn quoting_unreliable(text: &str) -> bool {
 /// Glob words the shell itself would expand: unquoted, outside heredoc
 /// bodies, with Saturn's `$WS`/`$SHARED` substituted.
 fn expanding_globs(text: &str, roots: &Roots<'_>) -> Vec<String> {
-    if quoting_unreliable(text) {
+    let literal_free = literal_write(text);
+    if quoting_unreliable(literal_free.as_deref().unwrap_or(text)) {
         return glob_words(&roots.expand_vars(text));
     }
     let stripped = strip_heredocs(text);
@@ -1244,7 +1351,7 @@ fn glob_words(text: &str) -> Vec<String> {
     spellings(text)
         .iter()
         .flat_map(|s| {
-            s.split(|c: char| c.is_whitespace() || ";&|()<>=,:{}".contains(c))
+            s.split(|c: char| c.is_whitespace() || ";&|()<>=,:{}`".contains(c))
                 .filter(|w| w.contains(['*', '?', '[']))
                 .map(str::to_string)
                 .collect::<Vec<_>>()
@@ -2566,7 +2673,7 @@ mod tests {
                 &rules,
                 &roots(&f)
             ),
-            Verdict::Judge(_)
+            Verdict::Judge(s) if !s.contains("WARNING")
         ));
         assert_eq!(
             evaluate(
@@ -3257,6 +3364,98 @@ mod tests {
                 "{command}: {verdict:?}"
             );
         }
+    }
+
+    /// Heredoc shapes where a line-based parse would hide `CMD` from bash.
+    const DESYNCS: &[&str] = &[
+        "cat <<'EOF' \\\n| bash\nCMD\nEOF",
+        "cat <<'EOF' >a\nEOF \ncat <<'X' >b\nEOF\nCMD\nX",
+        "cat <<'EOF' >a\nEOF\r\ncat <<'X' >b\nEOF\nCMD\nX",
+        "cat <<'EOF' \\\n>/dev/null; CMD\nEOF",
+        "cat <<'EOF' >x; . x\nCMD\nEOF",
+        "cat <<'EOF' >x; source x\nCMD\nEOF",
+        "(( cat <<'EOF' ))\nCMD\nEOF",
+        "(true)#;cat <<'EOF'\nCMD\nEOF",
+        "cat <<'EOF' 2>&1 | timeout 9 bash\nCMD\nEOF",
+        "(cat <<'EOF') | timeout 9 bash\nCMD\nEOF",
+        "cat <<'E'OF >x\nEOF\nCMD\nE",
+        "cat <<'E-F' >x\nE-F\nCMD\nE",
+    ];
+
+    #[test]
+    fn heredoc_desyncs_still_show_scripts() {
+        let f = fixture();
+        let r = roots(&f);
+        std::fs::write(f.ws.join("x.sh"), "X_PAYLOAD").unwrap();
+        for command in DESYNCS {
+            let command = command.replace("CMD", "bash x.sh");
+            let evidence = script_evidence(&command, &r, Some(f.ws.as_path()));
+            assert!(
+                evidence.unwrap_or_default().contains("X_PAYLOAD"),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn literal_heredoc_bodies_and_call_args_skip_shell_globs() {
+        let f = fixture();
+        let r = with_vars(&f);
+        let run = |tool: &str, args: Value| evaluate(tool, &args, &Rules::default(), &r);
+        let blocked = |v: &Verdict| matches!(v, Verdict::Block(why) if why.contains("glob"));
+        let body = "/* glsl */ `void main(){}`\nconst a = ${x};\nls /*\n";
+        for shader in [
+            format!("cat > shader.js <<'EOF'\n{body}EOF"),
+            format!("cat <<'EOF' > $WS/a.js\n{body}EOF\n"),
+            format!("tee -a s.js <<\"EOF\"\n{body}EOF"),
+            "cat > s.js <<-'EOF'\n\t/* glsl */ `x`\n\tEOF".to_string(),
+        ] {
+            let verdict = run("bash", json!({ "command": shader }));
+            assert!(matches!(verdict, Verdict::Judge(_)), "{verdict:?}");
+        }
+        for command in DESYNCS {
+            let command = command.replace("CMD", "ls /*");
+            assert!(
+                blocked(&run("bash", json!({ "command": command }))),
+                "{command}"
+            );
+        }
+        for command in [
+            format!("bash <<'EOF'\n{body}EOF"),
+            format!("timeout 5 bash <<'EOF'\n{body}EOF"),
+            format!("cat <<'EOF' | sh\n{body}EOF"),
+            format!("cat > s.js <<EOF\n{body}EOF"),
+            "ls /???".to_string(),
+            "echo `ls /*`".to_string(),
+            "$(ls /*)".to_string(),
+            "echo $(x) && cat > s.js <<'EOF'\nls /*\nEOF".to_string(),
+        ] {
+            assert!(
+                blocked(&run("bash", json!({ "command": command }))),
+                "{command}"
+            );
+        }
+        let args = json!({ "content": "const s = /* x */ `y`;" });
+        for content in [args.clone(), json!({ "content": "/* glsl */ `x`" })] {
+            let call = run("mcp_bubbles_add_section", content);
+            assert!(
+                matches!(&call, Verdict::Judge(s) if !s.contains("WARNING")),
+                "{call:?}"
+            );
+        }
+        let http = evaluate_http_call("push", &args, &Rules::default(), &r, "POST x");
+        assert!(
+            matches!(&http, Verdict::Judge(s) if !s.contains("WARNING")),
+            "{http:?}"
+        );
+        let leak = run(
+            "mcp_bubbles_add_section",
+            json!({ "path": "a/secrets.env" }),
+        );
+        assert!(
+            matches!(&leak, Verdict::Block(why) if why.contains("secrets.env")),
+            "{leak:?}"
+        );
     }
 
     #[test]
