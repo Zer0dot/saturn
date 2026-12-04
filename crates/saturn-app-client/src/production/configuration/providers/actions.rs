@@ -55,6 +55,16 @@ pub(super) fn input_override_error(error: &str) -> String {
     }
 }
 
+/// The server's reason, capitalized, else `fallback` (network or no body).
+fn server_reason(error: &str, fallback: &str) -> String {
+    let Some(message) = server_message(error).filter(|m| !m.trim().is_empty()) else {
+        return fallback.into();
+    };
+    let mut chars = message.chars();
+    let first = chars.next().map(|c| c.to_uppercase().collect::<String>());
+    first.unwrap_or_default() + chars.as_str()
+}
+
 /// The server's own message from a verbose API error, when it carries one.
 fn server_message(error: &str) -> Option<String> {
     let body = &error[error.find('{')?..];
@@ -287,8 +297,8 @@ impl Context {
                             .into(),
                     );
                 }
-                let changed = api::discover_provider_models(&id).await.map_err(|_| {
-                    "Model discovery failed; existing catalog retained.".to_string()
+                let changed = api::discover_provider_models(&id).await.map_err(|e| {
+                    server_reason(&e, "Model discovery failed; existing catalog retained.")
                 })?;
                 outcome.note = if changed {
                     "Model catalog updated."
@@ -311,7 +321,7 @@ impl Context {
                 if !["openai", "openai_resp", "anthropic", "gemini"].contains(&protocol) {
                     return Err("Choose a supported protocol.".into());
                 }
-                let id = api::create_custom_provider(&custom.name, &custom.url, protocol, &custom.key).await.map_err(|_| "Provider could not be saved; draft retained. No successful connection test is implied.".to_string())?;
+                let id = api::create_custom_provider(&custom.name, &custom.url, protocol, &custom.key).await.map_err(|e| server_reason(&e, "Provider could not be saved; draft retained. No successful connection test is implied."))?;
                 if !self.current(expected, target, ticket) {
                     return Err(
                         "Session changed after provider creation; refresh to inspect the result."
@@ -424,7 +434,7 @@ impl Context {
                 self.state.write().claude_authorize_url = None;
                 let url = api::start_claude_login()
                     .await
-                    .map_err(|_| "Could not start Claude sign-in. Try again.".to_string())?;
+                    .map_err(|e| server_reason(&e, "Could not start Claude sign-in. Try again."))?;
                 if !url.starts_with("https://") {
                     return Err("Unexpected consent URL; sign-in was not opened.".into());
                 }
@@ -450,7 +460,7 @@ impl Context {
                 {
                     return Err("Reconnect Claude before refreshing models.".into());
                 }
-                let result = api::refresh_claude_models().await.map_err(|_| "Claude model refresh failed; saved models retained. Reconnect if sign-in expired.".to_string())?;
+                let result = api::refresh_claude_models().await.map_err(|e| server_reason(&e, "Claude model refresh failed; saved models retained. Reconnect if sign-in expired."))?;
                 outcome.note = format!(
                     "{} Claude models; catalog {}.",
                     result.count,
@@ -468,7 +478,7 @@ impl Context {
                 api::logout_claude().await
             }
             CodexStart => {
-                let url = api::start_codex_login().await.map_err(|_| "Could not start Codex sign-in. Callback port may be busy; refresh status and retry.".to_string())?;
+                let url = api::start_codex_login().await.map_err(|e| server_reason(&e, "Could not start Codex sign-in. Callback port may be busy; refresh status and retry."))?;
                 if !url.starts_with("https://") {
                     return Err("Unexpected consent URL; sign-in was not opened.".into());
                 }
@@ -483,7 +493,7 @@ impl Context {
                 api::complete_codex_login(draft.redirect.trim()).await
             }
             CodexRefresh => {
-                let result = api::refresh_codex_models().await.map_err(|_| "Codex model refresh failed; saved models retained. Reconnect if sign-in expired.".to_string())?;
+                let result = api::refresh_codex_models().await.map_err(|e| server_reason(&e, "Codex model refresh failed; saved models retained. Reconnect if sign-in expired."))?;
                 outcome.note = format!(
                     "{} Codex models; catalog {}.",
                     result.count,
@@ -557,7 +567,12 @@ impl Context {
             ResetContext(key) => api::delete_model_context(&key).await,
             _ => return Err("Unsupported action.".into()),
         };
-        result.map_err(|_| "Request failed or its outcome is uncertain. Draft retained; reload to reconcile before retrying.".to_string())?;
+        result.map_err(|e| {
+            server_reason(
+                &e,
+                "Request failed or its outcome is uncertain. Draft retained; reload to reconcile before retrying.",
+            )
+        })?;
         Ok(outcome)
     }
     fn cancel_test(mut self, expected: &SectionSession, ticket: u64) {
@@ -663,6 +678,17 @@ mod tests {
             Some("m1: name taken")
         );
         assert_eq!(super::server_message("request failed"), None);
+    }
+
+    #[test]
+    fn codex_sign_in_failure_shows_the_server_reason() {
+        let verbose = r#"complete_codex_login returned 409: {"error":"that sign-in link is stale — start the sign-in again","code":"stale_login"}"#;
+        assert_eq!(
+            super::server_reason(verbose, "uncertain"),
+            "That sign-in link is stale — start the sign-in again"
+        );
+        let network = "complete_codex_login request failed: TypeError";
+        assert_eq!(super::server_reason(network, "uncertain"), "uncertain");
     }
 
     #[test]

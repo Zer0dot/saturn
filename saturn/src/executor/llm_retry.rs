@@ -10,11 +10,132 @@ use tracing::warn;
 
 use super::ExecutorError;
 
-/// Provider bodies may contain private prompt data and must not reach history/SSE.
+/// Status/category plus the provider's own error code and message. Only those
+/// fields are read: bodies may echo private prompt data.
 pub fn error_detail(error: &genai::Error) -> String {
-    if let Some(status) = error.status() {
-        return format!("Provider returned HTTP {}", status.as_u16());
+    let error = unwrap_stream(error);
+    let message = provider_message(error);
+    let base = match (error.status(), &message) {
+        (Some(status), _) => format!("Provider returned HTTP {}", status.as_u16()),
+        (None, Some(_)) => "Provider reported an error".to_string(),
+        (None, None) => error_category(error).to_string(),
+    };
+    let mut detail = match message {
+        Some(message) => format!("{base}: {message}"),
+        None => base,
+    };
+    if matches!(error.status().map(|s| s.as_u16()), Some(401 | 403)) {
+        detail.push_str(" (sign in again or update this provider's key)");
     }
+    detail
+}
+
+/// Whether another identical attempt could succeed. Retries resend the same
+/// request and credentials, so auth, request and parse failures never can.
+pub fn is_retryable(error: &genai::Error) -> bool {
+    let error = unwrap_stream(error);
+    if let Some(status) = error.status() {
+        let code = status.as_u16();
+        return !(400..500).contains(&code) || matches!(code, 408 | 409 | 425 | 429);
+    }
+    match error {
+        genai::Error::RequiresApiKey { .. }
+        | genai::Error::NoAuthResolver { .. }
+        | genai::Error::NoAuthData { .. } => false,
+        genai::Error::ChatResponse { .. } => {
+            provider_message(error).is_none_or(|message| transient_text(&message))
+        }
+        genai::Error::StreamParse { serde_error, .. } | genai::Error::SerdeJson(serde_error) => {
+            match serde_error.classify() {
+                serde_json::error::Category::Eof | serde_json::error::Category::Io => true,
+                serde_json::error::Category::Syntax => false,
+                serde_json::error::Category::Data => {
+                    is_provider_text(serde_error) && transient_text(&serde_error.to_string())
+                }
+            }
+        }
+        _ => true,
+    }
+}
+
+fn transient_text(text: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "overloaded",
+        "rate_limit",
+        "rate limit",
+        "server_error",
+        "server error",
+        "timeout",
+        "timed out",
+        "unavailable",
+        "internal",
+        "capacity",
+        "try again",
+        "temporar",
+    ];
+    let text = text.to_ascii_lowercase();
+    MARKERS.iter().any(|marker| text.contains(marker))
+}
+
+/// Streamed HTTP failures arrive wrapped; the inner error has the status.
+fn unwrap_stream(error: &genai::Error) -> &genai::Error {
+    match error {
+        genai::Error::WebStream { error: inner, .. } => {
+            inner.downcast_ref::<genai::Error>().unwrap_or(error)
+        }
+        _ => error,
+    }
+}
+
+/// `response.failed` carries the provider's message as a position-less custom
+/// serde error; positioned errors come from parsing and may quote the frame.
+fn is_provider_text(error: &serde_json::Error) -> bool {
+    error.classify() == serde_json::error::Category::Data && error.line() == 0
+}
+
+const MAX_PROVIDER_MESSAGE_CHARS: usize = 240;
+
+fn provider_message(error: &genai::Error) -> Option<String> {
+    let raw = match error {
+        genai::Error::HttpError { body, .. } => serde_json::from_str(body)
+            .ok()
+            .and_then(|body| json_error_text(&body)),
+        genai::Error::ChatResponse { body, .. } => json_error_text(body),
+        genai::Error::StreamParse { serde_error, .. } if is_provider_text(serde_error) => {
+            Some(serde_error.to_string())
+        }
+        _ => None,
+    }?;
+    let clean = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.is_empty() {
+        return None;
+    }
+    Some(match clean.char_indices().nth(MAX_PROVIDER_MESSAGE_CHARS) {
+        Some((cut, _)) => format!("{}…", &clean[..cut]),
+        None => clean,
+    })
+}
+
+fn json_error_text(body: &serde_json::Value) -> Option<String> {
+    if let Some(text) = body.get("error").and_then(|e| e.as_str()) {
+        return Some(text.to_string());
+    }
+    let error = body.get("error").filter(|e| e.is_object()).unwrap_or(body);
+    let field = |key: &str| error.get(key).and_then(|v| v.as_str());
+    let code = field("code")
+        .or_else(|| field("type").filter(|kind| *kind != "error"))
+        .filter(|code| !code.is_empty());
+    let message = field("message")
+        .or_else(|| field("detail"))
+        .filter(|m| !m.is_empty());
+    match (code, message) {
+        (Some(code), Some(message)) => Some(format!("{code}: {message}")),
+        (Some(text), None) | (None, Some(text)) => Some(text.to_string()),
+        (None, None) => None,
+    }
+}
+
+fn error_category(error: &genai::Error) -> &'static str {
     match error {
         genai::Error::RequiresApiKey { .. }
         | genai::Error::NoAuthResolver { .. }
@@ -29,7 +150,6 @@ pub fn error_detail(error: &genai::Error) -> String {
         | genai::Error::WebAdapterCall { .. } => "Provider connection failed",
         _ => "Provider request failed",
     }
-    .to_string()
 }
 
 /// Automatic retries after the initial attempt.
@@ -239,6 +359,13 @@ pub async fn llm_failure_backoff(
     state: &mut RetryState,
     interrupt_rx: &mut watch::Receiver<Option<InterruptCause>>,
 ) -> Result<Option<InterruptCause>, ExecutorError> {
+    if let Some(cause) = RetryScope::Turn.interrupt(latched_interrupt(interrupt_rx)) {
+        return Ok(Some(cause));
+    }
+    if !is_retryable(&err) {
+        warn!(agent_id, error = %error_detail(&err), "Provider failure will not retry");
+        return Err(ExecutorError::Llm(err));
+    }
     failure_backoff(
         pool,
         events_tx,
@@ -487,11 +614,7 @@ mod tests {
         let (tx, _rx) = broadcast::channel(64);
         let (_itx, mut irx) = watch::channel(None);
         let mut state = RetryState::default();
-        for error in [
-            http_error(400),
-            http_error(503),
-            genai::Error::RequiresApiKey { model_iden: iden() },
-        ] {
+        for error in [http_error(429), http_error(503), http_error(500)] {
             assert!(
                 llm_failure_backoff(&pool, &tx, &agent.id, error, &mut state, &mut irx)
                     .await
@@ -596,11 +719,133 @@ mod tests {
             "LLM error: Invalid provider response"
         );
         let error = http_error(401);
-        assert_eq!(error_detail(&error), "Provider returned HTTP 401");
+        assert_eq!(
+            error_detail(&error),
+            "Provider returned HTTP 401 (sign in again or update this provider's key)"
+        );
+    }
+
+    #[test]
+    fn provider_error_fields_surface_without_the_rest_of_the_body() {
+        let error = http_body_error(
+            400,
+            r#"{"error":{"code":"context_length_exceeded","message":"Input too long.","param":"PRIVATE-PROMPT"}}"#,
+        );
+        assert_eq!(
+            error_detail(&error),
+            "Provider returned HTTP 400: context_length_exceeded: Input too long."
+        );
+        let error = genai::Error::ChatResponse {
+            model_iden: iden(),
+            body: json!({"type":"error","code":"token_expired","message":"Sign in again.","echo":"PRIVATE-PROMPT"}),
+        };
+        assert_eq!(
+            error_detail(&error),
+            "Provider reported an error: token_expired: Sign in again."
+        );
+        let failed = genai::Error::StreamParse {
+            model_iden: iden(),
+            serde_error: serde::de::Error::custom("Your account cannot use this model."),
+        };
+        assert_eq!(
+            error_detail(&failed),
+            "Provider reported an error: Your account cannot use this model."
+        );
+        let syntax = genai::Error::StreamParse {
+            model_iden: iden(),
+            serde_error: serde_json::from_str::<serde_json::Value>("{PRIVATE").unwrap_err(),
+        };
+        assert_eq!(error_detail(&syntax), "Invalid provider response");
+        let typed = genai::Error::StreamParse {
+            model_iden: iden(),
+            serde_error: serde_json::from_str::<u32>("\"PRIVATE\"").unwrap_err(),
+        };
+        assert_eq!(error_detail(&typed), "Invalid provider response");
+        assert!(!is_retryable(&typed));
+        let wrapped = genai::Error::WebStream {
+            model_iden: iden(),
+            cause: String::new(),
+            error: Box::new(http_body_error(
+                401,
+                r#"{"error":{"message":"Token expired"}}"#,
+            )),
+        };
+        assert_eq!(
+            error_detail(&wrapped),
+            "Provider returned HTTP 401: Token expired (sign in again or update this provider's key)"
+        );
+        assert!(!is_retryable(&wrapped));
+        let long = http_body_error(
+            400,
+            &json!({"error": {"message": "x".repeat(500)}}).to_string(),
+        );
+        assert!(error_detail(&long).ends_with('…'));
+        assert!(error_detail(&long).chars().count() < 300);
+    }
+
+    #[test]
+    fn only_failures_an_identical_resend_could_fix_retry() {
+        for code in [408, 409, 425, 429, 500, 502, 503, 529] {
+            assert!(is_retryable(&http_error(code)), "{code}");
+        }
+        for code in [400, 401, 403, 404, 422] {
+            assert!(!is_retryable(&http_error(code)), "{code}");
+        }
+        assert!(!is_retryable(&genai::Error::RequiresApiKey {
+            model_iden: iden()
+        }));
+        let stream = |body| genai::Error::ChatResponse {
+            model_iden: iden(),
+            body,
+        };
+        assert!(is_retryable(&stream(
+            json!({"type":"error","error":{"type":"overloaded_error"}})
+        )));
+        assert!(is_retryable(&stream(
+            json!({"code":"rate_limit_exceeded","message":"Slow down"})
+        )));
+        assert!(is_retryable(&stream(json!({"unexpected":"shape"}))));
+        assert!(!is_retryable(&stream(
+            json!({"code":"invalid_prompt","message":"Rejected"})
+        )));
+        let parse = |input: &str| genai::Error::StreamParse {
+            model_iden: iden(),
+            serde_error: serde_json::from_str::<serde_json::Value>(input).unwrap_err(),
+        };
+        assert!(is_retryable(&parse("{\"ty")), "a cut stream is transient");
+        assert!(!is_retryable(&parse("{invalid")));
+    }
+
+    #[tokio::test]
+    async fn non_retryable_failure_gives_up_without_entering_reconnecting() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        db::run_migrations(&pool).await.unwrap();
+        let agent = db::create_agent(&pool, "Scribe", None, None, None, None, None, None, false)
+            .await
+            .unwrap();
+        let (tx, _rx) = broadcast::channel(64);
+        let (_itx, mut irx) = watch::channel(None);
+        let mut state = RetryState::default();
+        let error =
+            llm_failure_backoff(&pool, &tx, &agent.id, http_error(401), &mut state, &mut irx)
+                .await
+                .unwrap_err();
+        assert!(matches!(error, ExecutorError::Llm(_)), "{error:?}");
+        assert_eq!(state.attempt, 0);
+        assert!(!state.entered_reconnecting);
     }
 
     fn iden() -> ModelIden {
         ModelIden::new(AdapterKind::Anthropic, "claude-test")
+    }
+
+    fn http_body_error(code: u16, body: &str) -> genai::Error {
+        genai::Error::HttpError {
+            status: reqwest013::StatusCode::from_u16(code).unwrap(),
+            canonical_reason: String::new(),
+            body: body.to_string(),
+            headers: Default::default(),
+        }
     }
 
     fn http_error(code: u16) -> genai::Error {

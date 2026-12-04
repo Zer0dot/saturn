@@ -263,7 +263,7 @@ async fn server_budget_exhaustion_becomes_fatal() {
 }
 
 #[tokio::test]
-async fn authentication_errors_enter_reconnecting_instead_of_halting_immediately() {
+async fn authentication_errors_halt_without_reconnecting() {
     let pool = crate::common::test_pool().await;
     let agent = crate::common::create_test_agent(&pool, "worker", None).await;
     set_executing(&pool, &agent.id).await;
@@ -274,16 +274,19 @@ async fn authentication_errors_enter_reconnecting_instead_of_halting_immediately
         model_iden: genai::ModelIden::new(genai::adapter::AdapterKind::Anthropic, "claude-test"),
     };
     let res = llm_failure_backoff(&pool, &tx, &agent.id, err, &mut state, &mut irx).await;
-    assert!(res.unwrap().is_none());
-    assert!(state.entered_reconnecting);
-    assert_eq!(state.attempt, 1);
+    assert!(
+        matches!(res, Err(saturn::executor::ExecutorError::Llm(_))),
+        "{res:?}"
+    );
+    assert!(!state.entered_reconnecting);
+    assert_eq!(state.attempt, 0);
     assert_eq!(
         db::get_agent(&pool, &agent.id)
             .await
             .unwrap()
             .unwrap()
             .status,
-        AgentStatus::Reconnecting
+        AgentStatus::Executing
     );
 }
 
@@ -1061,7 +1064,7 @@ async fn fatal_race_provider(
         let attempt = state
             .old_requests
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if attempt == 0 {
+        if attempt < 3 {
             return (
                 axum::http::StatusCode::SERVICE_UNAVAILABLE,
                 axum::Json(serde_json::json!({"error":{"message":"retry me"}})),
@@ -1392,7 +1395,7 @@ fn anthropic_refusal_frames() -> String {
 }
 
 #[tokio::test]
-async fn every_provider_failure_has_four_attempts_and_preserves_the_request() {
+async fn transient_failures_get_four_attempts_and_preserve_the_request() {
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -1413,7 +1416,7 @@ async fn every_provider_failure_has_four_attempts_and_preserves_the_request() {
             .respond_with(move |_: &wiremock::Request| {
                 let number = count.fetch_add(1, Ordering::SeqCst);
                 let kind = if failure == "mixed" {
-                    ["400", "503", "parse", "eof"][number.min(3)]
+                    ["503", "429", "503", "eof"][number.min(3)]
                 } else {
                     failure
                 };
@@ -1428,7 +1431,7 @@ async fn every_provider_failure_has_four_attempts_and_preserves_the_request() {
                         .insert_header("content-type", "text/event-stream")
                         .set_body_string(""),
                     code => ResponseTemplate::new(code.parse::<u16>().unwrap()).set_body_json(
-                        serde_json::json!({"error":{"message":"PRIVATE-ERROR-BODY"}}),
+                        serde_json::json!({"error":{"message":"refused"},"echo":"PRIVATE-ERROR-BODY"}),
                     ),
                 }
             })
@@ -1477,9 +1480,17 @@ async fn every_provider_failure_has_four_attempts_and_preserves_the_request() {
             ),
             _ => assert!(matches!(error, ExecutorError::Llm(_)), "{error:?}"),
         }
-        assert_eq!(attempts.load(Ordering::SeqCst), 4, "{failure}");
+        let expected = if matches!(failure, "400" | "401" | "parse") {
+            1
+        } else {
+            4
+        };
+        assert_eq!(attempts.load(Ordering::SeqCst), expected, "{failure}");
         let requests = server.received_requests().await.unwrap();
-        assert_eq!(requests.len(), if failure == "resolve" { 0 } else { 4 });
+        assert_eq!(
+            requests.len(),
+            if failure == "resolve" { 0 } else { expected }
+        );
         for request in requests.iter().skip(1) {
             assert_eq!(
                 request.body, requests[0].body,
@@ -1533,7 +1544,7 @@ async fn fourth_provider_attempt_can_complete_without_replaying_a_tool() {
                     serde_json::json!({"id":"tool", "object":"chat.completion.chunk","choices":[{"index":0,"delta":delta,"finish_reason":null}]}),
                     serde_json::json!({"id":"tool", "object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}))
             },
-            1..=3 => return ResponseTemplate::new(400).set_body_json(serde_json::json!({"error":{"message":"retry"}})),
+            1..=3 => return ResponseTemplate::new(503).set_body_json(serde_json::json!({"error":{"message":"retry"}})),
             _ => openai_frames("gpt-4o", "completed after retries"),
         };
         ResponseTemplate::new(200).insert_header("content-type", "text/event-stream").set_body_string(body)
@@ -1904,7 +1915,7 @@ async fn interrupted_retry_persists_only_the_current_attempts_partial_reply() {
                 ]
                 .concat();
                 let body = if attempt == 0 {
-                    Body::from(format!("{frames}data: {{invalid-json\n\n"))
+                    Body::from(format!("{frames}data: {{\"ty\n\n"))
                 } else {
                     let chunks = futures::stream::once(async {
                         Ok::<_, std::convert::Infallible>(Bytes::from(frames))
