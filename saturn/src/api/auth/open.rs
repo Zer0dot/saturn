@@ -102,6 +102,16 @@ struct LoginRequest {
     existing: bool,
 }
 
+/// 409 carrying the stored name: the client confirms and re-posts exactly it.
+fn name_exists(stored: &str) -> Response {
+    let body = serde_json::json!({
+        "error": format!("a user named '{stored}' already exists"),
+        "code": "name_exists",
+        "name": stored,
+    });
+    (StatusCode::CONFLICT, Json(body)).into_response()
+}
+
 /// A free name is created; a taken one is `409 name_exists` until the client
 /// re-posts with `existing: true` — the name form's "log in as X?" confirm.
 async fn login(
@@ -124,14 +134,13 @@ async fn login(
     };
     let mut user = match existing {
         Some(u) if body.existing => u,
-        Some(_) => {
-            return error_response(
-                StatusCode::CONFLICT,
-                "name_exists",
-                &format!("a user named '{trimmed}' already exists"),
-            );
-        }
+        Some(u) => return name_exists(&u.display_name),
         None => {
+            match db::find_user_display_name_nocase(&state.pool, trimmed).await {
+                Ok(Some(stored)) => return name_exists(&stored),
+                Ok(None) => {}
+                Err(e) => return db_error(e),
+            }
             if let Err(msg) = db::check_user_name_available(&state.pool, trimmed).await {
                 return error_response(StatusCode::CONFLICT, "name_collision", &msg);
             }

@@ -9,6 +9,8 @@ struct ApiErrorBody {
     error: String,
     #[serde(default)]
     code: String,
+    #[serde(default)]
+    name: Option<String>,
 }
 
 pub async fn authorize_operator(token: &str) -> Result<(), AuthError> {
@@ -76,8 +78,9 @@ fn login_body(display_name: &str, timezone: Option<&str>, existing: bool) -> ser
     body
 }
 
-/// 409 `name_exists` carries the taken name; every other 400/409 is a
-/// user-readable reason (`invalid_display_name`, agent-title `name_collision`).
+/// 409 `name_exists` carries the stored name (body `name`, else the typed
+/// one); any other 400/409 is a user-readable reason (`invalid_display_name`,
+/// agent-title `name_collision`).
 fn classify_login_rejection(
     status: u16,
     body: Option<ApiErrorBody>,
@@ -85,7 +88,7 @@ fn classify_login_rejection(
 ) -> AuthError {
     match body {
         Some(b) if status == 409 && b.code == "name_exists" => {
-            AuthError::NameExists(display_name.trim().to_string())
+            AuthError::NameExists(b.name.unwrap_or_else(|| display_name.trim().to_string()))
         }
         Some(b) => AuthError::InvalidDisplayName(b.error),
         None if status == 409 => AuthError::InvalidDisplayName("that name is taken".to_string()),
@@ -339,6 +342,7 @@ mod tests {
         Some(ApiErrorBody {
             error: error.to_string(),
             code: code.to_string(),
+            name: None,
         })
     }
 
@@ -350,6 +354,18 @@ mod tests {
             " ada ",
         ) {
             AuthError::NameExists(name) => assert_eq!(name, "ada"),
+            other => panic!("expected NameExists, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn name_exists_409_prefers_the_stored_name_from_the_body() {
+        let mut rejection = body("name_exists", "a user named 'Zer0dot' already exists");
+        if let Some(b) = rejection.as_mut() {
+            b.name = Some("Zer0dot".to_string());
+        }
+        match classify_login_rejection(409, rejection, "zer0dot") {
+            AuthError::NameExists(name) => assert_eq!(name, "Zer0dot"),
             other => panic!("expected NameExists, got {other:?}"),
         }
     }

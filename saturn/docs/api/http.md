@@ -35,7 +35,7 @@ only through login. A normalized name collision with a user or active agent inst
 
 **Hosted mode:** creates the user if no user with that display name exists, otherwise returns the existing one (`existing` is ignored). Always sets the session cookie on success.
 
-**Open mode:** if a user with that display name already exists and `existing` is not `true`, returns `409` `code: "name_exists"` and sets **no** cookie. Clients should confirm ("A user named X already exists. Log in as X?") and re-POST with `existing: true` to log in as that user. If the name is free, creates the user and sets the cookie.
+**Open mode:** if a user with that display name already exists and `existing` is not `true`, returns `409` `code: "name_exists"` and sets **no** cookie. The same 409 answers a name matching a stored user only case-insensitively, even with `existing: true` (no identity aliasing). Body: `{ "error": "...", "code": "name_exists", "name": "<stored display name>" }`. Clients should confirm ("A user named X already exists. Log in as X?", X = `name`) and re-POST exactly `name` with `existing: true` to log in as that user. If the name is free, creates the user and sets the cookie.
 
 **Request:**
 ```json

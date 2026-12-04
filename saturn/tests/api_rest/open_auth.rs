@@ -89,6 +89,44 @@ async fn existing_name_is_409_until_confirmed_with_existing_flag() {
 }
 
 #[tokio::test]
+async fn case_variant_login_offers_the_stored_name_without_aliasing() {
+    let (app, _pool) = test_app().await;
+    let first = app
+        .clone()
+        .oneshot(login_req(r#"{"display_name":"Zer0dot"}"#))
+        .await
+        .unwrap();
+    let first_id = body_json(first).await["id"].as_str().unwrap().to_string();
+
+    let variant = app
+        .clone()
+        .oneshot(login_req(r#"{"display_name":"zer0dot"}"#))
+        .await
+        .unwrap();
+    assert_eq!(variant.status(), StatusCode::CONFLICT);
+    assert!(variant.headers().get("set-cookie").is_none());
+    let body = body_json(variant).await;
+    assert_eq!(body["code"], "name_exists");
+    assert_eq!(body["name"], "Zer0dot");
+
+    let aliased = app
+        .clone()
+        .oneshot(login_req(r#"{"display_name":"zer0dot","existing":true}"#))
+        .await
+        .unwrap();
+    assert_eq!(aliased.status(), StatusCode::CONFLICT);
+    assert!(aliased.headers().get("set-cookie").is_none());
+    assert_eq!(body_json(aliased).await["name"], "Zer0dot");
+
+    let confirmed = app
+        .oneshot(login_req(r#"{"display_name":"Zer0dot","existing":true}"#))
+        .await
+        .unwrap();
+    assert_eq!(confirmed.status(), StatusCode::OK);
+    assert_eq!(body_json(confirmed).await["id"], first_id);
+}
+
+#[tokio::test]
 async fn existing_flag_on_a_free_name_just_creates_it() {
     let (app, _pool) = test_app().await;
     let resp = app

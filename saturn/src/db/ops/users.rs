@@ -104,6 +104,22 @@ pub async fn get_user_by_name(
     Ok(row.map(row_to_user))
 }
 
+/// Stored display name of a non-system user matching `display_name` ignoring
+/// case; for prompting only, never for resolving an identity.
+pub async fn find_user_display_name_nocase(
+    pool: &SqlitePool,
+    display_name: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT display_name FROM users WHERE display_name = ?1 COLLATE NOCASE \
+         AND id != ?2 ORDER BY display_name LIMIT 1",
+    )
+    .bind(display_name)
+    .bind(SYSTEM_USER_ID)
+    .fetch_optional(pool)
+    .await
+}
+
 /// Users (excluding the system sentinel) whose ID starts with `prefix`, up to `limit`.
 pub async fn find_users_by_id_prefix(
     pool: &SqlitePool,
