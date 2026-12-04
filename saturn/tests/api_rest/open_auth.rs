@@ -88,6 +88,35 @@ async fn existing_name_is_409_until_confirmed_with_existing_flag() {
     assert!(cookie.starts_with(&format!("saturn_user={first_id};")));
 }
 
+/// A different-case name must offer the confirm, not a dead-end collision.
+#[tokio::test]
+async fn existing_name_in_other_case_offers_login_as() {
+    let (app, _pool) = test_app().await;
+    let first = app
+        .clone()
+        .oneshot(login_req(r#"{"display_name":"Zer0dot"}"#))
+        .await
+        .unwrap();
+    let first_id = body_json(first).await["id"].as_str().unwrap().to_string();
+
+    let second = app
+        .clone()
+        .oneshot(login_req(r#"{"display_name":"zer0dot"}"#))
+        .await
+        .unwrap();
+    assert_eq!(second.status(), StatusCode::CONFLICT);
+    assert_eq!(body_json(second).await["code"], "name_exists");
+
+    let confirmed = app
+        .oneshot(login_req(r#"{"display_name":"zer0dot","existing":true}"#))
+        .await
+        .unwrap();
+    assert_eq!(confirmed.status(), StatusCode::OK);
+    let body = body_json(confirmed).await;
+    assert_eq!(body["id"], first_id);
+    assert_eq!(body["display_name"], "Zer0dot");
+}
+
 #[tokio::test]
 async fn existing_flag_on_a_free_name_just_creates_it() {
     let (app, _pool) = test_app().await;

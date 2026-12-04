@@ -96,8 +96,13 @@ pub async fn get_user_by_name(
     pool: &SqlitePool,
     display_name: &str,
 ) -> Result<Option<User>, sqlx::Error> {
-    let sql = format!("SELECT {USER_COLUMNS} FROM users WHERE display_name = ?");
+    // Names are unique case-insensitively; an exact-case match wins.
+    let sql = format!(
+        "SELECT {USER_COLUMNS} FROM users WHERE display_name = ? COLLATE NOCASE \
+         ORDER BY display_name = ? DESC LIMIT 1"
+    );
     let row = sqlx::query_as::<_, UserRow>(&sql)
+        .bind(display_name)
         .bind(display_name)
         .fetch_optional(pool)
         .await?;
