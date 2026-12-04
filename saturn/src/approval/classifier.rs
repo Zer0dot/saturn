@@ -7,13 +7,25 @@ use genai::chat::{ChatMessage, ChatOptions, ChatRequest, ChatRole, ContentPart};
 use std::time::Duration;
 
 pub const TIMEOUT: Duration = Duration::from_secs(20);
-const MAX_OUTPUT_TOKENS: u32 = 4_096;
+/// Longest the classifier may take however large its prompt.
+pub const TIMEOUT_CAP: Duration = Duration::from_secs(90);
+pub(crate) const MAX_OUTPUT_TOKENS: u32 = 4_096;
 const USER_MESSAGE_CHARS: usize = 2_000;
 const TRANSCRIPT_MESSAGES: usize = 12;
 const TRANSCRIPT_PART_CHARS: usize = 1_200;
 const TRANSCRIPT_CHARS: usize = 12_000;
-/// Largest call subject the classifier judges; anything larger fails closed.
-pub const SUBJECT_CHARS: usize = 12_000;
+/// Room for evidence beside the call; the call itself is never clipped.
+pub const EVIDENCE_CHARS: usize = 12_000;
+const TOKENS_PER_EXTRA_SECOND: usize = 2_000;
+const COUNT_CHUNK_BYTES: usize = 1_024;
+/// Prompt tokens a judge of unknown window may take; such providers may
+/// silently truncate past their real window.
+pub const UNKNOWN_WINDOW_PROMPT_TOKENS: usize = 16_000;
+/// Context assumed for a judge whose window is unknown.
+pub const UNKNOWN_CONTEXT_TOKENS: usize = UNKNOWN_WINDOW_PROMPT_TOKENS + MAX_OUTPUT_TOKENS as usize;
+/// Ollama's default context, which it truncates past silently; no prompt
+/// fits beside the reply until the operator sets the model's window.
+pub const OLLAMA_CONTEXT_TOKENS: usize = 4_096;
 
 /// A usable cheap model; absent means every judgment fails closed.
 #[derive(Clone)]
@@ -22,6 +34,8 @@ pub struct ClassifierModel {
     pub model: String,
     pub options: ChatOptions,
     pub timeout: Duration,
+    /// The model's context window in tokens.
+    pub context_tokens: usize,
     /// Options without reasoning-off, for a provider that rejects it.
     pub fallback: Option<ChatOptions>,
 }
@@ -45,8 +59,14 @@ impl ClassifierModel {
             model,
             options: options.clone(),
             timeout: TIMEOUT,
+            context_tokens: UNKNOWN_CONTEXT_TOKENS,
             fallback: Some(options),
         }
+    }
+
+    pub fn with_context_tokens(mut self, context_tokens: usize) -> Self {
+        self.context_tokens = context_tokens;
+        self
     }
 
     /// Applies endpoint-specific reasoning-off shaping for `endpoint`.
@@ -124,7 +144,6 @@ pub fn build_prompt(
 }
 
 /// Builds the classifier request; `role` is agent-framed, so untrusted.
-/// `subject` must already fit [`SUBJECT_CHARS`].
 pub fn judged_prompt(
     role: &str,
     authority: &Authority,
@@ -356,8 +375,87 @@ fn rejects_options(error: &genai::Error) -> bool {
         || ((400..500).contains(&status) && (text.contains("reasoning") || text.contains("effort")))
 }
 
+/// `base` plus a second per 2,000 input tokens, never past `cap`.
+pub fn scaled_timeout(base: Duration, input_tokens: usize, cap: Duration) -> Duration {
+    let extra = Duration::from_secs((input_tokens / TOKENS_PER_EXTRA_SECOND) as u64);
+    (base + extra).min(cap)
+}
+
+/// Rough token count from bytes, for sizing timeouts without counting.
+pub fn approx_tokens(texts: &[&str]) -> usize {
+    texts.iter().map(|t| t.len()).sum::<usize>() / 4
+}
+
+/// Token count of `texts`, counted in chunks so one long piece stays linear.
+pub fn counted_tokens(texts: &[&str]) -> usize {
+    let mut total = 0;
+    for text in texts {
+        let mut rest = *text;
+        while !rest.is_empty() {
+            let mut end = rest.len().min(COUNT_CHUNK_BYTES);
+            while !rest.is_char_boundary(end) {
+                end -= 1;
+            }
+            total += crate::context::count_tokens(&rest[..end]);
+            rest = &rest[end..];
+        }
+    }
+    total
+}
+
+/// Tokens of `texts` as compared with `cap`. Tokens never outnumber bytes, so
+/// up to `cap` bytes fits and past 8x `cap` bytes is over; both skip counting.
+pub fn prompt_tokens(texts: &[&str], cap: usize) -> usize {
+    let bytes: usize = texts.iter().map(|t| t.len()).sum();
+    if bytes <= cap || bytes > cap.saturating_mul(8) {
+        return bytes;
+    }
+    counted_tokens(texts)
+}
+
+/// [`prompt_tokens`] off the async workers; a failed count is over any cap.
+pub async fn prompt_tokens_blocking(texts: Vec<String>, cap: usize) -> usize {
+    tokio::task::spawn_blocking(move || {
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        prompt_tokens(&refs, cap)
+    })
+    .await
+    .unwrap_or(usize::MAX)
+}
+
+/// Why `model` cannot take `prompt` plus its reply, if it cannot.
+pub async fn too_large_for(model: &dyn Completer, prompt: &Prompt) -> Option<String> {
+    let limit = model
+        .context_tokens()
+        .saturating_sub(MAX_OUTPUT_TOKENS as usize);
+    if limit == 0 {
+        return Some(format!(
+            "the judge model {} has no known room for a prompt; set a context \
+             override (max tokens) for it in model settings",
+            model.model()
+        ));
+    }
+    let bytes = prompt.system.len() + prompt.user.len();
+    let texts = vec![prompt.system.clone(), prompt.user.clone()];
+    let tokens = prompt_tokens_blocking(texts, limit).await;
+    if tokens <= limit {
+        return None;
+    }
+    let size = if bytes > limit.saturating_mul(8) {
+        format!("{bytes} bytes")
+    } else {
+        format!("~{tokens} tokens")
+    };
+    Some(format!(
+        "call is too large to judge ({size}; judge limit {limit} tokens); split it \
+         into smaller calls"
+    ))
+}
+
 /// One bounded call through the provider path; returns the raw reply text.
 pub async fn complete(model: &ClassifierModel, prompt: Prompt) -> Result<String, CallError> {
+    let tokens = approx_tokens(&[&prompt.system, &prompt.user]);
+    let timeout = scaled_timeout(model.timeout, tokens, TIMEOUT_CAP);
     let call = async {
         let refused = REFUSED_PRIMARY
             .lock()
@@ -381,7 +479,7 @@ pub async fn complete(model: &ClassifierModel, prompt: Prompt) -> Result<String,
             reply => reply,
         }
     };
-    match tokio::time::timeout(model.timeout, call).await {
+    match tokio::time::timeout(timeout, call).await {
         Err(_) => Err(CallError::Timeout),
         Ok(Err(e)) => Err(CallError::Unavailable(e.to_string())),
         Ok(Ok((_, Some(stop)))) if stop.is_max_tokens() => Err(CallError::Truncated),
@@ -393,12 +491,18 @@ pub async fn complete(model: &ClassifierModel, prompt: Prompt) -> Result<String,
 /// A model call the gate can make; [`ClassifierModel`] in production.
 pub trait Completer: Send + Sync {
     fn model(&self) -> &str;
+    /// Context window in tokens, prompt and reply together.
+    fn context_tokens(&self) -> usize;
     fn complete(&self, prompt: Prompt) -> BoxFuture<'_, Result<String, CallError>>;
 }
 
 impl Completer for ClassifierModel {
     fn model(&self) -> &str {
         &self.model
+    }
+
+    fn context_tokens(&self) -> usize {
+        self.context_tokens
     }
 
     fn complete(&self, prompt: Prompt) -> BoxFuture<'_, Result<String, CallError>> {
@@ -408,11 +512,15 @@ impl Completer for ClassifierModel {
 
 pub const NO_MODEL: &str = "no usable classifier model, so calls needing judgment are denied";
 
-/// Asks the model; timeout, transport error or garbage all block.
+/// Asks the model; too large, timeout, transport error or garbage all block.
 pub async fn judge(model: Option<&dyn Completer>, prompt: Prompt) -> Decision {
     let Some(model) = model else {
         return fail_closed(NO_MODEL);
     };
+    if let Some(reason) = too_large_for(model, &prompt).await {
+        tracing::info!(model = %model.model(), "approval call exceeds the judge's context");
+        return fail_closed(reason);
+    }
     let text = match model.complete(prompt).await {
         Err(CallError::Timeout) => return fail_closed("classifier timed out"),
         Err(CallError::Unavailable(e)) => {
@@ -616,9 +724,98 @@ mod tests {
 
     #[test]
     fn large_subjects_reach_the_prompt_whole() {
-        let subject = format!("{}TAIL", "x".repeat(SUBJECT_CHARS - 4));
+        let subject = format!("HEAD{}TAIL", "<p>x</p> ".repeat(EVIDENCE_CHARS / 4));
         let prompt = build_prompt_with_nonce("n5", "r", &[], &[], "bash", &subject);
+        assert!(prompt.user.contains("[call]\ntool: bash\nHEAD"));
         assert!(prompt.user.contains("TAIL\n</untrusted_n5>"));
+    }
+
+    #[test]
+    fn timeouts_grow_with_the_prompt_up_to_the_cap() {
+        let at = |tokens| scaled_timeout(TIMEOUT, tokens, TIMEOUT_CAP);
+        assert_eq!(at(0), TIMEOUT);
+        assert_eq!(at(1_999), TIMEOUT);
+        assert_eq!(at(2_000), TIMEOUT + Duration::from_secs(1));
+        assert_eq!(at(40_000), TIMEOUT + Duration::from_secs(20));
+        let mut last = Duration::ZERO;
+        for tokens in (0..1_000_000).step_by(7_919) {
+            let timeout = at(tokens);
+            assert!(timeout >= last && timeout <= TIMEOUT_CAP, "{tokens}");
+            last = timeout;
+        }
+        assert_eq!(at(10_000_000), TIMEOUT_CAP);
+    }
+
+    struct Window(usize);
+
+    impl Completer for Window {
+        fn model(&self) -> &str {
+            "window"
+        }
+
+        fn context_tokens(&self) -> usize {
+            self.0
+        }
+
+        fn complete(&self, _: Prompt) -> BoxFuture<'_, Result<String, CallError>> {
+            panic!("an oversized prompt must never be sent");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_prompt_past_the_models_window_is_never_sent() {
+        let prompt = build_prompt_with_nonce("n9", "r", &[], &[], "t", "call");
+        let tokens = counted_tokens(&[&prompt.system, &prompt.user]);
+        let window = MAX_OUTPUT_TOKENS as usize + tokens;
+        assert!(too_large_for(&Window(window), &prompt).await.is_none());
+        let small = Window(window - 1);
+        let reason = too_large_for(&small, &prompt).await.unwrap();
+        assert_eq!(
+            reason,
+            format!(
+                "call is too large to judge (~{tokens} tokens; judge limit {} tokens); split \
+                 it into smaller calls",
+                tokens - 1
+            )
+        );
+        assert_eq!(
+            judge(Some(&small), prompt).await,
+            fail_closed(reason.as_str())
+        );
+    }
+
+    #[test]
+    fn counting_shortcuts_by_bytes_and_stays_linear() {
+        assert_eq!(prompt_tokens(&["abcd", "ef"], 6), 6);
+        let long = "a".repeat(64 * 1024);
+        assert_eq!(prompt_tokens(&[&long], 1_000), long.len());
+        let words = "word ".repeat(2_000);
+        assert_eq!(prompt_tokens(&[&words], 5_000), counted_tokens(&[&words]));
+        assert!(counted_tokens(&[&words]) < 5_000);
+        let started = std::time::Instant::now();
+        let piece = "é".repeat(100_000);
+        assert!(counted_tokens(&[&piece]) > 0);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn uncounted_sizes_are_reported_in_bytes_and_a_full_window_asks_for_an_override() {
+        let huge = "a".repeat(100_000);
+        let prompt = build_prompt_with_nonce("n6", "r", &[], &[], "t", &huge);
+        let bytes = prompt.system.len() + prompt.user.len();
+        let window = Window(MAX_OUTPUT_TOKENS as usize + 1_000);
+        assert_eq!(
+            too_large_for(&window, &prompt).await.unwrap(),
+            format!(
+                "call is too large to judge ({bytes} bytes; judge limit 1000 tokens); split \
+                 it into smaller calls"
+            )
+        );
+        let small = build_prompt_with_nonce("n6", "r", &[], &[], "t", "ls");
+        let full = Window(MAX_OUTPUT_TOKENS as usize);
+        let reason = too_large_for(&full, &small).await.unwrap();
+        assert!(reason.contains("judge model window"), "{reason}");
+        assert!(reason.contains("set a context override"), "{reason}");
     }
 
     #[test]

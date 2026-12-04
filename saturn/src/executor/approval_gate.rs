@@ -11,19 +11,28 @@ use tokio::sync::watch;
 
 use super::ExecutorContext;
 
+/// Live model registries a judge's routing and context window are read from.
+#[derive(Clone)]
+struct ModelState {
+    keys: Arc<RwLock<ProviderKeys>>,
+    overrides: Arc<RwLock<crate::config::ModelOverridesMap>>,
+    context: Arc<RwLock<crate::config::ModelContextOverrides>>,
+    discovered: Arc<RwLock<crate::model_discovery::DiscoveredModels>>,
+    config: Arc<crate::config::Config>,
+}
+
 /// A classifier on `model` (a resolved genai name), or `None` without a key.
 fn classifier_for(
     client: &genai::Client,
-    provider_keys: &Arc<RwLock<ProviderKeys>>,
-    models_overrides: &RwLock<crate::config::ModelOverridesMap>,
+    state: &ModelState,
     model: &str,
 ) -> Option<ClassifierModel> {
     let model = model.trim();
     if model.is_empty() {
         return None;
     }
-    let overrides = models_overrides.read().unwrap_or_else(|e| e.into_inner());
-    if super::setup::check_provider_key_required(model, provider_keys, &overrides).is_some() {
+    let overrides = state.overrides.read().unwrap_or_else(|e| e.into_inner());
+    if super::setup::check_provider_key_required(model, &state.keys, &overrides).is_some() {
         return None;
     }
     let provider = crate::config::resolve_dispatch_provider(&overrides, model);
@@ -31,42 +40,47 @@ fn classifier_for(
         .get(model)
         .and_then(|entry| entry.endpoint.clone());
     drop(overrides);
+    let context_tokens = crate::dispatcher::known_context_window(
+        model,
+        &state.context.read().unwrap_or_else(|e| e.into_inner()),
+        &state.discovered.read().unwrap_or_else(|e| e.into_inner()),
+        &state.overrides.read().unwrap_or_else(|e| e.into_inner()),
+    )
+    .unwrap_or(
+        if matches!(
+            genai::adapter::AdapterKind::from_model(model),
+            Ok(genai::adapter::AdapterKind::Ollama)
+        ) {
+            approval::classifier::OLLAMA_CONTEXT_TOKENS
+        } else {
+            approval::classifier::UNKNOWN_CONTEXT_TOKENS
+        },
+    );
     Some(
         ClassifierModel::new(client.clone(), model.to_string(), provider, claude_oauth)
-            .with_endpoint(endpoint.as_deref()),
+            .with_endpoint(endpoint.as_deref())
+            .with_context_tokens(context_tokens),
     )
 }
 
 /// Cheap tier (a resolved genai name), pinned-model resolver and Jev.
-fn judges(
-    client: &genai::Client,
-    keys: &Arc<RwLock<ProviderKeys>>,
-    overrides: &Arc<RwLock<crate::config::ModelOverridesMap>>,
-    discovered: &Arc<RwLock<crate::model_discovery::DiscoveredModels>>,
-    config: &Arc<crate::config::Config>,
-    cheap_model: &str,
-) -> JudgeSource {
-    let cheap = classifier_for(client, keys, overrides, cheap_model);
-    let (client, resolve_keys, overrides, config, discovered) = (
-        client.clone(),
-        keys.clone(),
-        overrides.clone(),
-        config.clone(),
-        discovered.clone(),
-    );
+fn judges(client: &genai::Client, state: &ModelState, cheap_model: &str) -> JudgeSource {
+    let cheap = classifier_for(client, state, cheap_model);
+    let (client, resolve_state) = (client.clone(), state.clone());
     let resolve: approval::ModelResolver = Arc::new(move |id: &str| {
-        let routable = config.pin_routable(
-            &overrides.read().unwrap_or_else(|e| e.into_inner()),
-            &discovered.read().unwrap_or_else(|e| e.into_inner()),
+        let state = &resolve_state;
+        let routable = state.config.pin_routable(
+            &state.overrides.read().unwrap_or_else(|e| e.into_inner()),
+            &state.discovered.read().unwrap_or_else(|e| e.into_inner()),
             id,
         );
         if !routable {
             return None;
         }
-        let model = config.resolve_model(id);
-        classifier_for(&client, &resolve_keys, &overrides, &model)
-            .map(|m| Arc::new(m) as Arc<dyn approval::Completer>)
+        let model = state.config.resolve_model(id);
+        classifier_for(&client, state, &model).map(|m| Arc::new(m) as Arc<dyn approval::Completer>)
     });
+    let keys = &state.keys;
     let jev = keys
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -84,30 +98,38 @@ pub fn launch_judges(
     client: genai::Client,
     keys: Arc<RwLock<ProviderKeys>>,
     overrides: Arc<RwLock<crate::config::ModelOverridesMap>>,
+    context: Arc<RwLock<crate::config::ModelContextOverrides>>,
     discovered: Arc<RwLock<crate::model_discovery::DiscoveredModels>>,
     config: Arc<crate::config::Config>,
     tiers: Arc<RwLock<crate::config::ResolvedTiers>>,
 ) -> Arc<dyn Fn() -> JudgeSource + Send + Sync> {
+    let state = ModelState {
+        keys,
+        overrides,
+        context,
+        discovered,
+        config,
+    };
     Arc::new(move || {
         let cheap = tiers
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .cheap
             .clone();
-        judges(&client, &keys, &overrides, &discovered, &config, &cheap)
+        judges(&client, &state, &cheap)
     })
 }
 
 impl ExecutorContext {
     fn approval_judges(&self) -> JudgeSource {
-        judges(
-            &self.client,
-            &self.provider_keys,
-            &self.models_overrides,
-            &self.discovered_models,
-            &self.config,
-            &self.resolved_tiers.cheap,
-        )
+        let state = ModelState {
+            keys: self.provider_keys.clone(),
+            overrides: self.models_overrides.clone(),
+            context: self.model_context.clone(),
+            discovered: self.discovered_models.clone(),
+            config: self.config.clone(),
+        };
+        judges(&self.client, &state, &self.resolved_tiers.cheap)
     }
 
     fn approval_ctx<'a>(
@@ -211,6 +233,20 @@ where
 mod tests {
     use super::*;
 
+    fn state(
+        keys: &Arc<RwLock<ProviderKeys>>,
+        overrides: &Arc<RwLock<crate::config::ModelOverridesMap>>,
+        config: &Arc<crate::config::Config>,
+    ) -> ModelState {
+        ModelState {
+            keys: keys.clone(),
+            overrides: overrides.clone(),
+            context: Default::default(),
+            discovered: Default::default(),
+            config: config.clone(),
+        }
+    }
+
     #[tokio::test]
     async fn a_stop_ready_with_the_verdict_never_starts_the_tool() {
         let started = std::cell::Cell::new(false);
@@ -247,16 +283,7 @@ mod tests {
         let keys = Arc::new(RwLock::new(ProviderKeys::empty()));
         let overrides = Arc::new(RwLock::new(Default::default()));
         let config = Arc::new(crate::config::Config::default());
-        let build = |cheap: &str| {
-            judges(
-                &client,
-                &keys,
-                &overrides,
-                &Default::default(),
-                &config,
-                cheap,
-            )
-        };
+        let build = |cheap: &str| judges(&client, &state(&keys, &overrides, &config), cheap);
         let none = build("claude-haiku-4-5");
         assert!(none.cheap.is_none() && none.jev.is_none());
         keys.write()
@@ -275,6 +302,96 @@ mod tests {
     }
 
     #[test]
+    fn judges_take_the_models_context_window() {
+        let client = genai::Client::new().unwrap();
+        let keys = Arc::new(RwLock::new(ProviderKeys::empty()));
+        keys.write()
+            .unwrap()
+            .set(ProviderName::OpenAI, "sk-test".into());
+        let overrides = Arc::new(RwLock::new(crate::config::ModelOverridesMap::new()));
+        let config = Arc::new(crate::config::Config::default());
+        let state = state(&keys, &overrides, &config);
+        let window = |model: &str| {
+            let source = judges(&client, &state, model);
+            let pinned = source.resolve.as_ref().unwrap()(model).unwrap();
+            (
+                source.cheap.unwrap().context_tokens(),
+                pinned.context_tokens(),
+            )
+        };
+        let unknown = approval::classifier::UNKNOWN_CONTEXT_TOKENS;
+        assert_eq!(window("gpt-4o"), (unknown, unknown));
+        const SEEN: &str = "openai::gpt-discovered";
+        state
+            .discovered
+            .write()
+            .unwrap()
+            .push(crate::model_discovery::DiscoveredModel {
+                id: SEEN.into(),
+                display_name: "GPT Discovered".into(),
+                provider: ProviderName::OpenAI,
+                max_input_tokens: Some(200_000),
+                max_output_tokens: None,
+                supports_thinking: None,
+            });
+        assert_eq!(window(SEEN), (200_000, 200_000));
+        let small = crate::config::ModelContextOverride {
+            max_tokens: Some(8_000),
+            ..Default::default()
+        };
+        state
+            .context
+            .write()
+            .unwrap()
+            .insert("gpt-4o".into(), small);
+        assert_eq!(window("gpt-4o"), (8_000, 8_000));
+    }
+
+    #[test]
+    fn ollama_and_custom_opus_windows_need_the_operator() {
+        let client = genai::Client::new().unwrap();
+        let keys = Arc::new(RwLock::new(ProviderKeys::empty()));
+        keys.write()
+            .unwrap()
+            .set(ProviderName::Anthropic, "sk-test".into());
+        let overrides = Arc::new(RwLock::new(crate::config::ModelOverridesMap::new()));
+        let config = Arc::new(crate::config::Config::default());
+        let state = state(&keys, &overrides, &config);
+        let cheap = |model: &str| {
+            let source = judges(&client, &state, model);
+            source.cheap.unwrap().context_tokens()
+        };
+        let ollama = "ollama::llama3.3";
+        assert_eq!(cheap(ollama), approval::classifier::OLLAMA_CONTEXT_TOKENS);
+        let set = crate::config::ModelContextOverride {
+            max_tokens: Some(32_000),
+            ..Default::default()
+        };
+        state.context.write().unwrap().insert(ollama.into(), set);
+        assert_eq!(cheap(ollama), 32_000);
+        let opus = "anthropic::claude-opus-4-8";
+        assert_eq!(cheap(opus), 1_000_000);
+        assert_eq!(
+            cheap("x::claude-opus-4-8"),
+            approval::classifier::OLLAMA_CONTEXT_TOKENS
+        );
+        keys.write()
+            .unwrap()
+            .set(ProviderName::OpenAI, "sk-test".into());
+        assert_eq!(
+            cheap("openai::claude-opus-4-8"),
+            approval::classifier::UNKNOWN_CONTEXT_TOKENS
+        );
+        let custom = crate::config::ModelOverride {
+            endpoint: Some("http://10.0.0.5/v1".into()),
+            resolved_key: Some("k".into()),
+            ..Default::default()
+        };
+        overrides.write().unwrap().insert(opus.into(), custom);
+        assert_eq!(cheap(opus), approval::classifier::UNKNOWN_CONTEXT_TOKENS);
+    }
+
+    #[test]
     fn a_pin_whose_custom_provider_is_gone_is_refused_not_rerouted() {
         let client = genai::Client::new().unwrap();
         let keys = Arc::new(RwLock::new(ProviderKeys::empty()));
@@ -283,14 +400,7 @@ mod tests {
             .set(ProviderName::OpenAI, "sk-test".into());
         let overrides = Arc::new(RwLock::new(crate::config::ModelOverridesMap::new()));
         let config = Arc::new(crate::config::Config::default());
-        let source = judges(
-            &client,
-            &keys,
-            &overrides,
-            &Default::default(),
-            &config,
-            "gpt-4o",
-        );
+        let source = judges(&client, &state(&keys, &overrides, &config), "gpt-4o");
         let resolve = source.resolve.as_ref().unwrap();
         assert!(resolve("gpt-4o").is_some());
         assert!(resolve("openai::private-model").is_none());
@@ -316,7 +426,11 @@ mod tests {
         let overrides = Arc::new(RwLock::new(crate::config::ModelOverridesMap::new()));
         let discovered = Arc::new(RwLock::new(Vec::new()));
         let config = Arc::new(crate::config::Config::default());
-        let source = judges(&client, &keys, &overrides, &discovered, &config, "gpt-4o");
+        let state = ModelState {
+            discovered: discovered.clone(),
+            ..state(&keys, &overrides, &config)
+        };
+        let source = judges(&client, &state, "gpt-4o");
         let resolve = source.resolve.as_ref().unwrap();
         assert!(resolve("openai::gpt-discovered").is_none());
         discovered

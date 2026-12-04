@@ -482,10 +482,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mcp =
         saturn::mcp::McpSupervisor::with_events(pool.clone(), mcp_spawn_config, events_tx.clone());
+    // Per-model context overrides from `settings`; Arc<RwLock> so settings-API
+    // writes reach the dispatcher on the very next turn.
+    let model_context = saturn::db::get_model_context_overrides(&pool).await?;
+    let model_context = std::sync::Arc::new(std::sync::RwLock::new(model_context));
     let launch_judges = saturn::executor::launch_judges(
         client.clone(),
         provider_keys.clone(),
         models_overrides.clone(),
+        model_context.clone(),
         discovered_models.clone(),
         config.clone(),
         resolved_tiers.clone(),
@@ -515,11 +520,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ));
 
     boot_reap(&pool, &events_tx, &config, &interrupt_map).await;
-
-    // Per-model context overrides from `settings`; Arc<RwLock> so settings-API
-    // writes reach the dispatcher on the very next turn.
-    let model_context = saturn::db::get_model_context_overrides(&pool).await?;
-    let model_context = std::sync::Arc::new(std::sync::RwLock::new(model_context));
 
     // Live dispatcher cap: `--max-concurrent` > stored setting > saturn.toml.
     // Settings writes land in the atomic; the loop reads it every tick.

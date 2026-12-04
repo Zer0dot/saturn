@@ -116,6 +116,35 @@ pub fn resolve_agent_context_config(
     )
 }
 
+/// A judge's window: an override, a reported window, or the family default
+/// for a model Anthropic or a Claude login serves; `None` when unknown.
+pub fn known_context_window(
+    resolved_model: &str,
+    overrides: &crate::config::ModelContextOverrides,
+    discovered: &crate::model_discovery::DiscoveredModels,
+    models: &crate::config::ModelOverridesMap,
+) -> Option<usize> {
+    let anthropic = || {
+        let entry = crate::config::both_spellings(models, resolved_model).0;
+        let custom = entry.is_some_and(|e| e.endpoint.is_some());
+        let routed = matches!(
+            genai::adapter::AdapterKind::from_model(resolved_model),
+            Ok(genai::adapter::AdapterKind::Anthropic)
+        );
+        routed && !custom
+    };
+    crate::config::context_override_for(overrides, resolved_model)
+        .and_then(|o| o.max_tokens)
+        .or_else(|| {
+            crate::model_discovery::reported_context_window(discovered, models, resolved_model)
+        })
+        .or_else(|| {
+            anthropic()
+                .then(|| crate::config::builtin_context_window(resolved_model))
+                .flatten()
+        })
+}
+
 /// Per-agent reasoning-effort override wins (incl. explicit `"off"`);
 /// otherwise [`ResolvedTiers::effort_for_model`]: default tier's effort for an
 /// unpinned agent, the tier's effort for a tier model, else the model's
@@ -473,6 +502,7 @@ fn build_turn_context(
         interrupt_map: turn.interrupt_map.clone(),
         provider_keys: turn.provider_keys.clone(),
         models_overrides: turn.models_overrides.clone(),
+        model_context: turn.model_context.clone(),
         discovered_models: turn.discovered_models.clone(),
         scout_tracker: turn.scout_tracker.clone(),
         skills_prompt_cache: turn.skills_prompt_cache.clone(),
@@ -580,6 +610,7 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
         client.clone(),
         provider_keys.clone(),
         models_overrides.clone(),
+        model_context.clone(),
         discovered_models.clone(),
         config.clone(),
         resolved_tiers.clone(),
@@ -1594,6 +1625,7 @@ mod tests {
         // Only the same adapter's spelling: genai routes the bare id to
         // Anthropic, so `openai::claude-…` is a different model.
         assert_eq!(resolve(&bare, "openai::claude-opus-5-5"), 1_000_000);
+        assert_eq!(resolve(&bare, "x::claude-opus-4-8"), 1_000_000);
     }
 
     #[test]

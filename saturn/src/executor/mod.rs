@@ -149,6 +149,8 @@ pub struct ExecutorContext {
     pub provider_keys: Arc<std::sync::RwLock<crate::provider_keys::ProviderKeys>>,
     /// `[models.X]` overrides; gate skips custom-`api_key_env` models on empty slots.
     pub models_overrides: Arc<std::sync::RwLock<crate::config::ModelOverridesMap>>,
+    /// Per-model context overrides; size the judges' context windows.
+    pub model_context: Arc<std::sync::RwLock<crate::config::ModelContextOverrides>>,
     /// Live discovered-model listing; pinned judges route only to listed ids.
     pub discovered_models: Arc<std::sync::RwLock<crate::model_discovery::DiscoveredModels>>,
     /// Per-agent skill-scout turn counter; in-memory, resets on restart.

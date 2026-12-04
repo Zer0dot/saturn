@@ -470,6 +470,7 @@ fn executor_for(
         interrupt_map: crate::common::empty_interrupt_map(),
         provider_keys: std::sync::Arc::new(std::sync::RwLock::new(Default::default())),
         models_overrides: std::sync::Arc::new(std::sync::RwLock::new(Default::default())),
+        model_context: Default::default(),
         discovered_models: Default::default(),
         scout_tracker: saturn::skills::scout::new_tracker(),
         skills_prompt_cache: saturn::skills::prompt_cache::new_cache(),

@@ -191,10 +191,19 @@ pub fn seeded_context_window(
     models: &crate::config::ModelOverridesMap,
     resolved_model: &str,
 ) -> Option<usize> {
+    reported_context_window(discovered, models, resolved_model)
+        .or_else(|| crate::config::builtin_context_window(resolved_model))
+}
+
+/// Window a provider reported: API-key discovery > managed catalog.
+pub fn reported_context_window(
+    discovered: &[DiscoveredModel],
+    models: &crate::config::ModelOverridesMap,
+    resolved_model: &str,
+) -> Option<usize> {
     find_discovered_for_model(discovered, resolved_model)
         .and_then(|m| m.max_input_tokens)
         .or_else(|| login_limits(models, resolved_model).max_input_tokens)
-        .or_else(|| crate::config::builtin_context_window(resolved_model))
 }
 
 /// Output-reservation cap: API-key discovery > managed catalog >

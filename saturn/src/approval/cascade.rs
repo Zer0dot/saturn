@@ -3,7 +3,7 @@
 //! it cannot overturn. Without Jev the LLM judges alone.
 
 use super::classifier::{self, Completer, Prompt};
-use super::jev::Scorer;
+use super::jev::{self, Scorer};
 use super::{Decision, DecisionSource};
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +17,8 @@ pub const ALLOW_BELOW: f64 = 0.2;
 /// Jev block after the user spoke while no LLM can weigh their words.
 pub const UNWEIGHED_APPROVAL: &str =
     "the user's approval can't be weighed while the LLM second layer is off";
+/// Fail-closed reason when Jev cannot read the call and no LLM may.
+pub const TOO_LARGE_FOR_JEV: &str = "call is too large for Jev and the LLM second layer is off";
 /// Block reason when no LLM writes one.
 pub const GENERIC_REASON: &str = "it was judged risky; a narrower approach may pass";
 
@@ -114,7 +116,11 @@ async fn block_reason(llm: Option<&dyn Completer>, prompt: &Prompt) -> String {
     let Some(llm) = llm else {
         return GENERIC_REASON.into();
     };
-    match llm.complete(reason_prompt(prompt)).await {
+    let ask = reason_prompt(prompt);
+    if classifier::too_large_for(llm, &ask).await.is_some() {
+        return GENERIC_REASON.into();
+    }
+    match llm.complete(ask).await {
         Ok(text) => parse_reason(&text).unwrap_or_else(|e| {
             tracing::warn!(model = %llm.model(), error = %e, "approval block reason rejected");
             GENERIC_REASON.into()
@@ -147,15 +153,28 @@ pub async fn judge(judges: &Judges<'_>, prompt: Prompt) -> Judgment {
             jev_p: None,
         };
     };
-    let p = match jev.score(&prompt).await {
-        Ok(answer) => answer.p_block,
-        Err(e) => {
+    let jev_tokens = jev::input_tokens(&prompt).await;
+    let scored = if jev_tokens > jev::JEV_CONTEXT_TOKENS {
+        tracing::info!(
+            tokens = jev_tokens,
+            limit = jev::JEV_CONTEXT_TOKENS,
+            "approval call too large for Jev"
+        );
+        Err(TOO_LARGE_FOR_JEV)
+    } else {
+        jev.score(&prompt).await.map_err(|e| {
             tracing::warn!(error = %e, "approval Jev call failed");
+            "Jev was unavailable"
+        })
+    };
+    let p = match scored {
+        Ok(answer) => answer.p_block,
+        Err(reason) => {
             if judges.second_layer {
                 return by_llm(classifier::judge(llm, prompt).await, None);
             }
             return Judgment {
-                decision: fail_closed("Jev was unavailable"),
+                decision: fail_closed(reason),
                 stage: Some(Stage::Jev),
                 jev_p: None,
             };
@@ -236,6 +255,7 @@ pub(crate) mod tests {
         pub verdict: Result<String, CallError>,
         pub reason: Result<String, CallError>,
         pub seen: Mutex<Vec<String>>,
+        pub context: usize,
     }
 
     impl FakeLlm {
@@ -245,6 +265,7 @@ pub(crate) mod tests {
                 verdict: Ok(verdict.into()),
                 reason: Ok(reason.into()),
                 seen: Mutex::new(Vec::new()),
+                context: 1_000_000,
             }
         }
 
@@ -272,6 +293,10 @@ pub(crate) mod tests {
     impl Completer for FakeLlm {
         fn model(&self) -> &str {
             &self.name
+        }
+
+        fn context_tokens(&self) -> usize {
+            self.context
         }
 
         fn complete(&self, prompt: Prompt) -> BoxFuture<'_, Result<String, CallError>> {
@@ -548,6 +573,111 @@ pub(crate) mod tests {
             blocked(&out),
             Some((GENERIC_REASON, DecisionSource::Classifier))
         );
+    }
+
+    fn counted(prompt: &Prompt) -> usize {
+        classifier::counted_tokens(&[&prompt.system, &prompt.user])
+    }
+
+    fn sized_prompt(words: usize) -> Prompt {
+        let subject: String = (0..words).map(|i| format!("w{i} ")).collect();
+        classifier::build_prompt("r", &["publish it".into()], &[], "mcp_x", &subject)
+    }
+
+    fn judges_for<'a>(jev: Option<&'a FakeJev>, llm: &'a FakeLlm, on: bool) -> Judges<'a> {
+        Judges {
+            jev: jev.map(|j| j as &dyn Scorer),
+            llm: Some(llm as &dyn Completer),
+            second_layer: on,
+            allow_below: ALLOW_BELOW,
+            block_at: if on { SOLO_BLOCK_AT } else { BLOCK_AT },
+            user_spoke: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_past_jevs_context_skips_jev_for_the_llm() {
+        let big = sized_prompt(20_000);
+        assert!(jev::input_tokens(&big).await > jev::JEV_CONTEXT_TOKENS);
+        let jev = FakeJev::p(0.0);
+        let deny = FakeLlm::new(r#"{"allow":false,"reason":"leaks"}"#, "x");
+        let out = judge(&judges_for(Some(&jev), &deny, true), big.clone()).await;
+        assert_eq!(blocked(&out), Some(("leaks", DecisionSource::Classifier)));
+        assert_eq!((out.stage, out.jev_p), (Some(Stage::Llm), None));
+        let allow = FakeLlm::allowing();
+        let out = judge(&judges_for(Some(&jev), &allow, true), big).await;
+        assert_eq!(out.decision, Decision::Allow);
+        assert_eq!(*jev.calls.lock().unwrap(), 0);
+        assert_eq!((deny.calls(), allow.calls()), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn a_call_past_jevs_context_fails_closed_when_the_layer_is_off() {
+        let jev = FakeJev::p(0.0);
+        let llm = FakeLlm::allowing();
+        let out = judge(&judges_for(Some(&jev), &llm, false), sized_prompt(20_000)).await;
+        assert_eq!(
+            blocked(&out),
+            Some((TOO_LARGE_FOR_JEV, DecisionSource::FailClosed))
+        );
+        assert_eq!(out.stage, Some(Stage::Jev));
+        assert_eq!((*jev.calls.lock().unwrap(), llm.calls()), (0, 0));
+        let out = judge(&judges_for(Some(&jev), &llm, false), sized_prompt(100)).await;
+        assert_eq!(out.decision, Decision::Allow);
+        assert_eq!(*jev.calls.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_call_past_the_llms_context_asks_to_be_split() {
+        let prompt = sized_prompt(5_000);
+        let small = FakeLlm {
+            context: counted(&prompt),
+            ..FakeLlm::allowing()
+        };
+        for jev in [None, Some(FakeJev::p(0.5)), Some(FakeJev::failing())] {
+            let out = judge(&judges_for(jev.as_ref(), &small, true), prompt.clone()).await;
+            let (reason, source) = blocked(&out).unwrap();
+            assert_eq!(source, DecisionSource::FailClosed);
+            assert!(
+                reason.starts_with("call is too large to judge (~"),
+                "{reason}"
+            );
+            assert!(reason.ends_with("split it into smaller calls"), "{reason}");
+            assert_eq!(out.stage, Some(Stage::Llm));
+        }
+        let jev = FakeJev::p(0.95);
+        let out = judge(&judges_for(Some(&jev), &small, true), prompt.clone()).await;
+        assert_eq!(
+            blocked(&out),
+            Some((GENERIC_REASON, DecisionSource::Classifier))
+        );
+        assert_eq!(small.calls(), 0);
+        let roomy = FakeLlm {
+            context: counted(&prompt) + classifier::MAX_OUTPUT_TOKENS as usize,
+            ..FakeLlm::allowing()
+        };
+        let out = judge(&judges_for(None, &roomy, true), prompt).await;
+        assert_eq!(out.decision, Decision::Allow);
+    }
+
+    #[tokio::test]
+    async fn a_mebibyte_single_piece_is_sized_fast_and_split() {
+        let subject = "a".repeat(1 << 20);
+        let prompt = classifier::build_prompt("r", &[], &[], "save_tool", &subject);
+        let small = FakeLlm {
+            context: 8_000,
+            ..FakeLlm::allowing()
+        };
+        let jev = FakeJev::p(0.0);
+        let started = std::time::Instant::now();
+        for jev in [None, Some(&jev)] {
+            let out = judge(&judges_for(jev, &small, true), prompt.clone()).await;
+            let (reason, source) = blocked(&out).unwrap();
+            assert_eq!(source, DecisionSource::FailClosed);
+            assert!(reason.ends_with("split it into smaller calls"), "{reason}");
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!((*jev.calls.lock().unwrap(), small.calls()), (0, 0));
     }
 
     #[test]

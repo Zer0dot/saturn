@@ -1974,7 +1974,7 @@ pub fn load_dirs(command: &str, base: Option<&Path>) -> Vec<PathBuf> {
 
 const SCRIPT_HEAD: usize = 4 * 1024;
 const SCRIPT_TAIL: usize = 2 * 1024;
-const SCRIPT_READ_MAX: u64 = 1 << 20;
+pub(crate) const SCRIPT_READ_MAX: u64 = 1 << 20;
 
 fn is_compiled(bytes: &[u8]) -> bool {
     const MAGIC: &[&[u8]] = &[
