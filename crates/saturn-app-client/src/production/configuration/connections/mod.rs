@@ -219,6 +219,7 @@ impl Context {
             search: api::fetch_web_search().await?,
             github: self.github_grant.fetch(force).await?,
             hosts: api::fetch_host_grants().await?,
+            mcp_commands: api::fetch_mcp_commands().await?,
         })
     }
 }

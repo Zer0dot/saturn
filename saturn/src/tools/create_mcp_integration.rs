@@ -12,6 +12,7 @@ use super::{
 use crate::api::integrations::{CredentialStatus, McpServerKind, McpStatus};
 use crate::db;
 use crate::events::IntegrationActor;
+use crate::mcp::command_allowlist as allowlist;
 use crate::mcp::McpServerSpec;
 use genai::chat::Tool;
 use serde_json::{json, Value};
@@ -99,69 +100,152 @@ fn parse_env_credentials(args: &Value) -> Result<Vec<(String, String)>, String> 
     Ok(parsed)
 }
 
-/// Verifies the agent-supplied command canonicalizes to an allowlist entry
-/// spelled with that entry's own name: resolves relative commands via `PATH`,
-/// follows symlinks; an alias (`runner -> npx`) or empty allowlist is refused.
-pub(crate) fn validate_mcp_command(command: &str, allowlist: &[String]) -> Result<(), String> {
-    let candidate = resolve_to_canonical(command).ok_or_else(|| {
-        format!(
-            "MCP command '{}' not found or not a regular file. Use an absolute path or a binary on PATH that resolves to one of the allowlisted entries: {:?}",
-            command, allowlist
-        )
-    })?;
-    let name = |path: &str| {
-        std::path::Path::new(path)
-            .file_name()
-            .map(|n| n.to_os_string())
-    };
-    for entry in allowlist {
-        if let Ok(canon) = std::fs::canonicalize(entry) {
-            if canon != candidate {
-                continue;
-            }
-            if name(command) == name(entry) {
-                return Ok(());
-            }
-            return Err(format!(
-                "MCP command '{command}' is an alias of allowlisted '{entry}'; \
-                 call it by that name so auto mode can see what it runs."
-            ));
-        }
-        // Entry not installed on this host — skip and keep looking.
-    }
-
-    Err(format!(
-        "MCP command '{}' (resolved to {:?}) is not in the configured allowlist {:?}. \
-         Use `install_common_integration` for catalog entries, or ask the operator to \
-         add this binary to `[mcp] command_allowlist` in saturn.toml.",
-        command, candidate, allowlist
-    ))
+/// Paths an approval prompt may name: plain characters only, so the question
+/// the user reads can't be reshaped by a crafted file name.
+fn displayable_path(path: &str) -> bool {
+    path.chars()
+        .all(|c| c.is_ascii_alphanumeric() || "/._-+@".contains(c))
 }
 
-/// Resolves a command name to its canonical absolute path: canonicalizes
-/// directly if absolute, else walks `PATH`. `None` if nothing is found.
-fn resolve_to_canonical(command: &str) -> Option<std::path::PathBuf> {
-    std::fs::canonicalize(crate::approval::pin::command_path(command)?).ok()
+/// Agent-supplied arguments as one plain line; a cut says how much it hid.
+fn displayable_args(args: &[String]) -> String {
+    let joined: String = args
+        .join(" ")
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .filter(|c| !c.is_control() && !"*_`[]()#<>\\|".contains(*c))
+        .collect();
+    const CAP: usize = 1000;
+    let total = joined.chars().count();
+    let mut out: String = joined.chars().take(CAP).collect();
+    if total > CAP {
+        out.push_str(&format!("…(+{} chars)", total - CAP));
+    }
+    out
+}
+
+/// Lookup policy for this agent: fixed system dirs, never inside a location
+/// the agent can write.
+pub(crate) fn resolver(ctx: &ToolContext<'_>) -> allowlist::Resolver {
+    let mut agent_writable =
+        allowlist::shared_agent_writable(ctx.mcp_config.native, Some(ctx.uploads_dir));
+    agent_writable.extend(
+        [ctx.workspace_dir, ctx.shared_dir]
+            .into_iter()
+            .flatten()
+            .map(std::path::Path::to_path_buf),
+    );
+    allowlist::Resolver::system(agent_writable)
+}
+
+/// Asks the user to approve `canonical` for the MCP command allowlist.
+async fn request_command_approval(
+    ctx: &ToolContext<'_>,
+    canonical: &std::path::Path,
+    args: &[String],
+) -> ToolResult {
+    let path = canonical.to_string_lossy().to_string();
+    if !displayable_path(&path) {
+        return ToolResult::Error(format!(
+            "MCP command resolved to {path:?}, which is not on the MCP command allowlist and \
+             cannot be offered for approval (unusual characters in its path). {}",
+            allowlist::WRAPPER_HINT
+        ));
+    }
+    let pending: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM callbacks WHERE sender_kind = 'agent' AND sender_id = ? \
+         AND status = 'pending' AND purpose = ? AND purpose_ref = ? LIMIT 1",
+    )
+    .bind(ctx.agent_id)
+    .bind(allowlist::PURPOSE)
+    .bind(&path)
+    .fetch_optional(ctx.pool)
+    .await
+    .unwrap_or_default();
+    if let Some(existing) = pending {
+        return ToolResult::Success(json!({
+            "status": "awaiting_command_approval",
+            "callback_id": existing,
+            "note": "The user was already asked to approve this binary. End your turn and \
+                     retry after they answer.",
+        }));
+    }
+    let mut question = format!(
+        "Allow agents to run `{path}` as an MCP server? It is not on Saturn's MCP command \
+         allowlist. Approve only a binary you recognize; approval adds it to the allowlist \
+         for any arguments (Settings → Connections → MCP commands)."
+    );
+    if !args.is_empty() {
+        question.push_str(&format!(
+            " This agent's arguments, unverified: {}",
+            displayable_args(args)
+        ));
+    }
+    let options = vec!["Approve".to_string(), "Deny".to_string()];
+    let callback = match db::create_callback(
+        ctx.pool,
+        &db::MessageSender::Agent(ctx.agent_id.to_string()),
+        None,
+        3600,
+        None,
+        Some(&question),
+        Some(&options),
+        None,
+        Some(allowlist::PURPOSE),
+        Some(&path),
+    )
+    .await
+    {
+        Ok(cb) => cb,
+        Err(e) => return ToolResult::Error(format!("Failed to create approval request: {e}")),
+    };
+    let agent_title = match db::get_agent(ctx.pool, ctx.agent_id).await {
+        Ok(Some(a)) => a.title,
+        _ => ctx.agent_id.to_string(),
+    };
+    crate::events::emit(
+        ctx.events,
+        crate::events::SystemEvent::CallbackCreated {
+            id: callback.id.clone(),
+            from: ctx.agent_id.to_string(),
+            to: "user".into(),
+        },
+    );
+    crate::events::emit(
+        ctx.events,
+        crate::events::SystemEvent::AgentAskUser {
+            agent_id: ctx.agent_id.to_string(),
+            agent_title,
+            callback_id: callback.id.clone(),
+            question,
+            options,
+            sub_questions: Vec::new(),
+            target_user: None,
+            purpose: Some(allowlist::PURPOSE.to_string()),
+        },
+    );
+    ToolResult::Success(json!({
+        "status": "awaiting_command_approval",
+        "callback_id": callback.id,
+        "resolved_command": path,
+        "note": "This binary is not on the MCP command allowlist, so the user was asked to \
+                 approve it. End your turn; if they approve, call create_mcp_integration again \
+                 with the same arguments.",
+    }))
 }
 
 pub fn tool() -> Tool {
     Tool::new("create_mcp_integration")
         .with_description(
-            "Register an MCP (Model Context Protocol) server; its tools become callable next \
-             turn prefixed `mcp_<name>_`. Common servers + typical env vars: Telegram \
-             (`TELEGRAM_BOT_TOKEN`), Slack (`SLACK_BOT_TOKEN`, `SLACK_TEAM_ID`), GitHub-MCP \
-             (`GITHUB_PERSONAL_ACCESS_TOKEN`), Notion (`NOTION_API_KEY`). \
-             \
-             **VERIFY THE PACKAGE EXISTS BEFORE CALLING.** Don't guess npm names — many \
-             obvious ones don't exist. Steps: (1) `bash` `npm view <pkg> name version` — \
-             exits 0 if real, non-zero `E404` if not. (2) If unknown, `search_web` for \
-             `<service> MCP server site:npmjs.com` or `site:github.com`. (3) Many MCP \
-             servers aren't on npm — check the GitHub README for the actual install/run \
-             command. \
-             \
-             `env_credentials` triggers one ask_user per entry; server spawns once all \
-             are answered. On handshake or credential error, `status` flips to `error` — \
-             recall with corrected values.",
+            "Register a stdio MCP (Model Context Protocol) server; its tools become callable \
+             next turn prefixed `mcp_<name>_`. \
+             **VERIFY THE PACKAGE EXISTS BEFORE CALLING.** Don't guess npm names: run \
+             `npm view <pkg> name version` (E404 = fake), else `search_web` or the \
+             server's GitHub README for the real run command. \
+             `env_credentials` triggers one ask_user per entry; the server spawns once all \
+             are answered. Never wrap the command in a shell. A binary off the allowlist \
+             asks the user to approve it. Runner (npx/uvx) package args are judged by \
+             auto mode, not this check. Servers reached by URL: create_remote_mcp_integration.",
         )
         .with_schema(json!({
             "type": "object",
@@ -172,7 +256,7 @@ pub fn tool() -> Tool {
                 },
                 "command": {
                     "type": "string",
-                    "description": "Executable to spawn for this MCP server, typically `npx` for Node-based servers. Saturn resolves it via PATH."
+                    "description": "Executable to spawn for this MCP server, typically `npx` for Node-based servers. A bare name resolves in system bin dirs (not PATH)."
                 },
                 "args": {
                     "type": "array",
@@ -320,9 +404,20 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         })
         .unwrap_or_default();
 
-    if let Err(msg) = validate_mcp_command(&command, &ctx.mcp_config.command_allowlist) {
-        return ToolResult::Error(msg);
-    }
+    let approved = allowlist::load(ctx.pool).await.unwrap_or_default();
+    let verdict = allowlist::check(
+        &command,
+        &server_args,
+        ctx.mcp_config,
+        &approved,
+        &resolver(ctx),
+    );
+    let resolved = match &verdict {
+        allowlist::Verdict::Refused(msg) => return ToolResult::Error(msg.clone()),
+        allowlist::Verdict::Allowed(path) | allowlist::Verdict::NeedsApproval(path) => {
+            path.to_string_lossy().to_string()
+        }
+    };
 
     let env_credentials = match parse_env_credentials(args) {
         Ok(parsed) => parsed,
@@ -331,6 +426,9 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
 
     if let Err(msg) = check_mcp_name_free(ctx, name).await {
         return ToolResult::Error(msg);
+    }
+    if let allowlist::Verdict::NeedsApproval(canonical) = verdict {
+        return request_command_approval(ctx, &canonical, &server_args).await;
     }
 
     let server_kind = McpServerKind::Stdio;
@@ -357,6 +455,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         "credential_status": credential_status,
         // Extras the visualizer can display:
         "command": command,
+        "resolved_command": resolved,
         "args": server_args.clone(),
         "env_var_names": env_var_names,
     });
@@ -497,6 +596,28 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
 mod tests {
     use super::*;
 
+    fn validate_mcp_command(command: &str, list: &[String]) -> Result<(), String> {
+        let config = crate::config::McpConfig {
+            command_allowlist: list.to_vec(),
+            ..Default::default()
+        };
+        let resolver = allowlist::Resolver::system(Vec::new());
+        match allowlist::check(command, &[], &config, &[], &resolver) {
+            allowlist::Verdict::Allowed(_) => Ok(()),
+            allowlist::Verdict::Refused(msg) => Err(msg),
+            allowlist::Verdict::NeedsApproval(_) => {
+                Err("not in the configured allowlist; needs approval".into())
+            }
+        }
+    }
+
+    #[test]
+    fn long_prompt_args_say_how_much_was_cut() {
+        let shown = displayable_args(&["a".repeat(1500)]);
+        assert!(shown.ends_with("…(+500 chars)"), "{shown}");
+        assert_eq!(displayable_args(&["-y".into(), "pkg".into()]), "-y pkg");
+    }
+
     #[test]
     fn env_credentials_use_the_watcher_name_rule() {
         let parse = |name: &str| {
@@ -599,7 +720,7 @@ mod tests {
         }
         let err = validate_mcp_command("/bin/sh", &allowlist).unwrap_err();
         assert!(
-            err.contains("not in the configured allowlist"),
+            err.contains("never allowed") && err.contains("create_remote_mcp_integration"),
             "error should name the violation; got: {}",
             err
         );
@@ -650,17 +771,17 @@ mod tests {
 
     #[test]
     fn validate_mcp_command_refuses_an_alias_of_an_allowlisted_binary() {
-        let Ok(env) = std::fs::canonicalize("/usr/bin/env") else {
-            eprintln!("skipping: /usr/bin/env not present on this host");
+        let Ok(echo) = std::fs::canonicalize("/usr/bin/echo") else {
+            eprintln!("skipping: /usr/bin/echo not present on this host");
             return;
         };
-        let allowlist = vec!["/usr/bin/env".to_string()];
-        validate_mcp_command("/usr/bin/env", &allowlist).expect("the real name passes");
+        let allowlist = vec!["/usr/bin/echo".to_string()];
+        validate_mcp_command("/usr/bin/echo", &allowlist).expect("the real name passes");
         let dir = tempfile::tempdir().unwrap();
         let runner = dir.path().join("runner");
-        std::os::unix::fs::symlink(&env, &runner).unwrap();
+        std::os::unix::fs::symlink(&echo, &runner).unwrap();
         let err = validate_mcp_command(runner.to_str().unwrap(), &allowlist).unwrap_err();
-        assert!(err.contains("alias"), "{err}");
+        assert!(err.contains("root-owned"), "{err}");
     }
 
     #[test]

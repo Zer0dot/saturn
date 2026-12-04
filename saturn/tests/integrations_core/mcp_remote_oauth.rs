@@ -249,6 +249,7 @@ fn spec(id: &str, url: &str) -> RemoteSpec {
         url: url.to_string(),
         auth: RemoteAuthMode::OAuth,
         credential_key: (*common::test_credential_key()).clone(),
+        url_secrets: Default::default(),
     }
 }
 

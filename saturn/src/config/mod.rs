@@ -262,6 +262,8 @@ impl Config {
         };
         loaded.skills.canvas_id = loaded.paths.canvas_id.clone();
         loaded.github.canvas_id = loaded.paths.canvas_id.clone();
+        loaded.mcp.native = loaded.selfhost.native;
+        loaded.mcp.uploads_dir = Some(loaded.uploads.dir.clone());
         Ok(loaded)
     }
 }

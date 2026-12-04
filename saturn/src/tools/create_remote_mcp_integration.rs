@@ -1,7 +1,7 @@
 //! `create_remote_mcp_integration` agent tool — connects a remote MCP server
 //! over Streamable HTTP. OAuth servers park in `needs_authorization` until
-//! the user clicks Authorize; bearer servers collect their token via ask_user.
-//! Tokens never pass through the agent.
+//! the user clicks Authorize; bearer tokens and `{credential:NAME}` URL
+//! secrets are collected via ask_user. Secrets never pass through the agent.
 
 use super::create_mcp_integration::{
     check_mcp_name_free, clash_note, clashing_tool_names, mcp_name,
@@ -11,10 +11,11 @@ use super::{ToolContext, ToolResult};
 use crate::api::integrations::{CredentialStatus, McpServerKind, McpStatus};
 use crate::db;
 use crate::events::IntegrationActor;
-use crate::mcp::remote::{self, net, RemoteAuthMode, RemoteSpec, BEARER_ENV};
+use crate::mcp::remote::{self, net, url_secret, RemoteAuthMode, RemoteSpec, BEARER_ENV};
 use crate::mcp::McpError;
 use genai::chat::Tool;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 
 pub fn tool() -> Tool {
     Tool::new("create_remote_mcp_integration")
@@ -22,24 +23,38 @@ pub fn tool() -> Tool {
             "Connect a remote MCP server by Streamable HTTP URL; tools appear as \
              `mcp_<name>_<tool>`. `oauth` (default) may return `needs_authorization`: \
              the user clicks Authorize in Saturn, which runs OAuth. Never ask for or \
-             handle tokens or codes. `bearer` asks the user for a static token.",
+             handle tokens or codes. `bearer` asks the user for a static token. A secret \
+             in the URL: write `{credential:NAME}` in its path or query; the user \
+             supplies it.",
         )
         .with_schema(json!({
             "type": "object",
             "properties": {
                 "name": {"type": "string", "description": "Unique short name (alphanumeric, -, _)."},
-                "url": {"type": "string", "description": "https endpoint (http only for localhost)."},
+                "url": {"type": "string", "description": "https endpoint (http only for localhost); may hold `{credential:NAME}` in path/query."},
                 "auth": {"type": "string", "enum": ["oauth", "bearer"]},
-                "token_prompt": {"type": "string", "description": "bearer: where to get the token."}
+                "token_prompt": {"type": "string", "description": "bearer: where to get the token."},
+                "credential_prompts": {"type": "object", "additionalProperties": {"type": "string"}, "description": "NAME → where the user gets each URL credential."}
             },
             "required": ["name", "url"],
             "additionalProperties": false
         }))
 }
 
-fn validate_url(raw: &str) -> Result<url::Url, String> {
-    let parsed = url::Url::parse(raw).map_err(|e| format!("invalid url: {e}"))?;
-    net::check_url(raw, net::Reach::for_server(&parsed))
+/// The stored URL and its placeholder names; policy is checked on a
+/// stand-in substitution so a placeholder can't hide a bad host or scheme.
+fn validate_url(raw: &str) -> Result<(String, Vec<String>), String> {
+    let template = url_secret::normalize(raw)?;
+    let names = url_secret::names(&template)?;
+    let stand_in: HashMap<String, String> =
+        names.iter().map(|n| (n.clone(), "x".to_string())).collect();
+    let probe = url_secret::substitute(&template, &stand_in)?;
+    let parsed = url::Url::parse(&probe).map_err(|e| format!("invalid url: {e}"))?;
+    let checked = net::check_url(&probe, net::Reach::for_server(&parsed))?;
+    if names.is_empty() {
+        return Ok((checked.to_string(), names));
+    }
+    Ok((template, names))
 }
 
 pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
@@ -51,8 +66,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         Some(u) if !u.trim().is_empty() => u.trim(),
         _ => return ToolResult::Error("Missing or empty 'url'".into()),
     };
-    let url = match validate_url(raw_url) {
-        Ok(u) => u.to_string(),
+    let (url, url_names) = match validate_url(raw_url) {
+        Ok(v) => v,
         Err(msg) => return ToolResult::Error(format!("url rejected: {msg}")),
     };
     let bearer = match args.get("auth").and_then(|v| v.as_str()).unwrap_or("oauth") {
@@ -66,15 +81,21 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         return ToolResult::Error(msg);
     }
 
+    let mut secrets: Vec<String> = Vec::new();
+    if bearer {
+        secrets.push(BEARER_ENV.to_string());
+    }
+    secrets.extend(url_names.iter().cloned());
+    let pending = !secrets.is_empty();
     let config = json!({
         "kind": "mcp",
         "server_target": url,
         "server_kind": McpServerKind::Http,
         "available_tools": [],
-        "status": if bearer { McpStatus::PendingCredentials } else { McpStatus::Connecting },
-        "credential_status": if bearer { CredentialStatus::Missing } else { CredentialStatus::NotApplicable },
+        "status": if pending { McpStatus::PendingCredentials } else { McpStatus::Connecting },
+        "credential_status": if pending { CredentialStatus::Missing } else { CredentialStatus::NotApplicable },
         "auth": if bearer { "bearer" } else { "oauth" },
-        "env_var_names": if bearer { vec![BEARER_ENV] } else { vec![] },
+        "env_var_names": secrets,
     });
     let integration = match create_attached_integration(
         ctx.pool,
@@ -88,42 +109,61 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         Err(e) => return ToolResult::Error(format!("Failed to create integration row: {e}")),
     };
 
-    if bearer {
+    if pending {
         let agent_title = match db::get_agent(ctx.pool, ctx.agent_id).await {
             Ok(Some(a)) => a.title,
             _ => ctx.agent_id.to_string(),
         };
-        let hint = args
-            .get("token_prompt")
-            .and_then(|v| v.as_str())
-            .unwrap_or("the server's API token");
-        let question = format!(
-            "Agent '{agent_title}' wants to connect remote MCP server '{name}' at {url}. \
-             Provide its bearer token `{BEARER_ENV}`: {hint}"
-        );
-        return match request_integration_credential(
-            ctx.pool,
-            ctx.events,
-            ctx.agent_id,
-            &agent_title,
-            &integration.id,
-            db::CredentialPurpose::Mcp,
-            question,
-        )
-        .await
-        {
-            Ok(callback_id) => ToolResult::Success(json!({
-                "status": McpStatus::PendingCredentials,
-                "integration_id": integration.id,
-                "pending_credentials": [{"callback_id": callback_id}],
-                "note": format!(
-                    "Remote MCP integration '{name}' created; the user was asked for its \
-                     token securely. End your turn — Saturn connects once they answer and \
-                     the `mcp_{name}_` tools appear next turn."
-                ),
-            })),
-            Err(e) => ToolResult::Error(format!("Failed to request the token: {e}")),
-        };
+        let mut callbacks = Vec::with_capacity(secrets.len());
+        for secret in &secrets {
+            let question = if secret == BEARER_ENV {
+                let hint = args
+                    .get("token_prompt")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("the server's API token");
+                format!(
+                    "Provide bearer token `{BEARER_ENV}` for remote MCP server '{name}' \
+                     (agent '{agent_title}', {url}): {hint}"
+                )
+            } else {
+                let hint = args
+                    .get("credential_prompts")
+                    .and_then(|p| p.get(secret))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("the secret part of the server URL");
+                format!(
+                    "Provide `{secret}` for remote MCP server '{name}' (agent \
+                     '{agent_title}'); Saturn inserts it into {url} and never shows it to \
+                     the agent: {hint}"
+                )
+            };
+            match request_integration_credential(
+                ctx.pool,
+                ctx.events,
+                ctx.agent_id,
+                &agent_title,
+                &integration.id,
+                db::CredentialPurpose::Mcp,
+                question,
+            )
+            .await
+            {
+                Ok(callback_id) => {
+                    callbacks.push(json!({"callback_id": callback_id, "name": secret}))
+                }
+                Err(e) => return ToolResult::Error(format!("Failed to request '{secret}': {e}")),
+            }
+        }
+        return ToolResult::Success(json!({
+            "status": McpStatus::PendingCredentials,
+            "integration_id": integration.id,
+            "pending_credentials": callbacks,
+            "note": format!(
+                "Remote MCP integration '{name}' created; the user was asked for its \
+                 secrets securely. End your turn — Saturn connects once they answer and \
+                 the `mcp_{name}_` tools appear next turn."
+            ),
+        }));
     }
 
     let spec = RemoteSpec {
@@ -131,6 +171,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         url,
         auth: RemoteAuthMode::OAuth,
         credential_key: ctx.credential_key.clone(),
+        url_secrets: HashMap::new(),
     };
     match ctx.mcp.register_remote(spec).await {
         Ok(tools) => {
@@ -162,5 +203,21 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             "Remote MCP integration '{name}' was created but did not connect yet: {e}. \
              Saturn keeps retrying in the background; its tools appear once it connects."
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_validation_keeps_placeholders_and_rejects_them_in_the_host() {
+        let (url, names) =
+            validate_url("https://bubbles.example.com/mcp/{credential:BUBBLES}").unwrap();
+        assert_eq!(url, "https://bubbles.example.com/mcp/{credential:BUBBLES}");
+        assert_eq!(names, ["BUBBLES"]);
+        assert!(validate_url("https://{credential:B}.example.com/mcp").is_err());
+        assert!(validate_url("http://example.com/mcp/{credential:B}").is_err());
+        assert!(validate_url("https://10.0.0.1/mcp/{credential:B}").is_err());
     }
 }

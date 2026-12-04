@@ -5,6 +5,7 @@
 //! (handshake cost kills latency). Crash recovery is per-integration.
 //! Stdio children, plus remote Streamable HTTP servers (`remote`) with OAuth.
 
+pub mod command_allowlist;
 mod dispatch;
 pub mod remote;
 mod spawn;
@@ -83,6 +84,9 @@ pub enum McpError {
     NeedsAuthorization(String),
     #[error("MCP tool call exceeded {0}s")]
     CallTimeout(u64),
+    /// An error whose text had URL secrets redacted out of it.
+    #[error("{0}")]
+    Redacted(String),
     /// Auto mode refused to start an agent-created server whose code changed.
     #[error("{0}")]
     Unapproved(String),
@@ -234,10 +238,69 @@ impl McpSupervisor {
         Err(McpError::Unapproved(msg))
     }
 
+    /// Rechecks an agent-created, non-catalog server's command before every
+    /// spawn and returns the canonical file to run, so neither a removed
+    /// approval nor a re-pointed `PATH` entry survives a restart.
+    async fn recheck_command(
+        &self,
+        spec: &McpServerSpec,
+    ) -> Result<Option<std::path::PathBuf>, McpError> {
+        let Some(policy) = &self.inner.spawn_config.command_policy else {
+            return Ok(None);
+        };
+        let pool = &self.inner.pool;
+        let row = match db::get_integration(pool, &spec.integration_id).await {
+            Ok(Some(row)) => row,
+            Ok(None) => return Ok(None),
+            Err(e) => {
+                return Err(McpError::Unapproved(format!(
+                    "{} the command allowlist could not be checked ({e})",
+                    command_allowlist::REFUSED_MARKER
+                )))
+            }
+        };
+        if row.created_by_kind != "agent" || row.config.get("catalog_origin").is_some() {
+            return Ok(None);
+        }
+        let approved = command_allowlist::load(pool).await.unwrap_or_default();
+        let resolver = command_allowlist::Resolver::system(
+            command_allowlist::shared_agent_writable(policy.native, policy.uploads_dir.as_deref()),
+        );
+        let reason =
+            match command_allowlist::check(&spec.command, &spec.args, policy, &approved, &resolver)
+            {
+                command_allowlist::Verdict::Allowed(path) => return Ok(Some(path)),
+                command_allowlist::Verdict::NeedsApproval(path) => format!(
+                    "{path:?} is no longer on the MCP command allowlist (its approval was \
+                     removed). Ask the user to approve it again by recreating this server \
+                     with create_mcp_integration."
+                ),
+                command_allowlist::Verdict::Refused(reason) => reason,
+            };
+        let msg = format!("{} {reason}", command_allowlist::REFUSED_MARKER);
+        let _ = db::set_mcp_status(pool, &row.id, status::ERROR, Some(Some(&msg))).await;
+        if let Some(events) = &self.inner.events {
+            crate::events::emit(
+                events,
+                crate::events::SystemEvent::IntegrationUpdated {
+                    id: row.id.clone(),
+                    agent_id: row.created_by_id.clone(),
+                    kind: "mcp".into(),
+                    fields_changed: vec!["status".into(), "last_error".into()],
+                    by: crate::events::IntegrationActor::Agent(row.created_by_id.clone()),
+                },
+            );
+        }
+        warn!(integration_id = %row.id, "mcp: command refused at spawn");
+        Err(McpError::Unapproved(msg))
+    }
+
     /// Register and start a new MCP integration, mirroring connecting →
     /// connected/error into the DB row; returns the tool catalog to persist synchronously.
     pub async fn register(&self, mut spec: McpServerSpec) -> Result<Vec<McpTool>, McpError> {
-        let exec = self.check_pin(&spec).await?;
+        let resolved = self.recheck_command(&spec).await?;
+        let pinned = self.check_pin(&spec).await?;
+        let exec = resolved.or(pinned);
         spec.env.insert(
             "PYTHONPYCACHEPREFIX".into(),
             crate::approval::pin::PYCACHE_PREFIX.into(),

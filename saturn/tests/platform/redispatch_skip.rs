@@ -77,6 +77,7 @@ pub(super) fn executor_for(
             saturn::mcp::McpSpawnConfig {
                 sandbox: SandboxPolicy::from_config(&config.tools.sandbox).expect("sandbox"),
                 run_as_user: None,
+                ..Default::default()
             },
         ),
         interrupt_map: crate::common::empty_interrupt_map(),

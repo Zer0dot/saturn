@@ -2,7 +2,7 @@ use super::super::{
     providers::Guards,
     sections::{SectionSession, SectionTarget},
 };
-use crate::models::{HostGrantEntry, WebSearchStatus};
+use crate::models::{HostGrantEntry, McpCommandEntry, WebSearchStatus};
 use crate::net::api::{GithubPoolMode, GithubRepoList, GithubStatus};
 use saturn_app_client::surfaces::settings::providers::FormStatus;
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,6 +12,7 @@ pub struct Snapshot {
     pub search: WebSearchStatus,
     pub github: GithubStatus,
     pub hosts: Vec<HostGrantEntry>,
+    pub mcp_commands: Vec<McpCommandEntry>,
 }
 #[derive(Clone, Default)]
 pub struct Pool {
@@ -118,12 +119,17 @@ fn label(id: &str) -> String {
         "GitHub repository pool".into()
     } else if id.starts_with("host:") {
         "Agent private-host grant".into()
+    } else if id.starts_with("mcp:") {
+        "MCP command approval".into()
     } else {
         "GitHub connection".into()
     }
 }
 pub fn host_target(agent: &str, host: &str) -> String {
     format!("host:{agent}:{}:{host}", host.len())
+}
+pub fn mcp_target(path: &str) -> String {
+    format!("mcp:{path}")
 }
 pub fn pool_selection(pool: &GithubRepoList) -> BTreeSet<i64> {
     pool.repositories

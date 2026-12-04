@@ -22,6 +22,9 @@ use crate::tools::sandbox::{self, SandboxPolicy};
 pub struct McpSpawnConfig {
     pub sandbox: SandboxPolicy,
     pub run_as_user: Option<String>,
+    /// Rechecks agent-created servers against the command allowlist before
+    /// every spawn; `None` skips the check.
+    pub command_policy: Option<crate::config::McpConfig>,
 }
 
 /// Start-up parameters for one MCP child process.
@@ -48,6 +51,8 @@ pub(super) struct McpHandle {
     pub(super) tools: Vec<McpTool>,
     /// Set by a remote server when only a new user grant can fix its auth.
     pub(super) needs_auth: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// URL secret values to redact from everything the server returns.
+    pub(super) secrets: HashMap<String, String>,
 }
 
 fn apply_server_environment(
@@ -287,6 +292,7 @@ impl McpHandle {
             running,
             tools,
             needs_auth: None,
+            secrets: HashMap::new(),
         })
     }
 }
@@ -399,6 +405,7 @@ mod tests {
         let config = McpSpawnConfig {
             sandbox: SandboxPolicy::default(),
             run_as_user: Some("agent".to_string()),
+            ..Default::default()
         };
         let exec = std::path::Path::new("/usr/bin/python3.12");
         let cmd = McpHandle::build_command_at(&spec, &config, Some(exec)).unwrap();
@@ -446,6 +453,7 @@ mod tests {
         let config = McpSpawnConfig {
             sandbox: SandboxPolicy::default(),
             run_as_user: Some("agent".to_string()),
+            ..Default::default()
         };
         let cmd = McpHandle::build_command(&spec, &config).unwrap();
         let std_cmd = cmd.as_std();

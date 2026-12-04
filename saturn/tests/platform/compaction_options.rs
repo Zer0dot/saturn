@@ -464,6 +464,7 @@ fn executor_for(
                 sandbox: saturn::tools::sandbox::SandboxPolicy::from_config(&config.tools.sandbox)
                     .unwrap(),
                 run_as_user: None,
+                ..Default::default()
             },
         ),
         interrupt_map: crate::common::empty_interrupt_map(),

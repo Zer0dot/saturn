@@ -195,6 +195,15 @@ pub fn project(state: &State) -> ConnectionsData {
         row.addresses.push(grant.ip.clone());
     }
     data.hosts = grouped.into_values().collect();
+    data.mcp_commands = snapshot
+        .mcp_commands
+        .iter()
+        .map(|cmd| McpCommandView {
+            path: cmd.path.clone(),
+            added: crate::helpers::format::format_local_datetime(cmd.added_at as f64),
+            status: state.status(&mcp_target(&cmd.path)),
+        })
+        .collect();
     data
 }
 

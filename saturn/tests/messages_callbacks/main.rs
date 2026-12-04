@@ -10,6 +10,7 @@ mod callback_publication;
 mod credential_lifecycle;
 mod credential_refusal;
 mod github_repo_grant_callback;
+mod mcp_command_grant_callback;
 mod message_batching;
 mod model;
 mod private_host_grant_callback;

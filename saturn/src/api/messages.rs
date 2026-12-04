@@ -16,6 +16,7 @@ use reservations::{ReservationRequest, Reservations};
 
 mod credentials;
 mod github_grant;
+mod mcp_command_grant;
 mod private_host_grant;
 mod reservations;
 
@@ -609,6 +610,13 @@ async fn handle_callback_response(
     if callback.purpose.as_deref() == Some(crate::tools::request_private_host::PURPOSE) {
         if let Err(resp) =
             private_host_grant::handle_private_host_grant(state, agent_id, &callback, payload).await
+        {
+            return resp;
+        }
+    }
+    if callback.purpose.as_deref() == Some(crate::mcp::command_allowlist::PURPOSE) {
+        if let Err(resp) =
+            mcp_command_grant::handle_mcp_command_grant(state, &callback, payload).await
         {
             return resp;
         }

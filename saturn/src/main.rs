@@ -478,6 +478,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mcp_spawn_config = saturn::mcp::McpSpawnConfig {
         sandbox: (*sandbox_policy).clone(),
         run_as_user: config.tools.bash.user.clone(),
+        command_policy: Some(config.mcp.clone()),
     };
     let mcp =
         saturn::mcp::McpSupervisor::with_events(pool.clone(), mcp_spawn_config, events_tx.clone());

@@ -16,6 +16,7 @@ mod host_grants;
 mod members;
 // Public so test crates can construct the typed configs; already the wire shape.
 pub mod integrations;
+mod mcp_commands;
 mod mcp_oauth;
 mod messages;
 mod models;
@@ -329,6 +330,7 @@ pub fn router(state: AppState) -> Router {
         .merge(mcp_oauth::authed_routes())
         .merge(provider_keys::routes())
         .merge(host_grants::routes())
+        .merge(mcp_commands::routes())
         .merge(web_search::routes())
         .merge(custom_providers::routes())
         .merge(models::routes())

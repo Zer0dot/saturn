@@ -67,8 +67,8 @@ fn connections_are_one_list_row_each_and_first_row_is_inspected() {
     });
     assert_eq!(
         html.matches("class=\"settings-split-row\"").count(),
-        4,
-        "tavily, exa, GitHub, host"
+        5,
+        "tavily, exa, GitHub, host, mcp placeholder"
     );
     assert!(html.contains("Web search · Stored key · Active"));
     assert!(html.contains("Web search · Not configured"));
@@ -546,4 +546,18 @@ fn pool_apply_keeps_one_width_in_every_mode() {
             "{mode:?}"
         );
     }
+}
+#[test]
+fn mcp_command_renders_path_and_remove_and_empty_placeholder() {
+    let html = render(|| {
+        rsx! { ConnectionsView { data: ConnectionsData { loaded: true, mcp_commands: vec![McpCommandView { path: "/nix/store/abc-nodejs/bin/node".into(), added: "Synthetic date".into(), ..Default::default() }], ..Default::default() }, on_intent: |_| {}, initial: "mcp:/nix/store/abc-nodejs/bin/node".to_string() } }
+    });
+    assert!(html.contains("/nix/store/abc-nodejs/bin/node"));
+    assert!(html.contains("Remove from MCP allowlist…"));
+    assert!(html.contains("MCP command · Approved"));
+    assert!(!html.contains("None approved"));
+    let empty = render(|| {
+        rsx! { ConnectionsView { data: ConnectionsData { loaded: true, ..Default::default() }, on_intent: |_| {} } }
+    });
+    assert!(empty.contains("None approved"));
 }

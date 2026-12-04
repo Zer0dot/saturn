@@ -7,3 +7,4 @@ mod tools_catalog;
 mod membership;
 
 mod mcp_remote_oauth;
+mod mcp_url_secrets;

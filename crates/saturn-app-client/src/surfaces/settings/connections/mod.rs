@@ -86,6 +86,12 @@ pub struct HostGrantView {
     pub status: FormStatus,
 }
 #[derive(Clone, Default, PartialEq)]
+pub struct McpCommandView {
+    pub path: String,
+    pub added: String,
+    pub status: FormStatus,
+}
+#[derive(Clone, Default, PartialEq)]
 pub struct ConnectionsData {
     pub loaded: bool,
     pub error: Option<String>,
@@ -94,6 +100,7 @@ pub struct ConnectionsData {
     pub search_status: FormStatus,
     pub github: GithubView,
     pub hosts: Vec<HostGrantView>,
+    pub mcp_commands: Vec<McpCommandView>,
 }
 #[derive(Clone, PartialEq)]
 pub enum ConnectionIntent {
@@ -116,6 +123,7 @@ pub enum ConnectionIntent {
     PoolMode(PoolMode),
     SavePool,
     RevokeHost(String, String),
+    RemoveMcpCommand(String),
     Discard(String),
 }
 
@@ -192,6 +200,30 @@ pub fn ConnectionsView(
             ..Default::default()
         });
     }
+    rows.extend(data.mcp_commands.iter().map(|cmd| {
+        ListRow {
+            id: format!("mcp:{}", cmd.path),
+            name: cmd
+                .path
+                .rsplit('/')
+                .next()
+                .filter(|n| !n.is_empty())
+                .unwrap_or(&cmd.path)
+                .to_string(),
+            status: "MCP command · Approved".into(),
+            mark: "M".into(),
+            ..Default::default()
+        }
+    }));
+    if data.mcp_commands.is_empty() {
+        rows.push(ListRow {
+            id: "mcp-commands".into(),
+            name: "MCP commands".into(),
+            status: "None approved".into(),
+            mark: "M".into(),
+            ..Default::default()
+        });
+    }
     rows.retain(|row| {
         needle.is_empty()
             || row.name.to_lowercase().contains(&needle)
@@ -207,6 +239,11 @@ pub fn ConnectionsView(
         .hosts
         .iter()
         .find(|grant| current == format!("host:{}", grant.target))
+        .cloned();
+    let mcp_item = data
+        .mcp_commands
+        .iter()
+        .find(|cmd| current == format!("mcp:{}", cmd.path))
         .cloned();
     let org_valid = data.github.org.is_empty()
         || data
@@ -284,6 +321,21 @@ pub fn ConnectionsView(
                                 onclick: { let agent = grant.agent_id.clone(); let host = grant.host.clone(); move |_| on_intent.call(ConnectionIntent::RevokeHost(agent.clone(), host.clone())) } }
                             FormFeedback { status: grant.status.clone() }
                         }
+                }
+                    } else if let Some(cmd) = mcp_item {
+                section { class: "provider-card", id: "settings-mcp-commands", key: "{cmd.path}", h3 { "{cmd.path}" }
+                    p { class: "settings-help", "Approved in chat when an agent asked to run this binary as an MCP server. Removing it blocks new integrations; servers using it keep running until they restart, then refuse to start." }
+                        div { class: "connection-grant",
+                            p { "Approved: {cmd.added}" }
+                            ActionButton { label: "Remove from MCP allowlist…", tone: ButtonTone::Danger, busy: cmd.status.pending,
+                                onclick: { let path = cmd.path.clone(); move |_| on_intent.call(ConnectionIntent::RemoveMcpCommand(path.clone())) } }
+                            FormFeedback { status: cmd.status.clone() }
+                        }
+                }
+                    } else if current == "mcp-commands" {
+                section { class: "provider-card", id: "settings-mcp-commands", h3 { "MCP commands" }
+                    p { class: "settings-help", "Approved in chat when an agent asked to run this binary as an MCP server. Removing it blocks new integrations; servers using it keep running until they restart, then refuse to start." }
+                    p { "None approved." }
                 }
                     } else if current == "hosts" {
                 section { class: "provider-card", id: "settings-private-hosts", h3 { "Private-host access" }

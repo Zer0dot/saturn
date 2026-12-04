@@ -515,12 +515,17 @@ impl std::fmt::Debug for GithubConfig {
 /// `install_common_integration` bypasses it via pre-vetted catalog entries.
 #[derive(Debug, Clone, Deserialize)]
 pub struct McpConfig {
-    /// Absolute paths the agent-supplied `command` must canonicalize to;
-    /// empty blocks all agent-direct creation (catalog still works).
-    /// Defaults to npx/uvx (Node/Python MCP servers); operators can extend
-    /// or restrict.
+    /// Paths the agent-supplied `command` must canonicalize to; a bare name
+    /// resolves on `PATH`. Empty blocks agent-direct creation unless the user
+    /// approves a binary in chat. Defaults to npx/uvx.
     #[serde(default = "default_mcp_command_allowlist")]
     pub command_allowlist: Vec<String>,
+    /// Native mode: each entry also matches its name's resolution on `PATH`.
+    #[serde(skip)]
+    pub native: bool,
+    /// Uploads directory, which agents can write.
+    #[serde(skip)]
+    pub uploads_dir: Option<String>,
 }
 
 fn default_mcp_command_allowlist() -> Vec<String> {
@@ -591,6 +596,8 @@ impl Default for McpConfig {
     fn default() -> Self {
         Self {
             command_allowlist: default_mcp_command_allowlist(),
+            native: false,
+            uploads_dir: None,
         }
     }
 }

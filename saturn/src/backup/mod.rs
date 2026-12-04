@@ -359,6 +359,11 @@ async fn scrub_plaintext_secrets(
             .bind(crate::db::REPO_SCOPE_KEY)
             .execute(&mut *conn)
             .await?;
+        // Approved binaries are paths on the approving human's host.
+        sqlx::query("DELETE FROM settings WHERE key = ?")
+            .bind(crate::mcp::command_allowlist::SETTING_KEY)
+            .execute(&mut *conn)
+            .await?;
         // Private-host grants are approvals for one human's own network. On
         // another machine the same address is a different host entirely, and
         // importing must not re-arm them without that human approving.

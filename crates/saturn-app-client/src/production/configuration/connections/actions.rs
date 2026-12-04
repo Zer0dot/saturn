@@ -1,5 +1,5 @@
 use super::super::providers::actions::confirm;
-use super::state::{host_target, pool_selection};
+use super::state::{host_target, mcp_target, pool_selection};
 use super::*;
 use crate::models::GithubAuthState;
 use crate::net::api::GithubPoolMode;
@@ -15,6 +15,7 @@ fn target(action: &ConnectionIntent) -> Option<String> {
         SavePool => "github:pool".into(),
         Mode(_) | SelectInstallation(_) | Disconnect | ForgetApp => "github:status".into(),
         RevokeHost(agent, host) => host_target(agent, host),
+        RemoveMcpCommand(path) => mcp_target(path),
         _ => return None,
     })
 }
@@ -30,6 +31,7 @@ impl Context {
         let message = match &action {
             RemoveSearch(_) => Some("Remove Saturn's stored search key? A deployment-supplied key may remain effective, and Saturn's existing resolver may select another configured provider. This does not revoke the key upstream."),
             RevokeHost(_, _) => Some("Revoke all pinned addresses for this host on this agent? Other agents are unchanged; subsequent requests are affected, not already-running requests."),
+            RemoveMcpCommand(_) => Some("Remove this binary from the MCP allowlist? New integrations can no longer use it, and servers using it refuse to start again after their next restart."),
             _ => None,
         };
         if message.is_some_and(|message| !confirm(message)) || !self.live() {
@@ -255,6 +257,15 @@ impl Context {
                 note =
                     "Host access revoked for this agent; subsequent requests are affected.".into();
                 api::revoke_host_grant(&agent, &host).await
+            }
+            RemoveMcpCommand(path) => {
+                if !fresh.mcp_commands.iter().any(|cmd| cmd.path == path) {
+                    return Err("Command no longer approved; refresh the list.".into());
+                }
+                note =
+                    "Removed from the MCP allowlist; servers using it stop at their next restart."
+                        .into();
+                api::remove_mcp_command(&path).await
             }
             _ => return Err("Unsupported action.".into()),
         };

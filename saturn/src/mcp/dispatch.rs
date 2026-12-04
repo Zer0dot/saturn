@@ -23,13 +23,44 @@ impl McpSupervisor {
         tool_name: &str,
         arguments: Option<serde_json::Map<String, JsonValue>>,
     ) -> Result<CallToolResult, McpError> {
-        let (peer, needs_auth) = {
+        let (peer, needs_auth, secrets) = {
             let handles = self.inner.handles.read().await;
             let handle = handles
                 .get(integration_id)
                 .ok_or_else(|| McpError::NotRegistered(integration_id.to_string()))?;
-            (handle.running.peer().clone(), handle.needs_auth.clone())
+            (
+                handle.running.peer().clone(),
+                handle.needs_auth.clone(),
+                handle.secrets.clone(),
+            )
         };
+        let result = self
+            .call_peer(integration_id, peer, needs_auth, tool_name, arguments)
+            .await;
+        if secrets.is_empty() {
+            return result;
+        }
+        use super::remote::url_secret::{redact, redact_json};
+        match result {
+            Ok(result) => {
+                let value = serde_json::to_value(&result)
+                    .map_err(|e| McpError::Redacted(format!("unreadable tool result: {e}")))?;
+                serde_json::from_value(redact_json(value, &secrets))
+                    .map_err(|e| McpError::Redacted(format!("unreadable tool result: {e}")))
+            }
+            Err(e @ (McpError::NeedsAuthorization(_) | McpError::CallTimeout(_))) => Err(e),
+            Err(e) => Err(McpError::Redacted(redact(&e.to_string(), &secrets))),
+        }
+    }
+
+    async fn call_peer(
+        &self,
+        integration_id: &str,
+        peer: rmcp::Peer<rmcp::RoleClient>,
+        needs_auth: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        tool_name: &str,
+        arguments: Option<serde_json::Map<String, JsonValue>>,
+    ) -> Result<CallToolResult, McpError> {
         let mut params = CallToolRequestParams::new(tool_name.to_string());
         params.arguments = arguments;
         let limit = self.timing().call;

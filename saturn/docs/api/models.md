@@ -330,7 +330,8 @@ and are decrypted into the child environment. `available_tools` is a handshake s
 `tools/list_changed` is unsupported, so later additions require recreation.
 
 **Remote servers** (`create_remote_mcp_integration`) use `server_kind: "http"` (Streamable HTTP),
-`server_target` = the server URL, and `auth: "oauth" | "bearer"`. `needs_authorization` means the
+`server_target` = the server URL (`{credential:NAME}` placeholders kept as written; never the
+secret value), and `auth: "oauth" | "bearer"`. `needs_authorization` means the
 server answered 401 and only a user OAuth grant can fix it — see `POST
 /integrations/{id}/mcp/authorize`. Bearer servers collect one `MCP_BEARER_TOKEN` credential like a
 stdio env var. OAuth metadata, client registration and tokens live in one encrypted record per

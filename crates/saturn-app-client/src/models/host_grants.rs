@@ -16,3 +16,11 @@ pub struct HostGrantEntry {
 /// without holding the rows themselves in a context signal.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HostGrantsRevision(pub u32);
+
+/// One user-approved absolute binary path from `GET /settings/mcp-commands`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[cfg_attr(not(feature = "ui-production"), allow(dead_code))]
+pub struct McpCommandEntry {
+    pub path: String,
+    pub added_at: i64,
+}

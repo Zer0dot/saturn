@@ -6,6 +6,7 @@
 
 pub mod net;
 pub mod oauth;
+pub mod url_secret;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,9 +46,12 @@ pub enum RemoteAuthMode {
 #[derive(Clone)]
 pub struct RemoteSpec {
     pub integration_id: String,
+    /// Stored URL; may carry `{credential:NAME}` placeholders.
     pub url: String,
     pub auth: RemoteAuthMode,
     pub credential_key: CredentialKey,
+    /// Values for the URL's placeholders, keyed by name.
+    pub url_secrets: HashMap<String, String>,
 }
 
 /// True when the integration row is a remote (Streamable HTTP) server.
@@ -68,8 +72,14 @@ pub async fn spec_from_row(
         .filter(|u| !u.is_empty())
         .ok_or_else(|| McpError::Handshake("remote integration has no URL".into()))?
         .to_string();
-    let auth = if row.config.get("auth").and_then(|v| v.as_str()) == Some("bearer") {
-        let mut env = super::build_mcp_env_from_credentials(pool, key, &row.id).await?;
+    let bearer = row.config.get("auth").and_then(|v| v.as_str()) == Some("bearer");
+    let placeholders = url_secret::names(&url).map_err(McpError::Handshake)?;
+    let mut env = if bearer || !placeholders.is_empty() {
+        super::build_mcp_env_from_credentials(pool, key, &row.id).await?
+    } else {
+        HashMap::new()
+    };
+    let auth = if bearer {
         let token = env
             .remove(BEARER_ENV)
             .ok_or_else(|| McpError::Handshake("bearer token not collected yet".into()))?;
@@ -77,11 +87,13 @@ pub async fn spec_from_row(
     } else {
         RemoteAuthMode::OAuth
     };
+    env.retain(|name, _| placeholders.contains(name));
     Ok(RemoteSpec {
         integration_id: row.id.clone(),
         url,
         auth,
         credential_key: key.clone(),
+        url_secrets: env,
     })
 }
 
@@ -100,6 +112,7 @@ struct RemoteClient {
     stream_http: reqwest::Client,
     auth: Arc<Auth>,
     needs_auth: Arc<AtomicBool>,
+    url_secrets: Arc<HashMap<String, String>>,
 }
 
 type HttpError = StreamableHttpError<reqwest::Error>;
@@ -258,7 +271,11 @@ impl RemoteClient {
         if let Some(session) = session_id {
             builder = builder.header(SESSION_HEADER, session);
         }
-        let response = builder.json(message).send().await?;
+        let response = builder
+            .json(message)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
         let status = response.status();
         if status == reqwest::StatusCode::UNAUTHORIZED {
             return Err(server_error("HTTP 401"));
@@ -289,7 +306,7 @@ impl RemoteClient {
                     return Ok(StreamableHttpPostResponse::Json(message, session));
                 }
             }
-            let text = String::from_utf8_lossy(&body);
+            let text = url_secret::redact(&String::from_utf8_lossy(&body), &self.url_secrets);
             return Err(server_error(format!("HTTP {status}: {text}")));
         }
         if is_type(ct.as_deref(), "text/event-stream") {
@@ -331,7 +348,7 @@ impl RemoteClient {
         if let Some(last) = last_event_id {
             builder = builder.header("Last-Event-ID", last);
         }
-        let response = builder.send().await?;
+        let response = builder.send().await.map_err(reqwest::Error::without_url)?;
         let status = response.status();
         if status == reqwest::StatusCode::METHOD_NOT_ALLOWED {
             return Err(StreamableHttpError::ServerDoesNotSupportSse);
@@ -396,9 +413,12 @@ impl StreamableHttpClient for RemoteClient {
                 &headers,
             )
             .send()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
         if response.status() != reqwest::StatusCode::METHOD_NOT_ALLOWED {
-            response.error_for_status()?;
+            response
+                .error_for_status()
+                .map_err(reqwest::Error::without_url)?;
         }
         Ok(())
     }
@@ -568,11 +588,30 @@ impl McpSupervisor {
         }
     }
 
+    /// Connects with the URL's secrets substituted; any error text that
+    /// carried one is redacted back to its placeholder.
     async fn connect_remote(&self, spec: &RemoteSpec) -> Result<McpHandle, McpError> {
-        let server = url::Url::parse(&spec.url)
+        let endpoint =
+            url_secret::substitute(&spec.url, &spec.url_secrets).map_err(McpError::Handshake)?;
+        match self.connect_endpoint(spec, &endpoint).await {
+            Err(McpError::NeedsAuthorization(msg)) => Err(McpError::NeedsAuthorization(msg)),
+            Err(e) if !spec.url_secrets.is_empty() => Err(McpError::Handshake(url_secret::redact(
+                &e.to_string(),
+                &spec.url_secrets,
+            ))),
+            other => other,
+        }
+    }
+
+    async fn connect_endpoint(
+        &self,
+        spec: &RemoteSpec,
+        endpoint: &str,
+    ) -> Result<McpHandle, McpError> {
+        let server = url::Url::parse(endpoint)
             .map_err(|e| McpError::Handshake(format!("invalid URL: {e}")))?;
         let reach = net::Reach::for_server(&server);
-        net::check_url(&spec.url, reach).map_err(McpError::Handshake)?;
+        net::check_url(endpoint, reach).map_err(McpError::Handshake)?;
         let http = net::client_with(reach, self.timing().call).map_err(McpError::Handshake)?;
         let stream_http =
             net::client_with(reach, net::IDLE_STREAM_TIMEOUT).map_err(McpError::Handshake)?;
@@ -597,8 +636,9 @@ impl McpSupervisor {
             stream_http,
             auth: Arc::new(auth),
             needs_auth: needs_auth.clone(),
+            url_secrets: Arc::new(spec.url_secrets.clone()),
         };
-        let mut config = StreamableHttpClientTransportConfig::with_uri(spec.url.as_str());
+        let mut config = StreamableHttpClientTransportConfig::with_uri(endpoint);
         config.reinit_on_expired_session = true;
         let transport = StreamableHttpClientTransport::with_client(client, config);
         let label = McpServerSpec {
@@ -610,6 +650,7 @@ impl McpSupervisor {
         match McpHandle::start_within(label, transport, self.timing().handshake).await {
             Ok(mut handle) => {
                 handle.needs_auth = Some(needs_auth);
+                handle.secrets = spec.url_secrets.clone();
                 info!(integration_id = %spec.integration_id, "mcp remote: connected");
                 Ok(handle)
             }
