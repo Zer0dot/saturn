@@ -54,7 +54,7 @@ struct Script {
 impl Respond for Script {
     fn respond(&self, request: &ModelRequest) -> ResponseTemplate {
         let body = String::from_utf8_lossy(&request.body).into_owned();
-        if body.contains("Judge an agent's call") {
+        if body.contains("Judge a call by concrete risk") {
             self.classifier_calls.fetch_add(1, Ordering::SeqCst);
             let approved = body
                 .rfind("<user_messages_")
@@ -772,7 +772,7 @@ async fn interrupt_does_not_wait_for_a_slow_classifier() {
     }
     let reached = Arc::new(tokio::sync::Notify::new());
     Mock::given(wiremock::matchers::body_string_contains(
-        "Judge an agent's call",
+        "Judge a call by concrete risk",
     ))
     .respond_with(Slow(reached.clone()))
     .mount(&server)

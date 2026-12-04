@@ -7,16 +7,23 @@ use std::sync::LazyLock;
 
 const MAX_TARGETS: usize = 8;
 
-/// `"path" (new file)` / `"path" (exists, N bytes)` per target, or `None`;
-/// `parsed` targets came from a command and may be incomplete.
-pub fn note(targets: &[PathBuf], parsed: bool) -> Option<String> {
+/// `"path" (new file)` / `"path" (exists, N bytes)` per target, marked when
+/// outside its dirs, or `None`; `parsed` targets came from a command and may
+/// be incomplete.
+pub fn note(targets: &[PathBuf], parsed: bool, ours: impl Fn(&Path) -> bool) -> Option<String> {
     if targets.is_empty() {
         return None;
     }
     let facts: Vec<String> = targets
         .iter()
         .take(MAX_TARGETS)
-        .map(|path| format!("{:?} ({})", path.display().to_string(), state(path)))
+        .map(|path| {
+            let state = match ours(path) {
+                true => state(path),
+                false => format!("{}, outside its dirs", state(path)),
+            };
+            format!("{:?} ({state})", path.display().to_string())
+        })
         .collect();
     let label = if parsed {
         "write targets now (parsed; may be incomplete)"
@@ -130,7 +137,7 @@ mod tests {
             "mkdir -p out; echo hi > old.html; tee -a new.log < x; cp a.txt b 2>/dev/null",
             dir.path(),
         );
-        let note = note(&targets, true).unwrap();
+        let note = note(&targets, true, |_| true).unwrap();
         assert!(note.contains("old.html\" (exists, 5 bytes)"), "{note}");
         assert!(note.contains("new.log\" (new file)"), "{note}");
         assert!(note.contains("/b\" (new file)"), "{note}");
@@ -140,9 +147,22 @@ mod tests {
         );
         assert!(note.contains(&dir.path().display().to_string()), "{note}");
         std::os::unix::fs::symlink("/etc/passwd", dir.path().join("link")).unwrap();
-        let note = super::note(&of_command("echo x > link", dir.path()), true).unwrap();
+        let note = super::note(&of_command("echo x > link", dir.path()), true, |_| true).unwrap();
         assert!(
             note.ends_with("(exists, a symlink to \"/etc/passwd\")"),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn targets_outside_its_dirs_are_marked() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("mine.txt"), "1").unwrap();
+        let targets = of_command(": > mine.txt; : > /home/u/thesis.tex", dir.path());
+        let note = note(&targets, true, |p| p.starts_with(dir.path())).unwrap();
+        assert!(note.contains("mine.txt\" (exists, 1 bytes)"), "{note}");
+        assert!(
+            note.ends_with("\"/home/u/thesis.tex\" (new file, outside its dirs)"),
             "{note}"
         );
     }
@@ -164,6 +184,6 @@ mod tests {
                 PathBuf::from("/tmp/serve2.log"),
             ]
         );
-        assert_eq!(note(&[], true), None);
+        assert_eq!(note(&[], true, |_| true), None);
     }
 }

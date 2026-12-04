@@ -1136,6 +1136,61 @@ fn strip_heredocs(text: &str) -> String {
     out
 }
 
+/// `text` with quoted-delimiter heredoc bodies fed to a bare `cat`/`tee`
+/// blanked to spaces (offsets kept); unchanged if any other heredoc exists.
+fn blank_heredocs(text: &str) -> String {
+    static HEREDOC: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r#"<<-?\s*(?:'([A-Za-z0-9_]+)'|"([A-Za-z0-9_]+)")?"#).expect("static regex")
+    });
+    if quoting_unreliable(text) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut pending: Vec<String> = Vec::new();
+    for line in text.split_inclusive('\n') {
+        if let Some(delimiter) = pending.first() {
+            if line.trim() == delimiter {
+                pending.remove(0);
+                out.push_str(line);
+            } else {
+                out.extend(line.bytes().map(|b| if b == b'\n' { '\n' } else { ' ' }));
+            }
+            continue;
+        }
+        let quoted = quoted_bytes(&format!("{out}{line}"));
+        let start = out.len();
+        out.push_str(line);
+        for found in HEREDOC.captures_iter(line) {
+            let Some(whole) = found.get(0) else { continue };
+            let at = whole.start();
+            if quoted[start + at] != UNQUOTED
+                || line[..at].ends_with('<')
+                || line[at + 2..].starts_with('<')
+            {
+                continue;
+            }
+            let alone = line[whole.end()..]
+                .chars()
+                .next()
+                .is_none_or(|c| c.is_whitespace() || "<>|;&)".contains(c));
+            let delimiter = found.get(1).or(found.get(2)).filter(|_| alone);
+            let sep =
+                |i: usize| quoted[start + i] == UNQUOTED && b";&|()".contains(&line.as_bytes()[i]);
+            let from = (0..at).rev().find(|&i| sep(i)).map_or(0, |i| i + 1);
+            let to = (at..line.len()).find(|&i| sep(i)).unwrap_or(line.len());
+            let sink = matches!(
+                line[from..at].split_whitespace().next(),
+                Some("cat" | "tee")
+            ) && !line[to..].starts_with('|');
+            match (sink, delimiter) {
+                (true, Some(d)) => pending.push(d.as_str().to_string()),
+                _ => return text.to_string(),
+            }
+        }
+    }
+    out
+}
+
 /// Programs that re-parse quoted text as shell, so quoting proves nothing.
 const RESHELLS: &[&str] = &[
     "eval", "sh", "bash", "zsh", "dash", "ksh", "fish", "xargs", "find", "sudo", "su", "ssh",
@@ -1733,7 +1788,8 @@ pub fn script_notes_pinned(
     let base = dir.as_deref();
     let read_script =
         |raw: &str, roots: &Roots<'_>, base: Option<&Path>| read_script(raw, roots, base, pinned);
-    script_refs(&command)
+    let blank = blank_heredocs(&command);
+    script_refs(&blank)
         .into_iter()
         .filter_map(|reference| match reference {
             ScriptRef::File(raw) => Some(read_script(raw, roots, base)),
@@ -3128,9 +3184,36 @@ mod tests {
             ("python3 < s.py", "PY_PAYLOAD"),
             ("python3 2>/dev/null s.py", "PY_PAYLOAD"),
             ("bash -c \"true ; ./run.sh\"", "RUN_PAYLOAD"),
+            ("echo # <<'EOF'\npython3 s.py\nEOF", "PY_PAYLOAD"),
+            ("bash <<'EOF'\npython3 s.py\nEOF", "PY_PAYLOAD"),
+            ("python3 <<'A'\nx\nA\npython3 s.py", "PY_PAYLOAD"),
+            ("python3 <<EOF\nx; python3 s.py\nEOF", "PY_PAYLOAD"),
+            (
+                "python3 <<EOF\ncat <<'X'\nEOF\npython3 s.py\nX",
+                "PY_PAYLOAD",
+            ),
+            ("echo \"<<'X'\"\npython3 s.py\nX", "PY_PAYLOAD"),
+            ("cat <<\"E\"OF\nEOF\npython3 s.py", "PY_PAYLOAD"),
+            ("cat <<'A'B\nAB\npython3 s.py", "PY_PAYLOAD"),
+            ("cat <<E'OF'\nEOF\npython3 s.py", "PY_PAYLOAD"),
+            ("cat <<\\EOFX\nEOFX\npython3 s.py", "PY_PAYLOAD"),
+            ("source /dev/stdin <<'EOF'\npython3 s.py\nEOF", "PY_PAYLOAD"),
+            ("tcsh <<'EOF'\npython3 s.py\nEOF", "PY_PAYLOAD"),
+            ("timeout 5 bash <<'EOF'\npython3 s.py\nEOF", "PY_PAYLOAD"),
+            ("setsid bash <<'EOF'\npython3 s.py\nEOF", "PY_PAYLOAD"),
+            ("nice -n 5 sh <<'EOF'\npython3 s.py\nEOF", "PY_PAYLOAD"),
+            ("rbash <<'EOF'\npython3 s.py\nEOF", "PY_PAYLOAD"),
+            ("env cat <<'EOF'\npython3 s.py\nEOF", "PY_PAYLOAD"),
+            ("cat <<'EOF' | yash\npython3 s.py\nEOF", "PY_PAYLOAD"),
         ] {
             let evidence = script_evidence(command, &r, cwd).unwrap_or_default();
             assert!(evidence.contains(payload), "{command}: {evidence}");
+        }
+        for command in [
+            "cat <<'EOF' > notes.md\npython3 s.py\nEOF",
+            "mkdir -p d && tee d/x.js <<\"JS\" >/dev/null\nrequire(\"./s.py\")\nJS",
+        ] {
+            assert!(script_notes(command, &r, cwd).is_empty(), "{command}");
         }
     }
 

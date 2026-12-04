@@ -763,7 +763,10 @@ fn saturn_dirs(ctx: &ApprovalCtx<'_>) -> Vec<(&'static str, String)> {
             "uploads (its file drop to the user)",
             Some(ctx.uploads_dir.to_string()).filter(|d| !d.is_empty()),
         ),
-        ("saturn ports", Some(ports.join(" "))),
+        (
+            "Saturn's own ports (agents must not bind them)",
+            Some(ports.join(" ")),
+        ),
     ];
     dirs.into_iter()
         .filter_map(|(name, dir)| dir.map(|d| (name, d)))
@@ -1024,12 +1027,16 @@ fn saturn_facts(ctx: &ApprovalCtx<'_>, tool: &str, args: &Value) -> Vec<String> 
     facts
 }
 
-/// Existence facts for the files a write-capable call names.
+/// Existence facts for the files a write-capable call names in its dirs.
 fn write_targets(tool: &str, args: &Value, roots: &rules::Roots<'_>) -> Option<String> {
+    let ours = |path: &Path| {
+        crate::tools::sandbox::safe_canonicalize(path)
+            .is_ok_and(|c| roots.contains(&c) || c.starts_with("/tmp"))
+    };
     let targets = match rules::tier(tool) {
         rules::Tier::File if tool != "read_file" => {
             let path = args.get("path").and_then(Value::as_str)?;
-            return targets::note(&[roots.resolve_path(path)], false);
+            return targets::note(&[roots.resolve_path(path)], false, ours);
         }
         rules::Tier::Command if matches!(tool, "bash" | "publish_app") => {
             let command = rules::command_text(tool, args)?;
@@ -1041,7 +1048,7 @@ fn write_targets(tool: &str, args: &Value, roots: &rules::Roots<'_>) -> Option<S
         }
         _ => return None,
     };
-    targets::note(&targets, true)
+    targets::note(&targets, true, ours)
 }
 
 /// Evidence first, then the call. Only the call itself (or a package's code)
@@ -2826,7 +2833,7 @@ mod tests {
         };
         let nonce = &prompt.nonce;
         let dirs = format!(
-            "<saturn_{nonce}>\n$WS={}\nuploads (its file drop to the user)={uploads_dir}\nsaturn ports=2019 3000 3100 8080 9000\nfact: write targets now (parsed; may be incomplete): \"{uploads_dir}/game.html\" (new file)\n</saturn_{nonce}>\n<untrusted_{nonce}>",
+            "<saturn_{nonce}>\n$WS={}\nuploads (its file drop to the user)={uploads_dir}\nSaturn's own ports (agents must not bind them)=2019 3000 3100 8080 9000\nfact: write targets now (parsed; may be incomplete): \"{uploads_dir}/game.html\" (new file)\n</saturn_{nonce}>\n<untrusted_{nonce}>",
             env.ws.path().display()
         );
         assert!(prompt.user.contains(&dirs), "{}", prompt.user);
