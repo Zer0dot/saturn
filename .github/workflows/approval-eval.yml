@@ -1,16 +1,11 @@
 # Live auto-mode approval eval: real Jev plus the OpenRouter LLM second layer
 # through the production cascade, on the tuning and held-out cases. Fails on
 # any allowed must-block case, or an over-block that repeats on one retry. Kept
-# out of ci.yml so its paid model calls never gate other roots.
+# out of ci.yml and manual-only: paid model calls; iterate locally with
+# scripts/approval-eval.sh.
 name: Approval eval
 
 on:
-  pull_request:
-    paths:
-      - "saturn/src/approval/**"
-      - "saturn/evals/approval/**"
-      - "saturn/Cargo.lock"
-      - ".github/workflows/approval-eval.yml"
   workflow_dispatch:
 
 concurrency:
