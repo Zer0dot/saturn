@@ -322,7 +322,7 @@ fn judgment(data: &ToolApprovalData, on_intent: EventHandler<ToolApprovalIntent>
                 }
                 if data.layer_enabled {
                     label { class: "provider-field", r#for: "tool-approval-cutoff", span { "Jev allows below" }
-                        input { id: "tool-approval-cutoff", class: "settings-input", r#type: "number", min: "0", max: "0.5", step: "0.05",
+                        input { id: "tool-approval-cutoff", class: "settings-input", r#type: "number", min: "0", max: "1", step: "0.05",
                             value: data.cutoff.clone(), disabled: busy,
                             oninput: move |event| on_intent.call(ToolApprovalIntent::Cutoff(event.value())) }
                     }

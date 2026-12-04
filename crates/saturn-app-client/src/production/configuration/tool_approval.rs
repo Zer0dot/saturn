@@ -1,9 +1,9 @@
 use super::sections::{SectionGuardCommand, SectionSession, SectionTarget, SectionsInput};
 use crate::models::{
-    clean_rules, judgment_summary, parse_jev_allow_below, relative_time, save_error_message,
+    clean_rules, judgment_summary, parse_cutoff, relative_time, save_error_message, JevCutoffs,
     ModelsState, SecondLayerSettings, TierModelsState, ToolApprovalDecision, ToolApprovalRevision,
     ToolApprovalRules, ToolApprovalSettings, ToolApprovalUpdate, DECISIONS_LIMIT,
-    DEFAULT_JEV_ALLOW_BELOW, MAX_JEV_ALLOW_BELOW,
+    DEFAULT_JEV_ALLOW_BELOW,
 };
 use crate::net::api;
 use dioxus::prelude::*;
@@ -117,12 +117,15 @@ impl State {
     pub fn update(&self) -> Result<ToolApprovalUpdate, String> {
         let stored = self.stored.as_ref().ok_or("Settings are not loaded.")?;
         let draft = self.current().ok_or("Settings are not loaded.")?;
-        let cutoff = if stored.second_layer.is_some() {
-            parse_jev_allow_below(&draft.cutoff).ok_or_else(|| {
-                format!("Jev allow cutoff must be a number from 0 to {MAX_JEV_ALLOW_BELOW}.")
-            })?
+        let base = base_cutoffs(stored, &draft.layer);
+        let block = base.block_at;
+        let cutoffs = if stored.second_layer.is_some() && draft.layer.enabled {
+            let allow = parse_cutoff(&draft.cutoff)
+                .filter(|v| *v <= block)
+                .ok_or_else(|| format!("Jev allow cutoff must be a number from 0 to {block}."))?;
+            base.with_allow(allow)
         } else {
-            stored.jev_allow_below
+            base
         };
         let rules = ToolApprovalRules {
             allow: clean_rules(&draft.rules.allow),
@@ -134,7 +137,7 @@ impl State {
             draft.mode,
             rules,
             draft.layer,
-            cutoff,
+            cutoffs,
         ))
     }
 
@@ -204,6 +207,15 @@ impl State {
             ..Default::default()
         };
     }
+}
+
+/// The stored cutoffs, with the block cutoff following a draft layer toggle.
+fn base_cutoffs(stored: &ToolApprovalSettings, layer: &SecondLayerSettings) -> JevCutoffs {
+    let stored_on = stored.second_layer.as_ref().is_none_or(|l| l.enabled);
+    if stored.second_layer.is_none() || layer.enabled == stored_on {
+        return stored.cutoffs();
+    }
+    stored.cutoffs().after_toggle(layer.enabled, None)
 }
 
 fn unreadable_note(what: &str, error: Option<&str>) -> String {
@@ -279,7 +291,8 @@ pub fn project(
     data.models = models.dispatchable_grouped();
     data.cutoff = draft.cutoff.clone();
     data.cutoff_hint = format!(
-        "Default {DEFAULT_JEV_ALLOW_BELOW}; Jev scores from here to {MAX_JEV_ALLOW_BELOW} go to the LLM."
+        "Default {DEFAULT_JEV_ALLOW_BELOW}; Jev scores from here to {} go to the LLM.",
+        base_cutoffs(stored, &draft.layer).block_at
     );
     data.summary = judgment_summary(state.jev_key, &draft.layer).map(str::to_string);
     data.unroutable = stored.second_layer_unroutable.clone();
@@ -615,13 +628,41 @@ mod tests {
     #[test]
     fn invalid_cutoff_is_refused_before_sending() {
         let mut state = loaded(READABLE);
-        state.edit(ToolApprovalIntent::Cutoff("0.7".into()));
+        state.edit(ToolApprovalIntent::Cutoff("0.95".into()));
         assert!(state.begin_save().is_none());
         assert!(!state.pending);
-        assert!(state.save_error.as_deref().unwrap().contains("0 to 0.5"));
+        assert!(state.save_error.as_deref().unwrap().contains("0 to 0.9"));
         state.edit(ToolApprovalIntent::Cutoff("0.35".into()));
         let (_, update) = state.begin_save().unwrap();
         assert_eq!(update.jev_allow_below, Some(0.35));
+    }
+
+    #[test]
+    fn toggling_the_layer_moves_a_default_block_cutoff_with_it() {
+        let mut state = loaded(&READABLE.replace("0.2}", "0.2,\"jev_block_at\":0.9}"));
+        state.edit(ToolApprovalIntent::LayerEnabled(false));
+        let (ticket, update) = state.begin_save().unwrap();
+        assert_eq!(update.jev_block_at, Some(0.5));
+        state.finish_save(ticket, Err("x".into()));
+        let data = project(&state, &models(), &tiers(), 0);
+        assert!(
+            data.cutoff_hint.ends_with("to 0.5 go to the LLM."),
+            "{}",
+            data.cutoff_hint
+        );
+        let custom = READABLE.replace("0.2}", "0.2,\"jev_block_at\":0.8}");
+        let mut state = loaded(&custom);
+        state.edit(ToolApprovalIntent::LayerEnabled(false));
+        assert_eq!(state.begin_save().unwrap().1.jev_block_at, None);
+    }
+
+    #[test]
+    fn an_allow_cutoff_above_the_solo_block_saves_with_the_layer_off() {
+        let mut state = loaded(&READABLE.replace("0.2}", "0.7,\"jev_block_at\":0.9}"));
+        state.edit(ToolApprovalIntent::LayerEnabled(false));
+        let (_, update) = state.begin_save().expect("saves");
+        assert_eq!(update.jev_block_at, Some(0.5));
+        assert_eq!(update.jev_allow_below, Some(0.5));
     }
 
     #[test]

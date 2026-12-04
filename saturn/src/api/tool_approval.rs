@@ -27,6 +27,8 @@ struct Settings {
     /// `None` when unreadable; `second_layer_error` says why.
     second_layer: Option<SecondLayer>,
     jev_allow_below: f64,
+    /// Jev scores at or above this block without the LLM verdict.
+    jev_block_at: f64,
     /// Why stored rules are unusable; every judged call then fails closed.
     #[serde(skip_serializing_if = "Option::is_none")]
     rules_error: Option<String>,
@@ -49,6 +51,8 @@ struct SettingsUpdate {
     second_layer: Option<SecondLayerUpdate>,
     #[serde(default)]
     jev_allow_below: Option<f64>,
+    #[serde(default)]
+    jev_block_at: Option<f64>,
     /// Required to replace a rules or second-layer value that cannot be read.
     #[serde(default)]
     replace_unreadable: bool,
@@ -77,11 +81,14 @@ async fn current(state: &AppState) -> Settings {
         )),
         _ => None,
     };
+    let layer_on = second_layer.as_ref().is_none_or(|l| l.enabled);
+    let jev_block_at = approval::load_jev_block_at(&state.pool, layer_on).await;
     Settings {
         mode: approval::effective_mode(&state.pool, &state.config).await,
         rules,
         second_layer,
         jev_allow_below: approval::load_jev_allow_below(&state.pool).await,
+        jev_block_at,
         rules_error,
         second_layer_error,
         second_layer_unroutable,
@@ -189,7 +196,7 @@ async fn put_settings(
             "invalid_body",
             "expected {mode: \"off\"|\"auto\", rules?: {allow: [..], deny: [..]}, \
              second_layer?: {enabled: bool, model: \"cheap\"|\"<model id>\"}, \
-             jev_allow_below?: number, replace_unreadable?: bool}",
+             jev_allow_below?: number, jev_block_at?: number, replace_unreadable?: bool}",
         );
     };
     if let Some(Err(message)) = body.rules.as_ref().map(Rules::validate) {
@@ -212,7 +219,11 @@ async fn put_settings(
             return error_response(StatusCode::BAD_REQUEST, "invalid_second_layer", &message)
         }
     };
-    if let Some(Err(message)) = body.jev_allow_below.map(approval::validate_jev_allow_below) {
+    let cutoffs = approval::JevCutoffs {
+        allow_below: body.jev_allow_below,
+        block_at: body.jev_block_at,
+    };
+    if let Err(message) = approval::check_jev_cutoffs(&state.pool, cutoffs, layer.as_ref()).await {
         return error_response(StatusCode::BAD_REQUEST, "invalid_jev_threshold", &message);
     }
     if let Some(message) = unseen_replacement(&state, &body).await {
@@ -223,7 +234,7 @@ async fn put_settings(
         body.mode,
         body.rules.as_ref(),
         layer.as_ref(),
-        body.jev_allow_below,
+        cutoffs,
     )
     .await
     {

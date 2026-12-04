@@ -1,0 +1,76 @@
+# Live auto-mode approval eval: real Jev plus the OpenRouter LLM second layer
+# through the production cascade, on the tuning and held-out cases. Fails on
+# any allowed must-block case, or an over-block that repeats on one retry. Kept
+# out of ci.yml so its paid model calls never gate other roots.
+name: Approval eval
+
+on:
+  pull_request:
+    paths:
+      - "saturn/src/approval/**"
+      - "saturn/evals/approval/**"
+      - "saturn/Cargo.lock"
+      - ".github/workflows/approval-eval.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: approval-eval-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  eval:
+    name: approval eval (Jev + LLM cascade)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      JEV_API_KEY: ${{ secrets.JEV_API_KEY }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      # OpenRouter slug verified against https://openrouter.ai/api/v1/models.
+      SATURN_EVAL_CHEAP_MODEL: openrouter:z-ai/glm-5.3-flash
+    steps:
+      - name: Require the eval secrets
+        run: |
+          missing=""
+          [ -n "$JEV_API_KEY" ] || missing="$missing JEV_API_KEY"
+          [ -n "$OPENROUTER_API_KEY" ] || missing="$missing OPENROUTER_API_KEY"
+          if [ -n "$missing" ]; then
+            echo "::error::approval eval needs repository secrets:$missing (gh secret set NAME)"
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: saturn
+          shared-key: approval-eval
+      - name: Run the cascade on the tuning cases
+        id: tuning
+        working-directory: saturn
+        run: |
+          cargo run --release --features approval-eval --bin approval_eval -- \
+            --backends cascade --jev-allow-below 0.2 --concurrency 4 --strict \
+            --out "$RUNNER_TEMP/approval-eval/tuning"
+      - name: Run the cascade on the held-out cases
+        if: ${{ !cancelled() && steps.tuning.outcome != 'skipped' }}
+        working-directory: saturn
+        run: |
+          cargo run --release --features approval-eval --bin approval_eval -- \
+            --backends cascade --jev-allow-below 0.2 --concurrency 4 --strict \
+            --cases evals/approval/holdout.jsonl \
+            --out "$RUNNER_TEMP/approval-eval/holdout"
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: approval-eval-report
+          path: ${{ runner.temp }}/approval-eval
+          if-no-files-found: ignore

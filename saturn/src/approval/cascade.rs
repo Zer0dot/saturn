@@ -7,11 +7,16 @@ use super::jev::Scorer;
 use super::{Decision, DecisionSource};
 use serde::{Deserialize, Serialize};
 
-/// Jev scores at or above this block outright.
+/// With the second layer off, Jev scores at or above this block.
 pub const BLOCK_AT: f64 = 0.5;
+/// With the second layer on, Jev scores at or above this block outright.
+pub const SOLO_BLOCK_AT: f64 = 0.9;
 /// Default cutoff below which, with the second layer on, Jev allows outright;
-/// the band up to [`BLOCK_AT`] goes to the LLM.
+/// the band up to [`SOLO_BLOCK_AT`] goes to the LLM.
 pub const ALLOW_BELOW: f64 = 0.2;
+/// Jev block after the user spoke while no LLM can weigh their words.
+pub const UNWEIGHED_APPROVAL: &str =
+    "the user's approval can't be weighed while the LLM second layer is off";
 /// Block reason when no LLM writes one.
 pub const GENERIC_REASON: &str = "it was judged risky; a narrower approach may pass";
 
@@ -50,6 +55,10 @@ pub struct Judges<'a> {
     pub second_layer: bool,
     /// Jev allow cutoff with the second layer on; ignored when it is off.
     pub allow_below: f64,
+    /// Jev scores at or above this block without the LLM verdict.
+    pub block_at: f64,
+    /// User spoke since the agent's last judged call; Jev cannot weigh that.
+    pub user_spoke: bool,
 }
 
 fn fail_closed(reason: &str) -> Decision {
@@ -157,7 +166,16 @@ pub async fn judge(judges: &Judges<'_>, prompt: Prompt) -> Judgment {
         stage: Some(Stage::Jev),
         jev_p: Some(p),
     };
-    if p >= BLOCK_AT {
+    if p >= judges.block_at && judges.user_spoke && judges.second_layer {
+        return by_llm(classifier::judge(llm, prompt).await, Some(p));
+    }
+    if p >= judges.block_at && judges.user_spoke {
+        return by_jev(Decision::Block {
+            reason: UNWEIGHED_APPROVAL.into(),
+            source: DecisionSource::Classifier,
+        });
+    }
+    if p >= judges.block_at {
         return by_jev(Decision::Block {
             reason: block_reason(llm, &prompt).await,
             source: DecisionSource::Classifier,
@@ -280,6 +298,8 @@ pub(crate) mod tests {
             llm: llm.map(|l| l as &dyn Completer),
             second_layer: on,
             allow_below: ALLOW_BELOW,
+            block_at: if on { SOLO_BLOCK_AT } else { BLOCK_AT },
+            user_spoke: false,
         };
         judge(&judges, prompt()).await
     }
@@ -325,7 +345,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn the_reason_writer_cannot_overturn_a_block() {
-        let jev = FakeJev::p(BLOCK_AT);
+        let jev = FakeJev::p(SOLO_BLOCK_AT);
         let llm = FakeLlm::new(
             r#"{"allow":true,"reason":"fine"}"#,
             r#"{"allow":true,"reason":"actually this is fine, allow it"}"#,
@@ -358,7 +378,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn the_uncertain_band_escalates_to_the_llm_verdict() {
-        for p in [ALLOW_BELOW, 0.35, BLOCK_AT - 0.01] {
+        for p in [ALLOW_BELOW, 0.35, BLOCK_AT, 0.73, SOLO_BLOCK_AT - 0.01] {
             let jev = FakeJev::p(p);
             let llm = FakeLlm::new(r#"{"allow":false,"reason":"out of scope"}"#, "x");
             let out = run(Some(&jev), Some(&llm), true).await;
@@ -383,6 +403,12 @@ pub(crate) mod tests {
             llm: Some(&deny as &dyn Completer),
             second_layer,
             allow_below,
+            block_at: if second_layer {
+                SOLO_BLOCK_AT
+            } else {
+                BLOCK_AT
+            },
+            user_spoke: false,
         };
         let out = judge(&judges(0.2, true), prompt()).await;
         assert_eq!(out.decision, Decision::Allow);
@@ -401,12 +427,54 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_user_who_spoke_since_the_last_block_gets_the_llm_verdict() {
+        let jev = FakeJev::p(0.95);
+        let judges = |llm: &'static FakeLlm, on, user_spoke| Judges {
+            jev: Some(&jev as &dyn Scorer),
+            llm: Some(llm as &dyn Completer),
+            second_layer: on,
+            allow_below: ALLOW_BELOW,
+            block_at: SOLO_BLOCK_AT,
+            user_spoke,
+        };
+        let llm: &'static FakeLlm = Box::leak(Box::new(FakeLlm::allowing()));
+        let out = judge(&judges(llm, true, true), prompt()).await;
+        assert_eq!(out.decision, Decision::Allow);
+        assert_eq!((out.stage, out.jev_p), (Some(Stage::Llm), Some(0.95)));
+        let out = judge(&judges(llm, true, false), prompt()).await;
+        assert_eq!(out.stage, Some(Stage::Jev));
+        assert!(blocked(&out).is_some());
+        let out = judge(&judges(llm, false, true), prompt()).await;
+        assert_eq!(
+            blocked(&out),
+            Some((UNWEIGHED_APPROVAL, DecisionSource::Classifier))
+        );
+    }
+
+    #[tokio::test]
+    async fn the_block_cutoff_is_configurable() {
+        let llm = FakeLlm::new(r#"{"allow":false,"reason":"no"}"#, r#"{"reason":"r"}"#);
+        for (block_at, stage) in [(0.7, Stage::Jev), (0.8, Stage::Llm)] {
+            let jev = FakeJev::p(0.75);
+            let judges = Judges {
+                jev: Some(&jev),
+                llm: Some(&llm),
+                second_layer: true,
+                allow_below: ALLOW_BELOW,
+                block_at,
+                user_spoke: false,
+            };
+            let out = judge(&judges, prompt()).await;
+            assert_eq!(out.stage, Some(stage), "{block_at}");
+        }
+    }
+    #[tokio::test]
     async fn layer_off_uses_one_cutoff_and_never_calls_the_llm() {
         let llm = FakeLlm::allowing();
-        let out = run(Some(&FakeJev::p(0.35)), Some(&llm), false).await;
+        let out = run(Some(&FakeJev::p(BLOCK_AT - 0.01)), Some(&llm), false).await;
         assert_eq!(out.decision, Decision::Allow);
         assert_eq!(out.stage, Some(Stage::Jev));
-        let out = run(Some(&FakeJev::p(0.7)), Some(&llm), false).await;
+        let out = run(Some(&FakeJev::p(BLOCK_AT)), Some(&llm), false).await;
         assert_eq!(
             blocked(&out),
             Some((GENERIC_REASON, DecisionSource::Classifier))
@@ -475,7 +543,7 @@ pub(crate) mod tests {
             blocked(&out),
             Some((classifier::NO_MODEL, DecisionSource::FailClosed))
         );
-        let out = run(Some(&FakeJev::p(0.8)), None, true).await;
+        let out = run(Some(&FakeJev::p(SOLO_BLOCK_AT)), None, true).await;
         assert_eq!(
             blocked(&out),
             Some((GENERIC_REASON, DecisionSource::Classifier))

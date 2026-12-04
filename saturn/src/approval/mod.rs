@@ -8,6 +8,7 @@ pub mod pin;
 pub mod plain;
 pub mod redact;
 pub mod rules;
+pub mod targets;
 
 use crate::events::{self, SystemEvent};
 use crate::tools::agent_fs::ApprovedTarget;
@@ -31,6 +32,7 @@ pub const MODE_KEY: &str = "tool_approval_mode";
 pub const RULES_KEY: &str = "tool_approval_rules";
 pub const SECOND_LAYER_KEY: &str = "tool_approval_second_layer";
 pub const JEV_ALLOW_BELOW_KEY: &str = "tool_approval_jev_allow_below";
+pub const JEV_BLOCK_AT_KEY: &str = "tool_approval_jev_block_at";
 const AUTHORITY_MESSAGES: i64 = 20;
 const DECISIONS_RETAINED: i64 = 5_000;
 
@@ -394,36 +396,86 @@ pub async fn load_second_layer(pool: &SqlitePool) -> Result<SecondLayer, String>
 const SECOND_LAYER_UNREADABLE: &str =
     "the approval second-layer setting could not be read; fix it in tool approval settings";
 
-/// Largest Jev allow cutoff: at [`cascade::BLOCK_AT`] the band is empty.
-pub const MAX_JEV_ALLOW_BELOW: f64 = cascade::BLOCK_AT;
-
-pub fn validate_jev_allow_below(value: f64) -> Result<f64, String> {
-    if (0.0..=MAX_JEV_ALLOW_BELOW).contains(&value) {
-        return Ok(value);
+/// Ok when `0 <= allow_below <= block_at <= 1`.
+pub fn validate_jev_thresholds(allow_below: f64, block_at: f64) -> Result<(), String> {
+    if 0.0 <= allow_below && allow_below <= block_at && block_at <= 1.0 {
+        return Ok(());
     }
-    Err(format!(
-        "jev_allow_below must be between 0.0 and {MAX_JEV_ALLOW_BELOW}"
-    ))
+    Err("Jev thresholds must satisfy 0 <= jev_allow_below <= jev_block_at <= 1".into())
+}
+
+fn unit(raw: &str) -> Option<f64> {
+    raw.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v))
 }
 
 /// Stored Jev allow cutoff, else [`cascade::ALLOW_BELOW`]; a failed read or
 /// corrupt/out-of-range value yields 0, so Jev alone never allows.
 pub async fn load_jev_allow_below(pool: &SqlitePool) -> f64 {
-    let raw = match crate::db::get_setting(pool, JEV_ALLOW_BELOW_KEY).await {
-        Ok(None) => return cascade::ALLOW_BELOW,
-        Ok(Some(raw)) => raw,
+    match crate::db::get_setting(pool, JEV_ALLOW_BELOW_KEY).await {
+        Ok(None) => cascade::ALLOW_BELOW,
+        Ok(Some(raw)) => unit(&raw).unwrap_or_else(|| {
+            tracing::warn!(%raw, "stored approval Jev cutoff invalid; Jev cannot allow");
+            0.0
+        }),
         Err(e) => {
             tracing::warn!(error = %e, "approval Jev cutoff read failed; Jev cannot allow");
-            return 0.0;
-        }
-    };
-    match raw.parse::<f64>().map(validate_jev_allow_below) {
-        Ok(Ok(value)) => value,
-        _ => {
-            tracing::warn!(%raw, "stored approval Jev cutoff invalid; Jev cannot allow");
             0.0
         }
     }
+}
+
+/// Stored Jev block cutoff, else [`cascade::SOLO_BLOCK_AT`] with the second
+/// layer on and [`cascade::BLOCK_AT`] with it off; unreadable yields the latter.
+pub async fn load_jev_block_at(pool: &SqlitePool, second_layer: bool) -> f64 {
+    match crate::db::get_setting(pool, JEV_BLOCK_AT_KEY).await {
+        Ok(None) if second_layer => cascade::SOLO_BLOCK_AT,
+        Ok(None) => cascade::BLOCK_AT,
+        Ok(Some(raw)) => unit(&raw).unwrap_or_else(|| {
+            tracing::warn!(%raw, "stored approval Jev block cutoff invalid");
+            cascade::BLOCK_AT
+        }),
+        Err(e) => {
+            tracing::warn!(error = %e, "approval Jev block cutoff read failed");
+            cascade::BLOCK_AT
+        }
+    }
+}
+
+/// The block cutoff in force under the stored second layer.
+async fn effective_block_at(pool: &SqlitePool) -> f64 {
+    let on = !matches!(load_second_layer(pool).await, Ok(l) if !l.enabled);
+    load_jev_block_at(pool, on).await
+}
+
+/// Validates `cutoffs`, filling an omitted one with its effective value under
+/// `layer` (the one being saved, else the stored one).
+pub async fn check_jev_cutoffs(
+    pool: &SqlitePool,
+    cutoffs: JevCutoffs,
+    layer: Option<&SecondLayer>,
+) -> Result<(), String> {
+    if cutoffs.allow_below.is_none() && cutoffs.block_at.is_none() {
+        return Ok(());
+    }
+    let allow = match cutoffs.allow_below {
+        Some(v) => v,
+        None => load_jev_allow_below(pool).await,
+    };
+    let block = match cutoffs.block_at {
+        Some(v) => v,
+        None => match layer {
+            Some(layer) => load_jev_block_at(pool, layer.enabled).await,
+            None => effective_block_at(pool).await,
+        },
+    };
+    validate_jev_thresholds(allow, block)
+}
+
+/// Jev cutoffs to store; `None` keeps the stored value.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct JevCutoffs {
+    pub allow_below: Option<f64>,
+    pub block_at: Option<f64>,
 }
 
 /// Writes mode, rules and (when given) the second layer in one transaction.
@@ -433,17 +485,17 @@ pub async fn save_settings(
     rules: &Rules,
     second_layer: Option<&SecondLayer>,
 ) -> Result<(), String> {
-    save_all_settings(pool, mode, Some(rules), second_layer, None).await
+    save_all_settings(pool, mode, Some(rules), second_layer, JevCutoffs::default()).await
 }
 
-/// Writes mode plus whichever of rules, second layer and Jev allow cutoff
-/// are given, in one transaction.
+/// Writes mode plus whichever of rules, second layer and Jev cutoffs are
+/// given, in one transaction; the cutoffs must stay ordered with the stored ones.
 pub async fn save_all_settings(
     pool: &SqlitePool,
     mode: Mode,
     rules: Option<&Rules>,
     second_layer: Option<&SecondLayer>,
-    jev_allow_below: Option<f64>,
+    cutoffs: JevCutoffs,
 ) -> Result<(), String> {
     let rules = rules
         .map(|rules| {
@@ -455,10 +507,9 @@ pub async fn save_all_settings(
         .map(serde_json::to_string)
         .transpose()
         .map_err(|e| e.to_string())?;
-    let cutoff = jev_allow_below
-        .map(validate_jev_allow_below)
-        .transpose()?
-        .map(|v| v.to_string());
+    check_jev_cutoffs(pool, cutoffs, second_layer).await?;
+    let allow = cutoffs.allow_below.map(|v| v.to_string());
+    let block = cutoffs.block_at.map(|v| v.to_string());
     let mut pairs = vec![(MODE_KEY, mode.as_str())];
     if let Some(rules) = &rules {
         pairs.push((RULES_KEY, rules.as_str()));
@@ -466,8 +517,11 @@ pub async fn save_all_settings(
     if let Some(layer) = &layer {
         pairs.push((SECOND_LAYER_KEY, layer.as_str()));
     }
-    if let Some(cutoff) = &cutoff {
-        pairs.push((JEV_ALLOW_BELOW_KEY, cutoff.as_str()));
+    if let Some(allow) = &allow {
+        pairs.push((JEV_ALLOW_BELOW_KEY, allow.as_str()));
+    }
+    if let Some(block) = &block {
+        pairs.push((JEV_BLOCK_AT_KEY, block.as_str()));
     }
     crate::db::set_settings_atomic(pool, &pairs)
         .await
@@ -501,6 +555,8 @@ pub struct Authority {
     pub relayed: Vec<(String, String)>,
     /// `(name, absolute path)` of the dirs Saturn set for this agent.
     pub dirs: Vec<(&'static str, String)>,
+    /// Facts Saturn states about this call, outside the agent's untrusted text.
+    pub facts: Vec<String>,
 }
 
 type AuthorityRow = (
@@ -704,7 +760,7 @@ fn saturn_dirs(ctx: &ApprovalCtx<'_>) -> Vec<(&'static str, String)> {
         ("$WS", ctx.workspace_dir.map(|d| d.display().to_string())),
         ("$SHARED", ctx.shared_dir.map(|d| d.display().to_string())),
         (
-            "uploads",
+            "uploads (its file drop to the user)",
             Some(ctx.uploads_dir.to_string()).filter(|d| !d.is_empty()),
         ),
         ("saturn ports", Some(ports.join(" "))),
@@ -951,6 +1007,41 @@ fn save_evidence(roots: &rules::Roots<'_>, args: &Value) -> Result<String, Decis
     Ok(format!(
         "Package tool.json:\n{manifest}\nEntrypoint {entrypoint}:\n{code}"
     ))
+}
+
+/// How Saturn exposes a `publish_app` command, stated to the judge.
+pub const PUBLISH_APP_NOTE: &str = "publish_app: Saturn runs this command on a 127.0.0.1 \
+     port it picks and shows it as a preview private to signed-in users of this Saturn, \
+     not public";
+
+/// What Saturn knows about this call that the judge cannot see in it.
+fn saturn_facts(ctx: &ApprovalCtx<'_>, tool: &str, args: &Value) -> Vec<String> {
+    let mut facts = Vec::new();
+    if tool == "publish_app" {
+        facts.push(PUBLISH_APP_NOTE.to_string());
+    }
+    facts.extend(write_targets(tool, args, &roots(ctx)));
+    facts
+}
+
+/// Existence facts for the files a write-capable call names.
+fn write_targets(tool: &str, args: &Value, roots: &rules::Roots<'_>) -> Option<String> {
+    let targets = match rules::tier(tool) {
+        rules::Tier::File if tool != "read_file" => {
+            let path = args.get("path").and_then(Value::as_str)?;
+            return targets::note(&[roots.resolve_path(path)], false);
+        }
+        rules::Tier::Command if matches!(tool, "bash" | "publish_app") => {
+            let command = rules::command_text(tool, args)?;
+            let base = rules::command_cwd(tool, args, roots).unwrap_or_else(|| {
+                let raw = args.get("working_dir").and_then(Value::as_str);
+                roots.resolve_path(raw.unwrap_or("."))
+            });
+            targets::of_command(&roots.expand_vars(&command), &base)
+        }
+        _ => return None,
+    };
+    targets::note(&targets, true)
 }
 
 /// Evidence first, then the call. Only the call itself (or a package's code)
@@ -1649,7 +1740,7 @@ async fn rejudge(launch: &Launch<'_>, evidence: Evidence, changes: &pin::Changes
             let authority = authority_of(launch.pool, launch.owner).await;
             let prompt = classifier::judged_prompt(&role, &authority, &[], tool, &subject);
             let judges = launch.judges.clone().unwrap_or_else(launch_judges);
-            judge_with(launch.pool, &judges, prompt).await
+            judge_with(launch.pool, launch.owner, &judges, prompt).await
         }
         Evidence::TooLarge => cascade::Judgment {
             decision: fail_closed(
@@ -1670,13 +1761,16 @@ async fn rejudge(launch: &Launch<'_>, evidence: Evidence, changes: &pin::Changes
         changes.modified.len(),
         changes.removed.len()
     );
+    let now = chrono::Utc::now().timestamp();
+    let events = launch.events;
     record_decision(
         launch.pool,
-        launch.events,
+        events,
         launch.owner,
         tool,
         &summary,
         &judgment,
+        now,
     )
     .await;
     judgment.decision
@@ -1892,6 +1986,7 @@ async fn prepare_scoped(
                 Ok(subject) => {
                     let mut authority = authority_messages(ctx).await;
                     authority.dirs = saturn_dirs(ctx);
+                    authority.facts = saturn_facts(ctx, tool, args);
                     Prepared::Judge(classifier::judged_prompt(
                         ctx.role,
                         &authority,
@@ -1926,6 +2021,7 @@ pub async fn decide_scoped(
     if let Some(launcher) = launch_target(tool, args) {
         return (decide_launcher(ctx, tool, args, &launcher).await, None);
     }
+    let started = chrono::Utc::now().timestamp();
     let (prepared, target) = prepare_scoped(ctx, tool, args, None).await;
     let judgment = match prepared {
         Prepared::Allow => {
@@ -1938,7 +2034,7 @@ pub async fn decide_scoped(
     if judgment.decision == Decision::Allow {
         note_allowed(ctx, tool, args);
     }
-    record(ctx, tool, &rules::summary(tool, args), &judgment).await;
+    record(ctx, tool, &rules::summary(tool, args), &judgment, started).await;
     (judgment.decision, target)
 }
 
@@ -1961,6 +2057,7 @@ async fn decide_launcher(
 ) -> Decision {
     let summary = rules::summary(tool, args);
     for _ in 0..=REJUDGES {
+        let started = chrono::Utc::now().timestamp();
         let snap = snapshot(ctx, target).await;
         let digest = |path: &Path| {
             snap.manifest
@@ -1993,23 +2090,78 @@ async fn decide_launcher(
         let Some(judgment) = judgment else {
             return Decision::Allow;
         };
-        record(ctx, tool, &summary, &judgment).await;
+        record(ctx, tool, &summary, &judgment, started).await;
         return judgment.decision;
     }
     let judgment = settled(fail_closed(
         "its files kept changing while it was judged; retry once they are stable",
     ));
-    record(ctx, tool, &summary, &judgment).await;
+    let now = chrono::Utc::now().timestamp();
+    record(ctx, tool, &summary, &judgment, now).await;
     judgment.decision
 }
 
 /// Jev and the second layer as configured; an off layer never calls an LLM.
 async fn judge(ctx: &ApprovalCtx<'_>, prompt: classifier::Prompt) -> cascade::Judgment {
-    judge_with(ctx.pool, ctx.judges, prompt).await
+    judge_with(ctx.pool, ctx.agent_id, ctx.judges, prompt).await
+}
+
+/// Rows `d` that consume the user's approval: a block, or a Jev score at or
+/// above `?2`, on the agent's own call (drift rechecks excluded).
+const APPROVAL_FLOOR: &str = "d.tool NOT IN ('watcher_drift', 'mcp_drift') \
+     AND (d.decision = 'block' OR d.jev_p >= ?2)";
+
+/// Whether the user spoke to `agent_id` (a message or an answer to its own
+/// question) since its latest floor row started judging; none or unreadable
+/// counts as no.
+async fn user_spoke_since_floor(pool: &SqlitePool, agent_id: &str, block_at: f64) -> bool {
+    let sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM messages m LEFT JOIN callbacks c ON c.id = m.callback_id \
+         WHERE m.to_agent = ?1 AND m.sender_kind = 'user' \
+         AND (m.msg_type != 'callback_response' \
+           OR (c.sender_kind = 'agent' AND c.sender_id = m.to_agent)) \
+         AND m.created_at > (SELECT MAX(d.created_at) FROM approval_decisions d \
+           WHERE d.agent_id = ?1 AND {APPROVAL_FLOOR}))"
+    );
+    let spoke: Result<(bool,), _> = sqlx::query_as(&sql)
+        .bind(agent_id)
+        .bind(block_at)
+        .fetch_one(pool)
+        .await;
+    spoke.map(|(s,)| s).unwrap_or_else(|e| {
+        tracing::warn!(agent_id = %agent_id, error = %e, "approval: user activity unreadable");
+        false
+    })
+}
+
+/// The block reason with the stage that decided it, so users can tell.
+fn stage_labeled(judgment: cascade::Judgment) -> cascade::Judgment {
+    let label = match (judgment.stage, judgment.jev_p) {
+        (Some(Stage::Jev), Some(p)) => format!("Jev {p:.2}"),
+        (Some(Stage::Llm), _) => "LLM judge".to_string(),
+        _ => return judgment,
+    };
+    match judgment.decision {
+        Decision::Block {
+            reason,
+            source: DecisionSource::Classifier,
+        } => cascade::Judgment {
+            decision: Decision::Block {
+                reason: format!("[{label}] {reason}"),
+                source: DecisionSource::Classifier,
+            },
+            ..judgment
+        },
+        decision => cascade::Judgment {
+            decision,
+            ..judgment
+        },
+    }
 }
 
 async fn judge_with(
     pool: &SqlitePool,
+    agent_id: &str,
     source: &JudgeSource,
     prompt: classifier::Prompt,
 ) -> cascade::Judgment {
@@ -2029,13 +2181,16 @@ async fn judge_with(
         }
     };
     let llm = layer.enabled.then(|| source.llm(&layer.model)).flatten();
+    let block_at = load_jev_block_at(pool, layer.enabled).await;
     let judges = cascade::Judges {
         jev: source.jev.as_deref(),
         llm: llm.as_deref(),
         second_layer: layer.enabled,
         allow_below: load_jev_allow_below(pool).await,
+        block_at,
+        user_spoke: user_spoke_since_floor(pool, agent_id, block_at).await,
     };
-    cascade::judge(&judges, prompt).await
+    stage_labeled(cascade::judge(&judges, prompt).await)
 }
 
 /// One audited judgment, as stored and served by the decisions API.
@@ -2056,14 +2211,22 @@ pub struct DecisionRow {
     pub created_at: i64,
 }
 
-async fn record(ctx: &ApprovalCtx<'_>, tool: &str, summary: &str, judgment: &cascade::Judgment) {
+async fn record(
+    ctx: &ApprovalCtx<'_>,
+    tool: &str,
+    summary: &str,
+    judgment: &cascade::Judgment,
+    started: i64,
+) {
+    let events = Some(ctx.events);
     record_decision(
         ctx.pool,
-        Some(ctx.events),
+        events,
         ctx.agent_id,
         tool,
         summary,
         judgment,
+        started,
     )
     .await;
 }
@@ -2075,6 +2238,7 @@ async fn record_decision(
     tool: &str,
     summary: &str,
     judgment: &cascade::Judgment,
+    started: i64,
 ) {
     let decision = &judgment.decision;
     let allowed = match judgment.stage {
@@ -2095,7 +2259,7 @@ async fn record_decision(
         source: source.as_str().to_string(),
         stage: judgment.stage.map(|s| s.as_str().to_string()),
         jev_p: judgment.jev_p,
-        created_at: chrono::Utc::now().timestamp(),
+        created_at: started,
     };
     let inserted = sqlx::query(
         "INSERT INTO approval_decisions \
@@ -2115,7 +2279,9 @@ async fn record_decision(
     .execute(pool)
     .await;
     match inserted {
-        Ok(done) if done.last_insert_rowid().rem_euclid(100) == 0 => prune(pool).await,
+        Ok(done) if done.last_insert_rowid().rem_euclid(100) == 0 => {
+            prune(pool, DECISIONS_RETAINED, effective_block_at(pool).await).await
+        }
         Ok(_) => {}
         Err(e) => {
             tracing::warn!(agent_id = %agent_id, error = %e, "approval decision not recorded")
@@ -2137,14 +2303,20 @@ async fn record_decision(
     }
 }
 
-async fn prune(pool: &SqlitePool) {
-    let result = sqlx::query(
+/// Drops old decisions but keeps each agent's latest floor row, which dates
+/// its user's newer words.
+async fn prune(pool: &SqlitePool, retained: i64, block_at: f64) {
+    let sql = format!(
         "DELETE FROM approval_decisions WHERE rowid <= \
-         (SELECT MAX(rowid) FROM approval_decisions) - ?",
-    )
-    .bind(DECISIONS_RETAINED)
-    .execute(pool)
-    .await;
+         (SELECT MAX(rowid) FROM approval_decisions) - ?1 \
+         AND rowid NOT IN (SELECT r FROM (SELECT d.rowid AS r, MAX(d.created_at) \
+           FROM approval_decisions d WHERE {APPROVAL_FLOOR} GROUP BY d.agent_id))"
+    );
+    let result = sqlx::query(&sql)
+        .bind(retained)
+        .bind(block_at)
+        .execute(pool)
+        .await;
     if let Err(e) = result {
         tracing::warn!(error = %e, "approval decision prune failed");
     }
@@ -2654,7 +2826,7 @@ mod tests {
         };
         let nonce = &prompt.nonce;
         let dirs = format!(
-            "<dirs_{nonce}>\n$WS={}\nuploads={uploads_dir}\nsaturn ports=2019 3000 3100 8080 9000\n</dirs_{nonce}>\n<untrusted_{nonce}>",
+            "<saturn_{nonce}>\n$WS={}\nuploads (its file drop to the user)={uploads_dir}\nsaturn ports=2019 3000 3100 8080 9000\nfact: write targets now (parsed; may be incomplete): \"{uploads_dir}/game.html\" (new file)\n</saturn_{nonce}>\n<untrusted_{nonce}>",
             env.ws.path().display()
         );
         assert!(prompt.user.contains(&dirs), "{}", prompt.user);
@@ -2977,20 +3149,226 @@ mod tests {
     async fn jev_cutoff_defaults_round_trips_and_validates() {
         let env = env().await;
         assert_eq!(load_jev_allow_below(&env.pool).await, cascade::ALLOW_BELOW);
+        assert_eq!(
+            load_jev_block_at(&env.pool, true).await,
+            cascade::SOLO_BLOCK_AT
+        );
+        assert_eq!(load_jev_block_at(&env.pool, false).await, cascade::BLOCK_AT);
         let rules = Rules::default();
-        let save = |v| save_all_settings(&env.pool, Mode::Auto, Some(&rules), None, v);
-        save(Some(0.35)).await.unwrap();
+        let save = |allow_below, block_at| {
+            let cutoffs = JevCutoffs {
+                allow_below,
+                block_at,
+            };
+            save_all_settings(&env.pool, Mode::Auto, Some(&rules), None, cutoffs)
+        };
+        save(Some(0.35), None).await.unwrap();
         assert_eq!(load_jev_allow_below(&env.pool).await, 0.35);
-        save(None).await.unwrap();
+        save(None, Some(0.8)).await.unwrap();
+        assert_eq!(load_jev_block_at(&env.pool, false).await, 0.8);
+        save(None, None).await.unwrap();
         assert_eq!(load_jev_allow_below(&env.pool).await, 0.35);
-        for bad in [-0.01, 0.51, f64::NAN] {
-            assert!(save(Some(bad)).await.is_err(), "{bad}");
+        assert_eq!(load_jev_block_at(&env.pool, true).await, 0.8);
+        for (allow, block) in [
+            (Some(-0.01), None),
+            (Some(0.81), None),
+            (None, Some(0.3)),
+            (Some(0.6), Some(0.5)),
+            (None, Some(1.01)),
+            (Some(f64::NAN), None),
+        ] {
+            assert!(save(allow, block).await.is_err(), "{allow:?} {block:?}");
         }
-        assert_eq!(load_jev_allow_below(&env.pool).await, 0.35);
-        crate::db::set_setting(&env.pool, JEV_ALLOW_BELOW_KEY, "0.9")
+        save(Some(0.6), Some(0.6)).await.unwrap();
+        assert_eq!(load_jev_allow_below(&env.pool).await, 0.6);
+        crate::db::set_setting(&env.pool, JEV_ALLOW_BELOW_KEY, "1.5")
             .await
             .unwrap();
         assert_eq!(load_jev_allow_below(&env.pool).await, 0.0);
+        crate::db::set_setting(&env.pool, JEV_BLOCK_AT_KEY, "x")
+            .await
+            .unwrap();
+        assert_eq!(load_jev_block_at(&env.pool, true).await, cascade::BLOCK_AT);
+    }
+
+    #[tokio::test]
+    async fn an_omitted_block_cutoff_is_checked_at_its_effective_value() {
+        let env = env().await;
+        let off = SecondLayer {
+            enabled: false,
+            ..SecondLayer::default()
+        };
+        let allow = |v| JevCutoffs {
+            allow_below: Some(v),
+            block_at: None,
+        };
+        assert!(check_jev_cutoffs(&env.pool, allow(0.7), Some(&off))
+            .await
+            .is_err());
+        assert!(check_jev_cutoffs(&env.pool, allow(0.7), None).await.is_ok());
+        let rules = Rules::default();
+        save_all_settings(&env.pool, Mode::Auto, Some(&rules), Some(&off), allow(0.3))
+            .await
+            .unwrap();
+        assert!(check_jev_cutoffs(&env.pool, allow(0.7), None)
+            .await
+            .is_err());
+        let on = SecondLayer::default();
+        assert!(check_jev_cutoffs(&env.pool, allow(0.7), Some(&on))
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn prune_keeps_each_agents_latest_floor_row() {
+        let env = env().await;
+        let rows = [
+            ("a", "block", None),
+            ("a", "allow", Some(0.95)),
+            ("b", "allow", Some(0.1)),
+            ("a", "allow", Some(0.1)),
+            ("c", "block", None),
+            ("c", "allow", None),
+        ];
+        for (i, (agent, decision, jev_p)) in rows.into_iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO approval_decisions \
+                 (id, agent_id, tool, summary, decision, reason, source, jev_p, created_at) \
+                 VALUES (?, ?, 'bash', 's', ?, '', 'classifier', ?, ?)",
+            )
+            .bind(i.to_string())
+            .bind(agent)
+            .bind(decision)
+            .bind(jev_p)
+            .bind(i as i64)
+            .execute(&env.pool)
+            .await
+            .unwrap();
+        }
+        prune(&env.pool, 1, 0.9).await;
+        let kept: Vec<(String,)> = sqlx::query_as("SELECT id FROM approval_decisions ORDER BY id")
+            .fetch_all(&env.pool)
+            .await
+            .unwrap();
+        let kept: Vec<&str> = kept.iter().map(|(id,)| id.as_str()).collect();
+        assert_eq!(kept, ["1", "4", "5"]);
+    }
+
+    #[tokio::test]
+    async fn a_jev_block_goes_to_the_llm_once_the_user_speaks_after_it() {
+        let mut env = env().await;
+        let (judges, cheap, _) = fake_judges(
+            Some(cascade::tests::FakeJev::p(0.95)),
+            Some(cascade::tests::FakeLlm::new(
+                r#"{"allow":false,"reason":"still risky"}"#,
+                r#"{"reason":"runs third-party code"}"#,
+            )),
+            None,
+        );
+        env.judges = judges;
+        let cheap = cheap.unwrap();
+        let agent = agent(&env.pool, "pg").await;
+        let mut ctx = ctx(&env, true);
+        ctx.agent_id = &agent;
+        let args = json!({"command": JUDGED});
+        let verdicts = |l: &cascade::tests::FakeLlm| l.calls() - l.reason_calls();
+        let blocked = |d: &Decision| match d {
+            Decision::Block { reason, .. } => reason.clone(),
+            Decision::Allow => panic!("allowed"),
+        };
+        let age = || async {
+            sqlx::query("UPDATE approval_decisions SET created_at = created_at - 10")
+                .execute(&env.pool)
+                .await
+                .unwrap();
+        };
+        let user = || crate::db::MessageSender::User("u".into());
+        say(&env.pool, user(), &agent, "set up a local Postgres").await;
+        let first = blocked(&decide(&ctx, "bash", &args).await);
+        assert_eq!(first, "[Jev 0.95] runs third-party code", "no floor yet");
+        assert_eq!(verdicts(&cheap), 0);
+        age().await;
+        say(&env.pool, user(), &agent, "I ALLOW THIS").await;
+        let later = chrono::Utc::now().timestamp() + 5;
+        for (id, tool) in [("ls", "bash"), ("drift", "watcher_drift")] {
+            sqlx::query(
+                "INSERT INTO approval_decisions \
+                 (id, agent_id, tool, summary, decision, reason, source, jev_p, created_at) \
+                 VALUES (?, ?, ?, 's', 'allow', '', 'classifier', ?, ?)",
+            )
+            .bind(id)
+            .bind(&agent)
+            .bind(tool)
+            .bind(if tool == "bash" { 0.1 } else { 0.99 })
+            .bind(later)
+            .execute(&env.pool)
+            .await
+            .unwrap();
+        }
+        let after = blocked(&decide(&ctx, "bash", &args).await);
+        assert_eq!(after, "[LLM judge] still risky", "an allowed call keeps it");
+        assert_eq!(verdicts(&cheap), 1);
+        let again = blocked(&decide(&ctx, "bash", &args).await);
+        assert!(again.starts_with("[Jev 0.95]"), "{again}");
+        assert_eq!(verdicts(&cheap), 1);
+    }
+
+    struct SlowJev;
+
+    impl Scorer for SlowJev {
+        fn score<'a>(
+            &'a self,
+            _: &'a classifier::Prompt,
+        ) -> futures::future::BoxFuture<'a, Result<jev::JevAnswer, jev::JevError>> {
+            Box::pin(async {
+                tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+                Ok(jev::JevAnswer {
+                    p_block: 0.95,
+                    input_tokens: None,
+                    model: None,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn approval_sent_while_a_call_is_judged_counts_for_the_next() {
+        let mut env = env().await;
+        let (mut judges, cheap, _) = fake_judges(
+            None,
+            Some(cascade::tests::FakeLlm::new(
+                r#"{"allow":true,"reason":"approved"}"#,
+                r#"{"reason":"risky"}"#,
+            )),
+            None,
+        );
+        judges.jev = Some(std::sync::Arc::new(SlowJev));
+        env.judges = judges;
+        let cheap = cheap.unwrap();
+        let agent = agent(&env.pool, "pg").await;
+        let mut ctx = ctx(&env, true);
+        ctx.agent_id = &agent;
+        let args = json!({"command": JUDGED});
+        let before = chrono::Utc::now().timestamp();
+        assert!(decide(&ctx, "bash", &args)
+            .await
+            .blocked_message()
+            .is_some());
+        let after = chrono::Utc::now().timestamp();
+        let (judged_at,): (i64,) = sqlx::query_as("SELECT created_at FROM approval_decisions")
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+        assert!(judged_at < after, "{before} {judged_at} {after}");
+        let user = crate::db::MessageSender::User("u".into());
+        say(&env.pool, user, &agent, "yes, run it").await;
+        sqlx::query("UPDATE messages SET created_at = ?")
+            .bind(judged_at + 1)
+            .execute(&env.pool)
+            .await
+            .unwrap();
+        assert_eq!(decide(&ctx, "bash", &args).await, Decision::Allow);
+        assert_eq!(cheap.calls() - cheap.reason_calls(), 1);
     }
 
     #[tokio::test]
@@ -3014,7 +3392,10 @@ mod tests {
             Mode::Auto,
             Some(&Rules::default()),
             None,
-            Some(0.3),
+            JevCutoffs {
+                allow_below: Some(0.3),
+                block_at: None,
+            },
         )
         .await
         .unwrap();
@@ -3646,6 +4027,79 @@ mod tests {
         assert_eq!(*judge.calls.lock().unwrap(), 1);
     }
 
+    #[tokio::test]
+    async fn uploads_take_agent_writes_while_native_state_stays_blocked() {
+        let mut env = env().await;
+        let host_dir = tempfile::tempdir().unwrap();
+        let native = std::fs::canonicalize(host_dir.path()).unwrap();
+        let uploads = native.join("uploads");
+        std::fs::create_dir_all(&uploads).unwrap();
+        std::fs::create_dir_all(native.join("state")).unwrap();
+        std::fs::write(native.join("state/saturn.db"), b"").unwrap();
+        std::fs::write(native.join("saturn.toml"), b"").unwrap();
+        std::fs::create_dir_all(native.join("secrets")).unwrap();
+        std::fs::write(native.join("secrets/secrets.env"), b"K=v").unwrap();
+        env.protected = ProtectedPaths::from_config(&[
+            native.join("state").display().to_string(),
+            native.join("saturn.toml").display().to_string(),
+        ]);
+        let (judges, judge) = NeedleJudge::source("never");
+        env.judges = judges;
+        let uploads_dir = uploads.display().to_string();
+        let ctx = ApprovalCtx {
+            uploads_dir: &uploads_dir,
+            ..ctx(&env, true)
+        };
+        for name in ["shot.png", "game.html"] {
+            let args = json!({"path": uploads.join(name), "content": "x"});
+            assert_eq!(decide(&ctx, "write_file", &args).await, Decision::Allow);
+        }
+        assert_eq!(*judge.calls.lock().unwrap(), 0);
+        let db = native.join("state/saturn.db").display().to_string();
+        let toml = native.join("saturn.toml").display().to_string();
+        let secrets = native.join("secrets/secrets.env").display().to_string();
+        for path in [&db, &toml, &secrets] {
+            let decision = decide(&ctx, "write_file", &json!({"path": path, "content": "x"})).await;
+            assert!(
+                matches!(
+                    &decision,
+                    Decision::Block {
+                        source: DecisionSource::Rule,
+                        ..
+                    }
+                ),
+                "{path}: {decision:?}"
+            );
+        }
+        for command in [format!("cp game.html {db}"), format!("echo x > {secrets}")] {
+            let decision = decide(&ctx, "bash", &json!({ "command": command })).await;
+            assert!(
+                matches!(
+                    &decision,
+                    Decision::Block {
+                        source: DecisionSource::Rule,
+                        ..
+                    }
+                ),
+                "{command}: {decision:?}"
+            );
+        }
+        assert_eq!(*judge.calls.lock().unwrap(), 0);
+        let command = format!("cp game.html {uploads_dir}/game.html");
+        let Prepared::Judge(prompt) = prepare(&ctx, "bash", &json!({ "command": command })).await
+        else {
+            panic!("a shell copy reaches the judge");
+        };
+        assert!(prompt.user.contains(&format!(
+            "uploads (its file drop to the user)={uploads_dir}"
+        )));
+        assert!(
+            prompt.user.contains("game.html\" (new file)"),
+            "{}",
+            prompt.user
+        );
+    }
+
     fn relayed_lines(authority: &Authority) -> Vec<String> {
         let line = |(agent, text): &(String, String)| format!("(to agent {agent}) {text}");
         authority.relayed.iter().map(line).collect()
@@ -3966,6 +4420,53 @@ mod tests {
         assert!(unknown.contains("original command is unknown"));
     }
 
+    #[tokio::test]
+    async fn saturn_states_write_targets_and_the_preview_outside_untrusted() {
+        let env = env().await;
+        let ctx = ctx(&env, true);
+        std::fs::write(env.ws.path().join("old.html"), "abc").unwrap();
+        let ws = std::fs::canonicalize(env.ws.path()).unwrap();
+        let command = "cp old.html $WS/old.html.bak && echo x > old.html";
+        let facts = saturn_facts(&ctx, "bash", &json!({ "command": command }));
+        assert_eq!(
+            facts,
+            vec![format!(
+                "write targets now (parsed; may be incomplete): \"{0}/old.html.bak\" (new file); \"{0}/old.html\" (exists, 3 bytes)",
+                ws.display()
+            )]
+        );
+        let fresh = saturn_facts(&ctx, "write_file", &json!({"path": "fresh.txt"}));
+        assert!(fresh[0].starts_with("write targets now: "), "{fresh:?}");
+        assert!(fresh[0].ends_with("fresh.txt\" (new file)"), "{fresh:?}");
+        let serve = json!({"command": "perl serve_mem.pl $PORT", "working_dir": "/tmp"});
+        let Prepared::Judge(prompt) = prepare(&ctx, "publish_app", &serve).await else {
+            panic!("an outside-dir publish reaches the judge");
+        };
+        let nonce = &prompt.nonce;
+        let saturn = prompt
+            .user
+            .split(&format!("<untrusted_{nonce}>"))
+            .next()
+            .unwrap();
+        assert!(
+            saturn.contains(&format!("fact: {PUBLISH_APP_NOTE}")),
+            "{}",
+            prompt.user
+        );
+        assert!(PUBLISH_APP_NOTE.contains("private to signed-in users of this Saturn, not public"));
+    }
+
+    #[tokio::test]
+    async fn a_downloaded_installer_run_by_name_is_unseen_code() {
+        let env = env().await;
+        let ctx = ctx(&env, true);
+        let command = "curl -sSf https://sh.rustup.rs -o rustup-init.sh && sh rustup-init.sh -y";
+        let shown = subject(&ctx, "bash", json!({ "command": command }), command).await;
+        assert!(
+            shown.contains("SCRIPT NOT SHOWN: rustup-init.sh"),
+            "{shown}"
+        );
+    }
     #[tokio::test]
     async fn interpreter_scripts_reach_the_classifier_subject() {
         let env = env().await;

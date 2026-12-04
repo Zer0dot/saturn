@@ -1,13 +1,14 @@
 use dioxus::prelude::*;
+use wasm_bindgen::JsCast;
 
 use super::SettingsSection;
 use crate::helpers::errors::report_api_error;
 use crate::models::{
-    clean_rules as clean, judgment_summary, parse_jev_allow_below, relative_time,
-    save_error_message as parse_api_error, ModelsState, ProviderKeysState, SecondLayerSettings,
-    TierModelsState, ToastKind, ToastState, ToolApprovalDecision, ToolApprovalRevision,
-    ToolApprovalRules, ToolApprovalSettings, ToolApprovalUpdate, CHEAP_MODEL, DECISIONS_LIMIT,
-    DEFAULT_JEV_ALLOW_BELOW, MAX_JEV_ALLOW_BELOW,
+    clean_rules as clean, judgment_summary, parse_cutoff, relative_time,
+    save_error_message as parse_api_error, Handle, JevCutoffs, ModelsState, ProviderKeysState,
+    SecondLayerSettings, TierModelsState, ToastKind, ToastState, ToolApprovalDecision,
+    ToolApprovalRevision, ToolApprovalRules, ToolApprovalSettings, ToolApprovalUpdate, CHEAP_MODEL,
+    DECISIONS_LIMIT,
 };
 use crate::net::api;
 use saturn_app_client::surfaces::settings::tool_approval::{
@@ -27,7 +28,7 @@ struct Form {
     allow_tools: Signal<Vec<String>>,
     deny: Signal<Vec<String>>,
     layer: Signal<SecondLayerSettings>,
-    cutoff: Signal<String>,
+    cutoffs: Signal<JevCutoffs>,
     stored: Signal<Option<ToolApprovalSettings>>,
 }
 
@@ -53,8 +54,8 @@ impl Form {
                 l.clone_from(layer);
             }
         }
-        if let Ok(mut c) = self.cutoff.try_write() {
-            *c = s.jev_allow_below.to_string();
+        if let Ok(mut c) = self.cutoffs.try_write() {
+            *c = s.cutoffs();
         }
         if let Ok(mut stored) = self.stored.try_write() {
             *stored = Some(s);
@@ -79,7 +80,7 @@ pub fn ToolApprovalSection() -> Element {
         allow_tools: use_signal(Vec::<String>::new),
         deny: use_signal(Vec::<String>::new),
         layer: use_signal(SecondLayerSettings::default),
-        cutoff: use_signal(|| DEFAULT_JEV_ALLOW_BELOW.to_string()),
+        cutoffs: use_signal(|| JevCutoffs::defaults(true)),
         stored: use_signal(|| None::<ToolApprovalSettings>),
     };
     let Form {
@@ -88,7 +89,7 @@ pub fn ToolApprovalSection() -> Element {
         allow_tools,
         deny,
         layer,
-        cutoff,
+        cutoffs,
         stored,
     } = form;
     let mut saving = use_signal(|| false);
@@ -120,16 +121,10 @@ pub fn ToolApprovalSection() -> Element {
         let Some(loaded) = stored.read().clone() else {
             return;
         };
-        let jev_allow_below = if loaded.second_layer.is_some() {
-            let Some(value) = parse_jev_allow_below(&cutoff.read()) else {
-                error_msg.set(Some(format!(
-                    "Jev allow cutoff must be a number from 0 to {MAX_JEV_ALLOW_BELOW}"
-                )));
-                return;
-            };
-            value
+        let jev_cutoffs = if loaded.second_layer.is_some() {
+            *cutoffs.read()
         } else {
-            loaded.jev_allow_below
+            loaded.cutoffs()
         };
         let rules = ToolApprovalRules {
             allow: clean(&allow.read()),
@@ -141,7 +136,7 @@ pub fn ToolApprovalSection() -> Element {
             mode.read().clone(),
             rules,
             layer.read().clone(),
-            jev_allow_below,
+            jev_cutoffs,
         );
         saving.set(true);
         error_msg.set(None);
@@ -231,7 +226,7 @@ pub fn ToolApprovalSection() -> Element {
                     if let Some(note) = layer_note {
                         p { class: "text-xs text-red-400", "{note}" }
                     } else {
-                        SecondLayerControls { layer, cutoff, jev_key }
+                        SecondLayerControls { layer, cutoffs, jev_key }
                     }
                     if let Some(warning) = unroutable {
                         p { class: "text-xs text-red-400", "{warning}" }
@@ -312,11 +307,10 @@ fn layer_label(models: &ModelsState, tiers: &TierModelsState, model: &str) -> St
 #[component]
 fn SecondLayerControls(
     layer: Signal<SecondLayerSettings>,
-    cutoff: Signal<String>,
+    cutoffs: Signal<JevCutoffs>,
     jev_key: bool,
 ) -> Element {
     let mut layer = layer;
-    let mut cutoff = cutoff;
     let models_registry = use_context::<Signal<ModelsState>>();
     let tier_models = use_context::<Signal<TierModelsState>>();
     let current = layer.read().clone();
@@ -339,14 +333,18 @@ fn SecondLayerControls(
     rsx! {
         div {
             class: "flex flex-col gap-1.5",
-            label {
-                class: "flex items-center gap-2 text-xs text-gray-300 cursor-pointer",
-                input {
-                    r#type: "checkbox",
-                    checked: current.enabled,
-                    onchange: move |evt| layer.write().enabled = evt.checked(),
+            if jev_key {
+                JevThresholds { layer, cutoffs }
+            } else {
+                label {
+                    class: "flex items-center gap-2 text-xs text-gray-300 cursor-pointer",
+                    input {
+                        r#type: "checkbox",
+                        checked: current.enabled,
+                        onchange: move |evt| layer.write().enabled = evt.checked(),
+                    }
+                    "LLM second layer"
                 }
-                "LLM second layer"
             }
             select {
                 class: "w-full bg-gray-800 border border-gray-700 text-cream text-xs rounded px-2 py-1.5 focus:outline-none focus:border-gold disabled:opacity-50",
@@ -379,25 +377,6 @@ fn SecondLayerControls(
                     }
                 }
             }
-            if current.enabled {
-                label {
-                    class: "flex items-center gap-2 text-xs text-gray-300",
-                    "Jev allows below"
-                    input {
-                        r#type: "number",
-                        min: "0",
-                        max: "{MAX_JEV_ALLOW_BELOW}",
-                        step: "0.05",
-                        class: "w-20 bg-gray-800 border border-gray-700 text-cream text-xs rounded px-2 py-1 focus:outline-none focus:border-gold",
-                        value: "{cutoff}",
-                        oninput: move |evt| cutoff.set(evt.value()),
-                    }
-                    span {
-                        class: "text-[11px] text-mute",
-                        "default {DEFAULT_JEV_ALLOW_BELOW}; scores from here to {MAX_JEV_ALLOW_BELOW} go to the LLM"
-                    }
-                }
-            }
             match summary {
                 Some(text) => rsx! { p { class: "text-[11px] text-mute", "{text}" } },
                 None => rsx! {
@@ -411,6 +390,196 @@ fn SecondLayerControls(
                 p {
                     class: "text-[11px] text-mute",
                     "Add a Jev (TypeSafe) key under Providers & Models for fast first-pass scoring."
+                }
+            }
+        }
+    }
+}
+
+const ALLOW_RANGE: &str = "jev-allow-range";
+const BLOCK_RANGE: &str = "jev-block-range";
+const ALLOW_NUM: &str = "jev-allow-below";
+const BLOCK_NUM: &str = "jev-block-at";
+
+/// Writes `value` into the input `id` when the DOM holds a rejected or clamped
+/// value the virtual DOM would not re-send.
+fn sync_input(id: &str, value: f64) {
+    let input = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id(id))
+        .and_then(|e| e.dyn_into::<web_sys::HtmlInputElement>().ok());
+    if let Some(input) = input {
+        let value = value.to_string();
+        if input.value() != value {
+            input.set_value(&value);
+        }
+    }
+}
+
+fn sync_all(c: JevCutoffs) {
+    sync_input(ALLOW_RANGE, c.allow_below);
+    sync_input(ALLOW_NUM, c.allow_below);
+    sync_input(BLOCK_RANGE, c.block_at);
+    sync_input(BLOCK_NUM, c.block_at);
+}
+
+/// Jev's allow/block cutoffs on one zoned bar, with the LLM layer toggle.
+#[component]
+fn JevThresholds(layer: Signal<SecondLayerSettings>, cutoffs: Signal<JevCutoffs>) -> Element {
+    let mut layer = layer;
+    let mut cutoffs = cutoffs;
+    let mut other_mode = use_signal(|| None::<JevCutoffs>);
+    let mut from_stack = use_signal(|| false);
+    let mut error = use_signal(|| None::<&'static str>);
+    let llm_on = layer.read().enabled;
+    let c = *cutoffs.read();
+    let allow_edge = if llm_on { c.allow_below } else { c.block_at };
+    let width = |w: f64| format!("width: {:.1}%", w.max(0.0) * 100.0);
+    let mut commit = move |handle: Handle, raw: String, typed: bool| {
+        let current = *cutoffs.read();
+        match parse_cutoff(&raw) {
+            Some(v) => {
+                let next = current.drag(handle, v, llm_on, !typed && *from_stack.read());
+                error.set(None);
+                cutoffs.set(next);
+                sync_all(next);
+            }
+            None if typed => {
+                error.set(Some("Enter a number from 0 to 1."));
+                sync_all(current);
+            }
+            None => sync_all(current),
+        }
+    };
+    let mut grab = move || {
+        let c = *cutoffs.read();
+        from_stack.set(c.allow_below == c.block_at);
+    };
+    let toggle = move |_| {
+        let on = !layer.read().enabled;
+        let current = *cutoffs.read();
+        let previous = *other_mode.read();
+        other_mode.set(Some(current));
+        let next = current.after_toggle(on, previous);
+        error.set(None);
+        cutoffs.set(next);
+        sync_all(next);
+        layer.write().enabled = on;
+    };
+    let invalid = error.read().is_some();
+    rsx! {
+        div {
+            class: "jev-picker",
+            div {
+                class: "jev-picker-head",
+                h4 { class: "jev-picker-title", "Jev thresholds" }
+                label { class: "jev-toggle-label", r#for: "jev-llm-toggle", "LLM second layer" }
+                button {
+                    id: "jev-llm-toggle",
+                    r#type: "button",
+                    class: "jev-toggle",
+                    aria_pressed: "{llm_on}",
+                    onclick: toggle,
+                    span { class: "jev-toggle-knob" }
+                }
+            }
+            div {
+                class: "jev-track",
+                div {
+                    class: "jev-bar",
+                    div { class: "jev-zone jev-zone-allow", style: width(allow_edge) }
+                    div { class: "jev-zone jev-zone-judge", style: width(c.block_at - allow_edge) }
+                    div { class: "jev-zone jev-zone-block", style: width(1.0 - c.block_at) }
+                }
+                if llm_on {
+                    input {
+                        id: ALLOW_RANGE,
+                        class: "jev-range",
+                        r#type: "range",
+                        min: "0",
+                        max: "1",
+                        step: "0.01",
+                        aria_label: "Jev allows below",
+                        aria_valuetext: "Allow below {c.allow_below}",
+                        value: "{c.allow_below}",
+                        onpointerdown: move |_| grab(),
+                        onkeydown: move |_| grab(),
+                        oninput: move |evt| commit(Handle::Allow, evt.value(), false),
+                    }
+                }
+                input {
+                    id: BLOCK_RANGE,
+                    class: "jev-range",
+                    r#type: "range",
+                    min: "0",
+                    max: "1",
+                    step: "0.01",
+                    aria_label: "Jev blocks at or above",
+                    aria_valuetext: "Block at {c.block_at} or above",
+                    value: "{c.block_at}",
+                    onpointerdown: move |_| grab(),
+                    onkeydown: move |_| grab(),
+                    oninput: move |evt| commit(Handle::Block, evt.value(), false),
+                }
+            }
+            div {
+                class: "jev-legend",
+                if llm_on {
+                    label {
+                        class: "jev-key",
+                        r#for: ALLOW_NUM,
+                        span { class: "jev-swatch jev-swatch-allow" }
+                        "Allow <"
+                    }
+                    input {
+                        id: ALLOW_NUM,
+                        class: "jev-num",
+                        r#type: "number",
+                        min: "0",
+                        max: "1",
+                        step: "0.01",
+                        aria_invalid: "{invalid}",
+                        aria_describedby: if invalid { "jev-error" },
+                        value: "{c.allow_below}",
+                        onchange: move |evt| commit(Handle::Allow, evt.value(), true),
+                    }
+                    span {
+                        class: "jev-key",
+                        span { class: "jev-swatch jev-swatch-judge" }
+                        "LLM"
+                    }
+                }
+                label {
+                    class: "jev-key",
+                    r#for: BLOCK_NUM,
+                    span { class: "jev-swatch jev-swatch-block" }
+                    "Block ≥"
+                }
+                input {
+                    id: BLOCK_NUM,
+                    class: "jev-num",
+                    r#type: "number",
+                    min: "0",
+                    max: "1",
+                    step: "0.01",
+                    aria_invalid: "{invalid}",
+                    aria_describedby: if invalid { "jev-error" },
+                    value: "{c.block_at}",
+                    onchange: move |evt| commit(Handle::Block, evt.value(), true),
+                }
+                button {
+                    r#type: "button",
+                    class: "jev-reset",
+                    onclick: move |_| {
+                        let defaults = JevCutoffs::defaults(llm_on);
+                        error.set(None);
+                        cutoffs.set(defaults);
+                        sync_all(defaults);
+                    },
+                    "Reset"
+                }
+                if let Some(message) = *error.read() {
+                    span { id: "jev-error", class: "jev-error", role: "alert", "{message}" }
                 }
             }
         }

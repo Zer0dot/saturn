@@ -185,6 +185,7 @@ pub async fn cascade(
     jev: &Jev,
     model: &ClassifierModel,
     allow_below: f64,
+    block_at: f64,
     prompt: Prompt,
 ) -> Outcome {
     let started = Instant::now();
@@ -193,6 +194,8 @@ pub async fn cascade(
         llm: Some(model),
         second_layer: true,
         allow_below,
+        block_at,
+        user_spoke: false,
     };
     let mut out = from_judgment(cascade::judge(&judges, prompt).await, started);
     out.model = Some(model.model.clone());

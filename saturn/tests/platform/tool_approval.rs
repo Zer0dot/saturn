@@ -172,6 +172,7 @@ async fn settings_round_trip_and_reject_invalid_rules() {
     let mut wanted = sent.clone();
     wanted["second_layer"] = initial["second_layer"].clone();
     wanted["jev_allow_below"] = initial["jev_allow_below"].clone();
+    wanted["jev_block_at"] = initial["jev_block_at"].clone();
     let (status, stored) = request(&app, &cookie, Method::PUT, uri, Some(sent)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(stored, wanted);
@@ -329,13 +330,14 @@ async fn jev_allow_cutoff_round_trips_and_validates() {
     let rules = json!({"allow":[],"deny":[]});
     let (_, initial) = request(&app, &cookie, Method::GET, uri, None).await;
     assert_eq!(initial["jev_allow_below"], json!(0.2));
+    assert_eq!(initial["jev_block_at"], json!(0.9));
     let put = |body: Value| request(&app, &cookie, Method::PUT, uri, Some(body));
     let (status, stored) = put(json!({"mode":"auto","rules":rules,"jev_allow_below":0.35})).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(stored["jev_allow_below"], json!(0.35));
     let (_, kept) = put(json!({"mode":"auto","rules":rules})).await;
     assert_eq!(kept["jev_allow_below"], json!(0.35), "omitted keeps it");
-    for bad in [json!(-0.1), json!(0.6)] {
+    for bad in [json!(-0.1), json!(0.95)] {
         let (status, error) = put(json!({"mode":"auto","rules":rules,"jev_allow_below":bad})).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
         assert_eq!(error["code"], "invalid_jev_threshold");
@@ -351,6 +353,31 @@ async fn jev_allow_cutoff_round_trips_and_validates() {
         request(&app, &cookie, Method::GET, uri, None).await.1["jev_allow_below"],
         json!(0.5)
     );
+    let (status, both) = put(json!({"mode":"auto","jev_allow_below":0.3,"jev_block_at":0.7})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        (
+            both["jev_allow_below"].clone(),
+            both["jev_block_at"].clone()
+        ),
+        (json!(0.3), json!(0.7))
+    );
+    for bad in [
+        json!({"jev_block_at":0.2}),
+        json!({"jev_block_at":1.5}),
+        json!({"jev_allow_below":0.8}),
+    ] {
+        let mut body = bad.clone();
+        body["mode"] = json!("auto");
+        let (status, error) = put(body).await;
+        assert_eq!(
+            (status, error["code"].clone()),
+            (StatusCode::BAD_REQUEST, json!("invalid_jev_threshold")),
+            "{bad}"
+        );
+    }
+    let (_, after) = request(&app, &cookie, Method::GET, uri, None).await;
+    assert_eq!(after["jev_block_at"], json!(0.7));
 }
 
 #[tokio::test]
@@ -675,6 +702,54 @@ async fn classifier_retries_without_reasoning_off_when_the_provider_rejects_it()
     }
 }
 
+/// Models that refuse `temperature` (OpenAI reasoning models) get it dropped.
+#[derive(Clone)]
+struct RejectsTemperature(Arc<Mutex<Vec<Value>>>);
+
+impl Respond for RejectsTemperature {
+    fn respond(&self, request: &ModelRequest) -> ResponseTemplate {
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        let tempered = body.get("temperature").is_some();
+        self.0.lock().unwrap().push(body);
+        if tempered {
+            return ResponseTemplate::new(400).set_body_json(json!({"error":{
+                "message":"Unsupported value: 'temperature' does not support 0 with this model."}}));
+        }
+        ResponseTemplate::new(200).set_body_json(completion("{\"allow\":true,\"reason\":\"ok\"}"))
+    }
+}
+
+#[tokio::test]
+async fn classifier_judges_at_temperature_zero_and_remembers_a_refusal() {
+    let server = MockServer::start().await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    Mock::given(method("POST"))
+        .respond_with(RejectsTemperature(seen.clone()))
+        .mount(&server)
+        .await;
+    let client = super::tool_argument_stream::client_builder(format!("{}/", server.uri()))
+        .build()
+        .unwrap();
+    let classifier =
+        approval::ClassifierModel::new(client, "openai::temperature-refuser".into(), None, false);
+    for _ in 0..2 {
+        let prompt = approval::classifier::judged_prompt(
+            "r",
+            &approval::Authority::default(),
+            &[],
+            "t",
+            "x",
+        );
+        assert_eq!(
+            approval::classifier::judge(Some(&classifier), prompt).await,
+            approval::Decision::Allow
+        );
+    }
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 3, "the refusal is remembered");
+    assert_eq!(seen[0]["temperature"], json!(0.0));
+    assert!(seen[1..].iter().all(|b| b.get("temperature").is_none()));
+}
 #[tokio::test]
 async fn interrupt_does_not_wait_for_a_slow_classifier() {
     let (app, state) =

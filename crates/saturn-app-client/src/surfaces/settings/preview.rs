@@ -170,7 +170,7 @@ fn tool_approval_fixture() -> ToolApprovalData {
             vec![("fixture-model-not-deployed".into(), "Fixture model".into())],
         )],
         cutoff: "0.2".into(),
-        cutoff_hint: "Default 0.2; scores from here to 0.5 go to the LLM.".into(),
+        cutoff_hint: "Default 0.2; scores from here to 0.9 go to the LLM.".into(),
         summary: Some("No Jev key: the LLM judges every call.".into()),
         decisions: DecisionsView::Ready(vec![
             DecisionView {
