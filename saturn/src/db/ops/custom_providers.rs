@@ -327,9 +327,12 @@ pub async fn list_custom_model_overrides(
         let current_base = crate::config::normalize_base_url(&base_url);
         let input_modalities = discoveries[&provider_id]
             .as_ref()
+            // Only OpenAI-protocol listings report modalities.
+            .filter(|_| matches!(wire_protocol.as_str(), "openai" | "openai_resp"))
             .filter(|meta| meta.base_url.as_deref() == Some(current_base.as_str()))
             .and_then(|meta| meta.input_modalities.get(&model_id))
-            .map(|reported| crate::media_capabilities::InputModalities::from_reported(reported));
+            .copied()
+            .unwrap_or_default();
         out.push((
             format!("{}::{}", wire_protocol, model_id),
             crate::config::ModelOverride {

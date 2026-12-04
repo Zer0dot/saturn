@@ -428,3 +428,65 @@ fn checklist_css_keeps_the_layout_from_shifting() {
     let search = css_rule(css, ".provider-models-tools input");
     assert!(search.contains("min-height:31px") && search.contains("box-sizing:border-box"));
 }
+
+fn inputs(switches: [(bool, Option<bool>); 3]) -> ModelInputs {
+    ModelInputs {
+        model: "openai::subq-savant-1.4".into(),
+        switches: switches.map(|(enabled, forced)| ModalitySwitch {
+            enabled,
+            forced,
+            discovered: false,
+            unsupported: false,
+        }),
+    }
+}
+
+#[test]
+fn input_switch_forces_the_opposite_then_returns_to_automatic() {
+    let auto_off = inputs([(false, None), (true, None), (false, Some(false))]);
+    assert_eq!(auto_off.toggled(0), [Some(true), None, Some(false)]);
+    assert_eq!(auto_off.toggled(1), [None, Some(false), Some(false)]);
+    assert_eq!(auto_off.toggled(2), [None, None, None]);
+    assert_eq!(auto_off.toggled(9), [None, None, Some(false)]);
+    assert!(switch_title("Image", auto_off.switches[0]).contains("force on"));
+    assert!(switch_title("Audio", auto_off.switches[2]).contains("your override"));
+}
+
+#[test]
+fn only_enabled_rows_carry_input_switches() {
+    let mut items = catalog();
+    for item in &mut items {
+        item.inputs = Some(inputs([(true, None); 3]));
+    }
+    let ui = ChecklistUi {
+        open: true,
+        ..Default::default()
+    };
+    let view = project_checklist(&items, &ChecklistDraft::default(), &ui, Default::default());
+    assert!(!view.enabled.is_empty());
+    assert!(view.enabled.iter().all(|row| row.inputs.is_some()));
+    assert!(!view.other.is_empty());
+    assert!(view.other.iter().all(|row| row.inputs.is_none()));
+}
+
+#[test]
+fn switch_names_its_origin_and_state_without_colour() {
+    let switch = |enabled, forced, discovered| ModalitySwitch {
+        enabled,
+        forced,
+        discovered,
+        unsupported: false,
+    };
+    let reported = switch_title("Image", switch(true, None, true));
+    assert!(reported.contains("Image input on"), "{reported}");
+    assert!(reported.contains("reported by the provider"), "{reported}");
+    assert!(reported.contains("force off"), "{reported}");
+    let table = switch_title("PDF", switch(false, None, false));
+    assert!(table.contains("built-in table"), "{table}");
+    let forced = switch_title("Audio", switch(true, Some(true), false));
+    assert!(forced.contains("your override"), "{forced}");
+    assert!(forced.contains("Click for automatic"), "{forced}");
+    assert_eq!(switch_mark(switch(true, None, true)), "✓");
+    assert_eq!(switch_mark(switch(false, None, false)), "✕");
+    assert_eq!(switch_mark(switch(false, Some(false), false)), "✕*");
+}

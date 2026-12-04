@@ -164,6 +164,7 @@ async fn pdf_native(pool: &sqlx::SqlitePool, genai: &str) -> bool {
     let target = saturn::media_capabilities::MediaTarget {
         model: genai,
         reported: entry.input_modalities,
+        user: Default::default(),
     };
     saturn::media_capabilities::supports_native(target, "application/pdf")
 }

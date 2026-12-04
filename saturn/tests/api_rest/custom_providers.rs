@@ -357,7 +357,7 @@ fn resolve_byok_auth_uses_custom_resolved_key_over_adapter_slot() {
             resolved_key: Some("sk-custom-wins".to_string()),
             deny: false,
             limits: Default::default(),
-            input_modalities: None,
+            input_modalities: Default::default(),
         },
     );
     let mut store = ProviderKeys::empty();
@@ -565,7 +565,7 @@ fn pre_llm_gate_passes_for_custom_provider_resolved_key() {
             resolved_key: Some("sk-go".to_string()),
             deny: false,
             limits: Default::default(),
-            input_modalities: None,
+            input_modalities: Default::default(),
         },
     );
     // OpenAI BYOK slot intentionally EMPTY — the gate must still pass.
@@ -710,7 +710,7 @@ async fn list_carries_recorded_discovery_and_delete_drops_it() {
 async fn get_models_supports_images_follows_reported_modalities() {
     let (app, pool, cookie) = crate::common::test_app_authed().await;
     let id = create_provider(&app, &cookie, "Router", "sk-router").await;
-    let reported = |m: &[&str]| m.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let reported = saturn::media_capabilities::Modalities::from_names::<&str>;
     let meta = |base_url: &str| saturn::model_discovery::DiscoveryMeta {
         discovered_at: 1,
         models: vec!["vendor/vision".into(), "vendor/text".into()],
@@ -767,4 +767,172 @@ async fn get_models_supports_images_follows_reported_modalities() {
         false,
         "a report from another base_url is ignored"
     );
+}
+
+async fn put_modalities(
+    app: axum::Router,
+    cookie: &str,
+    body: serde_json::Value,
+) -> axum::response::Response {
+    app.oneshot(
+        Request::builder()
+            .method(Method::PUT)
+            .uri("/api/v1/models/input-modalities")
+            .header("cookie", cookie)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap(),
+    )
+    .await
+    .unwrap()
+}
+
+fn listed<'a>(body: &'a serde_json::Value, genai: &str) -> &'a serde_json::Value {
+    body["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["genai_name"] == genai)
+        .unwrap_or_else(|| panic!("{genai} listed"))
+}
+
+#[tokio::test]
+async fn modality_overrides_round_trip_and_beat_discovery() {
+    let (app, pool, events_tx) = crate::common::test_app_with_events().await;
+    let cookie = crate::common::make_test_cookie(&app, "test_user")
+        .await
+        .unwrap();
+    let id = create_provider(&app, &cookie, "SubQ", "sk-subq").await;
+    saturn::db::set_custom_discovery(
+        &pool,
+        &id,
+        &saturn::model_discovery::DiscoveryMeta {
+            discovered_at: 1,
+            models: vec!["subq-savant-1.4".into(), "vendor/vision".into()],
+            input_modalities: [(
+                "vendor/vision".to_string(),
+                saturn::media_capabilities::Modalities::from_names(&["text", "image"]),
+            )]
+            .into(),
+            base_url: Some("https://1.1.1.1/v1/".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    for model_id in ["subq-savant-1.4", "vendor/vision"] {
+        let resp = post(
+            app.clone(),
+            &format!("{PROVIDERS}/{id}/models"),
+            &cookie,
+            serde_json::json!({"model_id": model_id, "display_label": model_id}),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+    let savant = "openai::subq-savant-1.4";
+    let body = crate::common::body_json(get(app.clone(), "/api/v1/models", &cookie).await).await;
+    assert_eq!(
+        listed(&body, savant)["input_modalities"],
+        serde_json::json!({
+            "image": {"enabled": false, "source": "builtin"},
+            "pdf": {"enabled": false, "source": "builtin"},
+            "audio": {"enabled": false, "source": "builtin"},
+        })
+    );
+    assert_eq!(
+        listed(&body, "openai::vendor/vision")["input_modalities"]["image"],
+        serde_json::json!({"enabled": true, "source": "discovered"})
+    );
+
+    let mut rx = events_tx.subscribe();
+    let resp = put_modalities(
+        app.clone(),
+        &cookie,
+        serde_json::json!({"model": savant, "image": true, "pdf": true, "audio": null}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let echoed = crate::common::body_json(resp).await;
+    assert_eq!(echoed["supports_images"], true);
+    assert_eq!(
+        echoed["input_modalities"]["pdf"],
+        serde_json::json!({"enabled": true, "source": "override"})
+    );
+    let mut saw = false;
+    while let Ok(ev) = rx.try_recv() {
+        saw |= matches!(ev, SystemEvent::ModelsUpdated { .. });
+    }
+    assert!(saw, "an override edit emits models.updated");
+    let resp = put_modalities(
+        app.clone(),
+        &cookie,
+        serde_json::json!({"model": "openai::vendor/vision", "image": false}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let body = crate::common::body_json(get(app.clone(), "/api/v1/models", &cookie).await).await;
+    assert_eq!(listed(&body, savant)["supports_images"], true);
+    assert_eq!(
+        listed(&body, savant)["input_modalities"]["audio"],
+        serde_json::json!({"enabled": false, "source": "builtin"})
+    );
+    assert_eq!(
+        listed(&body, "openai::vendor/vision")["input_modalities"]["image"],
+        serde_json::json!({"enabled": false, "source": "override"})
+    );
+    let stored = saturn::db::get_modality_overrides(&pool).await.unwrap();
+    assert_eq!(stored[savant].image, Some(true));
+    let config = saturn::config::Config::default();
+    let map = saturn::config::ModelOverridesMap::new();
+    let media = saturn::config::MediaInputs::load(&pool, &config)
+        .await
+        .unwrap();
+    let target = media.target(&map, savant);
+    assert!(target.reported.is_unset(), "SubQ's listing reports nothing");
+    assert!(saturn::media_capabilities::supports_native(
+        target,
+        "image/png"
+    ));
+    assert!(saturn::media_capabilities::supports_native(
+        target,
+        "application/pdf"
+    ));
+
+    let resp = put_modalities(app.clone(), &cookie, serde_json::json!({"model": savant})).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(!saturn::db::get_modality_overrides(&pool)
+        .await
+        .unwrap()
+        .contains_key(savant));
+    let media = saturn::config::MediaInputs::load(&pool, &config)
+        .await
+        .unwrap();
+    assert!(
+        !saturn::media_capabilities::supports_native(media.target(&map, savant), "image/png"),
+        "back to automatic: the file is referenced"
+    );
+    let resp = put_modalities(
+        app.clone(),
+        &cookie,
+        serde_json::json!({"model": savant, "image": true, "colour": "red"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let resp = put_modalities(
+        app.clone(),
+        &cookie,
+        serde_json::json!({"model": "claude-opus-4-8", "audio": true}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let resp = put_modalities(
+        app.clone(),
+        &cookie,
+        serde_json::json!({"model": "openai::nope", "image": true}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }

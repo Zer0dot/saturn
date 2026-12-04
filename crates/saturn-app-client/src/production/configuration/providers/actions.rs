@@ -15,6 +15,7 @@ fn target(action: &ProviderIntent) -> Option<String> {
         SaveCustomKey(id) | RemoveCustom(id) => format!("custom:{id}"),
         SaveModels(row) => format!("models:{row}"),
         Rediscover(row) => format!("discover:{row}"),
+        ModelInputs(row, model, _) => inputs_target(row, model),
         CreateCustom | TestCustom => "custom:new".into(),
         ClaudeStart | ClaudeComplete | ClaudeRefresh | ClaudeLogout => "claude:login".into(),
         CodexStart | CodexComplete | CodexRefresh | CodexLogout => "codex:login".into(),
@@ -46,6 +47,14 @@ pub(super) fn removal_confirmation(state: &State, row: &str) -> Option<String> {
     }
 }
 
+/// What a failed input-override save tells the user.
+pub(super) fn input_override_error(error: &str) -> String {
+    match server_message(error) {
+        Some(message) => format!("Input override not saved: {message}"),
+        None => "Input override failed or its outcome is uncertain; reload before retrying.".into(),
+    }
+}
+
 /// The server's own message from a verbose API error, when it carries one.
 fn server_message(error: &str) -> Option<String> {
     let body = &error[error.find('{')?..];
@@ -55,6 +64,50 @@ fn server_message(error: &str) -> Option<String> {
         .as_str()
         .map(String::from)
 }
+/// Adopts the canonical snapshot fetched after a successful action.
+fn settle(state: &mut State, target: &str, ticket: u64, outcome: Outcome, fresh: Snapshot) {
+    state.snapshot = Some(fresh);
+    {
+        state.keys.remove(target);
+        if target == "custom:new" {
+            state.custom = Default::default();
+            state.created_provider = None;
+            state.selected.clear();
+        }
+        if let Some(row) = target.strip_prefix("models:") {
+            state.checklists.remove(row);
+        }
+        if let (Some(row), Some(changed)) = (target.strip_prefix("discover:"), outcome.discovered) {
+            let note = state
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.checklist(row))
+                .map(|source| checklist::rerun_note(&source.items, changed));
+            state.checklist_ui.entry(row.into()).or_default().note = note;
+        }
+        if let Some(key) = target.strip_prefix("context:") {
+            state.contexts.remove(key);
+        }
+        if target == "claude:login" {
+            state.claude_code.clear();
+        }
+        if target == "codex:login" {
+            state.redirect.clear();
+        }
+        if target == "tier:ladder" {
+            state.ladder = None;
+        }
+    }
+    if let Some(url) = outcome.authorization {
+        if target == "claude:login" {
+            state.claude_authorize_url = Some(url);
+        } else {
+            state.authorize_url = Some(url);
+        }
+    }
+    state.guards.finish(target, ticket, Ok(outcome.note));
+}
+
 impl Context {
     pub(super) fn action(mut self, action: ProviderIntent) {
         if !self.live() || self.state.peek().loading {
@@ -131,47 +184,7 @@ impl Context {
                                 self.claude_revision.write().begin();
                                 *self.claude_status.write() = fresh.claude.clone();
                             }
-                            state.snapshot = Some(fresh);
-                            {
-                                state.keys.remove(&target);
-                                if target == "custom:new" {
-                                    state.custom = Default::default();
-                                    state.created_provider = None;
-                                    state.selected.clear();
-                                }
-                                if let Some(row) = target.strip_prefix("models:") {
-                                    state.checklists.remove(row);
-                                }
-                                if let (Some(row), Some(changed)) =
-                                    (target.strip_prefix("discover:"), outcome.discovered)
-                                {
-                                    let note =
-                                        state.snapshot.as_ref().and_then(|s| s.checklist(row)).map(
-                                            |source| checklist::rerun_note(&source.items, changed),
-                                        );
-                                    state.checklist_ui.entry(row.into()).or_default().note = note;
-                                }
-                                if let Some(key) = target.strip_prefix("context:") {
-                                    state.contexts.remove(key);
-                                }
-                                if target == "claude:login" {
-                                    state.claude_code.clear();
-                                }
-                                if target == "codex:login" {
-                                    state.redirect.clear();
-                                }
-                                if target == "tier:ladder" {
-                                    state.ladder = None;
-                                }
-                            }
-                            if let Some(url) = outcome.authorization {
-                                if target == "claude:login" {
-                                    state.claude_authorize_url = Some(url);
-                                } else {
-                                    state.authorize_url = Some(url);
-                                }
-                            }
-                            state.guards.finish(&target, ticket, Ok(outcome.note));
+                            settle(&mut state, &target, ticket, outcome, fresh);
                         }
                         Err(_) => {
                             state.guards.finish(&target, ticket, Err("The request may have applied, but canonical refresh failed. Draft retained; reload before retrying.".into()));
@@ -380,6 +393,16 @@ impl Context {
                     None => "Save failed or its outcome is uncertain. Changes kept; reload before retrying.".into(),
                 })?;
                 outcome.note = "Models saved.".into();
+                return Ok(outcome);
+            }
+            ModelInputs(_, model, value) => {
+                if !fresh.models.iter().any(|m| m.genai_name == model) {
+                    return Err("This model is no longer listed. Reload.".into());
+                }
+                api::put_model_modalities(&model, value)
+                    .await
+                    .map_err(|error| input_override_error(&error))?;
+                outcome.note = "Input override saved.".into();
                 return Ok(outcome);
             }
             Rediscover(row) => {
@@ -640,5 +663,71 @@ mod tests {
             Some("m1: name taken")
         );
         assert_eq!(super::server_message("request failed"), None);
+    }
+
+    #[test]
+    fn rejected_input_override_shows_the_server_reason() {
+        let verbose = r#"put_model_modalities returned 400: {"error":"this model's wire cannot carry audio natively","code":"unsupported_modality"}"#;
+        assert_eq!(
+            super::input_override_error(verbose),
+            "Input override not saved: this model's wire cannot carry audio natively"
+        );
+        assert!(super::input_override_error("network down").contains("uncertain"));
+    }
+
+    #[test]
+    fn each_model_saves_under_its_own_guard_target() {
+        use super::ProviderIntent::ModelInputs;
+        let a = super::target(&ModelInputs(
+            "custom:or".into(),
+            "openai::a".into(),
+            [None; 3],
+        ));
+        let b = super::target(&ModelInputs(
+            "custom:or".into(),
+            "openai::b".into(),
+            [None; 3],
+        ));
+        assert_ne!(a, b);
+        assert_eq!(a.as_deref(), Some("inputs:custom:or:openai::a"));
+    }
+
+    #[test]
+    fn saved_override_adopts_the_refetched_models() {
+        use crate::models::ModelEntry;
+        let entry = |source: &str| -> ModelEntry {
+            serde_json::from_value(serde_json::json!({
+                "id": "openai::savant", "genai_name": "openai::savant",
+                "provider": "custom", "provider_id": "subq", "label": "savant",
+                "dispatchable": true,
+                "input_modalities": {
+                    "image": {"enabled": true, "source": source},
+                    "pdf": {"enabled": false, "source": "builtin"},
+                    "audio": {"enabled": false, "source": "unsupported"}
+                }
+            }))
+            .unwrap()
+        };
+        let snapshot = |source| super::Snapshot {
+            models: vec![entry(source)],
+            ..Default::default()
+        };
+        let mut state = super::State {
+            snapshot: Some(snapshot("builtin")),
+            ..Default::default()
+        };
+        let target = super::inputs_target("custom:subq", "openai::savant");
+        let ticket = state.guards.begin(&target).unwrap();
+        let outcome = super::Outcome {
+            note: "Input override saved.".into(),
+            ..Default::default()
+        };
+        super::settle(&mut state, &target, ticket, outcome, snapshot("override"));
+        let models = &state.snapshot.as_ref().unwrap().models;
+        let image = &models[0].input_modalities.as_ref().unwrap().image;
+        assert_eq!(image.source, "override");
+        let guard = &state.guards.targets[&target];
+        assert!(!guard.pending);
+        assert_eq!(guard.error, None);
     }
 }

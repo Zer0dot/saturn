@@ -8,23 +8,27 @@
 
 use super::auth::CurrentUser;
 use super::{db_error, error_response, AppState};
-use crate::config::{model_reasoning_efforts, BUILTIN_MODELS};
+use crate::config::{model_reasoning_efforts, MediaInputs, BUILTIN_MODELS};
 use crate::db;
 use crate::events::{self, SystemEvent};
+use crate::media_capabilities::{Modalities, Modality, ModalityState};
 use crate::model_discovery::{find_discovered_for_model, id_matches_model, DiscoveredModels};
 use crate::provider_keys::ProviderName;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, put};
 use axum::{Json, Router};
 use std::collections::HashSet;
 
 pub fn routes() -> Router<AppState> {
-    Router::new().route("/models", get(get_models)).route(
-        "/provider-keys/{provider}/models",
-        get(get_provider_catalog).put(put_provider_catalog),
-    )
+    Router::new()
+        .route("/models", get(get_models))
+        .route("/models/input-modalities", put(put_model_modalities))
+        .route(
+            "/provider-keys/{provider}/models",
+            get(get_provider_catalog).put(put_provider_catalog),
+        )
 }
 
 #[derive(serde::Serialize)]
@@ -57,6 +61,22 @@ struct ModelEntry {
     max_output_tokens: Option<usize>,
     /// Supported effort levels in canonical order; empty = not adjustable.
     reasoning_efforts: &'static [&'static str],
+    /// Effective native input per modality and where it came from.
+    input_modalities: ModalitiesView,
+}
+
+#[derive(Clone, Copy, serde::Serialize)]
+struct ModalitiesView {
+    image: ModalityState,
+    pdf: ModalityState,
+    audio: ModalityState,
+}
+
+impl ModalitiesView {
+    fn of(target: crate::media_capabilities::MediaTarget<'_>) -> Self {
+        let [image, pdf, audio] = crate::media_capabilities::effective_modalities(target);
+        Self { image, pdf, audio }
+    }
 }
 
 /// Human-facing group label for a built-in model's BYOK provider.
@@ -80,12 +100,15 @@ fn builtin_and_discovered_entries(
     keys: &crate::provider_keys::ProviderKeys,
     discovered: &DiscoveredModels,
     claimed_names: &HashSet<String>,
+    overrides: &crate::config::ModelOverridesMap,
+    media: &MediaInputs,
 ) -> Vec<ModelEntry> {
     let mut models: Vec<ModelEntry> = BUILTIN_MODELS
         .iter()
         .map(|m| {
             // Live ids may be dated snapshots of the undated builtin name.
             let meta = find_discovered_for_model(discovered, m.genai_name);
+            let input_modalities = ModalitiesView::of(media.target(overrides, m.genai_name));
             ModelEntry {
                 id: m.id.to_string(),
                 genai_name: m.genai_name.to_string(),
@@ -97,10 +120,11 @@ fn builtin_and_discovered_entries(
                 tier_hint: m.tier_hint.map(String::from),
                 recommended: m.recommended,
                 dispatchable: keys.get(m.provider).is_some(),
-                supports_images: crate::media_capabilities::supports_images(m.genai_name),
+                supports_images: input_modalities.image.enabled,
                 max_input_tokens: meta.and_then(|d| d.max_input_tokens),
                 max_output_tokens: meta.and_then(|d| d.max_output_tokens),
                 reasoning_efforts: model_reasoning_efforts(m.genai_name, discovered),
+                input_modalities,
             }
         })
         .collect();
@@ -115,6 +139,7 @@ fn builtin_and_discovered_entries(
         {
             continue;
         }
+        let input_modalities = ModalitiesView::of(media.target(overrides, &d.id));
         models.push(ModelEntry {
             id: d.id.clone(),
             genai_name: d.id.clone(),
@@ -126,10 +151,11 @@ fn builtin_and_discovered_entries(
             tier_hint: None,
             recommended: false,
             dispatchable: keys.get(d.provider).is_some(),
-            supports_images: crate::media_capabilities::supports_images(&d.id),
+            supports_images: input_modalities.image.enabled,
             max_input_tokens: d.max_input_tokens,
             max_output_tokens: d.max_output_tokens,
             reasoning_efforts: model_reasoning_efforts(&d.id, discovered),
+            input_modalities,
         });
     }
     models
@@ -161,16 +187,12 @@ fn tier_aliases(state: &AppState) -> HashSet<String> {
     .collect()
 }
 
-async fn get_models(State(state): State<AppState>) -> Response {
-    let claimed_names = match claimed_names(&state).await {
-        Ok(names) => names,
-        Err(e) => return db_error(e),
-    };
-    let hidden = match db::get_hidden_models(&state.pool).await {
-        Ok(hidden) => hidden,
-        Err(e) => return db_error(e),
-    };
-    let tiers = tier_aliases(&state);
+/// Every entry `GET /models` lists, in its order.
+async fn list_models(state: &AppState) -> Result<Vec<ModelEntry>, sqlx::Error> {
+    let claimed_names = claimed_names(state).await?;
+    let hidden = db::get_hidden_models(&state.pool).await?;
+    let media = MediaInputs::load(&state.pool, &state.config).await?;
+    let tiers = tier_aliases(state);
 
     let discovered_snapshot = state
         .discovered_models
@@ -183,11 +205,17 @@ async fn get_models(State(state): State<AppState>) -> Response {
             .provider_keys
             .read()
             .unwrap_or_else(|p| p.into_inner());
-        let discovered = state
-            .discovered_models
+        let overrides = state
+            .models_overrides
             .read()
             .unwrap_or_else(|p| p.into_inner());
-        builtin_and_discovered_entries(&keys, &discovered, &claimed_names)
+        builtin_and_discovered_entries(
+            &keys,
+            &discovered_snapshot,
+            &claimed_names,
+            &overrides,
+            &media,
+        )
     };
     models.retain(|m| {
         tiers.contains(&m.id)
@@ -196,59 +224,129 @@ async fn get_models(State(state): State<AppState>) -> Response {
                 .is_some_and(|ids| ids.contains(&m.id))
     });
 
-    match db::list_custom_models_for_discovery(
+    let rows = db::list_custom_models_for_discovery(
         &state.pool,
         state.config.selfhost.managed_providers(),
     )
-    .await
-    {
-        Ok(rows) => {
-            let overrides = state
-                .models_overrides
-                .read()
-                .unwrap_or_else(|p| p.into_inner());
-            let mut seen = HashSet::new();
-            for row in rows {
-                let owns_name = seen.insert(row.genai_name.clone());
-                let usable = overrides
-                    .get(&row.genai_name)
-                    .is_some_and(|o| !o.deny && o.resolved_key.is_some());
-                // A row registered before the name guard can hold a reserved
-                // name; the built-in keeps the override slot, so picking it
-                // would spend that entry's key instead of this provider's.
-                let reserved = state.config.genai_name_is_reserved(&row.genai_name);
-                let supports_images = crate::media_capabilities::supports_images(
-                    crate::config::ModelOverride::media_target(&overrides, &row.genai_name),
-                );
-                let reasoning_efforts =
-                    model_reasoning_efforts(&row.genai_name, &discovered_snapshot);
-                let limits = overrides
-                    .get(&row.genai_name)
-                    .filter(|_| owns_name)
-                    .map(|o| o.limits)
-                    .unwrap_or_default();
-                models.push(ModelEntry {
-                    id: row.genai_name.clone(),
-                    genai_name: row.genai_name,
-                    provider: "custom".to_string(),
-                    label: row.label,
-                    group: row.group,
-                    provider_id: Some(row.provider_id),
-                    source: "custom",
-                    tier_hint: row.tier_hint,
-                    recommended: false,
-                    dispatchable: owns_name && row.has_key && usable && !reserved,
-                    supports_images,
-                    max_input_tokens: limits.max_input_tokens,
-                    max_output_tokens: limits.max_output_tokens,
-                    reasoning_efforts,
-                });
-            }
-        }
-        Err(e) => return db_error(e),
+    .await?;
+    let overrides = state
+        .models_overrides
+        .read()
+        .unwrap_or_else(|p| p.into_inner());
+    let mut seen = HashSet::new();
+    for row in rows {
+        let owns_name = seen.insert(row.genai_name.clone());
+        let usable = overrides
+            .get(&row.genai_name)
+            .is_some_and(|o| !o.deny && o.resolved_key.is_some());
+        // A row registered before the name guard can hold a reserved
+        // name; the built-in keeps the override slot, so picking it
+        // would spend that entry's key instead of this provider's.
+        let reserved = state.config.genai_name_is_reserved(&row.genai_name);
+        let input_modalities = ModalitiesView::of(media.target(&overrides, &row.genai_name));
+        let reasoning_efforts = model_reasoning_efforts(&row.genai_name, &discovered_snapshot);
+        let limits = overrides
+            .get(&row.genai_name)
+            .filter(|_| owns_name)
+            .map(|o| o.limits)
+            .unwrap_or_default();
+        models.push(ModelEntry {
+            id: row.genai_name.clone(),
+            genai_name: row.genai_name,
+            provider: "custom".to_string(),
+            label: row.label,
+            group: row.group,
+            provider_id: Some(row.provider_id),
+            source: "custom",
+            tier_hint: row.tier_hint,
+            recommended: false,
+            dispatchable: owns_name && row.has_key && usable && !reserved,
+            supports_images: input_modalities.image.enabled,
+            max_input_tokens: limits.max_input_tokens,
+            max_output_tokens: limits.max_output_tokens,
+            reasoning_efforts,
+            input_modalities,
+        });
     }
+    Ok(models)
+}
 
-    Json(serde_json::json!({ "models": models })).into_response()
+async fn get_models(State(state): State<AppState>) -> Response {
+    match list_models(&state).await {
+        Ok(models) => Json(serde_json::json!({ "models": models })).into_response(),
+        Err(e) => db_error(e),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModalityEdit {
+    /// A listed model's `genai_name`.
+    model: String,
+    #[serde(default)]
+    image: Option<bool>,
+    #[serde(default)]
+    pdf: Option<bool>,
+    #[serde(default)]
+    audio: Option<bool>,
+}
+
+/// Replaces one listed model's input-modality override; `null` = automatic.
+async fn put_model_modalities(
+    State(state): State<AppState>,
+    CurrentUser(_user): CurrentUser,
+    Json(edit): Json<ModalityEdit>,
+) -> Response {
+    let value = Modalities {
+        image: edit.image,
+        pdf: edit.pdf,
+        audio: edit.audio,
+    };
+    let models = match list_models(&state).await {
+        Ok(models) => models,
+        Err(e) => return db_error(e),
+    };
+    let Some(entry) = models.iter().find(|m| m.genai_name == edit.model) else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "unknown_model",
+            "not a listed model's genai_name",
+        );
+    };
+    if let Some(modality) = Modality::ALL.into_iter().find(|m| {
+        value.get(*m) == Some(true)
+            && !crate::media_capabilities::wire_carries(&entry.genai_name, *m)
+    }) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "unsupported_modality",
+            &format!(
+                "this model's wire cannot carry {} natively",
+                serde_json::to_value(modality)
+                    .ok()
+                    .and_then(|v| v.as_str().map(String::from))
+                    .unwrap_or_default()
+            ),
+        );
+    }
+    let provider = entry.provider.clone();
+    if let Err(e) = db::set_modality_override(&state.pool, &edit.model, value).await {
+        return db_error(e);
+    }
+    events::emit(&state.events, SystemEvent::ModelsUpdated { provider });
+    let models = match list_models(&state).await {
+        Ok(models) => models,
+        Err(e) => return db_error(e),
+    };
+    match models.into_iter().find(|m| m.genai_name == edit.model) {
+        Some(entry) => Json(serde_json::json!({
+            "model": entry.genai_name,
+            "supports_images": entry.supports_images,
+            "input_modalities": entry.input_modalities,
+        }))
+        .into_response(),
+        None => error_response(StatusCode::NOT_FOUND, "unknown_model", "model was removed"),
+    }
 }
 
 /// One row of a built-in provider's model checklist.
@@ -318,7 +416,13 @@ async fn build_catalog(state: &AppState, provider: ProviderName) -> Result<Catal
             .cloned()
             .collect();
         (
-            builtin_and_discovered_entries(&keys, &discovered, &claimed),
+            builtin_and_discovered_entries(
+                &keys,
+                &discovered,
+                &claimed,
+                &Default::default(),
+                &MediaInputs::default(),
+            ),
             mine,
         )
     };

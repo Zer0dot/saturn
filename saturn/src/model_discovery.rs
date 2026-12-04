@@ -58,8 +58,12 @@ pub struct DiscoveryMeta {
     #[serde(default)]
     pub seen: Vec<String>,
     /// Input modalities per latest listed id; ids that reported none are absent.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub input_modalities: BTreeMap<String, Vec<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "crate::media_capabilities::deserialize_reports"
+    )]
+    pub input_modalities: BTreeMap<String, crate::media_capabilities::Modalities>,
     /// Normalized base_url the latest listing came from; reports bind to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
@@ -315,6 +319,63 @@ mod namespace_tests {
 }
 
 #[cfg(test)]
+mod reported_modality_tests {
+    use super::*;
+    use crate::media_capabilities::Modalities;
+
+    fn flags(image: Option<bool>, pdf: Option<bool>, audio: Option<bool>) -> Modalities {
+        Modalities { image, pdf, audio }
+    }
+
+    #[test]
+    fn each_documented_listing_shape_parses() {
+        let cases = [
+            (
+                serde_json::json!({"id": "anthropic/claude-sonnet-4.5",
+                    "architecture": {"input_modalities": ["text", "image", "file"]}}),
+                Some(flags(Some(true), Some(true), Some(false))),
+            ),
+            (
+                serde_json::json!({"id": "deepseek-v4-pro",
+                    "input_modalities": ["text", "image"], "output_modalities": ["text"]}),
+                Some(flags(Some(true), Some(false), Some(false))),
+            ),
+            (
+                serde_json::json!({"id": "grok-x", "input_modalities": ["text", "Audio"]}),
+                Some(flags(Some(false), Some(false), Some(true))),
+            ),
+            (
+                serde_json::json!({"id": "claude-opus-4-8", "capabilities": {
+                    "image_input": {"supported": true}, "pdf_input": {"supported": false}}}),
+                Some(flags(Some(true), Some(false), None)),
+            ),
+            (
+                serde_json::json!({"id": "voxtral-small",
+                    "capabilities": {"vision": false, "audio": true, "ocr": false}}),
+                Some(flags(Some(false), None, None)),
+            ),
+            (
+                serde_json::json!({"id": "kimi-k3", "supports_image_in": true,
+                    "supports_video_in": false}),
+                Some(flags(Some(true), None, None)),
+            ),
+            (
+                serde_json::json!({"id": "subq-savant-1.4", "name": "SubQ Savant 1.4",
+                    "object": "model", "created": 0, "owned_by": "subquadratic"}),
+                None,
+            ),
+            (
+                serde_json::json!({"id": "claude-quiet-1", "capabilities": null}),
+                None,
+            ),
+        ];
+        for (model, expected) in cases {
+            assert_eq!(reported_modalities(&model), expected, "{model}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod deepseek_tests {
     use super::*;
 
@@ -379,6 +440,8 @@ struct PageModel {
     max_input_tokens: Option<usize>,
     #[serde(default)]
     max_tokens: Option<usize>,
+    #[serde(flatten)]
+    rest: serde_json::Value,
 }
 
 impl PageModel {
@@ -465,6 +528,8 @@ struct DeepSeekPage {
 #[derive(Deserialize)]
 struct DeepSeekPageModel {
     id: String,
+    #[serde(flatten)]
+    rest: serde_json::Value,
 }
 
 impl DeepSeekPageModel {
@@ -551,6 +616,54 @@ async fn fetch_page<T: serde::de::DeserializeOwned>(
         .map_err(|e| format!("models response malformed: {e}"))
 }
 
+/// A fetch's models plus the input modalities each id's listing reported.
+#[derive(Debug, Default)]
+pub struct Fetched {
+    pub models: DiscoveredModels,
+    pub reports: BTreeMap<String, crate::media_capabilities::Modalities>,
+}
+
+impl From<DiscoveredModels> for Fetched {
+    fn from(models: DiscoveredModels) -> Self {
+        Self {
+            models,
+            reports: BTreeMap::new(),
+        }
+    }
+}
+
+/// Input modalities one models-listing entry reports, in any documented
+/// shape; `None` when it reports none.
+pub(crate) fn reported_modalities(
+    model: &serde_json::Value,
+) -> Option<crate::media_capabilities::Modalities> {
+    // OpenRouter nests the list under `architecture`; DeepSeek and xAI don't.
+    let list = model
+        .pointer("/architecture/input_modalities")
+        .or_else(|| model.get("input_modalities"))
+        .and_then(|v| v.as_array());
+    if let Some(list) = list {
+        let names: Vec<String> = list
+            .iter()
+            .filter_map(|m| m.as_str())
+            .map(|name| name.trim().to_ascii_lowercase())
+            .collect();
+        return Some(crate::media_capabilities::Modalities::from_names(&names));
+    }
+    let flag = |path: &str| model.pointer(path).and_then(|v| v.as_bool());
+    // Anthropic `capabilities.*_input.supported`, Mistral `capabilities.vision`,
+    // Moonshot `supports_image_in`.
+    let report = crate::media_capabilities::Modalities {
+        image: flag("/capabilities/image_input/supported")
+            .or_else(|| flag("/capabilities/vision"))
+            .or_else(|| flag("/supports_image_in")),
+        pdf: flag("/capabilities/pdf_input/supported"),
+        // Mistral takes `input_audio` as a bare string, not genai's object.
+        audio: None,
+    };
+    (!report.is_unset()).then_some(report)
+}
+
 /// Fetch the full model list from `base_url`, following `after_id`/`has_more`
 /// pagination to exhaustion. Any failed page fails the whole fetch, so a
 /// partial or malformed response can never replace the persisted set.
@@ -558,9 +671,16 @@ pub async fn fetch_anthropic_models(
     base_url: &str,
     api_key: &str,
 ) -> Result<DiscoveredModels, String> {
+    fetch_anthropic_listing(base_url, api_key)
+        .await
+        .map(|listing| listing.models)
+}
+
+/// [`fetch_anthropic_models`] plus each id's reported `capabilities`.
+pub async fn fetch_anthropic_listing(base_url: &str, api_key: &str) -> Result<Fetched, String> {
     let client = discovery_client()?;
 
-    let mut out: DiscoveredModels = Vec::new();
+    let mut out = Fetched::default();
     let mut after_id: Option<String> = None;
     for _ in 0..MAX_PAGES {
         let mut req = client
@@ -577,8 +697,11 @@ pub async fn fetch_anthropic_models(
             .clone()
             .or_else(|| page.data.last().map(|m| m.id.clone()));
         for m in page.data {
-            if find_discovered(&out, &m.id).is_none() {
-                out.push(m.into_discovered());
+            if find_discovered(&out.models, &m.id).is_none() {
+                if let Some(report) = reported_modalities(&m.rest) {
+                    out.reports.insert(m.id.clone(), report);
+                }
+                out.models.push(m.into_discovered());
             }
         }
         if !page.has_more {
@@ -643,13 +766,24 @@ pub async fn fetch_deepseek_models(
     base_url: &str,
     api_key: &str,
 ) -> Result<DiscoveredModels, String> {
+    fetch_deepseek_listing(base_url, api_key)
+        .await
+        .map(|listing| listing.models)
+}
+
+/// [`fetch_deepseek_models`] plus each id's reported `input_modalities`.
+pub async fn fetch_deepseek_listing(base_url: &str, api_key: &str) -> Result<Fetched, String> {
     let req = discovery_client()?.get(base_url).bearer_auth(api_key);
     let page: DeepSeekPage = fetch_page(req).await?;
-    let mut out: DiscoveredModels = Vec::new();
+    let mut out = Fetched::default();
     for m in page.data {
+        let report = reported_modalities(&m.rest);
         let model = m.into_discovered();
-        if find_discovered(&out, &model.id).is_none() {
-            out.push(model);
+        if find_discovered(&out.models, &model.id).is_none() {
+            if let Some(report) = report {
+                out.reports.insert(model.id.clone(), report);
+            }
+            out.models.push(model);
         }
     }
     Ok(out)
@@ -846,10 +980,14 @@ pub async fn refresh_provider_models(
         None => None,
     };
     let fetch = match provider {
-        ProviderName::Anthropic => fetch_anthropic_models(base_url, api_key).await,
-        ProviderName::Gemini => fetch_gemini_models(base_url, api_key).await,
-        ProviderName::OpenAI => fetch_openai_models(base_url, api_key).await,
-        ProviderName::DeepSeek => fetch_deepseek_models(base_url, api_key).await,
+        ProviderName::Anthropic => fetch_anthropic_listing(base_url, api_key).await,
+        ProviderName::Gemini => fetch_gemini_models(base_url, api_key)
+            .await
+            .map(Fetched::from),
+        ProviderName::OpenAI => fetch_openai_models(base_url, api_key)
+            .await
+            .map(Fetched::from),
+        ProviderName::DeepSeek => fetch_deepseek_listing(base_url, api_key).await,
         other => {
             tracing::warn!(
                 provider = other.as_str(),
@@ -859,7 +997,7 @@ pub async fn refresh_provider_models(
         }
     };
     let fetched = match fetch {
-        Ok(models) => models,
+        Ok(listing) => listing,
         Err(e) => {
             tracing::warn!(
                 provider = provider.as_str(),
@@ -869,6 +1007,10 @@ pub async fn refresh_provider_models(
             return Err(e);
         }
     };
+    let Fetched {
+        models: fetched,
+        reports,
+    } = fetched;
 
     // Always taken after the provider lock — the fixed order is what keeps
     // the two from deadlocking.
@@ -912,7 +1054,14 @@ pub async fn refresh_provider_models(
         }
     };
     let Some(merged) = merged else {
-        record_discovery(pool, provider, &previous, &fetched_ids).await;
+        if record_discovery(pool, provider, base_url, &previous, &fetched_ids, reports).await {
+            events::emit(
+                events,
+                SystemEvent::ModelsUpdated {
+                    provider: provider.as_str().to_string(),
+                },
+            );
+        }
         return Ok(false);
     };
     if let Err(e) = crate::db::set_discovered_models(pool, &merged).await {
@@ -923,7 +1072,7 @@ pub async fn refresh_provider_models(
         Ok(mut guard) => *guard = merged,
         Err(poisoned) => *poisoned.into_inner() = merged,
     }
-    record_discovery(pool, provider, &previous, &fetched_ids).await;
+    record_discovery(pool, provider, base_url, &previous, &fetched_ids, reports).await;
     events::emit(
         events,
         SystemEvent::ModelsUpdated {
@@ -934,21 +1083,24 @@ pub async fn refresh_provider_models(
 }
 
 /// Persist `provider`'s bookkeeping after a successful run; callers hold
-/// `COMMIT_LOCK`. A failed write only loses the new/retired marks.
+/// `COMMIT_LOCK`. A failed write only loses the new/retired marks and
+/// reports. `true` when the stored reports changed.
 async fn record_discovery(
     pool: &SqlitePool,
     provider: ProviderName,
+    base_url: &str,
     previous: &[String],
     fetched: &[String],
-) {
+    reports: BTreeMap<String, crate::media_capabilities::Modalities>,
+) -> bool {
     let mut all = match crate::db::get_discovery_meta(pool).await {
         Ok(all) => all,
         Err(e) => {
             tracing::warn!(error = %e, "Failed to read discovery meta");
-            return;
+            return false;
         }
     };
-    let next = DiscoveryMeta::advance(
+    let mut next = DiscoveryMeta::advance(
         all.get(provider.as_str()),
         previous,
         fetched,
@@ -959,10 +1111,20 @@ async fn record_discovery(
             })
         },
     );
+    let changed = all
+        .get(provider.as_str())
+        .map_or(!reports.is_empty(), |prior| {
+            prior.input_modalities != reports
+                || (!reports.is_empty() && prior.base_url.as_deref() != Some(base_url))
+        });
+    next.input_modalities = reports;
+    next.base_url = Some(base_url.to_string());
     all.insert(provider.as_str().to_string(), next);
     if let Err(e) = crate::db::set_discovery_meta(pool, &all).await {
         tracing::warn!(error = %e, "Failed to persist discovery meta");
+        return false;
     }
+    changed
 }
 
 /// Startup wiring: seed the shared store from the persisted blob, then spawn

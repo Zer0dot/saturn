@@ -152,6 +152,8 @@ pub enum ProviderIntent {
     SaveCustomKey(String),
     RemoveCustom(String),
     ModelChecked(String, String, bool),
+    /// Provider row, model genai name, the new per-modality overrides.
+    ModelInputs(String, String, [Option<bool>; 3]),
     UncheckAll(String),
     CheckAllShown(String),
     OtherQuery(String, String),

@@ -122,6 +122,23 @@ pub fn checklist_view(state: &State, snapshot: &Snapshot, row: &str) -> Option<C
         },
     );
     view.saving = save.is_some_and(|t| t.pending);
+    let prefix = inputs_target(row, "");
+    for model in view.enabled.iter_mut() {
+        let Some(inputs) = model.inputs.as_ref() else {
+            continue;
+        };
+        model.inputs_busy = state
+            .guards
+            .targets
+            .get(&inputs_target(row, &inputs.model))
+            .is_some_and(|t| t.pending);
+    }
+    view.inputs_error = state
+        .guards
+        .targets
+        .range(prefix.clone()..)
+        .take_while(|(key, _)| key.starts_with(&prefix))
+        .find_map(|(_, t)| t.error.clone());
     Some(view)
 }
 
@@ -487,6 +504,49 @@ mod tests {
         snapshot.custom = vec![custom_provider()];
         state.row = "custom:or".into();
         state
+    }
+
+    #[test]
+    fn custom_entries_expose_input_switches_from_get_models() {
+        let mut state = with_custom();
+        let entry: ModelEntry = serde_json::from_value(serde_json::json!({
+            "id": "openai::qwen/coder", "genai_name": "openai::qwen/coder", "provider": "custom",
+            "provider_id": "or", "label": "qwen/coder", "dispatchable": true,
+            "input_modalities": {
+                "image": {"enabled": true, "source": "override"},
+                "pdf": {"enabled": false, "source": "builtin"},
+                "audio": {"enabled": false, "source": "unsupported"}
+            }
+        }))
+        .unwrap();
+        state.snapshot.as_mut().unwrap().models.push(entry);
+        let view = checklist_view(&state, state.snapshot.as_ref().unwrap(), "custom:or").unwrap();
+        let coder = view.enabled.iter().find(|r| r.id == "qwen/coder").unwrap();
+        let inputs = coder
+            .inputs
+            .as_ref()
+            .expect("registered model has switches");
+        assert_eq!(inputs.model, "openai::qwen/coder");
+        assert_eq!(inputs.switches[0].forced, Some(true));
+        assert_eq!(inputs.switches[1].forced, None);
+        assert!(inputs.switches[2].unsupported);
+        assert_eq!(inputs.toggled(0), [None, None, None]);
+        assert_eq!(inputs.toggled(1), [Some(true), Some(true), None]);
+        let fugu = view.enabled.iter().find(|r| r.id == "sakana/fugu").unwrap();
+        assert!(fugu.inputs.is_none(), "no registry entry, no switches");
+        assert!(!coder.inputs_busy);
+        state
+            .guards
+            .begin(&inputs_target("custom:or", "openai::qwen/coder"));
+        let view = checklist_view(&state, state.snapshot.as_ref().unwrap(), "custom:or").unwrap();
+        let coder = view.enabled.iter().find(|r| r.id == "qwen/coder").unwrap();
+        assert!(coder.inputs_busy, "its own save disables its switches");
+        assert!(view
+            .enabled
+            .iter()
+            .filter(|r| r.id != "qwen/coder")
+            .all(|r| !r.inputs_busy));
+        assert_eq!(view.inputs_error, None);
     }
 
     #[test]

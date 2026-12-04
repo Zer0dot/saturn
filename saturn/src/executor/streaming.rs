@@ -629,7 +629,8 @@ impl ExecutorContext {
                             // The rebuilt tail comes straight from the DB and can
                             // carry broken rounds or foreign call ids just like a
                             // turn-start load.
-                            self.normalize_history_for_provider(&agent.id, messages);
+                            self.normalize_history_for_provider(&agent.id, messages)
+                                .await;
                             mid_turn_compactions += 1;
                             // History prefix changed — invalidate cached SKILLS section.
                             crate::skills::prompt_cache::invalidate(
@@ -1106,7 +1107,7 @@ impl ExecutorContext {
                 let outgoing = ChatMessage::user(MessageContent::from_parts(
                     super::message_builder::prepare_binaries_for_provider(
                         pending_binary_parts,
-                        self.media_target(),
+                        self.media_target().await,
                         &self.uploads_dir,
                         &pending_binary_src_paths,
                     ),

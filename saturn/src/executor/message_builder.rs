@@ -2726,7 +2726,7 @@ mod tests {
 
     #[tokio::test]
     async fn reported_modalities_reach_the_openai_chat_wire() {
-        use crate::media_capabilities::{InputModalities, MediaTarget};
+        use crate::media_capabilities::{MediaTarget, Modalities};
         use base64::Engine as _;
         use wiremock::matchers::method;
         use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -2737,13 +2737,30 @@ mod tests {
         let sonnet = "openai::anthropic/claude-sonnet-4.5";
         let target = |model, modalities: &[&str]| MediaTarget {
             model,
-            reported: Some(InputModalities::from_reported(modalities)),
+            reported: Modalities::from_names(modalities),
+            user: Modalities::default(),
         };
         let all = target(sonnet, &["text", "image", "file"]);
         let vision = target("openai::vendor/vision", &["text", "image"]);
         let text = target("openai::meta-llama/llama-3.1-8b-instruct", &["text"]);
         let unreported = MediaTarget::from(sonnet);
         let resp = target("openai_resp::vendor/reader", &["image", "file"]);
+        let savant = MediaTarget {
+            user: Modalities {
+                image: Some(true),
+                pdf: Some(true),
+                audio: None,
+            },
+            ..MediaTarget::from("openai::subq-savant-1.4")
+        };
+        let muted = MediaTarget {
+            user: Modalities {
+                image: Some(false),
+                pdf: Some(false),
+                audio: None,
+            },
+            ..all
+        };
         let cases: &[(MediaTarget, &str, &[u8], Option<&str>)] = &[
             (resp, "picture.png", png, Some("input_image")),
             (resp, "paper.pdf", pdf, Some("input_file")),
@@ -2755,6 +2772,10 @@ mod tests {
             (text, "picture.png", png, None),
             (unreported, "picture.png", png, None),
             (unreported, "paper.pdf", pdf, None),
+            (savant, "picture.png", png, Some("image_url")),
+            (savant, "paper.pdf", pdf, Some("file")),
+            (muted, "picture.png", png, None),
+            (muted, "paper.pdf", pdf, None),
         ];
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -2859,9 +2880,8 @@ mod tests {
         ));
         let target = crate::media_capabilities::MediaTarget {
             model: "openai::vendor/reader",
-            reported: Some(crate::media_capabilities::InputModalities::from_reported(
-                &["file"],
-            )),
+            reported: crate::media_capabilities::Modalities::from_names(&["file"]),
+            user: Default::default(),
         };
         let out = prepare_binaries_for_provider(vec![part], target, "/unused", &[]);
         let binary = out[0].as_binary().expect("reported file reads natively");

@@ -92,7 +92,7 @@ impl ExecutorContext {
             // upload basename) labels each placeholder instead.
             let (user_msg_stripped, outgoing) = split_binary_message(
                 item.user_parts.clone(),
-                self.media_target(),
+                self.media_target().await,
                 &self.uploads_dir,
                 &[],
                 &[],

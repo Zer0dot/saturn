@@ -12,7 +12,7 @@ use saturn_app_client::surfaces::settings::{
     providers::{checklist, ModelsProvidersView, ProviderIntent},
     Category,
 };
-use state::{Snapshot, State};
+use state::{inputs_target, Snapshot, State};
 
 #[derive(Clone, Copy)]
 struct Context {

@@ -2762,3 +2762,79 @@ async fn tier_heal_never_repoints_onto_a_hidden_model() {
     assert_ne!(cheap, "kimi-k2.6", "the broken tier healed");
     assert_ne!(cheap, "claude-haiku-4-5", "but not onto the hidden model");
 }
+
+#[tokio::test]
+async fn builtin_discovery_reports_reach_media_decisions() {
+    // platform.claude.com list-models: capabilities.{image,pdf}_input.supported.
+    let anthropic = serde_json::json!({"data": [
+        {"id": "claude-opus-4-8", "display_name": "Claude Opus 4.8",
+         "capabilities": {"image_input": {"supported": false},
+                          "pdf_input": {"supported": true}}},
+        {"id": "claude-quiet-1", "display_name": "Claude Quiet 1", "capabilities": null},
+    ], "has_more": false, "last_id": "claude-quiet-1"});
+    let (url, _, _) = spawn_mock(vec![anthropic.to_string()]).await;
+    let pool = crate::common::test_pool().await;
+    let store = Arc::new(std::sync::RwLock::new(Vec::new()));
+    let (events, _) = tokio::sync::broadcast::channel::<SystemEvent>(16);
+    refresh_provider_models(
+        &pool,
+        ProviderName::Anthropic,
+        &url,
+        "sk-ant-test",
+        &store,
+        &events,
+    )
+    .await
+    .unwrap();
+
+    // api-docs.deepseek.com list-models: data[].input_modalities.
+    let deepseek = serde_json::json!({"object": "list", "data": [
+        {"id": "deepseek-v4-pro", "object": "model", "owned_by": "deepseek",
+         "input_modalities": ["text", "image"], "output_modalities": ["text"]},
+    ]});
+    let (ds_url, _, _) = spawn_mock(vec![deepseek.to_string()]).await;
+    refresh_provider_models(
+        &pool,
+        ProviderName::DeepSeek,
+        &ds_url,
+        "sk-ds-test",
+        &store,
+        &events,
+    )
+    .await
+    .unwrap();
+
+    let mut config = Config::default();
+    config.discovery.anthropic_models_url = url.clone();
+    config.discovery.deepseek_models_url = ds_url.clone();
+    let inputs = saturn::config::MediaInputs::load(&pool, &config)
+        .await
+        .unwrap();
+    // The real map: namespaced built-ins such as deepseek::* own entries.
+    let map = saturn::config::build_models_overrides(&config.merged_models());
+    assert!(map.contains_key("deepseek::deepseek-v4-pro"));
+    let opus = inputs.target(&map, "claude-opus-4-8");
+    assert!(!saturn::media_capabilities::supports_images(opus));
+    assert!(saturn::media_capabilities::supports_native(
+        opus,
+        "application/pdf"
+    ));
+    assert!(inputs.target(&map, "claude-quiet-1").reported.is_unset());
+    let pro = inputs.target(&map, "deepseek::deepseek-v4-pro");
+    assert!(saturn::media_capabilities::supports_images(pro));
+    assert_eq!(
+        saturn::media_capabilities::effective_modalities(pro)[0].source,
+        saturn::media_capabilities::ModalitySource::Discovered
+    );
+    assert!(
+        !saturn::media_capabilities::supports_images("deepseek::deepseek-v4-pro"),
+        "the built-in table alone references images for this model"
+    );
+
+    config.discovery.deepseek_models_url = "https://elsewhere.invalid/v1/models".into();
+    let moved = saturn::config::MediaInputs::load(&pool, &config)
+        .await
+        .unwrap();
+    let pro = moved.target(&map, "deepseek::deepseek-v4-pro");
+    assert!(pro.reported.is_unset(), "a report binds to its listing URL");
+}

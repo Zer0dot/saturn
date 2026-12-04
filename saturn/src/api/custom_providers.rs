@@ -664,26 +664,7 @@ async fn pinned_listing(
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Listing {
     pub ids: Vec<String>,
-    pub input_modalities: std::collections::BTreeMap<String, Vec<String>>,
-}
-
-const KNOWN_MODALITIES: &[&str] = &["text", "image", "file", "audio", "video"];
-
-/// `architecture.input_modalities` (OpenRouter's shape) or a top-level
-/// `input_modalities`, restricted to known names; `None` = not reported.
-fn reported_modalities(model: &serde_json::Value) -> Option<Vec<String>> {
-    let list = model
-        .pointer("/architecture/input_modalities")
-        .or_else(|| model.get("input_modalities"))?
-        .as_array()?;
-    let mut out: Vec<String> = Vec::new();
-    for name in list.iter().filter_map(|m| m.as_str()) {
-        let name = name.trim().to_ascii_lowercase();
-        if KNOWN_MODALITIES.contains(&name.as_str()) && !out.contains(&name) {
-            out.push(name);
-        }
-    }
-    Some(out)
+    pub input_modalities: std::collections::BTreeMap<String, crate::media_capabilities::Modalities>,
 }
 
 /// OpenAI-shaped `data[].id` values in listing order, duplicates and `::`
@@ -704,7 +685,7 @@ fn parse_listing(bytes: &[u8]) -> Result<Listing, String> {
         if id.is_empty() || id.contains("::") || !seen.insert(id.to_string()) {
             continue;
         }
-        if let Some(modalities) = reported_modalities(model) {
+        if let Some(modalities) = crate::model_discovery::reported_modalities(model) {
             listing.input_modalities.insert(id.to_string(), modalities);
         }
         listing.ids.push(id.to_string());
@@ -948,6 +929,7 @@ fn model_mutation_error(error: db::CustomModelMutationError) -> Response {
 #[cfg(test)]
 mod discovery_tests {
     use super::*;
+    use crate::media_capabilities::Modalities;
 
     async fn pool() -> db::SqlitePool {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
@@ -1166,24 +1148,69 @@ mod discovery_tests {
         ]})
     }
 
+    fn names(image: bool, pdf: bool, audio: bool) -> Modalities {
+        Modalities {
+            image: Some(image),
+            pdf: Some(pdf),
+            audio: Some(audio),
+        }
+    }
+
     #[test]
     fn openrouter_listing_reports_input_modalities_per_model() {
         with_bypass(true, async {
             let (url, _) = serve(200, openrouter_page()).await;
             let listing = fetch_listing(&url, Some("sk-or")).await.unwrap();
             assert_eq!(listing.ids.len(), 5);
-            let reported = |id: &str| listing.input_modalities.get(id).cloned();
+            let reported = |id: &str| listing.input_modalities.get(id).copied();
             assert_eq!(
-                reported("anthropic/claude-sonnet-4.5").unwrap(),
-                ["text", "image", "file"]
+                reported("anthropic/claude-sonnet-4.5"),
+                Some(names(true, true, false))
             );
             assert_eq!(
-                reported("meta-llama/llama-3.1-8b-instruct").unwrap(),
-                ["text"]
+                reported("meta-llama/llama-3.1-8b-instruct"),
+                Some(names(false, false, false))
             );
-            assert_eq!(reported("vendor/vision").unwrap(), ["image", "text"]);
-            assert_eq!(reported("vendor/flat").unwrap(), ["file"]);
+            assert_eq!(reported("vendor/vision"), Some(names(true, false, false)));
+            assert_eq!(reported("vendor/flat"), Some(names(false, true, false)));
             assert_eq!(reported("vendor/silent"), None);
+        });
+    }
+
+    #[test]
+    fn mistral_audio_flag_never_sends_native_audio() {
+        use crate::media_capabilities::supports_native;
+        with_bypass(true, async {
+            // docs.mistral.ai ModelCapabilities: vision, audio, ocr, …
+            let page = serde_json::json!({"object": "list", "data": [
+                {"id": "voxtral-small", "capabilities": {"vision": false, "audio": true}},
+            ]});
+            let (url, _) = serve(200, page).await;
+            let listing = fetch_listing(&url, None).await.unwrap();
+            let report = listing.input_modalities["voxtral-small"];
+            assert_eq!(report.audio, None);
+            let target = crate::media_capabilities::MediaTarget {
+                model: "openai::voxtral-small",
+                reported: report,
+                user: Modalities::default(),
+            };
+            assert!(!supports_native(target, "audio/mpeg"));
+            assert!(!supports_native(target, "audio/wav"));
+        });
+    }
+
+    #[test]
+    fn subq_listing_reports_nothing_so_overrides_decide() {
+        with_bypass(true, async {
+            // docs.subq.ai models API: id, name, object, created, owned_by.
+            let page = serde_json::json!({"object": "list", "data": [
+                {"id": "subq-savant-1.4", "name": "SubQ Savant 1.4", "object": "model",
+                 "created": 0, "owned_by": "subquadratic"},
+            ]});
+            let (url, _) = serve(200, page).await;
+            let listing = fetch_listing(&url, None).await.unwrap();
+            assert_eq!(listing.ids, ["subq-savant-1.4"]);
+            assert!(listing.input_modalities.is_empty());
         });
     }
 
@@ -1244,7 +1271,7 @@ mod discovery_tests {
             assert!(supports_images(vision));
             assert!(!supports_native(vision, "application/pdf"));
             let silent = target("openai::vendor/silent");
-            assert_eq!(silent.reported, None);
+            assert!(silent.reported.is_unset());
             assert!(!supports_images(silent));
         });
     }
@@ -1256,14 +1283,14 @@ mod discovery_tests {
         let id = provider(&pool).await;
         let listing = Listing {
             ids: vec!["kimi-k3".into()],
-            input_modalities: [("kimi-k3".to_string(), vec!["text".to_string()])].into(),
+            input_modalities: [("kimi-k3".to_string(), Modalities::from_names(&["text"]))].into(),
         };
         record_custom_discovery(&pool, &id, BASE, listing)
             .await
             .unwrap();
         let map = override_targets(&pool, &id, &["kimi-k3"]).await;
         let kimi = crate::config::ModelOverride::media_target(&map, "openai::kimi-k3");
-        assert_eq!(kimi.reported, None, "the built-in entry owns the name");
+        assert!(kimi.reported.is_unset(), "the built-in entry owns the name");
         assert!(supports_images(kimi));
         assert!(!supports_native(kimi, "application/pdf"));
     }
@@ -1282,7 +1309,7 @@ mod discovery_tests {
         let map = override_targets(&pool, &id, &["anthropic/claude-sonnet-4.5"]).await;
         let target =
             crate::config::ModelOverride::media_target(&map, "openai::anthropic/claude-sonnet-4.5");
-        assert_eq!(target.reported, None);
+        assert!(target.reported.is_unset());
         assert!(!crate::media_capabilities::supports_images(target));
     }
 
@@ -1292,11 +1319,7 @@ mod discovery_tests {
         let id = provider(&pool).await;
         let listing = |modalities: &[&str]| Listing {
             ids: vec!["m".into()],
-            input_modalities: [(
-                "m".to_string(),
-                modalities.iter().map(|m| m.to_string()).collect(),
-            )]
-            .into(),
+            input_modalities: [("m".to_string(), Modalities::from_names(modalities))].into(),
         };
         record_custom_discovery(&pool, &id, BASE, listing(&["text"]))
             .await
@@ -1310,7 +1333,7 @@ mod discovery_tests {
                 .await
                 .unwrap();
         assert!(changed);
-        assert_eq!(meta.input_modalities["m"], ["text", "image"]);
+        assert_eq!(meta.input_modalities["m"], names(true, false, false));
         let moved = record_custom_discovery(&pool, &id, "https://9.9.9.9/v1/", listed(&["m"]));
         assert!(matches!(moved.await, Err(RecordError::Failed(_))));
     }

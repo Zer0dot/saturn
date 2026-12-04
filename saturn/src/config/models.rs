@@ -129,8 +129,8 @@ pub struct ModelOverride {
     pub deny: bool,
     /// Limits the managed catalog reported for this model.
     pub limits: ModelLimits,
-    /// What the custom provider's model listing reported; `None` = unreported.
-    pub input_modalities: Option<crate::media_capabilities::InputModalities>,
+    /// What the custom provider's model listing reported; unset = unreported.
+    pub input_modalities: crate::media_capabilities::Modalities,
 }
 
 impl ModelOverride {
@@ -139,10 +139,76 @@ impl ModelOverride {
         map: &ModelOverridesMap,
         model: &'a str,
     ) -> crate::media_capabilities::MediaTarget<'a> {
+        MediaInputs::default().target(map, model)
+    }
+}
+
+/// Built-in providers' reported modalities plus the user's per-model overrides.
+#[derive(Clone, Debug, Default)]
+pub struct MediaInputs {
+    /// Discovered id → what its provider's listing reported.
+    pub reports: std::collections::BTreeMap<String, crate::media_capabilities::Modalities>,
+    pub user: crate::db::ModalityOverrides,
+}
+
+impl MediaInputs {
+    /// One settings read; a provider's reports count only while its stored
+    /// listing came from the URL discovery uses now.
+    pub async fn load(pool: &sqlx::SqlitePool, config: &Config) -> Result<Self, sqlx::Error> {
+        let (meta, user) = crate::db::get_media_settings(pool).await?;
+        let reports = meta
+            .into_iter()
+            .filter(|(provider, meta)| {
+                ProviderName::parse(provider)
+                    .and_then(|p| crate::model_discovery::discovery_url(config, p))
+                    .is_some_and(|url| meta.base_url.as_deref() == Some(url))
+            })
+            .flat_map(|(_, meta)| meta.input_modalities)
+            .collect();
+        Ok(Self { reports, user })
+    }
+
+    /// Per modality: a set entry value, else (unless a custom row owns the
+    /// name) what built-in discovery reported; the user's override is apart.
+    pub fn target<'a>(
+        &self,
+        map: &ModelOverridesMap,
+        model: &'a str,
+    ) -> crate::media_capabilities::MediaTarget<'a> {
+        use crate::media_capabilities::{Modalities, Modality};
+        let entry = map.get(model);
+        let custom = entry.is_some_and(|e| e.resolved_key.is_some() || e.deny);
+        let listed = entry.map(|e| e.input_modalities).unwrap_or_default();
+        let discovered = match custom {
+            true => Modalities::default(),
+            false => self.reported_for(model).unwrap_or_default(),
+        };
+        let mut reported = Modalities::default();
+        for modality in Modality::ALL {
+            reported.set(modality, listed.get(modality).or(discovered.get(modality)));
+        }
         crate::media_capabilities::MediaTarget {
             model,
-            reported: map.get(model).and_then(|o| o.input_modalities),
+            reported,
+            user: self.user.get(model).copied().unwrap_or_default(),
         }
+    }
+
+    /// Exact id, else its newest dated snapshot, else the bare id.
+    fn reported_for(&self, model: &str) -> Option<crate::media_capabilities::Modalities> {
+        let lookup = |name: &str| {
+            self.reports.get(name).copied().or_else(|| {
+                self.reports
+                    .iter()
+                    .filter(|(id, _)| crate::model_discovery::id_matches_model(id, name))
+                    .max_by_key(|(id, _)| *id)
+                    .map(|(_, report)| *report)
+            })
+        };
+        lookup(model).or_else(|| {
+            let bare = model.rsplit("::").next().unwrap_or(model);
+            (bare != model).then(|| lookup(bare)).flatten()
+        })
     }
 }
 
@@ -449,7 +515,7 @@ pub fn build_models_overrides(models: &HashMap<String, ModelConfig>) -> ModelOve
                     resolved_key: None,
                     deny: false,
                     limits: ModelLimits::default(),
-                    input_modalities: None,
+                    input_modalities: Default::default(),
                 },
             )
         })
@@ -492,6 +558,70 @@ pub const UNKNOWN_MODEL_VALUE_DETAIL: &str =
 mod tests {
     use super::*;
     use crate::provider_keys::ProviderName;
+
+    #[test]
+    fn media_precedence_is_override_then_report_then_table_per_modality() {
+        use crate::media_capabilities::{
+            effective_modalities, Modalities, ModalitySource as S, ModalityState,
+        };
+        let map = build_models_overrides(&Config::default().merged_models());
+        let flash = "deepseek::deepseek-flash";
+        assert!(map.contains_key(flash), "namespaced built-ins own an entry");
+        let state = |enabled, source| ModalityState { enabled, source };
+        let mut inputs = MediaInputs::default();
+        let table = effective_modalities(inputs.target(&map, flash));
+        assert_eq!(table[0], state(true, S::Builtin));
+
+        // A report that agrees with the table still names discovery.
+        inputs.reports.insert(
+            "deepseek::deepseek-flash".into(),
+            Modalities {
+                image: Some(true),
+                pdf: Some(false),
+                ..Default::default()
+            },
+        );
+        let reported = effective_modalities(inputs.target(&map, flash));
+        assert_eq!(reported[0], state(true, S::Discovered));
+        assert_eq!(reported[1], state(false, S::Discovered));
+        assert_eq!(reported[2], state(false, S::Builtin));
+
+        // An override equal to the report still names the override.
+        inputs.user.insert(
+            flash.into(),
+            Modalities {
+                image: Some(true),
+                pdf: Some(true),
+                ..Default::default()
+            },
+        );
+        let forced = effective_modalities(inputs.target(&map, flash));
+        assert_eq!(forced[0], state(true, S::Override));
+        assert_eq!(forced[1], state(true, S::Override));
+        assert_eq!(forced[2], state(false, S::Builtin));
+    }
+
+    #[test]
+    fn custom_rows_never_take_builtin_discovery_reports() {
+        use crate::media_capabilities::Modalities;
+        let mut map = ModelOverridesMap::new();
+        map.insert(
+            "openai::shared".into(),
+            ModelOverride {
+                resolved_key: Some("sk".into()),
+                ..Default::default()
+            },
+        );
+        let mut inputs = MediaInputs::default();
+        inputs
+            .reports
+            .insert("openai::shared".into(), Modalities::from_names(&["image"]));
+        assert!(inputs.target(&map, "openai::shared").reported.is_unset());
+        map.get_mut("openai::shared").unwrap().input_modalities = Modalities::from_names(&["file"]);
+        let target = inputs.target(&map, "openai::shared");
+        assert_eq!(target.reported.image, Some(false));
+        assert_eq!(target.reported.pdf, Some(true));
+    }
 
     #[test]
     fn builtin_kimi_resolves_to_moonshot_through_real_table() {

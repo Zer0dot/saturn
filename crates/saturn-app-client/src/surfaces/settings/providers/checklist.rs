@@ -40,6 +40,55 @@ impl ChecklistSort {
     }
 }
 
+/// One native-input switch on a model row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ModalitySwitch {
+    pub enabled: bool,
+    /// The user's override; `None` = automatic (discovered or built-in).
+    pub forced: Option<bool>,
+    /// Automatic value came from the provider's listing, not Saturn's table.
+    pub discovered: bool,
+    /// The model's wire cannot carry this input.
+    pub unsupported: bool,
+}
+
+impl ModalitySwitch {
+    /// Why the switch shows what it shows.
+    pub fn origin(self) -> &'static str {
+        match (self.forced, self.discovered) {
+            (Some(_), _) => "your override",
+            (None, true) => "automatic, reported by the provider",
+            (None, false) => "automatic, Saturn's built-in table",
+        }
+    }
+}
+
+/// Input names in switch order, as the API spells them and as shown.
+pub const MODALITIES: [(&str, &str); 3] = [("image", "Image"), ("pdf", "PDF"), ("audio", "Audio")];
+
+/// An enabled model's native-input switches.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModelInputs {
+    /// Resolved genai name the override is keyed by.
+    pub model: String,
+    pub switches: [ModalitySwitch; 3],
+}
+
+impl ModelInputs {
+    /// Overrides after clicking switch `index`: automatic forces the opposite
+    /// of what it shows; a forced switch returns to automatic.
+    pub fn toggled(&self, index: usize) -> [Option<bool>; 3] {
+        let mut out = self.switches.map(|s| s.forced);
+        if let Some(switch) = self.switches.get(index) {
+            out[index] = match switch.forced {
+                Some(_) => None,
+                None => Some(!switch.enabled),
+            };
+        }
+        out
+    }
+}
+
 /// One model the provider offers or the user registered.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CatalogItem {
@@ -55,6 +104,8 @@ pub struct CatalogItem {
     pub retired: bool,
     /// Registered by ID; discovery never listed it.
     pub manual: bool,
+    /// Native-input switches when the model is enabled and listed.
+    pub inputs: Option<ModelInputs>,
 }
 
 /// Staged, unsaved edits for one provider.
@@ -187,6 +238,10 @@ pub struct ChecklistRow {
     pub tag: Option<ModelTag>,
     /// Byte range of the search match within `id`.
     pub highlight: Option<(usize, usize)>,
+    /// Native-input switches; only enabled models with a registry entry.
+    pub inputs: Option<ModelInputs>,
+    /// This row's input-override save is in flight.
+    pub inputs_busy: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -214,6 +269,7 @@ pub struct ChecklistView {
     pub removed: usize,
     pub status: FormStatus,
     pub discover_error: Option<String>,
+    pub inputs_error: Option<String>,
 }
 
 /// Coarse "N units ago" for a unix-seconds timestamp.
@@ -260,6 +316,8 @@ fn row(item: &CatalogItem, draft: &ChecklistDraft, query: &str) -> ChecklistRow 
         changed,
         tag: tag(item),
         highlight: find_ascii_ci(&item.id, query),
+        inputs: item.inputs.clone().filter(|_| item.saved),
+        inputs_busy: false,
     }
 }
 
@@ -369,6 +427,7 @@ pub fn project_checklist(
         removed: remove.len(),
         status: context.status,
         discover_error: context.discover_error,
+        inputs_error: None,
     }
 }
 
@@ -415,6 +474,7 @@ fn ModelRow(
         None => (row.id.clone(), String::new(), String::new()),
     };
     let id = row.id.clone();
+    let provider_row = provider.clone();
     rsx! {
         label { class: "provider-model-row", "data-changed": row.changed.to_string(),
             input { r#type: "checkbox", class: "provider-model-check", checked: row.checked, disabled,
@@ -426,6 +486,66 @@ fn ModelRow(
                 if let Some(label) = row.label { small { "{label}" } }
             }
             if let Some(tag) = row.tag { span { class: tag.class(), "{tag.label()}" } }
+            if let Some(inputs) = row.inputs {
+                ModelInputSwitches { inputs, provider: provider_row, disabled: disabled || row.inputs_busy, on_intent }
+            }
+        }
+    }
+}
+
+/// Accessible name and tooltip for one switch: state, origin and the click.
+pub fn switch_title(name: &str, switch: ModalitySwitch) -> String {
+    let state = if switch.enabled { "on" } else { "off" };
+    let click = match switch.forced {
+        Some(_) => "Click for automatic.".to_string(),
+        None => format!(
+            "Click to force {}.",
+            if switch.enabled { "off" } else { "on" }
+        ),
+    };
+    format!("{name} input {state}, {}. {click}", switch.origin())
+}
+
+/// Text cue for a switch's state that does not rely on colour.
+pub fn switch_mark(switch: ModalitySwitch) -> &'static str {
+    match (switch.enabled, switch.forced.is_some()) {
+        (true, false) => "✓",
+        (false, false) => "✕",
+        (true, true) => "✓*",
+        (false, true) => "✕*",
+    }
+}
+
+#[component]
+fn ModelInputSwitches(
+    inputs: ModelInputs,
+    provider: String,
+    disabled: bool,
+    on_intent: EventHandler<ProviderIntent>,
+) -> Element {
+    rsx! {
+        span { class: "provider-model-inputs", role: "group", aria_label: "Native inputs",
+            for (index, ((key, name), switch)) in MODALITIES.into_iter().zip(inputs.switches).enumerate() {
+                if !switch.unsupported {
+                    button { key: "{key}", r#type: "button", class: "provider-model-input",
+                        "data-on": switch.enabled.to_string(), "data-forced": switch.forced.is_some().to_string(),
+                        aria_pressed: switch.enabled.to_string(), aria_label: switch_title(name, switch),
+                        title: switch_title(name, switch), disabled,
+                        onclick: {
+                            let provider = provider.clone();
+                            let model = inputs.model.clone();
+                            let next = inputs.toggled(index);
+                            move |event: MouseEvent| {
+                                // Inside the row's <label>: never toggle its checkbox.
+                                event.prevent_default();
+                                event.stop_propagation();
+                                on_intent.call(ProviderIntent::ModelInputs(provider.clone(), model.clone(), next));
+                            }
+                        },
+                        "{name} {switch_mark(switch)}"
+                    }
+                }
+            }
         }
     }
 }
@@ -461,6 +581,7 @@ pub fn ModelChecklist(view: ChecklistView, on_intent: EventHandler<ProviderInten
             div { class: "provider-models-discovery", role: "status", aria_live: "polite",
                 p { "{view.discovery}" }
                 if let Some(error) = view.discover_error.clone() { p { class: "ui-error", "{error}" } }
+                else if let Some(error) = view.inputs_error.clone() { p { class: "ui-error", "{error}" } }
                 else if let Some(note) = view.note.clone() { p { "{note}" } }
                 else { p { "Checked models appear in tier pickers and the new-chat menu." } }
             }

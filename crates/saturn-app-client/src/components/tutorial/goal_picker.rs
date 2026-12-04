@@ -433,6 +433,7 @@ mod tests {
             max_input_tokens: None,
             max_output_tokens: None,
             reasoning_efforts: None,
+            input_modalities: None,
         }
     }
 

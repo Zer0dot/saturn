@@ -25,6 +25,9 @@ const KINDS: [&str; 8] = [
 ];
 
 /// Deterministic fixture catalog: a few enabled, the rest discovered.
+/// What the fixture's provider reports for its one model with input switches.
+const AUTO_INPUTS: [bool; 3] = [true, false, false];
+
 pub fn preview_catalog(size: usize) -> Vec<CatalogItem> {
     let mut items: Vec<CatalogItem> = (0..size)
         .map(|n| {
@@ -46,6 +49,29 @@ pub fn preview_catalog(size: usize) -> Vec<CatalogItem> {
         label: "Fugu Max".into(),
         saved: true,
         retired: true,
+        inputs: Some(ModelInputs {
+            model: "openai::sakana/fugu-max".into(),
+            switches: [
+                ModalitySwitch {
+                    enabled: true,
+                    forced: None,
+                    discovered: true,
+                    unsupported: false,
+                },
+                ModalitySwitch {
+                    enabled: false,
+                    forced: Some(false),
+                    discovered: false,
+                    unsupported: false,
+                },
+                ModalitySwitch {
+                    enabled: false,
+                    forced: None,
+                    discovered: true,
+                    unsupported: false,
+                },
+            ],
+        }),
         ..Default::default()
     });
     items.push(CatalogItem {
@@ -71,6 +97,19 @@ fn apply(fixture: &mut Fixture, intent: ProviderIntent) {
     let items = fixture.items.clone();
     match intent {
         ModelChecked(_, id, checked) => fixture.draft.set_checked(&items, &id, checked),
+        ModelInputs(_, model, value) => {
+            for inputs in fixture.items.iter_mut().filter_map(|i| i.inputs.as_mut()) {
+                if inputs.model != model {
+                    continue;
+                }
+                for ((switch, forced), auto) in
+                    inputs.switches.iter_mut().zip(value).zip(AUTO_INPUTS)
+                {
+                    switch.enabled = forced.unwrap_or(auto);
+                    switch.forced = forced;
+                }
+            }
+        }
         UncheckAll(_) => fixture.draft.uncheck_saved(&items),
         CheckAllShown(_) => {
             for id in shown_ids(&items, &fixture.ui) {
@@ -206,5 +245,37 @@ mod tests {
             fixture.ui.note.as_deref(),
             Some("2 new, 1 enabled no longer listed")
         );
+    }
+
+    #[test]
+    fn fixture_returning_to_automatic_shows_the_reported_value() {
+        let mut fixture = Fixture {
+            items: preview_catalog(3),
+            draft: ChecklistDraft::default(),
+            ui: ChecklistUi::default(),
+            discovered_at: 0,
+        };
+        let model = "openai::sakana/fugu-max".to_string();
+        let switches = |fixture: &Fixture| {
+            fixture
+                .items
+                .iter()
+                .find_map(|i| i.inputs.clone())
+                .unwrap()
+                .switches
+        };
+        let row = "custom:fixture".to_string();
+        let set = |fixture: &mut Fixture, value| {
+            apply(
+                fixture,
+                ProviderIntent::ModelInputs(row.clone(), model.clone(), value),
+            );
+        };
+        set(&mut fixture, [Some(true), Some(false), None]);
+        set(&mut fixture, [Some(true), None, None]);
+        assert!(!switches(&fixture)[1].enabled, "PDF back to reported off");
+        set(&mut fixture, [None, None, None]);
+        assert!(switches(&fixture)[0].enabled, "image back to reported on");
+        assert!(switches(&fixture).iter().all(|s| s.forced.is_none()));
     }
 }

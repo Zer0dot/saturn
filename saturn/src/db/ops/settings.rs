@@ -260,6 +260,33 @@ pub async fn set_hidden_models(
     set_json(pool, HIDDEN_MODELS_KEY, hidden).await
 }
 
+/// Per-model input-modality overrides, keyed by resolved genai name.
+pub const MODALITY_OVERRIDES_KEY: &str = "model_input_overrides";
+
+pub type ModalityOverrides =
+    std::collections::BTreeMap<String, crate::media_capabilities::Modalities>;
+
+pub async fn get_modality_overrides(pool: &SqlitePool) -> Result<ModalityOverrides, sqlx::Error> {
+    get_json(pool, MODALITY_OVERRIDES_KEY).await
+}
+
+/// Stores `value` for `model`; an all-automatic value removes the entry.
+pub async fn set_modality_override(
+    pool: &SqlitePool,
+    model: &str,
+    value: crate::media_capabilities::Modalities,
+) -> Result<(), sqlx::Error> {
+    static WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _serialized = WRITE.lock().await;
+    let mut all = get_modality_overrides(pool).await?;
+    if value.is_unset() {
+        all.remove(model);
+    } else {
+        all.insert(model.to_string(), value);
+    }
+    set_json(pool, MODALITY_OVERRIDES_KEY, &all).await
+}
+
 pub async fn get_custom_discovery(
     pool: &SqlitePool,
     provider_id: &str,
@@ -436,4 +463,29 @@ async fn resolve_or_fallback(
         None => config_default.to_string(),
     };
     Ok(alias)
+}
+
+/// Built-in discovery bookkeeping and the user's input overrides in one read.
+pub async fn get_media_settings(
+    pool: &SqlitePool,
+) -> Result<(DiscoveryMetaMap, ModalityOverrides), sqlx::Error> {
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT key, value FROM settings WHERE key IN (?, ?)")
+            .bind(DISCOVERY_META_KEY)
+            .bind(MODALITY_OVERRIDES_KEY)
+            .fetch_all(pool)
+            .await?;
+    let mut meta = DiscoveryMetaMap::default();
+    let mut overrides = ModalityOverrides::default();
+    for (key, json) in rows {
+        let parsed = if key == DISCOVERY_META_KEY {
+            serde_json::from_str(&json).map(|value| meta = value)
+        } else {
+            serde_json::from_str(&json).map(|value| overrides = value)
+        };
+        if let Err(e) = parsed {
+            tracing::warn!("Stored {key} is not valid JSON ({e}); ignoring it");
+        }
+    }
+    Ok((meta, overrides))
 }

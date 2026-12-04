@@ -543,7 +543,8 @@ impl ExecutorContext {
             super::llm_retry::RetryScope::Turn,
         )
         .await?;
-        self.normalize_history_for_provider(agent_id, &mut history);
+        self.normalize_history_for_provider(agent_id, &mut history)
+            .await;
         Ok(history)
     }
 
@@ -779,7 +780,7 @@ impl ExecutorContext {
     /// Make loaded history safe for the outgoing provider: repair tool rounds,
     /// normalize legacy binaries, then rewrite strict Anthropic call ids. Must
     /// run before both turn requests and compaction requests.
-    pub(super) fn normalize_history_for_provider(
+    pub(super) async fn normalize_history_for_provider(
         &self,
         agent_id: &str,
         messages: &mut Vec<ChatMessage>,
@@ -797,7 +798,7 @@ impl ExecutorContext {
         }
         let binary_replacements = super::message_builder::normalize_replayed_binaries_for_provider(
             messages,
-            self.media_target(),
+            self.media_target().await,
             &self.uploads_dir,
         );
         if binary_replacements > 0 {

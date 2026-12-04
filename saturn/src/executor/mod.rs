@@ -174,13 +174,19 @@ pub struct ExecutorContext {
 }
 
 impl ExecutorContext {
-    /// This turn's model with any modalities its custom provider reported.
-    fn media_target(&self) -> crate::media_capabilities::MediaTarget<'_> {
+    /// This turn's model with its provider's reports and the user's override.
+    async fn media_target(&self) -> crate::media_capabilities::MediaTarget<'_> {
+        let inputs = crate::config::MediaInputs::load(&self.pool, &self.config)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "Failed to load model input overrides");
+                Default::default()
+            });
         let overrides = self
             .models_overrides
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        crate::config::ModelOverride::media_target(&overrides, self.model.as_str())
+        inputs.target(&overrides, self.model.as_str())
     }
 
     /// Mint (or reuse cached) a GitHub credential + commit identity; an

@@ -40,6 +40,31 @@ pub struct ModelEntry {
     /// adjustable. Older Saturn omits it (see [`ModelEntry::effort_levels`]).
     #[serde(default)]
     pub reasoning_efforts: Option<Vec<String>>,
+    /// Effective native input per modality; absent on older Saturn.
+    #[serde(default)]
+    pub input_modalities: Option<InputModalities>,
+}
+
+/// `GET /models` `input_modalities`: image, PDF and audio states.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct InputModalities {
+    pub image: ModalityState,
+    pub pdf: ModalityState,
+    pub audio: ModalityState,
+}
+
+impl InputModalities {
+    #[cfg_attr(not(feature = "ui-production"), allow(dead_code))]
+    pub fn states(&self) -> [&ModalityState; 3] {
+        [&self.image, &self.pdf, &self.audio]
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct ModalityState {
+    pub enabled: bool,
+    /// `override` | `discovered` | `builtin` | `unsupported`.
+    pub source: String,
 }
 
 impl ModelEntry {
@@ -220,6 +245,7 @@ mod tests {
             max_input_tokens: None,
             max_output_tokens: None,
             reasoning_efforts: None,
+            input_modalities: None,
         }
     }
 
@@ -236,6 +262,7 @@ mod tests {
             max_input_tokens: None,
             max_output_tokens: None,
             reasoning_efforts: None,
+            input_modalities: None,
         }
     }
 

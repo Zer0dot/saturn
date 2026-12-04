@@ -226,81 +226,223 @@ fn rank(pattern: &str) -> Specificity {
     }
 }
 
-static REPORTED_IMAGE: MediaProfile = MediaProfile {
-    kinds: IMAGE_GIF,
-    animated: &[],
-};
-static REPORTED_IMAGE_PDF: MediaProfile = MediaProfile {
-    kinds: IMAGE_PDF_GIF,
-    animated: &[],
-};
-static REPORTED_PDF: MediaProfile = MediaProfile {
-    kinds: &[MediaKind::Pdf],
-    animated: &[],
-};
-
-/// Input modalities a custom provider's model listing reported for a model.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct InputModalities {
-    image: bool,
-    file: bool,
+/// The per-model input switches: image, PDF and audio.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Modality {
+    Image,
+    Pdf,
+    Audio,
 }
 
-impl InputModalities {
-    pub fn from_reported<S: AsRef<str>>(reported: &[S]) -> Self {
-        let has = |name: &str| reported.iter().any(|m| m.as_ref() == name);
+impl Modality {
+    pub const ALL: [Self; 3] = [Self::Image, Self::Pdf, Self::Audio];
+
+    fn of(kind: MediaKind) -> Self {
+        match kind {
+            MediaKind::Png | MediaKind::Jpeg | MediaKind::WebP | MediaKind::Gif => Self::Image,
+            MediaKind::Pdf => Self::Pdf,
+            MediaKind::Mpeg | MediaKind::Wav => Self::Audio,
+        }
+    }
+
+    fn probe(self) -> MediaKind {
+        match self {
+            Self::Image => MediaKind::Png,
+            Self::Pdf => MediaKind::Pdf,
+            Self::Audio => MediaKind::Mpeg,
+        }
+    }
+}
+
+/// Per-modality yes/no, `None` = unknown (reports) or automatic (overrides).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Modalities {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdf: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<bool>,
+}
+
+impl Modalities {
+    /// An exhaustive list of normalized names; `file` is document (PDF) input.
+    pub fn from_names<S: AsRef<str>>(names: &[S]) -> Self {
+        let has = |name: &str| Some(names.iter().any(|m| m.as_ref() == name));
         Self {
             image: has("image"),
-            file: has("file"),
+            pdf: has("file"),
+            audio: has("audio"),
         }
     }
 
-    fn profile(self) -> Option<&'static MediaProfile> {
-        match (self.image, self.file) {
-            (true, true) => Some(&REPORTED_IMAGE_PDF),
-            (true, false) => Some(&REPORTED_IMAGE),
-            (false, true) => Some(&REPORTED_PDF),
-            (false, false) => None,
+    pub fn get(self, modality: Modality) -> Option<bool> {
+        match modality {
+            Modality::Image => self.image,
+            Modality::Pdf => self.pdf,
+            Modality::Audio => self.audio,
         }
+    }
+
+    pub fn set(&mut self, modality: Modality, value: Option<bool>) {
+        match modality {
+            Modality::Image => self.image = value,
+            Modality::Pdf => self.pdf = value,
+            Modality::Audio => self.audio = value,
+        }
+    }
+
+    pub fn is_unset(self) -> bool {
+        self == Self::default()
     }
 }
 
-/// A resolved model name plus what its custom provider reported, if anything.
-/// Reported modalities replace the static table for that model.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum StoredModalities {
+    Names(Vec<String>),
+    Flags(Modalities),
+}
+
+/// Reads per-model reports stored as flags or as a legacy name list.
+pub fn deserialize_reports<'de, D>(
+    deserializer: D,
+) -> Result<std::collections::BTreeMap<String, Modalities>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let stored: std::collections::BTreeMap<String, StoredModalities> =
+        serde::Deserialize::deserialize(deserializer)?;
+    Ok(stored
+        .into_iter()
+        .map(|(id, report)| {
+            let report = match report {
+                StoredModalities::Names(names) => Modalities::from_names(&names),
+                StoredModalities::Flags(flags) => flags,
+            };
+            (id, report)
+        })
+        .collect())
+}
+
+/// A resolved model name plus what its provider reported and what the user
+/// chose. Per modality: user override, then report, then the built-in table.
 #[derive(Clone, Copy, Debug)]
 pub struct MediaTarget<'a> {
     pub model: &'a str,
-    pub reported: Option<InputModalities>,
+    pub reported: Modalities,
+    pub user: Modalities,
 }
 
 impl<'a> From<&'a str> for MediaTarget<'a> {
     fn from(model: &'a str) -> Self {
         Self {
             model,
-            reported: None,
+            reported: Modalities::default(),
+            user: Modalities::default(),
         }
     }
 }
-
 impl<'a> From<&'a String> for MediaTarget<'a> {
     fn from(model: &'a String) -> Self {
         model.as_str().into()
     }
 }
 
-fn effective_profile(target: MediaTarget<'_>) -> Option<&'static MediaProfile> {
+const OPENAI_CHAT_WIRE: &[MediaKind] = &[
+    MediaKind::Png,
+    MediaKind::Jpeg,
+    MediaKind::WebP,
+    MediaKind::Gif,
+    MediaKind::Pdf,
+    MediaKind::Mpeg,
+    MediaKind::Wav,
+];
+
+/// What each genai wire serializes natively; overrides cannot exceed it.
+fn wire_kinds(adapter: AdapterKind) -> &'static [MediaKind] {
+    match adapter {
+        AdapterKind::OpenAI | AdapterKind::DeepSeek => OPENAI_CHAT_WIRE,
+        AdapterKind::OpenAIResp | AdapterKind::Anthropic => IMAGE_PDF_GIF,
+        AdapterKind::Gemini => GEMINI_MEDIA,
+        _ => &[],
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Effective {
+    kinds: u8,
+    animated: &'static [MediaKind],
+}
+
+impl Effective {
+    fn has(self, kind: MediaKind) -> bool {
+        self.kinds & (1 << kind as u8) != 0
+    }
+}
+
+/// Where an effective modality came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModalitySource {
+    Override,
+    Discovered,
+    Builtin,
+    /// The model's wire cannot carry this modality natively.
+    Unsupported,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ModalityState {
+    pub enabled: bool,
+    pub source: ModalitySource,
+}
+
+/// Each modality's effective state, in [`Modality::ALL`] order.
+pub fn effective_modalities<'a>(target: impl Into<MediaTarget<'a>>) -> [ModalityState; 3] {
+    let target = target.into();
+    let resolved = resolve(target);
+    Modality::ALL.map(|modality| {
+        let Some((adapter, effective)) = resolved else {
+            return ModalityState {
+                enabled: false,
+                source: ModalitySource::Unsupported,
+            };
+        };
+        let source = if !carries(adapter, modality) {
+            ModalitySource::Unsupported
+        } else if target.user.get(modality).is_some() {
+            ModalitySource::Override
+        } else if target.reported.get(modality).is_some() {
+            ModalitySource::Discovered
+        } else {
+            ModalitySource::Builtin
+        };
+        ModalityState {
+            enabled: effective.is_some_and(|e| e.has(modality.probe())),
+            source,
+        }
+    })
+}
+
+fn carries(adapter: AdapterKind, modality: Modality) -> bool {
+    wire_kinds(adapter)
+        .iter()
+        .any(|kind| Modality::of(*kind) == modality)
+}
+
+/// Whether `model`'s wire can carry `modality` natively at all.
+pub fn wire_carries(model: &str, modality: Modality) -> bool {
+    AdapterKind::from_model(model).is_ok_and(|adapter| carries(adapter, modality))
+}
+
+fn resolve(target: MediaTarget<'_>) -> Option<(AdapterKind, Option<Effective>)> {
     let model = target.model;
     if model.len() > MAX_MEDIA_MODEL_ID_BYTES + "openai_resp::".len() {
         return None;
     }
     let adapter = AdapterKind::from_model(model).ok()?;
-    // Only the OpenAI wires serialize these as `image_url`/`file` parts.
-    if let Some(reported) = target
-        .reported
-        .filter(|_| matches!(adapter, AdapterKind::OpenAI | AdapterKind::OpenAIResp))
-    {
-        return reported.profile();
-    }
     let id = match adapter {
         AdapterKind::Anthropic => model.strip_prefix("anthropic::").unwrap_or(model),
         AdapterKind::Gemini => model.strip_prefix("gemini::").unwrap_or(model),
@@ -309,7 +451,28 @@ fn effective_profile(target: MediaTarget<'_>) -> Option<&'static MediaProfile> {
         AdapterKind::DeepSeek => model.strip_prefix("deepseek::").unwrap_or(model),
         _ => return None,
     };
-    select_profile(adapter, id, RULES)
+    let builtin = select_profile(adapter, id, RULES);
+    let mut kinds = 0u8;
+    for kind in wire_kinds(adapter) {
+        let modality = Modality::of(*kind);
+        let on = target
+            .user
+            .get(modality)
+            .or(target.reported.get(modality))
+            .unwrap_or_else(|| builtin.is_some_and(|p| p.kinds.contains(kind)));
+        if on {
+            kinds |= 1 << *kind as u8;
+        }
+    }
+    let effective = (kinds != 0).then(|| Effective {
+        kinds,
+        animated: builtin.map_or(&[][..], |p| p.animated),
+    });
+    Some((adapter, effective))
+}
+
+fn effective_profile(target: MediaTarget<'_>) -> Option<Effective> {
+    resolve(target).and_then(|(_, effective)| effective)
 }
 
 fn select_profile(adapter: AdapterKind, id: &str, rules: &[Rule]) -> Option<&'static MediaProfile> {
@@ -377,7 +540,7 @@ pub fn supports_native<'a>(model: impl Into<MediaTarget<'a>>, mime: &str) -> boo
     let Some(kind) = media_kind(mime) else {
         return false;
     };
-    effective_profile(model.into()).is_some_and(|profile| profile.kinds.contains(&kind))
+    effective_profile(model.into()).is_some_and(|profile| profile.has(kind))
 }
 
 pub(crate) fn animation_mode<'a>(
@@ -391,7 +554,7 @@ pub(crate) fn animation_mode<'a>(
         _ => return None,
     };
     let profile = effective_profile(model.into())?;
-    if !profile.kinds.contains(&kind) {
+    if !profile.has(kind) {
         return None;
     }
     Some(if profile.animated.contains(&kind) {
@@ -423,8 +586,13 @@ mod tests {
     fn reported<'a>(model: &'a str, modalities: &[&str]) -> MediaTarget<'a> {
         MediaTarget {
             model,
-            reported: Some(InputModalities::from_reported(modalities)),
+            reported: Modalities::from_names(modalities),
+            user: Modalities::default(),
         }
+    }
+
+    fn state(enabled: bool, source: ModalitySource) -> ModalityState {
+        ModalityState { enabled, source }
     }
 
     #[test]
@@ -437,7 +605,7 @@ mod tests {
             ),
             (
                 &["text", "image", "audio", "video"][..],
-                [true, true, true, true, false, false, false],
+                [true, true, true, true, false, true, true],
             ),
             (
                 &["text", "file"][..],
@@ -455,8 +623,12 @@ mod tests {
             }
             assert_eq!(supports_images(reported(id, modalities)), expected[0]);
         }
-        let vision = reported("openai_resp::vendor/vision", &["image"]);
+        let vision = reported("openai_resp::vendor/vision", &["image", "audio"]);
         assert!(supports_images(vision));
+        assert!(
+            !supports_native(vision, "audio/mpeg"),
+            "Responses has no audio"
+        );
         for mime in ["image/gif", "image/png", "image/webp"] {
             assert_eq!(
                 animation_mode(vision, mime),
@@ -469,12 +641,126 @@ mod tests {
     }
 
     #[test]
-    fn reported_modalities_never_reach_non_openai_wires() {
-        let flash = reported("deepseek::deepseek-flash", &["text", "file"]);
-        assert!(supports_images(flash));
-        assert!(!supports_native(flash, "application/pdf"));
-        let opus = reported("claude-opus-4-8", &["text"]);
+    fn partial_reports_fall_back_to_the_table_per_modality() {
+        let opus = MediaTarget {
+            model: "claude-opus-4-8",
+            reported: Modalities {
+                image: Some(false),
+                ..Default::default()
+            },
+            user: Modalities::default(),
+        };
+        assert!(!supports_images(opus));
         assert!(supports_native(opus, "application/pdf"));
+        assert_eq!(
+            effective_modalities(opus),
+            [
+                state(false, ModalitySource::Discovered),
+                state(true, ModalitySource::Builtin),
+                state(false, ModalitySource::Unsupported),
+            ]
+        );
+    }
+
+    #[test]
+    fn override_beats_report_beats_builtin_table() {
+        let flash = "gemini::gemini-3.7-flash";
+        let target = |reported: Modalities, user: Modalities| MediaTarget {
+            model: flash,
+            reported,
+            user,
+        };
+        let none = Modalities::default();
+        let no_image = Modalities {
+            image: Some(false),
+            ..Default::default()
+        };
+        let yes_image = Modalities {
+            image: Some(true),
+            ..Default::default()
+        };
+        assert!(supports_images(target(none, none)), "built-in table");
+        assert!(
+            !supports_images(target(no_image, none)),
+            "report beats table"
+        );
+        assert!(
+            supports_images(target(no_image, yes_image)),
+            "override wins"
+        );
+        assert!(!supports_images(target(none, no_image)), "override off");
+        assert_eq!(
+            effective_modalities(target(no_image, yes_image))[0],
+            state(true, ModalitySource::Override)
+        );
+    }
+
+    #[test]
+    fn overrides_enable_unknown_models_within_their_wire() {
+        let savant = MediaTarget {
+            model: "openai::subq-savant-1.4",
+            reported: Modalities::default(),
+            user: Modalities {
+                image: Some(true),
+                pdf: Some(true),
+                audio: None,
+            },
+        };
+        for mime in ["image/png", "image/jpeg", "image/webp", "image/gif"] {
+            assert!(supports_native(savant, mime), "{mime}");
+        }
+        assert!(supports_native(savant, "application/pdf"));
+        assert!(!supports_native(savant, "audio/mpeg"));
+        let claude_audio = MediaTarget {
+            model: "claude-opus-4-8",
+            reported: Modalities::default(),
+            user: Modalities {
+                audio: Some(true),
+                ..Default::default()
+            },
+        };
+        assert!(!supports_native(claude_audio, "audio/wav"));
+        assert_eq!(
+            effective_modalities(claude_audio)[2],
+            state(false, ModalitySource::Unsupported)
+        );
+        let kimi_off = MediaTarget {
+            model: "openai::kimi-k3",
+            reported: Modalities::default(),
+            user: Modalities {
+                image: Some(false),
+                ..Default::default()
+            },
+        };
+        assert!(!supports_native(kimi_off, "image/gif"));
+        assert_eq!(animation_mode(kimi_off, "image/gif"), None);
+        assert_eq!(
+            animation_mode("openai::kimi-k3", "image/gif"),
+            Some(AnimationMode::AnimatedAllowed)
+        );
+    }
+
+    #[test]
+    fn stored_reports_accept_legacy_name_lists_and_flags() {
+        #[derive(serde::Deserialize)]
+        struct Holder {
+            #[serde(deserialize_with = "deserialize_reports")]
+            reports: std::collections::BTreeMap<String, Modalities>,
+        }
+        let holder: Holder =
+            serde_json::from_str(r#"{"reports":{"a":["text","image"],"b":{"image":true},"c":{}}}"#)
+                .unwrap();
+        assert_eq!(
+            holder.reports["a"],
+            Modalities {
+                image: Some(true),
+                pdf: Some(false),
+                audio: Some(false)
+            }
+        );
+        assert_eq!(holder.reports["b"].image, Some(true));
+        assert_eq!(holder.reports["b"].pdf, None);
+        assert!(holder.reports["c"].is_unset());
     }
 
     #[test]

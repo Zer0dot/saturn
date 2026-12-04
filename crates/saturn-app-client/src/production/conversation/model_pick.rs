@@ -259,6 +259,7 @@ mod tests {
             max_input_tokens: None,
             max_output_tokens: None,
             reasoning_efforts: efforts.map(|e| e.iter().map(|s| s.to_string()).collect()),
+            input_modalities: None,
         }
     }
 

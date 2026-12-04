@@ -2,7 +2,7 @@ use super::super::sections::{SectionSession, SectionTarget};
 use super::guard::Guards;
 use crate::models::*;
 use saturn_app_client::surfaces::settings::providers::checklist::{
-    CatalogItem, ChecklistDraft, ChecklistUi,
+    CatalogItem, ChecklistDraft, ChecklistUi, ModalitySwitch, ModelInputs,
 };
 use saturn_app_client::surfaces::settings::providers::ladder::{
     effort_after_switch, middle_effort,
@@ -34,6 +34,34 @@ impl Snapshot {
     /// Checklist for a provider list row (`<builtin>` or `custom:<id>`);
     /// `None` when that row has no model checklist.
     pub fn checklist(&self, row: &str) -> Option<ChecklistSource> {
+        let mut source = self.checklist_items(row)?;
+        let custom = row.strip_prefix("custom:");
+        let wire = custom.and_then(|id| {
+            self.custom
+                .iter()
+                .find(|p| p.id == id)
+                .map(|p| p.wire_protocol.as_str())
+        });
+        let entries: std::collections::HashMap<&str, &ModelEntry> = self
+            .models
+            .iter()
+            .filter(|m| match custom {
+                Some(id) => m.provider_id.as_deref() == Some(id),
+                None => m.provider == row,
+            })
+            .map(|m| (m.id.as_str(), m))
+            .collect();
+        for item in source.items.iter_mut().filter(|item| item.saved) {
+            let key = match wire {
+                Some(wire) => format!("{wire}::{}", item.id),
+                None => item.id.clone(),
+            };
+            item.inputs = entries.get(key.as_str()).and_then(|m| model_inputs(m));
+        }
+        Some(source)
+    }
+
+    fn checklist_items(&self, row: &str) -> Option<ChecklistSource> {
         if let Some(id) = row.strip_prefix("custom:") {
             let provider = self
                 .custom
@@ -54,6 +82,7 @@ impl Snapshot {
                     new: model.new,
                     retired: model.retired,
                     manual: false,
+                    inputs: None,
                 })
                 .collect(),
             discovered_at: catalog.discovered_at,
@@ -61,6 +90,20 @@ impl Snapshot {
             can_add: false,
         })
     }
+}
+
+/// A registry entry's native-input switches; `None` on older Saturn.
+pub fn model_inputs(entry: &ModelEntry) -> Option<ModelInputs> {
+    let modalities = entry.input_modalities.as_ref()?;
+    Some(ModelInputs {
+        model: entry.genai_name.clone(),
+        switches: modalities.states().map(|state| ModalitySwitch {
+            enabled: state.enabled,
+            forced: (state.source == "override").then_some(state.enabled),
+            discovered: state.source == "discovered",
+            unsupported: state.source == "unsupported",
+        }),
+    })
 }
 
 /// Wire protocols whose providers list models at OpenAI's `GET models`.
@@ -574,4 +617,9 @@ mod claude_tests {
         state.reset_session(None);
         assert!(state.claude_code.is_empty());
     }
+}
+
+/// Guard target of one model's input-override save on a provider row.
+pub fn inputs_target(row: &str, model: &str) -> String {
+    format!("inputs:{row}:{model}")
 }

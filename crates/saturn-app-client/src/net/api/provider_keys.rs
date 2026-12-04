@@ -238,3 +238,38 @@ pub async fn batch_custom_models(
     )
     .await
 }
+
+#[cfg(feature = "ui-production")]
+/// `PUT /models/input-modalities` body; `None` serializes as `null` (auto).
+pub fn model_modalities_body(model: &str, value: [Option<bool>; 3]) -> serde_json::Value {
+    let [image, pdf, audio] = value;
+    serde_json::json!({ "model": model, "image": image, "pdf": pdf, "audio": audio })
+}
+
+/// Replace one model's input overrides; `None` = automatic.
+#[cfg(feature = "ui-production")]
+pub async fn put_model_modalities(model: &str, value: [Option<bool>; 3]) -> Result<(), String> {
+    api_call_unit(
+        put(&format!("{BASE_URL}/models/input-modalities")),
+        Some(&model_modalities_body(model, value)),
+        "put_model_modalities",
+        true,
+    )
+    .await
+}
+
+#[cfg(all(test, feature = "ui-production"))]
+mod modality_tests {
+    use super::*;
+
+    #[test]
+    fn modality_body_sends_every_switch_with_null_for_automatic() {
+        assert_eq!(
+            model_modalities_body("openai::subq-savant-1.4", [Some(true), None, Some(false)]),
+            serde_json::json!({
+                "model": "openai::subq-savant-1.4",
+                "image": true, "pdf": null, "audio": false
+            })
+        );
+    }
+}
