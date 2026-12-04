@@ -702,36 +702,31 @@ async fn classifier_retries_without_reasoning_off_when_the_provider_rejects_it()
     }
 }
 
-/// Models that refuse `temperature` (OpenAI reasoning models) get it dropped.
 #[derive(Clone)]
-struct RejectsTemperature(Arc<Mutex<Vec<Value>>>);
+struct Records(Arc<Mutex<Vec<Value>>>);
 
-impl Respond for RejectsTemperature {
+impl Respond for Records {
     fn respond(&self, request: &ModelRequest) -> ResponseTemplate {
         let body: Value = serde_json::from_slice(&request.body).unwrap();
-        let tempered = body.get("temperature").is_some();
         self.0.lock().unwrap().push(body);
-        if tempered {
-            return ResponseTemplate::new(400).set_body_json(json!({"error":{
-                "message":"Unsupported value: 'temperature' does not support 0 with this model."}}));
-        }
         ResponseTemplate::new(200).set_body_json(completion("{\"allow\":true,\"reason\":\"ok\"}"))
     }
 }
 
+/// Reasoning models 400 on `temperature`, so the judge never sends it.
 #[tokio::test]
-async fn classifier_judges_at_temperature_zero_and_remembers_a_refusal() {
+async fn classifier_sends_no_temperature() {
     let server = MockServer::start().await;
     let seen = Arc::new(Mutex::new(Vec::new()));
     Mock::given(method("POST"))
-        .respond_with(RejectsTemperature(seen.clone()))
+        .respond_with(Records(seen.clone()))
         .mount(&server)
         .await;
     let client = super::tool_argument_stream::client_builder(format!("{}/", server.uri()))
         .build()
         .unwrap();
     let classifier =
-        approval::ClassifierModel::new(client, "openai::temperature-refuser".into(), None, false);
+        approval::ClassifierModel::new(client, "openai::reasoning-model".into(), None, false);
     for _ in 0..2 {
         let prompt = approval::classifier::judged_prompt(
             "r",
@@ -746,9 +741,8 @@ async fn classifier_judges_at_temperature_zero_and_remembers_a_refusal() {
         );
     }
     let seen = seen.lock().unwrap();
-    assert_eq!(seen.len(), 3, "the refusal is remembered");
-    assert_eq!(seen[0]["temperature"], json!(0.0));
-    assert!(seen[1..].iter().all(|b| b.get("temperature").is_none()));
+    assert_eq!(seen.len(), 2);
+    assert!(seen.iter().all(|b| b.get("temperature").is_none()));
 }
 #[tokio::test]
 async fn interrupt_does_not_wait_for_a_slow_classifier() {

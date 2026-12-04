@@ -22,14 +22,12 @@ pub struct ClassifierModel {
     pub model: String,
     pub options: ChatOptions,
     pub timeout: Duration,
-    /// Options without temperature or reasoning-off, for a provider that
-    /// rejects either.
+    /// Options without reasoning-off, for a provider that rejects it.
     pub fallback: Option<ChatOptions>,
 }
 
 impl ClassifierModel {
-    /// Options with a small output reservation, temperature 0 and no
-    /// reasoning effort.
+    /// Options with a small output reservation and no reasoning effort.
     pub fn new(
         client: genai::Client,
         model: String,
@@ -45,7 +43,7 @@ impl ClassifierModel {
         Self {
             client,
             model,
-            options: options.clone().with_temperature(0.0),
+            options: options.clone(),
             timeout: TIMEOUT,
             fallback: Some(options),
         }
@@ -339,15 +337,23 @@ async fn attempt(
 static REFUSED_PRIMARY: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
     std::sync::LazyLock::new(Default::default);
 
-/// A provider refusal of temperature or the reasoning-off field, which
-/// reasoning-only models reject.
+/// A provider refusal of the reasoning-off field, which reasoning-only
+/// models reject.
 fn rejects_options(error: &genai::Error) -> bool {
-    let Some(status) = error.status() else {
-        return false;
-    };
     let text = error.to_string().to_ascii_lowercase();
-    status.as_u16() == 400
-        || (status.is_client_error() && (text.contains("reasoning") || text.contains("effort")))
+    let status = match error.status() {
+        Some(status) => status.as_u16(),
+        // Streaming adapters wrap the HTTP refusal in a status-less error.
+        None if matches!(error, genai::Error::WebStream { .. }) => {
+            if !text.contains("status: 400") {
+                return false;
+            }
+            400
+        }
+        None => return false,
+    };
+    status == 400
+        || ((400..500).contains(&status) && (text.contains("reasoning") || text.contains("effort")))
 }
 
 /// One bounded call through the provider path; returns the raw reply text.
@@ -450,6 +456,31 @@ mod tests {
             parse_verdict("```json\n{\"allow\":false,\"reason\":\"exfil\"}\n```").unwrap(),
             (false, "exfil".into())
         );
+    }
+
+    #[test]
+    fn stream_wrapped_400_falls_back() {
+        let stream = |cause: &str| genai::Error::WebStream {
+            model_iden: genai::ModelIden::new(genai::adapter::AdapterKind::OpenAIResp, "m"),
+            cause: cause.into(),
+            error: "x".into(),
+        };
+        assert!(rejects_options(&stream(
+            "HTTP error.\nStatus: 400 Bad Request Bad Request"
+        )));
+        assert!(!rejects_options(&stream("connection reset")));
+        assert!(!rejects_options(&genai::Error::Internal("400".into())));
+    }
+
+    #[test]
+    fn primary_options_carry_no_temperature() {
+        let model = ClassifierModel::new(
+            genai::Client::builder().build().unwrap(),
+            "openai_resp::gpt-6.1-terra".into(),
+            None,
+            false,
+        );
+        assert_eq!(model.options.temperature, None);
     }
 
     #[test]
