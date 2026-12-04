@@ -1,9 +1,8 @@
 use super::sections::{SectionGuardCommand, SectionSession, SectionTarget, SectionsInput};
 use crate::models::{
-    clean_rules, judgment_summary, parse_cutoff, relative_time, save_error_message, JevCutoffs,
-    ModelsState, SecondLayerSettings, TierModelsState, ToolApprovalDecision, ToolApprovalRevision,
+    clean_rules, judgment_summary, relative_time, save_error_message, JevCutoffs, ModelsState,
+    SecondLayerSettings, TierModelsState, ToolApprovalDecision, ToolApprovalRevision,
     ToolApprovalRules, ToolApprovalSettings, ToolApprovalUpdate, DECISIONS_LIMIT,
-    DEFAULT_JEV_ALLOW_BELOW,
 };
 use crate::net::api;
 use dioxus::prelude::*;
@@ -23,7 +22,7 @@ pub struct Draft {
     pub mode: String,
     pub rules: ToolApprovalRules,
     pub layer: SecondLayerSettings,
-    pub cutoff: String,
+    pub cutoffs: JevCutoffs,
 }
 
 impl Draft {
@@ -32,7 +31,7 @@ impl Draft {
             mode: stored.mode.clone(),
             rules: stored.rules.clone().unwrap_or_default(),
             layer: stored.second_layer.clone().unwrap_or_default(),
-            cutoff: stored.jev_allow_below.to_string(),
+            cutoffs: stored.cutoffs(),
         }
     }
 }
@@ -61,6 +60,8 @@ pub struct State {
     pub note: Option<String>,
     pub decisions: Option<Result<Vec<ToolApprovalDecision>, ()>>,
     pub decisions_generation: u64,
+    /// Cutoffs last used with the LLM layer the other way, for a toggle back.
+    pub other_cutoffs: Option<JevCutoffs>,
 }
 
 impl State {
@@ -89,9 +90,15 @@ impl State {
         let layer = stored.second_layer.is_some();
         match intent {
             Mode(mode) if mode == "off" || mode == "auto" => draft.mode = mode,
-            LayerEnabled(enabled) if layer => draft.layer.enabled = enabled,
+            LayerEnabled(enabled) if layer => {
+                if enabled != draft.layer.enabled && self.jev_key {
+                    let previous = self.other_cutoffs.replace(draft.cutoffs);
+                    draft.cutoffs = draft.cutoffs.after_toggle(enabled, previous);
+                }
+                draft.layer.enabled = enabled;
+            }
             LayerModel(model) if layer => draft.layer.model = model,
-            Cutoff(value) if layer => draft.cutoff = value,
+            Cutoffs(cutoffs) if layer => draft.cutoffs = cutoffs.clamped(),
             RuleAdd(list) if rules => rules_mut(&mut draft.rules, list).push(String::new()),
             RuleEdit(list, index, value) if rules => {
                 match rules_mut(&mut draft.rules, list).get_mut(index) {
@@ -117,16 +124,7 @@ impl State {
     pub fn update(&self) -> Result<ToolApprovalUpdate, String> {
         let stored = self.stored.as_ref().ok_or("Settings are not loaded.")?;
         let draft = self.current().ok_or("Settings are not loaded.")?;
-        let base = base_cutoffs(stored, &draft.layer);
-        let block = base.block_at;
-        let cutoffs = if stored.second_layer.is_some() && draft.layer.enabled {
-            let allow = parse_cutoff(&draft.cutoff)
-                .filter(|v| *v <= block)
-                .ok_or_else(|| format!("Jev allow cutoff must be a number from 0 to {block}."))?;
-            base.with_allow(allow)
-        } else {
-            base
-        };
+        let cutoffs = draft.cutoffs;
         let rules = ToolApprovalRules {
             allow: clean_rules(&draft.rules.allow),
             allow_tools: clean_rules(&draft.rules.allow_tools),
@@ -169,6 +167,7 @@ impl State {
             Ok(saved) => {
                 self.stored = Some(saved);
                 self.draft = None;
+                self.other_cutoffs = None;
                 self.note = Some("Saved.".into());
             }
             Err(error) => self.save_error = Some(error),
@@ -180,6 +179,7 @@ impl State {
             return false;
         }
         self.draft = None;
+        self.other_cutoffs = None;
         self.save_error = None;
         true
     }
@@ -207,15 +207,6 @@ impl State {
             ..Default::default()
         };
     }
-}
-
-/// The stored cutoffs, with the block cutoff following a draft layer toggle.
-fn base_cutoffs(stored: &ToolApprovalSettings, layer: &SecondLayerSettings) -> JevCutoffs {
-    let stored_on = stored.second_layer.as_ref().is_none_or(|l| l.enabled);
-    if stored.second_layer.is_none() || layer.enabled == stored_on {
-        return stored.cutoffs();
-    }
-    stored.cutoffs().after_toggle(layer.enabled, None)
 }
 
 fn unreadable_note(what: &str, error: Option<&str>) -> String {
@@ -289,11 +280,7 @@ pub fn project(
     });
     data.layer_model = draft.layer.model.clone();
     data.models = models.dispatchable_grouped();
-    data.cutoff = draft.cutoff.clone();
-    data.cutoff_hint = format!(
-        "Default {DEFAULT_JEV_ALLOW_BELOW}; Jev scores from here to {} go to the LLM.",
-        base_cutoffs(stored, &draft.layer).block_at
-    );
+    data.cutoffs = draft.cutoffs;
     data.summary = judgment_summary(state.jev_key, &draft.layer).map(str::to_string);
     data.unroutable = stored.second_layer_unroutable.clone();
     data.status = FormStatus {
@@ -355,6 +342,7 @@ impl Context {
                         Some(draft) == state.stored.as_ref().map(Draft::from_stored).as_ref()
                     }) {
                         state.draft = None;
+                        state.other_cutoffs = None;
                     }
                 }
                 _ => {
@@ -542,6 +530,7 @@ mod tests {
     fn loaded(json: &str) -> State {
         State {
             stored: Some(stored(json)),
+            jev_key: true,
             ..Default::default()
         }
     }
@@ -625,16 +614,35 @@ mod tests {
         assert_eq!(state.stored.unwrap().mode, "off");
     }
 
+    fn cutoffs(allow_below: f64, block_at: f64) -> ToolApprovalIntent {
+        ToolApprovalIntent::Cutoffs(JevCutoffs {
+            allow_below,
+            block_at,
+        })
+    }
+
     #[test]
-    fn invalid_cutoff_is_refused_before_sending() {
+    fn cutoff_edits_are_clamped_and_reach_the_apply_payload() {
         let mut state = loaded(READABLE);
-        state.edit(ToolApprovalIntent::Cutoff("0.95".into()));
-        assert!(state.begin_save().is_none());
-        assert!(!state.pending);
-        assert!(state.save_error.as_deref().unwrap().contains("0 to 0.9"));
-        state.edit(ToolApprovalIntent::Cutoff("0.35".into()));
+        assert!(state.edit(cutoffs(0.95, 0.4)));
         let (_, update) = state.begin_save().unwrap();
-        assert_eq!(update.jev_allow_below, Some(0.35));
+        assert_eq!(
+            (update.jev_allow_below, update.jev_block_at),
+            (Some(0.4), Some(0.4))
+        );
+        let mut state = loaded(READABLE);
+        state.edit(cutoffs(0.3, 0.75));
+        assert!(state.targets()[0].dirty);
+        let (_, update) = state.begin_save().unwrap();
+        let body = serde_json::to_value(&update).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"mode":"auto","jev_allow_below":0.3,"jev_block_at":0.75})
+        );
+        let mut state = loaded(READABLE);
+        state.edit(cutoffs(0.3, 0.75));
+        state.edit(cutoffs(0.2, 0.9));
+        assert!(state.draft.is_none(), "back to stored is clean");
     }
 
     #[test]
@@ -645,15 +653,57 @@ mod tests {
         assert_eq!(update.jev_block_at, Some(0.5));
         state.finish_save(ticket, Err("x".into()));
         let data = project(&state, &models(), &tiers(), 0);
+        assert_eq!(data.cutoffs, JevCutoffs::defaults(false));
+        assert!(state.edit(ToolApprovalIntent::LayerEnabled(true)));
         assert!(
-            data.cutoff_hint.ends_with("to 0.5 go to the LLM."),
-            "{}",
-            data.cutoff_hint
+            state.draft.is_none(),
+            "toggling back restores stored cutoffs"
         );
         let custom = READABLE.replace("0.2}", "0.2,\"jev_block_at\":0.8}");
         let mut state = loaded(&custom);
         state.edit(ToolApprovalIntent::LayerEnabled(false));
         assert_eq!(state.begin_save().unwrap().1.jev_block_at, None);
+    }
+
+    #[test]
+    fn discard_forgets_cutoffs_remembered_from_a_toggle() {
+        let mut state = loaded(&READABLE.replace("0.2}", "0.2,\"jev_block_at\":0.9}"));
+        state.edit(cutoffs(0.4, 0.9));
+        state.edit(ToolApprovalIntent::LayerEnabled(false));
+        assert!(state.discard());
+        state.edit(ToolApprovalIntent::LayerEnabled(false));
+        assert_eq!(
+            state.current().unwrap().cutoffs,
+            JevCutoffs::defaults(false)
+        );
+        let (_, update) = state.begin_save().unwrap();
+        assert_eq!(
+            (update.jev_allow_below, update.jev_block_at),
+            (None, Some(0.5))
+        );
+    }
+
+    #[test]
+    fn without_a_jev_key_toggling_the_layer_leaves_cutoffs_alone() {
+        let mut state = loaded(&READABLE.replace("0.2}", "0.2,\"jev_block_at\":0.9}"));
+        state.jev_key = false;
+        state.edit(ToolApprovalIntent::LayerEnabled(false));
+        let (_, update) = state.begin_save().unwrap();
+        assert_eq!(
+            serde_json::to_value(&update).unwrap(),
+            serde_json::json!({"mode":"auto","second_layer":{"enabled":false,"model":"cheap"}})
+        );
+    }
+
+    #[test]
+    fn an_untouched_stored_cutoff_is_never_rewritten() {
+        let mut state = loaded(&READABLE.replace("0.2}", "0.333,\"jev_block_at\":0.9}"));
+        state.edit(ToolApprovalIntent::Mode("off".into()));
+        let (_, update) = state.begin_save().unwrap();
+        assert_eq!(
+            serde_json::to_value(&update).unwrap(),
+            serde_json::json!({"mode":"off"})
+        );
     }
 
     #[test]
@@ -672,7 +722,7 @@ mod tests {
         );
         assert!(!state.edit(ToolApprovalIntent::RuleAdd(RuleList::Allow)));
         assert!(!state.edit(ToolApprovalIntent::LayerEnabled(false)));
-        assert!(!state.edit(ToolApprovalIntent::Cutoff("0.3".into())));
+        assert!(!state.edit(cutoffs(0.3, 0.9)));
         assert!(state.edit(ToolApprovalIntent::Mode("off".into())));
         let (_, update) = state.begin_save().unwrap();
         assert_eq!(
@@ -690,6 +740,7 @@ mod tests {
         let mut state = loaded(
             r#"{"mode":"auto","second_layer":{"enabled":true,"model":"openai::gone"},"second_layer_unroutable":"gone"}"#,
         );
+        state.jev_key = false;
         state.decisions = Some(Ok(serde_json::from_str(
             r#"[{"id":"d","agent_id":"a","tool":"bash","summary":"s","decision":"block","reason":"r","source":"classifier","stage":"jev","jev_p":0.834,"created_at":100}]"#,
         )
@@ -699,7 +750,7 @@ mod tests {
         assert_eq!(data.cheap_label, "Haiku");
         assert_eq!(data.pinned_missing.as_deref(), Some("openai::gone"));
         assert_eq!(data.unroutable.as_deref(), Some("gone"));
-        assert_eq!(data.cutoff, "0.2");
+        assert_eq!(data.cutoffs, JevCutoffs::defaults(true));
         assert!(data.summary.unwrap().contains("No Jev key"));
         assert_eq!(data.models[0].1[0].0, "haiku");
         let DecisionsView::Ready(rows) = data.decisions else {
@@ -745,6 +796,26 @@ mod tests {
             assert!(html.contains("1 allow · 0 MCP tools · 2 deny"));
         }
         assert!(state.targets()[0].dirty);
+    }
+
+    #[test]
+    fn the_view_exposes_both_cutoffs_and_hides_allow_with_the_layer_off() {
+        let mut state = loaded(READABLE);
+        state.jev_key = true;
+        state.edit(cutoffs(0.3, 0.75));
+        let html = render(project(&state, &models(), &tiers(), 0));
+        assert!(html.contains("id=\"jev-allow-below\""));
+        assert!(html.contains("id=\"jev-block-at\""));
+        assert!(html.contains("Allow below 0.3"));
+        assert!(html.contains("Block at 0.75 or above"));
+        assert!(html.contains("Reset to defaults"));
+        assert!(!html.contains("tool-approval-second-layer"));
+        state.edit(ToolApprovalIntent::LayerEnabled(false));
+        let html = render(project(&state, &models(), &tiers(), 0));
+        assert!(!html.contains("jev-allow-below"));
+        assert!(!html.contains("jev-allow-range"));
+        assert!(html.contains("id=\"jev-block-at\""));
+        assert!(html.contains("aria-pressed=\"false\""));
     }
 
     #[test]

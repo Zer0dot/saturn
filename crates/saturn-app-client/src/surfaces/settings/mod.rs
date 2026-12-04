@@ -1,5 +1,6 @@
 //! Controlled Settings presentation and intent-only shared-editor entry points.
 pub mod connections;
+pub mod jev_thresholds;
 mod model;
 pub mod providers;
 pub mod split;

@@ -10,11 +10,9 @@ pub struct ToolApprovalRules {
     pub deny: Vec<String>,
 }
 
-/// Jev allow cutoff when none is stored.
-pub const DEFAULT_JEV_ALLOW_BELOW: f64 = 0.2;
-/// Jev block cutoff when none is stored, with the LLM layer on and off.
-pub const DEFAULT_JEV_BLOCK_AT: f64 = 0.9;
-pub const DEFAULT_JEV_SOLO_BLOCK_AT: f64 = 0.5;
+pub use saturn_app_client::surfaces::settings::jev_thresholds::{
+    JevCutoffs, DEFAULT_JEV_ALLOW_BELOW, DEFAULT_JEV_BLOCK_AT,
+};
 
 fn default_jev_allow_below() -> f64 {
     DEFAULT_JEV_ALLOW_BELOW
@@ -22,103 +20,6 @@ fn default_jev_allow_below() -> f64 {
 
 fn default_jev_block_at() -> f64 {
     DEFAULT_JEV_BLOCK_AT
-}
-
-/// Parses a cutoff input; `None` unless a number in `[0, 1]`.
-pub fn parse_cutoff(raw: &str) -> Option<f64> {
-    raw.trim()
-        .parse::<f64>()
-        .ok()
-        .filter(|v| (0.0..=1.0).contains(v))
-}
-
-fn hundredths(v: f64) -> f64 {
-    (v.clamp(0.0, 1.0) * 100.0).round() / 100.0
-}
-
-/// Jev's two cutoffs; `allow_below <= block_at` always holds.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct JevCutoffs {
-    pub allow_below: f64,
-    pub block_at: f64,
-}
-
-impl JevCutoffs {
-    pub fn defaults(llm_on: bool) -> Self {
-        Self {
-            allow_below: DEFAULT_JEV_ALLOW_BELOW,
-            block_at: if llm_on {
-                DEFAULT_JEV_BLOCK_AT
-            } else {
-                DEFAULT_JEV_SOLO_BLOCK_AT
-            },
-        }
-    }
-
-    /// Moves the allow handle; it stops at the block handle.
-    pub fn with_allow(self, v: f64) -> Self {
-        Self {
-            allow_below: hundredths(v).min(self.block_at),
-            ..self
-        }
-    }
-
-    /// Moves the block handle; with the LLM layer on it stops at the allow
-    /// handle, with it off the hidden allow cutoff follows it down.
-    pub fn with_block(self, v: f64, llm_on: bool) -> Self {
-        let v = hundredths(v);
-        if llm_on {
-            Self {
-                block_at: v.max(self.allow_below),
-                ..self
-            }
-        } else {
-            Self {
-                allow_below: self.allow_below.min(v),
-                block_at: v,
-            }
-        }
-    }
-
-    /// Moves `handle` to `v`; a drag that began with the handles stacked moves
-    /// the one on the side it heads toward.
-    pub fn drag(self, handle: Handle, v: f64, llm_on: bool, from_stack: bool) -> Self {
-        let v = hundredths(v);
-        match handle {
-            Handle::Block if llm_on && from_stack && v < self.block_at => self.with_allow(v),
-            Handle::Allow if from_stack && v > self.allow_below => self.with_block(v, llm_on),
-            Handle::Allow => self.with_allow(v),
-            Handle::Block => self.with_block(v, llm_on),
-        }
-    }
-
-    /// Cutoffs once the LLM layer flips to `now_on`: the ones last used with
-    /// it that way, else these with a default block cutoff swapped for the
-    /// other default.
-    pub fn after_toggle(self, now_on: bool, previous: Option<Self>) -> Self {
-        if let Some(previous) = previous {
-            return previous;
-        }
-        let block = Self::defaults(now_on).block_at;
-        if self.block_at != Self::defaults(!now_on).block_at {
-            return self;
-        }
-        if now_on {
-            Self {
-                block_at: block,
-                ..self
-            }
-        } else {
-            self.with_block(block, false)
-        }
-    }
-}
-
-/// One of the two cutoff handles.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Handle {
-    Allow,
-    Block,
 }
 
 /// Rows shown in the Recent decisions list.
@@ -406,63 +307,6 @@ mod tests {
             serde_json::to_value(&update).unwrap(),
             serde_json::json!({"mode":"auto"})
         );
-    }
-
-    #[test]
-    fn cutoffs_parse_in_range() {
-        assert_eq!(parse_cutoff(" 0.3 "), Some(0.3));
-        assert_eq!(parse_cutoff("1"), Some(1.0));
-        for bad in ["", "x", "-0.1", "1.01", "NaN"] {
-            assert_eq!(parse_cutoff(bad), None, "{bad}");
-        }
-    }
-
-    #[test]
-    fn cutoff_handles_never_cross() {
-        let c = JevCutoffs::defaults(true);
-        assert_eq!((c.allow_below, c.block_at), (0.2, 0.9));
-        assert_eq!(c.with_allow(0.95).allow_below, 0.9);
-        assert_eq!(c.with_allow(-1.0).allow_below, 0.0);
-        assert_eq!(c.with_allow(0.333).allow_below, 0.33);
-        assert_eq!(c.with_block(0.1, true).block_at, 0.2);
-        assert_eq!(c.with_block(1.5, true).block_at, 1.0);
-        let off = c.with_block(0.1, false);
-        assert_eq!((off.allow_below, off.block_at), (0.1, 0.1));
-        assert_eq!(JevCutoffs::defaults(false).block_at, 0.5);
-    }
-
-    #[test]
-    fn a_drag_from_stacked_handles_moves_the_side_it_heads_to() {
-        let stacked = JevCutoffs::defaults(true).with_allow(0.9);
-        let left = stacked.drag(Handle::Block, 0.6, true, true);
-        assert_eq!((left.allow_below, left.block_at), (0.6, 0.9));
-        let right = JevCutoffs {
-            allow_below: 0.7,
-            block_at: 0.7,
-        };
-        let right = right.drag(Handle::Allow, 0.8, true, true);
-        assert_eq!((right.allow_below, right.block_at), (0.7, 0.8));
-        let clamped = stacked.drag(Handle::Block, 0.6, true, false);
-        assert_eq!((clamped.allow_below, clamped.block_at), (0.9, 0.9));
-    }
-
-    #[test]
-    fn toggling_the_layer_restores_the_cutoffs_used_with_it() {
-        let mine = JevCutoffs {
-            allow_below: 0.3,
-            block_at: 0.8,
-        };
-        let off = mine.after_toggle(false, None);
-        assert_eq!(off, mine, "a custom block cutoff stays");
-        let solo = JevCutoffs {
-            allow_below: 0.1,
-            block_at: 0.4,
-        };
-        assert_eq!(solo.after_toggle(true, Some(mine)), mine);
-        let default_on = JevCutoffs::defaults(true).after_toggle(false, None);
-        assert_eq!(default_on, JevCutoffs::defaults(false));
-        let default_off = JevCutoffs::defaults(false).after_toggle(true, None);
-        assert_eq!(default_off, JevCutoffs::defaults(true));
     }
 
     #[test]

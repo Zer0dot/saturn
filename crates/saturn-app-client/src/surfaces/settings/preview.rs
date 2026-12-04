@@ -1,4 +1,5 @@
 //! Local-only deterministic Settings controller; no runtime or browser storage.
+use super::jev_thresholds::JevCutoffs;
 use super::providers::FormStatus;
 use super::tool_approval::*;
 use super::*;
@@ -169,9 +170,11 @@ fn tool_approval_fixture() -> ToolApprovalData {
             "Fixture provider".into(),
             vec![("fixture-model-not-deployed".into(), "Fixture model".into())],
         )],
-        cutoff: "0.2".into(),
-        cutoff_hint: "Default 0.2; scores from here to 0.9 go to the LLM.".into(),
-        summary: Some("No Jev key: the LLM judges every call.".into()),
+        cutoffs: JevCutoffs::defaults(true),
+        jev_key: true,
+        summary: Some(
+            "Jev scores each call; the LLM settles uncertain ones and explains blocks.".into(),
+        ),
         decisions: DecisionsView::Ready(vec![
             DecisionView {
                 id: "fixture-block".into(),
@@ -827,9 +830,14 @@ impl SettingsFixture {
             edit => {
                 match edit {
                     Mode(mode) => data.mode = mode,
-                    LayerEnabled(enabled) => data.layer_enabled = enabled,
+                    LayerEnabled(enabled) => {
+                        if enabled != data.layer_enabled {
+                            data.cutoffs = data.cutoffs.after_toggle(enabled, None);
+                        }
+                        data.layer_enabled = enabled;
+                    }
                     LayerModel(model) => data.layer_model = model,
-                    Cutoff(value) => data.cutoff = value,
+                    Cutoffs(cutoffs) => data.cutoffs = cutoffs.clamped(),
                     RuleAdd(list) => {
                         if let Some(rows) = &mut data.rules {
                             rows.list_mut(list).push(String::new());

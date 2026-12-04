@@ -1,4 +1,5 @@
 //! Tool approval: mode, rules, Jev and LLM second layer, recent decisions.
+use super::jev_thresholds::{JevCutoffs, JevThresholds};
 use super::providers::{FormFeedback, FormStatus};
 use crate::ui::{ActionButton, ButtonTone, Disclosure, ToggleField};
 use dioxus::prelude::*;
@@ -96,8 +97,7 @@ pub struct ToolApprovalData {
     pub pinned_missing: Option<String>,
     /// Dispatchable models as `(group, [(id, label)])`.
     pub models: Vec<(String, Vec<(String, String)>)>,
-    pub cutoff: String,
-    pub cutoff_hint: String,
+    pub cutoffs: JevCutoffs,
     /// How judgment runs; `None` means every judged call is blocked.
     pub summary: Option<String>,
     pub jev_key: bool,
@@ -112,7 +112,7 @@ pub enum ToolApprovalIntent {
     Mode(String),
     LayerEnabled(bool),
     LayerModel(String),
-    Cutoff(String),
+    Cutoffs(JevCutoffs),
     RuleAdd(RuleList),
     RuleEdit(RuleList, usize, String),
     RuleRemove(RuleList, usize),
@@ -302,8 +302,14 @@ fn judgment(data: &ToolApprovalData, on_intent: EventHandler<ToolApprovalIntent>
             if let Some(note) = data.layer_note.clone() {
                 p { class: "ui-error", role: "alert", "{note}" }
             } else {
-                ToggleField { id: "tool-approval-second-layer", label: "LLM second layer", checked: data.layer_enabled, disabled: busy,
-                    onchange: move |value| on_intent.call(ToolApprovalIntent::LayerEnabled(value)) }
+                if data.jev_key {
+                    JevThresholds { cutoffs: data.cutoffs, llm_on: data.layer_enabled, disabled: busy,
+                        on_cutoffs: move |next| on_intent.call(ToolApprovalIntent::Cutoffs(next)),
+                        on_toggle: move |on| on_intent.call(ToolApprovalIntent::LayerEnabled(on)) }
+                } else {
+                    ToggleField { id: "tool-approval-second-layer", label: "LLM second layer", checked: data.layer_enabled, disabled: busy,
+                        onchange: move |value| on_intent.call(ToolApprovalIntent::LayerEnabled(value)) }
+                }
                 label { class: "provider-field", r#for: "tool-approval-model", span { "Second-layer model" }
                     select { id: "tool-approval-model", class: "settings-input", value: data.layer_model.clone(), disabled: busy || !data.layer_enabled,
                         onchange: move |event| on_intent.call(ToolApprovalIntent::LayerModel(event.value())),
@@ -319,14 +325,6 @@ fn judgment(data: &ToolApprovalData, on_intent: EventHandler<ToolApprovalIntent>
                             }
                         }
                     }
-                }
-                if data.layer_enabled {
-                    label { class: "provider-field", r#for: "tool-approval-cutoff", span { "Jev allows below" }
-                        input { id: "tool-approval-cutoff", class: "settings-input", r#type: "number", min: "0", max: "1", step: "0.05",
-                            value: data.cutoff.clone(), disabled: busy,
-                            oninput: move |event| on_intent.call(ToolApprovalIntent::Cutoff(event.value())) }
-                    }
-                    p { class: "ui-secondary", "{data.cutoff_hint}" }
                 }
                 match data.summary.clone() {
                     Some(text) => rsx! { p { class: "ui-secondary", "{text}" } },
@@ -420,7 +418,7 @@ mod tests {
             layer_enabled: true,
             layer_model: CHEAP_MODEL.into(),
             cheap_label: "Haiku".into(),
-            cutoff: "0.2".into(),
+            cutoffs: JevCutoffs::defaults(true),
             summary: Some("No Jev key: the LLM judges every call.".into()),
             decisions: DecisionsView::Ready(vec![DecisionView {
                 id: "d".into(),
@@ -449,7 +447,8 @@ mod tests {
         assert!(html.contains("value=\"git status\""));
         assert!(html.contains("Cheap tier (Haiku)"));
         assert!(html.contains("Add a Jev key in Models &#38; providers"));
-        assert!(html.contains("tool-approval-cutoff"));
+        assert!(html.contains("tool-approval-second-layer"));
+        assert!(!html.contains("jev-block-at"), "cutoffs need a Jev key");
         assert!(html.contains("jev · p=0.83"));
         assert!(html.contains("data-decision=\"block\""));
     }
@@ -478,7 +477,48 @@ mod tests {
             ..ready()
         });
         assert!(html.contains("every call that needs judgment is blocked"));
-        assert!(!html.contains("tool-approval-cutoff"));
+        assert!(!html.contains("jev-allow-below"));
+    }
+
+    #[test]
+    fn jev_key_shows_the_picker_with_both_cutoffs_in_place_of_the_toggle() {
+        let cutoffs = JevCutoffs {
+            allow_below: 0.3,
+            block_at: 0.8,
+        };
+        let html = html(ToolApprovalData {
+            jev_key: true,
+            cutoffs,
+            ..ready()
+        });
+        assert!(html.contains("data-testid=\"jev-thresholds\""));
+        assert!(!html.contains("tool-approval-second-layer"));
+        assert!(html.contains("aria-pressed=\"true\""));
+        for id in [
+            "jev-allow-range",
+            "jev-allow-below",
+            "jev-block-range",
+            "jev-block-at",
+        ] {
+            assert!(html.contains(&format!("id=\"{id}\"")), "{id}");
+        }
+        assert!(html.contains("aria-valuetext=\"Allow below 0.3\""));
+        assert!(html.contains("aria-valuetext=\"Block at 0.8 or above\""));
+        assert!(html.contains("width: 30.0%"));
+        assert!(html.contains("width: 50.0%"));
+        assert!(html.contains("width: 20.0%"));
+
+        let html = self::html(ToolApprovalData {
+            jev_key: true,
+            layer_enabled: false,
+            cutoffs,
+            ..ready()
+        });
+        assert!(html.contains("aria-pressed=\"false\""));
+        assert!(!html.contains("jev-allow-below"));
+        assert!(!html.contains("jev-allow-range"));
+        assert!(html.contains("id=\"jev-block-at\""));
+        assert!(html.contains("width: 80.0%"));
     }
 
     #[test]
