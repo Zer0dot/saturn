@@ -10,15 +10,18 @@ use tracing::warn;
 
 use super::ExecutorError;
 
-/// Status/category plus the provider's own error code and message. Only those
-/// fields are read: bodies may echo private prompt data.
+/// Status/category plus the provider's own error code and message, or a
+/// redacted excerpt of an unparseable reply. Never the request payload.
 pub fn error_detail(error: &genai::Error) -> String {
     let error = unwrap_stream(error);
     let message = provider_message(error);
     let base = match (error.status(), &message) {
         (Some(status), _) => format!("Provider returned HTTP {}", status.as_u16()),
         (None, Some(_)) => "Provider reported an error".to_string(),
-        (None, None) => error_category(error).to_string(),
+        (None, None) => match response_excerpt(error) {
+            Some(excerpt) => format!("{}: {excerpt}", error_category(error)),
+            None => error_category(error).to_string(),
+        },
     };
     let mut detail = match message {
         Some(message) => format!("{base}: {message}"),
@@ -101,12 +104,16 @@ fn provider_message(error: &genai::Error) -> Option<String> {
             .ok()
             .and_then(|body| json_error_text(&body)),
         genai::Error::ChatResponse { body, .. } => json_error_text(body),
+        genai::Error::ChatResponseGeneration { response_body, .. } if response_body.is_object() => {
+            json_error_text(response_body)
+        }
         genai::Error::StreamParse { serde_error, .. } if is_provider_text(serde_error) => {
             Some(serde_error.to_string())
         }
         _ => None,
     }?;
-    let clean = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let masked = crate::approval::redact::text(&raw);
+    let clean = masked.split_whitespace().collect::<Vec<_>>().join(" ");
     if clean.is_empty() {
         return None;
     }
@@ -114,6 +121,35 @@ fn provider_message(error: &genai::Error) -> Option<String> {
         Some((cut, _)) => format!("{}…", &clean[..cut]),
         None => clean,
     })
+}
+
+const MAX_RESPONSE_EXCERPT_CHARS: usize = 300;
+
+/// Secret-masked, single-line text of a reply genai could not parse.
+fn response_excerpt(error: &genai::Error) -> Option<String> {
+    use crate::approval::redact;
+    let raw = match error {
+        genai::Error::ChatResponse { body, .. } => redact::result(None, &body.to_string()),
+        genai::Error::ChatResponseGeneration {
+            response_body,
+            cause,
+            ..
+        } => match response_body.as_ref() {
+            body @ (serde_json::Value::Object(_) | serde_json::Value::Array(_)) => format!(
+                "{}; body: {}",
+                redact::text(cause),
+                redact::result(None, &body.to_string())
+            ),
+            _ => redact::text(cause),
+        },
+        genai::Error::StreamParse { serde_error, .. } | genai::Error::SerdeJson(serde_error) => {
+            redact::text(&serde_error.to_string())
+        }
+        genai::Error::NoChatResponse { .. } => "the reply had no content".to_string(),
+        _ => return None,
+    };
+    let clean = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!clean.is_empty()).then(|| crate::util::truncate(&clean, MAX_RESPONSE_EXCERPT_CHARS))
 }
 
 fn json_error_text(body: &serde_json::Value) -> Option<String> {
@@ -707,7 +743,7 @@ mod tests {
     }
 
     #[test]
-    fn provider_error_display_does_not_expose_payloads() {
+    fn provider_error_display_shows_cause_but_never_the_request_payload() {
         let error = genai::Error::ChatResponseGeneration {
             model_iden: iden(),
             request_payload: Box::new(json!({"messages": "PRIVATE-PROMPT"})),
@@ -716,7 +752,7 @@ mod tests {
         };
         assert_eq!(
             ExecutorError::Llm(error).to_string(),
-            "LLM error: Invalid provider response"
+            "LLM error: Invalid provider response: PRIVATE-CAUSE"
         );
         let error = http_error(401);
         assert_eq!(
@@ -755,12 +791,14 @@ mod tests {
             model_iden: iden(),
             serde_error: serde_json::from_str::<serde_json::Value>("{PRIVATE").unwrap_err(),
         };
-        assert_eq!(error_detail(&syntax), "Invalid provider response");
+        assert_eq!(
+            error_detail(&syntax),
+            "Invalid provider response: key must be a string at line 1 column 2"
+        );
         let typed = genai::Error::StreamParse {
             model_iden: iden(),
             serde_error: serde_json::from_str::<u32>("\"PRIVATE\"").unwrap_err(),
         };
-        assert_eq!(error_detail(&typed), "Invalid provider response");
         assert!(!is_retryable(&typed));
         let wrapped = genai::Error::WebStream {
             model_iden: iden(),
@@ -781,6 +819,103 @@ mod tests {
         );
         assert!(error_detail(&long).ends_with('…'));
         assert!(error_detail(&long).chars().count() < 300);
+    }
+
+    #[test]
+    fn unparseable_replies_surface_a_bounded_redacted_excerpt() {
+        let unknown = genai::Error::ChatResponse {
+            model_iden: iden(),
+            body: json!({"type":"error","detail_code":"upstream_reset"}),
+        };
+        assert_eq!(
+            error_detail(&unknown),
+            r#"Invalid provider response: {"type":"error","detail_code":"upstream_reset"}"#
+        );
+        let generation = genai::Error::ChatResponseGeneration {
+            model_iden: iden(),
+            request_payload: Box::new(json!({"input": "PRIVATE-PROMPT"})),
+            response_body: Box::new(json!({"status":"weird"})),
+            cause: "missing field `output`\nat line 1".into(),
+        };
+        let detail = error_detail(&generation);
+        assert_eq!(
+            detail,
+            r#"Invalid provider response: missing field `output` at line 1; body: {"status":"weird"}"#
+        );
+        let typed = genai::Error::StreamParse {
+            model_iden: iden(),
+            serde_error: serde_json::from_str::<u32>("\"abc\"").unwrap_err(),
+        };
+        assert_eq!(
+            error_detail(&typed),
+            r#"Invalid provider response: invalid type: string "abc", expected u32 at line 1 column 5"#
+        );
+        let empty = genai::Error::NoChatResponse { model_iden: iden() };
+        assert_eq!(
+            error_detail(&empty),
+            "Invalid provider response: the reply had no content"
+        );
+
+        let long = genai::Error::ChatResponse {
+            model_iden: iden(),
+            body: json!({"blob": "y ".repeat(1_000)}),
+        };
+        let detail = error_detail(&long);
+        assert!(detail.ends_with('…'), "{detail}");
+        assert!(!detail.contains('\n'));
+        assert!(detail.chars().count() <= "Invalid provider response: ".len() + 301);
+
+        let leaky = genai::Error::ChatResponse {
+            model_iden: iden(),
+            body: json!({
+                "headers": {"Authorization": "Bearer abcdefghijklmnopqrstuvwxyz0123"},
+                "api_key": "plainsecretvalue123",
+                "note": "key sk-abcdefghijklmnopqrstuvwxyz0123 leaked",
+            }),
+        };
+        let detail = error_detail(&leaky);
+        assert!(
+            detail.starts_with("Invalid provider response: "),
+            "{detail}"
+        );
+        for secret in [
+            "abcdefghijklmnopqrstuvwxyz0123",
+            "plainsecretvalue123",
+            "sk-abcdefghijklmnopqrstuvwxyz0123",
+        ] {
+            assert!(!detail.contains(secret), "{detail}");
+        }
+        assert!(!is_retryable(&typed));
+    }
+
+    #[test]
+    fn captured_generation_error_message_is_redacted() {
+        let error = genai::Error::ChatResponseGeneration {
+            model_iden: iden(),
+            request_payload: Box::new(json!({"input": "PRIVATE-PROMPT"})),
+            response_body: Box::new(json!({"error": {
+                "code": "bad_key",
+                "message": "Key sk-abcdefghijklmnopqrstuvwxyz0123 was rejected",
+            }})),
+            cause: "missing field `output`".into(),
+        };
+        assert_eq!(
+            error_detail(&error),
+            "Provider reported an error: bad_key: Key <redacted:token> was rejected"
+        );
+    }
+
+    #[test]
+    fn secret_straddling_the_excerpt_cut_is_masked_before_truncation() {
+        let secret = "sk-abcdefghijklmnopqrstuvwxyz0123456789";
+        let error = genai::Error::ChatResponse {
+            model_iden: iden(),
+            body: json!({"note": format!("{} {secret}", "x".repeat(280))}),
+        };
+        let detail = error_detail(&error);
+        assert!(detail.ends_with('…'), "{detail}");
+        assert!(!detail.contains("sk-abc"), "{detail}");
+        assert!(detail.contains("<redacted"), "{detail}");
     }
 
     #[test]

@@ -259,6 +259,43 @@ pub fn duplicate_error_message(e: &str) -> String {
     }
 }
 
+/// User-facing message for a `create_bound_agent` failure. Only a definite
+/// 4xx rejection means no agent exists; anything else may have created one.
+#[cfg_attr(not(feature = "ui-production"), allow(dead_code))]
+pub fn create_error_message(e: &str) -> String {
+    const AMBIGUOUS: &str =
+        "Could not confirm agent creation. Draft kept; inspect the agent list before retrying.";
+    let Some((status, body)) = e
+        .strip_prefix("create_agent returned ")
+        .and_then(|rest| rest.split_once(": "))
+    else {
+        return AMBIGUOUS.to_string();
+    };
+    let Ok(status) = status.parse::<u16>() else {
+        return AMBIGUOUS.to_string();
+    };
+    if !(400..500).contains(&status) || status == 408 {
+        return AMBIGUOUS.to_string();
+    }
+    let body: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    let field = |key: &str| {
+        body.get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    if field("code") == Some("agent_cap_reached") {
+        return "Agent limit reached — terminate agents or raise the cap. Draft kept.".to_string();
+    }
+    match field("error").or(field("code")) {
+        Some(reason) => format!(
+            "Agent not created: {}. Draft kept.",
+            reason.trim_end_matches('.')
+        ),
+        None => format!("Agent not created (HTTP {status}). Draft kept."),
+    }
+}
+
 /// Crop state over the original avatar image: `x`/`y` = crop-square top-left
 /// in source-image pixels; `zoom` >= 1 over the minimum "cover" zoom.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -525,6 +562,44 @@ mod tests {
         }
         // Unknown errors keep the raw detail for debugging.
         assert!(duplicate_error_message("boom").contains("boom"));
+    }
+
+    #[test]
+    fn create_errors_separate_definite_rejections_from_ambiguous_failures() {
+        let cap = create_error_message(
+            r#"create_agent returned 429: {"error":"Agent cap reached (10 persistent agents)","code":"agent_cap_reached"}"#,
+        );
+        assert_eq!(
+            cap,
+            "Agent limit reached — terminate agents or raise the cap. Draft kept."
+        );
+        let collision = create_error_message(
+            r#"create_agent returned 409: {"error":"An agent named 'Ada' already exists.","code":"name_collision"}"#,
+        );
+        assert_eq!(
+            collision,
+            "Agent not created: An agent named 'Ada' already exists. Draft kept."
+        );
+        assert_eq!(
+            create_error_message(r#"create_agent returned 400: {"code":"invalid_model_tier"}"#),
+            "Agent not created: invalid_model_tier. Draft kept."
+        );
+        assert_eq!(
+            create_error_message("create_agent returned 403: <html>forbidden</html>"),
+            "Agent not created (HTTP 403). Draft kept."
+        );
+        for ambiguous in [
+            "create_agent request failed: NetworkError",
+            "create_agent returned 500: {\"error\":\"db\",\"code\":\"internal\"}",
+            "create_agent returned 502: ",
+            "create_agent returned 408: {\"error\":\"timeout\"}",
+            "create_agent parse failed: missing field `id`",
+        ] {
+            assert!(
+                create_error_message(ambiguous).starts_with("Could not confirm"),
+                "{ambiguous}"
+            );
+        }
     }
 
     #[test]

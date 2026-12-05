@@ -2039,7 +2039,10 @@ async fn interrupted_retry_persists_only_the_current_attempts_partial_reply() {
             ProviderEvent::Text(failed_text.clone()),
             ProviderEvent::Reasoning(failed_reasoning.clone()),
             ProviderEvent::End,
-            ProviderEvent::RetryNotice("LLM error: Invalid provider response".into()),
+            ProviderEvent::RetryNotice(
+                "LLM error: Invalid provider response: EOF while parsing a string at line 1 column 4"
+                    .into(),
+            ),
             ProviderEvent::Status("reconnecting".into()),
             ProviderEvent::Status("executing".into()),
             ProviderEvent::Text(current_text.clone()),

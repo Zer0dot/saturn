@@ -473,8 +473,9 @@ impl Actions {
                 }
                 let response = match created {
                     Ok(response) => response,
-                    Err(_) => {
-                        self.flow.write().finish(&ticket, Some("Could not confirm agent creation. Draft kept; inspect the agent list before retrying.".into()), true);
+                    Err(e) => {
+                        let reason = api::create_error_message(&e);
+                        self.flow.write().finish(&ticket, Some(reason), true);
                         return;
                     }
                 };
