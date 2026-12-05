@@ -325,9 +325,10 @@ async fn scrub_plaintext_secrets(
         }
         // Pre-user-store copies of the moved tables hold the same secrets
         // (encrypted keys, GitHub credentials) and are dead weight elsewhere.
+        // Drop pins before packages, and GitHub rows before their users.
         let legacy: Vec<String> = sqlx::query_scalar(
             "SELECT name FROM main.sqlite_master WHERE type = 'table' AND substr(name, 1, ?) = ?
-             ORDER BY name GLOB 'legacy_p2_tool_pins*' DESC",
+             ORDER BY name GLOB 'legacy_p2_tool_pins*' DESC, name GLOB 'legacy_p2_users*'",
         )
         .bind(crate::db::user_store::LEGACY_PREFIX.len() as i64)
         .bind(crate::db::user_store::LEGACY_PREFIX)
@@ -1054,6 +1055,11 @@ mod tests {
         let store = tmp.path().join("user.db").to_str().unwrap().to_string();
         let original = seed_runtime_db(&db_str).await;
         let token = seed_obsolete_github_login(&original).await;
+        sqlx::query("UPDATE main.github_pat SET connected_by_user_id = ?")
+            .bind(crate::db::SYSTEM_USER_ID)
+            .execute(&original)
+            .await
+            .unwrap();
         original.close().await;
         let cfg = DatabaseConfig {
             path: db_str.clone(),
@@ -1080,6 +1086,13 @@ mod tests {
             let live_token: String = sqlx::query_scalar(sql).fetch_one(&pool).await.unwrap();
             assert_eq!(live_token, token, "{sql}");
         }
+        let legacy_pat: (Vec<u8>, String) =
+            sqlx::query_as("SELECT enc_token, connected_by_user_id FROM main.legacy_p2_github_pat")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(legacy_pat.0, b"enc-pat-blob");
+        assert_eq!(legacy_pat.1, crate::db::SYSTEM_USER_ID);
         pool.close().await;
 
         let out = tempfile::TempDir::new().unwrap();
