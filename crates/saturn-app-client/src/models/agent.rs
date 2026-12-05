@@ -53,6 +53,8 @@ pub struct AgentNode {
 
     pub inbox_count: u32,
     pub compacting: bool,
+    /// History size reported when compaction began; cleared with `compacting`.
+    pub compaction_tokens: Option<u64>,
     pub interrupted: bool,
 
     /// Set when `status == Errored`: raw error text from Saturn. Cleared
@@ -73,6 +75,12 @@ pub struct AgentNode {
 }
 
 impl AgentNode {
+    /// Drop the compaction ring and its token count together.
+    pub fn clear_compaction(&mut self) {
+        self.compacting = false;
+        self.compaction_tokens = None;
+    }
+
     pub fn new(
         id: String,
         title: String,
@@ -97,6 +105,7 @@ impl AgentNode {
             skill_scout_reasoning_effort: None,
             inbox_count: 0,
             compacting: false,
+            compaction_tokens: None,
             interrupted: false,
             error_message: None,
             avatar_path: None,

@@ -809,6 +809,7 @@ fn display(
         return ConversationDisplay {
             older_cursor: None,
             working: false,
+            compacting: None,
             id: format!("production-history-{selected}"),
             agent_name: String::new(),
             viewer_id: me.to_owned(),
@@ -871,6 +872,7 @@ fn display(
     ConversationDisplay {
         older_cursor: view.older_cursor(),
         working: false,
+        compacting: None,
         id: format!("production-history-{}", view.id),
         agent_name: name,
         viewer_id: me.to_owned(),

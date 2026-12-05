@@ -58,6 +58,7 @@ impl From<GraphNodeData> for AgentNode {
             skill_scout_reasoning_effort: None,
             inbox_count: 0,
             compacting: false,
+            compaction_tokens: None,
             interrupted: false,
             error_message: data.error_message,
             avatar_path: data.avatar_path,

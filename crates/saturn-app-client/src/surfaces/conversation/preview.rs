@@ -160,6 +160,7 @@ impl ConversationFixture {
             conversation: ConversationDisplay {
                 older_cursor: None,
                 working: false,
+                compacting: None,
                 id: "conversation-fixture-history".into(),
                 agent_name: "Atlas".into(),
                 viewer_id: "viewer".into(),
@@ -789,6 +790,8 @@ pub fn ConversationPreview() -> Element {
             div { class: "cv-fixture-controls",
                 ToggleField { id: "conversation-fixture-busy", label: "Agent working", checked: fixture.read().composer.agent_working,
                     onchange: move |value| fixture.write().composer.agent_working = value }
+                ToggleField { id: "conversation-fixture-compacting", label: "Compacting", checked: fixture.read().conversation.compacting.is_some(),
+                    onchange: move |value: bool| fixture.write().conversation.compacting = value.then_some(CompactingInfo { token_count: Some(143_263) }) }
                 ToggleField { id: "conversation-fixture-send-failure", label: "Fail submission", checked: fixture.read().fail_send,
                     onchange: move |value| fixture.write().fail_send = value }
                 ToggleField { id: "conversation-fixture-edit-failure", label: "Fail rerun", checked: fixture.read().fail_edit,

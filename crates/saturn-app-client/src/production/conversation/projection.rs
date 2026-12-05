@@ -7,6 +7,12 @@ use crate::components::shell::question_answer::withheld_options;
 use crate::helpers::files::{parse_file_refs, upload_url};
 use crate::models::{GithubCanGrant, HistoryEntry, HistoryOrigin, PendingQuestion};
 
+pub(super) fn compacting(node: &crate::models::AgentNode) -> Option<CompactingInfo> {
+    node.compacting.then_some(CompactingInfo {
+        token_count: node.compaction_tokens,
+    })
+}
+
 /// Legacy parity: shown only while the agent is errored; leaving errored clears it.
 pub(super) fn agent_error(node: &crate::models::AgentNode) -> Option<AgentErrorDisplay> {
     (node.status == crate::models::AgentStatus::Errored).then(|| AgentErrorDisplay {
@@ -623,6 +629,21 @@ mod tests {
         node.status = crate::models::AgentStatus::Errored;
         node.error_message = message.map(str::to_owned);
         node
+    }
+
+    #[test]
+    fn compacting_is_reported_only_while_the_node_compacts() {
+        let mut node = crate::models::AgentNode::new("a".into(), "A".into(), None, None, None);
+        node.status = crate::models::AgentStatus::Executing;
+        node.compaction_tokens = Some(143_263);
+        assert_eq!(compacting(&node), None);
+        node.compacting = true;
+        assert_eq!(
+            compacting(&node),
+            Some(CompactingInfo {
+                token_count: Some(143_263)
+            })
+        );
     }
 
     #[test]

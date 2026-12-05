@@ -493,9 +493,10 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
         SseEvent::WorkstreamDissolved { workstream } => {
             handle_workstream_dissolved(ctx, workstream)
         }
-        SseEvent::AgentCompactionStarted { agent_id, .. } => {
-            handle_compaction_started(ctx, agent_id)
-        }
+        SseEvent::AgentCompactionStarted {
+            agent_id,
+            token_count,
+        } => handle_compaction_started(ctx, agent_id, token_count),
         SseEvent::AgentCompactionCompleted {
             agent_id,
             summary_len,

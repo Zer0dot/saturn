@@ -227,7 +227,11 @@ pub enum SseEvent {
 
     // compaction_started/completed lack the `agent_` prefix — don't normalize.
     #[serde(rename = "compaction_started")]
-    AgentCompactionStarted { agent_id: String },
+    AgentCompactionStarted {
+        agent_id: String,
+        #[serde(default)]
+        token_count: Option<u64>,
+    },
 
     #[serde(rename = "compaction_completed")]
     AgentCompactionCompleted {
@@ -726,6 +730,20 @@ mod tests {
             }
             other => panic!("wrong variant: {other:?}"),
         }
+    }
+
+    #[test]
+    fn compaction_started_carries_the_token_count() {
+        let parse = |json| match serde_json::from_str::<SseEvent>(json).unwrap() {
+            SseEvent::AgentCompactionStarted { token_count, .. } => token_count,
+            other => panic!("wrong variant: {other:?}"),
+        };
+        let json = r#"{"type":"compaction_started","agent_id":"a1","token_count":143263}"#;
+        assert_eq!(parse(json), Some(143_263));
+        assert_eq!(
+            parse(r#"{"type":"compaction_started","agent_id":"a1"}"#),
+            None
+        );
     }
 
     #[test]

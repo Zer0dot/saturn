@@ -487,6 +487,22 @@ pub(super) fn handle_agent_updated(ctx: SseSignals, id: String, title: String) {
     *revision = revision.wrapping_add(1);
 }
 
+fn apply_status(node: &mut AgentNode, new_status: AgentStatus) {
+    // Keep `interrupted` through the post-interrupt idle tick; clear on resume.
+    if new_status == AgentStatus::Executing {
+        node.interrupted = false;
+    }
+    // Mirror Saturn's atomic clear: leaving errored drops the banner too.
+    if new_status != AgentStatus::Errored {
+        node.error_message = None;
+    }
+    // A terminated turn never sends its compaction terminal event.
+    if new_status == AgentStatus::Terminated {
+        node.clear_compaction();
+    }
+    node.status = new_status;
+}
+
 pub(super) fn handle_status_changed(ctx: SseSignals, id: String, status: String) {
     let SseSignals {
         mut graph,
@@ -507,15 +523,7 @@ pub(super) fn handle_status_changed(ctx: SseSignals, id: String, status: String)
     let mut g = graph.write();
     if let Some(node) = g.nodes.get_mut(&id) {
         let prev = node.status.label();
-        // Keep `interrupted` through the post-interrupt idle tick; clear on resume.
-        if new_status == AgentStatus::Executing {
-            node.interrupted = false;
-        }
-        // Mirror Saturn's atomic clear: leaving errored drops the banner too.
-        if new_status != AgentStatus::Errored {
-            node.error_message = None;
-        }
-        node.status = new_status.clone();
+        apply_status(node, new_status.clone());
         crate::trace!(
             "[status] status_changed id={} {} -> {}",
             id,
@@ -548,7 +556,7 @@ pub(super) fn handle_agent_errored(ctx: SseSignals, id: String, error_message: S
         node.error_message = Some(error_message);
         // Belt-and-braces: compaction always emits a terminal event, but a
         // dropped SSE frame would otherwise leave the ring lit for good.
-        node.compacting = false;
+        node.clear_compaction();
         crate::trace!("[status] errored id={} {} -> errored", id, prev);
     } else {
         crate::trace_warn!("[status] errored id={} (node not in graph)", id);
@@ -575,11 +583,20 @@ pub(super) fn handle_provider_error(ctx: SseSignals, id: String, detail: String,
     toasts.write().push(ToastKind::Error, msg);
 }
 
-pub(super) fn handle_compaction_started(ctx: SseSignals, agent_id: String) {
+pub(super) fn handle_compaction_started(
+    ctx: SseSignals,
+    agent_id: String,
+    token_count: Option<u64>,
+) {
     let SseSignals { mut graph, .. } = ctx;
-    let mut g = graph.write();
-    if let Some(node) = g.nodes.get_mut(&agent_id) {
+    start_compacting(&mut graph.write(), &agent_id, token_count);
+}
+
+/// Light the compaction ring and keep the reported history size.
+pub(super) fn start_compacting(graph: &mut GraphState, agent_id: &str, token_count: Option<u64>) {
+    if let Some(node) = graph.nodes.get_mut(agent_id) {
         node.compacting = true;
+        node.compaction_tokens = token_count;
     }
 }
 
@@ -589,12 +606,7 @@ pub(super) fn handle_compaction_completed(ctx: SseSignals, agent_id: String, sum
         mut history_stream,
         ..
     } = ctx;
-    {
-        let mut g = graph.write();
-        if let Some(node) = g.nodes.get_mut(&agent_id) {
-            node.compacting = false;
-        }
-    }
+    clear_compacting(&mut graph.write(), &agent_id);
     // Only a rewrite invalidates: the cached view can't hold stale rows when
     // nothing moved, and resetting it would collapse the reader's open tool
     // calls and scroll position for an attempt that changed nothing.
@@ -616,14 +628,14 @@ pub(super) fn handle_history_reverted(ctx: SseSignals, agent_id: String) {
 /// stale — Saturn drops the stream on broadcast lag, which is how it sticks.
 pub(super) fn clear_all_compacting(graph: &mut GraphState) {
     for node in graph.nodes.values_mut() {
-        node.compacting = false;
+        node.clear_compaction();
     }
 }
 
 /// Clear the compaction ring for one node; no-op when the node is gone.
 pub(super) fn clear_compacting(graph: &mut GraphState, agent_id: &str) {
     if let Some(node) = graph.nodes.get_mut(agent_id) {
-        node.compacting = false;
+        node.clear_compaction();
     }
 }
 
@@ -986,5 +998,42 @@ mod tests {
         assert!(!graph.nodes["a1"].compacting);
 
         clear_compacting(&mut graph, "gone");
+    }
+
+    #[test]
+    fn compaction_token_count_lives_only_while_compacting() {
+        let mut graph = GraphState::default();
+        for id in ["a1", "a2"] {
+            graph.nodes.insert(
+                id.to_string(),
+                AgentNode::new(id.into(), "A".into(), None, None, None),
+            );
+        }
+
+        start_compacting(&mut graph, "a1", Some(143_263));
+        assert!(graph.nodes["a1"].compacting);
+        assert_eq!(graph.nodes["a1"].compaction_tokens, Some(143_263));
+        clear_compacting(&mut graph, "a1");
+        assert_eq!(graph.nodes["a1"].compaction_tokens, None);
+
+        start_compacting(&mut graph, "a2", Some(9));
+        clear_all_compacting(&mut graph);
+        assert_eq!(graph.nodes["a2"].compaction_tokens, None);
+
+        start_compacting(&mut graph, "gone", Some(1));
+        assert!(!graph.nodes.contains_key("gone"));
+        assert_eq!(graph.nodes.len(), 2);
+    }
+
+    #[test]
+    fn terminated_status_clears_a_lit_compaction() {
+        let mut node = AgentNode::new("a".into(), "A".into(), None, None, None);
+        node.compacting = true;
+        node.compaction_tokens = Some(5);
+        apply_status(&mut node, AgentStatus::Idle);
+        assert!(node.compacting);
+        apply_status(&mut node, AgentStatus::Terminated);
+        assert!(!node.compacting);
+        assert_eq!(node.compaction_tokens, None);
     }
 }

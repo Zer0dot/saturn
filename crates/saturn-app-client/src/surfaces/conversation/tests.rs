@@ -23,6 +23,7 @@ fn conversation() -> ConversationDisplay {
     ConversationDisplay {
         older_cursor: None,
         working: false,
+        compacting: None,
         id: "history-test".into(),
         agent_name: "Atlas".into(),
         viewer_id: "viewer".into(),
@@ -1118,6 +1119,69 @@ fn working_is_a_bottom_status_before_any_token_or_tool_text() {
     assert_eq!(html.matches("Working…").count(), 1);
     assert!(html.contains("role=\"status\" aria-live=\"polite\""));
     assert!(html.find("cv-transcript-content").unwrap() < html.find("cv-working").unwrap());
+}
+
+#[test]
+fn compacting_replaces_working_and_reuses_the_cassini_planet() {
+    let html = render(|| {
+        let mut display = conversation();
+        display.working = true;
+        display.compacting = Some(CompactingInfo {
+            token_count: Some(143_263),
+        });
+        rsx! { Conversation { display, on_intent: |_| {} } }
+    });
+    assert!(html.contains("class=\"cv-working\" role=\"status\" aria-live=\"polite\""));
+    assert!(html.contains(">Compacting<"));
+    assert!(html.contains(
+        "<span class=\"cv-sr-only\">, </span><span aria-hidden=\"true\"> · </span>143k tokens"
+    ));
+    assert!(!html.contains("Working…"));
+    assert!(html.contains("cv-compacting-glyph"));
+    assert_eq!(html.matches("class=\"cv-cassini-planet\"").count(), 1);
+    assert_eq!(html.matches("class=\"cv-compacting-chip\"").count(), 3);
+}
+
+#[test]
+fn compacting_without_a_token_count_omits_the_suffix() {
+    let html = render(|| {
+        let mut display = conversation();
+        display.compacting = Some(CompactingInfo::default());
+        rsx! { Conversation { display, on_intent: |_| {} } }
+    });
+    assert!(html.contains(">Compacting<"));
+    assert!(!html.contains("tokens"));
+    assert!(!html.contains("cv-working-idle"));
+}
+
+#[test]
+fn compacting_glyph_keeps_the_working_box_and_lets_the_light_through_the_ink() {
+    let css = include_str!("../../../assets/ui-conversation.css");
+    let rule = |selector: &str| {
+        let start = css.find(&format!("{selector} {{")).unwrap();
+        css[start..start + css[start..].find('}').unwrap()].to_owned()
+    };
+    // A sized glyph shifts the label when the status flips to compacting.
+    assert!(!css.contains(".cv-compacting-glyph {"));
+    // The amber fallback colour must not hide the background-clip sheen.
+    let sheen = rule("  .saturn-ui .ui-conversation .cv-working-ink.cv-compacting-ink");
+    assert!(sheen.contains("color:transparent"), "{sheen}");
+}
+
+#[test]
+fn compacting_token_counts_read_as_compact_labels() {
+    let label = |token_count| CompactingInfo { token_count }.tokens_label();
+    assert_eq!(label(Some(143_263)).as_deref(), Some("143k"));
+    assert_eq!(label(Some(950)).as_deref(), Some("950"));
+    assert_eq!(label(Some(1_500)).as_deref(), Some("2k"));
+    assert_eq!(label(Some(0)).as_deref(), Some("0"));
+    assert_eq!(label(Some(999)).as_deref(), Some("999"));
+    assert_eq!(label(Some(1_000)).as_deref(), Some("1k"));
+    assert_eq!(label(Some(999_499)).as_deref(), Some("999k"));
+    assert_eq!(label(Some(999_500)).as_deref(), Some("1M"));
+    assert_eq!(label(Some(2_000_000)).as_deref(), Some("2M"));
+    assert_eq!(label(Some(1_260_000)).as_deref(), Some("1.3M"));
+    assert_eq!(label(None), None);
 }
 
 #[test]

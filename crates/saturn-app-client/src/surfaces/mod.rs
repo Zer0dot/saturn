@@ -1,6 +1,7 @@
 //! Controlled application views. Runtime adapters stay outside this module.
 
 mod cassini;
+mod compacting;
 pub mod conversation;
 pub mod loadout;
 pub mod settings;

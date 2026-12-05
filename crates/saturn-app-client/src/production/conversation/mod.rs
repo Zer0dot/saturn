@@ -478,6 +478,11 @@ pub(super) fn use_conversation(
     let conversation_display = history::use_display(history.clone(), asks, visible_stream);
     let mut conversation = conversation_display();
     conversation.working = agent_working;
+    conversation.compacting = graph
+        .read()
+        .nodes
+        .get(&key)
+        .and_then(projection::compacting);
     if let Some(id) = &selected {
         conversation.entries.extend(answers.entries(id));
     }

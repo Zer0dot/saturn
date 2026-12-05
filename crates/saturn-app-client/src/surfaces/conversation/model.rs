@@ -4,6 +4,8 @@ use dioxus::prelude::*;
 pub struct ConversationDisplay {
     pub older_cursor: Option<OlderCursor>,
     pub working: bool,
+    /// Outranks `working` in the status row while history is being compacted.
+    pub compacting: Option<CompactingInfo>,
     pub id: String,
     pub agent_name: String,
     pub viewer_id: String,
@@ -13,6 +15,25 @@ pub struct ConversationDisplay {
     pub history: HistoryState,
     pub reconnecting: bool,
     pub scroll: ScrollState,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompactingInfo {
+    pub token_count: Option<u64>,
+}
+
+impl CompactingInfo {
+    /// Compact token count such as `143k`; `None` when the count is unknown.
+    pub fn tokens_label(self) -> Option<String> {
+        let count = self.token_count?;
+        let tenths = (count + 50_000) / 100_000;
+        Some(match count {
+            0..1_000 => count.to_string(),
+            1_000..999_500 => format!("{}k", (count + 500) / 1_000),
+            _ if tenths % 10 == 0 => format!("{}M", tenths / 10),
+            _ => format!("{}.{}M", tenths / 10, tenths % 10),
+        })
+    }
 }
 
 /// Canonical persisted history metadata; never inferred from optimistic or stream rows.

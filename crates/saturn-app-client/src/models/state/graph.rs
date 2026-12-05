@@ -46,7 +46,7 @@ impl GraphState {
             node.error_message = None;
             node.interrupted = false;
             // No compaction event will ever arrive for the terminated turn.
-            node.compacting = false;
+            node.clear_compaction();
             node.removal_deadline = None;
         }
     }
@@ -66,6 +66,7 @@ impl GraphState {
         self.nodes.get_mut(id).and_then(|node| {
             node.status = AgentStatus::Terminated;
             node.removal_deadline = Some(deadline);
+            node.clear_compaction();
             node.workstream.take()
         })
     }
@@ -306,6 +307,7 @@ mod tests {
         // A ring left lit by the terminated turn: no compaction event for it
         // will ever arrive, so restore is the last chance to clear it.
         n.compacting = true;
+        n.compaction_tokens = Some(7);
         // Restore must disarm the linger sweep or the revived node vanishes.
         n.removal_deadline = Some(1.0);
         g.nodes.insert(n.id.clone(), n);
@@ -317,6 +319,7 @@ mod tests {
         assert_eq!(restored.error_message, None);
         assert!(!restored.interrupted);
         assert!(!restored.compacting);
+        assert_eq!(restored.compaction_tokens, None);
         assert_eq!(restored.removal_deadline, None);
     }
 
@@ -360,11 +363,15 @@ mod tests {
         let mut g = GraphState::default();
         let mut n = node("a", AgentStatus::Idle);
         n.workstream = Some("ws".into());
+        n.compacting = true;
+        n.compaction_tokens = Some(7);
         g.nodes.insert(n.id.clone(), n);
 
         assert_eq!(g.mark_terminated("a", 99.0), Some("ws".into()));
         let marked = &g.nodes["a"];
         assert_eq!(marked.status, AgentStatus::Terminated);
+        assert!(!marked.compacting);
+        assert_eq!(marked.compaction_tokens, None);
         assert_eq!(marked.removal_deadline, Some(99.0));
         assert_eq!(marked.workstream, None);
     }

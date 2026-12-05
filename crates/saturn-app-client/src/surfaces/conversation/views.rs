@@ -196,7 +196,7 @@ pub fn Conversation(
                 for (index, entry) in display.entries.iter().enumerate() {
                     div { key: "{entry.id()}", class: if matches!(entry, TranscriptEntry::Human(_) | TranscriptEntry::LocalHuman { .. } | TranscriptEntry::Assistant { .. }) { "cv-entry cv-message-entry" } else if matches!(entry, TranscriptEntry::Ask(_)) { "cv-entry cv-ask-entry" } else { "cv-entry" }, "data-entry-id": entry.id(),
                         if index == request_tail {
-                            WorkingStatus { working: display.working }
+                            WorkingStatus { working: display.working, compacting: display.compacting }
                         }
                         match entry {
                             TranscriptEntry::Human(message) => rsx! {
@@ -240,8 +240,8 @@ pub fn Conversation(
                         }
                     }
                 }
-                if display.working && !trailing_requests {
-                    WorkingStatus { working: true }
+                if (display.working || display.compacting.is_some()) && !trailing_requests {
+                    WorkingStatus { working: display.working, compacting: display.compacting }
                 }
                 if !display.queue.is_empty() {
                 section { class: "cv-entry cv-queue", id: queue_id.clone(), aria_label: "Queued messages",
@@ -1055,10 +1055,23 @@ fn AgentAskBody(ask: AgentAsk, on_intent: Option<EventHandler<ConversationIntent
 
 /// The agent's working status. Idle, it keeps its height as an empty slot.
 #[component]
-fn WorkingStatus(working: bool) -> Element {
+fn WorkingStatus(working: bool, compacting: Option<CompactingInfo>) -> Element {
+    let active = working || compacting.is_some();
     rsx! {
-        div { class: if working { "cv-working" } else { "cv-working cv-working-idle" }, role: "status", aria_live: "polite",
-            if working {
+        div { class: if active { "cv-working" } else { "cv-working cv-working-idle" }, role: "status", aria_live: "polite",
+            if let Some(info) = compacting {
+                crate::surfaces::compacting::CompactingGlyph {}
+                span { class: "cv-working-label cv-compacting-label",
+                    span { class: "cv-working-ink cv-compacting-ink", style: crate::surfaces::cassini::initial_ink_style(), "Compacting" }
+                    if let Some(tokens) = info.tokens_label() {
+                        span { class: "cv-compacting-tokens",
+                            span { class: "cv-sr-only", ", " }
+                            span { aria_hidden: "true", " · " }
+                            "{tokens} tokens"
+                        }
+                    }
+                }
+            } else if working {
                 span { class: "cv-working-planet", aria_hidden: "true",
                     crate::surfaces::cassini::CassiniOrbit {}
                 }

@@ -202,8 +202,49 @@
 @supports ((background-clip:text) or (-webkit-background-clip:text)) {
   .saturn-ui .ui-conversation .cv-working-ink { background:conic-gradient(from var(--cv-light-edge,67deg) at var(--cv-light-x,-11px) var(--cv-light-y,6px),#e1bc83 0deg,#e8c58d 6deg,#f5dca9 13deg,#fff0c9 19deg,#fff8e3 24deg,#fff0c9 29deg,#f5dca9 35deg,#e8c58d 42deg,#e1bc83 48deg,#e1bc83 360deg); background-clip:text; -webkit-background-clip:text; color:transparent; }
 }
+/* Compacting: chips press into a pill that tilts into the Cassini ring. */
+.saturn-ui .ui-conversation .cv-compacting-fx { position:absolute; top:-2px; left:-3px; width:28px; height:20px; overflow:visible; pointer-events:none; }
+.saturn-ui .ui-conversation .cv-compacting-glyph > .cv-cassini-planet { position:absolute; left:0; top:0; transform-origin:50% 50%; animation:cv-compact-planet 3s infinite; }
+.saturn-ui .ui-conversation .cv-compacting-halo { opacity:.4; animation:cv-compact-halo 3s ease-out infinite; }
+.saturn-ui .ui-conversation .cv-compacting-chip { transform-box:fill-box; transform-origin:50% 50%; opacity:0; animation:cv-compact-chip 3s infinite; animation-delay:var(--cv-delay,0s); }
+.saturn-ui .ui-conversation .cv-compacting-pill { transform-origin:0 0; opacity:0; animation:cv-compact-pill 3s infinite; }
+.saturn-ui .ui-conversation .cv-compacting-shine { fill:#fff8e3; opacity:.75; transform:translateX(-64px); animation:cv-compact-shine 3s cubic-bezier(.4,0,.2,1) infinite; }
+.saturn-ui .ui-conversation .cv-compacting-label { white-space:nowrap; }
+.saturn-ui .ui-conversation .cv-compacting-ink { color:#d9a55a; }
+.saturn-ui .ui-conversation .cv-compacting-tokens { color:#9a7a4c; font-variant-numeric:tabular-nums; white-space:pre; }
+@keyframes cv-compact-chip {
+  0% { opacity:0; transform:translateY(-14px); animation-timing-function:cubic-bezier(.2,.8,.3,1); }
+  8% { opacity:1; transform:translateY(2px); }
+  12%,29% { opacity:1; transform:translateY(0); animation-timing-function:ease-in-out; }
+  35% { opacity:1; transform:translateY(calc(var(--cv-press,0px) * -.16)); animation-timing-function:cubic-bezier(.7,0,.9,.5); }
+  43% { opacity:1; transform:translateY(var(--cv-press,0px)) scale(.86,.9); }
+  46%,100% { opacity:0; transform:translateY(var(--cv-press,0px)) scale(.86,.9); }
+}
+@keyframes cv-compact-shine { 0%,53% { transform:translateX(-64px); } 68%,100% { transform:translateX(64px); } }
+@keyframes cv-compact-pill {
+  0%,46% { opacity:0; transform:rotate(0deg) scale(.7,1.4); animation-timing-function:cubic-bezier(.2,.8,.3,1); }
+  52% { opacity:1; transform:rotate(0deg) scale(1.12,.8); animation-timing-function:ease-in-out; }
+  57% { opacity:1; transform:rotate(0deg) scale(.97,1.06); }
+  61%,67% { opacity:1; transform:rotate(0deg) scale(1); animation-timing-function:cubic-bezier(.6,0,.3,1); }
+  77%,100% { opacity:0; transform:rotate(-20deg) scale(1.2,.45); }
+}
+@keyframes cv-compact-planet {
+  0%,67% { opacity:0; transform:scale(.4); animation-timing-function:cubic-bezier(.2,.8,.3,1); }
+  77% { opacity:1; transform:scale(1.09); animation-timing-function:ease-in-out; }
+  82%,93% { opacity:1; transform:scale(1); animation-timing-function:cubic-bezier(.6,0,.8,.3); }
+  100% { opacity:0; transform:scale(.6); }
+}
+@keyframes cv-compact-halo { 0%,46% { opacity:0; } 54% { opacity:1; } 70% { opacity:.45; } 80% { opacity:.8; } 93% { opacity:.3; } 100% { opacity:0; } }
+/* Static frame: the planet under a soft halo, chips and pill hidden. */
+@media (prefers-reduced-motion:reduce) {
+  .saturn-ui .ui-conversation .cv-compacting-glyph *, .saturn-ui .ui-conversation .cv-compacting-glyph > .cv-cassini-planet { animation:none; }
+}
+@supports ((background-clip:text) or (-webkit-background-clip:text)) {
+  .saturn-ui .ui-conversation .cv-working-ink.cv-compacting-ink { color:transparent; background-image:conic-gradient(from var(--cv-light-edge,67deg) at var(--cv-light-x,-11px) var(--cv-light-y,6px),#c98a3a 0deg,#dca35a 6deg,#f0c27e 13deg,#f8dcaa 19deg,#fff3d6 24deg,#f8dcaa 29deg,#f0c27e 35deg,#dca35a 42deg,#c98a3a 48deg,#c98a3a 360deg); }
+}
 @media(forced-colors:active) {
-  .saturn-ui .ui-conversation .cv-working-ink { color:CanvasText; background:none; }
+  .saturn-ui .ui-conversation .cv-working-ink, .saturn-ui .ui-conversation .cv-working-ink.cv-compacting-ink { color:CanvasText; background:none; }
+  .saturn-ui .ui-conversation .cv-compacting-tokens { color:CanvasText; }
 }
 .saturn-ui .ui-conversation .cv-fork-button { display:inline-flex; align-items:center; gap:5px; min-height:27px; border:0; border-radius:5px; padding:3px 7px; background:transparent; color:var(--ui-muted); white-space:nowrap; font:inherit; font-size:11px; }
 .saturn-ui .ui-conversation .cv-fork-button svg { width:14px; height:14px; }
