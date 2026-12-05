@@ -293,40 +293,26 @@ pub async fn update_watcher_after_poll(
         None => "",
     };
 
-    let sql = if last_fire_at.is_some() {
-        format!(
-            "UPDATE integrations SET \
-                next_fire_at = ?, \
-                last_fire_at = ?, \
-                config = json_set(config, \
-                    '$.last_polled_at', ?, \
-                    '$.consecutive_errors', ?, \
-                    '$.last_errors', json(?), \
-                    '$.last_errors_version', 1, \
-                    '$.last_poll_outcome', ?, \
-                    '$.last_poll_output', ?, \
-                    '$.last_poll_duration_ms', ?{enabled}), \
-                updated_at = ? \
-             WHERE id = ?",
-            enabled = enabled_clause
-        )
+    let last_fire_clause = if last_fire_at.is_some() {
+        "last_fire_at = ?, "
     } else {
-        format!(
-            "UPDATE integrations SET \
-                next_fire_at = ?, \
-                config = json_set(config, \
-                    '$.last_polled_at', ?, \
-                    '$.consecutive_errors', ?, \
-                    '$.last_errors', json(?), \
-                    '$.last_errors_version', 1, \
-                    '$.last_poll_outcome', ?, \
-                    '$.last_poll_output', ?, \
-                    '$.last_poll_duration_ms', ?{enabled}), \
-                updated_at = ? \
-             WHERE id = ?",
-            enabled = enabled_clause
-        )
+        ""
     };
+    let sql = format!(
+        "UPDATE integrations SET \
+            next_fire_at = ?, \
+            {last_fire_clause}\
+            config = json_set(config, \
+                '$.last_polled_at', ?, \
+                '$.consecutive_errors', ?, \
+                '$.last_errors', json(?), \
+                '$.last_errors_version', 1, \
+                '$.last_poll_outcome', ?, \
+                '$.last_poll_output', ?, \
+                '$.last_poll_duration_ms', ?{enabled_clause}), \
+            updated_at = ? \
+         WHERE id = ?"
+    );
 
     let mut q = sqlx::query(&sql).bind(next_fire_at);
     if let Some(lfa) = last_fire_at {

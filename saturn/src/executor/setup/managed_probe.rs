@@ -150,8 +150,8 @@ pub(crate) async fn run(bash: crate::config::BashConfig) {
     )
     .await
     .unwrap();
-    // R2-1 uses the actual dispatched binary read_file, not merely a helper
-    // length assertion. Keep the oversized fixture small (a 1 MiB sparse inode).
+    // Exercises the dispatched binary read_file, not a helper length check;
+    // the oversized fixture is a 1 MiB sparse inode.
     let bounded = format!("/data/workspace/read-limit-{}.png", uuid::Uuid::new_v4());
     let write_path = bounded.clone();
     crate::tools::agent_fs::with_agent_fs(config.tools.bash.user.as_deref(), move || {

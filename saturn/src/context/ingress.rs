@@ -249,8 +249,8 @@ fn automatic_provenance(
         let Ok(key) = serde_json::to_string(&message) else {
             continue;
         };
-        // Same first-match rule as the former ordered Vec::find. Never let a
-        // duplicate later row replace its authoritative paths or payload.
+        // First match wins: a duplicate later row never replaces the
+        // authoritative paths or payload.
         provenance.entry(key).or_insert((paths, payload));
     }
     provenance

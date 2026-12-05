@@ -43,7 +43,6 @@ impl SectionTarget {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SectionGuardCommand {
     Discard(String),
-    Reload(String),
 }
 
 pub struct SectionsOutput {

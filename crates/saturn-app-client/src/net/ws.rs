@@ -109,7 +109,6 @@ struct ConnectedUser {
     user_id: String,
 }
 
-/// All context signals needed by WebSocket handlers.
 #[derive(Clone, Copy)]
 pub struct WsSignals {
     pub presence: Signal<PresenceState>,
@@ -200,7 +199,6 @@ fn do_connect(
         }
     };
 
-    // onopen
     {
         let retry = retry.clone();
         let onopen = Closure::<dyn FnMut()>::new(move || {
@@ -214,7 +212,6 @@ fn do_connect(
         onopen.forget();
     }
 
-    // onmessage
     {
         let onmessage =
             Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |evt: web_sys::MessageEvent| {
@@ -230,7 +227,6 @@ fn do_connect(
         onmessage.forget();
     }
 
-    // onclose
     {
         let retry = retry.clone();
         let onclose = Closure::<dyn FnMut()>::new(move || {
@@ -243,7 +239,6 @@ fn do_connect(
         onclose.forget();
     }
 
-    // onerror
     {
         let onerror = Closure::<dyn FnMut()>::new(move || {
             // onclose fires after onerror, so reconnect happens there
@@ -331,7 +326,6 @@ fn handle_message(
                             us.users.insert(u.id.clone(), u.clone());
                         }
                         drop(us);
-                        // Patch cursor display names
                         let mut p = presence.write();
                         for u in &user_list {
                             if let Some(cursor) = p.cursors.get_mut(&u.id) {
@@ -368,7 +362,6 @@ fn handle_message(
                         for u in &user_list {
                             us.users.insert(u.id.clone(), u.clone());
                         }
-                        // Patch the cursor now that we have the name
                         if let Some(u) = user_list.iter().find(|u| u.id == uid) {
                             let mut p = presence.write();
                             if let Some(cursor) = p.cursors.get_mut(&uid) {

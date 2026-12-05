@@ -58,7 +58,6 @@ pub fn format_local_datetime(timestamp: f64) -> String {
     date.to_locale_string("en-US", &opts).into()
 }
 
-/// Format a byte count as a human-readable size string.
 pub fn format_file_size(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{bytes} B")

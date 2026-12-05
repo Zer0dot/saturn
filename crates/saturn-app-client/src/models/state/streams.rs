@@ -393,8 +393,7 @@ mod merge_history_tests {
 
     #[test]
     fn identical_content_same_second_distinct_seq_both_kept() {
-        // The regression: two byte-identical messages in the same epoch
-        // second used to collapse under full-struct equality.
+        // Full-struct equality would collapse byte-identical same-second rows.
         let mut cur = vec![entry(Some(5), "same", 100.0)];
         let inserted = merge_history_entries(&mut cur, vec![entry(Some(6), "same", 100.0)]);
         assert_eq!(inserted.len(), 1);

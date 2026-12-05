@@ -72,9 +72,6 @@ pub struct CustomModel {
     pub provider_id: String,
     pub model_id: String,
     pub display_label: String,
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub tier_hint: Option<String>,
     #[allow(dead_code)]
     pub created_at: i64,
 }

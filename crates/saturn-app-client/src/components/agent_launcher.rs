@@ -33,7 +33,6 @@ fn LauncherInner() -> Element {
     let mut query = use_signal(String::new);
     let mut selected_idx = use_signal(|| 0usize);
 
-    // Focus the input once, after mount
     use_hook(|| {
         let cb = wasm_bindgen::closure::Closure::once(move || {
             if let Some(el) = web_sys::window()

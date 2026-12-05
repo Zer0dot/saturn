@@ -405,10 +405,9 @@ pub enum SystemEvent {
         /// follow-up `/users` round-trip.
         set_by_user_id: String,
     },
-    /// Dispatchable model set (`GET /api/v1/models`) may have changed; fires
-    /// alongside `ProviderKeyUpdated` on every BYOK set/remove, `provider`
-    /// naming the mutated slot. Any future mutator of the dispatchable set
-    /// MUST also emit this event — today only `/api/v1/provider-keys` does.
+    /// Dispatchable model set (`GET /api/v1/models`) may have changed;
+    /// `provider` names the mutated slot. Every mutator of that set must
+    /// emit this event.
     ModelsUpdated {
         /// BYOK provider slot mutated; matches paired `ProviderKeyUpdated.provider`.
         provider: String,
@@ -598,9 +597,10 @@ pub fn emit_message_sent_with_payload(
     );
 }
 
-/// Serialize a ChatMessage as an `AgentHistoryUpdated` entry, stamping the persisted row's `seq` + `created_at` so the SSE payload matches a later REST fetch for the same row (clients dedup on `seq`; a re-stamped timestamp could straddle a second boundary).
-///
-/// `None` when the message can't serialize to a JSON object — the caller must skip the emit rather than broadcast a bare `null`, which clients can't deserialize and would silently drop (the row stays reachable via REST).
+/// Serialize a ChatMessage as an `AgentHistoryUpdated` entry stamped with the
+/// persisted row's `seq` + `created_at`, so the SSE payload matches a later
+/// REST fetch (clients dedup on `seq`). `None` when it isn't a JSON object:
+/// skip the emit, since clients silently drop a bare `null` entry.
 pub fn history_entry_json(
     message: &genai::chat::ChatMessage,
     from_label: &str,
@@ -616,7 +616,8 @@ pub fn history_entry_json(
     stamp_history_entry(value, from_label, row)
 }
 
-/// Stamp identity/`from` onto a serialized entry; `None` if it isn't a JSON object (a scalar/`null` entry would fail client deserialization and be silently dropped).
+/// Stamp identity/`from` onto a serialized entry; `None` if it isn't a JSON
+/// object.
 fn stamp_history_entry(
     mut entry: serde_json::Value,
     from_label: &str,
@@ -720,7 +721,8 @@ mod tests {
         );
     }
 
-    /// Single serializer behind every `agent.history_updated` emit; the entry must carry the persisted row's `seq`/`created_at` verbatim, else it diverges from a later REST fetch and breaks client dedup.
+    /// The entry must carry the persisted row's `seq`/`created_at` verbatim,
+    /// else it diverges from a later REST fetch and breaks client dedup.
     #[test]
     fn history_entry_json_stamps_persisted_row_identity() {
         let msg = genai::chat::ChatMessage::user("hello");
@@ -746,7 +748,8 @@ mod tests {
         );
     }
 
-    /// A non-object serialization must yield `None` so the caller skips the emit — broadcasting a bare `null`/scalar entry fails client deserialization and silently drops the event.
+    /// A non-object serialization must yield `None` so the caller skips the
+    /// emit; clients silently drop a bare `null`/scalar entry.
     #[test]
     fn stamp_history_entry_skips_non_object_instead_of_broadcasting_null() {
         let row = crate::db::AppendedHistoryRow {

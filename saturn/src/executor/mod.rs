@@ -96,13 +96,10 @@ use tracing::info;
 
 /// Shared dependencies for one agent execution; cheap to own (mostly Arc-backed).
 pub struct ExecutorContext {
-    /// SQLite connection pool (Arc internally).
     pub pool: SqlitePool,
-    /// Model identifier for LLM calls.
     pub model: Arc<String>,
     /// Reasoning effort (off/low/medium/high/xhigh/max); no-op for non-reasoning models.
     pub reasoning_effort: Arc<String>,
-    /// Tool execution settings (max rounds, timeouts, etc.).
     pub tools_config: ToolsConfig,
     /// Workspace isolation settings, used to clean up per-agent worktrees on terminate.
     pub workspace_config: crate::config::WorkspaceConfig,
@@ -114,7 +111,6 @@ pub struct ExecutorContext {
     pub skills_config: crate::config::SkillsConfig,
     /// HTTP API server config; `create_inbound_webhook` uses it to mint reachable URLs.
     pub api_config: crate::config::ApiConfig,
-    /// Context window management settings (compaction thresholds).
     pub context_config: ContextConfig,
     /// Model's own output cap from provider discovery; bounds the `max_tokens`
     /// reservation, which window headroom alone would let exceed it. `None` =
@@ -122,15 +118,11 @@ pub struct ExecutorContext {
     pub max_output_tokens: Option<u32>,
     /// User's per-model output limit; wins over `max_output_tokens`.
     pub max_output_override: Option<u32>,
-    /// Directory path for uploaded files.
     pub uploads_dir: String,
-    /// Broadcast channel for SSE events.
     pub events: broadcast::Sender<SystemEvent>,
-    /// Filesystem sandbox policy for tool execution.
     pub sandbox: Arc<SandboxPolicy>,
     /// Paths that agents are forbidden to access via file tools.
     pub protected_paths: Arc<ProtectedPaths>,
-    /// genai client for LLM streaming.
     pub client: Client,
     /// Tier→model map for spawn_agent; snapshotted at dispatch, not mid-turn.
     pub resolved_tiers: Arc<ResolvedTiers>,
@@ -467,12 +459,9 @@ impl ExecutorContext {
             .build_message_history(agent, &batch, history, &github, retry, interrupt_rx)
             .await?;
 
-        // Re-dispatch of a batch a prior attempt fully persisted AND answered
-        // (halt/crash struck before mark-processed): calling the LLM would
-        // send a request ending in that assistant answer (prefill 400) and
-        // generate a spurious extra turn. Mark processed and end. The
-        // delivery check keeps a later message's answer (e.g. an
-        // urgency-jumped priority turn) from being mistaken for this batch's.
+        // A prior attempt persisted and answered this batch before marking it
+        // processed; an LLM call would end in that answer (prefill 400). The
+        // delivery check excludes a later message's answer.
         if appended == 0 && utilities::batch_already_answered(&messages) {
             let batch_ids: Vec<String> = batch.iter().map(|i| i.message.id.clone()).collect();
             if !self

@@ -78,7 +78,6 @@ fn parse_questions(args: &Value) -> Result<Vec<Value>, String> {
     }
 }
 
-/// Parses `questions`; pure so the batch contract is unit-testable standalone.
 fn parse_sub_questions(questions: &[Value]) -> Result<Vec<crate::db::SubQuestion>, String> {
     let mut subs = Vec::with_capacity(questions.len());
     for q in questions {
@@ -325,7 +324,7 @@ mod parse_questions_tests {
 
     #[test]
     fn tolerates_a_json_encoded_string_array() {
-        // The incident payload shape: the model double-encoded the array.
+        // The model double-encoded the array.
         let args = json!({"questions": "[{\"question\": \"Which?\", \"options\": [\"a\"]}]"});
         let qs = parse_questions(&args).unwrap();
         assert_eq!(qs[0]["question"], "Which?");

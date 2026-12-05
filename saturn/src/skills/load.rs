@@ -1,16 +1,11 @@
-//! Shared load-and-parse path for the skill agent tools.
-//!
-//! Reconciles "DB row exists but disk is missing/malformed": one place fetches
-//! the index row, reads SKILL.md, and parses it. Callers map the typed
-//! [`LoadError`] to their own agent-facing text so each tool's error surface
-//! stays exactly what it was.
+//! Shared load-and-parse path for the skill agent tools: fetch the index row,
+//! read SKILL.md, parse it. Callers render the typed errors as their own text.
 
 use super::{ownership, parser, storage};
 use crate::db::{self, Skill};
 use crate::skills::models::ParsedSkill;
 use std::path::Path;
 
-/// Distinct failure the load path can hit; callers render their own copy.
 pub enum LoadError {
     NotFound,
     Db(sqlx::Error),
@@ -18,8 +13,7 @@ pub enum LoadError {
     Malformed(parser::ParseError),
 }
 
-/// Fetch the index row, read + parse SKILL.md. Returns the row alongside the
-/// parsed disk content so callers reconcile against both.
+/// Fetch the index row, then read + parse SKILL.md.
 pub async fn load_parsed(
     pool: &db::SqlitePool,
     root: &Path,
@@ -72,18 +66,15 @@ pub async fn load_owner_gated(
     }
 }
 
-/// One supporting-file spec ({path, content}) validated + written together.
 pub struct SupportingFile<'a> {
     pub path: &'a str,
     pub content: &'a str,
 }
 
-/// Error from writing supporting files; callers map to their own text.
 pub enum SupportingFileError {
     /// A `files[]` entry was missing string `path`/`content`.
     MissingFields,
     Validation(super::validate::ValidationError),
-    /// Filesystem write failed; carries the offending path + underlying error.
     Write {
         path: String,
         source: storage::StorageError,
@@ -112,7 +103,6 @@ pub fn parse_supporting_files<'a>(
         .collect()
 }
 
-/// Write already-validated supporting files in order.
 pub fn write_validated_supporting_files(
     root: &Path,
     name: &str,
@@ -127,15 +117,4 @@ pub fn write_validated_supporting_files(
         )?;
     }
     Ok(())
-}
-
-/// Validate (path + extension) then write each supporting file, in order.
-pub fn write_supporting_files(
-    root: &Path,
-    name: &str,
-    files: &[serde_json::Value],
-    allowed_extensions: &[String],
-) -> Result<(), SupportingFileError> {
-    let files = parse_supporting_files(files, allowed_extensions)?;
-    write_validated_supporting_files(root, name, &files)
 }

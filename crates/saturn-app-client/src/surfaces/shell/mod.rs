@@ -19,12 +19,8 @@ pub use scene::{StartQuote, StartScene};
 pub use switch::{use_agent_switch, AgentSwitch, GlassHole, SwitchGlass, SwitchSelection};
 
 /// Byte-exact approved v39 art; motion and reduced-motion fallback are separate.
-///
-/// Dioxus CLI 0.7.9 infers image processing from lowercase extensions even when
-/// AssetOptions is Unknown. Its DynamicImage decode/save flattens animated WebP.
-/// Uppercase extensions deliberately select the generic byte-copy branch; keep
-/// these spellings until the CLI provides a verified opaque-file option. Built
-/// and hosted asset hashes/frame counts are checked separately by the gallery smoke.
+/// Uppercase extensions make Dioxus CLI byte-copy; lowercase ones are
+/// re-encoded, which flattens the animated WebP.
 pub const APPROVED_PLANET_MOTION: Asset = asset!("/src/surfaces/shell/art/planet-motion.WEBP");
 pub const APPROVED_PLANET_STILL: Asset = asset!("/src/surfaces/shell/art/planet.PNG");
 

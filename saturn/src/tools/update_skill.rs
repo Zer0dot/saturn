@@ -5,11 +5,12 @@
 //! Mutating, so on the ephemeral deny-list. Pass only fields to change — absent ones
 //! keep their value; `files` adds/overwrites only (use REST per-file DELETE to remove).
 
+use super::create_skill::supporting_file_error;
 use super::skill_body::{resolve_body, select_body_source};
 use super::{ToolContext, ToolResult};
 use crate::db;
 use crate::events::{self, SystemEvent};
-use crate::skills::load::{LoadError, OwnerGate, SupportingFileError};
+use crate::skills::load::{LoadError, OwnerGate};
 use crate::skills::ownership::Denial;
 use crate::skills::storage::SkillSnapshot;
 use crate::skills::{self};
@@ -56,18 +57,6 @@ pub fn tool() -> Tool {
             },
             "required": ["name"]
         }))
-}
-
-fn supporting_file_error(error: SupportingFileError) -> String {
-    match error {
-        SupportingFileError::MissingFields => {
-            "Each entry in 'files' needs string 'path' and 'content'.".into()
-        }
-        SupportingFileError::Validation(error) => error.to_string(),
-        SupportingFileError::Write { path, source } => {
-            format!("Failed to write file '{}': {}", path, source)
-        }
-    }
 }
 
 fn rollback_error(root: &Path, name: &str, snapshot: &SkillSnapshot, error: String) -> ToolResult {

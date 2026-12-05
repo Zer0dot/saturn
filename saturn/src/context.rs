@@ -16,20 +16,15 @@ use tracing::{debug, info, warn};
 
 use crate::interrupt::InterruptCause;
 
-/// Whether the summarizer must stream. The ChatGPT subscription backend —
-/// the only thing Saturn points the Responses wire protocol at — rejects
-/// `stream: false` outright, so a buffered summarizer breaks compaction for
-/// every agent on it. Streaming any other Responses provider is harmless:
-/// agent turns already stream, so one that cannot is unusable regardless.
+/// Whether the summarizer must stream: the ChatGPT subscription backend
+/// (the only Responses-protocol target) rejects `stream: false`.
 pub fn requires_streaming(model: &str) -> bool {
     model.starts_with("openai_resp::")
 }
 
-/// Run the summarizer as a stream and return its text.
-/// `chat_options` is the caller's, with capture bolted on — it carries the
-/// output reservation, and dropping it would let the summary truncate at the
-/// provider's own default cap. The stop reason rides back out so the refusal
-/// and truncation checks apply to a streamed summary too.
+/// Run the summarizer as a stream and return its text and stop reason.
+/// `chat_options` must be the caller's: it carries the output reservation,
+/// without which the summary truncates at the provider's default cap.
 pub(crate) async fn stream_summary(
     client: &Client,
     model: &str,
@@ -58,12 +53,11 @@ static TOKENIZER: std::sync::LazyLock<tiktoken_rs::CoreBPE> = std::sync::LazyLoc
     tiktoken_rs::cl100k_base().expect("Failed to load cl100k_base tokenizer")
 });
 
-/// Count tokens in `text` using cl100k_base encoding.
 pub fn count_tokens(text: &str) -> usize {
     TOKENIZER.encode_with_special_tokens(text).len()
 }
 
-/// Extract text content from a ChatMessage for token counting.
+/// Text of a message for token counting.
 fn message_to_text(msg: &ChatMessage) -> String {
     use genai::chat::ContentPart;
 
@@ -116,7 +110,6 @@ fn opaque_tokens(msg: &ChatMessage) -> usize {
         .sum()
 }
 
-/// Count total tokens across a slice of ChatMessages.
 pub fn count_history_tokens(messages: &[ChatMessage]) -> usize {
     messages.iter().map(message_tokens).sum()
 }
@@ -234,13 +227,9 @@ CONVERSATION HISTORY TO SUMMARIZE:
 
 /// Compact an authoritative history snapshot and commit only if its revision
 /// is still current; forks with inherited rows always whole-replace.
-///
-/// `chat_options` must be the same provider options the turn itself uses —
-/// the classifier models decline without their refusal fallback, and the
-/// output reservation counts against the context window.
-///
-/// Emits only the terminal half of the event pair: production callers go
-/// through `ExecutorContext::compact`, which owns `compaction_started`.
+/// `chat_options` must be the turn's own (refusal fallback, output
+/// reservation). Emits only the terminal event; `ExecutorContext::compact`
+/// owns `compaction_started`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn compact_history_with_reconciliation(
     pool: &SqlitePool,
@@ -376,7 +365,7 @@ pub(crate) async fn compact_history_with_reconciliation(
     let tail_preview = working
         .messages
         .get(split)
-        .map(|m| truncate(&message_to_text(m), 200).to_string());
+        .map(|m| truncate(&message_to_text(m), 200));
 
     let system_prompt = "You are a context compaction system. Your job is to summarize an earlier portion of a conversation while bounded recent history remains visible to the agent.";
     let full_prompt = format_compaction_prompt(&history_text, tail_preview.as_deref());
@@ -645,16 +634,9 @@ pub async fn compact_history(
 /// pay for the row it adds.
 const TRUNCATION_MARKER_TOKENS: usize = 32;
 
-/// Last-resort recovery when summarization can't succeed: drop the oldest
-/// rows until the remaining history plus its marker fits in `budget`.
-/// Lossy by construction and never automatic — the summarizer is always
-/// tried first, and this only runs when an operator retries an agent that
-/// compaction already failed to rescue.
-///
-/// `budget` is what history alone may occupy, so the caller must have
-/// already subtracted the system prompt and tool schemas from the threshold.
-///
-/// Returns how many rows were dropped (0 = already fits, nothing written).
+/// Operator-retry recovery when summarization can't succeed: drops the oldest
+/// rows until history plus its marker fits `budget` (history's share alone,
+/// net of system prompt and tool schemas). Returns the rows dropped.
 pub async fn force_truncate_to_budget(
     pool: &SqlitePool,
     agent_id: &str,
@@ -672,10 +654,8 @@ pub async fn force_truncate_to_budget(
     }
     let room = budget.saturating_sub(TRUNCATION_MARKER_TOKENS);
 
-    // Drop oldest-first until the rest fits. A single row can exceed the
-    // budget on its own (one huge tool result or attachment) — keeping it
-    // would leave the prompt unservable and bounce the operator between halt
-    // and retry forever, so it goes too and the marker stands alone.
+    // A single row over the budget goes too, or the prompt stays unservable;
+    // the marker then stands alone.
     let mut dropped = 0usize;
     let mut remaining = total;
     while dropped < history.len() && remaining > room {
@@ -683,8 +663,7 @@ pub async fn force_truncate_to_budget(
         dropped += 1;
     }
 
-    // Writing a "0 dropped" marker would grow the history this exists to
-    // shrink; every other case, up to and including dropping every row.
+    // A "0 dropped" marker would grow the history this exists to shrink.
     if dropped == 0 {
         return Ok(0);
     }
@@ -731,9 +710,8 @@ pub async fn force_truncate_to_budget(
     Ok(dropped)
 }
 
-/// Terminal event for a compaction attempt that changed nothing. `Started`
-/// and the failure event are emitted by `ExecutorContext::compact`, which is
-/// the only caller that completes the pair.
+/// Terminal event for a compaction attempt that changed nothing;
+/// `ExecutorContext::compact` emits the rest of the pair.
 fn emit_attempt_finished(events: &broadcast::Sender<SystemEvent>, agent_id: &str) {
     events::emit(
         events,

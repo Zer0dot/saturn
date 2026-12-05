@@ -1,23 +1,14 @@
-use super::{api_call, api_call_unit, get, post, BASE_URL};
+use super::{api_call, api_call_unit, api_get_optional, post, BASE_URL};
 use crate::models::CodexStatus;
 
 /// `None` when the runtime does not expose the routes — the sign-in is
 /// self-host-only, so a 404 is the feature-detection signal, not an error.
 pub async fn fetch_codex_status() -> Result<Option<CodexStatus>, String> {
-    let resp = get(&format!("{BASE_URL}/auth/codex/status"))
-        .send()
-        .await
-        .map_err(|e| format!("fetch_codex_status request failed: {e}"))?;
-    if resp.status() == 404 {
-        return Ok(None);
-    }
-    if !resp.ok() {
-        return Err(format!("fetch_codex_status returned {}", resp.status()));
-    }
-    resp.json::<CodexStatus>()
-        .await
-        .map(Some)
-        .map_err(|e| format!("fetch_codex_status parse failed: {e}"))
+    api_get_optional(
+        &format!("{BASE_URL}/auth/codex/status"),
+        "fetch_codex_status",
+    )
+    .await
 }
 
 #[derive(serde::Deserialize)]

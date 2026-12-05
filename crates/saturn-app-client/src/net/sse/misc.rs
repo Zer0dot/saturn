@@ -4,15 +4,28 @@ use crate::models::*;
 
 use super::SseSignals;
 
-/// Refetch GitHub status into both halves of the panel state (App + PAT)
-/// and whether this user may approve repo grants.
-fn refetch_github(
-    github_auth: Signal<GithubAuthState>,
-    github_pat: Signal<GithubPatState>,
-    github_can_grant: crate::net::github_grant::GithubGrantStatus,
+/// Toast a GitHub change, then refetch App + PAT state and the grant right;
+/// the event never carries the resulting state. `by: None` = reconcile.
+fn github_changed(
+    ctx: SseSignals,
+    kind: ToastKind,
+    by: Option<&str>,
+    message: impl FnOnce(&str) -> String,
 ) {
-    let mut ga = github_auth;
-    let mut gp = github_pat;
+    let SseSignals {
+        mut toasts,
+        github_auth: mut ga,
+        github_pat: mut gp,
+        github_can_grant,
+        current_user,
+        users,
+        ..
+    } = ctx;
+    let who = match by {
+        Some(id) => resolve_actor(id, &current_user, &users),
+        None => "GitHub sync".to_string(),
+    };
+    toasts.write().push(kind, message(&who));
     wasm_bindgen_futures::spawn_local(async move {
         if let Ok(s) = github_can_grant.fetch(false).await {
             ga.set(s.auth);
@@ -26,58 +39,21 @@ pub(super) fn handle_github_connected(
     github_login: String,
     by_user_id: Option<String>,
 ) {
-    let SseSignals {
-        mut toasts,
-        github_auth,
-        github_pat,
-        github_can_grant,
-        current_user,
-        users,
-        ..
-    } = ctx;
-    let who = resolve_actor_opt(by_user_id.as_deref(), &current_user, &users);
-    toasts.write().push(
-        ToastKind::Success,
-        format!("{who} connected GitHub as @{github_login}"),
-    );
-    refetch_github(github_auth, github_pat, github_can_grant);
+    github_changed(ctx, ToastKind::Success, by_user_id.as_deref(), |who| {
+        format!("{who} connected GitHub as @{github_login}")
+    });
 }
 
 pub(super) fn handle_github_disconnected(ctx: SseSignals, by_user_id: Option<String>) {
-    let SseSignals {
-        mut toasts,
-        github_auth,
-        github_pat,
-        github_can_grant,
-        current_user,
-        users,
-        ..
-    } = ctx;
-    let who = resolve_actor_opt(by_user_id.as_deref(), &current_user, &users);
-    toasts
-        .write()
-        .push(ToastKind::Info, format!("{who} disconnected GitHub"));
-    // Forgetting the installation doesn't forget the App — result may be
-    // Provisioned or NotProvisioned, so refetch rather than assume.
-    refetch_github(github_auth, github_pat, github_can_grant);
+    github_changed(ctx, ToastKind::Info, by_user_id.as_deref(), |who| {
+        format!("{who} disconnected GitHub")
+    });
 }
 
 pub(super) fn handle_github_app_deprovisioned(ctx: SseSignals, by_user_id: String) {
-    let SseSignals {
-        mut toasts,
-        github_auth,
-        github_pat,
-        github_can_grant,
-        current_user,
-        users,
-        ..
-    } = ctx;
-    let who = resolve_actor(&by_user_id, &current_user, &users);
-    toasts
-        .write()
-        .push(ToastKind::Info, format!("{who} reset the GitHub App"));
-    // Drops to NOT_PROVISIONED (or NotConfigured); refetch the authoritative shape.
-    refetch_github(github_auth, github_pat, github_can_grant);
+    github_changed(ctx, ToastKind::Info, Some(&by_user_id), |who| {
+        format!("{who} reset the GitHub App")
+    });
 }
 
 pub(super) fn handle_github_app_provisioned(
@@ -85,96 +61,34 @@ pub(super) fn handle_github_app_provisioned(
     owner_login: Option<String>,
     by_user_id: String,
 ) {
-    let SseSignals {
-        mut toasts,
-        github_auth,
-        github_pat,
-        github_can_grant,
-        current_user,
-        users,
-        ..
-    } = ctx;
-    let who = resolve_actor(&by_user_id, &current_user, &users);
     let where_ = owner_login
         .map(|o| format!(" under @{o}"))
         .unwrap_or_default();
-    toasts.write().push(
-        ToastKind::Success,
-        format!("{who} set up the GitHub App{where_}"),
-    );
-    // Advances NOT_PROVISIONED → PROVISIONED; refetch for the authoritative shape.
-    refetch_github(github_auth, github_pat, github_can_grant);
+    github_changed(ctx, ToastKind::Success, Some(&by_user_id), |who| {
+        format!("{who} set up the GitHub App{where_}")
+    });
 }
 
 pub(super) fn handle_github_pat_updated(ctx: SseSignals, login: String, by_user_id: String) {
-    let SseSignals {
-        mut toasts,
-        github_auth,
-        github_pat,
-        github_can_grant,
-        current_user,
-        users,
-        ..
-    } = ctx;
-    let who = resolve_actor(&by_user_id, &current_user, &users);
-    toasts.write().push(
-        ToastKind::Success,
-        format!("{who} set a GitHub access token for @{login}"),
-    );
-    refetch_github(github_auth, github_pat, github_can_grant);
+    github_changed(ctx, ToastKind::Success, Some(&by_user_id), |who| {
+        format!("{who} set a GitHub access token for @{login}")
+    });
 }
 
 pub(super) fn handle_github_pat_cleared(ctx: SseSignals, by_user_id: String) {
-    let SseSignals {
-        mut toasts,
-        github_auth,
-        github_pat,
-        github_can_grant,
-        current_user,
-        users,
-        ..
-    } = ctx;
-    let who = resolve_actor(&by_user_id, &current_user, &users);
-    toasts.write().push(
-        ToastKind::Info,
-        format!("{who} removed the GitHub access token"),
-    );
-    refetch_github(github_auth, github_pat, github_can_grant);
+    github_changed(ctx, ToastKind::Info, Some(&by_user_id), |who| {
+        format!("{who} removed the GitHub access token")
+    });
 }
 
 pub(super) fn handle_github_auth_mode_changed(ctx: SseSignals, mode: String, by_user_id: String) {
-    let SseSignals {
-        mut toasts,
-        github_auth,
-        github_pat,
-        github_can_grant,
-        current_user,
-        users,
-        ..
-    } = ctx;
-    let who = resolve_actor(&by_user_id, &current_user, &users);
     let label = match mode.as_str() {
         "pat" => "personal access token",
         _ => "GitHub App",
     };
-    toasts.write().push(
-        ToastKind::Info,
-        format!("{who} switched GitHub auth to the {label}"),
-    );
-    refetch_github(github_auth, github_pat, github_can_grant);
-}
-
-/// Actor string for events with an optional actor: `None` = GitHub-side
-/// change discovered by reconcile, rendered as "GitHub sync".
-fn resolve_actor_opt(
-    user_id: Option<&str>,
-    current_user: &Signal<CurrentUserState>,
-    users: &Signal<UsersState>,
-) -> String {
-    match user_id {
-        Some(id) => resolve_actor(id, current_user, users),
-        None => "GitHub sync".to_string(),
-    }
+    github_changed(ctx, ToastKind::Info, Some(&by_user_id), |who| {
+        format!("{who} switched GitHub auth to the {label}")
+    });
 }
 
 /// Resolve a user_id into a toast-friendly actor string: "You" when it matches

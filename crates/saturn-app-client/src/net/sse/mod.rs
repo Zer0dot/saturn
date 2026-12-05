@@ -716,8 +716,6 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
         }
     }
 }
-/// Loadouts live behind a `use_resource` in the LOADOUT tab; bumping the
-/// revision is the whole refresh mechanism (mirrors host grants).
 /// Resources key on the revision; bumping it is the whole refresh.
 fn bump_rev<T: 'static>(mut rev: Signal<T>, bump: impl FnOnce(&mut T)) {
     if let Ok(mut r) = rev.try_write() {

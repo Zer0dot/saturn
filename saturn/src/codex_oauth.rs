@@ -1,11 +1,8 @@
 //! Codex (ChatGPT subscription) OAuth: PKCE login against `auth.openai.com`
-//! and the token/model calls against the ChatGPT backend.
-//!
-//! The client id and the `localhost:1455` redirect are registered by OpenAI
-//! and cannot be changed — the callback listener must own that exact port.
-//!
-//! Dispatch itself needs no custom headers: the backend accepts a plain
-//! bearer access token, and rejects `stream: false`.
+//! and the token/model calls against the ChatGPT backend. The client id and
+//! `localhost:1455` redirect are registered by OpenAI, so the callback
+//! listener must own that exact port. Dispatch needs no custom headers: the
+//! backend accepts a plain bearer access token and rejects `stream: false`.
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -41,7 +38,6 @@ const SCOPE: &str = "openid profile email offline_access";
 /// is required: genai joins `responses` relative to it.
 pub const BASE_URL: &str = "https://chatgpt.com/backend-api/codex/";
 
-/// Whether `endpoint` is the Codex backend.
 pub fn is_endpoint(endpoint: &str) -> bool {
     endpoint.trim_end_matches('/') == BASE_URL.trim_end_matches('/')
 }
@@ -156,13 +152,7 @@ fn http_client() -> reqwest::Client {
         .expect("reqwest client builds with static config")
 }
 
-async fn post_token(endpoints: &Endpoints, form: &[(&str, &str)]) -> Result<TokenSet, CodexError> {
-    let resp = http_client()
-        .post(format!("{}/oauth/token", endpoints.issuer))
-        .form(form)
-        .send()
-        .await
-        .map_err(|e| CodexError::Http(e.to_string()))?;
+async fn success_body(resp: reqwest::Response) -> Result<String, CodexError> {
     let status = resp.status();
     let body = resp
         .text()
@@ -173,6 +163,17 @@ async fn post_token(endpoints: &Endpoints, form: &[(&str, &str)]) -> Result<Toke
             status: status.as_u16(),
         });
     }
+    Ok(body)
+}
+
+async fn post_token(endpoints: &Endpoints, form: &[(&str, &str)]) -> Result<TokenSet, CodexError> {
+    let resp = http_client()
+        .post(format!("{}/oauth/token", endpoints.issuer))
+        .form(form)
+        .send()
+        .await
+        .map_err(|e| CodexError::Http(e.to_string()))?;
+    let body = success_body(resp).await?;
     serde_json::from_str(&body).map_err(|e| CodexError::Malformed(e.to_string()))
 }
 
@@ -276,16 +277,7 @@ async fn fetch_models_inner(
         .send()
         .await
         .map_err(|e| CodexError::Http(e.to_string()))?;
-    let status = resp.status();
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| CodexError::Http(e.to_string()))?;
-    if !status.is_success() {
-        return Err(CodexError::Status {
-            status: status.as_u16(),
-        });
-    }
+    let body = success_body(resp).await?;
     let parsed: ModelsResponse =
         serde_json::from_str(&body).map_err(|e| CodexError::Malformed(e.to_string()))?;
     Ok(parsed.models.into_iter().map(|m| m.slug).collect())

@@ -73,7 +73,6 @@ pub(crate) async fn attach(
         Err(e) => return ToolResult::Error(format!("DB error checking existing: {}", e)),
     };
 
-    // Already attached? Idempotent: return success with a clear message.
     if existing.iter().any(|i| i.id == integration.id) {
         return ToolResult::Success(json!({
             "status": "already_connected",

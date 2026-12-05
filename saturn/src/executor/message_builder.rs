@@ -374,7 +374,6 @@ pub(super) fn build_user_content(
         (1..=attachments.len()).any(|i| text.contains(&format!("[attachment:{}]", i)));
 
     if has_markers {
-        // Interleave: split text on markers, insert content parts between
         let mut result_parts: Vec<ContentPart> = Vec::new();
         let mut pos = 0;
         while pos < text.len() {
@@ -401,7 +400,6 @@ pub(super) fn build_user_content(
                     break;
                 }
             } else {
-                // No more markers.
                 let remaining = &text[pos..];
                 if !remaining.trim().is_empty() {
                     result_parts.push(ContentPart::Text(remaining.to_string()));
@@ -411,7 +409,6 @@ pub(super) fn build_user_content(
         }
         Ok(result_parts)
     } else {
-        // No markers — append all attachments after text
         let mut parts = vec![ContentPart::Text(text)];
         for path_str in attachments {
             parts.extend(resolve_attachment_in_uploads(

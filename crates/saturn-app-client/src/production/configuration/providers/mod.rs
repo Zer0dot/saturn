@@ -324,22 +324,12 @@ pub fn use_sections(input: SectionsInput) -> SectionsOutput {
         if !context.live() {
             return false;
         }
-        match command {
-            SectionGuardCommand::Discard(target) => context.discard(&target),
-            SectionGuardCommand::Reload(target) => {
-                if !context.discard(&target) {
-                    return false;
-                }
-                context.reload();
-                true
-            }
-        }
+        let SectionGuardCommand::Discard(target) = command;
+        context.discard(&target)
     });
     let connection_guard = connections.on_guard;
     let on_guard = use_callback(move |command: SectionGuardCommand| {
-        let target = match &command {
-            SectionGuardCommand::Discard(target) | SectionGuardCommand::Reload(target) => target,
-        };
+        let SectionGuardCommand::Discard(target) = &command;
         if target.starts_with("provider:")
             || target.starts_with("custom:")
             || target.starts_with("context:")

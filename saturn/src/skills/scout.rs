@@ -480,7 +480,7 @@ mod tests {
             resolve_scout_effort(Some("low".into()), Some("high")),
             Some("low".into())
         );
-        // No override → the scout runs at the parent's effort (today's default).
+        // No override → the scout runs at the parent's effort.
         assert_eq!(
             resolve_scout_effort(None, Some("high")),
             Some("high".into())

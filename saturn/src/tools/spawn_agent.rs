@@ -778,7 +778,7 @@ mod tests {
 
     #[test]
     fn expand_cap_is_not_applied_to_marker_free_prompts() {
-        // A large plain prompt (no includes) was previously uncapped — stays so.
+        // A large plain prompt (no includes) is uncapped.
         let big = "x".repeat(MAX_EXPANDED_PROMPT_BYTES + 1);
         assert_eq!(expand_prompt_includes(&big, None, None).unwrap(), big);
     }

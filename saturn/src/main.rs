@@ -426,7 +426,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracing::warn!("Sandbox is DISABLED — agents have unrestricted filesystem access");
     }
 
-    // Probe platform sandbox support
     #[cfg(target_os = "linux")]
     {
         use landlock::{Access, AccessFs, Ruleset, RulesetAttr, ABI};
@@ -572,7 +571,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         run_dispatcher(dispatcher_deps).await;
     });
 
-    // Start HTTP API server (blocks)
     let state = AppState {
         pool,
         config: config.clone(),

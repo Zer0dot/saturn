@@ -348,17 +348,9 @@ impl Api {
         }
     }
 
-    /// Settle when nothing is executing and no inbox holds an unprocessed
-    /// message, `stable` polls running. The runtime's own dispatcher poll is
-    /// the race here: a just-posted message is pending before anyone picks it
-    /// up, which is exactly why pending counts gate quiescence.
-    ///
-    /// Errored agents are settled, not busy: the executor leaves their batch
-    /// unprocessed and the dispatcher only redispatches Idle, so counting
-    /// them would hang every later `say` on the canvas.
-    ///
-    /// Only present work counts — a schedule due later leaves the canvas
-    /// quiet now.
+    /// Settle after `stable` polls with nothing executing or pending (a fresh
+    /// message is pending pre-dispatch). Errored agents count as settled: their
+    /// batch is never redispatched, so counting them would hang every `say`.
     async fn wait_quiet(&self, timeout: Duration, stable_polls: u32) -> Result<bool> {
         self.wait_quiet_with_agents(timeout, stable_polls)
             .await

@@ -254,7 +254,7 @@ pub fn slash_matches(
     commands
 }
 
-/// Shown while the selected agent's status is errored (legacy `ErroredBanner` parity).
+/// Shown while the selected agent's status is errored.
 #[derive(Clone, PartialEq, Debug)]
 pub struct AgentErrorDisplay {
     /// Server-captured cause; `None` renders [`AGENT_ERROR_UNCAPTURED`].

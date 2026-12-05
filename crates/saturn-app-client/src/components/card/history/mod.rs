@@ -573,7 +573,6 @@ pub fn HistoryView(agent_id: String) -> Element {
                                     *a = true;
                                 }
                             }
-                            // Scan the older batch for file markers too
                             {
                                 let mut fs = files_state.write();
                                 for entry in &batch {

@@ -253,20 +253,8 @@ pub fn use_connections(input: SectionsInput) -> SectionsOutput {
         if !context.live() {
             return false;
         }
-        match command {
-            SectionGuardCommand::Discard(target) => context.discard(&target),
-            SectionGuardCommand::Reload(target) => {
-                if !context.discard(&target) {
-                    return false;
-                }
-                if target == "github:pool" {
-                    context.load_pool();
-                } else {
-                    context.reload(false);
-                }
-                true
-            }
-        }
+        let SectionGuardCommand::Discard(target) = command;
+        context.discard(&target)
     });
     let read_targets = use_callback(move |_| {
         if context.live() {

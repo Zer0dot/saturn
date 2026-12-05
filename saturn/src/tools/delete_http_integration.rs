@@ -85,8 +85,7 @@ pub enum CredentialOutcome {
     KeptStillReferenced,
 }
 
-/// Decides whether to delete the credential after an HTTP-integration delete
-/// (takes `&SqlitePool`, not `&ToolContext`, so it's unit-testable standalone).
+/// Decides whether to delete the credential after an HTTP-integration delete.
 /// `excluding_integration_id` skips the just-deleted integration in the check.
 pub async fn maybe_delete_credential(
     pool: &sqlx::SqlitePool,

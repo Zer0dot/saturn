@@ -5,6 +5,7 @@
 //! system history row now and in its SKILLS prompt section at next compaction.
 
 use super::AppState;
+use crate::api::skills::enforce_enabled;
 use crate::api::{db_error, error_response, require_agent, require_live_persistent_agent};
 use crate::db;
 use crate::events::{self, SystemEvent};
@@ -117,17 +118,6 @@ pub(super) async fn detach_agent_skill(
         Json(serde_json::json!({ "status": "detached", "skill": name })),
     )
         .into_response()
-}
-
-fn enforce_enabled(state: &AppState) -> Option<Response> {
-    if !state.config.skills.enabled {
-        return Some(error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "skills_disabled",
-            "Skill system is disabled (config.skills.enabled=false)",
-        ));
-    }
-    None
 }
 
 async fn require_attach_target(state: &AppState, id: &str) -> Result<(), Response> {

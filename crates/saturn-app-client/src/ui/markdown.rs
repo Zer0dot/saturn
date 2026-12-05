@@ -1,5 +1,4 @@
-//! Markdown string → Dioxus RSX renderer using pulldown-cmark.
-//! Parses markdown into an intermediate tree, then renders as native RSX elements.
+//! Markdown → Dioxus RSX via pulldown-cmark and an intermediate tree.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -135,7 +134,6 @@ impl TreeBuilder {
             Event::Rule => self.push_block(MdNode::ThematicBreak),
             Event::Html(h) => self.push_block_html(&h),
             Event::InlineHtml(h) => self.push_inline_html(&h),
-            // Ignore math, footnotes, task list markers
             _ => {}
         }
     }
@@ -159,7 +157,7 @@ impl TreeBuilder {
             Tag::TableHead => Frame::TableHead(Vec::new()),
             Tag::TableRow => Frame::TableRow(Vec::new()),
             Tag::TableCell => Frame::TableCell(Vec::new()),
-            // Unhandled tags (image, html block) — push a generic block container
+            // Unhandled tags (image, html block) get a generic block container.
             _ => Frame::Blocks(Vec::new()),
         };
         self.stack.push(frame);
@@ -261,7 +259,6 @@ impl TreeBuilder {
                     }
                 }
             }
-            // Unhandled tag: flush any buffered Blocks frame
             _ => {
                 if let Frame::Blocks(nodes) = frame {
                     for node in nodes {
@@ -281,7 +278,6 @@ impl TreeBuilder {
             | Some(Frame::Link(_, ref mut v))
             | Some(Frame::TableCell(ref mut v)) => v.push(inline),
             Some(Frame::Item(_, ref mut inlines)) => inlines.push(inline),
-            // Inline outside a paragraph (shouldn't happen often) — ignore
             _ => {}
         }
     }
@@ -365,7 +361,6 @@ impl TreeBuilder {
         match self.stack.last_mut() {
             Some(Frame::Blocks(ref mut v)) | Some(Frame::BlockQuote(ref mut v)) => v.push(node),
             Some(Frame::Item(ref mut v, _)) => v.push(node),
-            // Fallback: drop node if nowhere to put it
             _ => {}
         }
     }
@@ -442,7 +437,6 @@ fn parse_markdown_cached(input: &str) -> Rc<Vec<MdNode>> {
     })
 }
 
-/// Render a markdown string as Dioxus RSX elements.
 pub fn render_markdown(input: &str) -> Element {
     let nodes = parse_markdown_cached(input);
     render_blocks(&nodes, None)

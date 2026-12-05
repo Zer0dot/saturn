@@ -54,7 +54,6 @@ pub fn DisplayNameSection() -> Element {
             .map(|u| u.display_name.clone())
             .unwrap_or_default();
         if value == current_name {
-            // No-op; don't pester the server.
             return;
         }
         saving.set(true);

@@ -1,5 +1,7 @@
 //! Controlled composer sizing. The adapter owns per-conversation manual height;
 //! the browser only measures content/viewport and tracks one bounded drag.
+#[cfg(target_arch = "wasm32")]
+use super::scroll::element;
 use dioxus::prelude::*;
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -184,15 +186,6 @@ struct Memory {
     locked: bool,
     drag: Option<(f64, f64)>,
     on_intent: Option<EventHandler<super::ComposerIntent>>,
-}
-#[cfg(target_arch = "wasm32")]
-fn element(id: &str) -> Option<web_sys::HtmlElement> {
-    use wasm_bindgen::JsCast;
-    web_sys::window()?
-        .document()?
-        .get_element_by_id(id)?
-        .dyn_into()
-        .ok()
 }
 #[cfg(target_arch = "wasm32")]
 fn viewport() -> f64 {

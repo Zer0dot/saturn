@@ -45,9 +45,8 @@ pub(super) struct McpHandle {
     /// `()` is the no-op `ClientHandler` — we don't accept server-initiated
     /// requests beyond the protocol-mandated defaults.
     pub(super) running: RunningService<RoleClient, ()>,
-    /// Snapshot of the tool catalog from the last `list_all_tools` call.
-    /// Refreshed at handshake; future `tools/list_changed` notifications
-    /// would re-fetch (deferred).
+    /// Tool catalog from the handshake's `list_all_tools`; never re-fetched
+    /// on `tools/list_changed`.
     pub(super) tools: Vec<McpTool>,
     /// Set by a remote server when only a new user grant can fix its auth.
     pub(super) needs_auth: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -118,9 +117,9 @@ impl McpHandle {
                 spec.args.iter().map(std::ffi::OsString::from).collect(),
             ),
         };
-        // 1. Direct exec, or (UID drop) via `runuser`. Never `sh -c` (breaks
-        //    rmcp's stdio framing). Whitelist is load-bearing: runuser's PAM
-        //    strips NODE_PATH/PYTHONPATH without it; HOME excluded so it resets.
+        // Direct exec, or (UID drop) via `runuser`. Never `sh -c` (breaks
+        // rmcp's stdio framing). Whitelist is load-bearing: runuser's PAM
+        // strips NODE_PATH/PYTHONPATH without it; HOME excluded so it resets.
         for key in spec.env.keys() {
             if !crate::tools::agent_ns::valid_environment_key(key) {
                 return Err(McpError::SpawnFailed(std::io::Error::new(
@@ -201,13 +200,13 @@ impl McpHandle {
 
         apply_server_environment(&mut cmd, &spec.env, managed);
 
-        // 4. kill_on_drop: belt-and-suspenders alongside rmcp's DropGuard for
-        //    the early-failure window between spawn and handshake.
+        // Covers the early-failure window between spawn and handshake,
+        // alongside rmcp's DropGuard.
         cmd.kill_on_drop(true);
 
-        // 5. Linux: Landlock in the forked child before exec (closure owns
-        //    its policy clone since pre_exec runs post-fork); persists
-        //    across runuser's exec into the MCP binary.
+        // Landlock in the forked child before exec (closure owns its policy
+        // clone since pre_exec runs post-fork); persists across runuser's
+        // exec into the MCP binary.
         #[cfg(target_os = "linux")]
         {
             if spawn_config.sandbox.enabled {
@@ -223,8 +222,7 @@ impl McpHandle {
         Ok(cmd)
     }
 
-    /// Spawn the child process from the spec, then handshake. The "real"
-    /// production path — `create_mcp_integration` lands here.
+    /// Spawn the child process from the spec, then handshake.
     pub(super) async fn start(
         spec: McpServerSpec,
         spawn_config: McpSpawnConfig,
@@ -245,10 +243,8 @@ impl McpHandle {
         TokioChildProcess::new(wrapped)
     }
 
-    /// Lower-level entry: handshake against a pre-built transport. Used by
-    /// tests with a duplex-pipe fake server (CI runs offline); also the
-    /// injection point for future HTTP/SSE transports. Status mirroring is
-    /// the supervisor's job — this only returns errors.
+    /// Handshake against a pre-built transport (tests use a duplex-pipe fake
+    /// server). Status mirroring is the supervisor's job — this only errors.
     pub(super) async fn start_with_transport<T, E, A>(
         spec: McpServerSpec,
         transport: T,

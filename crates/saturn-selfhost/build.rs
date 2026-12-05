@@ -1,10 +1,6 @@
 fn main() {
-    // `--version` reports the release version when the release pipeline sets
-    // SATURN_RELEASE_VERSION, else the crate version (dev builds). Keeps the
-    // user-facing version tracking releases without bumping the shared workspace
-    // version on every self-host release.
-    // An unset OR empty env (a PR run with no version input) falls back to the
-    // crate version — `env::var` returns Ok("") for an empty var, not Err.
+    // Release version when the pipeline sets it, else the crate version.
+    // An empty var is Ok(""), not Err, so it must fall back too.
     let version = std::env::var("SATURN_RELEASE_VERSION")
         .ok()
         .filter(|v| !v.is_empty())

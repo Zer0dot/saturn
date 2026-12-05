@@ -193,7 +193,7 @@ pub(super) async fn import_skill(
                     )
                 }
             };
-        let name = parsed.frontmatter.name.clone().unwrap_or_default();
+        let name = parsed.frontmatter.name.unwrap_or_default();
         let now = chrono::Utc::now().timestamp();
         let sidecar = SaturnSidecar {
             created_by_agent_id: None,

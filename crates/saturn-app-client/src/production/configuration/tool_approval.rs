@@ -502,14 +502,6 @@ pub(super) fn use_tool_approval(input: SectionsInput) -> ToolApprovalOutput {
                     let discarded = state.write().discard();
                     discarded
                 }
-                SectionGuardCommand::Reload(id) if id == TARGET => {
-                    let mut state = state;
-                    let discarded = state.write().discard();
-                    if discarded {
-                        context.load();
-                    }
-                    discarded
-                }
                 _ => false,
             }
         }),

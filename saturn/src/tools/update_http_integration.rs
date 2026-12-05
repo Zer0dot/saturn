@@ -172,7 +172,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         return e;
     }
 
-    // Auth: creator OR currently attached.
     if let Err(msg) =
         require_integration_owner_or_attached(ctx.pool, ctx.agent_id, &integration).await
     {

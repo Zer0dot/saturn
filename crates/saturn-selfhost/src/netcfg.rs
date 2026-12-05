@@ -1,14 +1,9 @@
 //! Guest network configuration, per userspace backend.
 //!
-//! Adding any `krun_add_net_*` device disables libkrun's TSI backend, so the
-//! guest gets its own network namespace where `127.0.0.1` stays guest-internal
-//! (closing the TSI host-loopback leak). The host-side userspace backend differs
-//! by platform: passt on Linux (unixstream fd), gvproxy on macOS (unixgram
-//! vfkit socket). Each backend pins its own fixed guest link. The guest kernel
-//! comes up with the interface down and no route, and the tenant rootfs ships no
-//! `ip`/`dhcp` client — but it does ship `python3`. A small python preamble
-//! (delivered over the boot share, run before the entrypoint exec) brings `eth0`
-//! up with the static address and default route via raw ioctls + netlink.
+//! A net device disables libkrun's TSI, so guest `127.0.0.1` stays
+//! guest-internal. Each backend (passt on Linux, gvproxy on macOS) pins a fixed
+//! guest link; the rootfs ships no `ip`/dhcp client, so a python3 preamble on
+//! the boot share brings `eth0` up via raw ioctls + netlink.
 
 use crate::runtime::PortMap;
 
@@ -21,9 +16,8 @@ pub struct Backend {
     pub nameservers: &'static [&'static str],
 }
 
-/// passt link, mirroring its `-a/-g/-n`. Not derived from the host network — a
-/// deterministic private /24 the host never routes. Public resolvers: passt NATs
-/// the guest's outbound egress, so any resolver reachable from the host works.
+/// passt link, mirroring its `-a/-g/-n`: a fixed private /24 the host never
+/// routes. passt NATs egress, so any host-reachable resolver works.
 pub const PASST: Backend = Backend {
     guest_addr: "172.16.0.2",
     gateway_addr: "172.16.0.1",
@@ -31,9 +25,8 @@ pub const PASST: Backend = Backend {
     nameservers: &["1.1.1.1", "8.8.8.8"],
 };
 
-/// gvproxy's default subnet (192.168.127.0/24): gateway first usable, guest
-/// second. The gateway runs gvproxy's built-in DNS forwarder; public resolvers
-/// follow as fallbacks since outbound egress is NAT-dialed the same way.
+/// gvproxy's default subnet. The gateway runs its DNS forwarder; public
+/// resolvers follow as fallbacks.
 pub const GVPROXY: Backend = Backend {
     guest_addr: "192.168.127.2",
     gateway_addr: "192.168.127.1",
@@ -41,8 +34,7 @@ pub const GVPROXY: Backend = Backend {
     nameservers: &["192.168.127.1", "1.1.1.1", "8.8.8.8"],
 };
 
-/// passt's `-n` (prefix length) — must match [`PASST`]'s netmask. Consumed only
-/// by the libkrun boot path (via `passt_args`).
+/// passt's `-n` (prefix length); must match [`PASST`]'s netmask.
 #[cfg_attr(not(feature = "libkrun"), allow(dead_code))]
 pub const PREFIX_LEN: &str = "24";
 
@@ -50,11 +42,8 @@ pub const PREFIX_LEN: &str = "24";
 #[cfg_attr(not(feature = "libkrun"), allow(dead_code))]
 pub const GUEST_MAC: [u8; 6] = [0x5a, 0x94, 0x00, 0x00, 0x00, 0x01];
 
-/// virtio-net feature bits the userspace backends activate (`COMPAT_NET_FEATURES`
-/// in libkrun.h: CSUM | GUEST_CSUM | GUEST_TSO4 | GUEST_UFO | HOST_TSO4 |
-/// HOST_UFO). The fd-variant of `krun_add_net_unixstream` fails device activation
-/// (a vcpu `BadActivate` panic) with `features == 0`; these bits are what makes
-/// it stick.
+/// libkrun.h's `COMPAT_NET_FEATURES` virtio-net bits. With `features == 0`
+/// the fd-variant `krun_add_net_unixstream` fails activation (`BadActivate`).
 #[cfg_attr(not(feature = "libkrun"), allow(dead_code))]
 pub const COMPAT_NET_FEATURES: u32 = 0x4c83;
 
@@ -63,15 +52,11 @@ pub const COMPAT_NET_FEATURES: u32 = 0x4c83;
 #[cfg_attr(not(feature = "libkrun"), allow(dead_code))]
 pub const NET_FLAG_VFKIT: u32 = 1 << 0;
 
-/// Basename of the guest netcfg script staged on the boot share alongside the env
-/// file; the init preamble runs it before unmounting the share.
+/// Basename of the guest netcfg script staged on the boot share.
 pub const SCRIPT_NAME: &str = "netcfg.py";
 
-/// The guest netcfg script: set the backend's guest address on `eth0`, bring it
-/// up, and add a default route via the backend gateway, using only python3 stdlib
-/// (the rootfs has no `ip`/`ifconfig`/dhcp client). Best-effort — any failure
-/// leaves the guest without egress but must not wedge boot, so the init line runs
-/// it non-fatally.
+/// The guest netcfg script (python3 stdlib only): address `eth0`, bring it
+/// up, add the default route. The init line runs it non-fatally.
 pub fn guest_script(backend: &Backend) -> String {
     let guest_addr = backend.guest_addr;
     let gateway_addr = backend.gateway_addr;
@@ -90,8 +75,7 @@ pub fn guest_script(backend: &Backend) -> String {
     )
 }
 
-/// The init-script fragment seeding the backend's resolvers into the guest's
-/// `/etc/resolv.conf` (the image ships no resolver).
+/// Init-script fragment seeding the backend's resolvers; the image ships none.
 pub fn resolv_conf_cmd(backend: &Backend) -> String {
     let lines: String = backend
         .nameservers
@@ -101,18 +85,12 @@ pub fn resolv_conf_cmd(backend: &Backend) -> String {
     format!("printf '{lines}' > /etc/resolv.conf; ")
 }
 
-/// passt argv (after the binary path) for one boot: foreground, its control
-/// socket at `sock`, the fixed guest link, and a host->guest TCP forward for
-/// each entry in `forwards`. passt runs its own DHCP/NDP + NAT; the host->guest
-/// forward replaces `krun_set_port_map`, which returns `-ENOTSUP` once a net
-/// device disables TSI.
+/// passt argv (after the binary path) for one boot.
 ///
-/// `--map-host-loopback none` / `--map-guest-addr none` disable passt's default
-/// guest->host redirections: without them the guest reaches the host's loopback
-/// (via the gateway address) and global services, reopening the TSI leak this
-/// device exists to close. Each `-t` forward is qualified with its `bind`
-/// address so it's reachable only from there — except an unspecified
-/// (`0.0.0.0`) bind, which passt only accepts as an address-less spec.
+/// `--map-host-loopback none` / `--map-guest-addr none` are load-bearing:
+/// without them the guest reaches host loopback through the gateway address.
+/// Each `-t` forward is scoped to its `bind`; passt accepts an unspecified
+/// (`0.0.0.0`) bind only as an address-less spec.
 #[cfg_attr(not(feature = "libkrun"), allow(dead_code))]
 pub fn passt_args(sock: &str, forwards: &[PortMap]) -> Vec<String> {
     let mut args = vec![
@@ -132,9 +110,7 @@ pub fn passt_args(sock: &str, forwards: &[PortMap]) -> Vec<String> {
     ];
     // A lost VMM must release the forwarded port, even without `down`.
     args.push("--one-off".into());
-    // Two specs on the same host port (e.g. loopback + a 127.0.0.0/8 bind) only
-    // warn-and-bind-both on passt >= 2025_09 (the pinned build); older passt
-    // rejects the second spec outright.
+    // Two specs on one host port need passt >= 2025_09; older builds reject it.
     for m in forwards {
         args.push("-t".to_string());
         args.push(if m.bind.is_unspecified() {
@@ -146,9 +122,7 @@ pub fn passt_args(sock: &str, forwards: &[PortMap]) -> Vec<String> {
     args
 }
 
-/// gvproxy argv (after the binary path) for one boot: the host-access-suppressing
-/// config file, the unixgram vfkit socket libkrun's net device attaches to, and
-/// the control API socket the port forward is exposed through.
+/// gvproxy argv (after the binary path) for one boot.
 #[cfg_attr(not(feature = "libkrun"), allow(dead_code))]
 pub fn gvproxy_args(vfkit_sock: &str, api_sock: &str, config_file: &str) -> Vec<String> {
     vec![
@@ -163,13 +137,9 @@ pub fn gvproxy_args(vfkit_sock: &str, api_sock: &str, config_file: &str) -> Vec<
 
 /// gvproxy config file disabling its guest->host conveniences.
 ///
-/// gvproxy has no CLI flag for this: its default mode NATs the subnet's host
-/// address (192.168.127.254) to the HOST loopback and publishes it in DNS as
-/// host.containers.internal — the exact leak the net device exists to close.
-/// Config-file mode skips the DNS records and ssh forward, and a non-empty
-/// `nat`/`gatewayVirtualIPs` suppresses both host-address defaults. The entries
-/// reference only 192.0.2.1 (TEST-NET-1, never routed): the gateway then never
-/// answers for the host address and no address maps to the host loopback.
+/// By default gvproxy NATs 192.168.127.254 to HOST loopback and publishes it
+/// as host.containers.internal. A non-empty `nat`/`gatewayVirtualIPs` naming
+/// only 192.0.2.1 (TEST-NET-1, never routed) suppresses both defaults.
 #[cfg_attr(not(feature = "libkrun"), allow(dead_code))]
 pub fn gvproxy_config_yaml() -> String {
     format!(
@@ -185,9 +155,8 @@ pub fn gvproxy_config_yaml() -> String {
     )
 }
 
-/// JSON body for gvproxy's `/services/forwarder/expose`: bind the host port at
-/// `map.bind`, forward to the guest's fixed address. Replaces both passt `-t`
-/// and `krun_set_port_map` (`-ENOTSUP` once a net device is added).
+/// JSON body for gvproxy's `/services/forwarder/expose`: bind the host port
+/// at `map.bind`, forward to the guest's fixed address.
 #[cfg_attr(not(feature = "libkrun"), allow(dead_code))]
 pub fn gvproxy_expose_body(map: &PortMap) -> String {
     format!(
@@ -214,8 +183,7 @@ pub fn gvproxy_expose_request(map: &PortMap) -> String {
     )
 }
 
-/// Whether an HTTP response's status line reports 200. Token-matched, not a
-/// substring, so a "200" elsewhere can't false-positive.
+/// Whether an HTTP response's status line reports 200 (token, not substring).
 #[cfg_attr(not(feature = "libkrun"), allow(dead_code))]
 pub fn http_response_ok(head: &str) -> bool {
     head.split_whitespace().nth(1) == Some("200")

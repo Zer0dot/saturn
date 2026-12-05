@@ -63,7 +63,6 @@ pub enum SkillBlockOutcome {
     TimedOut,
     /// Callback row disappeared (should not happen; treated as an error).
     Vanished,
-    /// DB error while polling.
     DbError(String),
 }
 

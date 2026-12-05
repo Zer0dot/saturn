@@ -1,9 +1,5 @@
 //! Hand-rolled SKILL.md splitter matching Anthropic's `quick_validate.py`
 //! byte-for-byte: find opening `---\n`, next `\n---`, YAML-parse the middle.
-//!
-//! Not `gray_matter`: unused YAML+TOML+JSON tax, wraps `yaml-rust2` (no serde
-//! adapter — we'd need `serde_norway` anyway), and matching Anthropic's
-//! 4-line regex+yaml validator directly is the safest interop.
 
 use super::models::{Frontmatter, ParsedSkill};
 use thiserror::Error;
@@ -18,19 +14,8 @@ pub enum ParseError {
     Yaml(#[from] serde_norway::Error),
 }
 
-/// Split a SKILL.md file into (frontmatter, body) and deserialize the
-/// frontmatter into the typed struct.
-///
-/// Accepts the canonical Anthropic shape:
-/// ```text
-/// ---
-/// name: foo
-/// description: …
-/// ---
-///
-/// body markdown here
-/// ```
-///
+/// Split a SKILL.md (`---`, YAML frontmatter, `---`, markdown body) and
+/// deserialize the frontmatter.
 /// Tolerates trailing whitespace around the closing delimiter and a missing
 /// trailing newline. Skips `!\`cmd\`` preprocessing blocks — no host-shell-at-load.
 pub fn parse_skill_md(input: &str) -> Result<ParsedSkill, ParseError> {

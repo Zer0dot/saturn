@@ -1,11 +1,7 @@
-//! Credential storage primitives.
-//!
-//! ChaCha20-Poly1305; random 12-byte nonce prepended to ciphertext+tag as one
-//! BLOB. Key = SHA-256 of the configured secret (mirrors the session cookie's
-//! SHA-512 derivation).
-//!
-//! Plaintext is never serialized or returned in API responses — it lives only
-//! on the stack of `decrypt` callers.
+//! Credential storage primitives: ChaCha20-Poly1305, random 12-byte nonce
+//! prepended to ciphertext+tag as one BLOB, key = SHA-256 of the configured
+//! secret. Plaintext is never serialized or returned in API responses — it
+//! lives only on the stack of `decrypt` callers.
 
 use chacha20poly1305::{
     aead::{Aead, AeadCore, KeyInit, OsRng},
@@ -72,9 +68,7 @@ pub fn decrypt(key: &CredentialKey, blob: &[u8]) -> Result<String, CryptoError> 
 }
 
 /// HTTP auth scheme for an integration; shapes outgoing requests via `apply_auth`.
-///
-/// `OAuth` is deliberately excluded — it needs a separate flow (callback URL,
-/// signed state cookie, refresh); see `src/api/auth_github.rs` for the shape.
+/// OAuth is excluded: it needs its own flow (callback, signed state, refresh).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthKind {
     None,

@@ -55,13 +55,12 @@ pub struct Frontmatter {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     /// `fork` triggers Anthropic's isolated-subagent mode; Saturn is always
-    /// isolated, so this is recorded but a no-op in v1.
+    /// isolated, so this is recorded but a no-op.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
-    /// Path-glob hints for auto-trigger; logged in v1, auto-trigger itself
-    /// is a stretch goal.
+    /// Path-glob hints for auto-trigger; recorded, never acted on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paths: Option<serde_norway::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

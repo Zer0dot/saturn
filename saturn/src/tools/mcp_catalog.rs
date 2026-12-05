@@ -433,8 +433,7 @@ mod tests {
     fn telegram_post_process_surfaces_api_failures_as_errors() {
         // Regression guard: Telegram `{"ok":false,...}` responses (401/409/
         // etc.) must surface as exit 1 with the error captured, not get
-        // masked as "no new messages" (a silent-stall bug where errors went
-        // undetected for hours).
+        // masked as "no new messages".
         let entry = find_by_slug("telegram").unwrap();
         let cmd = entry.watcher.unwrap().http_poll.unwrap().post_process;
         for phrase in [
@@ -490,7 +489,7 @@ mod tests {
 
     #[test]
     fn telegram_uses_http_poll_with_token_out_of_shell() {
-        // Locks the leak fix: the token reaches only in-process requests
+        // The token reaches only in-process requests
         // (request/ack_request URLs), never the post_process shell — so it
         // can't land in subprocess argv/environ.
         let watcher = find_by_slug("telegram").unwrap().watcher.unwrap();

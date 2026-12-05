@@ -1398,7 +1398,9 @@ mod tests {
 
     #[tokio::test]
     async fn vacuum_snapshot_preserves_history_seqs() {
-        // `seq` is the public ordering/dedup identity, so a snapshot must preserve it verbatim; VACUUM renumbers implicit rowids (no explicit INTEGER PRIMARY KEY), shifting every seq and orphaning `ephemeral_history_snapshot_rowid` references on restore.
+        // `seq` is the public ordering/dedup identity: VACUUM renumbering an
+        // implicit rowid would shift every seq and orphan
+        // `ephemeral_history_snapshot_rowid` references on restore.
         let tmp = tempfile::TempDir::new().unwrap();
         let db = tmp.path().join("saturn.db");
         let pool = seed_runtime_db(db.to_str().unwrap()).await;

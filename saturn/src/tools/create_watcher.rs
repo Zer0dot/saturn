@@ -172,7 +172,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         return ToolResult::Error("priority: true requires persistent: true".into());
     }
 
-    // Per-agent name uniqueness.
     match db::get_integrations_for_agent(ctx.pool, ctx.agent_id).await {
         Ok(existing) => {
             for e in &existing {
@@ -282,7 +281,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         Err(e) => return ToolResult::Error(format!("Failed to create watcher: {}", e)),
     };
 
-    // Spawn one ask_user callback per collect entry.
     let agent_title = match db::get_agent(ctx.pool, ctx.agent_id).await {
         Ok(Some(a)) => a.title,
         _ => ctx.agent_id.to_string(),

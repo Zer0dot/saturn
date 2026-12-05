@@ -1,13 +1,9 @@
 //! Keeps a runtime's in-memory credential state current with the shared user
-//! store.
-//!
-//! Provider keys and the model-override map (custom providers, Claude/Codex
-//! sign-ins) are held decrypted in memory because the genai resolver reads
-//! them synchronously. Another canvas runtime can change the rows behind
-//! them, so each API request and each dispatched turn first compares the
-//! store's generation counter — one indexed read — and reloads on a change.
-//! GitHub and web-search state is read from the database on use; only the
-//! GitHub status snapshots are dropped here.
+//! store. Provider keys and the model-override map are held decrypted because
+//! the genai resolver reads them synchronously; another canvas runtime can
+//! change those rows, so each API request and dispatched turn compares the
+//! store's generation counter (one indexed read) and reloads on a change.
+//! GitHub and web-search state is read on use; only GitHub snapshots drop here.
 
 use crate::config::{Config, ModelOverridesMap};
 use crate::credentials::CredentialKey;

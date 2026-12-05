@@ -1,4 +1,3 @@
-#[allow(dead_code)]
 mod connections;
 mod data;
 mod deep_link;
@@ -8,9 +7,7 @@ mod lifecycle;
 mod members;
 mod personal;
 mod precreate;
-#[allow(dead_code)]
 mod providers;
-#[allow(dead_code)]
 pub(super) mod sections;
 mod skills;
 mod tool_approval;
@@ -39,22 +36,6 @@ use data::{ConfigurationState, Destination};
 use draft::SavePart;
 use lifecycle::Target;
 use transport::Context;
-
-#[allow(dead_code)]
-pub(super) fn use_configuration() -> ConfigurationAdapter {
-    use_configuration_with_controls(
-        CreateControls {
-            target: None,
-            pending: false,
-            error: None,
-            on_create_only: use_callback(|_| {}),
-        },
-        rsx! {},
-        super::rail::use_wait_projection(try_use_context()),
-        use_callback(|_: ManagementCommitted| {}),
-        use_callback(|_: ShellIntent| {}),
-    )
-}
 
 pub(super) fn use_configuration_with_controls(
     create: CreateControls,

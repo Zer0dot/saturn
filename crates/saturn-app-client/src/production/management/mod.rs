@@ -317,9 +317,7 @@ pub(super) fn use_management(
     let targets = vec![operation_target(&state.read())];
     let read_targets = use_callback(move |_| vec![operation_target(&state.peek())]);
     let on_guard = use_callback(move |command| {
-        let SectionGuardCommand::Discard(id) = command else {
-            return false;
-        };
+        let SectionGuardCommand::Discard(id) = command;
         id == "management:operation"
             && state
                 .peek()

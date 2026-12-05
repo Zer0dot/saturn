@@ -57,8 +57,6 @@ const ERROR_BACKOFF_CAP_SECS: u32 = 300;
 /// cap, and bounding N keeps `2^N` itself from overflowing u32.
 const BACKOFF_N_CAP: u32 = 16;
 
-// Wide arg list: each piece is needed at once and bundling into a struct
-// buys no readability at the single call site.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_fire(
     pool: &SqlitePool,
@@ -163,16 +161,7 @@ pub(super) async fn handle_fire(
         payload.push_str(&public_body);
         payload
     };
-    let preview = if public_payload.len() > 80 {
-        let boundary = public_payload
-            .char_indices()
-            .nth(80)
-            .map(|(i, _)| i)
-            .unwrap_or(public_payload.len());
-        format!("{}…", &public_payload[..boundary])
-    } else {
-        public_payload.clone()
-    };
+    let preview = crate::util::truncate(&public_payload, 80);
 
     // Delivery edits apply to the next fire, even if its long poll was already
     // running. Refresh only delivery flags: the captured command, credentials,
@@ -380,10 +369,6 @@ async fn advance_after_fire(
     .await;
 }
 
-/// Substitutes the five `on_fire_message` placeholders (stdout, timestamp,
-/// watcher_name, watcher_id, overflow_path). Unknown placeholders pass
-/// through verbatim; caller prepends `[trigger:watcher:<id>]`, so templates
-/// shouldn't include it themselves (avoids double-prefixing).
 fn truncate_fire_inline(stdout: String, overflow_path: Option<&str>) -> String {
     if stdout.len() <= STDOUT_INLINE_CAP {
         return stdout;
@@ -408,6 +393,8 @@ fn truncate_fire_inline(stdout: String, overflow_path: Option<&str>) -> String {
     }
 }
 
+/// Substitutes the `on_fire_message` placeholders; unknown ones pass through
+/// verbatim. The caller prepends `[trigger:watcher:<id>]`.
 fn render_on_fire_template(
     template: &str,
     stdout: &str,
@@ -493,15 +480,7 @@ pub(super) async fn handle_error(
 
 /// Truncates a stderr summary to `STDERR_ENTRY_CAP` chars at a UTF-8 boundary.
 fn truncate_stderr_entry(s: &str) -> String {
-    if s.len() <= STDERR_ENTRY_CAP {
-        return s.to_string();
-    }
-    let boundary = s
-        .char_indices()
-        .nth(STDERR_ENTRY_CAP)
-        .map(|(i, _)| i)
-        .unwrap_or(s.len());
-    format!("{}…", &s[..boundary])
+    crate::util::truncate(s, STDERR_ENTRY_CAP)
 }
 
 /// Disables a watcher whose launcher code changed since auto mode approved it

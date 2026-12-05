@@ -1,10 +1,9 @@
 //! Parsing + validation for opt-in `--mount HOST[:GUEST][:ro]` local shares.
 //!
-//! A share exposes a real host directory inside the guest via virtio-fs so agents
-//! work on actual files. Parsing is manual (not clap's `value_delimiter`) because
-//! the `:ro` suffix collides with the `HOST:GUEST` separator. Guest paths flow
-//! into the guest `/bin/sh -c` init line, so they are single-quote-escaped there;
-//! here we reject only what can't be made safe (non-UTF-8, reserved targets).
+//! Parsing is manual (not clap's `value_delimiter`) because the `:ro` suffix
+//! collides with the `HOST:GUEST` separator. Guest paths are
+//! single-quote-escaped in the guest init line; here we reject only what can't
+//! be made safe (non-UTF-8, reserved targets).
 
 use std::path::{Component, Path, PathBuf};
 

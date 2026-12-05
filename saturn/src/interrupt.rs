@@ -1,12 +1,8 @@
-//! Per-agent interrupt signaling.
-//!
-//! Emitters that wake an executing agent: priority sends (user POST or the
-//! agent `send_message` tool), schedule fires, callback answers/failure
-//! notices delivered to a waiting asker, model changes during reconnect, and
-//! operator stop/terminate.
-//! All go through this single helper
-//! so interrupt semantics (a watch channel guarded by a Mutex) live in one
-//! place; the carried `InterruptCause` picks the history framing on fire.
+//! Per-agent interrupt signaling. Every emitter that wakes an executing agent
+//! goes through here: priority sends (user POST or agent `send_message`),
+//! schedule fires, callback answers/failures delivered to a waiting asker,
+//! model changes during reconnect, and operator stop/terminate. The carried
+//! `InterruptCause` picks the history framing on fire.
 
 use crate::InterruptMap;
 use std::sync::atomic::{AtomicUsize, Ordering};

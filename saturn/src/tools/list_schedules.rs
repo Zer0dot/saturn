@@ -63,9 +63,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     ToolResult::Success(json!({ "schedules": out, "count": out.len() }))
 }
 
-/// Builds the per-schedule JSON; pure (no `ToolContext`) for unit-testing.
-/// On config parse failure, surfaces an explicit error row rather than a
-/// fabricated enabled schedule that would hide the corruption.
+/// Per-schedule JSON. A config parse failure yields an explicit error row,
+/// never a fabricated enabled schedule that would hide the corruption.
 fn schedule_summary(s: &db::Integration, target_agent_ids: Vec<String>, is_creator: bool) -> Value {
     let view = match ScheduleView::from_config(&s.config) {
         Ok(v) => v,

@@ -106,7 +106,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     ToolResult::Success(json!({ "watchers": out, "count": count }))
 }
 
-/// Builds the per-watcher JSON; pure (no `ToolContext`) for unit-testing.
+/// Per-watcher JSON.
 /// http_poll watchers have empty `poll_command` by design (mode is
 /// `"http_poll"` instead); shown request keeps `{{$credential}}`, never resolved.
 fn watcher_summary(

@@ -1,9 +1,8 @@
 //! Pidfile-based lifecycle for the single microVM instance.
 //!
-//! `boot` forks a child that becomes the VM and records its PID here; `status`,
-//! `down`, and the boot-time "already running?" check all read it. A PID we
-//! wrote ourselves avoids comm-matching, which libkrun's mid-boot process
-//! rename makes ambiguous.
+//! `boot` records the VM child's PID here; `status`, `down`, and the
+//! already-running check read it. libkrun renames the process mid-boot, so
+//! comm-matching would be ambiguous.
 
 use std::fs;
 use std::path::Path;
@@ -11,10 +10,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
-/// Record the VM child's PID plus its process start-time, as `"<pid> <start>"`.
-/// The start-time is the identity guard against PID reuse: a recorded PID that,
-/// when later probed, has a *different* start-time is a recycled PID belonging to
-/// some unrelated process — not our VM. Called from the libkrun boot path.
+/// Record the VM child's PID plus its start-time, as `"<pid> <start>"`. The
+/// start-time is the identity guard against PID reuse.
 #[cfg_attr(not(feature = "libkrun"), allow(dead_code))]
 pub fn write(pid_file: &Path, pid: i32) -> Result<()> {
     if let Some(parent) = pid_file.parent() {
@@ -36,11 +33,9 @@ pub fn read_entry(pid_file: &Path) -> Option<(i32, u64)> {
     Some((pid, start))
 }
 
-/// The PID iff a process by that PID is alive *and* is our VM (start-time still
-/// matches what we recorded). A recycled PID — same number, different process —
-/// reads as `None`, so `is_running` won't false-positive and `shutdown` won't
-/// SIGTERM an unrelated process. `start == 0` (start-time unavailable when
-/// recorded, e.g. non-Linux) falls back to liveness only.
+/// The PID iff that process is alive *and* its start-time matches the record,
+/// so a recycled PID reads as `None` and is never signalled. `start == 0`
+/// (start-time unavailable when recorded) falls back to liveness only.
 pub fn running_pid(pid_file: &Path) -> Option<i32> {
     let (pid, recorded) = read_entry(pid_file)?;
     if !is_alive(pid) {
@@ -52,10 +47,9 @@ pub fn running_pid(pid_file: &Path) -> Option<i32> {
     Some(pid)
 }
 
-/// Process start-time (kernel clock ticks since boot) from `/proc/<pid>/stat`
-/// field 22. The field sits after the `comm` field, which may itself contain
-/// spaces and parens, so parse from the last `)`. Linux-only; `None` elsewhere
-/// (the identity guard then degrades to plain liveness — revisited for macOS).
+/// Process start-time (clock ticks since boot) from `/proc/<pid>/stat` field
+/// 22, parsed from the last `)` since `comm` may hold spaces and parens.
+/// Linux-only; `None` elsewhere degrades the identity guard to liveness.
 #[cfg(target_os = "linux")]
 pub(crate) fn start_time(pid: i32) -> Option<u64> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;

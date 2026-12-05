@@ -940,10 +940,8 @@ pub fn ActivityView(
     let node_id = use_hook(|| format!("cv-activity-{}", dioxus::dioxus_core::current_scope_id().0));
     let promotion =
         use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(ActivityPromotion::default())));
-    // Keep the outer native details/summary mounted as a singleton becomes a
-    // group, preserving its open state and keyboard focus. If it was open,
-    // expand the original event inside the new group too. The nested details
-    // are otherwise uncontrolled; ordinary renders do not reset user toggles.
+    // The outer details stays mounted as a singleton becomes a group, keeping
+    // open state and focus; an open event is expanded inside the new group.
     let opened_event = promotion
         .borrow_mut()
         .update(&block, super::focus::activity_open(&node_id));

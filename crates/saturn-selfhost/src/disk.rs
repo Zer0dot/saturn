@@ -1,10 +1,9 @@
 //! The `/data` ext4 block image.
 //!
 //! `/data` is a guest-owned filesystem (not a host virtiofs share) so the guest
-//! can own files as its non-root `agent` user without a host subuid range. We
-//! create the image sparse on first run and let the guest format intent live in
-//! a real ext4 it controls. Resizes run host-side on the unmounted image
-//! (e2fsck + resize2fs) and are grow-only — shrink requests are refused.
+//! `agent` user can own files without a host subuid range. The image is created
+//! sparse on first run; resizes run host-side on the unmounted image and are
+//! grow-only.
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -217,14 +216,12 @@ fn fmt_size(bytes: u64) -> String {
 /// env this way because HVF won't attach a secondary virtio-fs share. The image
 /// carries the `0600` secrets, so it is owner-only and rebuilt every boot.
 pub fn build_bootenv_image(src_dir: &Path, image: &Path) -> Result<()> {
-    // Stale image from a prior boot must not survive: rebuild from scratch so the
-    // secrets and env always match this run.
+    // Never reuse a prior boot's image: its secrets may be stale.
     let _ = std::fs::remove_file(image);
     provision_bootenv(src_dir, image, &host_tool("mkfs.ext4", "SATURN_MKFS_EXT4"))
 }
 
-/// Build the image, removing it on ANY failure (a half-written image would be a
-/// corrupt secret carrier the guest can't source). Mirrors `provision_image`.
+/// Build the image, removing it on ANY failure.
 fn provision_bootenv(src_dir: &Path, image: &Path, mkfs: &Path) -> Result<()> {
     populate_bootenv_image(src_dir, image, mkfs).inspect_err(|_| {
         let _ = std::fs::remove_file(image);
@@ -237,8 +234,7 @@ fn populate_bootenv_image(src_dir: &Path, image: &Path, mkfs: &Path) -> Result<(
     f.set_len(BOOTENV_IMAGE_BYTES)
         .with_context(|| format!("sizing {}", image.display()))?;
     drop(f);
-    // -d populates the filesystem from src_dir at format time; -F formats a plain
-    // file; -q quiet.
+    // -d populates the filesystem from src_dir at format time.
     let status = Command::new(mkfs)
         .args(["-F", "-q", "-d"])
         .arg(src_dir)
@@ -262,16 +258,13 @@ fn provision_image(path: &Path, bytes: u64, mkfs: &Path) -> Result<()> {
 }
 
 fn format_new_image(path: &Path, bytes: u64, mkfs: &Path) -> Result<()> {
-    // 0600 at creation (not chmod-after): the image is the guest's entire ext4
-    // /data — agent history, uploads, SQLite — owner-only like the secrets file.
+    // 0600 at creation, not chmod-after: the image is the guest's whole /data.
     let f = crate::fsutil::create_private_file(path)
         .with_context(|| format!("creating {}", path.display()))?;
-    // Sparse-allocate: set length; unwritten blocks cost nothing.
     f.set_len(bytes)
         .with_context(|| format!("sizing {}", path.display()))?;
     drop(f);
 
-    // -F: format a plain file without prompting; -q: quiet.
     let status = Command::new(mkfs)
         .args(["-F", "-q"])
         .arg(path)
@@ -289,13 +282,9 @@ fn format_new_image(path: &Path, bytes: u64, mkfs: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Locate an e2fsprogs binary. Resolution order:
-/// `env_key` override → the copy bundled in the packaged app
-/// (`$APPDIR/usr/sbin`, set by the AppImage runtime / AppRun) → the same
-/// bundled copy relative to the running binary (extracted tarball invoked
-/// without AppRun) → each `PATH` entry → `/usr/sbin`, `/sbin` (present on most
-/// distros but off user PATHs) → the bare name, preserving the plain
-/// "not found" failure mode.
+/// Locate an e2fsprogs binary: `env_key` → `$APPDIR/usr/sbin` (AppImage) →
+/// `../sbin` beside the running binary (extracted tarball) → `PATH` →
+/// `/usr/sbin`, `/sbin` (often off user PATHs) → the bare name.
 fn resolve_tool(
     bin: &str,
     env_key: &str,
@@ -318,14 +307,8 @@ fn resolve_tool(
             return sibling;
         }
     }
-    for entry in get_env("PATH").unwrap_or_default().split(':') {
-        if entry.is_empty() {
-            continue;
-        }
-        let candidate = Path::new(entry).join(bin);
-        if exists(&candidate) {
-            return candidate;
-        }
+    if let Some(found) = find_on_path(bin, &get_env, &exists) {
+        return found;
     }
     for sbin in ["/usr/sbin", "/sbin"] {
         let candidate = Path::new(sbin).join(bin);
@@ -334,6 +317,20 @@ fn resolve_tool(
         }
     }
     PathBuf::from(bin)
+}
+
+/// The first `PATH` entry holding `bin`.
+pub(crate) fn find_on_path(
+    bin: &str,
+    get_env: impl Fn(&str) -> Option<String>,
+    exists: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    get_env("PATH")
+        .unwrap_or_default()
+        .split(':')
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| Path::new(entry).join(bin))
+        .find(|candidate| exists(candidate))
 }
 
 #[cfg(test)]

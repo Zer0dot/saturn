@@ -40,7 +40,7 @@ pub mod status {
 }
 
 /// Handshake timeout before giving up; the MCP spec doesn't bound this and
-/// some servers do non-trivial startup work. 10s is generous for v1.
+/// some servers do non-trivial startup work.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Time limits for remote servers and tool calls.

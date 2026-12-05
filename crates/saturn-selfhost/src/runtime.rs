@@ -1,22 +1,14 @@
-//! The microVM backend seam.
-//!
-//! Every platform runs the *same* tenant OCI image; only the hypervisor differs
-//! — KVM on Linux, Hypervisor.framework on Apple Silicon. Both are reached
-//! through libkrun, but they are wired as separate `Runtime` impls so the
-//! platform split lives behind one trait instead of leaking into the commands.
-//! [`host_runtime`] is the single construction site selecting the platform impl.
+//! The microVM backend seam: one tenant OCI image, one `Runtime` impl per
+//! hypervisor (KVM on Linux, Hypervisor.framework on Apple Silicon), both
+//! through libkrun. [`host_runtime`] selects the platform impl.
 
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
 use anyhow::Result;
 
-/// A host directory exposed inside the guest via virtio-fs.
-///
-/// Used for opt-in local-workspace mounts (point Saturn at a real project dir so
-/// agents work on actual files). NOT used for `/data`: virtiofs performs host
-/// file ops as the raw guest uid, so a non-root guest user writing through it
-/// fails rootless. `/data` is a [`Disk`] instead.
+/// A host directory shared via virtio-fs, separate from the `/data` disk.
+/// In rootless mode, guest agents need an idmapped share to write.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mount {
     /// Host directory to share.
@@ -28,11 +20,7 @@ pub struct Mount {
 }
 
 /// A host filesystem image exposed to the guest as a virtio-block device.
-///
-/// `/data` uses this: the guest mounts a real ext4 filesystem it owns, so its
-/// `agent` (1001) vs root (0) ownership is enforced by the guest kernel inside
-/// the image with zero host credential-switching — keeping the agent's
-/// protection while needing only a single-uid host map.
+/// `/data` is one: the guest kernel enforces agent-vs-root ownership inside it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Disk {
     /// libkrun block identifier.
@@ -53,32 +41,21 @@ pub struct PortMap {
     pub guest: u16,
 }
 
-/// Host-side passt userspace-network backend for one boot (Linux).
-///
-/// libkrun spawns nothing itself: the boot path spawns passt on the host, then
-/// hands libkrun a pre-connected fd to `sock`. `pid_file` records passt's PID so
-/// `down`/`nuke` can stop it (it is orphaned to init when `up` exits, not a
-/// reapable child).
+/// Host-side passt userspace-network backend for one boot (Linux). The boot
+/// path spawns it; it outlives `up`, so `down`/`nuke` stop it via `pid_file`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PasstSpec {
     /// Resolved passt binary (bundled in the AppDir, else on PATH).
     pub bin: PathBuf,
     /// Control-socket path libkrun connects to.
     pub sock: PathBuf,
-    /// Where passt writes/where we record its PID for lifecycle commands.
     pub pid_file: PathBuf,
-    /// passt's own stdout+stderr log — never the guest console log, which
-    /// libkrun truncates at VM start.
+    /// Never the guest console log, which libkrun truncates at VM start.
     pub log_file: PathBuf,
 }
 
-/// Host-side gvproxy userspace-network backend for one boot (macOS).
-///
-/// Same lifecycle model as passt: the boot path spawns gvproxy on the host,
-/// records its PID for `down`/`nuke`, and libkrun's net device attaches to
-/// `vfkit_sock` (unixgram). The host->guest port forward is exposed through the
-/// HTTP API on `api_sock`; `config_file` carries the host-access-suppressing
-/// stack config gvproxy has no CLI flags for.
+/// Host-side gvproxy userspace-network backend for one boot (macOS), with the
+/// same lifecycle as passt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GvproxySpec {
     /// Resolved gvproxy binary (bundled next to the launcher, else on PATH).
@@ -89,10 +66,8 @@ pub struct GvproxySpec {
     pub api_sock: PathBuf,
     /// Generated YAML config disabling gvproxy's guest->host conveniences.
     pub config_file: PathBuf,
-    /// Where we record gvproxy's PID for lifecycle commands.
     pub pid_file: PathBuf,
-    /// gvproxy's own stdout+stderr log — never the guest console log, which
-    /// libkrun truncates at VM start.
+    /// Never the guest console log, which libkrun truncates at VM start.
     pub log_file: PathBuf,
 }
 
@@ -103,14 +78,9 @@ pub enum NetSpec {
     Gvproxy(GvproxySpec),
 }
 
-/// How the `0600` boot env file reaches the guest — sourced then discarded by the
-/// init preamble before any Saturn process starts, so the secrets never touch the
-/// world-readable guest kernel cmdline.
-///
-/// Linux uses a dedicated virtio-fs [`Share`](BootEnv::Share). Hypervisor.framework
-/// only attaches the *root* virtio-fs tag — secondary shares come up tagless and
-/// won't mount — so macOS delivers the env as a tiny virtio-[`Block`](BootEnv::Block)
-/// image the guest mounts by device node instead.
+/// How the `0600` boot env file reaches the guest, off the world-readable
+/// kernel cmdline: a virtio-fs share on Linux, a virtio-block image on macOS
+/// (Hypervisor.framework attaches only the root virtio-fs tag).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BootEnv {
     Share(Mount),
@@ -127,60 +97,42 @@ impl NetSpec {
     }
 }
 
-/// Everything libkrun needs to boot one guest. Built by the `up` command from
-/// the unpacked image rootfs, the resolved config, and the secret pair.
-///
-// Most fields are read only by the `libkrun` boot path; the default build's
-// `boot` is a `bail!` stub, so they'd trip dead_code there.
+/// Everything libkrun needs to boot one guest.
+// Most fields are read only by the `libkrun` boot path.
 #[allow(dead_code)]
 #[derive(Clone)]
 pub struct VmSpec {
-    /// Unpacked OCI image rootfs the guest boots from (`krun_set_root`).
+    /// Unpacked OCI image rootfs the guest boots from.
     pub rootfs: PathBuf,
     pub cpus: u32,
     pub mem_mib: u32,
-    /// Host->guest TCP forwards — guest `:8080` (Caddy) reachable on the host,
-    /// plus the Codex OAuth callback port when it could be reserved. Realized
-    /// by the net backend (passt `-t` / gvproxy's expose API), because
-    /// `krun_set_port_map` returns `-ENOTSUP` once a net device is added.
+    /// Host->guest TCP forwards, realized by the net backend.
     pub port_maps: Vec<PortMap>,
-    /// Host-side userspace network backend. A real net device gives the guest its
-    /// own netns (so `127.0.0.1` stays guest-internal — no TSI host-loopback
-    /// leak); the backend libkrun attaches to differs per platform.
     pub net: NetSpec,
     /// Host→guest virtio-fs shares (optional local-workspace mounts).
     pub mounts: Vec<Mount>,
     /// Guest-owned block devices (the `/data` ext4 image).
     pub disks: Vec<Disk>,
-    /// How the `0600` boot env file is carried into the guest — a virtio-fs share
-    /// (Linux) or a virtio-block image (macOS). Sourced then discarded by the init
-    /// preamble before any Saturn process starts, so the secrets never reach the
-    /// world-readable guest cmdline. A [`BootEnv::Block`] is added to libkrun after
-    /// [`Self::disks`], so its guest device node is `/dev/vd` + `disks.len()`.
+    /// A [`BootEnv::Block`] is added after [`Self::disks`], so its guest
+    /// device node is `/dev/vd` + `disks.len()`.
     pub boot_env: BootEnv,
-    /// Guest environment (`ROLE`, the two secrets, the `/data/state` DB paths …),
-    /// staged into an `export KEY=value` file on [`Self::boot_env`] and sourced
-    /// by the guest — never handed to `krun_set_exec`, whose envp libkrun leaks
-    /// onto the world-readable guest kernel cmdline.
+    /// Guest environment, secrets included: staged on [`Self::boot_env`] and
+    /// sourced by the guest, never passed as envp (which rides the cmdline).
     pub env: Vec<(String, String)>,
-    /// Guest entrypoint argv. Kept to a single `/bin/sh -c "…"` string because
-    /// libkrun rejects multi-line argv (InvalidAscii); the shell seeds
-    /// `/etc/hosts` localhost before exec-ing the image entrypoint.
+    /// Guest entrypoint argv: one `/bin/sh -c "…"` line, since libkrun
+    /// rejects multi-line argv.
     pub entrypoint: Vec<String>,
 }
 
 /// A microVM hypervisor backend. Single-instance per host, so lifecycle is keyed
 /// on the runtime's own pidfile rather than a name argument.
 pub trait Runtime {
-    /// Boot `spec` to a running guest. The real impl forks a child that calls
-    /// `krun_start_enter` (which *becomes* the VM and never returns), records the
-    /// child PID, then returns control to the parent once the guest is launched.
+    /// Boot `spec`: fork the VM child, record its PID, and return.
     fn boot(&self, spec: &VmSpec) -> Result<()>;
 
     /// Stop the guest if running. Idempotent.
     fn shutdown(&self) -> Result<()>;
 
-    /// Whether the guest is currently running.
     fn is_running(&self) -> bool;
 }
 
@@ -203,16 +155,14 @@ pub fn host_runtime(cfg: &crate::config::Config) -> HostRuntime {
     }
 }
 
-/// Linux / KVM backend. Lifecycle (is_running / shutdown) is real and
-/// pidfile-backed; `boot` links `krun-sys` and is gated behind the `libkrun`
-/// feature so the default build needs no `libkrun.so`.
+/// Linux / KVM backend with a pidfile-backed lifecycle. `boot` needs the
+/// `libkrun` feature, so the default build links no `libkrun.so`.
 #[cfg(target_os = "linux")]
 pub struct KvmRuntime {
     pid_file: PathBuf,
-    /// Guest console log destination (consumed by the libkrun boot path).
+    /// Guest console log destination.
     #[cfg_attr(not(feature = "libkrun"), allow(dead_code))]
     log_file: PathBuf,
-    /// passt's pidfile — stopped alongside the VM so no orphaned backend lingers.
     passt_pid_file: PathBuf,
 }
 
@@ -244,14 +194,12 @@ impl Runtime for KvmRuntime {
     }
 
     fn shutdown(&self) -> Result<()> {
-        // Only signal a PID confirmed to still be *our* VM (running_pid checks the
-        // recorded start-time), never a process that reused the number.
+        // running_pid checks the recorded start time: never a reused PID.
         if let Some(pid) = crate::proc::running_pid(&self.pid_file) {
             crate::proc::terminate(pid)?;
         }
         crate::proc::clear(&self.pid_file);
-        // Stop the host-side passt backend too; it outlives `up` (orphaned to
-        // init) so it must be killed explicitly or it leaks a listener + fd.
+        // passt outlives `up`; unstopped it leaks a listener.
         if let Some(pid) = crate::proc::running_pid(&self.passt_pid_file) {
             crate::proc::terminate(pid)?;
         }
@@ -269,10 +217,9 @@ impl Runtime for KvmRuntime {
 #[cfg(target_os = "macos")]
 pub struct HvfRuntime {
     pid_file: PathBuf,
-    /// Guest console log destination (consumed by the libkrun boot path).
+    /// Guest console log destination.
     #[cfg_attr(not(feature = "libkrun"), allow(dead_code))]
     log_file: PathBuf,
-    /// gvproxy's pidfile — stopped alongside the VM so no orphaned backend lingers.
     gvproxy_pid_file: PathBuf,
 }
 
@@ -308,8 +255,7 @@ impl Runtime for HvfRuntime {
             crate::proc::terminate(pid)?;
         }
         crate::proc::clear(&self.pid_file);
-        // Stop the host-side gvproxy backend too; it outlives `up` (orphaned to
-        // init) so it must be killed explicitly or it leaks its sockets.
+        // gvproxy outlives `up`; unstopped it leaks its sockets.
         if let Some(pid) = crate::proc::running_pid(&self.gvproxy_pid_file) {
             crate::proc::terminate(pid)?;
         }
@@ -360,16 +306,12 @@ mod tests {
                 entrypoint: vec![],
             })
             .unwrap_err();
-        // The no-backend message is user-facing install guidance; keep it
-        // pointing at the packaged release, not a dev-only build environment.
         assert!(err.to_string().contains("packaged release"));
     }
 
     #[test]
     fn shutdown_clears_the_passt_pidfile() {
-        // shutdown must not leave the passt pidfile behind (a stale one would make
-        // a later `down` try to signal a recycled PID). No live passt needed: a
-        // dead recorded PID clears cleanly.
+        // A stale pidfile would make a later `down` signal a recycled PID.
         let mut s = [0u8; 8];
         getrandom::fill(&mut s).unwrap();
         let dir = std::env::temp_dir().join(format!("selfhost-rt-test-{}", hex::encode(s)));

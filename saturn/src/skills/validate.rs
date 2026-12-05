@@ -110,7 +110,7 @@ pub fn validate_file_extension(path: &str, allowed: &[String]) -> Result<(), Val
         .next()
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
-    // No extension is rejected; posture is explicit-or-no-go.
+    // No extension is rejected.
     if ext.is_empty() || !allowed.iter().any(|a| a == &ext) {
         return Err(ValidationError::FileExtensionDenied {
             ext,

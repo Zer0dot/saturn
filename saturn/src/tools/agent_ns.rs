@@ -16,11 +16,6 @@ pub enum ExecDomain {
 
 static EXEC_DOMAIN: std::sync::OnceLock<ExecDomain> = std::sync::OnceLock::new();
 
-/// The installed domain; `None` only before startup (library and tests).
-pub fn exec_domain() -> Option<&'static ExecDomain> {
-    EXEC_DOMAIN.get()
-}
-
 pub(crate) fn managed_config() -> Option<&'static crate::config::BashConfig> {
     match EXEC_DOMAIN.get() {
         Some(ExecDomain::Managed(config)) => Some(config),

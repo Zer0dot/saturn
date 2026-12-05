@@ -216,16 +216,8 @@ pub(super) fn use_personal(
             if !controller.live() {
                 return false;
             }
-            match command {
-                SectionGuardCommand::Discard(id) => state.write().reset(&id),
-                SectionGuardCommand::Reload(id)
-                    if [CAP, PAUSE, SKILL, TOOL].contains(&id.as_str()) =>
-                {
-                    controller.load();
-                    true
-                }
-                _ => false,
-            }
+            let SectionGuardCommand::Discard(id) = command;
+            state.write().reset(&id)
         }),
     }
 }

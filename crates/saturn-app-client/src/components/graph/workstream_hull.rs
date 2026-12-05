@@ -39,7 +39,6 @@ fn render_hull(ws_id: &str, points: &[(f64, f64)]) -> Element {
     let padding = 40.0;
 
     if points.len() == 2 {
-        // Two points: draw an ellipse between them.
         let cx = (points[0].0 + points[1].0) / 2.0;
         let cy = (points[0].1 + points[1].1) / 2.0;
         let dx = points[1].0 - points[0].0;

@@ -42,7 +42,6 @@ pub fn IntegrationsView(agent_id: String) -> Element {
     let mut mcp_modal = use_signal(|| Option::<Integration>::None);
     let mut watcher_modal = use_signal(|| Option::<Integration>::None);
 
-    // Reset on agent change.
     if *current_agent.read() != agent_id {
         current_agent.set(agent_id.clone());
         loaded.set(false);
@@ -349,7 +348,6 @@ fn IntegrationRow(
     let mut integrations = use_context::<Signal<IntegrationsState>>();
     let mut toasts = use_context::<Signal<ToastState>>();
 
-    // Inline test-result pill state for HTTP rows.
     let mut test_status = use_signal(|| Option::<TestPill>::None);
     let mounted = use_mounted();
 

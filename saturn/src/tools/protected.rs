@@ -255,7 +255,7 @@ mod tests {
     }
 
     /// Regression: a write into not-yet-existing nested dirs under a clean
-    /// root must pass — it used to deny with a bogus "protected" error.
+    /// root must pass, not deny with a bogus "protected" error.
     #[test]
     fn missing_nested_dirs_under_clean_root_allowed() {
         let dir = tempfile::tempdir().unwrap();

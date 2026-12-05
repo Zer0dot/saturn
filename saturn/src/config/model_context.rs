@@ -107,8 +107,8 @@ pub fn discovered_threshold(max_tokens: usize) -> usize {
     }
 }
 
-/// Seeded Claude thresholds never exceed this many provider tokens (zer0dot:
-/// "a compact thresh under 500k"), so a 1M window compacts at 400k.
+/// Seeded Claude thresholds never exceed this many provider tokens, so a 1M
+/// window compacts at 400k.
 const CLAUDE_SEEDED_THRESHOLD_CAP: usize = 400_000;
 
 /// Whether `model` names a Claude model, in any `adapter::`, `vendor/` or

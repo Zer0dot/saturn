@@ -1,8 +1,7 @@
 //! `saturn-selfhost` — run Saturn locally as a single command.
 //!
-//! Boots the same tenant OCI image we deploy to Fly inside a libkrun microVM,
-//! reproducing Fly's Firecracker isolation on the user's own machine — direct
-//! image pull + libkrun calls, no external toolchain.
+//! Boots the tenant OCI image we deploy to Fly inside a libkrun microVM:
+//! direct image pull + libkrun calls, no external toolchain.
 
 mod bootenv;
 mod browser;

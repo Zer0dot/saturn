@@ -109,7 +109,6 @@ pub struct ProviderKeys {
 }
 
 impl ProviderKeys {
-    /// Empty store. All providers report `None`.
     pub fn empty() -> Self {
         Self::default()
     }

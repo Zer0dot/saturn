@@ -1,8 +1,7 @@
 //! Pull the tenant OCI image and unpack it to a bootable rootfs.
 //!
-//! Pulls layers directly via `oci-client` and applies them — in order,
-//! honoring overlay whiteouts — into a plain directory that libkrun boots
-//! with `krun_set_root`. No external image toolchain.
+//! Pulls layers directly via `oci-client` and applies them, in order and
+//! honoring overlay whiteouts, into a plain directory libkrun boots as root.
 
 use std::fs;
 use std::io::Read;
@@ -217,12 +216,9 @@ fn clear_on_failure<T>(dest: &Path, result: Result<T>) -> Result<T> {
     result
 }
 
-/// Resolve the platform manifest, then fetch each layer's blob in manifest order
-/// — streaming bytes through a progress bar — and apply it. Applying in manifest
-/// order is the rootfs-correctness invariant: a base layer landing after a higher
-/// one would overwrite its files (e.g. the agent user vanishing from /etc/passwd).
-/// Returns the image's version (label, else tag, else digest — see
-/// `derive_version`).
+/// Resolve the platform manifest, then fetch and apply each layer in manifest
+/// order; a base layer landing after a higher one would overwrite its files.
+/// Returns the image's version (see `derive_version`).
 async fn fetch_and_apply(
     client: &Client,
     reference: &Reference,
@@ -315,10 +311,8 @@ fn total_layer_bytes(layers: &[OciDescriptor]) -> u64 {
     layers.iter().map(|l| l.size.max(0) as u64).sum()
 }
 
-/// Saturn-branded progress styling: the planet's pale-gold over a dim track, fill
-/// and text in one color (256-color, degrades gracefully on lesser terminals). A
-/// typo'd color token would make `with_template` fail and silently drop all
-/// styling, so the templates are unit-tested for validity.
+/// Pale-gold progress styling (256-color). A bad color token makes
+/// `with_template` fail and silently drops all styling.
 const BAR_TEMPLATE: &str =
     "{spinner:.222} {bytes:.222}/{total_bytes:.222} {wide_bar:.222/238} {eta:.222}";
 const SPINNER_TEMPLATE: &str = "{spinner:.222} {bytes:.222} downloaded";
@@ -850,11 +844,8 @@ mod tests {
 
     #[test]
     fn later_layer_overwrites_earlier_file() {
-        // The fetch loop applies layers in manifest order, and the rootfs-
-        // correctness invariant is last-writer-wins: a later layer must override
-        // an earlier one. This is the exact scenario that breaks if the apply
-        // sequence is ever reordered — a base layer landing after the layer that
-        // `useradd`s the agent would revert /etc/passwd to the agent-less base.
+        // Last-writer-wins: a base layer applied after the `useradd` layer
+        // would revert /etc/passwd to the agent-less base.
         let dest = scratch();
         apply_layer(
             &layer(

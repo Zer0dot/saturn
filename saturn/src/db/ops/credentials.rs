@@ -166,22 +166,6 @@ pub async fn get_credential_id_by_name(
     Ok(row.map(|(id,)| id))
 }
 
-/// Watcher-only: count pending `purpose='watcher_credential'` callbacks for
-/// an integration; used to detect the last answer and seed `next_fire_at`.
-pub async fn count_pending_watcher_credential_callbacks(
-    pool: &SqlitePool,
-    integration_id: &str,
-) -> Result<i64, sqlx::Error> {
-    let row: (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM callbacks \
-         WHERE purpose = 'watcher_credential' AND purpose_ref = ? AND status = 'pending'",
-    )
-    .bind(integration_id)
-    .fetch_one(pool)
-    .await?;
-    Ok(row.0)
-}
-
 /// MCP-only: count pending `purpose='mcp_credential'` callbacks for an
 /// integration; used to detect the last answer and trigger `supervisor.register()`.
 pub async fn count_pending_mcp_credential_callbacks(

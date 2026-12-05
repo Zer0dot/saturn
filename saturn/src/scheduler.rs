@@ -217,16 +217,7 @@ async fn fire_schedule(
     }
 
     // Single TriggerFired names the first recipient; detail is in message.sent events.
-    let preview = if message_payload.len() > 80 {
-        let boundary = message_payload
-            .char_indices()
-            .nth(80)
-            .map(|(i, _)| i)
-            .unwrap_or(message_payload.len());
-        format!("{}…", &message_payload[..boundary])
-    } else {
-        message_payload.clone()
-    };
+    let preview = crate::util::truncate(&message_payload, 80);
     events::emit(
         events,
         SystemEvent::TriggerFired {

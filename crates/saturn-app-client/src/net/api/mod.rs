@@ -130,6 +130,27 @@ pub(super) async fn api_call_unit(
     api_send(req, body, name, verbose_error).await.map(|_| ())
 }
 
+/// GET where a 404 (route absent on this runtime) reads as `None`.
+pub(super) async fn api_get_optional<T: DeserializeOwned>(
+    url: &str,
+    name: &str,
+) -> Result<Option<T>, String> {
+    let resp = get(url)
+        .send()
+        .await
+        .map_err(|e| format!("{name} request failed: {e}"))?;
+    if resp.status() == 404 {
+        return Ok(None);
+    }
+    if !resp.ok() {
+        return Err(format!("{name} returned {}", resp.status()));
+    }
+    resp.json::<T>()
+        .await
+        .map(Some)
+        .map_err(|e| format!("{name} parse failed: {e}"))
+}
+
 /// Errors for auth-flow endpoints (`/login`, `/logout`, `/me`, `/users`).
 #[derive(Debug, Clone)]
 pub enum AuthError {

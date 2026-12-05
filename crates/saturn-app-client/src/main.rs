@@ -458,7 +458,6 @@ fn App() -> Element {
             _ => return,
         }
 
-        // Strip query params so refresh doesn't re-toast
         p.delete("github_auth");
         p.delete("code");
         p.delete("err");
@@ -678,7 +677,6 @@ fn App() -> Element {
 
                     *graph.write() = GraphState { nodes, edges };
 
-                    // Fetch user registry (for multi-user sender attribution)
                     match net::api::fetch_users().await {
                         Ok(user_list) => {
                             let mut us = users.write();

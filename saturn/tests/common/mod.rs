@@ -243,7 +243,6 @@ pub async fn test_app_with_watcher() -> (Router, SqlitePool, saturn::watcher::Wa
     (router, pool, watcher)
 }
 
-/// Build the API router with a custom config.
 pub async fn test_app_with_config(config: Config) -> (Router, SqlitePool) {
     let (router, pool, _, _, _) = build_app(Some(config)).await;
     (router, pool)
@@ -288,7 +287,6 @@ pub async fn test_app_on_user_store(
     (router, state)
 }
 
-/// Read a response body into a `serde_json::Value`.
 pub async fn body_json(response: axum::response::Response) -> serde_json::Value {
     let bytes = response
         .into_body()

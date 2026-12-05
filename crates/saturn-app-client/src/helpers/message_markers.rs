@@ -89,12 +89,10 @@ pub(crate) fn resolve_markers(text: &str, files: &[PendingFile]) -> (String, Vec
                     // else: file removed or upload pending — drop the marker
                 }
             } else {
-                // Not a number — keep text as-is
                 result.push_str(&remaining[start..start + 12 + end + 1]);
             }
             remaining = &after[end + 1..];
         } else {
-            // No closing bracket — keep remainder as-is
             result.push_str(&remaining[start..]);
             remaining = "";
             break;
@@ -102,7 +100,6 @@ pub(crate) fn resolve_markers(text: &str, files: &[PendingFile]) -> (String, Vec
     }
     result.push_str(remaining);
 
-    // Append markers for files not referenced in the text
     for file in files {
         if let Some(ref path) = file.uploaded_path {
             if !referenced.contains(&file.local_id) {

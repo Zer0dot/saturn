@@ -3,7 +3,7 @@
 use super::fields::{choices, SelectField};
 use super::*;
 use crate::surfaces::{EditorKind, EditorRequest};
-use crate::ui::{ActionButton, EditorState, FeedbackState};
+use crate::ui::{EditorState, FeedbackState};
 use dioxus::prelude::*;
 use std::collections::BTreeMap;
 
@@ -670,45 +670,6 @@ pub fn EditorSession(
         };
         if closed { on_closed.call(()); }
     }, } }
-}
-
-#[component]
-pub fn EditorPreview(
-    request: EditorRequest,
-    #[props(default)] on_close: EventHandler<()>,
-) -> Element {
-    rsx! { EditorFixturePage { key: "{request.kind:?}-{request.item_id}-{request.agent_id:?}", request, on_close } }
-}
-
-#[component]
-fn EditorFixturePage(request: EditorRequest, on_close: EventHandler<()>) -> Element {
-    let mut saved = use_signal(BTreeMap::<String, SharedEditorModel>::new);
-    let initial = saved
-        .read()
-        .get(&request.item_id)
-        .cloned()
-        .unwrap_or_else(|| fixture_editor(request.clone()));
-    let mut case = use_signal(|| "ready".to_string());
-    let mut open = use_signal(|| true);
-    let mut outcome = use_signal(|| "success".to_string());
-    rsx! {
-        section { class: "loadout-fixture", aria_label: "Shared editor fixture",
-            h2 { "Shared editor playground" }
-            p { class: "ui-secondary", "Local fixtures only · no runtime, persistence or secret collection" }
-            div { class: "loadout-fixture-controls",
-                OutcomePicker { prefix: "editor-fixture", value: outcome(), onchange: move |v| outcome.set(v) }
-                SelectField { id: "editor-fixture-case", label: "Fixture editor case", value: case(), disabled: false,
-                    options: choices(&[("ready", "Edit"), ("create", "Create integration"), ("readonly", "Read only"), ("loading", "Loading"), ("http-poll", "Catalog HTTP poll watcher")]),
-                    onchange: move |v| case.set(v), }
-                ActionButton { label: "Open shared editor", onclick: move |_| open.set(true) }
-            }
-            if open() {
-                EditorSession { key: "{request.item_id}-{request.agent_id:?}-{request.kind:?}", initial_model: initial, outcome: outcome(), case: case(),
-                    on_applied: move |model: SharedEditorModel| { saved.write().insert(model.request.item_id.clone(), model); },
-                    on_closed: move |_| { open.set(false); on_close.call(()); } }
-            }
-        }
-    }
 }
 
 #[cfg(test)]

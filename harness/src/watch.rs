@@ -1,8 +1,5 @@
-//! Why a `watch` ended, and whether that counts as success.
-//!
-//! Split out from the I/O loop because every bug here has been in the
-//! decision, not the reading: a stop that didn't reach its goal must fail, or
-//! an assertion over a partial tail passes.
+//! Why a `watch` ended, and whether that counts as success. A stop that
+//! didn't reach its goal must fail, or an assertion over a partial tail passes.
 
 /// Why the tail stopped.
 #[derive(Debug)]

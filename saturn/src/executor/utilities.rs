@@ -206,18 +206,12 @@ pub(super) fn prepare_request_messages(
     super::prompt_cache::with_cache_breakpoints(messages)
 }
 
-/// Per-tool-response char cap so one chatty response can't blow the round's
-/// token budget: ~4 chars/token, 30K chars ≈ 7.5K tokens; 5 parallel calls ×
-/// 7.5K stays inside the 40K margin between max_tokens=200K and
-/// compact_threshold=160K, so the mid-turn guard catches overflow next turn.
-/// Keep `MAX × N_typical_calls < (max_tokens - compact_threshold)`.
+/// Per-tool-response char cap (~7.5K tokens). Keep cap x typical parallel
+/// calls < `max_tokens - compact_threshold`.
 const MAX_TOOL_RESPONSE_CHARS: usize = 30_000;
 
-/// Truncates an oversize tool-response payload into a small JSON envelope
-/// (head + a recovery hint). Synthetic tool_result for a mid-tool interrupt:
-/// the round's assistant message has unmatched tool_use blocks needing a
-/// paired tool_result next prompt, so this reads as a normal tool failure.
-/// `None` for `Terminated` (no next prompt; mirrors `InterruptCause::history_framing`).
+/// Synthetic tool_result pairing a mid-tool interrupt's unmatched tool_use.
+/// `None` for `Terminated`: no next prompt needs the balance.
 pub(super) fn interrupted_tool_result_payload(
     tool_name: &str,
     cause: crate::interrupt::InterruptCause,
@@ -235,6 +229,7 @@ pub(super) fn interrupted_tool_result_payload(
     )
 }
 
+/// Truncates an oversize tool response into a JSON envelope (head + hint).
 pub(super) fn cap_tool_response(content: String, tool_name: &str) -> String {
     if content.len() <= MAX_TOOL_RESPONSE_CHARS {
         return content;
@@ -762,12 +757,9 @@ impl ExecutorContext {
         outcome
     }
 
-    /// Options for a compaction call. Same provider shim as the turn —
-    /// compaction drifted out of that path once already and silently lost the
-    /// refusal fallback the classifier models depend on — but at effort "off":
-    /// summarizing is mechanical, and on pre-effort Anthropic models an effort
-    /// makes genai emit a legacy `budget_tokens` that must stay under
-    /// `max_tokens` (24K at high vs a 32K reservation is too close to risk).
+    /// Options for a compaction call: the turn's provider shim (classifier
+    /// models need its refusal fallback) at effort "off" — on pre-effort
+    /// Anthropic models an effort derives a `budget_tokens` near `max_tokens`.
     pub fn compaction_chat_options(&self) -> ChatOptions {
         self.with_reservation(
             self.provider_options("off"),
@@ -822,11 +814,8 @@ impl ExecutorContext {
         }
     }
 
-    /// Persist a history entry and emit the matching `AgentHistoryUpdated`
-    /// SSE event. The pair must travel together — a DB row without the SSE
-    /// emit leaves the visualizer stale until the next reload.
-    /// `system`-labeled so it reaches the next prompt without being mistaken
-    /// for the agent's own words — a fork must not answer with this notice.
+    /// Persists the notice with its `AgentHistoryUpdated` emit. Labeled
+    /// `system` so a fork never answers with it as the agent's own words.
     pub(super) async fn append_truncation_notice(&self, agent_id: &str) -> Result<(), sqlx::Error> {
         self.history_append_and_emit(agent_id, &truncation_notice(), None, "system")
             .await
@@ -900,8 +889,7 @@ pub(super) fn sanitize_tool_call_ids_for_provider(
     messages: &mut [ChatMessage],
     target_is_anthropic: bool,
 ) -> usize {
-    // Only Anthropic rejects these id shapes — no-op elsewhere avoids wasted
-    // rewrite/logging work.
+    // Only Anthropic rejects these id shapes.
     if !target_is_anthropic {
         return 0;
     }
@@ -1173,12 +1161,9 @@ pub(super) fn batch_already_answered(messages: &[ChatMessage]) -> bool {
             .any(|p| matches!(p, ContentPart::ToolCall(_)))
 }
 
-/// Assistant turn to persist when a silent-merge interrupt (priority message)
-/// caught partial output mid-stream — keeps user/assistant alternation for
-/// the merged turn instead of a framing notice. Returns `None` when there's
-/// nothing to save or the cause isn't silent-merge (caller writes the framing
-/// notice). Reasoning-only partials still save (empty text). Pure, so
-/// unit-testable without a live LLM stream.
+/// Assistant turn to persist when a silent-merge interrupt caught partial
+/// output mid-stream, keeping user/assistant alternation. `None` when
+/// nothing streamed or the cause isn't silent-merge; reasoning-only saves.
 pub(super) fn partial_turn_to_save(
     cause: InterruptCause,
     full_text: &str,
@@ -1195,12 +1180,9 @@ pub(super) fn partial_turn_to_save(
     ))
 }
 
-/// Merges adjacent user-role messages (concatenating content parts). A
-/// silent-merge interrupt (`InterruptCause::is_silent_merge`) lands as a user
-/// turn right after the prior one; left alone, some providers 400 on
-/// consecutive user roles and others silently merge — this makes it explicit
-/// and provider-agnostic. `assistant(tool_use)→tool(results)→user` chains are
-/// untouched (tool turns are `ChatRole::Tool`). Returns the merge count.
+/// Merges adjacent user-role messages (a silent-merge interrupt lands one
+/// right after another; some providers 400 on that). Tool turns are
+/// untouched. Returns the merge count.
 pub(super) fn coalesce_consecutive_user_messages(messages: &mut Vec<ChatMessage>) -> usize {
     use genai::chat::MessageContent;
     let mut merges = 0;
@@ -1220,11 +1202,7 @@ pub(super) fn coalesce_consecutive_user_messages(messages: &mut Vec<ChatMessage>
     merges
 }
 
-/// Case-insensitive substring match against tool-arg object keys; a match
-/// replaces the value with `[REDACTED]` when formatted for `tracing::debug!`
-/// (non-matching long values still truncate at 80 chars). Covers credential
-/// key names across the tool surface; substring match catches case variants
-/// like `apiKey`, `BearerToken`, `OAuthSecret`.
+/// Case-insensitive substrings of tool-arg keys whose values are credentials.
 const SENSITIVE_KEY_SUBSTRINGS: &[&str] = &[
     "token",
     "password",
@@ -1244,11 +1222,8 @@ fn key_is_sensitive(key: &str) -> bool {
         .any(|needle| lower.contains(needle))
 }
 
-/// Redacts tool argument values for safe logging. Any object key matching a
-/// sensitive substring (`SENSITIVE_KEY_SUBSTRINGS`) has its value fully
-/// replaced with `[REDACTED]` (even a short token can identify a credential);
-/// other values over 80 chars are head-truncated with a `(N chars)` suffix.
-/// Non-object args just get length-truncated.
+/// Tool args for logging: sensitive-key values become `[REDACTED]`, other
+/// values over 80 chars are head-truncated.
 pub(super) fn redact_tool_args(args: &serde_json::Value) -> String {
     const MAX_VALUE_LEN: usize = 80;
 
@@ -1941,10 +1916,8 @@ mod tests {
 
     #[test]
     fn normalize_rehomes_interleaved_round_without_synthetics() {
-        // The production bug: a concurrent writer (sysprompt/rename/skill
-        // notice) lands between the tool_use row and its results row. The old
-        // adjacency-only repair injected synthetics while the real results
-        // sat two rows later → duplicate tool_result ids → Anthropic 400.
+        // A concurrent writer's row between a tool_use and its results must
+        // not yield synthetics beside real results (dup ids: Anthropic 400).
         let mut msgs = vec![
             ChatMessage::system("sys"),
             ChatMessage::user("do it"),
@@ -2541,10 +2514,7 @@ mod tests {
 
     #[test]
     fn interrupted_tool_result_payload_is_none_for_terminated() {
-        // Terminations are a clean cut: no synthetic tool_result needed since
-        // there's no next prompt. Regression: an ephemeral agent's
-        // auto-terminate was leaking a misleading "interrupted" entry into
-        // the chat panel.
+        // No next prompt after a termination, so no synthetic tool_result.
         assert!(interrupted_tool_result_payload(
             "send_message",
             crate::interrupt::InterruptCause::Terminated,

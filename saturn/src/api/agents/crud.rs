@@ -824,7 +824,7 @@ pub(super) async fn restore_agent_handler(
     events::emit(
         &state.events,
         SystemEvent::AgentStatusChanged {
-            id: agent.id.clone(),
+            id: agent.id,
             status: AgentStatus::Idle.as_str().to_string(),
         },
     );
@@ -991,51 +991,7 @@ pub(super) async fn continue_conversation_handler(
         return (StatusCode::CREATED, Json(agent)).into_response();
     }
 
-    // Fresh empty workspace: inherited history may reference files it lacks.
-    if state.config.workspace.enabled {
-        let agent_dir = std::path::PathBuf::from(&state.config.workspace.root)
-            .join("agents")
-            .join(&agent.id);
-        if let Err(e) = crate::workspace::ensure_live_agent_dir(
-            &state.pool,
-            &agent_dir,
-            &agent.id,
-            state.config.tools.bash.user.as_deref(),
-        )
-        .await
-        {
-            tracing::warn!(
-                "Failed to create workspace for continued agent {}: {}",
-                agent.id,
-                e
-            );
-        }
-    }
-
-    events::emit(
-        &state.events,
-        SystemEvent::AgentSpawned {
-            id: agent.id.clone(),
-            parent_id: agent.parent_id.clone(),
-            title: agent.title.clone(),
-            role: agent.role.clone(),
-            ephemeral_parent_id: None,
-            avatar_path: agent.avatar_path.clone(),
-        },
-    );
-    // AgentSpawned carries no workstream; without this, clients cluster the
-    // continued agent wrong until the next /graph fetch.
-    if let Some(ws) = agent.workstream.clone() {
-        events::emit(
-            &state.events,
-            SystemEvent::AgentWorkstreamEntered {
-                id: agent.id.clone(),
-                workstream: ws,
-            },
-        );
-    }
-
-    (StatusCode::CREATED, Json(agent)).into_response()
+    announce_copied_agent(&state, agent, "continued").await
 }
 
 #[derive(serde::Deserialize)]
@@ -1109,6 +1065,12 @@ pub(super) async fn duplicate_agent_handler(
             Err(e) => return super::validate::mutation_error(e),
         };
 
+    announce_copied_agent(&state, agent, "duplicated").await
+}
+
+/// Workspace + spawn events + `201` for an agent copied from another;
+/// `label` only names the copy kind in the workspace-failure log.
+async fn announce_copied_agent(state: &AppState, agent: db::Agent, label: &str) -> Response {
     // Fresh empty workspace: copied history may reference files it lacks.
     if state.config.workspace.enabled {
         let agent_dir = std::path::PathBuf::from(&state.config.workspace.root)
@@ -1123,7 +1085,7 @@ pub(super) async fn duplicate_agent_handler(
         .await
         {
             tracing::warn!(
-                "Failed to create workspace for duplicated agent {}: {}",
+                "Failed to create workspace for {label} agent {}: {}",
                 agent.id,
                 e
             );

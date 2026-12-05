@@ -56,10 +56,7 @@ pub async fn validate_http_integration_tool_name(
     agent_id: &str,
     tool_name: &str,
 ) -> Result<(), String> {
-    // Route via the re-export to keep tools::validate_tool_name referenced.
-    if let Err(msg) = super::validate_tool_name(tool_name) {
-        return Err(msg.to_string());
-    }
+    validate_tool_name(tool_name)?;
     if builtin_tool_names().contains(&tool_name) {
         return Err(format!(
             "Tool name '{}' collides with a built-in tool",
@@ -251,7 +248,7 @@ mod tests {
 
     #[test]
     fn repairs_only_a_string_that_parses_to_an_object() {
-        // The incident-class shape: whole args double-encoded by the model.
+        // Whole args double-encoded by the model.
         let broken = json!("{\"questions\": [{\"question\": \"Which?\"}]}");
         let repaired = repair_stringified_args(&broken).expect("repaired");
         assert!(repaired["questions"].is_array());

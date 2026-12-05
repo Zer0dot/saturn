@@ -8,11 +8,9 @@ use std::{cell::RefCell, rc::Rc};
 
 #[derive(Clone)]
 pub(super) struct Routes {
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub chat: EventHandler<ShellIntent>,
     pub navigation: EventHandler<ShellIntent>,
     pub configuration: EventHandler<ShellIntent>,
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub selected: Option<String>,
     pub menu_open: bool,
     pub launcher_open: bool,

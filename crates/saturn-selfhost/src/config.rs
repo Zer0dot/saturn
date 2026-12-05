@@ -348,12 +348,9 @@ impl Config {
         self.data_dir.join("data.img")
     }
 
-    /// The `0600` boot-env ext4 image (macOS only) — the block-device carrier for
-    /// the secret env when virtio-fs can't (HVF attaches only the root fs tag).
-    /// Rebuilt from [`Self::boot_dir`] each `up`, removed after health. Ephemeral,
-    /// so it lives in the run dir, not `data_dir` — but note that on macOS (its
-    /// only user) the run dir is a disk-backed temp dir, not tmpfs, so the plaintext
-    /// image does touch host disk between build and post-health removal.
+    /// The `0600` boot-env ext4 image (macOS only), rebuilt from
+    /// [`Self::boot_dir`] each `up` and removed after health. The macOS run dir
+    /// is disk-backed, so the plaintext image touches host disk in between.
     pub fn boot_env_image(&self) -> PathBuf {
         self.run_dir.join("bootenv.img")
     }

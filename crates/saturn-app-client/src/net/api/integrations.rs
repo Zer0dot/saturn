@@ -124,10 +124,6 @@ pub struct IntegrationTestResponse {
     pub ok: bool,
     #[serde(default)]
     pub status: Option<u16>,
-    // Unused for now; test pill only flashes pass/fail/status.
-    #[allow(dead_code)]
-    #[serde(default)]
-    pub body_preview: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
 }

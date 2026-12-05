@@ -1,10 +1,5 @@
-//! Application configuration with layered loading.
-//!
-//! Config is loaded from (in priority order):
-//! 1. Defaults (code)
-//! 2. Config file (saturn.toml)
-//! 3. Environment variables (SATURN_*)
-//! 4. CLI arguments (applied in main.rs)
+//! Layered application configuration: code defaults < `saturn.toml` <
+//! `SATURN_*` env vars < CLI arguments (applied in `main.rs`).
 
 mod auth;
 mod model_context;
@@ -48,7 +43,6 @@ pub fn derive_session_key(secret: &str) -> axum_extra::extract::cookie::Key {
     axum_extra::extract::cookie::Key::from(&Sha512::digest(secret.as_bytes()))
 }
 
-/// Top-level application configuration.
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct Config {
     #[serde(default)]
@@ -77,10 +71,8 @@ pub struct Config {
     /// Model tier mappings (cheap/normal/powerful → model alias).
     #[serde(default)]
     pub tiers: TiersConfig,
-    /// Per-agent workspace isolation.
     #[serde(default)]
     pub workspace: WorkspaceConfig,
-    /// GitHub OAuth App configuration.
     #[serde(default)]
     pub github: GithubConfig,
     /// MCP integration policy (command allowlist for `create_mcp_integration`).
@@ -96,7 +88,6 @@ pub struct Config {
     /// Procedural skills config: storage, metadata caps, file types, skill-scout.
     #[serde(default)]
     pub skills: SkillsConfig,
-    /// Provider model-discovery endpoints (Anthropic Models API).
     #[serde(default)]
     pub discovery: DiscoveryConfig,
     /// Optional durable log sink (rolling file next to the stdout logs).
@@ -173,14 +164,6 @@ impl Config {
             })?;
         }
         Ok(())
-    }
-
-    pub fn workspace_root_if_enabled(&self) -> Option<&str> {
-        if self.workspace.enabled {
-            Some(&self.workspace.root)
-        } else {
-            None
-        }
     }
 }
 

@@ -413,7 +413,7 @@ async fn post_tier_models(
         events::emit(
             &state.events,
             SystemEvent::SettingsDefaultTierUpdated {
-                tier: after.default_tier.clone(),
+                tier: after.default_tier,
                 set_by_user_id: user.id.clone(),
             },
         );

@@ -32,7 +32,6 @@ pub fn cached_section(cache: &SkillsPromptCache, key: &str) -> Option<String> {
     cache.lock().ok()?.get(key).cloned()
 }
 
-/// Store a freshly-rendered snapshot.
 pub fn store(cache: &SkillsPromptCache, key: &str, section: String) {
     if let Ok(mut map) = cache.lock() {
         map.insert(key.to_string(), section);

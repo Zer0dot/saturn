@@ -27,22 +27,11 @@ pub(crate) const CODEX_CALLBACK_PORT: u16 = 1455;
 
 /// Assemble the full boot spec from config + secrets + the unpacked rootfs.
 ///
-/// The env list and entrypoint are the load-bearing contract with the tenant
-/// image: `ROLE=tenant` selects the supervisor path, the DB paths point into the
-/// root-only `/data/state` dir (agent-unreadable). `/data` is a guest-owned ext4
-/// block device (so the `agent` user can own files rootless); the entrypoint
-/// sources the boot env share, mounts `/data`, makes `/tmp` a tmpfs
-/// (agent-writable without touching the read-only virtiofs rootfs), and seeds
-/// `localhost` into `/etc/hosts` (the guest has none) before exec-ing the image
-/// entrypoint. A single `/bin/sh -c` string because libkrun rejects multi-line
-/// argv.
-///
-/// The env never rides argv/envp: libkrun serializes both onto the world-readable
-/// guest kernel cmdline, so the secrets are staged into a `0600` file on
-/// [`VmSpec::boot_env`] and sourced by the init preamble instead.
+/// The env list and entrypoint are the contract with the tenant image. The env
+/// never rides argv/envp (libkrun puts both on the world-readable guest kernel
+/// cmdline): it is staged `0600` on [`VmSpec::boot_env`] and sourced by init.
 pub(crate) fn build_vm_spec(cfg: &Config, secrets: &Secrets, rootfs: &Path) -> VmSpec {
     let mut cfg = cfg.clone();
-    // Short-circuit: don't probe the port when the feature is already off.
     let port_busy = crate::health::port_in_use(Ipv4Addr::LOCALHOST, CODEX_CALLBACK_PORT)
         == crate::health::PortProbe::Busy;
     cfg.codex_oauth = cfg.codex_oauth && codex_survives_port_check(true, port_busy);
@@ -291,11 +280,8 @@ fn build_net_spec(cfg: &Config, target_os: &str) -> NetSpec {
     }
 }
 
-/// Locate `passt`, the host-side userspace-network backend. Resolution mirrors
-/// `disk::resolve_mkfs`: `SATURN_PASST` env override → the copy bundled in the
-/// packaged app (`$APPDIR/usr/bin`, set by the AppImage runtime / AppRun) → the
-/// same bundled copy relative to the running binary (extracted tarball) → each
-/// `PATH` entry → the bare name (preserving a plain "not found" failure).
+/// Locate `passt`: `SATURN_PASST` → `$APPDIR/usr/bin` (AppImage) → beside the
+/// running binary (extracted tarball) → `PATH` → the bare name.
 fn resolve_passt(
     get_env: impl Fn(&str) -> Option<String>,
     exe_dir: Option<&Path>,
@@ -316,23 +302,11 @@ fn resolve_passt(
             return sibling;
         }
     }
-    for entry in get_env("PATH").unwrap_or_default().split(':') {
-        if entry.is_empty() {
-            continue;
-        }
-        let candidate = Path::new(entry).join("passt");
-        if exists(&candidate) {
-            return candidate;
-        }
-    }
-    PathBuf::from("passt")
+    crate::disk::find_on_path("passt", &get_env, &exists).unwrap_or_else(|| "passt".into())
 }
 
-/// Locate `gvproxy`, the macOS userspace-network backend. Resolution mirrors
-/// `resolve_passt` minus the AppImage step (no AppDir on macOS): `SATURN_GVPROXY`
-/// env override → the bundled copy at `../libexec/gvproxy` relative to the binary
-/// (the tarball / brew keg layout is `bin/saturn` + `libexec/gvproxy`) → a sibling
-/// `gvproxy` → each `PATH` entry → the bare name (preserving a "not found").
+/// Locate `gvproxy`: `SATURN_GVPROXY` → `../libexec/gvproxy` beside the binary
+/// (tarball / brew keg layout) → a sibling → `PATH` → the bare name.
 fn resolve_gvproxy(
     get_env: impl Fn(&str) -> Option<String>,
     exe_dir: Option<&Path>,
@@ -349,44 +323,20 @@ fn resolve_gvproxy(
             }
         }
     }
-    for entry in get_env("PATH").unwrap_or_default().split(':') {
-        if entry.is_empty() {
-            continue;
-        }
-        let candidate = Path::new(entry).join("gvproxy");
-        if exists(&candidate) {
-            return candidate;
-        }
-    }
-    PathBuf::from("gvproxy")
+    crate::disk::find_on_path("gvproxy", &get_env, &exists).unwrap_or_else(|| "gvproxy".into())
 }
 
-/// The tenant image's `agent` user uid/gid. A writable share's root must remap to
-/// this id for the agent to own host files; must match the upper id in
+/// The tenant image's `agent` uid/gid; must match the upper id in
 /// [`MOUNT_IDMAP`].
 const AGENT_UID: &str = "1001";
 
-/// Idmap that lets the guest `agent` user (uid/gid 1001 in the tenant image) write
-/// a share through as guest-root, which our single host uid_map maps to the host
-/// user. Requires guest-kernel virtiofs idmapped-mount support; where that's
-/// absent the share can't attach the idmapping and falls back to read-only.
+/// Idmap letting the guest `agent` write a share through as guest-root (the
+/// host user). Needs guest-kernel virtiofs idmapped mounts, else read-only.
 const MOUNT_IDMAP: &str = "b:0:1001:1";
 
-/// The guest's `/bin/sh -c` line: source the boot env share (then unmount it so no
-/// secret outlives init), mount each block disk at its guest path (first disk =
-/// `/dev/vda`, in add order), mount each virtio-fs share (idmapped so the agent
-/// can write, else read-only), give `/tmp` a tmpfs, seed `/etc/hosts`, then exec
-/// the image entrypoint. A share that can't mount even read-only aborts init.
-///
-/// The boot env share is tagged `bootenv`; the user share tags (`mnt0`, `mnt1`,
-/// …) must match the add order in the libkrun boot. The script must stay free of
-/// `"`: libkrun ships argv on the kernel cmdline wrapped in unescaped quotes, so
-/// an embedded quote truncates the script.
 /// Shell helpers `m <src> <tgt> <fstype> <flags>` / `um <tgt>` that mount and
-/// unmount through the raw syscall via python's libc binding. Single-quoted and
-/// argv-driven so the string carries no double-quote (libkrun rejects `"` in the
-/// guest kernel cmdline). Used only on macOS, where the util-linux `mount`
-/// command's privilege pre-check rejects the mount the kernel would allow.
+/// unmount through the raw syscall via python's libc binding. macOS only: the
+/// util-linux `mount` privilege pre-check rejects what the kernel allows there.
 const MOUNT_HELPERS: &str = "m(){ python3 -c 'import ctypes,sys; \
     c=ctypes.CDLL(None,use_errno=True); \
     sys.exit(0 if c.mount(sys.argv[1].encode(),sys.argv[2].encode(),sys.argv[3].encode(),int(sys.argv[4]),None)==0 else (ctypes.get_errno() or 1))' \
@@ -394,6 +344,9 @@ const MOUNT_HELPERS: &str = "m(){ python3 -c 'import ctypes,sys; \
     um(){ python3 -c 'import ctypes,sys; \
     c=ctypes.CDLL(None,use_errno=True); sys.exit(0 if c.umount2(sys.argv[1].encode(),0)==0 else (ctypes.get_errno() or 1))' $1; }; ";
 
+/// The guest's `/bin/sh -c` init line. Must stay free of `"`: libkrun wraps
+/// argv in unescaped quotes on the kernel cmdline, so a quote truncates it.
+/// A share that can't mount even read-only aborts init.
 fn guest_init_script(
     disks: &[Disk],
     boot_env: &BootEnv,
@@ -404,11 +357,7 @@ fn guest_init_script(
     let boot_dir = crate::bootenv::GUEST_BOOT_DIR;
     let env_file = crate::bootenv::ENV_FILE_NAME;
     let netcfg = crate::netcfg::SCRIPT_NAME;
-    // On macOS the guest runs the workload with an euid the util-linux `mount`
-    // command's own privilege pre-check rejects ("must be superuser") even though
-    // the kernel grants the mount() syscall. So macOS drives its (block-device)
-    // mounts through the raw syscall via two python shell helpers; Linux keeps the
-    // battle-tested `mount` command (needed for the idmapped --mount path).
+    // Linux keeps the `mount` command, which the idmapped share path needs.
     let syscall_mounts = matches!(boot_env, BootEnv::Block(_));
     if syscall_mounts {
         s.push_str(MOUNT_HELPERS);
@@ -452,15 +401,10 @@ fn guest_init_script(
         }
     };
 
-    // Boot env preamble: mount the 0600 env file's carrier, source it, unmount —
-    // closing the window before any Saturn process (or the agent) can start. The
-    // secrets thus never reach argv/envp (which libkrun leaks onto the guest
-    // kernel cmdline) nor outlive this line. A missing/unmountable carrier aborts
-    // init. The netcfg script (no secret) rides the same carrier and brings the
-    // netns up before unmount — best-effort, a failure only costs egress.
+    // Unmount the boot env carrier before starting the guest entrypoint.
+    // A missing carrier aborts init; the netcfg script on it is best-effort.
     let mount_boot = match boot_env {
-        // A Block boot-env is added to libkrun after the data disks, so its device
-        // node is /dev/vd + disks.len().
+        // Added to libkrun after the data disks: /dev/vd + disks.len().
         BootEnv::Block(_) => {
             let dev = format!("/dev/vd{}", (b'a' + disks.len() as u8) as char);
             mount(&dev, boot_dir, "ext4", ro_flag)
@@ -522,13 +466,9 @@ fn guest_init_script(
 
     s.push_str("echo 127.0.0.1 localhost >> /etc/hosts; ");
     s.push_str("echo ::1 localhost >> /etc/hosts; ");
-    // The image ships no resolver; seed the backend's nameservers so the guest
-    // can resolve LLM/integration hosts.
     s.push_str(&crate::netcfg::resolv_conf_cmd(backend));
-    // The PL031 RTC serves live host wall-clock on every read, but the guest
-    // kernel only reads it at boot — host sleep pauses the guest counter and
-    // the clock drifts behind until reboot. Resync through sysfs every 60s;
-    // gated on the rtc node so kernels without one (x86/KVM) boot unchanged.
+    // The guest reads the RTC only at boot, so host sleep skews its clock:
+    // resync from sysfs every 60s where an rtc node exists.
     s.push_str(&format!(
         "{} 2>/dev/null || true; ",
         mount("sysfs", "/sys", "sysfs", ro_flag)
@@ -547,12 +487,8 @@ const CMDLINE_MAX: usize = 2048;
 /// Base cmdline + `init=` + `KRUN_INIT=` + separators, measured with margin.
 const CMDLINE_OVERHEAD: usize = 256;
 
-/// Fail before boot when the spec would overflow the guest kernel cmdline — the
-/// kernel truncates it silently and the guest init then never runs.
-///
-/// The env is delivered over the boot share, not argv/envp, so only the init
-/// script (the sole argv entry) rides the cmdline — the budget shrinks
-/// accordingly and mounts only cost their guest-path bytes in the init script.
+/// Fail before boot when the init script would overflow the guest kernel
+/// cmdline: the kernel truncates it silently and guest init never runs.
 pub(crate) fn check_cmdline_budget(spec: &VmSpec) -> Result<()> {
     // Each argv entry rides as `"arg" ` (+3). Only the one sentinel envp entry
     // still rides the cmdline; its bytes are folded into CMDLINE_OVERHEAD.
@@ -641,13 +577,8 @@ pub fn precheck_up(cfg: &Config) -> Result<Precheck> {
         println!("already running → {}", cfg.app_url());
         return Ok(Precheck::AlreadyRunning);
     }
-    // Fail fast on a busy port before the expensive pull: booting onto a taken
-    // port would hang the health wait, and — because passt forwards the host port
-    // straight into the guest — a stray host-loopback listener there (e.g. a dev
-    // `./dev.sh` Saturn on :3000, or a `dx serve`) would shadow the guest and
-    // serve host data on the Saturn tab. Every address this boot would forward
-    // the app port on (loopback always, plus a non-loopback `--bind`) must be
-    // probed, or a stray listener on the un-probed one shadows the guest.
+    // A stray host listener on any forwarded address would shadow the guest
+    // and serve host data on the Saturn tab; probe every one before the pull.
     for bind in precheck_probe_addrs(cfg) {
         match health::port_in_use(bind, cfg.port) {
             health::PortProbe::Free => {}
@@ -793,16 +724,11 @@ pub fn up(cfg: &Config) -> Result<()> {
     }
 }
 
-/// Stage the plaintext boot env (secrets file, netcfg, macOS block image) and
-/// boot the VM. Split out of `up` so its caller can scrub the staged secrets on
-/// ANY error here — every step from the first `stage` onward has written or is
-/// about to write plaintext to the run dir.
+/// Stage the plaintext boot env and boot the VM. The caller scrubs the staged
+/// secrets on ANY error here.
 fn stage_and_boot(boot_dir: &Path, spec: &VmSpec, rt: &impl Runtime) -> Result<()> {
-    // The guest sources this over its boot-env carrier, never off the cmdline.
     crate::bootenv::stage(boot_dir, &spec.env)?;
     crate::bootenv::stage_netcfg(boot_dir, &crate::netcfg::guest_script(spec.net.backend()))?;
-    // macOS carries the staged env over a virtio-block image (HVF attaches only
-    // the root virtio-fs tag), built fresh from the staging dir each boot.
     if let BootEnv::Block(disk) = &spec.boot_env {
         crate::disk::build_bootenv_image(boot_dir, &disk.image)?;
     }
@@ -818,13 +744,9 @@ fn stage_and_boot(boot_dir: &Path, spec: &VmSpec, rt: &impl Runtime) -> Result<(
     rt.boot(spec)
 }
 
-/// Wait for the guest to source its boot-env share, then delete the host stage.
-///
-/// `rt.boot` only forks the VM child, so the host `env.sh` must survive until the
-/// guest's init has sourced it — cleaning before health resolves races the guest
-/// and it sees "No such file". `cleanup` runs on both the healthy and timeout
-/// paths so a stalled boot never leaves plaintext secrets staged. Returns whether
-/// the guest became healthy.
+/// Wait for the guest to source its boot env, then delete the host stage;
+/// returns whether the guest became healthy. Cleaning earlier races guest init,
+/// and `cleanup` also runs on timeout so no plaintext secret stays staged.
 fn await_health_then_cleanup(
     boot_dir: &Path,
     wait_healthy: impl FnOnce() -> bool,
@@ -835,14 +757,9 @@ fn await_health_then_cleanup(
     healthy
 }
 
-/// Delete every host-side carrier of the plaintext boot env: the staged env
-/// files (`env.sh`, netcfg) and, on macOS, the block image. `image` is absent on
-/// Linux, so its removal is a harmless no-op there.
-///
-/// Note the macOS block *device* stays attached and remountable by guest-root for
-/// the VM's life — that copy is guarded by its root-only device node, the same
-/// boundary as the `/data/state` DB, not by this removal. This only clears the
-/// host-side image file so no plaintext secret persists on host disk past `up`.
+/// Delete every host-side carrier of the plaintext boot env: the staged files
+/// and, on macOS, the block image (absent on Linux). The attached macOS block
+/// device stays guest-root readable, guarded by its root-only device node.
 fn scrub_boot_secrets(boot_dir: &Path, image: &Path) {
     crate::bootenv::cleanup(boot_dir);
     let _ = fs::remove_file(image);
@@ -958,11 +875,8 @@ pub(crate) fn health_label(healthy: bool) -> &'static str {
     }
 }
 
-/// The image tag (after the last `:`) as a version proxy. Falls back to the whole
-/// ref when untagged — and a registry `host:port` with no tag would have no usable
-/// tag, so guard on a `/` after the colon to avoid mistaking a port for a tag. A
-/// digest-pinned ref (`…@sha256:…`) has no tag either; report the whole ref rather
-/// than the digest hex, which is not a meaningful version.
+/// The image tag as a version proxy; the whole ref when untagged or
+/// digest-pinned. A `/` after the last colon means a registry port, not a tag.
 fn image_version(image: &str) -> &str {
     if image.contains('@') {
         return image;

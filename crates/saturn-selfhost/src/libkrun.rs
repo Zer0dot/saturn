@@ -1,28 +1,9 @@
-//! libkrun boot path, behind the `libkrun` feature.
+//! libkrun boot path (`libkrun` feature; links `krun-sys`).
 //!
-//! Links libkrun (via `krun-sys`), so this module only compiles where libkrun
-//! and its headers are available (the selfhost nix devShell, or the packaging
-//! build). Boot sequence through the libkrun C API:
-//!   create ctx → vm config → root + extra mounts as virtiofs shares →
-//!   net device → env → exec the entrypoint → fork + `krun_start_enter`.
-//!
-//! Networking is a real virtio-net device backed by a host-side userspace
-//! proxy, not TSI. Adding any net device disables libkrun's TSI backend, giving
-//! the guest its own netns — so guest `127.0.0.1` stays guest-internal instead
-//! of being executed as a HOST loopback connect (the TSI leak). The backend is
-//! passt on Linux (pre-connected unixstream fd, `-t` host->guest forward) and
-//! gvproxy on macOS (vfkit unixgram socket, forward via its expose API); both
-//! replace `krun_set_port_map`, which returns `-ENOTSUP` with a net device.
-//!
-//! `krun_start_enter` *becomes* the VM and never returns, so we fork: the child
-//! enters the VM (its stdio redirected to the log file); the parent records the
-//! child PID and returns, leaving the CLI responsive.
-//!
-//! Root is a virtiofs share with the reserved `/dev/root` tag (current libkrun
-//! has no `krun_set_root`). Extra mounts (the `/data` volume, later local-
-//! workspace mounts) are additional virtiofs shares the guest must mount itself,
-//! so we prepend `mount -t virtiofs <tag> <guest>` for each to the entrypoint
-//! shell line before exec-ing the image entrypoint.
+//! Sequence: ctx → vm config → virtiofs root + disks + shares → net device →
+//! exec → fork + `krun_start_enter`, which becomes the VM and never returns.
+//! A real net device (passt on Linux, gvproxy on macOS) disables TSI, so guest
+//! `127.0.0.1` never reaches host loopback; the backend owns port forwards.
 
 use std::ffi::CString;
 use std::io::{Read, Write};
@@ -43,8 +24,7 @@ const ROOT_TAG: &str = "/dev/root";
 /// Boot `spec`: configure a libkrun context, then fork a child that enters the
 /// VM while the parent records its PID to `pid_file`.
 pub fn boot(spec: &VmSpec, pid_file: &Path, log_file: &Path) -> Result<()> {
-    // Own every CString for the duration of the FFI calls — libkrun borrows the
-    // pointers, so they must outlive `krun_start_enter`.
+    // libkrun copies the C strings; keep them alive through their FFI calls.
     let ctx = checked("krun_create_ctx", unsafe { krun_sys::krun_create_ctx() })?;
     let ctx = ctx as u32;
 
@@ -53,10 +33,8 @@ pub fn boot(spec: &VmSpec, pid_file: &Path, log_file: &Path) -> Result<()> {
         krun_sys::krun_set_vm_config(ctx, vcpus, spec.mem_mib)
     })?;
 
-    // Guest console → log file. libkrun no longer writes the console to an
-    // inherited stdout (non-tty output goes to its logger), so without this
-    // `saturn logs` would show nothing. libkrun truncates this file at VM
-    // start, so the net backend must log to its own file (see Config).
+    // Without this the guest console never reaches `saturn logs`.
+    // libkrun truncates the console log at VM start; backends log elsewhere.
     let console_path = cpath(log_file)?;
     checked("krun_set_console_output", unsafe {
         krun_sys::krun_set_console_output(ctx, console_path.as_ptr())
@@ -73,7 +51,7 @@ pub fn boot(spec: &VmSpec, pid_file: &Path, log_file: &Path) -> Result<()> {
                 ctx,
                 root_tag.as_ptr(),
                 root_path.as_ptr(),
-                0,    // shm_size (DAX window); 0 = none, as the basic add uses
+                0,    // shm_size (DAX window)
                 true, // read_only
                 KRUN_SEMANTICS_LINUX_SIMPLIFIED,
             )
@@ -84,17 +62,12 @@ pub fn boot(spec: &VmSpec, pid_file: &Path, log_file: &Path) -> Result<()> {
         krun_sys::krun_add_virtiofs4(ctx, root_tag.as_ptr(), root_path.as_ptr(), 0, true, 0)
     })?;
 
-    // Block disks (the `/data` ext4 image): added in order, so disk 0 is the
-    // guest's first virtio-blk device (`/dev/vda`) — which is what the entrypoint
-    // script mounts. Keep CStrings alive across the call.
+    // Add order fixes guest device nodes: disk 0 is `/dev/vda`.
     let mut keepalive: Vec<CString> = Vec::new();
     let add_disk = |ctx, disk: &Disk, keepalive: &mut Vec<CString>| -> Result<()> {
         let id = CString::new(disk.id.as_str())?;
         let path = cpath(&disk.image)?;
-        // disk3 (not the basic krun_add_disk, which defaults to KRUN_SYNC_NONE and
-        // silently drops the guest's flushes → nothing persists to the host image).
-        // RAW format, no direct-io, KRUN_SYNC_FULL so VIRTIO_BLK_F_FLUSH is honored
-        // and the guest's fsyncs land on disk.
+        // KRUN_SYNC_FULL: krun_add_disk's SYNC_NONE drops guest flushes.
         const KRUN_DISK_FORMAT_RAW: u32 = 0;
         const KRUN_SYNC_FULL: u32 = 2;
         checked("krun_add_disk3", unsafe {
@@ -116,10 +89,7 @@ pub fn boot(spec: &VmSpec, pid_file: &Path, log_file: &Path) -> Result<()> {
         add_disk(ctx, disk, &mut keepalive)?;
     }
 
-    // Boot env: the init preamble mounts it first, sources env.sh, then unmounts.
-    // A Block disk must be added AFTER the data disks so its guest node is
-    // `/dev/vd` + disks.len() (what the init script mounts); a Share is registered
-    // before the user mounts so their `mnt{i}` indices stay stable.
+    // A Block boot env goes after the data disks: node `/dev/vd` + disks.len().
     match &spec.boot_env {
         BootEnv::Block(disk) => add_disk(ctx, disk, &mut keepalive)?,
         BootEnv::Share(share) => {
@@ -133,8 +103,7 @@ pub fn boot(spec: &VmSpec, pid_file: &Path, log_file: &Path) -> Result<()> {
         }
     }
 
-    // Extra virtiofs shares (local-workspace mounts), tagged mnt0, mnt1, … The
-    // guest-side mounts for these are emitted by build_vm_spec's init script.
+    // Tags `mnt{i}` must match the init script's mount order.
     for (i, m) in spec.mounts.iter().enumerate() {
         let tag = CString::new(format!("mnt{i}"))?;
         let host = cpath(&m.host)?;
@@ -145,15 +114,11 @@ pub fn boot(spec: &VmSpec, pid_file: &Path, log_file: &Path) -> Result<()> {
         keepalive.push(host);
     }
 
-    // Real networking via the userspace backend (disables TSI): a net device
-    // gives the guest its own netns, so guest 127.0.0.1 no longer maps to the
-    // HOST loopback. The host->guest forward rides the backend (passt -t /
-    // gvproxy expose), not krun_set_port_map (-ENOTSUP with a net device).
+    // Forwards ride the backend; krun_set_port_map is -ENOTSUP with a net dev.
     let mut mac = crate::netcfg::GUEST_MAC;
+    // Held across fork: the VM child owns this fd; dropped on return.
     let _passt_stream = match &spec.net {
         NetSpec::Passt(passt) => {
-            // Spawn passt host-side, connect to its control socket ourselves,
-            // and hand libkrun the pre-connected fd.
             let stream = spawn_passt_and_connect(passt, &spec.port_maps)?;
             checked("krun_add_net_unixstream", unsafe {
                 krun_sys::krun_add_net_unixstream(
@@ -168,9 +133,7 @@ pub fn boot(spec: &VmSpec, pid_file: &Path, log_file: &Path) -> Result<()> {
             Some(stream)
         }
         NetSpec::Gvproxy(gvproxy) => {
-            // Spawn gvproxy host-side and expose the forward over its API; the
-            // net device attaches to its vfkit unixgram socket by path (VFKIT
-            // flag sends the magic gvproxy's endpoint expects).
+            // The VFKIT flag sends the magic gvproxy's endpoint expects.
             spawn_gvproxy_and_expose(gvproxy, &spec.port_maps)?;
             let vfkit_sock = cpath(&gvproxy.vfkit_sock)?;
             checked("krun_add_net_unixgram", unsafe {
@@ -188,22 +151,12 @@ pub fn boot(spec: &VmSpec, pid_file: &Path, log_file: &Path) -> Result<()> {
         }
     };
 
-    // envp: exactly ONE harmless sentinel, NULL-terminated. libkrun serializes
-    // krun_set_exec's envp onto the world-readable guest kernel cmdline, so the
-    // real env (ROLE, both secrets, DB paths) is delivered over the boot share and
-    // sourced by the guest instead — never here. A NULL envp is not an option: it
-    // makes libkrun fall back to passing the FULL host env (leaking host vars and,
-    // on any byte >= 128, aborting boot with InvalidAscii), so pass one all-ASCII
-    // non-secret var to force an explicit, minimal environment.
+    // envp rides the world-readable guest cmdline, so it carries no secret.
+    // One sentinel, never NULL: a NULL envp makes libkrun pass the host env.
     let env_entries: Vec<CString> = vec![CString::new("container=libkrun")?];
     let env_ptrs = null_terminated(&env_entries);
 
-    // Entrypoint: spec.entrypoint is the full argv (`/bin/sh -c "<init script>"`),
-    // already assembled by build_vm_spec (disk/tmpfs mounts + hosts seed + exec).
-    // exec_path is argv[0]; the argv we pass is the args AFTER it, because libkrun
-    // prepends exec_path as argv[0] itself — passing "/bin/sh" again would make it
-    // argv[1], a filename the shell tries to exec (the /bin/sh ELF) → garbage
-    // syntax error.
+    // libkrun prepends exec_path as argv[0], so argv starts at entrypoint[1].
     let exec_path = CString::new(
         spec.entrypoint
             .first()
@@ -226,21 +179,17 @@ pub fn boot(spec: &VmSpec, pid_file: &Path, log_file: &Path) -> Result<()> {
         )
     })?;
 
-    // Fork: child becomes the VM, parent records the PID.
-    // SAFETY: fork in a process that has not yet spawned threads (the CLI is
-    // single-threaded up to here). The child only calls async-signal-safe libc
-    // plus krun_start_enter before it is replaced by the VM.
+    // SAFETY: the CLI is single-threaded here; the child only calls
+    // async-signal-safe libc and krun_start_enter.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         return Err(std::io::Error::last_os_error()).context("fork for VM child");
     }
     if pid == 0 {
-        // Child: redirect stdio to the log, then enter the VM (never returns).
         redirect_child_stdio(log_file);
         unsafe {
             krun_sys::krun_start_enter(ctx);
-            // Only reached if start_enter failed — exit so the parent's health
-            // wait times out instead of a zombie lingering.
+            // Reached only when start_enter failed.
             libc::_exit(1);
         }
     }
@@ -249,15 +198,10 @@ pub fn boot(spec: &VmSpec, pid_file: &Path, log_file: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Spawn passt host-side, connect to its control socket, and return the raw fd
-/// libkrun's net device attaches to.
-///
-/// The fd is handed to libkrun pre-connected (not the socket path): the
-/// path-variant failed device activation with a vcpu `BadActivate` panic; the
-/// pre-connected fd + `COMPAT_NET_FEATURES` is what activates. The fork keeps
-/// the stream in the VM child; the launcher drops its copy on return.
+/// Spawn passt and return the connected control stream for libkrun's net
+/// device. The socket-path variant fails activation (`BadActivate`).
 fn spawn_passt_and_connect(passt: &PasstSpec, port_maps: &[PortMap]) -> Result<UnixStream> {
-    // Stale socket from a prior boot would make passt fail to bind; clear it.
+    // A stale socket makes passt fail to bind.
     let _ = std::fs::remove_file(&passt.sock);
     if let Some(parent) = passt.sock.parent() {
         std::fs::create_dir_all(parent).ok();
@@ -307,8 +251,7 @@ fn spawn_logged(
     crate::proc::write(pid_file, child.id() as i32)
 }
 
-/// Connect to a socket the just-spawned backend binds during startup, retrying
-/// for up to 5s (250 × 20ms) so a slow start doesn't race us.
+/// Connect to a socket the just-spawned backend binds, retrying for up to 5s.
 fn connect_retry(sock: &Path, what: &str) -> Result<UnixStream> {
     for _ in 0..250 {
         if let Ok(s) = UnixStream::connect(sock) {
@@ -319,13 +262,9 @@ fn connect_retry(sock: &Path, what: &str) -> Result<UnixStream> {
     UnixStream::connect(sock).with_context(|| format!("connecting to {what} {}", sock.display()))
 }
 
-/// Spawn gvproxy host-side and expose the host->guest forward over its API.
-///
-/// Same lifecycle as passt: recorded to its pidfile so `down` can stop it,
-/// orphaned to init when `up` exits. gvproxy refuses to start when its vfkit
-/// socket path already exists, so stale sockets from a prior boot are cleared
-/// first. The generated config file is what disables gvproxy's guest->host
-/// loopback NAT — it must be (re)written before every spawn.
+/// Spawn gvproxy and expose the host->guest forwards over its API. gvproxy
+/// refuses to start over an existing vfkit socket; the config file written
+/// here is what disables its guest->host loopback NAT.
 fn spawn_gvproxy_and_expose(gvproxy: &GvproxySpec, port_maps: &[PortMap]) -> Result<()> {
     let _ = std::fs::remove_file(&gvproxy.vfkit_sock);
     let _ = std::fs::remove_file(&gvproxy.api_sock);
@@ -351,9 +290,7 @@ fn spawn_gvproxy_and_expose(gvproxy: &GvproxySpec, port_maps: &[PortMap]) -> Res
     )?;
     let mut conn = connect_retry(&gvproxy.api_sock, "gvproxy API")?;
 
-    // Expose the host->guest forwards (replaces passt -t / krun_set_port_map).
-    // One request per pair: the API takes a single mapping, and the connection
-    // is consumed by `read_to_end`, so each pair reconnects.
+    // One mapping per request; `read_to_end` consumes the connection.
     for (i, map) in port_maps.iter().enumerate() {
         if i > 0 {
             conn = UnixStream::connect(&gvproxy.api_sock)
@@ -385,8 +322,7 @@ fn path_str(p: &Path) -> Result<&str> {
         .with_context(|| format!("path not UTF-8: {}", p.display()))
 }
 
-/// Point the child's stdout+stderr at the log file (best-effort: a failed
-/// redirect must not abort the boot).
+/// Point the child's stdout+stderr at the log file, best-effort.
 fn redirect_child_stdio(log_file: &Path) {
     if let Ok(f) = std::fs::OpenOptions::new()
         .create(true)
@@ -401,8 +337,7 @@ fn redirect_child_stdio(log_file: &Path) {
     }
 }
 
-/// A NULL-terminated array of pointers into `entries`. The returned vec borrows
-/// `entries`, which the caller must keep alive across the FFI call.
+/// NULL-terminated pointers into `entries`, which must outlive the FFI call.
 fn null_terminated(entries: &[CString]) -> Vec<*const c_char> {
     let mut ptrs: Vec<*const c_char> = entries.iter().map(|c| c.as_ptr()).collect();
     ptrs.push(std::ptr::null());
@@ -410,11 +345,7 @@ fn null_terminated(entries: &[CString]) -> Vec<*const c_char> {
 }
 
 fn cpath(p: &Path) -> Result<CString> {
-    CString::new(
-        p.to_str()
-            .with_context(|| format!("path not UTF-8: {}", p.display()))?,
-    )
-    .context("path contained a NUL byte")
+    CString::new(path_str(p)?).context("path contained a NUL byte")
 }
 
 /// libkrun returns 0/positive on success, `-errno` on failure.

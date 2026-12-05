@@ -1,19 +1,8 @@
 //! Filesystem layout, atomic writes, archive pack/unpack for skills.
 //!
-//! Layout under `{config.skills.dir}`:
-//! ```text
-//! release-notes/
-//!   SKILL.md
-//!   examples/notes.md
-//!   _saturn.yaml
-//! _archived/
-//!   release-notes-2026-05-26-uuid/
-//! ```
+//! `{skills.dir}/<name>/` has `SKILL.md`, `_saturn.yaml`, and supporting files.
 //!
-//! Path scoping: every read/write path is canonicalized AND verified to be
-//! a descendant of `{config.skills.dir}` before touching the filesystem.
-//! Defense in depth: validation (`validate::validate_file_path`) catches
-//! the obvious shapes early; this layer catches symlink-out shenanigans.
+//! Soft-deleted skills move to `_archived/<name>-<timestamp>-<id>/`.
 
 use super::models::{Frontmatter, SaturnSidecar};
 use std::collections::{HashMap, HashSet};
@@ -94,7 +83,6 @@ pub fn ensure_root(root: &Path) -> Result<(), StorageError> {
     Ok(())
 }
 
-/// Path to a skill's directory.
 pub fn skill_dir(root: &Path, name: &str) -> PathBuf {
     root.join(name)
 }
@@ -144,12 +132,10 @@ pub fn skill_lock(root: &Path, name: &str) -> Arc<AsyncMutex<()>> {
     lock
 }
 
-/// Path to SKILL.md.
 pub fn skill_md_path(root: &Path, name: &str) -> PathBuf {
     skill_dir(root, name).join("SKILL.md")
 }
 
-/// Path to the Saturn provenance sidecar.
 pub fn sidecar_path(root: &Path, name: &str) -> PathBuf {
     skill_dir(root, name).join("_saturn.yaml")
 }
@@ -940,7 +926,6 @@ mod tests {
         write_skill(tmp.path(), "foo", &fm, "", &sc, false).unwrap();
         let err = write_skill(tmp.path(), "foo", &fm, "", &sc, false);
         assert!(matches!(err, Err(StorageError::AlreadyExists { .. })));
-        // overwrite=true succeeds.
         write_skill(tmp.path(), "foo", &fm, "", &sc, true).unwrap();
     }
 
@@ -1150,7 +1135,6 @@ mod tests {
         let bytes = pack_tar_gz(tmp.path(), "foo").unwrap();
         assert!(!bytes.is_empty());
 
-        // Unpack into a fresh root.
         let tmp2 = TempDir::new().unwrap();
         ensure_root(tmp2.path()).unwrap();
         let name = unpack_tar_gz(tmp2.path(), &bytes, 1_048_576).unwrap();
@@ -1180,7 +1164,6 @@ mod tests {
 
         let tmp2 = TempDir::new().unwrap();
         ensure_root(tmp2.path()).unwrap();
-        // Tiny budget → reject.
         let err = unpack_tar_gz(tmp2.path(), &bytes, 512);
         assert!(matches!(err, Err(StorageError::SkillTooLarge { .. })));
     }

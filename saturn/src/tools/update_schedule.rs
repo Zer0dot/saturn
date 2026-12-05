@@ -100,7 +100,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         return ToolResult::Error(msg);
     }
 
-    // Validate cron before persisting; compute next_fire_at from it.
     let now_secs = chrono::Utc::now().timestamp();
     let next_fire_at = if let Some(c) = new_cron {
         match scheduler::compute_next_fire_at(c, now_secs) {

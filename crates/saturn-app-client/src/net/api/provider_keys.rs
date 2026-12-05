@@ -174,20 +174,11 @@ pub async fn test_custom_provider(base_url: &str, api_key: &str) -> Result<TestR
 /// A built-in provider's checklist; 404 (older Saturn) reads as `None`.
 #[cfg(feature = "ui-production")]
 pub async fn fetch_provider_catalog(provider: &str) -> Result<Option<ProviderCatalog>, String> {
-    let resp = get(&format!("{BASE_URL}/provider-keys/{provider}/models"))
-        .send()
-        .await
-        .map_err(|e| format!("fetch_provider_catalog request failed: {e}"))?;
-    if resp.status() == 404 {
-        return Ok(None);
-    }
-    if !resp.ok() {
-        return Err(format!("fetch_provider_catalog returned {}", resp.status()));
-    }
-    resp.json::<ProviderCatalog>()
-        .await
-        .map(Some)
-        .map_err(|e| format!("fetch_provider_catalog parse failed: {e}"))
+    super::api_get_optional(
+        &format!("{BASE_URL}/provider-keys/{provider}/models"),
+        "fetch_provider_catalog",
+    )
+    .await
 }
 
 #[cfg(feature = "ui-production")]

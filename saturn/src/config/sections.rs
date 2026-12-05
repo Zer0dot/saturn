@@ -28,18 +28,15 @@ pub struct ModelConfig {
     pub byok_provider: Option<ProviderName>,
 }
 
-/// Database connection configuration.
 #[derive(Debug, Clone, Deserialize)]
 pub struct DatabaseConfig {
     /// Path to SQLite database file (relative or absolute).
     #[serde(default = "default_db_path")]
     pub path: String,
 
-    /// SQLite busy timeout in seconds.
     #[serde(default = "default_busy_timeout")]
     pub busy_timeout_secs: u64,
 
-    /// Maximum number of connections in the pool.
     #[serde(default = "default_max_connections")]
     pub max_connections: u32,
 
@@ -57,7 +54,6 @@ pub struct DatabaseConfig {
     pub import_max_bytes: usize,
 }
 
-/// Dispatcher loop configuration.
 #[derive(Debug, Clone, Deserialize)]
 pub struct DispatcherConfig {
     /// How often to poll for ready agents (milliseconds).
@@ -95,7 +91,6 @@ pub struct TiersConfig {
     pub default_reasoning_effort: String,
 }
 
-/// Tool-specific configuration.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ToolsConfig {
     /// Completed turns between Tool Scout reviews; 0 disables. Canvas settings override.
@@ -105,19 +100,15 @@ pub struct ToolsConfig {
     #[serde(default = "default_search_limit")]
     pub search_default_limit: i64,
 
-    /// Bash tool configuration.
     #[serde(default)]
     pub bash: BashConfig,
 
-    /// read_file tool configuration.
     #[serde(default)]
     pub read_file: ReadFileConfig,
 
-    /// web_search tool configuration.
     #[serde(default)]
     pub web_search: WebSearchConfig,
 
-    /// Sandbox configuration for filesystem and process isolation.
     #[serde(default)]
     pub sandbox: SandboxConfig,
 
@@ -150,7 +141,6 @@ pub struct ToolsConfig {
     pub failed_call_repeat_cap: u32,
 }
 
-/// Configuration for the bash tool.
 #[derive(Debug, Clone, Deserialize)]
 pub struct BashConfig {
     /// Auto-yield interval; independent of the hard timeout.
@@ -158,11 +148,9 @@ pub struct BashConfig {
     pub yield_ms: u64,
     #[serde(default = "default_shell_cap")]
     pub max_sessions: usize,
-    /// Default timeout in milliseconds.
     #[serde(default = "default_bash_timeout")]
     pub default_timeout_ms: u64,
 
-    /// Maximum allowed timeout in milliseconds.
     #[serde(default = "default_bash_max_timeout")]
     pub max_timeout_ms: u64,
 
@@ -223,7 +211,6 @@ impl Default for BashRtkConfig {
     }
 }
 
-/// Configuration for the read_file tool.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ReadFileConfig {
     /// Maximum number of lines to return (prevents context overflow).
@@ -235,7 +222,6 @@ pub struct ReadFileConfig {
     pub max_binary_read_bytes: usize,
 }
 
-/// Configuration for the web_search tool.
 #[derive(Clone, Deserialize)]
 pub struct WebSearchConfig {
     /// Fallback search provider (e.g. "tavily", "exa"); the DB-stored
@@ -253,15 +239,12 @@ pub struct WebSearchConfig {
     #[serde(default = "default_web_search_max_results")]
     pub max_results: usize,
 
-    /// HTTP request timeout in milliseconds.
     #[serde(default = "default_web_search_timeout")]
     pub timeout_ms: u64,
 
-    /// Tavily-specific tuning.
     #[serde(default)]
     pub tavily: TavilyConfig,
 
-    /// Exa-specific tuning.
     #[serde(default)]
     pub exa: ExaConfig,
 }
@@ -281,7 +264,6 @@ impl std::fmt::Debug for WebSearchConfig {
     }
 }
 
-/// Tuning parameters passed to the Tavily backend.
 #[derive(Debug, Clone, Deserialize)]
 pub struct TavilyConfig {
     /// "basic" or "advanced".
@@ -301,7 +283,6 @@ impl Default for TavilyConfig {
     }
 }
 
-/// Tuning parameters passed to the Exa backend.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ExaConfig {
     /// "auto", "neural", "keyword", "fast", etc. Check Exa's docs for the
@@ -323,10 +304,8 @@ impl Default for ExaConfig {
     }
 }
 
-/// Sandbox configuration for agent tool execution.
 #[derive(Debug, Clone, Deserialize)]
 pub struct SandboxConfig {
-    /// Whether the sandbox is enabled.
     #[serde(default = "default_sandbox_enabled")]
     pub enabled: bool,
     /// Allowed directory roots (read+write). Defaults to CWD if empty.
@@ -334,14 +313,11 @@ pub struct SandboxConfig {
     pub allowed_paths: Vec<String>,
 }
 
-/// File upload configuration.
 #[derive(Debug, Clone, Deserialize)]
 pub struct UploadsConfig {
-    /// Whether file uploads are enabled.
     #[serde(default = "default_uploads_enabled")]
     pub enabled: bool,
 
-    /// Directory to store uploaded files.
     #[serde(default = "default_uploads_dir")]
     pub dir: String,
 
@@ -602,8 +578,7 @@ impl Default for McpConfig {
     }
 }
 
-/// Skill system configuration — server-internal storage, prompt-injection
-/// cap, and file-extension allowlist (see field docs).
+/// Skill system configuration: storage, size cap, file-extension allowlist.
 #[derive(Debug, Clone, Deserialize)]
 pub struct SkillsConfig {
     /// Master switch — false returns 503 on the skill REST surface and
@@ -615,8 +590,8 @@ pub struct SkillsConfig {
     /// to `{dir}/_archived/`.
     #[serde(default = "default_skills_dir")]
     pub dir: String,
-    /// Total per-skill directory size cap. Safeguard against an
-    /// agent or import accidentally creating a giant skill.
+    /// Total per-skill directory size cap, guarding against an agent or
+    /// import accidentally creating a giant skill.
     #[serde(default = "default_skills_max_size_bytes")]
     pub max_skill_size_bytes: u64,
     /// Supporting file extension allowlist. `.md`/`.txt`/`.json`/`.yaml`/`.yml`
@@ -642,7 +617,6 @@ pub struct SkillsConfig {
     pub canvas_id: String,
 }
 
-/// Skill-scout configuration, stored under `[skills.scout]`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct SkillsScoutConfig {
     /// Master switch for the meta-extraction agent. When false, no scout
@@ -730,7 +704,6 @@ impl std::fmt::Debug for SelfhostConfig {
     }
 }
 
-/// Per-agent workspace isolation configuration.
 #[derive(Debug, Clone, Deserialize)]
 pub struct WorkspaceConfig {
     /// Runtime-owned jobs; configuration clones share this manager. Never persisted.
@@ -739,7 +712,6 @@ pub struct WorkspaceConfig {
     /// Enable per-agent workspace isolation; false shares one directory.
     #[serde(default = "default_workspace_enabled")]
     pub enabled: bool,
-    /// Root directory for all workspaces.
     #[serde(default = "default_workspace_root")]
     pub root: String,
     /// Opaque operator text appended to the system prompt as its own paragraph
@@ -752,14 +724,11 @@ pub struct WorkspaceConfig {
     pub mount_dirs: Vec<String>,
 }
 
-/// HTTP API server configuration.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ApiConfig {
-    /// Port to bind the HTTP server to.
     #[serde(default = "default_api_port")]
     pub port: u16,
 
-    /// Host address to bind the HTTP server to.
     #[serde(default = "default_api_host")]
     pub host: String,
 
@@ -770,7 +739,7 @@ pub struct ApiConfig {
     pub external_base_url: Option<String>,
 
     /// Public path prefix for this runtime (e.g. `/c/work`); `""` (default)
-    /// serves today's paths. Mounts `{prefix}/api/v1` (incl. SSE),
+    /// serves unprefixed paths. Mounts `{prefix}/api/v1` (incl. SSE),
     /// `{prefix}/webhooks/{token}` and `{prefix}/health`; unprefixed `/health`
     /// always answers so a supervisor can probe without knowing the prefix.
     #[serde(default)]
@@ -1065,8 +1034,7 @@ fn default_skills_dir() -> String {
 }
 
 fn default_skills_max_size_bytes() -> u64 {
-    // 1 MiB per skill dir — safeguard against accidental giant
-    // skills (e.g. pasting a long file into the body).
+    // 1 MiB per skill dir.
     1_048_576
 }
 

@@ -1,11 +1,9 @@
 //! Host capability preflight for `up`.
 //!
-//! The hard host requirements fail deep inside libkrun with raw errnos when
-//! absent: KVM + unprivileged user namespaces on Linux, Hypervisor.framework +
-//! the hypervisor entitlement on macOS. This module probes them up front
-//! (before the browser fork, any privilege dance, and any image pull) and
-//! reports *every* problem at once, each with the one-line fix, so a user on a
-//! fresh machine never sees a bare EPERM.
+//! Missing host requirements (KVM + unprivileged user namespaces on Linux,
+//! Hypervisor.framework + its entitlement on macOS) otherwise fail deep inside
+//! libkrun with raw errnos. This probes them before any fork or pull and
+//! reports *every* problem at once, each with its one-line fix.
 
 #[cfg(target_os = "linux")]
 use std::io::ErrorKind;

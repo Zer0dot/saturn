@@ -519,20 +519,6 @@ pub async fn create_agent_integration(
     })
 }
 
-pub async fn delete_agent_integration_by_pair(
-    pool: &SqlitePool,
-    agent_id: &str,
-    integration_id: &str,
-) -> Result<bool, sqlx::Error> {
-    let result =
-        sqlx::query("DELETE FROM agent_integrations WHERE agent_id = ? AND integration_id = ?")
-            .bind(agent_id)
-            .bind(integration_id)
-            .execute(pool)
-            .await?;
-    Ok(result.rows_affected() > 0)
-}
-
 pub async fn get_integrations_for_agent(
     pool: &SqlitePool,
     agent_id: &str,

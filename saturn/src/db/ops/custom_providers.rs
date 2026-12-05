@@ -744,15 +744,6 @@ pub fn stale_namespaced_pins(pins: Vec<String>, is_valid: impl Fn(&str) -> bool)
 /// other than `provider_id`. Two providers minting one genai name makes the
 /// override map's winner an ordering accident — and one of them may be an
 /// OAuth-managed row, so the loser's dispatch bills the wrong account.
-pub async fn genai_name_taken_elsewhere(
-    pool: &SqlitePool,
-    provider_id: &str,
-    model_id: &str,
-) -> Result<bool, sqlx::Error> {
-    let mut conn = pool.acquire().await?;
-    genai_name_taken_on(&mut conn, provider_id, model_id).await
-}
-
 async fn genai_name_taken_on(
     conn: &mut SqliteConnection,
     provider_id: &str,

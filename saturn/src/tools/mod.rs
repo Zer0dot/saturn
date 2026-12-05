@@ -146,8 +146,8 @@ pub struct ToolContext<'a> {
     /// `Some(target_id)` iff this is an ephemeral fork; used by tool gating and
     /// `spawn_agent`'s forced cascade flags.
     pub ephemeral_parent_id: Option<&'a str>,
-    /// True iff a skill-scout fork; grants a `create_skill`-only carve-out from
-    /// the ephemeral deny-list.
+    /// True iff a skill-scout fork; exempts its curation tools from the
+    /// ephemeral deny-list (see `registry::ephemeral_tool_denied`).
     pub is_skill_scout: bool,
     /// Interrupt-signaling map: terminate-driving tools (auto-term, ephemeral
     /// cascade) signal here so the executor breaks at the next round boundary.
@@ -160,7 +160,6 @@ pub struct ToolContext<'a> {
     pub watcher_runtime: &'a crate::watcher::WatcherRuntime,
 }
 
-/// Result of executing a tool.
 pub enum ToolResult {
     Success(Value),
     /// Tool succeeded with JSON metadata plus binary content parts (e.g. images).

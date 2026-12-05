@@ -1,6 +1,4 @@
 //! Shared auth + event-target helpers for integration-mutating tools.
-//!
-//! Takes primitives, not `ToolContext`, so auth logic stays unit-testable.
 
 use super::{ToolContext, ToolResult};
 use crate::db::{self, DetachOutcome};

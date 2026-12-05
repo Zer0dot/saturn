@@ -20,7 +20,6 @@ use saturn_app_client::surfaces::shell::{
 use saturn_app_client::ui::UiTheme;
 
 /// Explicit opt-in, never a replacement for auth or a separate App bootstrap.
-#[allow(dead_code)]
 pub(crate) fn requested() -> bool {
     #[cfg(target_arch = "wasm32")]
     {
@@ -44,7 +43,6 @@ fn query_requested(search: &str) -> bool {
         .any(|p| p == "ui-production=1")
 }
 
-#[allow(dead_code)]
 #[component]
 pub(crate) fn ProductionRoot() -> Element {
     // All hooks are unconditional; the existing App is the only context/bootstrap.

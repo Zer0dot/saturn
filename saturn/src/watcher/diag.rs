@@ -190,8 +190,6 @@ mod tests {
         let out = truncate_for_diag(&input, &[]);
         assert!(out.len() <= LAST_POLL_OUTPUT_CAP + "\n... [truncated]".len());
         assert!(out.ends_with("[truncated]"));
-        // Valid UTF-8 is guaranteed by String; this just documents the contract.
-        let _ = out.as_str();
     }
 
     #[test]

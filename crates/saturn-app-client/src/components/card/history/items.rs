@@ -114,7 +114,6 @@ fn parse_agent_from(from: &str, graph: &GraphState) -> String {
     if let Some((_id, title)) = from.split_once(':') {
         return title.to_string();
     }
-    // Fallback: look up UUID in graph nodes
     graph
         .nodes
         .get(from)

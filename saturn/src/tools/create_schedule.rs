@@ -98,11 +98,8 @@ pub enum FireSpec {
     },
 }
 
-/// Parses and validates the cron / fire_at / fire_at_local+timezone args;
-/// pure function so validation is unit-testable without a full ToolContext.
-///
-/// fire_at_local+timezone exists because LLMs are bad at epoch/timezone math;
-/// a naive local datetime + IANA zone lets chrono-tz convert server-side.
+/// Parses and validates the cron / fire_at / fire_at_local+timezone args.
+/// fire_at_local+timezone spares the LLM epoch math: chrono-tz converts here.
 pub fn parse_fire_spec(args: &Value, now_secs: i64) -> Result<FireSpec, String> {
     let cron = args
         .get("cron")
@@ -118,7 +115,6 @@ pub fn parse_fire_spec(args: &Value, now_secs: i64) -> Result<FireSpec, String> 
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty());
 
-    // fire_at_local and timezone are a pair; either both or neither.
     match (fire_at_local, timezone) {
         (Some(_), None) => {
             return Err(
@@ -136,7 +132,6 @@ pub fn parse_fire_spec(args: &Value, now_secs: i64) -> Result<FireSpec, String> 
     }
     let local_pair = fire_at_local.zip(timezone);
 
-    // Exactly one of the three modes must be set.
     let mode_count = [cron.is_some(), fire_at.is_some(), local_pair.is_some()]
         .iter()
         .filter(|&&b| b)
@@ -173,7 +168,6 @@ pub fn parse_fire_spec(args: &Value, now_secs: i64) -> Result<FireSpec, String> 
             local: None,
         });
     }
-    // Local + timezone path.
     let (local_str, tz_str) = local_pair.expect("mode_count check above ensures one mode is set");
     let epoch = local_to_utc_epoch(local_str, tz_str)?;
     if epoch <= now_secs {
@@ -189,8 +183,7 @@ pub fn parse_fire_spec(args: &Value, now_secs: i64) -> Result<FireSpec, String> 
 }
 
 /// Converts a naive local datetime in the given IANA zone to a UTC epoch
-/// second; pure helper so DST/format edge cases are unit-testable in
-/// isolation. Accepts `YYYY-MM-DD HH:MM` or `YYYY-MM-DD HH:MM:SS`.
+/// second. Accepts `YYYY-MM-DD HH:MM` or `YYYY-MM-DD HH:MM:SS`.
 fn local_to_utc_epoch(local_str: &str, tz_str: &str) -> Result<i64, String> {
     use chrono::NaiveDateTime;
     use std::str::FromStr;

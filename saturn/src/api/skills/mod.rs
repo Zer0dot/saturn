@@ -42,7 +42,7 @@ fn skills_root(state: &AppState) -> PathBuf {
     PathBuf::from(&state.config.skills.dir)
 }
 
-fn enforce_enabled(state: &AppState) -> Option<Response> {
+pub(super) fn enforce_enabled(state: &AppState) -> Option<Response> {
     if !state.config.skills.enabled {
         return Some(error_response(
             StatusCode::SERVICE_UNAVAILABLE,

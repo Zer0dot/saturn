@@ -17,7 +17,6 @@ pub fn tick(
     apply_workstream_clustering(agent_ids, nodes, positions, params);
     apply_springs(edges, positions, params);
 
-    // Integrate velocities + apply damping (agents only)
     let mut max_speed = 0.0_f64;
     for id in agent_ids {
         let Some(p) = positions.get_mut(id) else {

@@ -1,14 +1,9 @@
 //! Guest boot environment, delivered as a sourced file rather than argv/envp.
 //!
-//! libkrun serializes `krun_set_exec`'s argv AND envp onto the guest kernel
-//! cmdline. `/proc/cmdline` is world-readable in the guest, so anything passed
-//! that way — including `SATURN_SESSION__SECRET` and `SATURN_CREDENTIALS__KEY` —
-//! is readable by the unprivileged agent user, defeating the `0700 /data/state`
-//! design. Instead we stage the full guest env as an `export KEY=value` file on a
-//! `0600` path inside a `0700` dir on the host (tmpfs run dir), hand it to the
-//! guest over a dedicated virtio-fs share, and have the init preamble source then
-//! unmount it before any Saturn process starts — so no secret ever touches the
-//! cmdline and the file is gone from the guest before the agent can run.
+//! libkrun puts `krun_set_exec`'s argv AND envp on the guest kernel cmdline,
+//! which the unprivileged agent can read. So the guest env (secrets included)
+//! is staged as a `0600` `export KEY=value` file in a `0700` host dir, and the
+//! init preamble sources then unmounts it before any Saturn process starts.
 
 use std::fs;
 use std::path::Path;

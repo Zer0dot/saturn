@@ -1,6 +1,6 @@
 //! Pure timing for the agent-switch glass: cover, swap at full cover, reveal.
 
-/// Work map navigation plays cover + reveal in 210ms (was 140 + 280).
+/// Work map navigation plays cover + reveal in 210ms.
 pub const COVER_MS: f64 = 70.;
 pub const REVEAL_MS: f64 = 140.;
 

@@ -37,14 +37,10 @@ pub struct TerminateOutcome {
     pub outgoing_asks_failed: usize,
 }
 
-/// Shared core of the `fail_*_and_emit` paths: emits `CallbackFailed`, then —
-/// if `cascade` has a target — fires `auto_terminate_after_callback`,
-/// warning (not failing) on cascade errors so one bad fork can't abort the
-/// rest of the teardown. `cascade` bundles workspace/interrupt-map/target id
-/// (the user-callback path has neither).
-///
-/// `Box::pin` breaks the async-fn type cycle: terminate → fail_*_and_emit →
-/// maybe_auto_terminate_after_callback → terminate.
+/// Emits `CallbackFailed`, then cascades `auto_terminate_after_callback` when
+/// `cascade` has a target; cascade errors only warn so one bad fork can't
+/// abort the teardown. `Box::pin` breaks the async-fn type cycle terminate →
+/// fail_*_and_emit → maybe_auto_terminate_after_callback → terminate.
 async fn emit_callback_failed_and_cascade(
     pool: &SqlitePool,
     events_tx: &broadcast::Sender<SystemEvent>,
@@ -90,11 +86,9 @@ async fn fail_obligations_and_emit(
     // fail_pending_obligations, pre-commit (signal-before-create).
     let obligations = db::fail_pending_obligations(pool, agent_id, reason, interrupt_map).await?;
     for cb in &obligations {
-        // Cascades auto-termination to agent-askers whose spawn_callback matches
-        // this failed callback — without it, an ephemeral fork with nothing
-        // else to do would linger Idle until idle_timeout. No-op (safe to call
-        // unconditionally) when auto_terminate_after_callback isn't set or the
-        // spawn_callback doesn't match.
+        // Without the cascade an ephemeral asker fork with nothing left to do
+        // lingers Idle until idle_timeout; a no-op unless this is its spawn
+        // callback and it auto-terminates.
         let cascade = match &cb.asker {
             db::MessageSender::Agent(asker_agent) => {
                 Some((workspace, interrupt_map, asker_agent.as_str()))
@@ -442,17 +436,9 @@ pub struct StopOutcome {
     pub obligations_failed: usize,
 }
 
-/// Halt an agent's current activity without terminating it: fails its
-/// pending inbound obligations (askers get unblocked instead of waiting on a
-/// halted responder), signals the interrupt channel so any mid-turn LLM
-/// round yields with a `[Turn stopped by operator...]` entry, and emits
-/// `AgentStopped`.
-///
-/// Does NOT transition status (`post_turn_cleanup` flips Executing→Idle when
-/// the interrupted turn returns), clean up the workspace, or fail outgoing
-/// asks (other agents' obligations to this one stay valid).
-///
-/// Errors: `AlreadyTerminated` → 409, `NotFound` → 404.
+/// Halt without terminating: fail inbound obligations, interrupt the turn,
+/// emit `AgentStopped`; status, workspace and outgoing asks are untouched.
+/// `AlreadyTerminated` maps to 409, `NotFound` to 404.
 pub async fn stop_agent(
     pool: &SqlitePool,
     events_tx: &broadcast::Sender<SystemEvent>,

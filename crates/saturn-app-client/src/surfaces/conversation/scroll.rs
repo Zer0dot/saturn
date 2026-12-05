@@ -240,7 +240,7 @@ impl Drop for GeometryWatch {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn element(id: &str) -> Option<web_sys::HtmlElement> {
+pub(super) fn element(id: &str) -> Option<web_sys::HtmlElement> {
     use wasm_bindgen::JsCast;
     web_sys::window()?
         .document()?

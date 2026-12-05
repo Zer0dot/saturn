@@ -294,10 +294,9 @@ pub async fn finalize_terminal_outcome_with_binding(
     Some(halted)
 }
 
-/// LLM-error halt for an ephemeral fork. Forks are never redispatched or
-/// retried, so parking one in Errored leaks it as an unreapable ghost:
-/// persist the error, then terminate — failing the spawn callback so the
-/// asker unblocks instead of waiting forever.
+/// LLM-error halt for an ephemeral fork: forks are never redispatched, so
+/// an Errored one would leak. Persists the error, then terminates, failing
+/// the spawn callback so the asker unblocks.
 pub async fn halt_fork_on_llm_error(
     pool: &SqlitePool,
     events_tx: &broadcast::Sender<SystemEvent>,
@@ -615,15 +614,9 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
         config.clone(),
         resolved_tiers.clone(),
     ));
-    // Skill-scout fire tracker — process-lifetime, in-memory (resets on restart).
     let scout_tracker = crate::skills::scout::new_tracker();
-    // Frozen per-agent SKILLS section — keeps the cached prompt prefix stable
-    // across mid-conversation skill authoring.
     let skills_prompt_cache = crate::skills::prompt_cache::new_cache();
-    // Callback ids parked by blocking `use_skill` callers; subtracted from the
-    // executing count in the slot gate (see available_dispatch_slots).
     let sync_parked = crate::skills::sync_wait::new_parked();
-    // Process-lifetime GitHub-App token cache shared across agent turns.
     let github_token_cache = crate::github_app::GithubTokenCache::new();
     let turn_deps = TurnDeps {
         pool: pool.clone(),
@@ -914,7 +907,6 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
                 .expect("tiers RwLock poisoned")
                 .clone();
 
-            // Compute per-agent workspace directory and sandbox
             let (workspace_dir, shared_dir, agent_sandbox) = if config.workspace.enabled {
                 let dir = PathBuf::from(&config.workspace.root)
                     .join("agents")
@@ -932,7 +924,6 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
                     }
                 }
                 let shared = PathBuf::from(&config.workspace.root).join("shared");
-                // Build per-agent sandbox with agent-specific allowed roots
                 let per_agent_sandbox = Arc::new(SandboxPolicy {
                     enabled: sandbox.enabled,
                     allowed_roots: [&dir, &shared, &PathBuf::from(&config.uploads.dir)]

@@ -183,10 +183,8 @@ impl ExecutorContext {
     }
 
     /// Interrupt caught mid-stream: flushes buffered chunks to the live
-    /// preview, then persists a silent-merge cause's partial answer as a
-    /// real assistant turn (keeps user/assistant alternation; no-output
-    /// case handled by `coalesce_consecutive_user_messages`). Other causes
-    /// fall back to the framing-notice path.
+    /// preview, then persists a silent-merge cause's partial answer as an
+    /// assistant turn; other causes take the framing-notice path.
     #[allow(clippy::too_many_arguments)]
     async fn handle_stream_interrupt(
         &self,
@@ -295,9 +293,7 @@ impl ExecutorContext {
         let tool_round = request.tool_round;
         const CHUNK_BATCH_SIZE: u32 = 4;
         const CHUNK_BYTE_THRESHOLD: usize = 80;
-        // Phase A: establish the stream connection, racing interrupt.
-        // `biased;` makes a same-tick ready stream-result win over the
-        // interrupt branch — unbiased select! could drop it otherwise.
+        // `biased;` lets a same-tick stream result win over the interrupt.
         let stream_result = tokio::select! {
             biased;
             result = self.client.exec_chat_stream(self.model.as_str(), request.chat.clone(), Some(request.options)) => result,
@@ -319,7 +315,6 @@ impl ExecutorContext {
             }
         };
 
-        // Phase B: consume chunks; per-chunk interrupt check + SSE emit.
         let source_adapter = stream_response.model_iden.adapter_kind;
         let mut stream = stream_response.stream;
         let mut chunk_buffer = String::new();
@@ -328,10 +323,8 @@ impl ExecutorContext {
         // own `agent.reasoning_chunk` channel so the UI shows thinking separately.
         let mut reasoning_buffer = String::new();
         let mut reasoning_count: u32 = 0;
-        // Full accumulators (*_buffer strings drain on each SSE flush) so
-        // a silent priority interrupt can persist the partial answer
-        // instead of discarding it. Attempt-scoped: a failed attempt's
-        // partial output is discarded, the retry regenerates it.
+        // Full accumulators (the buffers drain per SSE flush) so a silent
+        // priority interrupt can persist the partial answer. Attempt-scoped.
         let mut full_response_text = String::new();
         let mut full_reasoning = String::new();
 
@@ -530,11 +523,9 @@ impl ExecutorContext {
         // trips the identical-failure breaker for any tool.
         let failed_call_cap = self.tools_config.failed_call_repeat_cap;
         let mut failed_call_counter: HashMap<u64, u32> = HashMap::new();
-        // Caps consecutive mid-turn compactions that still leave the request
-        // over the trigger (e.g. system_prompt + tools_def alone exceed it),
-        // so an irreducible request doesn't spin forever; past this many, use
-        // a bounded model-request projection. A round that fits resets it:
-        // long tool loops legitimately compact more often within one turn.
+        // Caps consecutive mid-turn compactions that leave the request over the
+        // trigger; past it, a bounded request projection is used. A round that
+        // fits resets the count.
         let mut mid_turn_compactions: u32 = 0;
         const MAX_MID_TURN_COMPACTIONS: u32 = 2;
         let mut continued = false;
@@ -618,8 +609,7 @@ impl ExecutorContext {
                         .await
                     {
                         Ok((compacted, preserved_appends)) => {
-                            // Replace `messages` with [system_prompt, ...compacted];
-                            // system prompt is always at index 0 (build_message_history).
+                            // The system prompt is always at index 0.
                             let system_msg = messages.first().cloned();
                             messages.clear();
                             if let Some(sys) = system_msg {
@@ -797,7 +787,6 @@ impl ExecutorContext {
                 None,
             );
 
-            // No tool calls = LLM is done with this message
             if tool_calls.is_empty() {
                 let finalization_guard = outcome_guard;
                 let parts = assistant_msg.content.parts();
@@ -867,7 +856,6 @@ impl ExecutorContext {
             )
             .await?;
 
-            // Execute each tool and collect responses
             let tool_ctx = ToolContext {
                 pool: &self.pool,
                 agent_id: &agent.id,
@@ -906,11 +894,8 @@ impl ExecutorContext {
             let mut tool_loop_interrupted: Option<crate::interrupt::InterruptCause> = None;
 
             for (idx, call) in tool_calls.iter().enumerate() {
-                // Inter-call interrupt check: catches an interrupt landed
-                // between tool calls, before the next kicks off. For
-                // `Terminated`, skip synthetic tool_result writes — no next
-                // prompt needs the tool_use/tool_result balance, and the
-                // entry would misleadingly read as a tool error in history.
+                // `Terminated` writes no synthetic tool_result: no next
+                // prompt needs the balance, and it would read as a tool error.
                 let pre_cause = super::llm_retry::latched_interrupt(interrupt_rx);
                 if let Some(cause) = pre_cause {
                     tool_loop_interrupted = Some(cause);
@@ -987,12 +972,8 @@ impl ExecutorContext {
                         super::approval_gate::Admitted::Done(r) => r,
                         super::approval_gate::Admitted::Interrupted(cause) => {
                             tool_loop_interrupted = Some(cause);
-                            // Synthetic tool_results for the in-flight call +
-                            // every un-started remaining one, since the
-                            // assistant message already has tool_use blocks
-                            // for all of them (API requires balanced
-                            // tool_use/tool_result). Skipped for `Terminated`
-                            // — see the pre-call check above.
+                            // The assistant message carries tool_use blocks
+                            // for this call and every un-started one.
                             for remaining in &tool_calls[idx..] {
                                 if let Some(payload) =
                                     interrupted_tool_result_payload(&remaining.fn_name, cause)
@@ -1084,9 +1065,7 @@ impl ExecutorContext {
             self.history_append_and_emit(&agent.id, &tool_msg, None, "self")
                 .await?;
 
-            // Tool loop interrupted mid-execution; assistant + tool_results
-            // are already saved so the tool_use/tool_result balance holds.
-            // Notice helper branches on cause as elsewhere.
+            // Assistant + tool_results are saved, so the balance already holds.
             if let Some(cause) = tool_loop_interrupted {
                 info!(agent_id = %agent.id, tool_round, cause = ?cause, "Tool execution interrupted");
                 self.emit_interrupt_notice(&agent.id, cause).await?;
@@ -1225,9 +1204,8 @@ mod tests {
     }
 
     /// Source-grep pin: the mid-turn compaction rebuild must re-run history
-    /// normalization — the compacted tail comes straight from the DB and can
-    /// carry broken tool rounds / foreign call ids exactly like a turn-start
-    /// load. Deleting the call compiles clean; this pins it.
+    /// normalization (the DB tail can carry broken tool rounds); deleting the
+    /// call compiles clean.
     #[test]
     fn mid_turn_rebuild_normalizes_history() {
         let src = code_src();
@@ -1243,9 +1221,7 @@ mod tests {
         );
     }
 
-    /// Source-grep pin for MAX_MID_TURN_COMPACTIONS: the cap is local to
-    /// `run_tool_loop`, not a module-level const. Guards against a
-    /// regression back to 1, which would abort after just one compaction.
+    /// Source-grep pin: a cap of 1 would abort after the first compaction.
     #[test]
     fn mid_turn_compaction_cap_permits_two_compactions_before_abort() {
         let src = include_str!("streaming.rs");

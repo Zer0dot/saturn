@@ -13,7 +13,6 @@ pub(super) enum Surface {
 }
 
 impl Surface {
-    // Register each lane only once its implementation has been integrated.
     pub fn available() -> &'static [Self] {
         &[
             Self::Foundation,

@@ -33,7 +33,7 @@ pub(crate) fn resolve_author<'a>(
     }
 }
 
-fn supporting_file_error(error: SupportingFileError) -> String {
+pub(super) fn supporting_file_error(error: SupportingFileError) -> String {
     match error {
         SupportingFileError::MissingFields => {
             "Each entry in 'files' needs string 'path' and 'content'.".into()
@@ -144,7 +144,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         return ToolResult::Error(e.to_string());
     }
 
-    // Exact-name collision → hard error.
     match db::get_skill(ctx.pool, name).await {
         Ok(Some(_)) => {
             return ToolResult::Error(format!(
@@ -157,7 +156,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         Err(e) => return ToolResult::Error(format!("DB error checking for collision: {}", e)),
     }
 
-    // Description similarity guard (unless force).
     if !force {
         match db::list_skills(ctx.pool).await {
             Ok(existing) => {

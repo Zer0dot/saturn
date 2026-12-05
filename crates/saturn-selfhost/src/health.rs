@@ -32,11 +32,6 @@ pub enum PortProbe {
     Privileged,
 }
 
-/// Probe `bind:port` before boot so a taken port (e.g. a running `dx serve`)
-/// or an address this host doesn't have gives a clear, actionable message
-/// instead of a VM that boots and then can't forward. Bind-and-drop is the
-/// probe; the two failure modes are told apart by `AddrNotAvailable`, which
-/// `TcpListener::bind` returns only for an address the host lacks.
 /// `AddrNotAvailable` = the host lacks the address; `PermissionDenied` = a
 /// privileged port; anything else is a live listener.
 fn probe_from(err: &std::io::Error) -> PortProbe {
@@ -47,6 +42,7 @@ fn probe_from(err: &std::io::Error) -> PortProbe {
     }
 }
 
+/// Bind-and-drop probe of `bind:port`, so a taken port fails before boot.
 pub fn port_in_use(bind: Ipv4Addr, port: u16) -> PortProbe {
     match TcpListener::bind((bind, port)) {
         Ok(_) => PortProbe::Free,
