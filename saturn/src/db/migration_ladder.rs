@@ -182,6 +182,32 @@ async fn every_migration_upgrades_to_head_preserving_fixture_data() {
     }
 }
 
+#[tokio::test]
+async fn newer_schema_refuses_before_applying_pending_migrations() {
+    let pool = memory_pool().await;
+    run_migrations_through(&pool, 1).await.unwrap();
+    let found = LATEST_MIGRATION_ID + 2;
+    sqlx::query("INSERT INTO schema_migrations VALUES (?, 123), (?, 456)")
+        .bind(LATEST_MIGRATION_ID + 1)
+        .bind(found)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let before = schema(&pool).await;
+    let ledger = || {
+        sqlx::query_as::<_, (i64, i64)>("SELECT id, applied_at FROM schema_migrations ORDER BY id")
+            .fetch_all(&pool)
+    };
+    let before_ledger = ledger().await.unwrap();
+
+    assert!(matches!(
+        run_migrations(&pool).await,
+        Err(MigrationError::SchemaTooNew { found: actual, max: LATEST_MIGRATION_ID }) if actual == found
+    ));
+    assert_eq!(schema(&pool).await, before);
+    assert_eq!(ledger().await.unwrap(), before_ledger);
+}
+
 /// DDL and ledger-write failures must both roll back the entire upgrade.
 /// Close/reopen models process death before a clean, idempotent restart.
 #[tokio::test]

@@ -55,7 +55,7 @@ pub(crate) fn staging_write_credit(volume: &std::fs::File) -> std::io::Result<us
     Ok(import_archive::write_credit(available, import_archive::SPACE_CHECK_INTERVAL) as usize)
 }
 
-fn staging_space_io(file: &std::fs::File, bytes: u64) -> std::io::Result<()> {
+pub(crate) fn staging_space_io(file: &std::fs::File, bytes: u64) -> std::io::Result<()> {
     ensure_staging_space(file, bytes).map_err(|error| match error {
         BackupError::InsufficientStorage => std::io::ErrorKind::StorageFull.into(),
         BackupError::Io(error) => error,
@@ -355,7 +355,7 @@ pub fn apply_staged(path: &str) -> std::io::Result<bool> {
     Ok(true)
 }
 
-fn import_path(path: &str) -> String {
+pub fn import_path(path: &str) -> String {
     format!("{path}.import")
 }
 

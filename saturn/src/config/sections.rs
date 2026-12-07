@@ -30,7 +30,7 @@ pub struct ModelConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct DatabaseConfig {
-    /// Path to SQLite database file (relative or absolute).
+    /// Relative or absolute SQLite filesystem path; no disk SQLite URIs.
     #[serde(default = "default_db_path")]
     pub path: String,
 

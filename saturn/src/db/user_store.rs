@@ -76,6 +76,8 @@ pub fn moved_tables() -> impl Iterator<Item = &'static str> {
 pub enum UserStoreError {
     #[error(transparent)]
     Sqlx(#[from] sqlx::Error),
+    #[error(transparent)]
+    CanvasMigration(#[from] super::MigrationError),
     #[error(
         "user store schema {found} is newer than this binary supports ({max}); \
          upgrade Saturn before starting this canvas"

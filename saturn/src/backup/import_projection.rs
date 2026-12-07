@@ -84,7 +84,14 @@ pub(super) async fn project(
         let mut names = Attribution::new(host_names, archive);
         let runtime = create_output(runtime_out).await?;
         let agents = async {
-            crate::db::run_migrations(&runtime).await?;
+            crate::db::run_migrations(&runtime)
+                .await
+                .map_err(|error| match error {
+                    crate::db::MigrationError::Sqlx(error) => BackupError::Sqlx(error),
+                    crate::db::MigrationError::SchemaTooNew { found, max } => {
+                        BackupError::SchemaTooNew { found, max }
+                    }
+                })?;
             let mut tx = runtime.begin().await?;
             let agents = project_agents(&source, &mut tx, &mut decoded, &mut projected).await?;
             project_history(

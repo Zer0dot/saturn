@@ -8,7 +8,10 @@ mod migration_ladder;
 
 use crate::config::DatabaseConfig;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sqlx::{ConnectOptions, Connection, SqliteConnection};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 pub use models::*;
 pub use ops::*;
@@ -28,13 +31,284 @@ pub async fn create_pool(config: &DatabaseConfig) -> Result<SqlitePool, sqlx::Er
         .await
 }
 
-/// Highest migration id this binary applies; canvas-import rejects DBs with
-/// a higher `schema_migrations` max (migrations are forward-only). Keep in
-/// sync with the SQL list and the final data migration in [`run_migrations`].
+/// Highest canvas migration id this binary supports. The SQL and data
+/// migrations in [`run_migrations`] must match this ceiling.
 pub const LATEST_MIGRATION_ID: i64 = 38;
 
-pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
-    run_migrations_through(pool, LATEST_MIGRATION_ID).await
+#[derive(Debug, thiserror::Error)]
+pub enum MigrationError {
+    #[error(transparent)]
+    Sqlx(#[from] sqlx::Error),
+    #[error(
+        "canvas database schema {found} is newer than this binary supports ({max}); \
+         upgrade Saturn before starting this canvas"
+    )]
+    SchemaTooNew { found: i64, max: i64 },
+}
+
+impl MigrationError {
+    pub fn is_corrupt_database(&self) -> bool {
+        use libsqlite3_sys::{SQLITE_CORRUPT, SQLITE_NOTADB};
+        matches!(
+            self.sqlite_code().map(|code| code & 0xff),
+            Some(SQLITE_CORRUPT | SQLITE_NOTADB)
+        )
+    }
+
+    fn sqlite_code(&self) -> Option<i32> {
+        let Self::Sqlx(sqlx::Error::Database(error)) = self else {
+            return None;
+        };
+        error.code()?.parse().ok()
+    }
+}
+
+/// Check the installed DB without changing it, including after a crash.
+pub async fn check_schema_at_path(
+    path: &str,
+    busy_timeout: Duration,
+) -> Result<(), MigrationError> {
+    if !tokio::fs::try_exists(path).await.map_err(sqlx::Error::Io)? {
+        return Ok(());
+    }
+    let path = Path::new(path);
+    match probe_schema(
+        SqliteConnectOptions::new().filename(path).read_only(true),
+        busy_timeout,
+        false,
+    )
+    .await
+    {
+        Err(e) if e.sqlite_code() == Some(libsqlite3_sys::SQLITE_READONLY_ROLLBACK) => {
+            check_recovered_schema(path, busy_timeout)
+                .await
+                .map_err(|e| match e {
+                    MigrationError::SchemaTooNew { .. } => e,
+                    _ => sqlx::Error::Io(std::io::Error::other(format!(
+                        "cannot inspect canvas rollback journal: {e}"
+                    )))
+                    .into(),
+                })
+        }
+        result => result,
+    }
+}
+
+/// Check the standalone file the import swap will rename. False means absent.
+pub async fn check_staged_schema(
+    path: &str,
+    busy_timeout: Duration,
+) -> Result<bool, MigrationError> {
+    let path = Path::new(path);
+    if !tokio::fs::try_exists(path).await.map_err(sqlx::Error::Io)? {
+        return Ok(false);
+    }
+    for suffix in ["-journal", "-wal"] {
+        match tokio::fs::metadata(sidecar(path, suffix)).await {
+            Ok(metadata) if metadata.len() > 0 => {
+                return Err(sqlx::Error::Protocol(
+                    "staged import has a SQLite journal; restage a standalone backup".into(),
+                )
+                .into());
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(sqlx::Error::Io(e).into()),
+        }
+    }
+    probe_schema(
+        SqliteConnectOptions::new()
+            .filename(path)
+            .immutable(true)
+            .read_only(true),
+        busy_timeout,
+        true,
+    )
+    .await?;
+    Ok(true)
+}
+
+fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    name.into()
+}
+
+async fn probe_schema(
+    options: SqliteConnectOptions,
+    busy_timeout: Duration,
+    staged: bool,
+) -> Result<(), MigrationError> {
+    let mut conn = options.busy_timeout(busy_timeout).connect().await?;
+    let result = async {
+        check_schema(&mut conn).await?;
+        if staged {
+            validate_staged_canvas(&mut conn).await?;
+        }
+        Ok::<_, MigrationError>(())
+    }
+    .await;
+    let closed = conn.close().await;
+    result?;
+    Ok(closed?)
+}
+
+async fn validate_staged_canvas(conn: &mut SqliteConnection) -> Result<(), MigrationError> {
+    let result: String = sqlx::query_scalar("PRAGMA main.quick_check(1)")
+        .fetch_one(&mut *conn)
+        .await?;
+    let invalid = || {
+        sqlx::Error::Protocol(
+            "staged import is not an intact canvas database; restage a valid backup".into(),
+        )
+    };
+    if result != "ok" {
+        return Err(invalid().into());
+    }
+    // Ledgerless legacy imports must still have the core canvas schema.
+    sqlx::raw_sql(
+        "SELECT id, title, status, last_activity, created_at FROM main.agents LIMIT 0; \
+         SELECT agent_id, message_json FROM main.agent_history LIMIT 0; \
+         SELECT id, to_agent, payload FROM main.messages LIMIT 0; \
+         SELECT key, value FROM main.settings LIMIT 0;",
+    )
+    .execute(conn)
+    .await
+    .map_err(|_| invalid())?;
+    Ok(())
+}
+
+async fn check_recovered_schema(path: &Path, busy_timeout: Duration) -> Result<(), MigrationError> {
+    // The launcher has stopped the writer; recover only a private copy.
+    let path = tokio::fs::canonicalize(path)
+        .await
+        .map_err(sqlx::Error::Io)?;
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let scratch = builder
+        .prefix(".schema-check-")
+        .tempdir_in(path.parent().expect("canonical database has a parent"))
+        .map_err(sqlx::Error::Io)?;
+    let copy = scratch.path().join("canvas.db");
+    let journal = sidecar(&path, "-journal");
+    let journal_copy = sidecar(&copy, "-journal");
+    let db_before = recovery_file_metadata(&path).await?;
+    let journal_before = recovery_file_metadata(&journal).await?;
+    let scratch_dir = std::fs::File::open(scratch.path()).map_err(sqlx::Error::Io)?;
+    crate::backup::staging_space_io(&scratch_dir, db_before.0.saturating_add(journal_before.0))
+        .map_err(sqlx::Error::Io)?;
+    copy_recovery_file(&path, &copy, db_before.0).await?;
+    copy_recovery_file(&journal, &journal_copy, journal_before.0).await?;
+    if recovery_file_metadata(&path).await? != db_before
+        || recovery_file_metadata(&journal).await? != journal_before
+    {
+        return Err(
+            sqlx::Error::Protocol("canvas changed during recovery inspection".into()).into(),
+        );
+    }
+    validate_rollback_journal(&journal_copy).await?;
+    probe_schema(
+        SqliteConnectOptions::new().filename(copy),
+        busy_timeout,
+        false,
+    )
+    .await
+}
+
+async fn recovery_file_metadata(path: &Path) -> Result<(u64, std::time::SystemTime), sqlx::Error> {
+    let meta = tokio::fs::symlink_metadata(path)
+        .await
+        .map_err(sqlx::Error::Io)?;
+    if !meta.is_file() {
+        return Err(sqlx::Error::Protocol(
+            "canvas recovery needs regular files".into(),
+        ));
+    }
+    Ok((meta.len(), meta.modified().map_err(sqlx::Error::Io)?))
+}
+
+async fn copy_recovery_file(from: &Path, to: &Path, size: u64) -> Result<(), sqlx::Error> {
+    async {
+        let source = tokio::fs::File::open(from).await?;
+        let mut dest = tokio::fs::File::create_new(to).await?;
+        let copied = tokio::io::copy(&mut source.take(size), &mut dest).await?;
+        if copied != size {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "canvas changed during recovery inspection",
+            ));
+        }
+        tokio::io::AsyncWriteExt::flush(&mut dest).await
+    }
+    .await
+    .map_err(sqlx::Error::Io)
+}
+
+async fn validate_rollback_journal(path: &Path) -> Result<(), sqlx::Error> {
+    const MAGIC: [u8; 8] = *b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7";
+    let mut journal = tokio::fs::File::open(path).await.map_err(sqlx::Error::Io)?;
+    let len = journal.metadata().await.map_err(sqlx::Error::Io)?.len();
+    let mut header = [0; 8];
+    journal
+        .read_exact(&mut header)
+        .await
+        .map_err(sqlx::Error::Io)?;
+    if header != MAGIC || len < 28 {
+        return Err(sqlx::Error::Protocol(
+            "invalid SQLite rollback journal header".into(),
+        ));
+    }
+    journal
+        .seek(std::io::SeekFrom::End(-16))
+        .await
+        .map_err(sqlx::Error::Io)?;
+    let name_len = journal.read_u32().await.map_err(sqlx::Error::Io)?;
+    let mut trailer = [0; 12];
+    journal
+        .read_exact(&mut trailer)
+        .await
+        .map_err(sqlx::Error::Io)?;
+    // A super-journal trailer can direct SQLite to paths outside the copy.
+    if name_len != 0 && u64::from(name_len) <= len - 16 && trailer[4..] == MAGIC {
+        return Err(sqlx::Error::Protocol(
+            "cannot check a database with a multi-database rollback journal".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn check_schema(conn: &mut SqliteConnection) -> Result<(), MigrationError> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema \
+         WHERE name = 'schema_migrations' COLLATE NOCASE AND type IN ('table', 'view'))",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if exists {
+        let found: i64 =
+            sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM main.schema_migrations")
+                .fetch_one(conn)
+                .await?;
+        if found > LATEST_MIGRATION_ID {
+            return Err(MigrationError::SchemaTooNew {
+                found,
+                max: LATEST_MIGRATION_ID,
+            });
+        }
+    }
+    Ok(())
+}
+
+pub async fn run_migrations(pool: &SqlitePool) -> Result<(), MigrationError> {
+    {
+        let mut conn = pool.acquire().await?;
+        check_schema(&mut conn).await?;
+    }
+    Ok(run_migrations_through(pool, LATEST_MIGRATION_ID).await?)
 }
 
 /// Id of the code-only data migration ([`watcher_priority_upgrade`]); runs in

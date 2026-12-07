@@ -175,6 +175,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await
         .map_err(|e| format!("FATAL: isolation startup refused: {e}"))?;
 
+    // Refuse a newer DB before the import swap or the writable WAL open.
+    let staged = check_startup_schema(&config.database).await?;
+
     if let Some(parent) = std::path::Path::new(&config.database.path).parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
@@ -203,7 +206,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Apply a staged canvas import (if any) before opening the pool — a clean
     // boot swap is how import takes effect (no live hot-swap of an open pool).
-    if saturn::backup::apply_staged(&config.database.path)? {
+    if staged && saturn::backup::apply_staged(&config.database.path)? {
         tracing::info!("Loaded staged canvas import into the runtime database");
     }
 
@@ -231,6 +234,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "FATAL: SATURN_CREDENTIALS__KEY/SESSION__SECRET does not match the shared user store"
             );
             std::process::exit(1);
+        }
+        Err(saturn::db::user_store::UserStoreError::CanvasMigration(e)) => {
+            return Err(format!("FATAL: opening runtime database: {e}").into());
         }
         Err(e) => return Err(e.into()),
     };
@@ -606,6 +612,44 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     api::serve(state, &config.api.host, config.api.port).await;
 
     Ok(())
+}
+
+async fn check_startup_schema(database: &saturn::config::DatabaseConfig) -> Result<bool, String> {
+    let path = &database.path;
+    if let Some(uri) = path.strip_prefix("file:") {
+        if is_memory_db_uri(uri) {
+            return Ok(false);
+        }
+        return Err(
+            "FATAL: [database] path must be a filesystem path, not a disk SQLite URI".into(),
+        );
+    }
+    let timeout = std::time::Duration::from_secs(database.busy_timeout_secs);
+    let live = db::check_schema_at_path(path, timeout).await;
+    if let Err(ref error) = live {
+        if !error.is_corrupt_database() {
+            return Err(format!("FATAL: runtime database {path:?}: {error}"));
+        }
+    }
+
+    let staged = saturn::backup::import_path(path);
+    let present = db::check_staged_schema(&staged, timeout)
+        .await
+        .map_err(|e| format!("FATAL: runtime database {staged:?}: {e}"))?;
+    // A readable, compatible staged import can still restore a corrupt canvas.
+    if !present {
+        live.map_err(|e| format!("FATAL: runtime database {path:?}: {e}"))?;
+    }
+    Ok(present)
+}
+
+fn is_memory_db_uri(uri: &str) -> bool {
+    let uri = uri.split('#').next().unwrap_or(uri);
+    let (name, query) = uri.split_once('?').unwrap_or((uri, ""));
+    (name == ":memory:" || query.split('&').any(|param| param == "mode=memory"))
+        && query
+            .split('&')
+            .all(|param| matches!(param, "" | "mode=memory" | "cache=shared" | "cache=private"))
 }
 
 #[derive(Debug, Default, PartialEq)]
