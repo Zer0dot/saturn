@@ -1,7 +1,7 @@
 //! Client model of the canvas wait graph served by `GET /api/v1/work`.
 //!
 //! Pure state: no I/O, no signals. The runtime feeds it REST snapshots and
-//! SSE removals; views read edges, cycles ("stuck") and wait groups from it.
+//! SSE removals. Edges are open async obligations, not blocked turns.
 //!
 //! Live-update contract (see `docs/api/sse.md`): `callback.fulfilled` /
 //! `callback.failed` call [`WorkGraph::remove_callback`]; `callback.created`,
@@ -175,8 +175,8 @@ impl WorkGraph {
             .collect()
     }
 
-    /// Circular waits: strongly connected components with ≥ 2 agents, each
-    /// sorted, ordered by first member. Self-waits never occur (dropped).
+    /// Topological cycles, not evidence of a deadlock: strongly connected
+    /// components with ≥ 2 agents, sorted by member and first member.
     pub fn cycles(&self) -> Vec<Vec<String>> {
         let mut cycles: Vec<Vec<String>> = strongly_connected(&self.adjacency())
             .into_iter()
@@ -190,16 +190,7 @@ impl WorkGraph {
         cycles
     }
 
-    /// Every agent in some circular wait ("stuck"), sorted.
-    pub fn stuck_agents(&self) -> BTreeSet<String> {
-        self.cycles().into_iter().flatten().collect()
-    }
-
-    pub fn is_stuck(&self, id: &str) -> bool {
-        self.stuck_agents().contains(id)
-    }
-
-    /// Both endpoints are stuck in the *same* cycle, i.e. the edge is part of it.
+    /// Both endpoints belong to the same topological cycle.
     pub fn is_cycle_edge(&self, edge: &WorkEdge) -> bool {
         self.cycles()
             .iter()
@@ -371,12 +362,11 @@ mod tests {
     }
 
     #[test]
-    fn chains_are_not_stuck_cycles_are() {
+    fn chains_have_no_cycles_and_tails_are_not_cycle_members() {
         let graph = WorkGraph::from_snapshot(snapshot(&[("c1", "a", "b"), ("c2", "b", "c")]));
         assert!(graph.cycles().is_empty());
-        assert!(graph.stuck_agents().is_empty());
 
-        // a→b→c→a plus a tail d→a: only the ring is stuck.
+        // a→b→c→a plus a tail d→a: only the ring forms a cycle.
         let graph = WorkGraph::from_snapshot(snapshot(&[
             ("c1", "a", "b"),
             ("c2", "b", "c"),
@@ -384,8 +374,6 @@ mod tests {
             ("c4", "d", "a"),
         ]));
         assert_eq!(graph.cycles(), [vec!["a", "b", "c"]]);
-        assert_eq!(graph.stuck_agents(), set(&["a", "b", "c"]));
-        assert!(!graph.is_stuck("d"));
         assert!(graph.is_cycle_edge(&edge("c3", "c", "a")));
         assert!(!graph.is_cycle_edge(&edge("c4", "d", "a")));
     }
@@ -400,7 +388,6 @@ mod tests {
             ("c5", "b", "x"),
         ]));
         assert_eq!(graph.cycles(), [vec!["a", "b"], vec!["x", "y"]]);
-        assert_eq!(graph.stuck_agents(), set(&["a", "b", "x", "y"]));
         assert!(!graph.is_cycle_edge(&edge("c5", "b", "x")));
         assert_eq!(graph.wait_groups(), [set(&["a", "b", "x", "y"])]);
     }
@@ -426,11 +413,11 @@ mod tests {
     }
 
     #[test]
-    fn resolving_a_cycle_edge_unsticks() {
+    fn resolving_a_callback_breaks_the_cycle() {
         let mut graph = WorkGraph::from_snapshot(snapshot(&[("c1", "a", "b"), ("c2", "b", "a")]));
-        assert!(graph.is_stuck("a"));
+        assert_eq!(graph.cycles(), [vec!["a", "b"]]);
         graph.remove_callback("c2");
-        assert!(graph.stuck_agents().is_empty());
+        assert!(graph.cycles().is_empty());
         assert_eq!(graph.waits_on("a"), ["b"]);
         assert_eq!(graph.waited_on_by("b"), ["a"]);
     }
@@ -516,6 +503,6 @@ mod tests {
             .map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str()))
             .collect();
         let graph = WorkGraph::from_snapshot(snapshot(&refs));
-        assert_eq!(graph.stuck_agents().len(), 5000);
+        assert_eq!(graph.cycles()[0].len(), 5000);
     }
 }

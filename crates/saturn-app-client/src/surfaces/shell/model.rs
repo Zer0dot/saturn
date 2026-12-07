@@ -131,8 +131,6 @@ pub struct NavigationModel {
     pub user_name: String,
     pub agents: Vec<AgentRow>,
     pub needs_you: Vec<NeedsYouRow>,
-    /// Agents in a circular wait (`work_graph::WorkGraph::stuck_agents`), listed under Needs you.
-    pub stuck_agents: Vec<String>,
     pub selected_agent: Option<String>,
     pub needs_open: bool,
     pub favorites_open: bool,
@@ -149,14 +147,6 @@ pub struct NavigationModel {
     pub recent_sent: Vec<String>,
 }
 impl NavigationModel {
-    /// Stuck agents that resolve to a rail row, in the given order.
-    pub fn stuck_rows(&self) -> Vec<&AgentRow> {
-        resolve_rows(&self.agents, &self.stuck_agents, usize::MAX)
-    }
-    /// Pending requests plus stuck agents: the Needs you header count.
-    pub fn needs_you_count(&self) -> usize {
-        needs_you_total(&self.needs_you) + self.stuck_rows().len()
-    }
     /// Up to [`RECENT_VISIBLE`] agents the user last sent to that are still on the rail.
     pub fn recent_rows(&self) -> Vec<&AgentRow> {
         resolve_rows(&self.agents, &self.recent_sent, RECENT_VISIBLE)
@@ -178,7 +168,6 @@ impl Default for NavigationModel {
             user_name: String::new(),
             agents: Vec::new(),
             needs_you: Vec::new(),
-            stuck_agents: Vec::new(),
             selected_agent: None,
             needs_open: false,
             favorites_open: true,
@@ -455,24 +444,6 @@ mod tests {
             stale: false,
             favorite: false,
         }
-    }
-    #[test]
-    fn stuck_agents_join_the_needs_you_count_only_when_on_the_rail() {
-        let model = NavigationModel {
-            agents: vec![row("a"), row("b")],
-            needs_you: vec![NeedsYouRow {
-                agent_id: "a".into(),
-                agent_name: "A".into(),
-                pending_requests: 2,
-                oldest_request_id: "q".into(),
-                safe_preview: String::new(),
-            }],
-            stuck_agents: vec!["b".into(), "gone".into(), "a".into()],
-            ..NavigationModel::default()
-        };
-        let stuck: Vec<_> = model.stuck_rows().iter().map(|r| r.id.as_str()).collect();
-        assert_eq!(stuck, ["b", "a"]);
-        assert_eq!(model.needs_you_count(), 4);
     }
     #[test]
     fn recent_keeps_send_order_skips_unknown_and_caps_at_five() {

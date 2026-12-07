@@ -40,7 +40,6 @@ use transport::Context;
 pub(super) fn use_configuration_with_controls(
     create: CreateControls,
     files: Element,
-    wait: super::rail::WaitProjection,
     on_management_committed: EventHandler<ManagementCommitted>,
     on_navigate: EventHandler<ShellIntent>,
 ) -> ConfigurationAdapter {
@@ -61,7 +60,7 @@ pub(super) fn use_configuration_with_controls(
     let revision = use_context::<Signal<SkillLoadoutRevision>>();
     let integrations = use_context::<Signal<IntegrationsState>>();
     let work_state = try_use_context::<Signal<WorkState>>();
-    let work_map = work::use_projection(work_state, context.graph, context.ui, wait);
+    let work_map = work::use_projection(work_state, context.graph, context.ui);
     let reduced_motion = motion::use_reduced_motion();
 
     use_effect(move || {

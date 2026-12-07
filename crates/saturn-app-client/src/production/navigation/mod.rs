@@ -433,7 +433,6 @@ pub(super) fn use_navigation(
             user_name,
             agents,
             needs_you,
-            stuck_agents: Vec::new(),
             selected_agent: selected,
             needs_open: p.needs_open,
             favorites_open: p.favorites_open,

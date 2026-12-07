@@ -2,7 +2,7 @@
 //! graph (`WorkState`, kept fresh by SSE + the rail loader).
 
 use crate::models::{GraphState, UiState, WorkState};
-use crate::production::{navigation::projection, rail::WaitProjection};
+use crate::production::navigation::projection;
 use dioxus::prelude::*;
 use saturn_app_client::surfaces::shell::{AgentRow, AgentStatus, AgentSwitch, AvatarShape};
 use saturn_app_client::surfaces::work::{WorkMap, WorkMapModel};
@@ -14,7 +14,6 @@ use std::collections::BTreeSet;
 pub(super) struct MapProjection {
     pub agents: Vec<AgentRow>,
     pairs: BTreeSet<(String, String)>,
-    stuck: BTreeSet<String>,
 }
 
 impl MapProjection {
@@ -23,7 +22,6 @@ impl MapProjection {
             instance: instance.to_owned(),
             agents: self.agents.clone(),
             pairs: self.pairs.clone(),
-            stuck: self.stuck.clone(),
             selected: selected.to_owned(),
         }
     }
@@ -33,7 +31,6 @@ pub(super) fn use_projection(
     work: Option<Signal<WorkState>>,
     graph: Signal<GraphState>,
     ui: Signal<UiState>,
-    wait: WaitProjection,
 ) -> Memo<Option<MapProjection>> {
     // A snapshot can contain an edge before it contains a row for the selected
     // endpoint. Keep that identity check reactive without rerunning the walk for
@@ -44,10 +41,21 @@ pub(super) fn use_projection(
         work.read().graph.agent(&selected)?;
         Some(selected)
     });
+    let pairs = use_memo(move || {
+        work.map(|work| {
+            work.read()
+                .graph
+                .pairs()
+                .into_iter()
+                .map(|(from, to)| (from.to_owned(), to.to_owned()))
+                .collect::<BTreeSet<_>>()
+        })
+        .unwrap_or_default()
+    });
     let membership = use_memo(move || {
         let work = work?;
         let selected = selected()?;
-        let pairs = wait.pairs.read();
+        let pairs = pairs.read();
         #[cfg(test)]
         GROUP_RUNS.with(|runs| runs.set(runs.get() + 1));
         let members = work.peek().graph.wait_group(&selected);
@@ -65,7 +73,6 @@ pub(super) fn use_projection(
         let work = work?;
         let membership = membership.read();
         let (members, pairs) = membership.as_ref()?;
-        let stuck = wait.stuck.read().intersection(members).cloned().collect();
         let work = work.read();
         let graph = graph.read();
         let agents = members
@@ -75,7 +82,6 @@ pub(super) fn use_projection(
         Some(MapProjection {
             agents,
             pairs: pairs.clone(),
-            stuck,
         })
     })
 }
@@ -154,7 +160,6 @@ pub(super) fn WorkSection(
 mod tests {
     use super::*;
     use crate::models::{AgentNode, AgentStatus as RuntimeStatus};
-    use crate::production::rail::{use_wait_projection, CYCLE_RUNS};
     use dioxus::dioxus_core::NoOpMutations;
     use saturn_app_client::work_graph::{WorkEdge, WorkGraph, WorkSnapshot};
     use std::cell::{Cell, RefCell};
@@ -165,10 +170,10 @@ mod tests {
         Signal<UiState>,
         Signal<String>,
     );
-    type Output = (BTreeSet<String>, Option<WorkMapModel>);
+    type Output = Option<WorkMapModel>;
     thread_local! {
         static INPUTS: RefCell<Option<Inputs>> = const { RefCell::new(None) };
-        static OUTPUT: RefCell<Option<Output>> = const { RefCell::new(None) };
+        static OUTPUT: RefCell<Output> = const { RefCell::new(None) };
         static RENDERS: Cell<usize> = const { Cell::new(0) };
     }
 
@@ -206,15 +211,11 @@ mod tests {
             ..Default::default()
         });
         let chat_draft = use_signal(String::new);
-        let wait = use_wait_projection(Some(work));
-        let map = use_projection(Some(work), graph, ui, wait);
+        let map = use_projection(Some(work), graph, ui);
         let selected = ui.read().selected_node.clone().unwrap_or_default();
         INPUTS.with(|slot| *slot.borrow_mut() = Some((work, graph, ui, chat_draft)));
         OUTPUT.with(|slot| {
-            *slot.borrow_mut() = Some((
-                wait.stuck.read().clone(),
-                map.read().as_ref().map(|map| map.model("test", &selected)),
-            ))
+            *slot.borrow_mut() = map.read().as_ref().map(|map| map.model("test", &selected));
         });
         let _ = chat_draft.read();
         RENDERS.with(|renders| renders.set(renders.get() + 1));
@@ -222,16 +223,11 @@ mod tests {
     }
 
     fn output() -> Output {
-        OUTPUT.with(|slot| slot.borrow().as_ref().unwrap().clone())
-    }
-
-    fn traversals() -> (usize, usize) {
-        (CYCLE_RUNS.with(Cell::get), GROUP_RUNS.with(Cell::get))
+        OUTPUT.with(|slot| slot.borrow().clone())
     }
 
     #[test]
     fn chat_edits_and_duplicate_callbacks_skip_wait_traversal_but_real_changes_update() {
-        CYCLE_RUNS.with(|runs| runs.set(0));
         GROUP_RUNS.with(|runs| runs.set(0));
         RENDERS.with(|runs| runs.set(0));
         let mut dom = VirtualDom::new(root);
@@ -239,11 +235,12 @@ mod tests {
         let (mut work, mut graph, mut ui, mut chat_draft) =
             INPUTS.with(|slot| slot.borrow().unwrap());
         let initial = output();
-        assert_eq!(traversals(), (1, 1));
-        assert_eq!(initial.0, ["a".into(), "b".into()].into());
-        let model = initial.1.as_ref().unwrap();
-        assert_eq!(model.stuck, initial.0);
-        assert_eq!(model.pairs.len(), 2);
+        assert_eq!(GROUP_RUNS.with(Cell::get), 1);
+        let model = initial.as_ref().unwrap();
+        assert_eq!(
+            model.pairs,
+            [("a".into(), "b".into()), ("b".into(), "a".into())].into()
+        );
         assert_eq!(model.agents[0].name, "Alice");
         assert_eq!(model.agents[1].name, "b fallback");
         assert_eq!(model.agents[1].status, AgentStatus::Reconnecting);
@@ -254,14 +251,14 @@ mod tests {
             RENDERS.with(Cell::get) > 1,
             "the parent must really rerender"
         );
-        assert_eq!(traversals(), (1, 1));
+        assert_eq!(GROUP_RUNS.with(Cell::get), 1);
         assert_eq!(output(), initial);
         dom.in_runtime(|| {
             work.write().graph.begin_fetch();
             assert!(work.write().graph.remove_callback("1"));
         });
         dom.render_immediate(&mut NoOpMutations);
-        assert_eq!(traversals(), (1, 1));
+        assert_eq!(GROUP_RUNS.with(Cell::get), 1);
         assert_eq!(output(), initial);
 
         dom.in_runtime(|| {
@@ -271,29 +268,26 @@ mod tests {
             alice.status = RuntimeStatus::Executing;
         });
         dom.render_immediate(&mut NoOpMutations);
-        let renamed = output().1.unwrap();
-        assert_eq!(traversals(), (1, 1));
+        let renamed = output().unwrap();
+        assert_eq!(GROUP_RUNS.with(Cell::get), 1);
         assert_eq!(renamed.agents[0].name, "Renamed");
         assert_eq!(renamed.agents[0].status, AgentStatus::Working);
-        assert_eq!(renamed.stuck, initial.0);
+        assert_eq!(renamed.pairs, model.pairs);
 
         dom.in_runtime(|| assert!(work.write().graph.remove_callback("2")));
         dom.render_immediate(&mut NoOpMutations);
-        let (rail, map) = output();
-        let map = map.unwrap();
-        let (cycles, groups) = traversals();
-        assert!(cycles > 1 && groups > 1, "topology must refresh");
-        assert!(rail.is_empty() && map.stuck.is_empty());
+        let map = output().unwrap();
+        let groups = GROUP_RUNS.with(Cell::get);
+        assert!(groups > 1, "topology must refresh");
         assert_eq!(map.pairs, [("b".into(), "a".into())].into());
         dom.in_runtime(|| chat_draft.set("still typing".into()));
         dom.render_immediate(&mut NoOpMutations);
-        assert_eq!(traversals(), (cycles, groups));
+        assert_eq!(GROUP_RUNS.with(Cell::get), groups);
 
         dom.in_runtime(|| ui.write().selected_node = Some("b".into()));
         dom.render_immediate(&mut NoOpMutations);
-        assert_eq!(output().1.unwrap().selected, "b");
-        let (next_cycles, selected_groups) = traversals();
-        assert_eq!(next_cycles, cycles);
+        assert_eq!(output().unwrap().selected, "b");
+        let selected_groups = GROUP_RUNS.with(Cell::get);
         assert!(selected_groups > groups);
 
         let fallback = |id: &str, name: &str| WorkAgent {
@@ -310,8 +304,8 @@ mod tests {
         };
         dom.in_runtime(|| replace_members(&mut work.write(), vec![fallback("a", "A")]));
         dom.render_immediate(&mut NoOpMutations);
-        assert_eq!(output(), (BTreeSet::new(), None));
-        assert_eq!(traversals(), (cycles, selected_groups));
+        assert_eq!(output(), None);
+        assert_eq!(GROUP_RUNS.with(Cell::get), selected_groups);
         dom.in_runtime(|| {
             replace_members(
                 &mut work.write(),
@@ -319,12 +313,11 @@ mod tests {
             );
         });
         dom.render_immediate(&mut NoOpMutations);
-        assert_eq!(output().1.unwrap().agents[1].name, "Fresh B");
-        let (next_cycles, restored_groups) = traversals();
-        assert_eq!(next_cycles, cycles);
+        assert_eq!(output().unwrap().agents[1].name, "Fresh B");
+        let restored_groups = GROUP_RUNS.with(Cell::get);
         assert!(restored_groups > selected_groups);
         dom.in_runtime(|| assert!(work.write().graph.remove_callback("3")));
         dom.render_immediate(&mut NoOpMutations);
-        assert_eq!(output(), (BTreeSet::new(), None));
+        assert_eq!(output(), None);
     }
 }

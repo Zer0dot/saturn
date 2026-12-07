@@ -1400,7 +1400,7 @@ For user-asker callbacks, `asker = {kind: "user", id: current_user.id}`. `to_age
 
 ### GET /work
 
-Open agent→agent waits across the canvas, for the wait map and stuck-agent detection.
+Open agent→agent callbacks across the canvas for the Work Map. Callbacks are asynchronous; a cycle does not show that an agent is blocked.
 
 **Response:** 200
 ```json

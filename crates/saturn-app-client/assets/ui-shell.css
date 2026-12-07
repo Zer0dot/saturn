@@ -384,8 +384,8 @@
 @media (prefers-reduced-motion:reduce) { .saturn-ui .ui-switch-glass { display: none; } }
 .saturn-ui :is(.ui-shell-reduced,.ui-shell-snap) .ui-switch-glass { display: none; }
 
-/* #464 rail: Recent section + stuck agents under Needs you. Flat rows read like the tree: name only. */
-.saturn-ui :is(.ui-shell-recent-list,.ui-shell-needs-list) .ui-shell-agent-text > span { display: none; }
+/* Recent rows show only the agent name. */
+.saturn-ui .ui-shell-recent-list .ui-shell-agent-text > span { display: none; }
 
 /* Work wait map (#466 PR4): mini pan/zoom canvas in the Loadout drawer. */
 .saturn-ui .work-map { position: relative; overflow: hidden; margin: 4px 0 0; border: 1px solid var(--ui-divider); border-radius: 8px; background: var(--ui-bg); cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; }
@@ -396,7 +396,6 @@
 .saturn-ui .work-map-edges { position: absolute; inset: 0; overflow: visible; }
 .saturn-ui .work-map-edge { fill: none; stroke: #777168; stroke-width: 1.2; }
 .saturn-ui .work-map-edge.is-hot { stroke: var(--ui-text); stroke-width: 1.5; }
-.saturn-ui .work-map-edge.is-stuck { stroke: var(--ui-danger); }
 .saturn-ui .work-map-node { position: absolute; width: 84px; display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 4px 2px; border: 0; border-radius: 7px; background: transparent; color: var(--ui-text); font: inherit; font-size: 11.5px; font-weight: 600; cursor: pointer; transition: background 160ms; }
 .saturn-ui .work-map-node:hover { background: var(--ui-raised); }
 .saturn-ui .work-map-node[data-current=true] { background: var(--ui-selected); }

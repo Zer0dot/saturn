@@ -16,8 +16,6 @@ pub struct WorkMapModel {
     pub agents: Vec<AgentRow>,
     /// Direct `waiter → awaited` pairs inside the group.
     pub pairs: BTreeSet<(String, String)>,
-    /// Members of a wait cycle.
-    pub stuck: BTreeSet<String>,
     pub selected: String,
 }
 
@@ -43,16 +41,10 @@ impl WorkMapModel {
             .filter(|(f, t)| members.contains(*f) && members.contains(*t))
             .map(|(f, t)| (f.to_owned(), t.to_owned()))
             .collect();
-        let stuck = graph
-            .stuck_agents()
-            .into_iter()
-            .filter(|id| members.contains(id))
-            .collect();
         Some(Self {
             instance: instance.to_owned(),
             agents,
             pairs,
-            stuck,
             selected: selected.to_owned(),
         })
     }
@@ -114,17 +106,9 @@ thread_local! {
     pub(super) static LAYOUT_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Edge draw class and paint order: plain, then edges touching `highlight`,
-/// then cycle edges on top.
-pub fn edge_rank(
-    from: &str,
-    to: &str,
-    highlight: &str,
-    stuck: &BTreeSet<String>,
-) -> (u8, &'static str) {
-    if stuck.contains(from) && stuck.contains(to) {
-        (2, "work-map-edge is-stuck")
-    } else if from == highlight || to == highlight {
+/// Edge draw class and paint order: edges touching `highlight` on top.
+pub fn edge_rank(from: &str, to: &str, highlight: &str) -> (u8, &'static str) {
+    if from == highlight || to == highlight {
         (1, "work-map-edge is-hot")
     } else {
         (0, "work-map-edge")
@@ -263,17 +247,12 @@ pub fn WorkMap(
         .iter()
         .map(|e| {
             let edge_key = format!("{}>{}", e.from, e.to);
-            (
-                (edge_rank(&e.from, &e.to, &highlight, &model.stuck), e),
-                edge_key,
-            )
+            ((edge_rank(&e.from, &e.to, &highlight), e), edge_key)
         })
         .collect();
     edges.sort_by_key(|(((rank, _), _), _)| *rank);
     let marker = |class: &str| {
-        let suffix = if class.ends_with("is-stuck") {
-            "stuck"
-        } else if class.ends_with("is-hot") {
+        let suffix = if class.ends_with("is-hot") {
             "hot"
         } else {
             "plain"
@@ -410,7 +389,7 @@ pub fn WorkMap(
                 style: format!("width:{}px;height:{}px;{transform}", lay.width, lay.height),
                 svg { class: "work-map-edges", width: lay.width.to_string(), height: lay.height.to_string(), "aria-hidden": "true",
                     defs {
-                        for (suffix, colour) in [("stuck", "var(--ui-danger)"), ("hot", "var(--ui-text)"), ("plain", "#777168")] {
+                        for (suffix, colour) in [("hot", "var(--ui-text)"), ("plain", "#777168")] {
                             marker { key: "{suffix}", id: format!("{}-{suffix}", model.instance), view_box: "0 0 6 6", ref_x: "5", ref_y: "3",
                                 marker_width: "6", marker_height: "6", orient: "auto",
                                 path { d: "M0 0L6 3L0 6z", fill: colour }
@@ -425,7 +404,7 @@ pub fn WorkMap(
                 for node in lay.nodes.iter() {
                     if let Some(agent) = model.agents.iter().find(|a| a.id == node.id).cloned() {
                         MapNode { key: "{node.id}", agent, left: node.left, top: node.top,
-                            current: node.id == highlight, stuck: model.stuck.contains(&node.id),
+                            current: node.id == highlight,
                             on_click: move |id: String| {
                                 if swallow() { swallow.set(false); return; }
                                 from_map.set(true);
@@ -466,17 +445,11 @@ fn MapNode(
     left: f64,
     top: f64,
     current: bool,
-    stuck: bool,
     on_click: EventHandler<String>,
     on_focus: EventHandler<()>,
 ) -> Element {
     let id = agent.id.clone();
-    let label = format!(
-        "{}, {}{}",
-        agent.name,
-        agent.status.label(),
-        if stuck { ", stuck" } else { "" }
-    );
+    let label = format!("{}, {}", agent.name, agent.status.label());
     rsx! {
         button { class: "work-map-node", r#type: "button", "data-status": agent.status.class(),
             "data-current": current.to_string(), aria_current: current.then_some("true"), aria_label: label,
@@ -485,7 +458,7 @@ fn MapNode(
             onfocus: move |_| on_focus.call(()),
             ondoubleclick: move |e| e.stop_propagation(),
             onkeydown: move |e| e.stop_propagation(),
-            AgentAvatar { agent: agent.clone(), stuck }
+            AgentAvatar { agent: agent.clone() }
             span { class: "work-map-name", "{agent.name}" }
         }
     }
@@ -639,7 +612,6 @@ mod tests {
                 })
                 .to_vec(),
             pairs: [("a".into(), "b".into())].into(),
-            stuck: BTreeSet::new(),
             selected: "a".into(),
         });
         let highlight = use_signal(|| None::<String>);

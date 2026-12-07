@@ -326,34 +326,46 @@ fn projection_is_the_wait_group_and_layout_ignores_selection() {
 }
 
 #[test]
-fn edge_rank_paints_cycle_over_highlight_over_plain() {
-    let stuck: BTreeSet<String> = ["p", "q"].iter().map(|s| s.to_string()).collect();
-    assert_eq!(edge_rank("p", "q", "a", &stuck).0, 2);
-    assert_eq!(edge_rank("a", "b", "a", &stuck).0, 1);
-    assert_eq!(edge_rank("b", "a", "a", &stuck).0, 1);
-    assert_eq!(edge_rank("b", "c", "a", &stuck), (0, "work-map-edge"));
+fn edge_rank_paints_highlight_over_plain() {
+    assert_eq!(edge_rank("a", "b", "a"), (1, "work-map-edge is-hot"));
+    assert_eq!(edge_rank("b", "a", "a"), (1, "work-map-edge is-hot"));
+    assert_eq!(edge_rank("b", "c", "a"), (0, "work-map-edge"));
 }
 
 #[test]
-fn map_renders_members_hook_aria_and_no_fit_button_when_fitted() {
+fn reciprocal_callbacks_render_both_arrows_without_error_styling() {
+    use crate::surfaces::shell::AgentStatus;
     use dioxus::prelude::*;
     fn root() -> Element {
-        let g = graph(&[("a", "b"), ("b", "a")]);
-        let model = WorkMapModel::project(&g, "a", "m", row).unwrap();
+        let g = graph(&[("a", "b"), ("b", "a"), ("c", "b")]);
+        let model = WorkMapModel::project(&g, "a", "m", |agent| {
+            let mut row = row(agent);
+            if agent.id == "c" {
+                row.status = AgentStatus::Error;
+            }
+            row
+        })
+        .unwrap();
         rsx! { WorkMap { model, on_select: move |_: String| {} } }
     }
     let mut dom = VirtualDom::new(root);
     dom.rebuild_in_place();
     let html = dioxus_ssr::render(&dom);
-    assert!(html.contains(r#"data-switch-members="a b""#), "{html}");
+    assert!(html.contains(r#"data-switch-members="a b c""#), "{html}");
     assert!(html.contains(r#"role="group""#));
     assert!(html.contains(r#"aria-current="true""#));
-    assert!(html.contains("A, Idle, stuck"), "{html}");
+    assert!(html.contains(r#"aria-label="A, Idle""#), "{html}");
+    assert!(html.contains(r#"aria-label="B, Idle""#), "{html}");
+    assert!(html.contains(r#"aria-label="C, Error""#), "{html}");
+    assert!(html.contains(r#"data-edge="a&#62;b""#), "{html}");
+    assert!(html.contains(r#"data-edge="b&#62;a""#), "{html}");
+    assert!(!html.contains("is-stuck"), "{html}");
+    assert_eq!(html.matches("ui-shell-avatar-error").count(), 1);
     assert!(
         !html.contains("work-map-fit"),
         "fit button only when off-fit"
     );
-    assert_eq!(html.matches("work-map-node").count(), 2);
+    assert_eq!(html.matches("work-map-node").count(), 3);
 }
 
 #[test]
