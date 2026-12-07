@@ -357,6 +357,7 @@ fn guest_init_script(
     let boot_dir = crate::bootenv::GUEST_BOOT_DIR;
     let env_file = crate::bootenv::ENV_FILE_NAME;
     let netcfg = crate::netcfg::SCRIPT_NAME;
+    let clock_sync = crate::bootenv::CLOCK_SYNC_NAME;
     // Linux keeps the `mount` command, which the idmapped share path needs.
     let syscall_mounts = matches!(boot_env, BootEnv::Block(_));
     if syscall_mounts {
@@ -416,6 +417,7 @@ fn guest_init_script(
          {mount_boot} || exit 1; \
          . {boot_dir}/{env_file} || exit 1; \
          python3 {boot_dir}/{netcfg} 2>/dev/null || true; \
+         cp {boot_dir}/{clock_sync} /run/{clock_sync} || true; \
          {copy_custody}{umount_boot} || exit 1; ",
         copy_custody = if matches!(boot_env, BootEnv::Share(_)) {
             "(umask 077; cat /run/saturn-boot/canvas-custody > /run/saturn-canvas-custody) || exit 1; "
@@ -467,17 +469,11 @@ fn guest_init_script(
     s.push_str("echo 127.0.0.1 localhost >> /etc/hosts; ");
     s.push_str("echo ::1 localhost >> /etc/hosts; ");
     s.push_str(&crate::netcfg::resolv_conf_cmd(backend));
-    // The guest reads the RTC only at boot, so host sleep skews its clock:
-    // resync from sysfs every 60s where an rtc node exists.
+    let clock_backend = if syscall_mounts { "hvf" } else { "kvm" };
     s.push_str(&format!(
-        "{} 2>/dev/null || true; ",
+        "{} 2>/dev/null || true; python3 -I /run/{clock_sync} {clock_backend} || true; ",
         mount("sysfs", "/sys", "sysfs", ro_flag)
     ));
-    s.push_str(
-        "R=/sys/class/rtc/rtc0/since_epoch; \
-         if [ -r $R ]; then date -u -s @$(cat $R) >/dev/null 2>&1; \
-         while :; do sleep 60; date -u -s @$(cat $R) >/dev/null 2>&1; done & fi; ",
-    );
     s.push_str("exec /usr/local/bin/entrypoint.sh");
     s
 }
@@ -729,6 +725,7 @@ pub fn up(cfg: &Config) -> Result<()> {
 fn stage_and_boot(boot_dir: &Path, spec: &VmSpec, rt: &impl Runtime) -> Result<()> {
     crate::bootenv::stage(boot_dir, &spec.env)?;
     crate::bootenv::stage_netcfg(boot_dir, &crate::netcfg::guest_script(spec.net.backend()))?;
+    crate::bootenv::stage_clock_sync(boot_dir)?;
     if let BootEnv::Block(disk) = &spec.boot_env {
         crate::disk::build_bootenv_image(boot_dir, &disk.image)?;
     }
@@ -1748,32 +1745,6 @@ mod tests {
         let exec = script.find("exec /usr/local/bin/entrypoint.sh").unwrap();
         assert!(mount_data < exec && tmpfs < exec && v4 < exec && v6 < exec && resolv < exec);
         assert!(mount_data < v4, "mounts come before the hosts seed");
-    }
-
-    #[test]
-    fn init_script_resyncs_clock_from_rtc_on_both_backends() {
-        // Host sleep pauses the guest counter; the wall-clock drifts behind
-        // until resynced from the PL031 RTC (live host time on every read).
-        let linux = build_vm_spec_for(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"), "linux");
-        let script = linux.entrypoint.last().unwrap();
-        let sysfs = script.find("mount -t sysfs sysfs /sys").unwrap();
-        let sync = script.find("R=/sys/class/rtc/rtc0/since_epoch").unwrap();
-        let exec = script.find("exec /usr/local/bin/entrypoint.sh").unwrap();
-        assert!(sysfs < sync && sync < exec);
-        // A failed sysfs mount or absent rtc node (x86/KVM) must never abort
-        // boot: mount is || true, the sync is gated on node readability.
-        assert!(script[sysfs..sync].contains("|| true"));
-        assert!(script.contains("if [ -r $R ]; then date -u -s @$(cat $R)"));
-        // One immediate sync, then a backgrounded 60s resync loop.
-        assert!(script.contains("while :; do sleep 60; date -u -s @$(cat $R)"));
-        assert!(script.contains("done & fi"));
-
-        // macOS drives mounts through the raw-syscall helper (util-linux mount
-        // is euid-rejected there); same gated sync rides after it.
-        let mac = build_vm_spec_for(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"), "macos");
-        let script = mac.entrypoint.last().unwrap();
-        assert!(script.contains("m sysfs /sys sysfs 1"));
-        assert!(script.contains("R=/sys/class/rtc/rtc0/since_epoch"));
     }
 
     fn workspace_mount(guest: &str, writable: bool) -> Mount {

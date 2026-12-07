@@ -38,7 +38,7 @@ Boots image `${IMAGE_REF}` (built from `${MONOREPO_SHA}`).
 
 This release bundles:
 
-- **libkrun** `${LIBKRUN_REF}` — Apache-2.0. Source: https://github.com/containers/libkrun/tree/${LIBKRUN_REF}
+- **libkrun** `${LIBKRUN_REF}` — Apache-2.0. Source: https://github.com/containers/libkrun/tree/${LIBKRUN_REF} (macOS includes the patch at `share/licenses/libkrun/libkrun-pl031-realtime.patch` inside the bundle).
 - **libkrunfw** `${LIBKRUNFW_VERSION}` — GPL-2.0-only (packages the Linux kernel as a library). Complete corresponding source: https://github.com/libkrun/libkrunfw/tree/v${LIBKRUNFW_VERSION} (kernel tarball + config referenced by its Makefile).
 - **mkfs.ext4** from e2fsprogs `${E2FSPROGS_VERSION}` — GPL-2.0. Source: the Ubuntu 22.04 `e2fsprogs` source package.
 - **Caddy** `${CADDY_VERSION}` (native bundles) — Apache-2.0. Source: https://github.com/caddyserver/caddy/tree/v${CADDY_VERSION}

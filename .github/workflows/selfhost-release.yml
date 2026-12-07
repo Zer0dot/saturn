@@ -222,14 +222,13 @@ jobs:
         uses: actions/cache@v4
         with:
           path: selfhost/package/.build-mac/prefix
-          key: libkrun-aarch64-apple-${{ hashFiles('selfhost/package/versions.env') }}
+          key: libkrun-aarch64-apple-${{ hashFiles('selfhost/package/versions.env', 'selfhost/package/libkrun-pl031-realtime.patch') }}
       - name: Restore libkrun stamp
         # The stamp lives outside the cached prefix; recreate it when the cache
         # hit already contains the pinned build so the script skips the rebuild.
         run: |
-          source selfhost/package/versions.env
           if ls selfhost/package/.build-mac/prefix/lib/libkrun*.dylib >/dev/null 2>&1; then
-            echo "${LIBKRUN_REF} BLK=1 NET=1" > selfhost/package/.build-mac/libkrun.stamp
+            selfhost/package/build-macdir.sh --libkrun-stamp > selfhost/package/.build-mac/libkrun.stamp
           fi
       - run: selfhost/package/build-macdir.sh
       - uses: actions/upload-artifact@v4

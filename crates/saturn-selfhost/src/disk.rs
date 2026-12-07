@@ -17,7 +17,7 @@ const GIB: u64 = 1024 * 1024 * 1024;
 /// consume host space — so this is a ceiling, not an upfront allocation.
 const DEFAULT_DATA_IMAGE_BYTES: u64 = 8 * GIB;
 
-/// Apparent size of the boot-env image (macOS): enough for env.sh + netcfg.py
+/// Apparent size of the boot-env image (macOS): enough for env.sh and guest scripts
 /// plus ext4 overhead. Sparse.
 const BOOTENV_IMAGE_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
 
@@ -212,7 +212,7 @@ fn fmt_size(bytes: u64) -> String {
 }
 
 /// Build a fresh ext4 image at `image` pre-populated from `src_dir` (env.sh +
-/// netcfg.py) via `mkfs.ext4 -d` — no host mount needed. macOS delivers the boot
+/// guest scripts) via `mkfs.ext4 -d` — no host mount needed. macOS delivers the boot
 /// env this way because HVF won't attach a secondary virtio-fs share. The image
 /// carries the `0600` secrets, so it is owner-only and rebuilt every boot.
 pub fn build_bootenv_image(src_dir: &Path, image: &Path) -> Result<()> {

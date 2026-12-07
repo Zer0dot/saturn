@@ -334,6 +334,30 @@ across restarts; secrets persist in `~/.config/saturn-selfhost/secrets.env`.
 **Requirements:** `nix` + `/dev/kvm` + hardware virtualization (libkrun ≥ 1.17.4
 — 1.15.x panics on kernel ≥ 6.18, see `flake.nix`).
 
+## Verify VM clock after sleep or a VPN change
+
+Use a disposable Linux x86_64 KVM or Apple Silicon HVF installation with no real
+canvas data or host shares. Record the launcher version, host OS/kernel, backend,
+and image digest. On macOS use the candidate bundle, not a launcher linked to
+stock libkrun: the bundled PL031 RTC must follow host realtime.
+
+1. Boot in VM mode and check `saturn logs` for `[clock-sync:kvm]` or
+   `[clock-sync:hvf]` and `host clock ready`. If KVM has no usable virtual PTP
+   clock, the guest still boots but local clock repair is unavailable.
+2. Start a guest shell tool in the disposable VM before each event. For example,
+   `python3 -u -c 'import time; exec("for i in range(36):\n print(i, time.time(), time.monotonic(), flush=True)\n time.sleep(5)")' > clock-samples.txt`
+   records a sequence number, guest Unix time, and guest monotonic time without
+   a network dependency. Record host Unix time (`date +%s`) before the event,
+   immediately after it, and again alongside a new guest sample.
+3. Test **sleep and wake without changing the VPN**, then **VPN off/on without
+   sleep**. After execution resumes, the guest should return to within 3 seconds
+   of host time in the next two 5-second polls. Record clock corrections or
+   source failures from `saturn logs`. Check local `/health` and guest DNS/egress
+   separately: an advancing heartbeat with bad time is not a vCPU freeze; a
+   failed health probe alone cannot distinguish stalled execution from a broken
+   forwarding path.
+4. Stop the disposable VM with `saturn down`.
+
 ## Architecture
 
 The binary pulls the OCI image directly via `oci-client` (no

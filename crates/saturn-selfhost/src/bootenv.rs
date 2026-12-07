@@ -15,6 +15,7 @@ use anyhow::{bail, Result};
 pub const GUEST_BOOT_DIR: &str = "/run/saturn-boot";
 /// The env file's basename inside [`GUEST_BOOT_DIR`].
 pub const ENV_FILE_NAME: &str = "env.sh";
+pub const CLOCK_SYNC_NAME: &str = "clock_sync.py";
 
 /// Render the guest env list as sourceable `export KEY=value` lines.
 ///
@@ -109,7 +110,7 @@ fn is_shell_word_value(v: &str) -> bool {
 
 /// Stage the env file for a boot: (re)create `dir` as `0700`, write `env.sh`
 /// `0600` inside it (overwriting any prior staging), return the file path. The
-/// dir is a virtio-fs share root, so it holds only this one file.
+/// directory is private on the host and unmounted before guest services start.
 pub fn stage(dir: &Path, env: &[(String, String)]) -> Result<std::path::PathBuf> {
     let body = render_env_file(env)?;
     crate::fsutil::ensure_private_dir(dir)?;
@@ -129,6 +130,10 @@ pub fn stage_netcfg(dir: &Path, script: &str) -> Result<std::path::PathBuf> {
     Ok(path)
 }
 
+pub fn stage_clock_sync(dir: &Path) -> Result<()> {
+    crate::fsutil::write_private_atomic(&dir.join(CLOCK_SYNC_NAME), include_bytes!("clock_sync.py"))
+}
+
 #[cfg(target_os = "linux")]
 pub fn stage_custody(dir: &Path, record: &str) -> Result<()> {
     let parent = dir
@@ -142,7 +147,12 @@ pub fn stage_custody(dir: &Path, record: &str) -> Result<()> {
 #[cfg(target_os = "linux")]
 pub fn cleanup_custody(dir: &Path) -> Result<()> {
     if crate::fsutil::check_owner_dir(dir)? {
-        for name in [ENV_FILE_NAME, crate::netcfg::SCRIPT_NAME, "canvas-custody"] {
+        for name in [
+            ENV_FILE_NAME,
+            crate::netcfg::SCRIPT_NAME,
+            CLOCK_SYNC_NAME,
+            "canvas-custody",
+        ] {
             let path = dir.join(name);
             for path in [crate::fsutil::temp_path(&path), path] {
                 match fs::remove_file(&path) {
@@ -162,6 +172,7 @@ pub fn cleanup_custody(dir: &Path) -> Result<()> {
 pub fn cleanup(dir: &Path) {
     let _ = fs::remove_file(dir.join(ENV_FILE_NAME));
     let _ = fs::remove_file(dir.join(crate::netcfg::SCRIPT_NAME));
+    let _ = fs::remove_file(dir.join(CLOCK_SYNC_NAME));
     #[cfg(target_os = "linux")]
     if dir.join("canvas-custody").exists() {
         let _ = cleanup_custody(dir);
@@ -324,6 +335,22 @@ mod tests {
         cleanup(&dir);
         assert!(!path.exists());
         assert!(!dir.join(ENV_FILE_NAME).exists());
+    }
+
+    #[test]
+    fn guest_clock_worker_is_staged_privately_and_removed_after_boot() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = scratch().join("boot");
+        stage(&dir, &env(&[("ROLE", "tenant")])).unwrap();
+        stage_clock_sync(&dir).unwrap();
+        let path = dir.join(CLOCK_SYNC_NAME);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        cleanup(&dir);
+        assert!(!path.exists());
     }
 
     #[test]

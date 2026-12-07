@@ -33,6 +33,7 @@ TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
 # regardless. libkrun dlopens libkrunfw by its soname.
 KRUN_DYLIB="libkrun.1.dylib"
 KRUN_BASE="libkrun.dylib"
+KRUN_RTC_PATCH="${SCRIPT_DIR}/libkrun-pl031-realtime.patch"
 KRUNFW_DYLIB="libkrunfw.5.dylib"
 KRUNFW_BASE="libkrunfw.dylib"
 
@@ -110,13 +111,21 @@ stage_libclang() {
     echo "→ libclang: ${LIBCLANG_PATH}"
 }
 
+libkrun_stamp() {
+    local digest
+    digest="$(shasum -a 256 "${KRUN_RTC_PATCH}")" || return 1
+    printf '%s BLK=1 NET=1 PL031=%s\n' "${LIBKRUN_REF}" "${digest%% *}"
+}
+
 stage_libkrun() {
     echo "→ libkrun ${LIBKRUN_REF} (source, BLK=1 NET=1)"
     local stamp="${BUILD_DIR}/libkrun.stamp"
-    local key="${LIBKRUN_REF} BLK=1 NET=1"
+    local key
+    key="$(libkrun_stamp)"
     if [ -f "${stamp}" ] && [ "$(cat "${stamp}")" = "${key}" ]; then return 0; fi
     rm -rf "${BUILD_DIR}/libkrun-src"
     git clone --depth 1 --branch "${LIBKRUN_REF}" "${LIBKRUN_REPO}" "${BUILD_DIR}/libkrun-src"
+    git -C "${BUILD_DIR}/libkrun-src" apply "${KRUN_RTC_PATCH}"
     # libkrun's Makefile expects cargo output at <src>/target; an inherited
     # CARGO_TARGET_DIR (the wrapper sets one for OUR crate) breaks its copy.
     env -u CARGO_TARGET_DIR make -C "${BUILD_DIR}/libkrun-src" BLK=1 NET=1 PREFIX="${PREFIX}"
@@ -284,6 +293,7 @@ stage_licenses() {
     local repo_path="${LIBKRUN_REPO#https://github.com/}"
     curl -fL --retry 3 --retry-all-errors -o "${DIST}/share/licenses/libkrun/LICENSE" \
         "https://raw.githubusercontent.com/${repo_path}/${LIBKRUN_REF}/LICENSE"
+    cp "${KRUN_RTC_PATCH}" "${DIST}/share/licenses/libkrun/"
     # libkrunfw ships its GPL license in the prebuilt tarball (kernel is GPL).
     if [ -f "${BUILD_DIR}/libkrunfw-src/LICENSE-GPL-2.0-only" ]; then
         cp "${BUILD_DIR}/libkrunfw-src/LICENSE-GPL-2.0-only" \
@@ -302,7 +312,7 @@ stage_licenses() {
 
     cat >"${DIST}/share/licenses/MANIFEST.txt" <<EOF
 saturn bundled components (${MAC_ARCH}-apple):
-  libkrun    ${LIBKRUN_REF} (built from source, BLK=1 NET=1) — Apache-2.0
+  libkrun    ${LIBKRUN_REF} (built from source, BLK=1 NET=1, PL031 patch) — Apache-2.0
   libkrunfw  ${LIBKRUNFW_VERSION} (upstream prebuilt kernel.c) — GPL-2.0-only, contains the Linux kernel
   gvproxy    ${GVPROXY_VERSION} (upstream prebuilt) — Apache-2.0
   mkfs.ext4 / e2fsck / resize2fs  e2fsprogs ${E2FSPROGS_VERSION} (built from source) — GPL-2.0
@@ -341,6 +351,11 @@ if [ "${1:-}" = "--print-plan" ]; then
     echo "build-macdir.sh plan (${MAC_ARCH}-apple):"
     for stage in "${STAGES[@]}"; do echo "  - ${stage}"; done
     echo "artifact: ${OUT_DIR}/saturn-${MAC_ARCH}-apple.tar.gz"
+    exit 0
+fi
+
+if [ "${1:-}" = "--libkrun-stamp" ]; then
+    libkrun_stamp
     exit 0
 fi
 
