@@ -346,7 +346,7 @@
 
 .saturn-ui [data-hotkey-hints="false"] .ui-shell :is(kbd,.ui-shell-launcher-footer-note) { display: none; }
 
-.saturn-ui .ui-shell-avatar-image { position:relative; z-index:1; width:31px; height:31px; border-radius:inherit; object-fit:cover; }
+.saturn-ui .ui-shell-avatar-image { position:absolute; inset:0; z-index:1; width:100%; height:100%; border-radius:inherit; object-fit:cover; }
 
 .saturn-ui .ui-inline-confirm{min-width:7.5rem;color:var(--danger,#e78383)}
 .saturn-ui .ui-inline-confirm[data-danger="false"]{color:inherit}.saturn-ui .ui-button-primary.ui-inline-confirm{color:var(--ui-on-action)}
