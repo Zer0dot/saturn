@@ -1,21 +1,25 @@
-use super::{error_response, import_error, AppState};
+use super::{
+    error_response, import_error, insufficient_storage, sync_upload, upload_deadline,
+    upload_parse_error, upload_timeout, write_file, AppState, CanvasMultipart,
+};
 use crate::api::{auth::CurrentUser, canvases};
-use crate::backup::import_new::{self, ImportError, Upload};
+use crate::backup::{
+    self,
+    import_new::{self, ImportError, Upload},
+};
 use crate::db;
-use axum::extract::{Multipart, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::OpenOptionsExt;
-use std::time::Duration;
-use tokio::io::AsyncWriteExt;
 
 pub(super) async fn import_as_new(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
     headers: HeaderMap,
-    multipart: Multipart,
+    multipart: CanvasMultipart,
 ) -> Response {
     let Some(key) = headers
         .get("idempotency-key")
@@ -50,7 +54,7 @@ async fn run_import(
     state: AppState,
     creator: String,
     key: String,
-    multipart: Multipart,
+    multipart: CanvasMultipart,
 ) -> Response {
     let upload = match Upload::start(&state.config, &state.pool).await {
         Ok(Some(upload)) => upload,
@@ -59,21 +63,29 @@ async fn run_import(
     };
     // Open the path before the timed stream. If the timeout drops an async
     // write, it can still target only this old inode, not a reused path.
-    let output = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(upload.archive_path());
-    let output = match output {
-        Ok(output) => tokio::fs::File::from_std(output),
+    let archive = upload.archive_path();
+    let output = (|| {
+        let volume = std::fs::File::open(archive.parent().expect("staging directory"))?;
+        let output = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&archive)?;
+        Ok::<_, std::io::Error>((volume, tokio::fs::File::from_std(output)))
+    })();
+    let (volume, output) = match output {
+        Ok(output) => output,
         Err(error) => {
             let _ = upload.clear(&state.pool).await;
             return publication_error(ImportError::Io(error));
         }
     };
-    let max = state.config.database.import_max_bytes as u64;
-    let body =
-        tokio::time::timeout(Duration::from_secs(300), read_body(multipart, output, max)).await;
+    let max = state.config.canvas_import_upload_limit() as u64;
+    let body = tokio::time::timeout(
+        upload_deadline(max),
+        read_body(multipart, volume, output, max),
+    )
+    .await;
     let (name, hash) = match body {
         Ok(Ok(body)) => body,
         result => {
@@ -81,11 +93,7 @@ async fn run_import(
                 tracing::warn!(%error, "canvas import upload scratch cleanup pending");
             }
             return match result {
-                Err(_) => error_response(
-                    StatusCode::REQUEST_TIMEOUT,
-                    "import_upload_timeout",
-                    "Canvas upload timed out",
-                ),
+                Err(_) => upload_timeout(),
                 Ok(Err(response)) => response,
                 Ok(Ok(_)) => unreachable!(),
             };
@@ -97,7 +105,7 @@ async fn run_import(
         key: &key,
         name: &name,
         archive_sha256: &hash,
-        max_bytes: max,
+        max_expanded_bytes: state.config.canvas_import_expanded_limit(),
     };
     match upload.finish(&state.pool, request).await {
         Ok(result) => {
@@ -114,35 +122,26 @@ async fn run_import(
 }
 
 async fn read_body(
-    mut multipart: Multipart,
+    mut multipart: CanvasMultipart,
+    volume: std::fs::File,
     mut output: tokio::fs::File,
     max: u64,
 ) -> Result<(String, String), Response> {
-    use axum::extract::multipart::MultipartError;
-    fn invalid_body(error: MultipartError) -> Response {
-        if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
-            return too_large();
-        }
-        error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_archive",
-            "Could not read the import upload",
-        )
-    }
-    fn too_large() -> Response {
-        error_response(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "archive_too_large",
-            "Canvas archive exceeds the upload limit",
-        )
-    }
     let mut name = None;
     let mut hash = None;
-    while let Some(mut field) = multipart.next_field().await.map_err(invalid_body)? {
+    while let Some(mut field) = multipart
+        .next_field()
+        .await
+        .map_err(|error| upload_parse_error(error, max))?
+    {
         match field.name() {
             Some("name") if name.is_none() => {
                 let mut bytes = Vec::new();
-                while let Some(chunk) = field.chunk().await.map_err(invalid_body)? {
+                while let Some(chunk) = field
+                    .chunk()
+                    .await
+                    .map_err(|error| upload_parse_error(error, max))?
+                {
                     if bytes.len().saturating_add(chunk.len()) > 1024 {
                         return Err(canvases::invalid_name());
                     }
@@ -157,23 +156,11 @@ async fn read_body(
                 );
             }
             Some("file") if hash.is_none() => {
-                let mut length = 0u64;
                 let mut sha = Sha256::new();
-                while let Some(chunk) = field.chunk().await.map_err(invalid_body)? {
-                    length = length.saturating_add(chunk.len() as u64);
-                    if length > max {
-                        return Err(too_large());
-                    }
-                    sha.update(&chunk);
-                    output
-                        .write_all(&chunk)
-                        .await
-                        .map_err(|error| publication_error(ImportError::Io(error)))?;
-                }
-                output
-                    .flush()
-                    .await
-                    .map_err(|error| publication_error(ImportError::Io(error)))?;
+                write_file(&mut field, &volume, &mut output, max, |chunk| {
+                    sha.update(chunk)
+                })
+                .await?;
                 hash = Some(hex::encode(sha.finalize()));
             }
             _ => {
@@ -193,6 +180,7 @@ async fn read_body(
             "Choose a canvas archive file",
         )
     })?;
+    sync_upload(&output).await?;
     Ok((name, hash))
 }
 
@@ -227,7 +215,9 @@ fn publication_error(error: ImportError) -> Response {
             "Only member sessions may create a canvas",
         ),
         ImportError::Archive(error) => import_error(error),
+        ImportError::Db(error) if backup::sqlite_storage_full(&error) => insufficient_storage(),
         ImportError::Db(error) => crate::api::db_error(error),
+        ImportError::Io(error) if backup::io_storage_full(&error) => insufficient_storage(),
         ImportError::Io(error) => {
             tracing::warn!(%error, "new canvas publication could not be confirmed");
             error_response(
@@ -235,6 +225,45 @@ fn publication_error(error: ImportError) -> Response {
                 "import_unconfirmed",
                 "Canvas import was not confirmed. Retry the same request.",
             )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::extract::{FromRequest, Request};
+    use bytes::Bytes;
+    use futures::stream;
+
+    #[tokio::test]
+    async fn new_canvas_upload_streams_exact_file_and_name_in_either_order() {
+        const NAME: &[u8] =
+            b"--BOUNDARY\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nRestored\r\n";
+        const FILE: &[u8] =
+            b"--BOUNDARY\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\narchive bytes\r\n";
+        let archive = b"archive bytes";
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("bundle.tar.gz");
+        for fields in [[NAME, FILE], [FILE, NAME]] {
+            let bytes = Bytes::from([fields[0], fields[1], b"--BOUNDARY--\r\n"].concat());
+            let body = Body::from_stream(stream::iter(
+                (0..bytes.len()).map(move |i| Ok::<_, std::io::Error>(bytes.slice(i..i + 1))),
+            ));
+            let request = Request::post("/canvases/import")
+                .header("content-type", "multipart/form-data; boundary=BOUNDARY")
+                .body(body)
+                .unwrap();
+            let multipart = CanvasMultipart::from_request(request, &()).await.unwrap();
+            let volume = std::fs::File::open(tmp.path()).unwrap();
+            let output = tokio::fs::File::create(&path).await.unwrap();
+            let (name, hash) = read_body(multipart, volume, output, archive.len() as u64)
+                .await
+                .unwrap();
+            assert_eq!(name, "Restored");
+            assert_eq!(hash, hex::encode(Sha256::digest(archive)));
+            assert_eq!(std::fs::read(&path).unwrap(), archive);
         }
     }
 }

@@ -304,7 +304,6 @@ fn error_response(status: StatusCode, code: &str, message: &str) -> Response {
 /// Build the API router with all route groups.
 pub fn router(state: AppState) -> Router {
     let max_upload_bytes = state.config.uploads.max_file_size_bytes;
-    let import_max_bytes = state.config.database.import_max_bytes;
 
     // `route_layer` only gates routes registered before it; later merges are ungated.
     let authed = Router::new()
@@ -323,7 +322,7 @@ pub fn router(state: AppState) -> Router {
         .merge(tool_approval::routes())
         .merge(rtk::routes())
         .merge(uploads::routes(max_upload_bytes))
-        .merge(backup::routes(import_max_bytes))
+        .merge(backup::routes())
         .merge(skills::routes())
         .merge(files::routes())
         .merge(integrations::routes())

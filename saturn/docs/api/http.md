@@ -1679,7 +1679,7 @@ Download a canvas backup.
 
 **Response (200):** `Content-Type: application/gzip`, `Content-Disposition: attachment; filename="saturn-canvas-<timestamp>.tar.gz"`. Body is a gzipped tar containing `saturn.db` (a `VACUUM INTO` snapshot — consistent under the live pool, no WAL sidecars) and, when `[database] viz_path` is set and the file exists, `viz.db` (node positions).
 
-**Status:** 200, 401, 500 (`export_failed`)
+**Status:** 200, 401, 500 (`export_failed`), 507 (`insufficient_storage`)
 
 **Behavior — secrets:** The snapshot is scrubbed of the *structural* plaintext secrets: the `github_connection` row is dropped (re-connect via the GitHub OAuth flow after import) and webhook tokens are removed from **both** the `integrations.webhook_token` column and `integrations.config` (the token-bearing `$.url` key is dropped entirely; the integration row survives — `context_prefix` etc. — but is dead until re-minted). OAuth sign-ins are dropped too — `codex_auth`, `claude_auth`, and their managed `custom_providers` rows — and anything pinned to that row's models is unpinned in the snapshot, so a restore can't dispatch a model whose credential is gone. Other *encrypted* secrets (`credentials` incl. BYOK provider keys, user-registered `custom_providers`) ride along unchanged — they only decrypt on the instance whose `SATURN_CREDENTIALS__KEY` produced them, so they're inert on any other instance and restore working on the same one.
 
@@ -1689,14 +1689,34 @@ Download a canvas backup.
 
 Replace all canvas state with an uploaded backup, then restart.
 
-**Content-Type:** `multipart/form-data` — form field `file` (the `.tar.gz` from export). Body limit is `[database] import_max_bytes` (default 512MB), overriding the 1MB `/api/v1` ceiling.
+**Content-Type:** `multipart/form-data` — form field `file` (the `.tar.gz` from export). The route streams the upload to scratch storage, with a separate 16 KiB allowance for multipart framing.
 
 **Response (200):**
 ```json
 { "status": "restarting", "staged_positions": true }
 ```
 
-**Status:** 200, 400 (`no_file`, `multipart_error`, `read_error`, `invalid_archive`, `corrupt_database`, `schema_too_new`), 401, 413 (`file_too_large`), 500 (`import_failed`)
+**Status:** 200, 400 (`no_file`, `multipart_error`, `read_error`, `invalid_archive`, `corrupt_database`, `schema_too_new`), 401, 408 (`import_upload_timeout`), 409 (`import_busy`), 413 (`archive_too_large` for uploads, `multipart_too_large` for framing, `file_too_large` for expansion), 500 (`import_failed`), 507 (`insufficient_storage`).
+
+**Limits for both import routes:** `[database] import_max_bytes` caps the
+compressed archive itself. It defaults to 2 GiB on native and managed-VM
+self-hosts and 512 MiB elsewhere. `[database] import_max_expanded_bytes` caps
+all inflated tar bytes, including framing and padding. When unset it defaults
+to 25 GiB on self-host and follows `import_max_bytes` elsewhere. These settings
+are in bytes. To keep a previously configured expanded cap on self-host, set
+`import_max_expanded_bytes` to the old `import_max_bytes` value. Uploads must
+complete within 20 minutes at the default self-host cap or 5 minutes at the
+hosted default.
+
+Import expects regular database members. Re-export with an updated Saturn
+if the old export used GNU sparse members.
+
+Free space must cover the compressed upload and the extracted databases at
+the same time, then SQLite staging writes or projection. In-place import may
+need a rollback copy if it replaces already-staged files. Export likewise
+needs space for snapshots and the compressed download before streaming it.
+On Unix, streaming and extraction check available space with 128 MiB of
+headroom; these checks don't reserve space against concurrent writes.
 
 **Behavior:** Validates the archive (SQLite integrity check + a schema-version ceiling — a newer export is rejected rather than force-loaded into an older binary), stages the files beside their live counterparts as `*.import`, responds, then exits the process (code 75). The next boot swaps the staged files in *before* opening the pool (no live hot-swap of an open pool). In Docker the entrypoint recognizes exit 75 and relaunches the process stack in-place — so it works even for a bare `docker run` with no restart policy; on Fly the non-zero exit also restarts the Machine. Outside Docker (bare binary / `cargo run`) there's no supervisor, so restart the runtime (and the visualizer server, for positions) yourself. Clients should show a reconnecting state and reload once the server is back.
 
@@ -1709,8 +1729,9 @@ and grants are not restored.
 
 **Request:** `multipart/form-data` with one `name` (1–64 characters after
 trimming) and one `file` (a `.tar.gz` export). Include a non-nil UUID in
-`Idempotency-Key`. The configured import limit independently bounds uploaded
-archive bytes and inflated bytes. The historical projection also applies
+`Idempotency-Key`. The file limit is `[database] import_max_bytes`, with a
+separate 16 KiB allowance for multipart framing. The expanded limit is the same
+as for in-place import. The historical projection also applies
 separate limits to row sizes, JSON structure, and total decoded history.
 An oversized archive or projection does not create a canvas. Retry an
 unconfirmed attempt with the same key, name and file bytes; changing any
@@ -1723,8 +1744,11 @@ acknowledges durable publication; the new runtime may still be starting.
 operation is available. A removed result is never recreated by retry.
 
 **Errors:** 400 invalid name/key/archive/schema; 401/403 missing current
-access; 404 when unsupported; 409 import in progress, reused key with different
-input or unavailable result, or host capacity; 413 archive too large.
+access; 404 when unsupported; 408 upload timed out; 409 import in progress,
+reused key with different input or unavailable result, or host capacity;
+413 compressed, framing, expanded, or projected data too large
+(`archive_too_large`, `multipart_too_large`, `file_too_large`, or
+`projection_too_large`); 507 `insufficient_storage`.
 
 **Recovered data:** agent records, ordered conversation history and graph
 positions, where present. Historical user attribution is display-only; it

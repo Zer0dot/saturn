@@ -128,11 +128,16 @@ impl Upload {
         }
         let (upload, extracted) = tokio::task::spawn_blocking(move || {
             let result = (|| {
-                let input = File::open(self.archive_path())?;
+                let archive = self.archive_path();
+                let input = File::open(&archive)?;
                 let dir = tempfile::Builder::new()
                     .prefix("source-")
                     .tempdir_in(&self.dir)?;
-                let members = import_archive::unpack(input, dir.path(), request.max_bytes)?;
+                let members =
+                    import_archive::unpack(input, dir.path(), request.max_expanded_bytes)?;
+                // The receipt uses the upload hash, not the file. Reclaim compressed
+                // scratch before SQLite writes the projection on the same volume.
+                std::fs::remove_file(archive)?;
                 Ok::<_, BackupError>((dir, members))
             })();
             // Keep the host lock until the worker stops even if the HTTP
@@ -142,7 +147,7 @@ impl Upload {
         .await
         .map_err(io::Error::other)?;
         let result = async {
-            let (_private_sources, extracted) = extracted?;
+            let (private_sources, extracted) = extracted?;
             let source = extracted.runtime.ok_or(BackupError::MissingRuntimeDb)?;
             let state = upload.stage.new_state()?;
             import_projection::project(
@@ -154,6 +159,7 @@ impl Upload {
                 pool,
             )
             .await?;
+            drop(private_sources);
             upload.publish(pool, &request).await
         }
         .await;
@@ -210,7 +216,7 @@ pub(crate) struct Request<'a> {
     pub(crate) key: &'a str,
     pub(crate) name: &'a str,
     pub(crate) archive_sha256: &'a str,
-    pub(crate) max_bytes: u64,
+    pub(crate) max_expanded_bytes: u64,
 }
 
 pub(crate) struct Published {
@@ -357,7 +363,7 @@ mod tests {
         db::create_user(&source, "Archive-only person")
             .await
             .unwrap();
-        let bundle = super::super::export_bundle(&source, &source_cfg.path, None, "default")
+        let bundle = super::super::export_bundle_bytes(&source, &source_cfg.path, None, "default")
             .await
             .unwrap();
         let hash = hex::encode(Sha256::digest(&bundle));
@@ -387,9 +393,26 @@ mod tests {
             key: "request",
             name,
             archive_sha256: &hash,
-            max_bytes: 16 * 1024 * 1024,
+            max_expanded_bytes: 16 * 1024 * 1024,
         };
-        let created = first.finish(&host, req("Imported")).await.unwrap();
+        let mut over_budget = req("Imported");
+        over_budget.max_expanded_bytes = 4096;
+        assert!(matches!(
+            first.finish(&host, over_budget).await,
+            Err(ImportError::Archive(BackupError::ExpandedTooLarge {
+                cap: 4096
+            }))
+        ));
+        assert!(!base.join(".import-as-new/pending").exists());
+        assert_eq!(
+            db::list_canvases_for(&host, &creator.id).await.unwrap(),
+            original
+        );
+        let created = set_upload(&base, &host, &bundle)
+            .await
+            .finish(&host, req("Imported"))
+            .await
+            .unwrap();
         assert!(created.created);
         let id = &created.canvas.id;
         assert_ne!(id, &source_canvas.id);
@@ -490,9 +513,10 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path().join("canvases");
         let (source, source_config) = attached(temp.path(), "source").await;
-        let bundle = super::super::export_bundle(&source, &source_config.path, None, "default")
-            .await
-            .unwrap();
+        let bundle =
+            super::super::export_bundle_bytes(&source, &source_config.path, None, "default")
+                .await
+                .unwrap();
         let hash = hex::encode(Sha256::digest(&bundle));
         let (host, _) = attached(temp.path(), "host").await;
         let creator = db::create_user(&host, "Importer").await.unwrap();
@@ -514,7 +538,7 @@ mod tests {
                         key: "test",
                         name: "Imported",
                         archive_sha256: &hash,
-                        max_bytes: 16 * 1024 * 1024,
+                        max_expanded_bytes: 16 * 1024 * 1024,
                     },
                 )
                 .await;

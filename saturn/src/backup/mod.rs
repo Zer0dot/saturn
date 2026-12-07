@@ -38,18 +38,55 @@ pub enum BackupError {
     IntegrityFailed,
     #[error("uploaded database is from a newer Saturn (schema v{found} > supported v{max})")]
     SchemaTooNew { found: i64, max: i64 },
-    #[error("archive exceeds the maximum size ({cap} bytes)")]
+    #[error("archive data exceeds the maximum size ({cap} bytes)")]
     TooLarge { cap: u64 },
+    #[error("expanded archive exceeds the maximum size ({cap} bytes)")]
+    ExpandedTooLarge { cap: u64 },
+    #[error("not enough free space on the canvas staging filesystem")]
+    InsufficientStorage,
 }
 
-/// Build a `.tar.gz` containing a scrubbed snapshot of the runtime DB and, when
-/// `viz_path` points at an existing file, the positions DB.
+fn ensure_staging_space(dir: &std::fs::File, additional: u64) -> Result<(), BackupError> {
+    import_archive::ensure_space(import_archive::available_bytes(dir)?, additional)
+}
+
+pub(crate) fn staging_write_credit(volume: &std::fs::File) -> std::io::Result<usize> {
+    let available = import_archive::available_bytes(volume)?;
+    Ok(import_archive::write_credit(available, import_archive::SPACE_CHECK_INTERVAL) as usize)
+}
+
+fn staging_space_io(file: &std::fs::File, bytes: u64) -> std::io::Result<()> {
+    ensure_staging_space(file, bytes).map_err(|error| match error {
+        BackupError::InsufficientStorage => std::io::ErrorKind::StorageFull.into(),
+        BackupError::Io(error) => error,
+        error => std::io::Error::other(error),
+    })
+}
+
+pub(crate) fn io_storage_full(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::StorageFull {
+        return true;
+    }
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::EDQUOT) {
+        return true;
+    }
+    false
+}
+
+pub(crate) fn sqlite_storage_full(error: &sqlx::Error) -> bool {
+    use libsqlite3_sys::SQLITE_FULL;
+    let code = error.as_database_error().and_then(|e| e.code());
+    code.and_then(|s| s.parse::<i32>().ok()) == Some(SQLITE_FULL)
+}
+
+/// Spool the scrubbed `.tar.gz` to a temporary file and return it rewound, with its length.
 pub async fn export_bundle(
     pool: &SqlitePool,
     db_path: &str,
     viz_path: Option<&str>,
     canvas_id: &str,
-) -> Result<Vec<u8>, BackupError> {
+) -> Result<(std::fs::File, u64), BackupError> {
     let work = TempDir::new_beside(db_path)?;
 
     // Snapshot to a copy, then scrub secrets there — never touch the live DB.
@@ -79,31 +116,88 @@ pub async fn export_bundle(
         }
     }
 
-    let mut members: Vec<(&Path, &str)> = vec![(&runtime_snapshot, RUNTIME_DB_MEMBER)];
-    if let Some(ref v) = viz_snapshot {
-        members.push((v, VIZ_DB_MEMBER));
-    }
-    if let Some(ref u) = user_snapshot {
-        members.push((u, USER_DB_MEMBER));
-    }
-    pack_tar_gz(&members)
+    // The worker owns the snapshots even if the request is cancelled.
+    tokio::task::spawn_blocking(move || {
+        use std::io::Seek;
+
+        let mut members: Vec<(&Path, &str)> = vec![(&runtime_snapshot, RUNTIME_DB_MEMBER)];
+        if let Some(ref v) = viz_snapshot {
+            members.push((v, VIZ_DB_MEMBER));
+        }
+        if let Some(ref u) = user_snapshot {
+            members.push((u, USER_DB_MEMBER));
+        }
+        let spool_dir = work.path().parent().unwrap_or(Path::new("."));
+        let spool = ExportSpool {
+            file: tempfile::tempfile_in(spool_dir)?,
+            until_check: 0,
+        };
+        let mut spool = write_tar_gz(spool, &members)?.file;
+        drop(work);
+        // Surface delayed write failures before committing the response headers.
+        spool.sync_data()?;
+        let len = spool.metadata()?.len();
+        spool.rewind()?;
+        Ok((spool, len))
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
+#[cfg(test)]
+async fn export_bundle_bytes(
+    pool: &SqlitePool,
+    db_path: &str,
+    viz_path: Option<&str>,
+    canvas_id: &str,
+) -> Result<Vec<u8>, BackupError> {
+    use tokio::io::AsyncReadExt;
+
+    let (spool, _) = export_bundle(pool, db_path, viz_path, canvas_id).await?;
+    let mut bytes = Vec::new();
+    tokio::fs::File::from_std(spool)
+        .read_to_end(&mut bytes)
+        .await?;
+    Ok(bytes)
 }
 
 /// Validate an uploaded archive and stage its members for the next boot.
 /// Returns `true` if positions were staged; errors preserve prior staging.
 pub async fn stage_import(
-    archive_bytes: &[u8],
+    archive_bytes: impl AsRef<[u8]> + Send + 'static,
+    db_path: &str,
+    viz_path: Option<&str>,
+    max_total_bytes: u64,
+) -> Result<bool, BackupError> {
+    stage_import_reader(
+        std::io::Cursor::new(archive_bytes),
+        db_path,
+        viz_path,
+        max_total_bytes,
+    )
+    .await
+}
+
+pub(crate) async fn stage_import_reader(
+    archive: impl std::io::Read + Send + 'static,
     db_path: &str,
     viz_path: Option<&str>,
     max_total_bytes: u64,
 ) -> Result<bool, BackupError> {
     let work = TempDir::new_beside(db_path)?;
-
+    // Inflation can take minutes for large backups. Keep the scratch owned
+    // by the worker so cancellation cannot remove it while writes are active.
+    let (work, members) = tokio::task::spawn_blocking(move || {
+        let members = import_archive::unpack(archive, work.path(), max_total_bytes)?;
+        Ok::<_, BackupError>((work, members))
+    })
+    .await
+    .map_err(std::io::Error::other)??;
     let Members {
         runtime: runtime_tmp,
         viz: viz_tmp,
         user: user_tmp,
-    } = import_archive::unpack(archive_bytes, work.path(), max_total_bytes)?;
+    } = members;
     let runtime_tmp = runtime_tmp.ok_or(BackupError::MissingRuntimeDb)?;
 
     validate_runtime_db(&runtime_tmp).await?;
@@ -119,15 +213,24 @@ pub async fn stage_import(
         validate_integrity(v).await?;
     }
 
-    publish_imports_with(
-        &runtime_tmp,
-        Path::new(&import_path(db_path)),
-        viz_tmp
-            .as_deref()
-            .zip(viz_path)
-            .map(|(source, target)| (source, PathBuf::from(import_path(target)))),
-        |source, target| std::fs::rename(source, target),
-    )
+    let runtime_target = PathBuf::from(import_path(db_path));
+    let viz = viz_tmp
+        .zip(viz_path)
+        .map(|(source, target)| (source, PathBuf::from(import_path(target))));
+    // Retaining a previously staged DB may require copying it in full.
+    tokio::task::spawn_blocking(move || {
+        let _work = work;
+        publish_imports_with(
+            &runtime_tmp,
+            &runtime_target,
+            viz.as_ref()
+                .map(|(source, target)| (source.as_path(), target.clone())),
+            |source, target| std::fs::rename(source, target),
+            std::fs::File::sync_data,
+        )
+    })
+    .await
+    .map_err(std::io::Error::other)?
     .map_err(BackupError::Io)
 }
 
@@ -136,6 +239,7 @@ fn publish_imports_with<F>(
     runtime_target: &Path,
     viz: Option<(&Path, PathBuf)>,
     mut rename: F,
+    sync_previous: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
 ) -> std::io::Result<bool>
 where
     F: FnMut(&Path, &Path) -> std::io::Result<()>,
@@ -151,7 +255,24 @@ where
     };
     let previous =
         runtime_target.with_extension(format!("import.previous-{}", uuid::Uuid::new_v4()));
-    let previous = match std::fs::copy(runtime_target, &previous) {
+    let backup_previous = || {
+        let mut staged = std::fs::File::open(runtime_target)?;
+        let metadata = staged.metadata()?;
+        staging_space_io(&staged, metadata.len())?;
+        let mut options = std::fs::File::options();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut copy = options.open(&previous)?;
+        std::io::copy(&mut staged, &mut copy)?;
+        copy.set_permissions(metadata.permissions())?;
+        // Sync the original writer: reopening can miss prior writeback errors.
+        sync_previous(&copy)
+    };
+    let previous = match backup_previous() {
         Ok(_) => Some(previous),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && !runtime_target.exists() => {
             None
@@ -589,25 +710,51 @@ async fn integrity_check(conn: &SqlitePool) -> Result<(), BackupError> {
     Ok(())
 }
 
-fn pack_tar_gz(members: &[(&Path, &str)]) -> Result<Vec<u8>, BackupError> {
+struct ExportSpool {
+    file: std::fs::File,
+    until_check: usize,
+}
+
+impl std::io::Write for ExportSpool {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        if self.until_check == 0 {
+            self.until_check = staging_write_credit(&self.file)?;
+            if self.until_check == 0 {
+                return Err(std::io::ErrorKind::StorageFull.into());
+            }
+        }
+        let n = self
+            .file
+            .write(&bytes[..bytes.len().min(self.until_check)])?;
+        self.until_check -= n;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+fn write_tar_gz<W: std::io::Write>(output: W, members: &[(&Path, &str)]) -> Result<W, BackupError> {
     use flate2::write::GzEncoder;
     use flate2::Compression;
 
-    let mut buf = Vec::new();
-    {
-        let encoder = GzEncoder::new(&mut buf, Compression::default());
-        let mut tarball = tar::Builder::new(encoder);
-        for (path, name) in members {
-            tarball
-                .append_path_with_name(path, name)
-                .map_err(|e| BackupError::Archive(e.to_string()))?;
-        }
-        tarball
-            .into_inner()
-            .and_then(|enc| enc.finish())
-            .map_err(|e| BackupError::Archive(e.to_string()))?;
+    let encoder = GzEncoder::new(output, Compression::default());
+    let mut tarball = tar::Builder::new(encoder);
+    // Exports must use the same plain-file framing the strict importer accepts.
+    tarball.sparse(false);
+    for (path, name) in members {
+        tarball.append_path_with_name(path, name)?;
     }
-    Ok(buf)
+    Ok(tarball.into_inner()?.finish()?)
+}
+
+#[cfg(test)]
+fn pack_tar_gz(members: &[(&Path, &str)]) -> Result<Vec<u8>, BackupError> {
+    write_tar_gz(Vec::new(), members)
 }
 
 /// Recognised archive members, unpacked to scratch files.
@@ -630,7 +777,13 @@ impl TempDir {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
         let dir = parent.join(format!(".canvas-backup-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir)?;
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&dir)?;
         Ok(Self(dir))
     }
 
@@ -805,7 +958,9 @@ mod tests {
         let pool = seed_runtime_db(db_str).await;
         let token = seed_obsolete_github_login(&pool).await;
 
-        let bytes = export_bundle(&pool, db_str, None, "default").await.unwrap();
+        let bytes = export_bundle_bytes(&pool, db_str, None, "default")
+            .await
+            .unwrap();
         assert!(!bytes.is_empty());
         let live_token: String =
             sqlx::query_scalar("SELECT access_token FROM main.github_connection")
@@ -952,7 +1107,7 @@ mod tests {
             .unwrap();
         viz_pool.close().await;
 
-        let bytes = export_bundle(&pool, db_str, Some(viz_str), "default")
+        let bytes = export_bundle_bytes(&pool, db_str, Some(viz_str), "default")
             .await
             .unwrap();
         let out = tempfile::TempDir::new().unwrap();
@@ -993,13 +1148,15 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let bytes = export_bundle(&pool, db_str, None, "default").await.unwrap();
+        let bytes = export_bundle_bytes(&pool, db_str, None, "default")
+            .await
+            .unwrap();
         pool.close().await;
 
         let dest_dir = tempfile::TempDir::new().unwrap();
         let dest = dest_dir.path().join("saturn.db");
         let dest_str = dest.to_str().unwrap();
-        let staged_viz = stage_import(&bytes, dest_str, None, 64 * 1024 * 1024)
+        let staged_viz = stage_import(bytes, dest_str, None, 64 * 1024 * 1024)
             .await
             .unwrap();
         assert!(!staged_viz);
@@ -1076,7 +1233,7 @@ mod tests {
         .unwrap();
         assert_eq!(kept, 1, "adoption keeps the canvas copy on disk");
 
-        let bytes = export_bundle(&pool, &db_str, None, "default")
+        let bytes = export_bundle_bytes(&pool, &db_str, None, "default")
             .await
             .unwrap();
         for sql in [
@@ -1152,7 +1309,7 @@ mod tests {
             .to_str()
             .unwrap()
             .to_string();
-        stage_import(&bytes, &dest, None, 64 * 1024 * 1024)
+        stage_import(bytes, &dest, None, 64 * 1024 * 1024)
             .await
             .unwrap();
         assert!(apply_staged(&dest).unwrap());
@@ -1210,7 +1367,7 @@ mod tests {
         let dest_dir = tempfile::TempDir::new().unwrap();
         let dest = dest_dir.path().join("saturn.db");
         let dest_str = dest.to_str().unwrap();
-        stage_import(&bytes, dest_str, None, 64 * 1024 * 1024)
+        stage_import(bytes, dest_str, None, 64 * 1024 * 1024)
             .await
             .unwrap();
         apply_staged(dest_str).unwrap();
@@ -1259,7 +1416,7 @@ mod tests {
         let dest_dir = tempfile::TempDir::new().unwrap();
         let dest = dest_dir.path().join("saturn.db");
         let dest_str = dest.to_str().unwrap();
-        stage_import(&bytes, dest_str, None, 64 * 1024 * 1024)
+        stage_import(bytes, dest_str, None, 64 * 1024 * 1024)
             .await
             .expect("a pre-020 bundle must import, not error on the missing table");
         assert!(apply_staged(dest_str).unwrap());
@@ -1305,7 +1462,7 @@ mod tests {
         }
         let tmp = tempfile::TempDir::new().unwrap();
         let dest = tmp.path().join("saturn.db");
-        let err = stage_import(&buf, dest.to_str().unwrap(), None, 1 << 20)
+        let err = stage_import(buf, dest.to_str().unwrap(), None, 1 << 20)
             .await
             .unwrap_err();
         assert!(matches!(err, BackupError::MissingRuntimeDb));
@@ -1328,7 +1485,7 @@ mod tests {
         let dest = tmp.path().join("saturn.db");
         let dest = dest.to_str().unwrap();
         let ok = pack_tar_gz(&[(&snap, RUNTIME_DB_MEMBER)]).unwrap();
-        stage_import(&ok, dest, None, 64 << 20).await.unwrap();
+        stage_import(ok, dest, None, 64 << 20).await.unwrap();
         for members in [
             vec![
                 (snap.as_path(), RUNTIME_DB_MEMBER),
@@ -1340,9 +1497,7 @@ mod tests {
             ],
         ] {
             let bytes = pack_tar_gz(&members).unwrap();
-            let err = stage_import(&bytes, dest, None, 64 << 20)
-                .await
-                .unwrap_err();
+            let err = stage_import(bytes, dest, None, 64 << 20).await.unwrap_err();
             assert!(matches!(err, BackupError::Archive(_)), "{err:?}");
         }
     }
@@ -1359,12 +1514,14 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let bytes = export_bundle(&pool, db_str, None, "default").await.unwrap();
+        let bytes = export_bundle_bytes(&pool, db_str, None, "default")
+            .await
+            .unwrap();
         pool.close().await;
 
         let dest = tempfile::TempDir::new().unwrap();
         let dest_db = dest.path().join("saturn.db");
-        let err = stage_import(&bytes, dest_db.to_str().unwrap(), None, 64 * 1024 * 1024)
+        let err = stage_import(bytes, dest_db.to_str().unwrap(), None, 64 * 1024 * 1024)
             .await
             .unwrap_err();
         assert!(matches!(err, BackupError::SchemaTooNew { .. }));
@@ -1485,7 +1642,7 @@ mod tests {
             .unwrap();
         viz_pool.close().await;
 
-        let bytes = export_bundle(&pool, db_str, Some(viz_str), "default")
+        let bytes = export_bundle_bytes(&pool, db_str, Some(viz_str), "default")
             .await
             .unwrap();
         pool.close().await;
@@ -1495,7 +1652,7 @@ mod tests {
         let dest_db_str = dest_db.to_str().unwrap();
         let dest_viz = dest.path().join("viz.db");
         let dest_viz_str = dest_viz.to_str().unwrap();
-        let staged_viz = stage_import(&bytes, dest_db_str, Some(dest_viz_str), 64 * 1024 * 1024)
+        let staged_viz = stage_import(bytes, dest_db_str, Some(dest_viz_str), 64 * 1024 * 1024)
             .await
             .unwrap();
         assert!(
@@ -1553,6 +1710,7 @@ mod tests {
                     }
                     std::fs::rename(source, target)
                 },
+                std::fs::File::sync_data,
             );
             assert_eq!(
                 result.unwrap_err().kind(),
@@ -1620,6 +1778,7 @@ mod tests {
                         "injected first publication failure",
                     ))
                 },
+                std::fs::File::sync_data,
             );
             assert!(result.is_err());
             assert_eq!(calls, 1);
@@ -1640,6 +1799,43 @@ mod tests {
     }
 
     #[test]
+    fn rollback_copy_sync_failure_leaves_prior_staging_untouched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime_source = tmp.path().join("runtime.new");
+        let viz_source = tmp.path().join("viz.new");
+        let runtime_target = tmp.path().join("runtime.import");
+        let viz_target = tmp.path().join("viz.import");
+        let files: [(&Path, &[u8]); 4] = [
+            (&runtime_source, b"new runtime"),
+            (&viz_source, b"new positions"),
+            (&runtime_target, b"prior runtime"),
+            (&viz_target, b"prior positions"),
+        ];
+        for (path, bytes) in files {
+            std::fs::write(path, bytes).unwrap();
+        }
+        let error = publish_imports_with(
+            &runtime_source,
+            &runtime_target,
+            Some((&viz_source, viz_target.clone())),
+            |_, _| panic!("staging must not publish without a usable rollback copy"),
+            |copy| {
+                assert_eq!(
+                    copy.metadata().unwrap().len(),
+                    b"prior runtime".len() as u64
+                );
+                Err(std::io::ErrorKind::StorageFull.into())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
+        for (path, bytes) in files {
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+        }
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), files.len());
+    }
+
+    #[test]
     fn successful_publish_replaces_prior_bundle_and_removes_rollback_copy() {
         let tmp = tempfile::TempDir::new().unwrap();
         let runtime = tmp.path().join("saturn.db");
@@ -1656,7 +1852,8 @@ mod tests {
             &runtime_source,
             &runtime_target,
             Some((&viz_source, viz_target)),
-            |source, target| std::fs::rename(source, target)
+            |source, target| std::fs::rename(source, target),
+            std::fs::File::sync_data,
         )
         .unwrap());
         assert!(apply_staged(runtime.to_str().unwrap()).unwrap());
@@ -1710,7 +1907,7 @@ mod tests {
         let viz = dest.path().join("missing-parent/viz.db");
         std::fs::write(&runtime, b"live runtime").unwrap();
         let result = stage_import(
-            &bytes,
+            bytes,
             runtime.to_str().unwrap(),
             Some(viz.to_str().unwrap()),
             64 * 1024 * 1024,
@@ -1777,7 +1974,9 @@ mod tests {
             .await
             .unwrap();
 
-        let bytes = export_bundle(&pool, &db_str, None, &mine.id).await.unwrap();
+        let bytes = export_bundle_bytes(&pool, &db_str, None, &mine.id)
+            .await
+            .unwrap();
 
         let out = tempfile::TempDir::new().unwrap();
         let Members { user, .. } =

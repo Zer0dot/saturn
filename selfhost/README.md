@@ -127,6 +127,13 @@ Growth happens offline before boot (`e2fsck -f -p` + `resize2fs`) and is
 beyond the host's free space is on you: ext4 will happily promise space the
 host can't back.
 
+Self-host imports default to 2 GiB compressed and 25 GiB expanded. These
+limits don't grow the 8 GiB image. Large imports need room for the compressed
+upload, extracted files and staging work on the guest volume, plus enough free
+space on the host to back the sparse image. Native mode uses the host volume
+directly. Re-export with an updated Saturn if the original archive used GNU
+sparse members.
+
 ### Runtime limits (`--cap`, `--tool-rounds`, `--max-concurrent`)
 
 ```sh

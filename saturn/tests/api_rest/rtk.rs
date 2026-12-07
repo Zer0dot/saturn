@@ -2,6 +2,7 @@ use crate::common::*;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use saturn::db::{self, RtkObservation};
+use std::io::Read;
 use tower::ServiceExt;
 
 fn observation(id: &str, input_bytes: usize, output_bytes: usize) -> RtkObservation {
@@ -137,15 +138,17 @@ async fn canvas_savings_survive_export_import_and_restart() {
         .await
         .unwrap();
     let before = db::get_canvas_rtk_savings(&pool).await.unwrap();
-    let bundle = saturn::backup::export_bundle(&pool, &config.path, None, "default")
+    let (mut spool, _) = saturn::backup::export_bundle(&pool, &config.path, None, "default")
         .await
         .unwrap();
+    let mut bundle = Vec::new();
+    spool.read_to_end(&mut bundle).unwrap();
     pool.close().await;
     let reopened = db::create_pool(&config).await.unwrap();
     assert_eq!(db::get_canvas_rtk_savings(&reopened).await.unwrap(), before);
     reopened.close().await;
     config.path = directory.path().join("imported.db").display().to_string();
-    saturn::backup::stage_import(&bundle, &config.path, None, 64 * 1024 * 1024)
+    saturn::backup::stage_import(bundle, &config.path, None, 64 * 1024 * 1024)
         .await
         .unwrap();
     assert!(saturn::backup::apply_staged(&config.path).unwrap());
@@ -168,12 +171,14 @@ async fn old_canvas_bundle_migrates_to_a_new_zero_estimate() {
     let pool = db::create_pool(&config).await.unwrap();
     db::run_migrations(&pool).await.unwrap();
     sqlx::raw_sql("DROP TABLE rtk_observations; DROP TABLE rtk_canvas; DELETE FROM schema_migrations WHERE id = 24;").execute(&pool).await.unwrap();
-    let archive = saturn::backup::export_bundle(&pool, &config.path, None, "default")
+    let (mut spool, _) = saturn::backup::export_bundle(&pool, &config.path, None, "default")
         .await
         .unwrap();
+    let mut archive = Vec::new();
+    spool.read_to_end(&mut archive).unwrap();
     pool.close().await;
     config.path = directory.path().join("new.db").display().to_string();
-    saturn::backup::stage_import(&archive, &config.path, None, 64 * 1024 * 1024)
+    saturn::backup::stage_import(archive, &config.path, None, 64 * 1024 * 1024)
         .await
         .unwrap();
     assert!(saturn::backup::apply_staged(&config.path).unwrap());

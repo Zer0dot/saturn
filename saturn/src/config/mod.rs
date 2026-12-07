@@ -99,6 +99,26 @@ pub struct Config {
 }
 
 impl Config {
+    pub fn canvas_import_upload_limit(&self) -> usize {
+        self.database.import_max_bytes.unwrap_or(
+            if self.selfhost.native || self.selfhost.managed_vm {
+                2 * 1024 * 1024 * 1024
+            } else {
+                512 * 1024 * 1024
+            },
+        )
+    }
+
+    pub(crate) fn canvas_import_expanded_limit(&self) -> u64 {
+        self.database.import_max_expanded_bytes.unwrap_or({
+            if self.selfhost.native || self.selfhost.managed_vm {
+                25 * 1024 * 1024 * 1024
+            } else {
+                self.canvas_import_upload_limit() as u64
+            }
+        })
+    }
+
     /// Operator `protected_paths` + auto-derived SQLite DB/WAL/SHM/journal paths
     /// (always on; in-memory DB URIs skip it). `PathBuf::starts_with` matches
     /// whole components, so sidecars are enumerated explicitly, not prefix-matched.
@@ -324,6 +344,45 @@ mod tests {
         assert_eq!(config.logging.dir, None);
         assert_eq!(config.api.path_prefix, "");
         assert_eq!(config.api.api_base(), "/api/v1");
+    }
+
+    #[test]
+    fn canvas_import_defaults_separate_selfhost_expansion_from_uploads() {
+        const MIB: u64 = 1024 * 1024;
+        for (toml, compressed_mib, expanded_mib) in [
+            ("", 512, 512),
+            ("[selfhost]\nmanaged_vm = true", 2048, 25 * 1024),
+            ("[selfhost]\nnative = true", 2048, 25 * 1024),
+        ] {
+            let config = load_toml(toml).unwrap();
+            assert_eq!(
+                config.canvas_import_upload_limit() as u64,
+                compressed_mib * MIB
+            );
+            assert_eq!(config.canvas_import_expanded_limit(), expanded_mib * MIB);
+        }
+    }
+
+    #[test]
+    fn canvas_import_limits_can_be_set_independently() {
+        let toml = "[database]\nimport_max_bytes = 536870912\n";
+        let config = load_toml(toml).unwrap();
+        assert_eq!(config.canvas_import_upload_limit(), 512 * 1024 * 1024);
+        assert_eq!(config.canvas_import_expanded_limit(), 512 * 1024 * 1024);
+        let config =
+            load_toml("[database]\nimport_max_bytes = 536870912\n[selfhost]\nnative = true")
+                .unwrap();
+        assert_eq!(config.canvas_import_upload_limit(), 512 * 1024 * 1024);
+        assert_eq!(
+            config.canvas_import_expanded_limit(),
+            25 * 1024 * 1024 * 1024
+        );
+        let config = load_toml(
+            "[database]\nimport_max_bytes = 2048\nimport_max_expanded_bytes = 4096\n[selfhost]\nnative = true",
+        )
+        .unwrap();
+        assert_eq!(config.canvas_import_upload_limit(), 2048);
+        assert_eq!(config.canvas_import_expanded_limit(), 4096);
     }
 
     #[test]

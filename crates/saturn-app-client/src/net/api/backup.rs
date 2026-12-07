@@ -35,6 +35,10 @@ pub enum ImportNewCanvasError {
     UploadTimeout,
     BadArchive,
     TooLarge,
+    MultipartTooLarge,
+    ExpandedTooLarge,
+    ProjectionTooLarge,
+    InsufficientStorage,
     Conflict,
     Unconfirmed,
 }
@@ -52,6 +56,10 @@ impl ImportNewCanvasError {
             Self::UploadTimeout => "Upload timed out. Retry without changes to reuse this import.",
             Self::BadArchive => "This archive can't be imported. Choose a valid Saturn export.",
             Self::TooLarge => "This archive exceeds the server's upload limit.",
+            Self::MultipartTooLarge => "The upload form is too large. Shorten the archive filename and retry.",
+            Self::ExpandedTooLarge => "This archive is too large after decompression.",
+            Self::ProjectionTooLarge => "This archive exceeds the limits for importing history into a new canvas.",
+            Self::InsufficientStorage => "Not enough disk space. Free space or grow the storage volume, then retry.",
             Self::Conflict => "This import key conflicts with another request. Choose the name and file again.",
             Self::Unconfirmed => "Import wasn't confirmed. Retry without changes to avoid duplicates. Changing the name or file starts a separate import.",
         }
@@ -141,7 +149,11 @@ fn import_new_error(status: u16, code: &str) -> ImportNewCanvasError {
             "no_file" | "multipart_error" | "read_error" | "invalid_archive" | "corrupt_database"
             | "schema_too_new",
         ) => BadArchive,
+        (413, "file_too_large") => ExpandedTooLarge,
+        (413, "multipart_too_large") => MultipartTooLarge,
+        (413, "projection_too_large") => ProjectionTooLarge,
         (413, _) => TooLarge,
+        (507, "insufficient_storage") => InsufficientStorage,
         _ => Unconfirmed,
     }
 }
@@ -270,6 +282,20 @@ mod new_canvas_tests {
                 validated_import_canvas(row(id, path)),
                 Err(ImportNewCanvasError::Unconfirmed)
             );
+        }
+    }
+
+    #[test]
+    fn canvas_import_distinguishes_upload_expansion_history_and_storage_limits() {
+        use ImportNewCanvasError::*;
+        for (status, code, expected) in [
+            (413, "archive_too_large", TooLarge),
+            (413, "file_too_large", ExpandedTooLarge),
+            (413, "multipart_too_large", MultipartTooLarge),
+            (413, "projection_too_large", ProjectionTooLarge),
+            (507, "insufficient_storage", InsufficientStorage),
+        ] {
+            assert_eq!(import_new_error(status, code), expected);
         }
     }
 

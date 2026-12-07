@@ -47,11 +47,14 @@ pub struct DatabaseConfig {
     #[serde(default)]
     pub viz_path: Option<String>,
 
-    /// Upper bound (bytes) on an uploaded canvas-import archive. Sized for a
-    /// full DB with history — far above the 1MB `/api/v1` ceiling, which the
-    /// import route overrides for itself.
-    #[serde(default = "default_import_max_bytes")]
-    pub import_max_bytes: usize,
+    /// Override the deployment default compressed canvas-import limit (bytes).
+    #[serde(default)]
+    pub import_max_bytes: Option<usize>,
+
+    /// Expanded tar limit (including framing). If unset, self-host uses
+    /// 25 GiB and other deployments use `import_max_bytes`.
+    #[serde(default)]
+    pub import_max_expanded_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -908,10 +911,6 @@ fn default_max_connections() -> u32 {
     10
 }
 
-fn default_import_max_bytes() -> usize {
-    512 * 1024 * 1024 // 512MB
-}
-
 fn default_poll_interval() -> u64 {
     500
 }
@@ -1138,7 +1137,8 @@ impl Default for DatabaseConfig {
             busy_timeout_secs: default_busy_timeout(),
             max_connections: default_max_connections(),
             viz_path: None,
-            import_max_bytes: default_import_max_bytes(),
+            import_max_bytes: None,
+            import_max_expanded_bytes: None,
         }
     }
 }
