@@ -610,6 +610,7 @@ pub fn AgentErrorNotice(error: AgentErrorDisplay, on_retry: EventHandler<()>) ->
 #[component]
 pub fn Composer(
     display: ComposerDisplay,
+    #[props(default)] submit_disabled: bool,
     #[props(default)] commands: Vec<SlashCommand>,
     #[props(default)] ask_available: bool,
     #[props(default)] command_target: Option<String>,
@@ -619,7 +620,7 @@ pub fn Composer(
 ) -> Element {
     let locked = display.readonly || display.phase != ComposerPhase::Ready;
     let is_ask = ask_question(&display.text).is_some();
-    let can_submit = display.can_submit_command(ask_available);
+    let can_submit = !submit_disabled && display.can_submit_command(ask_available);
     let mut choice = use_signal(|| None::<usize>);
     let mut pointer_active = use_signal(|| false);
     let mut dismissed = use_signal(|| None::<String>);

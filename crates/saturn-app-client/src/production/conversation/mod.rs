@@ -13,7 +13,7 @@ mod files;
 mod flow;
 mod handoff;
 mod history;
-mod model_pick;
+pub(super) mod model_pick;
 mod projection;
 mod queue;
 mod reconciliation;
@@ -46,6 +46,7 @@ pub(super) fn use_conversation(
     create_committed: Signal<EventHandler<CreateCommitted>>,
     file_navigation: Signal<EventHandler<ShellIntent>>,
     slash_skills: Signal<Option<(String, Vec<SlashCommand>)>>,
+    model_writes: Signal<std::collections::HashSet<String>>,
 ) -> ConversationAdapter {
     let mut flow = use_signal(Flow::default);
     let mut accepted = use_signal(accepted::Accepted::default);
@@ -313,7 +314,7 @@ pub(super) fn use_conversation(
             {
                 drafts.write().chat_mut(&key).is_priority = priority;
             }
-            ComposerIntent::Submit => {
+            ComposerIntent::Submit if !model_writes.peek().contains(&key) => {
                 let source = drafts.peek().chat_text(&key).to_owned();
                 if ask_question(&source).is_some() {
                     asks.submit(key, source);
@@ -416,6 +417,10 @@ pub(super) fn use_conversation(
             flow.write().waiting.remove(&key);
             actions.submit(key);
         }
+    });
+    let model_picker_ready = use_callback(move |id: String| {
+        let flow = flow.peek();
+        !flow.busy(&id) && !flow.busy(&format!("ask:{id}")) && !flow.waiting.contains(&id)
     });
     let key = actions.key();
     let selected = ui.read().selected_node.clone();
@@ -561,7 +566,9 @@ pub(super) fn use_conversation(
         error: actions.flow.read().errors.get(&create_key).cloned(),
         on_create_only: use_callback(move |target| actions.create_only(target)),
     };
+    let submit_disabled = selected.is_some() && model_writes.read().contains(&key);
     ConversationAdapter {
+        model_picker_ready,
         create: create_controls,
         files: files.content,
         history: rsx! { Conversation { display: conversation, older_asks, fill_parent: true, can_fork: !readonly, can_clear_queue: !readonly, on_intent: on_conversation, copy_feedback, on_copy } },
@@ -581,7 +588,7 @@ pub(super) fn use_conversation(
                     }
                 } }
             }
-            Composer { display, commands, ask_available, command_target, placeholder: if selected.is_none() { "What will you build next?" } else { "Message…" }, on_intent: on_composer, on_attachments }
+            Composer { display, commands, ask_available, command_target, submit_disabled, placeholder: if selected.is_none() { "What will you build next?" } else { "Message…" }, on_intent: on_composer, on_attachments }
             if let Some(display) = picker { ModelPicker { display, on_intent: on_pick } }
         },
         overlays: rsx! {

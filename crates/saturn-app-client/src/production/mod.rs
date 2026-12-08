@@ -65,11 +65,13 @@ pub(crate) fn ProductionRoot() -> Element {
     let mut reconciled_management = use_signal(|| None::<management::ManagementCommitted>);
     let mut file_navigation = use_signal(|| EventHandler::new(|_: ShellIntent| {}));
     let mut slash_skills = use_signal(|| None);
+    let model_writes = use_signal(std::collections::HashSet::new);
     let chat = conversation::use_conversation(
         create_resolver,
         create_committed,
         file_navigation,
         slash_skills,
+        model_writes,
     );
     let (mut nav, launcher_snapshot) = navigation::use_navigation(chat.needs_you.clone());
     let mut launcher_creation = use_signal(LauncherCreation::default);
@@ -107,6 +109,8 @@ pub(crate) fn ProductionRoot() -> Element {
     let config = configuration::use_configuration_with_controls(
         chat.create.clone(),
         chat.files.clone(),
+        chat.model_picker_ready,
+        model_writes,
         on_management_committed,
         use_callback(move |intent| resume_route.peek().call(intent)),
     );
@@ -401,7 +405,7 @@ pub(crate) fn ProductionRoot() -> Element {
                 planet_src: APPROVED_PLANET_MOTION.to_string(),
                 planet_still_src: APPROVED_PLANET_STILL.to_string(),
                 reduced_motion: config.reduced_motion, loadout_open: config.loadout_open,
-                conversation: chat.history, composer: chat.composer, loadout: config.loadout,
+                conversation: chat.history, composer: rsx! { {chat.composer} {config.agent_picker} }, loadout: config.loadout,
                 on_intent: route, switch,
                 keyboard_shortcuts: false, launcher_hint, show_hotkey_hints: show_hints, on_unhandled_escape,
             }

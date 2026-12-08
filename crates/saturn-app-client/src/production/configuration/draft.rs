@@ -18,6 +18,7 @@ pub struct AgentValues {
 pub enum SavePart {
     Name,
     Configuration,
+    Model,
     Instructions,
 }
 
@@ -82,6 +83,7 @@ impl AgentValues {
             return None;
         }
         let config = part == SavePart::Configuration;
+        let model = matches!(part, SavePart::Configuration | SavePart::Model);
         let name = matches!(part, SavePart::Name | SavePart::Configuration);
         let instructions = part == SavePart::Instructions;
         if name && self.name.trim().is_empty() {
@@ -89,18 +91,19 @@ impl AgentValues {
         }
         let changed = name && self.name != baseline.name
             || instructions && self.instructions != baseline.instructions
-            || config
+            || model
                 && (self.model != baseline.model
                     || self.model_tier != baseline.model_tier
-                    || self.effort != baseline.effort
-                    || self.scout_model != baseline.scout_model
+                    || self.effort != baseline.effort)
+            || config
+                && (self.scout_model != baseline.scout_model
                     || self.scout_effort != baseline.scout_effort);
         if !changed {
             return None;
         }
         // Model and tier form one identity: send both when either changes.
         let binding_changed =
-            config && (self.model != baseline.model || self.model_tier != baseline.model_tier);
+            model && (self.model != baseline.model || self.model_tier != baseline.model_tier);
         fn binding_patch(changed: bool, value: &Option<String>) -> Override<String> {
             if !changed {
                 Override::Omit
@@ -114,7 +117,7 @@ impl AgentValues {
                 .then(|| self.instructions.clone()),
             model: binding_patch(binding_changed, &self.model),
             model_tier: binding_patch(binding_changed, &self.model_tier),
-            effort: changed_override(config, &baseline.effort, &self.effort),
+            effort: changed_override(model, &baseline.effort, &self.effort),
             scout_model: changed_override(config, &baseline.scout_model, &self.scout_model),
             scout_effort: changed_override(config, &baseline.scout_effort, &self.scout_effort),
         })

@@ -945,7 +945,7 @@ fn effort_value(value: EffortSelection) -> Option<String> {
         EffortSelection::Explicit(value) => Some(value),
     }
 }
-fn override_ref(value: &Override<String>) -> Option<Option<&str>> {
+pub(super) fn override_ref(value: &Override<String>) -> Option<Option<&str>> {
     match value {
         Override::Omit => None,
         Override::Clear => Some(None),

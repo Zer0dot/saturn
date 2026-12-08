@@ -1,4 +1,4 @@
-//! New-chat model and effort picker: a trigger plus one native popover menu
+//! Chat model and effort picker: a trigger plus one native popover menu
 //! with Effort and More models submenus. Selection authority is the adapter's.
 use dioxus::prelude::*;
 
@@ -265,6 +265,7 @@ fn PickerRow(
 #[component]
 pub fn ModelPicker(
     display: ModelPickerDisplay,
+    #[props(default = "new chat")] subject: &'static str,
     on_intent: EventHandler<ModelPickerIntent>,
 ) -> Element {
     let trigger = format!("{}-trigger", display.id);
@@ -288,7 +289,7 @@ pub fn ModelPicker(
         div { class: "ui-conversation cv-model-pick",
             button { id: trigger, class: "cv-model-trigger", r#type: "button",
                 disabled: display.disabled, aria_haspopup: "menu",
-                aria_label: "Model for new chat: {display.label}",
+                aria_label: "Model for {subject}: {display.label}",
                 popovertarget: menu.clone(),
                 onclick: move |_| place(&trigger_anchor, &trigger_menu, Side::Trigger),
                 span { class: "cv-model-label", "{display.label}" }

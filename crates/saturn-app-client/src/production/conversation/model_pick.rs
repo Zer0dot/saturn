@@ -18,7 +18,7 @@ const TIERS: [(TierName, &str); 3] = [
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "lowercase")]
-pub(super) enum Binding {
+pub(in crate::production) enum Binding {
     Tier(TierName),
     Model(String),
 }
@@ -30,7 +30,7 @@ impl Default for Binding {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Pick {
+pub(in crate::production) struct Pick {
     pub binding: Binding,
     /// `None` inherits the tier or model default.
     #[serde(default)]
@@ -50,7 +50,7 @@ impl Pick {
     }
 }
 
-fn tier_name(value: &str) -> Option<TierName> {
+pub(in crate::production) fn tier_name(value: &str) -> Option<TierName> {
     TIERS
         .iter()
         .map(|(tier, _)| *tier)
@@ -64,7 +64,7 @@ fn tier_title(tier: TierName) -> &'static str {
         .map_or("Normal", |(_, title)| title)
 }
 
-fn tier_model(tiers: &TierModelsState, tier: TierName) -> &str {
+pub(in crate::production) fn tier_model(tiers: &TierModelsState, tier: TierName) -> &str {
     match tier {
         TierName::Cheap => &tiers.tiers.cheap,
         TierName::Normal => &tiers.tiers.normal,
@@ -86,7 +86,10 @@ fn chat_model(entry: &ModelEntry) -> bool {
     !entry.provider.eq_ignore_ascii_case("jev")
 }
 
-fn entry<'a>(models: &'a ModelsState, id: &str) -> Option<&'a ModelEntry> {
+pub(in crate::production) fn entry<'a>(
+    models: &'a ModelsState,
+    id: &str,
+) -> Option<&'a ModelEntry> {
     models
         .models
         .iter()
@@ -102,9 +105,7 @@ fn model_id<'a>(binding: &'a Binding, tiers: &'a TierModelsState) -> &'a str {
 
 /// Supported effort levels; `None` when unknown or not adjustable.
 fn levels(binding: &Binding, models: &ModelsState, tiers: &TierModelsState) -> Option<Vec<String>> {
-    entry(models, model_id(binding, tiers))
-        .map(ModelEntry::effort_levels)
-        .filter(|levels| !levels.is_empty())
+    entry(models, model_id(binding, tiers)).map(ModelEntry::effort_levels)
 }
 
 /// The pick to use now: a vanished model reverts to the default and an
@@ -146,19 +147,37 @@ pub(super) fn choose(
     effective(&next, models, tiers)
 }
 
-pub(super) fn display(
+pub(in crate::production) fn display(
     id: &str,
     pick: &Pick,
     models: &ModelsState,
     tiers: &TierModelsState,
     disabled: bool,
 ) -> ModelPickerDisplay {
+    display_with_entry(
+        id,
+        pick,
+        models,
+        tiers,
+        disabled,
+        entry(models, model_id(&pick.binding, tiers)),
+    )
+}
+
+pub(in crate::production) fn display_with_entry(
+    id: &str,
+    pick: &Pick,
+    models: &ModelsState,
+    tiers: &TierModelsState,
+    disabled: bool,
+    chosen: Option<&ModelEntry>,
+) -> ModelPickerDisplay {
     let label = match &pick.binding {
         Binding::Tier(tier) => match tier_model(tiers, *tier) {
             "" => tier_title(*tier).to_string(),
             model => format!("{} · {model}", tier_title(*tier)),
         },
-        Binding::Model(id) => entry(models, id).map_or_else(|| id.clone(), |e| e.picker_label()),
+        Binding::Model(id) => chosen.map_or_else(|| id.clone(), ModelEntry::picker_label),
     };
     let tier_rows = TIERS
         .iter()
@@ -173,7 +192,7 @@ pub(super) fn display(
             selected: pick.binding == Binding::Tier(*tier),
         })
         .collect();
-    let levels = levels(&pick.binding, models, tiers).unwrap_or_default();
+    let levels = chosen.map(ModelEntry::effort_levels).unwrap_or_default();
     let mut efforts: Vec<ModelPickerRow> = EFFORTS
         .iter()
         .filter(|(id, _)| levels.iter().any(|level| level == id))

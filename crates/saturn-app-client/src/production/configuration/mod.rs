@@ -1,3 +1,4 @@
+mod agent_picker;
 mod connections;
 mod data;
 mod deep_link;
@@ -40,6 +41,8 @@ use transport::Context;
 pub(super) fn use_configuration_with_controls(
     create: CreateControls,
     files: Element,
+    model_picker_ready: Callback<String, bool>,
+    model_writes: Signal<std::collections::HashSet<String>>,
     on_management_committed: EventHandler<ManagementCommitted>,
     on_navigate: EventHandler<ShellIntent>,
 ) -> ConfigurationAdapter {
@@ -470,6 +473,7 @@ pub(super) fn use_configuration_with_controls(
         }
     };
     ConfigurationAdapter {
+        agent_picker: agent_picker::view(context, models, tiers, model_picker_ready, model_writes),
         slash_skills,
         loadout,
         overlays,
