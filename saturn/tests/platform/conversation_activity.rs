@@ -1145,3 +1145,156 @@ async fn pre_origin_compaction_projection_is_conservative_and_keeps_canonical_co
         "explicit origin wins over a quoted marker"
     );
 }
+
+#[tokio::test]
+async fn integration_embed_refs_are_canonical_and_survive_history_reload() {
+    use crate::common::{self, create_test_agent};
+
+    let (app, state) = common::test_app_with_config_and_state(common::test_config()).await;
+    let cookie = common::make_test_cookie(&app, "embed-owner").await.unwrap();
+    let agent = create_test_agent(&state.pool, "embed-agent", None).await;
+    let other = create_test_agent(&state.pool, "other-integrations", None).await;
+    async fn create(pool: &sqlx::SqlitePool, agent_id: &str, name: &str) -> db::Integration {
+        let config = json!({
+            "server_kind": "http", "server_target": "https://example.test/private",
+            "status": "needs_authorization", "credential_status": "n_a", "auth": "oauth"
+        });
+        db::create_attached_integration(
+            pool,
+            &db::NewAttachedIntegration::by_agent("mcp", name, &config.to_string(), agent_id),
+        )
+        .await
+        .unwrap()
+    }
+    let chosen = create(&state.pool, &agent.id, "canonical").await;
+    let extra = create(&state.pool, &agent.id, "extra").await;
+    let unrelated = create(&state.pool, &other.id, "unrelated").await;
+    let rows_uri = format!("/api/v1/agents/{}/integration-embeds", agent.id);
+    let get_rows = |cookie: &str| app.clone().oneshot(common::get_req(&rows_uri, cookie));
+    assert_eq!(
+        get_rows("").await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let embeds = common::body_json(get_rows(&cookie).await.unwrap()).await;
+    assert_eq!(embeds.as_array().unwrap().len(), 2);
+    assert!(embeds.as_array().unwrap().contains(&json!({
+        "id": chosen.id, "name": "canonical", "kind": "mcp", "status": "needs_authorization", "can_authorize": true
+    })));
+
+    let mock = MockServer::start().await;
+    let spoofed = json!({"integration_ids":[unrelated.id],"status":"needs_authorization"});
+    let formatting = vec![
+        call(
+            0,
+            "chosen",
+            "show_integrations",
+            json!({"ids":[chosen.id, chosen.id]}),
+        ),
+        call(
+            1,
+            "forbidden",
+            "show_integrations",
+            json!({"ids":[unrelated.id]}),
+        ),
+    ];
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = requests.clone();
+    Mock::given(method("POST"))
+        .respond_with(move |request: &ModelRequest| {
+            let response = match counter.fetch_add(1, Ordering::SeqCst) {
+                0 => sse(&spoofed.to_string(), &formatting),
+                1 => {
+                    let body: Value = serde_json::from_slice(&request.body).unwrap();
+                    let tool_contents: Vec<_> = body["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|row| row["role"] == "tool")
+                        .map(|row| {
+                            serde_json::from_str::<Value>(row["content"].as_str().unwrap()).unwrap()
+                        })
+                        .collect();
+                    assert_eq!(tool_contents[0], json!({"shown":1}));
+                    assert!(tool_contents[1]["error"].is_string());
+                    assert!(!tool_contents[1]
+                        .to_string()
+                        .contains(spoofed["integration_ids"][0].as_str().unwrap()));
+                    sse("", &[call(0, "list", "show_integrations", json!({}))])
+                }
+                _ => sse("Done", &[]),
+            };
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(response)
+        })
+        .expect(3)
+        .mount(&mock)
+        .await;
+    let ctx = executor(&state, format!("{}/", mock.uri()));
+    common::create_test_message(&state.pool, &agent.id, "Show my integrations").await;
+    let mut rx = state.events.subscribe();
+    execute(&ctx, &agent).await;
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
+    let rest = rest_history(&app, &agent.id, &cookie).await;
+    let live = live_history(&mut rx);
+    let embed_activity = |rows: Vec<Value>| {
+        rows.into_iter()
+            .filter(|entry| entry.get("integration_ids").is_some())
+            .map(|entry| {
+                assert_eq!(entry["role"], "Tool");
+                (entry["seq"].clone(), entry["integration_ids"].clone())
+            })
+            .collect::<Vec<_>>()
+    };
+    let stored = embed_activity(rest);
+    assert_eq!(stored, embed_activity(live));
+    assert_eq!(stored.len(), 2);
+    assert_eq!(stored[0].1, json!([chosen.id]));
+    assert_eq!(stored[1].1, json!([extra.id]));
+
+    let snapshot = db::get_history_snapshot(&state.pool, &agent.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let tail_start = snapshot.revision.own_seq_at(1).unwrap();
+    db::commit_history_compaction_with_tail(
+        &state.pool,
+        &snapshot.revision,
+        &ChatMessage::assistant("Retained history"),
+        db::HistoryCompactionMode::PrefixKeepTail {
+            tail_start_seq: tail_start,
+        },
+        &snapshot.messages[1..],
+    )
+    .await
+    .unwrap();
+    let compacted = embed_activity(rest_history(&app, &agent.id, &cookie).await);
+    assert_eq!(
+        stored.into_iter().map(|(_, ids)| ids).collect::<Vec<_>>(),
+        compacted
+            .into_iter()
+            .map(|(_, ids)| ids)
+            .collect::<Vec<_>>()
+    );
+
+    db::set_mcp_status(&state.pool, &chosen.id, "connected", None)
+        .await
+        .unwrap();
+    let current = common::body_json(get_rows(&cookie).await.unwrap()).await;
+    assert!(current.as_array().unwrap().contains(&json!({
+        "id": chosen.id, "name": "canonical", "kind": "mcp", "status": "connected", "can_authorize": false
+    })));
+    // The definition still exists and is owned by this agent, but was detached.
+    db::create_agent_integration(&state.pool, &other.id, &chosen.id)
+        .await
+        .unwrap();
+    assert!(matches!(
+        db::detach_or_delete_integration(&state.pool, &agent.id, &chosen.id)
+            .await
+            .unwrap(),
+        db::DetachOutcome::Detached
+    ));
+    let current = common::body_json(get_rows(&cookie).await.unwrap()).await;
+    assert_eq!(current.as_array().unwrap().len(), 1);
+    assert_eq!(current[0]["id"], extra.id);
+}

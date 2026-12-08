@@ -115,6 +115,8 @@ pub struct McpSupervisor {
     inner: Arc<McpSupervisorInner>,
 }
 
+type RemoteTransitions = HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>;
+
 struct McpSupervisorInner {
     handles: RwLock<HashMap<String, McpHandle>>,
     pool: SqlitePool,
@@ -126,6 +128,7 @@ struct McpSupervisorInner {
     judges: std::sync::OnceLock<crate::approval::JudgeFactory>,
     timing: std::sync::RwLock<McpTiming>,
     retrying: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+    remote_transitions: std::sync::Mutex<RemoteTransitions>,
 }
 
 impl McpSupervisor {
@@ -175,6 +178,7 @@ impl McpSupervisor {
                 judges: std::sync::OnceLock::new(),
                 timing: Default::default(),
                 retrying: Default::default(),
+                remote_transitions: Default::default(),
             }),
         }
     }

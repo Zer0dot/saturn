@@ -3,7 +3,8 @@ use super::derive_status;
 use crate::api::{db_error, AppState};
 use crate::db;
 use axum::{
-    extract::State,
+    extract::{Path, State},
+    http::{header, HeaderMap},
     response::{IntoResponse, Response},
     Json,
 };
@@ -25,6 +26,45 @@ struct InventoryEntry {
     editable: bool,
     attach_supported: bool,
     artifact_owner_id: Option<String>,
+}
+
+#[derive(Serialize)]
+struct EmbedEntry {
+    id: String,
+    name: String,
+    kind: String,
+    status: String,
+    can_authorize: bool,
+}
+
+pub(super) async fn list_embeds(
+    State(state): State<AppState>,
+    Path(agent_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let agent = match crate::api::require_agent(&state.pool, &agent_id).await {
+        Ok(agent) => agent,
+        Err(response) => return response,
+    };
+    let auth_supported = agent.status != db::AgentStatus::Terminated
+        && agent.ephemeral_parent_id.is_none()
+        && !crate::tools::ssrf_guard::running_on_fly()
+        && crate::api::operator::has_callback_authority(&state, &headers);
+    let rows = match db::get_integrations_for_agent(&state.pool, &agent_id).await {
+        Ok(rows) => rows,
+        Err(e) => return db_error(e),
+    };
+    let entries = rows
+        .into_iter()
+        .map(|row| EmbedEntry {
+            can_authorize: auth_supported && crate::mcp::remote::needs_authorization(&row),
+            status: derive_status(&row.kind, &row.config),
+            id: row.id,
+            name: row.title,
+            kind: row.kind,
+        })
+        .collect::<Vec<_>>();
+    ([(header::CACHE_CONTROL, "no-store")], Json(entries)).into_response()
 }
 
 pub(super) async fn list_inventory(State(state): State<AppState>) -> Response {

@@ -19,6 +19,7 @@ pub struct AppendedHistoryRow {
     pub msg_type: Option<String>,
     pub origin: HistoryOrigin,
     pub task_labels: HashMap<String, String>,
+    pub integration_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,6 +207,46 @@ pub async fn append_history_activity(
         msg_type: source.map(|(_, _, kind)| kind),
         origin,
         task_labels: task_labels.clone(),
+        integration_ids: Vec::new(),
+    })
+}
+
+pub(crate) async fn append_tool_activity(
+    pool: &SqlitePool,
+    agent_id: &str,
+    message: &ChatMessage,
+    integration_ids: Vec<String>,
+    awaiting_authorization: &[String],
+) -> Result<AppendedHistoryRow, sqlx::Error> {
+    let mut value = serde_json::to_value(message)
+        .map_err(|e| sqlx::Error::Protocol(format!("ChatMessage serialization failed: {e}")))?;
+    crate::history_projection::set_integration_ids(&mut value, &integration_ids);
+    let created_at = now();
+    let origin = HistoryOrigin::Agent;
+    let mut tx = pool.begin().await?;
+    let result = sqlx::query(
+        "INSERT INTO agent_history (id, agent_id, message_json, from_label, created_at, origin)
+         VALUES (?, ?, ?, 'self', ?, ?)",
+    )
+    .bind(new_id())
+    .bind(agent_id)
+    .bind(value.to_string())
+    .bind(created_at)
+    .bind(origin.as_str())
+    .execute(&mut *tx)
+    .await?;
+    for id in awaiting_authorization {
+        crate::mcp::remote::waiters::record(&mut tx, agent_id, id).await?;
+    }
+    tx.commit().await?;
+    Ok(AppendedHistoryRow {
+        seq: result.last_insert_rowid(),
+        created_at,
+        message_id: None,
+        msg_type: None,
+        origin,
+        task_labels: HashMap::new(),
+        integration_ids,
     })
 }
 
@@ -236,6 +277,7 @@ pub(crate) async fn append_runtime_notice_on(
         msg_type: None,
         origin,
         task_labels: HashMap::new(),
+        integration_ids: Vec::new(),
     })
 }
 
@@ -639,6 +681,13 @@ pub async fn get_history_entries_before(
                         message_id.as_deref(),
                         &val,
                     ),
+                    integration_ids: if from_label.as_deref() == Some("self")
+                        && message_id.is_none()
+                    {
+                        crate::history_projection::integration_ids(&val)
+                    } else {
+                        Vec::new()
+                    },
                     message_id,
                     msg_type,
                     task_labels: crate::tools::task_metadata::preserved_labels(&val),
@@ -1048,6 +1097,10 @@ async fn commit_history_compaction_inner(
                 crate::tools::task_metadata::project(
                     &mut projected,
                     &crate::tools::task_metadata::preserved_labels(&original),
+                );
+                crate::history_projection::set_integration_ids(
+                    &mut projected,
+                    &crate::history_projection::integration_ids(&original),
                 );
                 row.message_json = projected.to_string();
             }

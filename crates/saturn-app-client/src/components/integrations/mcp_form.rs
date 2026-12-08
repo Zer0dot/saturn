@@ -25,75 +25,112 @@ pub enum AuthorizeStage {
     Failed(String),
 }
 
-/// The Authorize call to action for a remote server awaiting the user's
-/// OAuth grant. Names both hosts before the user leaves Saturn.
+/// The OAuth link names both hosts before the user leaves Saturn.
 #[component]
 pub fn McpAuthorizePanel(
     status: McpStatus,
     name: String,
     stage: AuthorizeStage,
     on_prepare: EventHandler<()>,
+    #[props(default)] compact: bool,
 ) -> Element {
     if status != McpStatus::NeedsAuthorization {
         return rsx! {};
     }
-    let ready = match &stage {
-        AuthorizeStage::Ready {
-            url,
-            authorization_server,
-            server,
-        } => Some((url.clone(), authorization_server.clone(), server.clone())),
-        _ => None,
+    let authorizing = stage == AuthorizeStage::Preparing;
+    let cta = if compact {
+        "self-start text-amber-300 text-xs font-medium hover:text-gray-200 disabled:opacity-60"
+    } else {
+        "self-start px-2.5 py-1 rounded bg-amber-500 text-gray-950 text-[11px] font-medium hover:bg-amber-400 disabled:opacity-60"
     };
-    let failed = match &stage {
-        AuthorizeStage::Failed(e) => Some(e.clone()),
-        _ => None,
+    let button_label = if authorizing {
+        "Preparing…".into()
+    } else if compact {
+        "Authorize".into()
+    } else {
+        format!("Authorize {name}…")
     };
-    let preparing = stage == AuthorizeStage::Preparing;
     rsx! {
         div {
-            class: "flex flex-col gap-2 px-2 py-2 bg-amber-900/20 border border-amber-700/40 rounded",
-            if let Some((url, authorization_server, server)) = ready {
-                span { class: "text-[11px] text-amber-200",
+            class: if compact { "flex flex-col gap-1 min-w-0" } else { "flex flex-col gap-2 px-2 py-2 bg-amber-900/20 border border-amber-700/40 rounded" },
+            if let AuthorizeStage::Ready { url, authorization_server, server } = stage {
+                span { class: "text-[11px] text-amber-200 break-all",
                     "Sign in at {authorization_server} to connect {server}."
                 }
-                a {
-                    class: "self-start px-2.5 py-1 rounded bg-amber-500 text-gray-950 text-[11px] font-medium hover:bg-amber-400",
-                    href: "{url}",
-                    target: "_blank",
-                    rel: "noopener noreferrer",
-                    "Continue to {authorization_server}"
+                div { class: "flex flex-wrap items-baseline gap-2",
+                    a {
+                        class: cta,
+                        href: "{url}",
+                        target: "_blank",
+                        rel: "noopener noreferrer",
+                        "Continue to {authorization_server}"
+                    }
+                    button {
+                        r#type: "button",
+                        class: "text-xs text-gray-400 hover:text-gray-200",
+                        aria_label: "Retry authorization for {name}",
+                        onclick: move |_| on_prepare.call(()),
+                        "Retry"
+                    }
                 }
             } else {
-                span { class: "text-[11px] text-amber-200",
-                    "{name} needs you to sign in before agents can use it."
+                if !compact {
+                    span { class: "text-[11px] text-amber-200",
+                        "{name} needs you to sign in before agents can use it."
+                    }
                 }
-                if let Some(error) = failed {
-                    span { class: "text-[11px] text-red-300", "Authorize failed: {error}" }
+                if let AuthorizeStage::Failed(error) = stage {
+                    span { class: "text-[11px] text-red-300", role: "alert",
+                        if compact { "Authorization unavailable" } else { "Authorize failed: {error}" }
+                    }
                 }
                 button {
                     r#type: "button",
-                    class: "self-start px-2.5 py-1 rounded bg-amber-500 text-gray-950 text-[11px] font-medium hover:bg-amber-400 disabled:opacity-60",
-                    disabled: preparing,
+                    class: cta,
+                    aria_label: if compact && !authorizing { Some(format!("Authorize {name}")) } else { None },
+                    disabled: authorizing,
                     onclick: move |_| on_prepare.call(()),
-                    if preparing { "Preparing…" } else { "Authorize {name}…" }
+                    "{button_label}"
                 }
             }
         }
     }
 }
 
-/// Fetches the consent link on demand and renders [`McpAuthorizePanel`].
+#[derive(Clone, Debug, Default, PartialEq)]
+struct AuthorizeTarget {
+    integration_id: String,
+    agent_id: Option<String>,
+}
+
+/// Fetches the consent link on demand and keeps it only in the mounted CTA.
 #[component]
-pub fn McpAuthorize(integration_id: String, name: String, status: McpStatus) -> Element {
-    // Tagged with its integration so a reused component never shows another's link.
-    let mut tagged = use_signal(|| (String::new(), AuthorizeStage::Idle));
-    let stage = shown_stage(&tagged.read(), &integration_id);
+pub fn McpAuthorize(
+    integration_id: String,
+    name: String,
+    status: McpStatus,
+    #[props(default)] agent_id: Option<String>,
+) -> Element {
+    let target = AuthorizeTarget {
+        integration_id,
+        agent_id,
+    };
+    let compact = target.agent_id.is_some();
+    let mut tagged = use_signal(|| (AuthorizeTarget::default(), AuthorizeStage::Idle));
+    let stage = shown_stage(&tagged.read(), &target);
     let on_prepare = move |_| {
-        let id = integration_id.clone();
-        tagged.set((id.clone(), AuthorizeStage::Preparing));
+        let target = target.clone();
+        if matches!(&*tagged.peek(), (active, AuthorizeStage::Preparing) if active == &target) {
+            return;
+        }
+        tagged.set((target.clone(), AuthorizeStage::Preparing));
         spawn(async move {
-            let next = match crate::net::api::authorize_mcp_integration(&id).await {
+            let next = match crate::net::api::authorize_mcp_integration(
+                &target.integration_id,
+                target.agent_id.as_deref(),
+            )
+            .await
+            {
                 Ok(started) => AuthorizeStage::Ready {
                     url: started.authorization_url,
                     authorization_server: started.authorization_server,
@@ -102,19 +139,22 @@ pub fn McpAuthorize(integration_id: String, name: String, status: McpStatus) -> 
                 Err(e) => AuthorizeStage::Failed(e),
             };
             if let Ok(mut current) = tagged.try_write() {
-                if current.0 == id {
+                if current.0 == target {
                     current.1 = next;
                 }
             }
         });
     };
     rsx! {
-        McpAuthorizePanel { status, name, stage, on_prepare }
+        McpAuthorizePanel { status, name, stage, on_prepare, compact }
     }
 }
 
-fn shown_stage(tagged: &(String, AuthorizeStage), integration_id: &str) -> AuthorizeStage {
-    if tagged.0 == integration_id {
+fn shown_stage(
+    tagged: &(AuthorizeTarget, AuthorizeStage),
+    target: &AuthorizeTarget,
+) -> AuthorizeStage {
+    if &tagged.0 == target {
         tagged.1.clone()
     } else {
         AuthorizeStage::Idle
@@ -293,6 +333,13 @@ mod tests {
         assert!(ready.contains("rel=\"noopener noreferrer\""), "{ready}");
         assert!(ready.contains("target=\"_blank\""), "{ready}");
         assert!(ready.contains("https://auth.example/authorize"), "{ready}");
+        assert!(
+            ready.contains("aria-label=\"Retry authorization for linear\""),
+            "{ready}"
+        );
+        let preparing = render(McpStatus::NeedsAuthorization, AuthorizeStage::Preparing);
+        assert!(!preparing.contains("<a "), "{preparing}");
+        assert!(preparing.contains("disabled"), "{preparing}");
         let failed = render(
             McpStatus::NeedsAuthorization,
             AuthorizeStage::Failed("boom".into()),
@@ -315,8 +362,31 @@ mod tests {
             authorization_server: "auth.example".into(),
             server: "mcp.example".into(),
         };
-        let tagged = ("int-a".to_string(), ready.clone());
-        assert_eq!(shown_stage(&tagged, "int-a"), ready);
-        assert_eq!(shown_stage(&tagged, "int-b"), AuthorizeStage::Idle);
+        let target = AuthorizeTarget {
+            integration_id: "int-a".into(),
+            agent_id: Some("agent-a".into()),
+        };
+        let tagged = (target.clone(), ready.clone());
+        assert_eq!(shown_stage(&tagged, &target), ready);
+        assert_eq!(
+            shown_stage(
+                &tagged,
+                &AuthorizeTarget {
+                    integration_id: "int-b".into(),
+                    ..target.clone()
+                }
+            ),
+            AuthorizeStage::Idle
+        );
+        assert_eq!(
+            shown_stage(
+                &tagged,
+                &AuthorizeTarget {
+                    agent_id: Some("agent-b".into()),
+                    ..target
+                }
+            ),
+            AuthorizeStage::Idle
+        );
     }
 }

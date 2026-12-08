@@ -1,6 +1,16 @@
 use crate::ui::{EditorState, FeedbackState};
 use std::collections::BTreeMap;
 
+pub fn integration_status_label(status: &str) -> String {
+    match status {
+        "n_a" => "no credentials required".into(),
+        "set" => "credentials set".into(),
+        "missing" => "credentials missing".into(),
+        "awaiting_first" => "awaiting first request".into(),
+        other => other.replace('_', " "),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Category {
     General,

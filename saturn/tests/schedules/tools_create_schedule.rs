@@ -677,7 +677,7 @@ fn parse_fire_spec_local_works_for_multiple_zones() {
 #[tokio::test]
 async fn tick_fires_oneshot_and_deletes_row() {
     let pool = crate::common::test_pool().await;
-    let (events_tx, _) = broadcast::channel::<saturn::events::SystemEvent>(64);
+    let (events_tx, mut events_rx) = broadcast::channel::<saturn::events::SystemEvent>(64);
 
     let target = crate::common::create_test_agent(&pool, "target", None).await;
     let now = chrono::Utc::now().timestamp();
@@ -711,6 +711,17 @@ async fn tick_fires_oneshot_and_deletes_row() {
         .await
         .unwrap();
     assert!(still_attached.is_empty());
+    assert!(
+        std::iter::from_fn(|| events_rx.try_recv().ok()).any(|event| matches!(
+            event,
+            saturn::events::SystemEvent::IntegrationDeleted {
+                id,
+                agent_id,
+                by: saturn::events::IntegrationActor::System,
+                ..
+            } if id == int_id && agent_id == target.id
+        ))
+    );
 }
 
 #[tokio::test]

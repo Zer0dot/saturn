@@ -168,6 +168,22 @@ async fn a_members_only_canvas_refuses_non_members_on_every_route_and_the_event_
     assert!(refused(&get(team, "/api/v1/me", &cy).await));
 }
 
+#[tokio::test]
+async fn chat_integration_status_requires_membership_and_stays_on_its_canvas() {
+    let host = host().await;
+    let agent = crate::common::create_test_agent(&host.team.1.pool, "team-agent", None).await;
+    let uri = format!("/api/v1/agents/{}/integration-embeds", agent.id);
+    assert!(refused(&get(&host.team.0, &uri, &host.bob).await));
+    assert_eq!(
+        get(&host.team.0, &uri, &host.ada).await,
+        (StatusCode::OK, json!([]))
+    );
+    assert_eq!(
+        get(&host.other.0, &uri, &host.ada).await.0,
+        StatusCode::NOT_FOUND
+    );
+}
+
 const CANVAS_NAME: &str = "/api/v1/canvas/name";
 const CANVAS_LIST: &str = "/api/v1/canvases";
 

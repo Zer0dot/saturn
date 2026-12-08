@@ -187,6 +187,15 @@ fn retained_weight(agent_capacity: usize, snapshot: &HistorySnapshot) -> usize {
                 .saturating_add(entry.role.capacity())
                 .saturating_add(entry.from.as_ref().map_or(0, String::capacity))
                 .saturating_add(json_weight(&entry.content))
+                .saturating_add(
+                    entry.integration_ids.iter().fold(
+                        entry
+                            .integration_ids
+                            .capacity()
+                            .saturating_mul(size_of::<String>()),
+                        |ids, id| ids.saturating_add(id.capacity()),
+                    ),
+                )
         },
     )
 }
@@ -231,6 +240,7 @@ mod tests {
 
     fn row(seq: i64) -> HistoryEntry {
         HistoryEntry {
+            integration_ids: Vec::new(),
             origin: None,
             msg_type: None,
             message_id: None,

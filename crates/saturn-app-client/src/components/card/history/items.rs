@@ -385,7 +385,7 @@ pub(super) enum DisplayItem {
         /// agent-comm tools; `None` renders the plain tool row.
         comm: Option<CommMeta>,
         call_entry: Option<HistoryEntry>,
-        result_entry: Option<HistoryEntry>,
+        result_entry: Option<Box<HistoryEntry>>,
     },
     /// Run of N≥2 consecutive same-named `ToolUse` items, collapsed into one
     /// row (see `coalesce_tool_runs`). Each child keeps its own key so
@@ -404,6 +404,10 @@ pub(super) enum DisplayItem {
     ToolUseGroup {
         key: String,
         items: Vec<DisplayItem>, // each is a ToolUse singleton
+    },
+    IntegrationEmbeds {
+        key: String,
+        integration_ids: Vec<String>,
     },
     SystemMsg(HistoryEntry),
     AgentMsg(HistoryEntry, String), // entry + agent name
@@ -425,7 +429,8 @@ impl DisplayItem {
             }
             Self::ToolUse { key, .. }
             | Self::ToolUseBatch { key, .. }
-            | Self::ToolUseGroup { key, .. } => key.clone(),
+            | Self::ToolUseGroup { key, .. }
+            | Self::IntegrationEmbeds { key, .. } => key.clone(),
             Self::AgentMsg(e, _) => format!("{}", e.created_at as i64),
         }
     }
@@ -443,7 +448,7 @@ impl DisplayItem {
                 ..
             } => call_entry
                 .as_ref()
-                .or(result_entry.as_ref())
+                .or(result_entry.as_deref())
                 .map(|e| e.created_at as i64)
                 .unwrap_or(0),
             Self::ToolUseBatch { items, .. } => items
@@ -455,6 +460,7 @@ impl DisplayItem {
                 items.first().map(|i| i.timestamp_id()).unwrap_or(0)
             }
             Self::AgentMsg(e, _) => e.created_at as i64,
+            Self::IntegrationEmbeds { .. } => 0,
         }
     }
 }
@@ -542,7 +548,7 @@ fn build_display_items_raw(
                             comm: comm_label(&tool_name, Some(&entry.content), graph),
                             tool_name,
                             call_entry: Some(entry.clone()),
-                            result_entry: next.cloned(),
+                            result_entry: next.cloned().map(Box::new),
                         });
                     } else {
                         for (idx, call_part) in calls.iter().enumerate() {
@@ -575,12 +581,13 @@ fn build_display_items_raw(
                                 comm: comm_label(&tool_name, Some(&call_entry.content), graph),
                                 tool_name,
                                 call_entry: Some(call_entry),
-                                result_entry,
+                                result_entry: result_entry.map(Box::new),
                             });
                         }
                     }
 
-                    if has_result {
+                    if let Some(next) = next.filter(|_| has_result) {
+                        append_integration_embeds(&mut items, next);
                         i += 2;
                         continue;
                     }
@@ -597,7 +604,7 @@ fn build_display_items_raw(
                             comm: comm_label(&tool_name, None, graph),
                             tool_name,
                             call_entry: None,
-                            result_entry: Some(entry.clone()),
+                            result_entry: Some(Box::new(entry.clone())),
                         });
                     } else {
                         for (idx, resp_part) in responses.iter().enumerate() {
@@ -619,10 +626,11 @@ fn build_display_items_raw(
                                 comm: comm_label(&tool_name, None, graph),
                                 tool_name,
                                 call_entry: None,
-                                result_entry: Some(result_entry),
+                                result_entry: Some(Box::new(result_entry)),
                             });
                         }
                     }
+                    append_integration_embeds(&mut items, entry);
                 }
             }
             MessageKind::User => {
@@ -650,6 +658,17 @@ fn build_display_items_raw(
         i += 1;
     }
     items
+}
+
+fn append_integration_embeds(items: &mut Vec<DisplayItem>, row: &HistoryEntry) {
+    let ids = row.tool_integration_ids();
+    if !ids.is_empty() {
+        let row_id = row.seq.unwrap_or(row.created_at as i64);
+        items.push(DisplayItem::IntegrationEmbeds {
+            key: format!("tool-integrations-{row_id}"),
+            integration_ids: ids.to_vec(),
+        });
+    }
 }
 
 /// Collapse N≥2 consecutive same-named `ToolUse` items into one
@@ -701,7 +720,7 @@ fn coalesce_tool_runs(items: Vec<DisplayItem>) -> Vec<DisplayItem> {
                     key: key.clone(),
                     comm: comm.clone(),
                     call_entry: call_entry.clone(),
-                    result_entry: result_entry.clone(),
+                    result_entry: result_entry.as_deref().cloned(),
                 });
             }
         }
@@ -907,6 +926,7 @@ mod tests {
 
     fn entry(role: &str, content: Value, ts: f64) -> HistoryEntry {
         HistoryEntry {
+            integration_ids: Vec::new(),
             origin: None,
             msg_type: None,
             message_id: None,
@@ -932,6 +952,17 @@ mod tests {
             json!([{"ToolResponse": {"call_id": format!("{name}:0"), "content": "ok"}}]),
             ts,
         )
+    }
+
+    #[test]
+    fn paired_tool_result_keeps_only_server_stamped_integration_refs() {
+        let mut call = call_entry("install", json!({"integration_ids": ["spoof"]}), 1.0);
+        call.integration_ids = vec!["also-spoof".into()];
+        let mut result = resp_entry("install", 2.0);
+        result.integration_ids = vec!["canonical".into()];
+        let items = build_display_items(&[call, result], &GraphState::default(), &sender());
+        assert!(matches!(&items[..], [(_, DisplayItem::ToolUse { .. }),
+            (_, DisplayItem::IntegrationEmbeds { integration_ids, .. })] if integration_ids == &["canonical"]));
     }
 
     fn graph_with_bob() -> GraphState {
@@ -1581,6 +1612,7 @@ mod can_edit_tests {
 
     fn entry(from: Option<&str>, seq: Option<i64>) -> HistoryEntry {
         HistoryEntry {
+            integration_ids: Vec::new(),
             origin: None,
             msg_type: None,
             message_id: None,

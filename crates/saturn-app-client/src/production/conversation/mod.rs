@@ -481,6 +481,24 @@ pub(super) fn use_conversation(
         readonly,
     };
     let conversation_display = history::use_display(history.clone(), asks, visible_stream);
+    let integration_targets = use_memo(move || {
+        let display = conversation_display.read();
+        if !display
+            .entries
+            .iter()
+            .any(|entry| matches!(entry, TranscriptEntry::IntegrationEmbeds { .. }))
+        {
+            return None;
+        }
+        ui.read().selected_node.clone()
+    });
+    let integration_lookup =
+        crate::components::integrations::embeds::use_embed_lookup(integration_targets);
+    let integration_embeds = use_callback(move |integration_ids: Vec<String>| {
+        rsx! {
+            crate::components::integrations::embeds::IntegrationEmbeds { integration_ids, lookup: integration_lookup }
+        }
+    });
     let mut conversation = conversation_display();
     conversation.working = agent_working;
     conversation.compacting = graph
@@ -571,7 +589,7 @@ pub(super) fn use_conversation(
         model_picker_ready,
         create: create_controls,
         files: files.content,
-        history: rsx! { Conversation { display: conversation, older_asks, fill_parent: true, can_fork: !readonly, can_clear_queue: !readonly, on_intent: on_conversation, copy_feedback, on_copy } },
+        history: rsx! { Conversation { display: conversation, older_asks, fill_parent: true, can_fork: !readonly, can_clear_queue: !readonly, on_intent: on_conversation, copy_feedback, on_copy, integration_embeds: Some(integration_embeds) } },
         composer: rsx! {
             if let Some(error) = error { p { class: "cv-muted", role: "alert", "{error}" } }
             if removing { p { role: "status", "Removing queued message…" } }

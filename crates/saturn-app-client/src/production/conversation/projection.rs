@@ -412,6 +412,13 @@ pub(super) fn history_entries_named(
             tool_events(&mut output, &entry.content, &id, names);
         } else if role == "tool" {
             tool_events(&mut output, &entry.content, &id, names);
+            let ids = entry.tool_integration_ids();
+            if !ids.is_empty() {
+                output.push(TranscriptEntry::IntegrationEmbeds {
+                    id: format!("{id}-integrations"),
+                    integration_ids: ids.to_vec(),
+                });
+            }
         } else if let Some(items) = super::compacted::items(entry) {
             compacted_events(&mut output, entry, agent, &id, items);
         } else if !body.is_empty() {
@@ -753,6 +760,7 @@ mod tests {
     #[test]
     fn known_secrets_never_enter_visible_projection() {
         let row = HistoryEntry {
+            integration_ids: Vec::new(),
             origin: None,
             msg_type: None,
             message_id: None,
@@ -770,6 +778,26 @@ mod tests {
             panic!("expected tool")
         };
         assert!(!detail.contains("NEVER_VISIBLE"));
+    }
+
+    #[test]
+    fn embeds_are_adjacent_to_the_exact_tool_result_that_stamped_them() {
+        let rows: Vec<HistoryEntry> = serde_json::from_value(serde_json::json!([
+            {"role":"Assistant", "content":"Not a tool outcome", "seq":1, "created_at":1.0,
+             "integration_ids":["ignore-assistant"]},
+            {"role":"Tool", "content":[{"ToolResponse":{"call_id":"call-1",
+             "content":{"integration_ids":["ignore-result-body"]}}}], "seq":2, "created_at":2.0,
+             "integration_ids":["canonical"]},
+            {"role":"Tool", "content":[{"ToolResponse":{"call_id":"call-2",
+             "content":{"integration_ids":["ignore-old-row-body"]}}}], "seq":3, "created_at":3.0}
+        ]))
+        .unwrap();
+        let output = history_entries(&rows, "a", "Agent", "u");
+        assert!(
+            matches!(&output[..], [TranscriptEntry::Assistant { .. }, TranscriptEntry::Activity(_),
+            TranscriptEntry::IntegrationEmbeds { id, integration_ids }, TranscriptEntry::Activity(_)]
+            if id == "history-2-integrations" && integration_ids == &["canonical"])
+        );
     }
 
     #[test]
@@ -797,6 +825,7 @@ mod tests {
     #[test]
     fn same_second_rows_have_distinct_sequence_keys() {
         let mut row = HistoryEntry {
+            integration_ids: Vec::new(),
             origin: None,
             msg_type: None,
             message_id: None,

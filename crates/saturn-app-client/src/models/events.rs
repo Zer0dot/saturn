@@ -370,7 +370,11 @@ pub enum SseEvent {
     GithubAuthModeChanged { mode: String, by_user_id: String },
 
     #[serde(rename = "integration_created")]
-    IntegrationCreated { agent_id: String },
+    IntegrationCreated {
+        agent_id: String,
+        #[serde(default)]
+        id: Option<String>,
+    },
 
     #[serde(rename = "integration_updated")]
     IntegrationUpdated { id: String, agent_id: String },
@@ -390,14 +394,18 @@ pub enum SseEvent {
         id: String,
         agent_id: String,
         integration_name: String,
+        #[serde(default)]
+        inline: bool,
     },
 
-    /// Schedule/webhook/watcher fired into the inbox; invalidates the
-    /// integrations-summary cache for fresh timestamps.
+    /// A trigger delivered a message to an agent or ephemeral fork.
     #[serde(rename = "trigger_fired")]
     TriggerFired {
         agent_id: String,
-        // Other wire fields (integration_id, kind, at, message_preview) unused.
+        #[serde(default)]
+        kind: String,
+        #[serde(default)]
+        integration_id: Option<String>,
     },
 
     /// Fires only on actual pause flip (`POST /dispatcher/pause`);

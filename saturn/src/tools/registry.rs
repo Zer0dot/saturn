@@ -11,9 +11,9 @@ use super::{
     delete_watcher, detach_skill, edit_file, fork_skill, get_timezone, install_common_integration,
     list_common_integrations, list_http_integrations, list_pending_callbacks, list_schedules,
     list_watchers, publish_app, read_file, read_skill, read_upload, request_github_repo,
-    request_private_host, search_agents, search_integrations, send_message, spawn_agent,
-    uninstall_common_integration, update_http_integration, update_schedule, update_skill,
-    update_watcher, use_skill, web_search, workstream, write_file,
+    request_private_host, search_agents, search_integrations, send_message, show_integrations,
+    spawn_agent, uninstall_common_integration, update_http_integration, update_schedule,
+    update_skill, update_watcher, use_skill, web_search, workstream, write_file,
 };
 
 /// Get all tool definitions for the LLM.
@@ -40,6 +40,7 @@ pub fn get_tool_definitions() -> Vec<Tool> {
         write_file::tool(),
         web_search::tool(),
         search_integrations::tool(),
+        show_integrations::tool(),
         attach_integration::tool(),
         create_http_integration::tool(),
         list_http_integrations::tool(),
@@ -104,6 +105,7 @@ pub fn builtin_tool_names() -> &'static [&'static str] {
         "write_file",
         "search_web",
         "search_integrations",
+        "show_integrations",
         "attach_integration",
         "create_http_integration",
         "list_http_integrations",
@@ -164,6 +166,7 @@ pub fn is_ephemeral_disabled(name: &str) -> bool {
             | "enter_workstream"
             | "exit_workstream"
             | "invite_to_workstream"
+            | "show_integrations"
             | "attach_integration"
             | "create_http_integration"
             | "update_http_integration"
@@ -244,6 +247,7 @@ mod tests {
             "enter_workstream",
             "exit_workstream",
             "invite_to_workstream",
+            "show_integrations",
             "attach_integration",
             "create_http_integration",
             "update_http_integration",

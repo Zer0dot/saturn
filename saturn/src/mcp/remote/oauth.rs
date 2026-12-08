@@ -4,6 +4,7 @@
 //! integration's guarded client; tokens live only in the encrypted record.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::{Arc, LazyLock, Weak};
 
 use async_trait::async_trait;
@@ -18,7 +19,7 @@ use rmcp::transport::auth::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::SqlitePool;
+use sqlx::{Executor, Sqlite, SqlitePool};
 use subtle::ConstantTimeEq;
 
 use super::net::{self, Reach};
@@ -98,8 +99,8 @@ fn decode_record(key: &CredentialKey, blob: &[u8]) -> Result<OAuthRecord, String
 }
 
 /// Compare-and-swap write; false when another writer changed it first.
-async fn save(
-    pool: &SqlitePool,
+async fn save<'e>(
+    executor: impl Executor<'e, Database = Sqlite>,
     key: &CredentialKey,
     integration_id: &str,
     record: &OAuthRecord,
@@ -107,7 +108,7 @@ async fn save(
 ) -> Result<bool, String> {
     let plain = serde_json::to_string(record).map_err(|e| e.to_string())?;
     let blob = credentials::encrypt(key, &plain);
-    db::put_mcp_oauth_record(pool, integration_id, &blob, expected)
+    db::put_mcp_oauth_record(executor, integration_id, &blob, expected)
         .await
         .map_err(|e| format!("OAuth record write failed: {e}"))
 }
@@ -139,6 +140,16 @@ struct Pending {
     issuer: String,
     client_id: String,
     state: StoredAuthorizationState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inline: Option<InlineContext>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct InlineContext {
+    pub user_id: String,
+    pub agent_id: String,
+    pub canvas_id: String,
+    pub server: String,
 }
 
 /// rmcp state store that persists the PKCE verifier bound to one browser nonce.
@@ -149,6 +160,7 @@ struct DbStateStore {
     nonce_hash: String,
     issuer: String,
     client_id: String,
+    inline: Option<InlineContext>,
 }
 
 #[async_trait]
@@ -158,6 +170,7 @@ impl StateStore for DbStateStore {
             issuer: self.issuer.clone(),
             client_id: self.client_id.clone(),
             state,
+            inline: self.inline.clone(),
         };
         let plain = serde_json::to_string(&pending).map_err(|e| store_error(e.to_string()))?;
         db::insert_mcp_oauth_state(
@@ -511,12 +524,13 @@ async fn register_client(
 
 /// Discovers, registers (reusing a registration with the same authorization
 /// server and redirect URI) and mints a PKCE URL bound to a browser nonce.
-pub async fn start(
+pub(crate) async fn start(
     pool: &SqlitePool,
     key: &CredentialKey,
     integration_id: &str,
     server_url: &str,
     redirect_uri: &str,
+    inline: Option<InlineContext>,
 ) -> Result<Started, String> {
     let server = url::Url::parse(server_url).map_err(|e| e.to_string())?;
     let reach = Reach::for_server(&server);
@@ -575,6 +589,7 @@ pub async fn start(
         nonce_hash: digest(&nonce),
         issuer: found.issuer.clone(),
         client_id: client_id.clone(),
+        inline,
     });
     let scope_refs: Vec<&str> = found.scopes.iter().map(String::as_str).collect();
     let authorization_url = manager
@@ -618,6 +633,8 @@ pub enum CallbackError {
     IssuerMismatch,
     #[error("the authorization settings changed since this link was made; start again")]
     Superseded,
+    #[error("authorization is no longer available for this viewer or agent; start again")]
+    InlineContextChanged,
     #[error("{0}")]
     Exchange(String),
 }
@@ -626,9 +643,10 @@ pub enum CallbackError {
 /// but not yet consumed — a foreign browser cannot burn someone's link.
 async fn verified_state(
     pool: &SqlitePool,
+    key: &CredentialKey,
     state: &str,
     nonce_for: impl Fn(&str) -> Option<String>,
-) -> Result<String, CallbackError> {
+) -> Result<(String, String, Pending), CallbackError> {
     let hash = digest(state);
     let pending = db::peek_mcp_oauth_state(pool, &hash)
         .await
@@ -643,16 +661,27 @@ async fn verified_state(
     if nonce.is_none() || !bool::from(presented.as_bytes().ct_eq(pending.nonce_hash.as_bytes())) {
         return Err(CallbackError::NonceMismatch);
     }
-    Ok(hash)
+    let context = credentials::decrypt(key, &pending.encrypted_verifier)
+        .ok()
+        .and_then(|plain| serde_json::from_str(&plain).ok())
+        .ok_or_else(|| CallbackError::Exchange("authorization state unreadable".into()))?;
+    Ok((hash, pending.integration_id, context))
 }
 
 /// Drops a declined authorization's state, only for the browser that began it.
-pub async fn cancel(
+pub(crate) async fn cancel<F: Future<Output = bool>>(
     pool: &SqlitePool,
+    key: &CredentialKey,
     state: &str,
     nonce_for: impl Fn(&str) -> Option<String>,
+    inline_allowed: impl Fn(String, InlineContext) -> F,
 ) -> Result<(), CallbackError> {
-    let hash = verified_state(pool, state, nonce_for).await?;
+    let (hash, integration_id, pending) = verified_state(pool, key, state, nonce_for).await?;
+    if let Some(inline) = &pending.inline {
+        if !inline_allowed(integration_id.clone(), inline.clone()).await {
+            return Err(CallbackError::InlineContextChanged);
+        }
+    }
     let _ = db::take_mcp_oauth_state(pool, &hash).await;
     Ok(())
 }
@@ -671,26 +700,27 @@ fn check_issuer(record: &OAuthRecord, iss: Option<&str>) -> Result<(), CallbackE
 /// Redeems a callback: verifies the browser nonce, consumes the state (single
 /// use), checks the issuer, then exchanges the code with the PKCE verifier.
 /// Returns the integration the grant belongs to.
-pub async fn complete(
+pub(crate) async fn complete<F: Future<Output = bool>>(
     pool: &SqlitePool,
     key: &CredentialKey,
     state: &str,
     code: &str,
     iss: Option<&str>,
     nonce_for: impl Fn(&str) -> Option<String>,
+    inline_allowed: impl Fn(String, InlineContext) -> F,
 ) -> Result<String, CallbackError> {
-    let hash = verified_state(pool, state, nonce_for).await?;
-    let pending = db::take_mcp_oauth_state(pool, &hash)
+    let (hash, integration_id, pending_auth) = verified_state(pool, key, state, nonce_for).await?;
+    let lock = grant_lock(&integration_id);
+    let _held = lock.lock().await;
+    if let Some(inline) = &pending_auth.inline {
+        if !inline_allowed(integration_id.clone(), inline.clone()).await {
+            return Err(CallbackError::InlineContextChanged);
+        }
+    }
+    db::take_mcp_oauth_state(pool, &hash)
         .await
         .map_err(|e| CallbackError::Exchange(e.to_string()))?
         .ok_or(CallbackError::UnknownState)?;
-    let pending_auth: Pending = credentials::decrypt(key, &pending.encrypted_verifier)
-        .ok()
-        .and_then(|plain| serde_json::from_str(&plain).ok())
-        .ok_or_else(|| CallbackError::Exchange("authorization state unreadable".into()))?;
-    let integration_id = pending.integration_id;
-    let lock = grant_lock(&integration_id);
-    let _held = lock.lock().await;
     let stored = load(pool, key, &integration_id)
         .await
         .map_err(CallbackError::Exchange)?
@@ -703,6 +733,11 @@ pub async fn complete(
     let server = server_url(pool, &integration_id)
         .await
         .map_err(CallbackError::Exchange)?;
+    if let Some(inline) = &pending_auth.inline {
+        if url::Url::parse(&inline.server).ok().as_ref() != Some(&server) {
+            return Err(CallbackError::Superseded);
+        }
+    }
     let reach = Reach::for_server(&server);
     validate_metadata(&record.metadata, &record.issuer, reach).map_err(CallbackError::Exchange)?;
     let http = net::client(reach).map_err(CallbackError::Exchange)?;
@@ -719,6 +754,11 @@ pub async fn complete(
         .map_err(|e| {
             CallbackError::Exchange(format!("token exchange failed: {}", exchange_error(&e)))
         })?;
+    if let Some(inline) = &pending_auth.inline {
+        if !inline_allowed(integration_id.clone(), inline.clone()).await {
+            return Err(CallbackError::InlineContextChanged);
+        }
+    }
     let granted = token
         .scopes()
         .map(|s| s.iter().map(|s| s.to_string()).collect())
@@ -729,7 +769,61 @@ pub async fn complete(
         granted,
         Some(now_secs()),
     ));
-    if !save(pool, key, &integration_id, &record, Some(stored.version))
+    store_completed_grant(
+        pool,
+        key,
+        &integration_id,
+        &record,
+        stored.version,
+        pending_auth.inline.as_ref(),
+    )
+    .await?;
+    Ok(integration_id)
+}
+
+async fn store_completed_grant(
+    pool: &SqlitePool,
+    key: &CredentialKey,
+    integration_id: &str,
+    record: &OAuthRecord,
+    version: i64,
+    inline: Option<&InlineContext>,
+) -> Result<(), CallbackError> {
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(callback_db_error)?;
+    if let Some(inline) = inline {
+        // The write barrier also serializes membership changes in the user store.
+        if db::user_store::is_attached(&mut *tx)
+            .await
+            .map_err(callback_db_error)?
+            && !db::may_use_canvas(&mut *tx, &inline.canvas_id, &inline.user_id)
+                .await
+                .map_err(callback_db_error)?
+        {
+            return Err(CallbackError::InlineContextChanged);
+        }
+        if !super::waiters::inline_agent_can_authorize(
+            &mut *tx,
+            integration_id,
+            &inline.agent_id,
+            &inline.server,
+        )
+        .await
+        .map_err(callback_db_error)?
+        {
+            return Err(CallbackError::InlineContextChanged);
+        }
+        super::waiters::record(&mut tx, &inline.agent_id, integration_id)
+            .await
+            .map_err(callback_db_error)?;
+        // Startup replays connecting rows if we exit before the callback reconnects.
+        db::set_mcp_status(&mut *tx, integration_id, super::status::CONNECTING, None)
+            .await
+            .map_err(callback_db_error)?;
+    }
+    if !save(&mut *tx, key, integration_id, record, Some(version))
         .await
         .map_err(CallbackError::Exchange)?
     {
@@ -737,7 +831,13 @@ pub async fn complete(
             "authorization changed concurrently; start again".into(),
         ));
     }
-    Ok(integration_id)
+    tx.commit().await.map_err(callback_db_error)?;
+    Ok(())
+}
+
+fn callback_db_error(error: sqlx::Error) -> CallbackError {
+    tracing::warn!(%error, "mcp oauth: could not finalize grant");
+    CallbackError::Exchange("could not store authorization".into())
 }
 
 fn now_secs() -> u64 {
@@ -1092,6 +1192,87 @@ async fn revoke(record: &OAuthRecord) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn grant_commit_refuses_a_canvas_retired_after_context_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::config::DatabaseConfig {
+            path: dir.path().join("canvas.db").to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let store = dir.path().join("users.db");
+        let pool = db::user_store::open(&config, store.to_str(), db::DEFAULT_CANVAS_ID)
+            .await
+            .unwrap();
+        let viewer = db::create_user(&pool, "viewer").await.unwrap();
+        let canvas = db::create_canvas(&pool, "Shared", &viewer.id)
+            .await
+            .unwrap();
+        let agent = db::create_agent(&pool, "Agent", None, None, None, None, None, None, false)
+            .await
+            .unwrap();
+        let server = "https://mcp.example/mcp";
+        let config = serde_json::json!({"server_target": server, "server_kind": "http", "auth": "oauth", "status": "needs_authorization"}).to_string();
+        let row = db::create_attached_integration(
+            &pool,
+            &db::NewAttachedIntegration::by_agent("mcp", "Tools", &config, &agent.id),
+        )
+        .await
+        .unwrap();
+        let key = CredentialKey::from_secret("disposable-fixture-key");
+        let mut record = OAuthRecord {
+            metadata: Default::default(),
+            issuer: "https://as.example".into(),
+            server: server.into(),
+            client_id: "client".into(),
+            client_secret: None,
+            redirect_uri: "http://localhost/cb".into(),
+            scopes: vec![],
+            credentials: None,
+        };
+        assert!(save(&pool, &key, &row.id, &record, None).await.unwrap());
+        let original = db::get_mcp_oauth_record(&pool, &row.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let inline = InlineContext {
+            user_id: viewer.id,
+            agent_id: agent.id,
+            canvas_id: canvas.id,
+            server: server.into(),
+        };
+        assert!(
+            db::may_use_canvas(&pool, &inline.canvas_id, &inline.user_id)
+                .await
+                .unwrap()
+        );
+        assert!(db::retire_canvas(&pool, &inline.canvas_id, &inline.user_id)
+            .await
+            .unwrap());
+        record.credentials = Some(StoredCredentials::new(
+            "client".into(),
+            Some(
+                serde_json::from_value(
+                    serde_json::json!({"token_type":"bearer", "access_token":"fixture"}),
+                )
+                .unwrap(),
+            ),
+            vec![],
+            None,
+        ));
+        let result =
+            store_completed_grant(&pool, &key, &row.id, &record, original.1, Some(&inline)).await;
+        assert!(matches!(result, Err(CallbackError::InlineContextChanged)));
+        assert_eq!(
+            db::get_mcp_oauth_record(&pool, &row.id).await.unwrap(),
+            Some(original)
+        );
+        let waiters: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mcp_authorization_waiters")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(waiters, 0);
+    }
 
     #[test]
     fn challenge_params_parse_quoted_and_bare_values() {

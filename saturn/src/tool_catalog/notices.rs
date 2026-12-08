@@ -70,6 +70,7 @@ pub async fn drain_notices(
                 msg_type: None,
                 origin: HistoryOrigin::Runtime,
                 task_labels: Default::default(),
+                integration_ids: Vec::new(),
             },
         }));
     }

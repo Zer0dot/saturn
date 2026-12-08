@@ -1234,6 +1234,7 @@ mod timeline_projection_tests {
     }
     fn row(seq: i64, at: f64) -> HistoryEntry {
         HistoryEntry {
+            integration_ids: Vec::new(),
             origin: None,
             msg_type: None,
             message_id: None,
@@ -1474,6 +1475,7 @@ mod timeline_projection_tests {
     }
     fn tool(seq: i64, at: f64, completed: bool) -> HistoryEntry {
         HistoryEntry {
+            integration_ids: Vec::new(),
             origin: None,
             msg_type: None,
             message_id: None,
@@ -2334,6 +2336,7 @@ mod projection_tests {
             snapshot: HistorySnapshot {
                 entries: vec![
                     HistoryEntry {
+                        integration_ids: Vec::new(),
                         origin: None,
                         msg_type: None,
                         message_id: None,
@@ -2344,6 +2347,7 @@ mod projection_tests {
                         from: None,
                     },
                     HistoryEntry {
+                        integration_ids: Vec::new(),
                         origin: Some(crate::models::HistoryOrigin::User),
                         msg_type: Some(crate::models::HistorySourceType::Standard),
                         message_id: Some("own-message".into()),

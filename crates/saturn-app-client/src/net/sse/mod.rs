@@ -646,7 +646,9 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
         SseEvent::GithubAuthModeChanged { mode, by_user_id } => {
             handle_github_auth_mode_changed(ctx, mode, by_user_id)
         }
-        SseEvent::IntegrationCreated { agent_id, .. } => handle_integration_created(ctx, agent_id),
+        SseEvent::IntegrationCreated { agent_id, id } => {
+            handle_integration_created(ctx, agent_id, id)
+        }
         SseEvent::IntegrationUpdated { id, agent_id, .. } => {
             handle_integration_updated(ctx, id, agent_id)
         }
@@ -663,8 +665,21 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
             id,
             agent_id,
             integration_name,
-        } => handle_integration_authorization_required(ctx, id, agent_id, integration_name),
-        SseEvent::TriggerFired { agent_id, .. } => handle_trigger_fired(ctx, agent_id),
+            inline,
+        } => handle_integration_authorization_required(ctx, id, agent_id, integration_name, inline),
+        SseEvent::TriggerFired {
+            agent_id,
+            kind,
+            integration_id,
+        } => {
+            let mut integrations = ctx.integrations;
+            handle_trigger_fired(
+                &mut integrations.write(),
+                &agent_id,
+                &kind,
+                integration_id.as_deref(),
+            );
+        }
         SseEvent::DispatcherPaused { paused_since } => handle_dispatcher_paused(ctx, paused_since),
         SseEvent::DispatcherResumed => handle_dispatcher_resumed(ctx),
         SseEvent::ProviderKeyUpdated { provider, kind, .. } => {

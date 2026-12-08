@@ -637,6 +637,19 @@ pub fn HistoryView(agent_id: String) -> Element {
 
     let history_inputs = use_history_inputs(entries, graph, current_user);
     let display_items = use_memo(move || history_inputs.read().project());
+    let integration_targets = use_memo(move || {
+        if entries
+            .read()
+            .iter()
+            .any(|row| !row.tool_integration_ids().is_empty())
+        {
+            Some(current_agent())
+        } else {
+            None
+        }
+    });
+    let integration_lookup =
+        crate::components::integrations::embeds::use_embed_lookup(integration_targets);
     // Read at the top level, not inside block-wrapped rsx below, or reactivity
     // tracking silently fails and the "Sending…" bubble only updates on
     // unrelated re-renders.
@@ -728,6 +741,7 @@ pub fn HistoryView(agent_id: String) -> Element {
                     child_expanded: expanded_children(item, &expanded_rows),
                     key: "{item_key}",
                     item: item.clone(),
+                    integration_lookup,
                     item_key: item_key.clone(),
                     agent_id: agent_id.clone(),
                     agent_is_fork,
@@ -1088,6 +1102,7 @@ mod reconcile_match_tests {
 
     fn user_entry(body_with_envelope: &str) -> HistoryEntry {
         HistoryEntry {
+            integration_ids: Vec::new(),
             origin: None,
             msg_type: None,
             message_id: None,
@@ -1403,6 +1418,7 @@ mod reconcile_match_tests {
         // Attachment-only rows have no text part; they must still count as a
         // fresh row so their bubble releases instead of ghosting.
         let entry = HistoryEntry {
+            integration_ids: Vec::new(),
             origin: None,
             msg_type: None,
             message_id: None,
@@ -1500,6 +1516,7 @@ mod projection_tests {
     fn root() -> Element {
         let entries = use_signal(|| {
             vec![HistoryEntry {
+                integration_ids: Vec::new(),
                 origin: None,
                 msg_type: None,
                 message_id: None,

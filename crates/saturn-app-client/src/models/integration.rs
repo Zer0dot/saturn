@@ -222,6 +222,16 @@ pub struct IntegrationSummary {
     pub enabled: Option<bool>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct IntegrationEmbed {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub status: String,
+    #[serde(default)]
+    pub can_authorize: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

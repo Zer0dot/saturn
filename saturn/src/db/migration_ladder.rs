@@ -311,3 +311,30 @@ async fn catalog_marker_failure_rolls_back_shapes_and_can_retry() {
         .unwrap();
     run_migrations(&pool).await.unwrap();
 }
+
+#[tokio::test]
+async fn mcp_waiter_migration_marker_failure_rolls_back_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = DatabaseConfig {
+        path: dir.path().join("waiters.db").to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let pool = create_pool(&cfg).await.unwrap();
+    run_migrations_through(&pool, 38).await.unwrap();
+    sqlx::query("CREATE TRIGGER fail_waiter_marker BEFORE INSERT ON schema_migrations WHEN NEW.id=39 BEGIN SELECT RAISE(ABORT,'fixture'); END")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let before = schema(&pool).await;
+    assert!(run_migrations(&pool).await.is_err());
+    pool.close().await;
+    let pool = create_pool(&cfg).await.unwrap();
+    assert_eq!(max_applied(&pool).await, 38);
+    assert_eq!(schema(&pool).await, before);
+    sqlx::query("DROP TRIGGER fail_waiter_marker")
+        .execute(&pool)
+        .await
+        .unwrap();
+    run_migrations(&pool).await.unwrap();
+    assert_eq!(max_applied(&pool).await, LATEST_MIGRATION_ID);
+}

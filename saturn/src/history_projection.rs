@@ -113,6 +113,31 @@ fn legacy_compaction(entry: &Value) -> bool {
         .is_some_and(|count| !count.is_empty() && count.bytes().all(|ch| ch.is_ascii_digit()))
 }
 
+pub(crate) fn integration_ids(entry: &Value) -> Vec<String> {
+    if entry.get("role").and_then(Value::as_str) != Some("Tool") {
+        return Vec::new();
+    }
+    entry
+        .get("integration_ids")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+pub(crate) fn set_integration_ids(entry: &mut Value, ids: &[String]) {
+    let is_tool = entry.get("role").and_then(Value::as_str) == Some("Tool");
+    if let Some(object) = entry.as_object_mut() {
+        if is_tool && !ids.is_empty() {
+            object.insert("integration_ids".into(), serde_json::json!(ids));
+        } else {
+            object.remove("integration_ids");
+        }
+    }
+}
+
 pub(crate) fn stamp(entry: &mut Value, from: Option<&str>, row: &crate::db::AppendedHistoryRow) {
     if let Some(object) = entry.as_object_mut() {
         object.insert("created_at".into(), row.created_at.into());
@@ -128,6 +153,7 @@ pub(crate) fn stamp(entry: &mut Value, from: Option<&str>, row: &crate::db::Appe
             object.insert("message_id".into(), id.clone().into());
         }
         crate::tools::task_metadata::project(entry, &row.task_labels);
+        set_integration_ids(entry, &row.integration_ids);
     }
 }
 

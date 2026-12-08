@@ -58,8 +58,8 @@ pub async fn list_canvases_for(
 
 /// Unknown legacy canvases are open, but retirement must never fall back
 /// to "unknown" after the active row disappears.
-pub async fn may_use_canvas(
-    pool: &SqlitePool,
+pub async fn may_use_canvas<'e>(
+    executor: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
     canvas_id: &str,
     user_id: &str,
 ) -> Result<bool, sqlx::Error> {
@@ -72,7 +72,7 @@ pub async fn may_use_canvas(
     )
     .bind(canvas_id)
     .bind(user_id)
-    .fetch_one(pool)
+    .fetch_one(executor)
     .await
 }
 

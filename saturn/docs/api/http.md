@@ -1446,6 +1446,7 @@ Open agent→agent callbacks across the canvas for the Work Map. Callbacks are a
 ```
 
 - `seq`: monotonic per-agent insertion order — the authoritative ordering key (`created_at` is second-precision and ties). Not dense (gaps are normal); values are never reused: rows re-inserted by compaction get fresh, still-ascending values, and existing values are preserved verbatim across backup/restore. Matches the `seq` on the corresponding `agent.history_updated` SSE entry. Note that compaction *replaces* history (old entries disappear and the surviving tail is re-issued under new seqs) — refetch on `agent.compaction_completed` rather than diffing by seq across it.
+- `integration_ids` (optional array): integration references from a trusted tool outcome, also present in the matching SSE entry. Resolve current metadata through `GET /agents/{id}/integration-embeds`.
 - `from`: identifies the source — `"user:<id>:<name>"` for human messages (e.g. `"user:abc123:Alice"`), `"system"` for system-generated messages, `"self"` for the agent's own responses/tool results, `"self:delivered"` for a legacy embedded artifact materialized behind the authenticated files endpoint, or `"<agent_id>:<title>"` for messages from other agents.
 
 A reply the provider cut short at its output-token ceiling is followed by a `"system"`-labelled, `user`-role row telling the agent its reply was truncated, and the same turn continues once automatically (the continuation counts against `max_tool_rounds`). The fragment itself is kept as the preceding `"self"` row, unless it has no text and no tool call (e.g. thinking cut before its signature), which is dropped. A tool call whose arguments were cut off is not run: it is stored with `{}` arguments and answered with a tool error asking for a smaller resend, which uses that one continuation. If the continuation is cut short too, the turn ends with the notice as the last row. An ephemeral fork answers with every text segment of the turn joined across the notice and cut-off tool rows; when the turn still ended truncated, the answer ends with `[Reply cut off at the output limit.]`.
@@ -2056,6 +2057,10 @@ The `integration.test_failed` SSE event is emitted on any failure, but its `reas
 
 **SSRF guards:** the URL must be `http`/`https` and resolve to a public IP, or to an address the user has approved for this agent (see [Private-host approvals](#private-host-approvals)). Redirects are disabled. The headers `Authorization`, `Cookie`, `Host`, and any `Proxy-*` are stripped from the configured `headers` map before the upstream call.
 
+### GET `/agents/{id}/integration-embeds`
+
+Returns `[{"id":"…","name":"…","kind":"…","status":"…","can_authorize":true}]` for integrations currently attached to the agent. Uses the same status values as Settings. Requires access to the agent's canvas; this route returns no configuration, credentials, or consent URLs.
+
 ### Remote MCP OAuth
 
 `POST /integrations/{id}/mcp/authorize` (session + operator authority, same-origin) starts an
@@ -2070,6 +2075,11 @@ server URL.
 { "authorization_url": "https://auth.example/authorize?...", "expires_in": 600,
   "authorization_server": "auth.example", "server": "mcp.example" }
 ```
+
+Chat passes `?agent_id=<uuid>` on explicit authorization. The integration must still be
+attached to that live persistent agent and waiting for authorization (`409 not_awaiting_authorization`
+otherwise). The viewer and agent are checked again at callback. When the integration actually
+connects, Saturn notifies the waiting agent without replaying any tool call.
 
 `authorization_server` and `server` are the hosts the user is about to trust; clients show both.
 Discovery is bound: the metadata `issuer` must equal the issuer the protected-resource metadata

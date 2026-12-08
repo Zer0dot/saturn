@@ -17,6 +17,7 @@
     --color-amber-200: #f5e0b8;
     --color-amber-300: #d4a857;
     --color-amber-400: #e89a3c;
+    --color-amber-500: #cf8830;
     --color-amber-700: #8a5820;
     --color-amber-800: #5c3a14;
     --color-amber-900: #3c2a14;
@@ -94,6 +95,9 @@
     --color-good: #5ec27a;
     --color-hot: #ff9a3c;
     --color-bg: #0a0d12;
+    --color-bg-2: #0e131c;
+    --color-surface: #141a24;
+    --color-surface-2: #1b2330;
   }
 }
 @layer base {
@@ -1085,6 +1089,9 @@
   .bg-amber-400 {
     background-color: var(--color-amber-400);
   }
+  .bg-amber-500 {
+    background-color: var(--color-amber-500);
+  }
   .bg-amber-800 {
     background-color: var(--color-amber-800);
   }
@@ -1732,6 +1739,9 @@
   .text-gray-700 {
     color: var(--color-gray-700);
   }
+  .text-gray-950 {
+    color: var(--color-gray-950);
+  }
   .text-green-400 {
     color: var(--color-green-400);
   }
@@ -2147,6 +2157,13 @@
     &:hover {
       @media (hover: hover) {
         background-color: var(--color-amber);
+      }
+    }
+  }
+  .hover\:bg-amber-400 {
+    &:hover {
+      @media (hover: hover) {
+        background-color: var(--color-amber-400);
       }
     }
   }

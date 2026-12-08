@@ -152,6 +152,8 @@ pub struct HistoryEntry {
     pub message_id: Option<String>,
     pub role: String,
     pub content: Value,
+    #[serde(default)]
+    pub integration_ids: Vec<String>,
     pub created_at: f64,
     /// Monotonic per-agent insertion order (SQLite rowid, AUTOINCREMENT); authoritative ordering/dedup key. Not dense (gaps are normal); values are never reused, even after deletes or backup/restore. Compaction *replaces* history — old rows vanish and the surviving tail is re-issued under new, higher seqs — so refetch on the invalidation bump rather than diffing seqs across it. Absent on older Saturn (fall back to full-equality dedup).
     #[serde(default)]
@@ -159,6 +161,16 @@ pub struct HistoryEntry {
     /// "user", "system", or an agent UUID; optional on older Saturn versions.
     #[serde(default)]
     pub from: Option<String>,
+}
+
+impl HistoryEntry {
+    pub fn tool_integration_ids(&self) -> &[String] {
+        if self.role.eq_ignore_ascii_case("tool") {
+            &self.integration_ids
+        } else {
+            &[]
+        }
+    }
 }
 
 #[cfg(test)]

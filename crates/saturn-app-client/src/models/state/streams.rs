@@ -306,6 +306,7 @@ mod lost_fresh_tests {
 
     fn row(from: &str, content: &str, seq: i64) -> HistoryEntry {
         HistoryEntry {
+            integration_ids: Vec::new(),
             origin: None,
             msg_type: None,
             message_id: None,
@@ -368,6 +369,7 @@ mod merge_history_tests {
 
     fn entry(seq: Option<i64>, content: &str, ts: f64) -> HistoryEntry {
         HistoryEntry {
+            integration_ids: Vec::new(),
             origin: None,
             msg_type: None,
             message_id: None,
@@ -525,6 +527,7 @@ mod history_cache_stream_tests {
 
     fn row(seq: i64) -> HistoryEntry {
         HistoryEntry {
+            integration_ids: Vec::new(),
             origin: None,
             msg_type: None,
             message_id: None,
@@ -628,6 +631,7 @@ mod page_admission_race_tests {
 
     fn row(seq: i64) -> HistoryEntry {
         HistoryEntry {
+            integration_ids: Vec::new(),
             origin: None,
             msg_type: None,
             message_id: None,

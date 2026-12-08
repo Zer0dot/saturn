@@ -57,7 +57,11 @@ fn validate_url(raw: &str) -> Result<(String, Vec<String>), String> {
     Ok((template, names))
 }
 
-pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
+pub async fn exec(
+    ctx: &ToolContext<'_>,
+    args: &Value,
+    activity: Option<&mut super::ToolActivity>,
+) -> ToolResult {
     let name = match mcp_name(args) {
         Ok(n) => n,
         Err(msg) => return ToolResult::Error(msg),
@@ -173,7 +177,12 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         credential_key: ctx.credential_key.clone(),
         url_secrets: HashMap::new(),
     };
-    match ctx.mcp.register_remote(spec).await {
+    let result = if activity.is_some() {
+        ctx.mcp.register_remote_for_tool(spec).await
+    } else {
+        ctx.mcp.register_remote(spec).await
+    };
+    match result {
         Ok(tools) => {
             let rows = crate::db::get_integrations_for_agent(ctx.pool, ctx.agent_id)
                 .await
@@ -194,11 +203,19 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                 ),
             }))
         }
-        Err(McpError::NeedsAuthorization(_)) => ToolResult::Success(json!({
-            "status": McpStatus::NeedsAuthorization,
-            "integration_id": integration.id,
-            "note": remote::needs_authorization_message(name),
-        })),
+        Err(McpError::NeedsAuthorization(_)) => {
+            let note = if let Some(activity) = activity {
+                activity.awaiting_authorization.push(integration.id.clone());
+                format!("{name} needs the user to authorize it in chat. End your turn; Saturn will let you know when it connects.")
+            } else {
+                remote::needs_authorization_message(name)
+            };
+            ToolResult::Success(json!({
+                "status": McpStatus::NeedsAuthorization,
+                "integration_id": integration.id,
+                "note": note,
+            }))
+        }
         Err(e) => ToolResult::Error(format!(
             "Remote MCP integration '{name}' was created but did not connect yet: {e}. \
              Saturn keeps retrying in the background; its tools appear once it connects."

@@ -4,11 +4,13 @@ use crate::models::*;
 
 use super::SseSignals;
 
-pub(super) fn handle_integration_created(ctx: SseSignals, agent_id: String) {
+pub(super) fn handle_integration_created(ctx: SseSignals, agent_id: String, id: Option<String>) {
     let SseSignals {
         mut integrations, ..
     } = ctx;
-    integrations.write().invalidate_agent(&agent_id);
+    let mut state = integrations.write();
+    state.invalidate_agent(&agent_id);
+    state.embeds.invalidate(id.as_deref(), Some(&agent_id));
 }
 
 pub(super) fn handle_integration_updated(ctx: SseSignals, id: String, agent_id: String) {
@@ -18,6 +20,7 @@ pub(super) fn handle_integration_updated(ctx: SseSignals, id: String, agent_id: 
     let mut s = integrations.write();
     s.details.remove(&id);
     s.invalidate_agent(&agent_id);
+    s.embeds.invalidate(Some(&id), None);
 }
 
 pub(super) fn handle_integration_detached(ctx: SseSignals, id: String, agent_id: String) {
@@ -33,6 +36,7 @@ fn apply_integration_detached(state: &mut IntegrationsState, id: &str, agent_id:
     }
     // Detachment changes one membership, not the shared definition.
     state.invalidate_agent(agent_id);
+    state.embeds.invalidate(Some(id), Some(agent_id));
 }
 
 pub(super) fn handle_integration_deleted(ctx: SseSignals, id: String, agent_id: String) {
@@ -42,13 +46,20 @@ pub(super) fn handle_integration_deleted(ctx: SseSignals, id: String, agent_id: 
     let mut s = integrations.write();
     s.forget(&id);
     s.invalidate_agent(&agent_id);
+    s.embeds.invalidate(Some(&id), None);
 }
 
-pub(super) fn handle_trigger_fired(ctx: SseSignals, agent_id: String) {
-    let SseSignals {
-        mut integrations, ..
-    } = ctx;
-    integrations.write().invalidate_agent(&agent_id);
+pub(super) fn handle_trigger_fired(
+    state: &mut IntegrationsState,
+    agent_id: &str,
+    kind: &str,
+    integration_id: Option<&str>,
+) {
+    state.invalidate_agent(agent_id);
+    // Watcher status changes are emitted after its poll write, not on delivery.
+    if kind != "watcher" {
+        state.embeds.invalidate(integration_id, None);
+    }
 }
 
 pub(super) fn handle_integration_test_failed(ctx: SseSignals, reason: String) {
@@ -290,6 +301,29 @@ pub(super) fn handle_models_updated(ctx: SseSignals) {
 }
 
 #[cfg(test)]
+mod trigger_tests {
+    use super::*;
+
+    #[test]
+    fn webhook_and_schedule_fires_invalidate_embeds_beyond_the_delivery_target() {
+        let mut state = IntegrationsState::default();
+        for (kind, id, expected) in [
+            ("webhook", "hook", 1),
+            ("schedule", "timer", 2),
+            ("watcher", "poll", 2),
+        ] {
+            handle_trigger_fired(&mut state, "delivery-fork", kind, Some(id));
+            assert_eq!(state.embeds.revision, expected, "{kind}");
+        }
+        assert_eq!(state.invalidations["delivery-fork"], 3);
+        assert!(!state.embeds.row_is_current("hook", "viewer", 0));
+        assert!(!state.embeds.row_is_current("timer", "viewer", 0));
+        assert!(state.embeds.row_is_current("poll", "viewer", 0));
+        assert!(state.embeds.row_is_current("mcp", "viewer", 0));
+    }
+}
+
+#[cfg(test)]
 mod integration_detached_tests {
     use super::*;
 
@@ -391,11 +425,13 @@ mod tier_heal_notice_tests {
     }
 }
 
-fn authorization_toast(name: &str) -> String {
-    format!(
-        "“{name}” needs you to sign in. Open it from its agent card or Settings → \
+fn authorization_toast(name: &str, inline: bool) -> Option<String> {
+    (!inline).then(|| {
+        format!(
+            "“{name}” needs you to sign in. Open it from its agent card or Settings → \
          Integrations and click Authorize."
-    )
+        )
+    })
 }
 
 pub(super) fn handle_integration_authorization_required(
@@ -403,6 +439,7 @@ pub(super) fn handle_integration_authorization_required(
     id: String,
     agent_id: String,
     integration_name: String,
+    inline: bool,
 ) {
     let SseSignals {
         mut integrations,
@@ -413,15 +450,32 @@ pub(super) fn handle_integration_authorization_required(
         let mut s = integrations.write();
         s.details.remove(&id);
         s.invalidate_agent(&agent_id);
+        s.embeds.invalidate(Some(&id), None);
     }
-    toasts
-        .write()
-        .push(ToastKind::Info, authorization_toast(&integration_name));
+    if let Some(message) = authorization_toast(&integration_name, inline) {
+        toasts.write().push(ToastKind::Info, message);
+    }
 }
 
 #[cfg(test)]
 mod authorization_tests {
     use super::*;
+
+    #[test]
+    fn authoritative_inline_authorization_outcomes_do_not_also_toast() {
+        let event: SseEvent = serde_json::from_str(
+            r#"{"type":"integration_authorization_required","id":"i1","agent_id":"a1","integration_name":"linear","inline":true}"#,
+        ).unwrap();
+        let SseEvent::IntegrationAuthorizationRequired {
+            integration_name,
+            inline,
+            ..
+        } = event
+        else {
+            panic!("expected the authorization event");
+        };
+        assert_eq!(authorization_toast(&integration_name, inline), None);
+    }
 
     #[test]
     fn the_authorization_event_parses_and_names_the_integration() {
@@ -431,10 +485,10 @@ mod authorization_tests {
         .unwrap();
         assert!(matches!(
             event,
-            SseEvent::IntegrationAuthorizationRequired { ref integration_name, .. }
+            SseEvent::IntegrationAuthorizationRequired { ref integration_name, inline: false, .. }
                 if integration_name == "linear"
         ));
-        let toast = authorization_toast("linear");
+        let toast = authorization_toast("linear", false).unwrap();
         assert!(
             toast.contains("linear") && toast.contains("Authorize"),
             "{toast}"

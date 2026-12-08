@@ -10,7 +10,7 @@ use genai::chat::{
     ChatMessage, ChatOptions, ChatRequest, ChatStreamEvent, ContentPart, MessageContent, StreamEnd,
     ToolResponse,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
@@ -18,9 +18,9 @@ use tracing::{debug, info, warn};
 use super::message_builder::build_tool_results_message;
 use super::utilities::{
     args_fingerprint, cap_tool_response, check_failed_call_cap, check_send_message_dup_cap,
-    interrupted_tool_result_payload, is_refusal_stop, is_truncated_stop, partial_turn_to_save,
-    prepare_request_messages, record_tool_outcome, redact_tool_args, stub_cut_off_tool_calls,
-    truncation_notice, CUT_OFF_TOOL_ERROR, TURN_MAX_OUTPUT_TOKENS,
+    emit_history_entry, interrupted_tool_result_payload, is_refusal_stop, is_truncated_stop,
+    partial_turn_to_save, prepare_request_messages, record_tool_outcome, redact_tool_args,
+    stub_cut_off_tool_calls, truncation_notice, CUT_OFF_TOOL_ERROR, TURN_MAX_OUTPUT_TOKENS,
 };
 use super::{ExecutorContext, ExecutorError};
 
@@ -515,6 +515,7 @@ impl ExecutorContext {
         let max_tool_rounds = self.tools_config.max_tool_rounds;
         let send_message_dup_cap = self.tools_config.max_same_target_send_messages_per_turn;
         let mut tool_round = 0;
+        let mut shown_integrations = HashSet::new();
         // Turn-scoped counter (key: "send_message:{to_agent}") closing the
         // runaway-loop attractor where repeated "queued" successes trigger
         // more sends; over-cap calls get a synthetic Error to stop the LLM.
@@ -886,6 +887,7 @@ impl ExecutorContext {
                 watcher_runtime: &self.watcher_runtime,
             };
             let mut tool_responses = Vec::new();
+            let mut activity = tools::ToolActivity::default();
             let mut pending_binary_parts: Vec<ContentPart> = Vec::new();
             // Parallel to `pending_binary_parts`: real source path per part.
             let mut pending_binary_src_paths: Vec<String> = Vec::new();
@@ -948,16 +950,24 @@ impl ExecutorContext {
                         .map_err(ToolResult::Error)
                     };
                     let latch = interrupt_rx.clone();
-                    let dispatch = |approved| {
+                    let activity = &mut activity;
+                    let dispatch_args_ref = &dispatch_args;
+                    let (tool_ctx, mcp_namespace_map) = (&tool_ctx, &mcp_namespace_map);
+                    let dispatch = move |approved| {
                         let run = Box::pin(tools::agent_fs::with_approved_target(
                             approved,
-                            tools::execute_tool(&tool_ctx, &call.fn_name, &dispatch_args),
+                            tools::execute_tool_with_activity(
+                                tool_ctx,
+                                &call.fn_name,
+                                dispatch_args_ref,
+                                Some(activity),
+                            ),
                         ));
-                        async {
+                        async move {
                             if call.fn_name == "use_tool" {
                                 let mut gate =
-                                    self.approval_broker(agent, transcript, &mcp_namespace_map);
-                                gate.interrupt = Some(latch.clone());
+                                    self.approval_broker(agent, transcript, mcp_namespace_map);
+                                gate.interrupt = Some(latch);
                                 crate::approval::with_broker(gate, run).await
                             } else {
                                 run.await
@@ -1062,8 +1072,34 @@ impl ExecutorContext {
             // Save tool results (includes synthetic "interrupted" entries
             // when tool_loop_interrupted — keeps tool_use/tool_result balance).
             let tool_msg = build_tool_results_message(tool_responses.clone());
-            self.history_append_and_emit(&agent.id, &tool_msg, None, "self")
+            let mut waiters = HashSet::new();
+            activity
+                .awaiting_authorization
+                .retain(|id| waiters.insert(id.clone()));
+            activity
+                .shown_integrations
+                .extend(activity.awaiting_authorization.iter().cloned());
+            activity
+                .shown_integrations
+                .retain(|id| shown_integrations.insert(id.clone()));
+            if activity.shown_integrations.is_empty() && activity.awaiting_authorization.is_empty()
+            {
+                self.history_append_and_emit(&agent.id, &tool_msg, None, "self")
+                    .await?;
+            } else {
+                let row = db::append_tool_activity(
+                    &self.pool,
+                    &agent.id,
+                    &tool_msg,
+                    activity.shown_integrations,
+                    &activity.awaiting_authorization,
+                )
                 .await?;
+                emit_history_entry(&self.events, &agent.id, &tool_msg, "self", &row);
+                for id in &activity.awaiting_authorization {
+                    self.mcp.notify_authorization_waiters(id).await;
+                }
+            }
 
             // Assistant + tool_results are saved, so the balance already holds.
             if let Some(cause) = tool_loop_interrupted {

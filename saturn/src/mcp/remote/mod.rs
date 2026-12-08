@@ -7,10 +7,11 @@
 pub mod net;
 pub mod oauth;
 pub mod url_secret;
+pub mod waiters;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use axum::http::{HeaderName, HeaderValue};
 use futures::stream::BoxStream;
@@ -57,6 +58,17 @@ pub struct RemoteSpec {
 /// True when the integration row is a remote (Streamable HTTP) server.
 pub fn is_remote(row: &db::Integration) -> bool {
     row.config.get("server_kind").and_then(|v| v.as_str()) == Some("http")
+}
+
+pub fn is_oauth_remote(row: &db::Integration) -> bool {
+    row.kind == "mcp"
+        && is_remote(row)
+        && row.config.get("auth").and_then(|v| v.as_str()) != Some("bearer")
+}
+
+pub(crate) fn needs_authorization(row: &db::Integration) -> bool {
+    is_oauth_remote(row)
+        && row.config.get("status").and_then(|v| v.as_str()) == Some(status::NEEDS_AUTHORIZATION)
 }
 
 /// The spec a stored remote row starts from; bearer rows decrypt their token.
@@ -468,20 +480,61 @@ fn actor(row: &db::Integration) -> IntegrationActor {
 }
 
 impl McpSupervisor {
+    fn remote_transition(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .inner
+            .remote_transitions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = locks.get(id).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(id.to_string(), Arc::downgrade(&lock));
+        lock
+    }
+
     /// Connects a remote server, mirroring connecting → connected | error |
     /// needs_authorization into the row; returns its tool catalog. A failed
     /// connect keeps retrying in the background with backoff.
     pub async fn register_remote(&self, spec: RemoteSpec) -> Result<Vec<McpTool>, McpError> {
-        let result = self.connect_and_track(&spec).await;
-        if matches!(&result, Err(e) if !matches!(e, McpError::NeedsAuthorization(_))) {
+        self.register_remote_with_origin(spec, false).await
+    }
+
+    pub async fn register_remote_for_tool(
+        &self,
+        spec: RemoteSpec,
+    ) -> Result<Vec<McpTool>, McpError> {
+        self.register_remote_with_origin(spec, true).await
+    }
+
+    async fn register_remote_with_origin(
+        &self,
+        spec: RemoteSpec,
+        inline: bool,
+    ) -> Result<Vec<McpTool>, McpError> {
+        let transition = self.remote_transition(&spec.integration_id);
+        let _held = transition.lock().await;
+        let result = self.connect_and_track(&spec, inline).await;
+        if matches!(&result, Err(e) if !matches!(e, McpError::NeedsAuthorization(_) | McpError::NotRegistered(_)))
+        {
             self.retry_remote(spec);
         }
         result
     }
 
-    async fn connect_and_track(&self, spec: &RemoteSpec) -> Result<Vec<McpTool>, McpError> {
+    // The caller holds the transition lock through handshake and status changes.
+    async fn connect_and_track(
+        &self,
+        spec: &RemoteSpec,
+        inline: bool,
+    ) -> Result<Vec<McpTool>, McpError> {
         let pool = &self.inner.pool;
         let int_id = spec.integration_id.clone();
+        if !self.row_exists(&int_id).await {
+            return Err(McpError::NotRegistered(int_id));
+        }
         let _ = db::set_mcp_status(pool, &int_id, status::CONNECTING, None).await;
         match self.connect_remote(spec).await {
             Ok(handle) => {
@@ -496,12 +549,16 @@ impl McpSupervisor {
                     return Err(McpError::NotRegistered(int_id));
                 }
                 let _ = db::set_mcp_status(pool, &int_id, status::CONNECTED, Some(None)).await;
+                self.drain_authorization_waiters(&int_id).await;
                 Ok(tools)
             }
-            Err(McpError::NeedsAuthorization(_)) => Err(self
-                .park_for_authorization(&int_id, None)
-                .await
-                .unwrap_or_else(|| McpError::NeedsAuthorization(String::new()))),
+            Err(McpError::NeedsAuthorization(_)) => {
+                let inline = inline
+                    || waiters::has_reachable_waiter(pool, &int_id)
+                        .await
+                        .unwrap_or(false);
+                Err(self.set_authorization_required(&int_id, inline).await)
+            }
             Err(e) => {
                 let msg = e.to_string();
                 let _ = db::set_mcp_status(pool, &int_id, status::ERROR, Some(Some(&msg))).await;
@@ -560,6 +617,8 @@ impl McpSupervisor {
                 _ = tokio::time::sleep(wait) => {}
                 _ = stop.notified() => return,
             }
+            let transition = self.remote_transition(&spec.integration_id);
+            let _held = transition.lock().await;
             let Ok(Some(row)) = db::get_integration(&pool, &spec.integration_id).await else {
                 return;
             };
@@ -576,13 +635,13 @@ impl McpSupervisor {
             let Ok(current) = spec_from_row(&pool, &spec.credential_key, &row).await else {
                 continue;
             };
-            match self.connect_and_track(&current).await {
+            match self.connect_and_track(&current, false).await {
                 Ok(_) => {
                     self.announce(&row, None).await;
                     info!(integration_id = %row.id, attempt, "mcp remote: reconnected");
                     return;
                 }
-                Err(McpError::NeedsAuthorization(_)) => return,
+                Err(McpError::NeedsAuthorization(_) | McpError::NotRegistered(_)) => return,
                 Err(_) => {}
             }
         }
@@ -663,7 +722,7 @@ impl McpSupervisor {
 
     /// Emits `integration.updated`, plus `integration.authorization_required`
     /// when `parked` names the integration.
-    async fn announce(&self, row: &db::Integration, parked: Option<&str>) {
+    async fn announce(&self, row: &db::Integration, parked: Option<(&str, bool)>) {
         let Some(events) = &self.inner.events else {
             return;
         };
@@ -683,40 +742,48 @@ impl McpSupervisor {
                 by: actor(row),
             },
         );
-        if let Some(name) = parked {
+        if let Some((name, inline)) = parked {
             crate::events::emit(
                 events,
                 SystemEvent::IntegrationAuthorizationRequired {
                     id: row.id.clone(),
                     agent_id,
                     integration_name: name.to_string(),
+                    inline,
                 },
             );
         }
     }
 
-    /// Drops the connection, flips the row to `needs_authorization` and
-    /// announces it. With `origin`, only the connection that raised that flag
-    /// is parked; `None` comes back when a newer connection replaced it.
+    /// Only park the connection that raised this flag, not a newer handle.
     pub(super) async fn park_for_authorization(
         &self,
         integration_id: &str,
-        origin: Option<&Arc<AtomicBool>>,
+        origin: &Arc<AtomicBool>,
+        inline: bool,
     ) -> Option<McpError> {
-        let pool = &self.inner.pool;
-        {
-            let mut handles = self.inner.handles.write().await;
-            if let Some(flag) = origin {
-                let same = handles
-                    .get(integration_id)
-                    .and_then(|h| h.needs_auth.as_ref())
-                    .is_some_and(|current| Arc::ptr_eq(current, flag));
-                if !same {
-                    return None;
-                }
-            }
-            handles.remove(integration_id);
+        let transition = self.remote_transition(integration_id);
+        let _held = transition.lock().await;
+        let same = self
+            .inner
+            .handles
+            .read()
+            .await
+            .get(integration_id)
+            .and_then(|h| h.needs_auth.as_ref())
+            .is_some_and(|current| Arc::ptr_eq(current, origin));
+        if !same {
+            return self.authorization_error(integration_id).await;
         }
+        Some(
+            self.set_authorization_required(integration_id, inline)
+                .await,
+        )
+    }
+
+    async fn set_authorization_required(&self, integration_id: &str, inline: bool) -> McpError {
+        let pool = &self.inner.pool;
+        // Publish the state before competing callers can observe no handle.
         let _ = db::set_mcp_status(
             pool,
             integration_id,
@@ -724,16 +791,55 @@ impl McpSupervisor {
             Some(None),
         )
         .await;
-        let row = db::get_integration(pool, integration_id)
+        self.inner.handles.write().await.remove(integration_id);
+        let Ok(Some(row)) = db::get_integration(pool, integration_id).await else {
+            return McpError::NotRegistered(integration_id.to_string());
+        };
+        self.announce(&row, Some((&row.title, inline))).await;
+        McpError::NeedsAuthorization(needs_authorization_message(&row.title))
+    }
+
+    pub(super) async fn authorization_error(&self, integration_id: &str) -> Option<McpError> {
+        let row = db::get_integration(&self.inner.pool, integration_id)
             .await
             .ok()
-            .flatten();
-        let name = row.as_ref().map(|r| r.title.clone()).unwrap_or_default();
-        if let Some(row) = &row {
-            self.announce(row, Some(&name)).await;
+            .flatten()?;
+        needs_authorization(&row)
+            .then(|| McpError::NeedsAuthorization(needs_authorization_message(&row.title)))
+    }
+
+    /// Called after a connection succeeds and after a typed tool result commits.
+    pub async fn notify_authorization_waiters(&self, integration_id: &str) {
+        let transition = self.remote_transition(integration_id);
+        let _held = transition.lock().await;
+        self.drain_authorization_waiters(integration_id).await;
+    }
+
+    async fn drain_authorization_waiters(&self, integration_id: &str) {
+        let live = self
+            .inner
+            .handles
+            .read()
+            .await
+            .get(integration_id)
+            .is_some_and(|h| {
+                !h.running.is_closed()
+                    && h.needs_auth
+                        .as_ref()
+                        .is_some_and(|flag| !flag.load(Ordering::SeqCst))
+            });
+        if !live {
+            return;
         }
-        Some(McpError::NeedsAuthorization(needs_authorization_message(
-            &name,
-        )))
+        match waiters::drain(&self.inner.pool, integration_id).await {
+            Ok(messages) => {
+                if let Some(events) = &self.inner.events {
+                    for message in messages {
+                        crate::events::emit_message_sent(events, &message);
+                    }
+                }
+            }
+            Err(e) => warn!(integration_id, error = %e, "mcp remote: could not notify waiters"),
+        }
     }
 }

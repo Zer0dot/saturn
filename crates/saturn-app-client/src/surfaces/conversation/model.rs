@@ -96,6 +96,10 @@ pub enum TranscriptEntry {
         attachments: Vec<AttachmentDisplay>,
     },
     Activity(ActivityBlock),
+    IntegrationEmbeds {
+        id: String,
+        integration_ids: Vec<String>,
+    },
     Ask(AskExchangeDisplay),
     Request(HumanRequest),
     FailedSend {
@@ -109,7 +113,9 @@ impl TranscriptEntry {
     pub fn id(&self) -> &str {
         match self {
             Self::Human(message) | Self::LocalHuman { message, .. } => &message.id,
-            Self::Assistant { id, .. } | Self::FailedSend { id, .. } => id,
+            Self::Assistant { id, .. }
+            | Self::IntegrationEmbeds { id, .. }
+            | Self::FailedSend { id, .. } => id,
             Self::Activity(block) => &block.id,
             Self::Ask(ask) => &ask.id,
             Self::Request(request) => &request.id,

@@ -9,6 +9,7 @@
 .saturn-ui .ui-conversation.cv-fill-parent > :is(.cv-connection,.cv-queue-status) { flex: 0 0 auto; }
 .saturn-ui .ui-conversation .cv-transcript:focus-visible, .saturn-ui .ui-conversation.cv-request:focus-visible { outline: 2px solid var(--ui-focus); outline-offset: 2px; }
 .saturn-ui .ui-conversation .cv-entry { max-width: 740px; margin: 0 auto 24px; min-width: 0; }
+.saturn-ui .ui-conversation .chat-integration-entry { margin-bottom: 16px; }
 .saturn-ui .ui-conversation .cv-message-entry { margin-bottom: 39px; }
 .saturn-ui .ui-conversation .cv-prose { white-space: pre-wrap; overflow-wrap: anywhere; }
 .saturn-ui .ui-conversation .cv-markdown { white-space: normal; font-size:calc(14px * var(--cv-scale,1)); line-height:1.55; }

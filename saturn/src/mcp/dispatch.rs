@@ -23,19 +23,52 @@ impl McpSupervisor {
         tool_name: &str,
         arguments: Option<serde_json::Map<String, JsonValue>>,
     ) -> Result<CallToolResult, McpError> {
-        let (peer, needs_auth, secrets) = {
+        self.call_tool_with_origin(integration_id, tool_name, arguments, false)
+            .await
+    }
+
+    pub async fn call_tool_for_agent(
+        &self,
+        integration_id: &str,
+        tool_name: &str,
+        arguments: Option<serde_json::Map<String, JsonValue>>,
+    ) -> Result<CallToolResult, McpError> {
+        self.call_tool_with_origin(integration_id, tool_name, arguments, true)
+            .await
+    }
+
+    async fn call_tool_with_origin(
+        &self,
+        integration_id: &str,
+        tool_name: &str,
+        arguments: Option<serde_json::Map<String, JsonValue>>,
+        inline: bool,
+    ) -> Result<CallToolResult, McpError> {
+        let snapshot = {
             let handles = self.inner.handles.read().await;
-            let handle = handles
-                .get(integration_id)
-                .ok_or_else(|| McpError::NotRegistered(integration_id.to_string()))?;
-            (
-                handle.running.peer().clone(),
-                handle.needs_auth.clone(),
-                handle.secrets.clone(),
-            )
+            handles.get(integration_id).map(|handle| {
+                (
+                    handle.running.peer().clone(),
+                    handle.needs_auth.clone(),
+                    handle.secrets.clone(),
+                )
+            })
+        };
+        let Some((peer, needs_auth, secrets)) = snapshot else {
+            return Err(self
+                .authorization_error(integration_id)
+                .await
+                .unwrap_or_else(|| McpError::NotRegistered(integration_id.to_string())));
         };
         let result = self
-            .call_peer(integration_id, peer, needs_auth, tool_name, arguments)
+            .call_peer(
+                integration_id,
+                peer,
+                needs_auth,
+                tool_name,
+                arguments,
+                inline,
+            )
             .await;
         if secrets.is_empty() {
             return result;
@@ -60,6 +93,7 @@ impl McpSupervisor {
         needs_auth: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
         tool_name: &str,
         arguments: Option<serde_json::Map<String, JsonValue>>,
+        inline: bool,
     ) -> Result<CallToolResult, McpError> {
         let mut params = CallToolRequestParams::new(tool_name.to_string());
         params.arguments = arguments;
@@ -71,7 +105,7 @@ impl McpSupervisor {
         if let (Err(_), Some(flag)) = (&result, &needs_auth) {
             if flag.load(std::sync::atomic::Ordering::SeqCst) {
                 if let Some(parked) = self
-                    .park_for_authorization(integration_id, Some(flag))
+                    .park_for_authorization(integration_id, flag, inline)
                     .await
                 {
                     return Err(parked);

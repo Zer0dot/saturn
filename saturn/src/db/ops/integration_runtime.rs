@@ -134,8 +134,8 @@ pub async fn get_webhook_integration_by_token(
 
 /// MCP-only: writes a status transition into `config.status`, optionally
 /// stamping `config.last_error`. `Some(None)` clears an existing error.
-pub async fn set_mcp_status(
-    pool: &SqlitePool,
+pub async fn set_mcp_status<'e>(
+    executor: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
     integration_id: &str,
     status: &str,
     last_error: Option<Option<&str>>,
@@ -153,7 +153,7 @@ pub async fn set_mcp_status(
             .bind(err_opt)
             .bind(ts)
             .bind(integration_id)
-            .execute(pool)
+            .execute(executor)
             .await?;
         }
         None => {
@@ -165,7 +165,7 @@ pub async fn set_mcp_status(
             .bind(status)
             .bind(ts)
             .bind(integration_id)
-            .execute(pool)
+            .execute(executor)
             .await?;
         }
     }

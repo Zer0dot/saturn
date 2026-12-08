@@ -56,6 +56,7 @@ mod search_integrations;
 mod send_message;
 mod shell;
 pub mod shell_sessions;
+mod show_integrations;
 mod skill_body;
 mod skill_search;
 mod spawn_agent;
@@ -79,6 +80,7 @@ mod workstream;
 mod write_file;
 
 pub use dispatch::{execute_tool, validate_http_integration_tool_name};
+pub(crate) use dispatch::{execute_tool_with_activity, ToolActivity};
 pub(crate) use dispatch::{file_lock, validate_tool_name};
 pub use registry::{
     builtin_tool_names, ephemeral_tool_denied, get_tool_definitions, is_ephemeral_disabled,

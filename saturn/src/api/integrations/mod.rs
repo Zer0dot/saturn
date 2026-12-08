@@ -491,6 +491,10 @@ pub fn routes() -> axum::Router<AppState> {
     axum::Router::new()
         .route("/integrations", get(inventory::list_inventory))
         .route(
+            "/agents/{id}/integration-embeds",
+            get(inventory::list_embeds),
+        )
+        .route(
             "/integrations/{int_id}",
             get(detail::get_detail).delete(membership::delete_definition),
         )
@@ -520,7 +524,7 @@ pub fn routes() -> axum::Router<AppState> {
 
 /// Derive a one-word status string for the summary list. Best-effort; falls
 /// back to "unknown" if config doesn't deserialize.
-fn derive_status(kind: &str, config: &serde_json::Value) -> String {
+pub(crate) fn derive_status(kind: &str, config: &serde_json::Value) -> String {
     match kind {
         "http" => match serde_json::from_value::<HttpIntegrationConfig>(config.clone()) {
             Ok(c) => match c.credential_status {

@@ -933,9 +933,13 @@ pub async fn open_with_keys(
     Ok(pool)
 }
 
-/// Whether this pool's connections have the user store attached.
-pub async fn is_attached(pool: &SqlitePool) -> Result<bool, sqlx::Error> {
-    let rows = sqlx::query("PRAGMA database_list").fetch_all(pool).await?;
+/// Whether this connection (or the pool's connections) has a user store.
+pub async fn is_attached<'e>(
+    executor: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
+) -> Result<bool, sqlx::Error> {
+    let rows = sqlx::query("PRAGMA database_list")
+        .fetch_all(executor)
+        .await?;
     Ok(rows.iter().any(|r| r.get::<String, _>("name") == SCHEMA))
 }
 

@@ -763,6 +763,50 @@ pub struct IntegrationsState {
     /// Bumped on integration created/updated/deleted events; IntegrationsView
     /// watches this to re-fetch the summary list.
     pub invalidations: HashMap<String, u64>,
+    pub embeds: EmbedInvalidations,
+}
+
+/// Tracks which rows from a same-scope snapshot can still be shown during a read.
+/// Watcher/trigger delivery agents may differ from all agents using that definition.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EmbedInvalidations {
+    pub revision: u64,
+    floor: u64,
+    definitions: HashMap<String, u64>,
+    attachments: HashMap<String, HashMap<String, u64>>,
+}
+
+impl EmbedInvalidations {
+    pub fn invalidate(&mut self, id: Option<&str>, agent_id: Option<&str>) {
+        self.revision += 1;
+        match (id, agent_id) {
+            (Some(id), Some(agent)) => {
+                self.attachments
+                    .entry(agent.into())
+                    .or_default()
+                    .insert(id.into(), self.revision);
+            }
+            (Some(id), None) => {
+                self.definitions.insert(id.into(), self.revision);
+            }
+            (None, _) => {
+                self.floor = self.revision;
+                self.definitions.clear();
+                self.attachments.clear();
+            }
+        }
+    }
+
+    pub fn row_is_current(&self, id: &str, agent: &str, revision: u64) -> bool {
+        let definition = self.definitions.get(id).copied().unwrap_or(0);
+        let attachment = self
+            .attachments
+            .get(agent)
+            .and_then(|rows| rows.get(id))
+            .copied()
+            .unwrap_or(0);
+        revision >= self.floor.max(definition).max(attachment)
+    }
 }
 
 impl IntegrationsState {

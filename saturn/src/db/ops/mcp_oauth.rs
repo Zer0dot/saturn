@@ -1,7 +1,7 @@
 //! Encrypted OAuth records and pending authorization states for remote MCP
 //! integrations. Callers encrypt; these functions only move blobs.
 
-use sqlx::SqlitePool;
+use sqlx::{Executor, Sqlite, SqlitePool};
 
 use super::now;
 
@@ -18,8 +18,8 @@ pub async fn get_mcp_oauth_record(
 
 /// Writes the record only if it is still at `expected` (`None`: no record
 /// yet). Returns false when another writer got there first.
-pub async fn put_mcp_oauth_record(
-    pool: &SqlitePool,
+pub async fn put_mcp_oauth_record<'e>(
+    executor: impl Executor<'e, Database = Sqlite>,
     integration_id: &str,
     blob: &[u8],
     expected: Option<i64>,
@@ -33,7 +33,7 @@ pub async fn put_mcp_oauth_record(
             .bind(integration_id)
             .bind(blob)
             .bind(now())
-            .execute(pool)
+            .execute(executor)
             .await?,
             Some(version) => sqlx::query(
                 "UPDATE mcp_oauth SET encrypted_record = ?, version = version + 1, updated_at = ? \
@@ -43,7 +43,7 @@ pub async fn put_mcp_oauth_record(
             .bind(now())
             .bind(integration_id)
             .bind(version)
-            .execute(pool)
+            .execute(executor)
             .await?,
         };
     Ok(done.rows_affected() == 1)

@@ -11,11 +11,11 @@ mod outcome;
 mod poll;
 mod state_write;
 
-use crate::api::integrations::WatcherConfig;
+use crate::api::integrations::{derive_status, WatcherConfig};
 use crate::config::Config;
 use crate::credentials::CredentialKey;
 use crate::db::{self, SqlitePool};
-use crate::events::SystemEvent;
+use crate::events::{self, IntegrationActor, SystemEvent};
 use crate::tools::sandbox::SandboxPolicy;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -25,6 +25,40 @@ use tokio::task::AbortHandle;
 #[cfg(test)]
 use tokio::sync::oneshot;
 use tracing::trace;
+
+// A no-fire poll can change the status too; TriggerFired is not sufficient.
+// Look at persisted state after every outcome, including termination-on-error.
+async fn emit_watcher_status_change(
+    pool: &SqlitePool,
+    events: &broadcast::Sender<SystemEvent>,
+    id: &str,
+    before: &str,
+) {
+    if events.receiver_count() == 0 {
+        return;
+    }
+    let Ok(Some(row)) = db::get_integration(pool, id).await else {
+        return;
+    };
+    if derive_status(&row.kind, &row.config) == before {
+        return;
+    }
+    let Ok(targets) = db::get_agents_for_integration(pool, id).await else {
+        return;
+    };
+    if let Some(target) = targets.first() {
+        events::emit(
+            events,
+            SystemEvent::IntegrationUpdated {
+                id: row.id,
+                agent_id: target.id.clone(),
+                kind: row.kind,
+                fields_changed: vec!["status".into()],
+                by: IntegrationActor::System,
+            },
+        );
+    }
+}
 
 /// Seeds `next_fire_at = now()` iff every `credential_refs` entry resolves
 /// to an existing credential (gates polling until credentials land).
@@ -292,7 +326,7 @@ impl WatcherRuntime {
             let join = tokio::spawn(async move {
                 let _guard = InFlightGuard {
                     registry,
-                    id: guard_id,
+                    id: guard_id.clone(),
                     generation,
                 };
                 // Registration precedes this gate; a delete in the spawn/register
@@ -300,6 +334,7 @@ impl WatcherRuntime {
                 if start_rx.await.is_err() {
                     return;
                 }
+                let prior_status = derive_status(&watcher.kind, &watcher.config);
                 poll::run_watcher_poll(
                     poll::PollContext {
                         pool: &pool,
@@ -313,6 +348,7 @@ impl WatcherRuntime {
                     watcher,
                 )
                 .await;
+                emit_watcher_status_change(&pool, &events, &guard_id, &prior_status).await;
             });
             #[cfg(test)]
             if let Some(barrier) = &self.registration_barrier {

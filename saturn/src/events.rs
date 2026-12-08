@@ -2,13 +2,14 @@ use crate::db::MessageSender;
 use serde::Serialize;
 use tokio::sync::broadcast;
 
-/// Creator identity for integrations: mirrors `MessageSender` minus `System`
-/// (system never creates one). Serializes as `{"kind","id"}` for `by.kind`/`by.id`.
+/// Actor for integration lifecycle events. Runtime changes carry no user or
+/// agent identity.
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "kind", content = "id", rename_all = "snake_case")]
 pub enum IntegrationActor {
     User(String),
     Agent(String),
+    System,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -392,6 +393,8 @@ pub enum SystemEvent {
         id: String,
         agent_id: String,
         integration_name: String,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        inline: bool,
     },
     /// BYOK key set/removed via `/api/v1/provider-keys`. Wire carries provider
     /// and user only — the value is NEVER included (API never echoes it back).
@@ -733,6 +736,7 @@ mod tests {
             msg_type: None,
             origin: crate::history_projection::HistoryOrigin::Runtime,
             task_labels: Default::default(),
+            integration_ids: Vec::new(),
         };
         let entry = history_entry_json(&msg, "system", &row).expect("object entry stamps");
         assert_eq!(entry.get("seq"), Some(&json!(42)));
@@ -759,6 +763,7 @@ mod tests {
             msg_type: None,
             origin: crate::history_projection::HistoryOrigin::Runtime,
             task_labels: Default::default(),
+            integration_ids: Vec::new(),
         };
         assert!(stamp_history_entry(serde_json::Value::Null, "system", &row).is_none());
         assert!(stamp_history_entry(json!("scalar"), "system", &row).is_none());

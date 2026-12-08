@@ -6,6 +6,7 @@ use super::tool::{ToolUseBatchRow, ToolUseGroupRow, ToolUseRow};
 use crate::components::card::history::items::{
     bubble_can_edit, bubble_is_user, extract_full_text, DisplayItem,
 };
+use crate::components::integrations::embeds::{EmbedSnapshot, IntegrationEmbeds};
 use crate::models::CurrentUserState;
 
 /// Per-item history row, a direct `#[component]` child so Dioxus 0.7 extracts
@@ -15,6 +16,7 @@ use crate::models::CurrentUserState;
 pub(in crate::components::card::history) fn HistoryItemRow(
     item: DisplayItem,
     item_key: String,
+    integration_lookup: Memo<Option<EmbedSnapshot>>,
     agent_id: String,
     agent_is_fork: bool,
     agent_title: String,
@@ -23,13 +25,15 @@ pub(in crate::components::card::history) fn HistoryItemRow(
     tick: u64,
     on_toggle_key: EventHandler<String>,
 ) -> Element {
-    let entry_dom_id = format!("history-entry-{}", item.timestamp_id());
+    let is_embed = matches!(item, DisplayItem::IntegrationEmbeds { .. });
+    let entry_dom_id = (!is_embed).then(|| format!("history-entry-{}", item.timestamp_id()));
     let self_key = item_key.clone();
     let current_user = use_context::<Signal<CurrentUserState>>();
     let current_user_id = current_user.read().user.as_ref().map(|u| u.id.clone());
     rsx! {
         div {
-            id: "{entry_dom_id}",
+            id: entry_dom_id,
+            class: is_embed.then_some("chat-integration-entry"),
             match &item {
                 DisplayItem::UserMsg { entry, sender_name, sender_color, is_me } => rsx! {
                     BubbleWithActions {
@@ -90,6 +94,9 @@ pub(in crate::components::card::history) fn HistoryItemRow(
                         },
                         on_toggle_child: on_toggle_key,
                     }
+                },
+                DisplayItem::IntegrationEmbeds { integration_ids, .. } => rsx! {
+                    IntegrationEmbeds { integration_ids: integration_ids.clone(), lookup: integration_lookup }
                 },
                 DisplayItem::SystemMsg(entry) => rsx! {
                     SystemDivider { entry: entry.clone() }

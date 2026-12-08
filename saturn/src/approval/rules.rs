@@ -261,6 +261,7 @@ pub fn tier(tool: &str) -> Tier {
         | "read_upload"
         | "search_web"
         | "search_integrations"
+        | "show_integrations"
         | "attach_integration"
         | "list_http_integrations"
         | "delete_http_integration"

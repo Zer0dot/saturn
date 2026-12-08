@@ -819,6 +819,13 @@ pub fn InventoryView(
         }
         LoadState::Ready => (),
     }
+    let status_label = |status: &str| {
+        if inventory.category == Category::Integrations {
+            integration_status_label(status)
+        } else {
+            status.to_owned()
+        }
+    };
     let filtered = inventory.filtered();
     let unique = |field: fn(&InventoryItem) -> String| -> Vec<(String, String)> {
         let mut values = inventory.items.iter().map(field).collect::<Vec<_>>();
@@ -846,7 +853,7 @@ pub fn InventoryView(
                 format!(
                     "{} · {} · {}",
                     item.kind,
-                    item.status,
+                    status_label(&item.status),
                     if item.agents.is_empty() {
                         "Unattached".to_string()
                     } else {
@@ -854,7 +861,7 @@ pub fn InventoryView(
                     }
                 )
             } else {
-                format!("{} · {}", item.kind, item.status)
+                format!("{} · {}", item.kind, status_label(&item.status))
             },
             mark: initial(&item.kind),
             ..Default::default()
@@ -906,7 +913,7 @@ pub fn InventoryView(
                         InventoryFilter { name: "association", label: "Agent", compact: compact_toolbar, value: inventory.association, options: associations, on_intent }
                     }
                     InventoryFilter { name: "origin", label: "Origin", compact: compact_toolbar, value: inventory.origin, options: unique(|item| item.origin.clone()), on_intent }
-                    InventoryFilter { name: "status", label: "Status", compact: compact_toolbar, value: inventory.status, options: unique(|item| item.status.clone()), on_intent }
+                    InventoryFilter { name: "status", label: "Status", compact: compact_toolbar, value: inventory.status, options: unique(|item| item.status.clone()).into_iter().map(|(value, _)| { let label = status_label(&value); (value, label) }).collect::<Vec<_>>(), on_intent }
                 }
             },
             inspector: rsx! {
@@ -928,7 +935,7 @@ pub fn InventoryView(
                         }
                         p { "{item.description}" }
                         dl { class: "settings-facts",
-                            dt { "Status" } dd { "{item.status}" }
+                            dt { "Status" } dd { {status_label(&item.status)} }
                             dt { "Creator / origin" } dd { "{item.origin}" }
                             if show_associations {
                                 dt { "Agents" } dd { if item.agents.is_empty() { "Unattached" } else { {item.agents.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>().join(", ")} } }

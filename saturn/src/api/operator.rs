@@ -66,7 +66,7 @@ fn fingerprint(token: &str) -> String {
     hex::encode(Sha256::digest(token.as_bytes()))
 }
 
-fn forbidden() -> Response {
+pub(super) fn forbidden() -> Response {
     error_response(
         StatusCode::FORBIDDEN,
         "human_authority_required",
@@ -528,6 +528,12 @@ pub async fn require_authority(
     forbidden()
 }
 
+pub(super) fn has_callback_authority(state: &AppState, headers: &HeaderMap) -> bool {
+    launcher_authority(state, headers).is_some()
+        || trusted_edge(state, headers)
+        || trusted_tailnet_ingress(state, headers)
+}
+
 pub async fn require_callback_authority(
     State(state): State<AppState>,
     req: Request,
@@ -536,10 +542,7 @@ pub async fn require_callback_authority(
     if !same_origin(&state, req.headers(), req.method(), true) {
         return origin_rejected();
     }
-    if launcher_authority(&state, req.headers()).is_none()
-        && !trusted_edge(&state, req.headers())
-        && !trusted_tailnet_ingress(&state, req.headers())
-    {
+    if !has_callback_authority(&state, req.headers()) {
         return forbidden();
     }
     next.run(req).await

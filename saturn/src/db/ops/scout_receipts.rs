@@ -74,6 +74,7 @@ async fn receipt(
             msg_type: None,
             origin: crate::history_projection::HistoryOrigin::Runtime,
             task_labels: Default::default(),
+            integration_ids: Vec::new(),
         },
     ))
 }

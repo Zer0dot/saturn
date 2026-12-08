@@ -15,7 +15,7 @@ use tracing::{debug, warn};
 
 use crate::config::WorkspaceConfig;
 use crate::db::{self, MessageSender, MessageType, SqlitePool};
-use crate::events::{self, SystemEvent};
+use crate::events::{self, IntegrationActor, SystemEvent};
 
 pub struct ScheduleView {
     pub oneshot: bool,
@@ -124,20 +124,39 @@ enum PostTickAction {
 
 async fn apply_post_tick_action(
     pool: &SqlitePool,
-    integration_id: &str,
+    events: &broadcast::Sender<SystemEvent>,
+    schedule: &db::Integration,
     now_secs: i64,
     action: &PostTickAction,
 ) -> Result<(), String> {
     match action {
         PostTickAction::Advance { next_fire_at } => {
-            db::advance_schedule_fire(pool, integration_id, now_secs, *next_fire_at)
+            db::advance_schedule_fire(pool, &schedule.id, now_secs, *next_fire_at)
                 .await
                 .map_err(|e| format!("advance failed: {}", e))
         }
-        PostTickAction::Delete => db::delete_integration(pool, integration_id)
-            .await
-            .map(|_| ())
-            .map_err(|e| format!("oneshot delete failed: {}", e)),
+        PostTickAction::Delete => {
+            // Notify even if the one-shot was disabled or its delivery failed.
+            // If no agents were attached, no transcript can show the row.
+            let targets = db::get_agents_for_integration(pool, &schedule.id)
+                .await
+                .map_err(|e| format!("failed to resolve expiring schedule targets: {e}"))?;
+            let deleted = db::delete_integration(pool, &schedule.id)
+                .await
+                .map_err(|e| format!("oneshot delete failed: {e}"))?;
+            if let (true, Some(target)) = (deleted, targets.first()) {
+                events::emit(
+                    events,
+                    SystemEvent::IntegrationDeleted {
+                        id: schedule.id.clone(),
+                        agent_id: target.id.clone(),
+                        kind: schedule.kind.clone(),
+                        by: IntegrationActor::System,
+                    },
+                );
+            }
+            Ok(())
+        }
     }
 }
 
@@ -171,7 +190,7 @@ async fn fire_schedule(
     };
 
     if !enabled {
-        apply_post_tick_action(pool, &schedule.id, now_secs, &post_action).await?;
+        apply_post_tick_action(pool, events, schedule, now_secs, &post_action).await?;
         debug!(integration_id = %schedule.id, "scheduler: schedule is disabled, advancing");
         return Ok(false);
     }
@@ -182,7 +201,7 @@ async fn fire_schedule(
         .map_err(|e| format!("failed to resolve targets: {}", e))?;
 
     if targets.is_empty() {
-        apply_post_tick_action(pool, &schedule.id, now_secs, &post_action).await?;
+        apply_post_tick_action(pool, events, schedule, now_secs, &post_action).await?;
         debug!(integration_id = %schedule.id, "scheduler: no connected agents");
         return Ok(false);
     }
@@ -210,7 +229,7 @@ async fn fire_schedule(
         .await
     };
 
-    apply_post_tick_action(pool, &schedule.id, now_secs, &post_action).await?;
+    apply_post_tick_action(pool, events, schedule, now_secs, &post_action).await?;
 
     if delivered_to.is_empty() {
         return Ok(false);

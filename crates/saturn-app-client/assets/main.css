@@ -52,6 +52,8 @@ html, body {
     visibility: visible;
 }
 
+.chat-integration-entry:empty { display: none; }
+
 /* SVG node labels */
 .node-label {
     pointer-events: none;

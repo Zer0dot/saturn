@@ -17,9 +17,9 @@ use super::{
     install_common_integration, list_common_integrations, list_http_integrations,
     list_pending_callbacks, list_schedules, list_watchers, read_file, read_skill, read_upload,
     request_github_repo, request_private_host, search_agents, search_integrations, send_message,
-    spawn_agent, uninstall_common_integration, update_http_integration, update_schedule,
-    update_skill, update_watcher, use_skill, web_search, workstream, write_file, ToolContext,
-    ToolResult,
+    show_integrations, spawn_agent, uninstall_common_integration, update_http_integration,
+    update_schedule, update_skill, update_watcher, use_skill, web_search, workstream, write_file,
+    ToolContext, ToolResult,
 };
 
 type FileLocks = Mutex<HashMap<String, Arc<AsyncMutex<()>>>>;
@@ -107,9 +107,23 @@ pub fn repair_stringified_args(args: &Value) -> Option<Value> {
     parsed.is_object().then_some(parsed)
 }
 
-/// Route a tool call: builtins first, then HTTP integrations attached via
-/// `agent_integrations`.
+#[derive(Default)]
+pub(crate) struct ToolActivity {
+    pub shown_integrations: Vec<String>,
+    pub awaiting_authorization: Vec<String>,
+}
+
+/// Route built-in or attached tools without a chat activity sink.
 pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, args: &Value) -> ToolResult {
+    execute_tool_with_activity(ctx, name, args, None).await
+}
+
+pub(crate) async fn execute_tool_with_activity(
+    ctx: &ToolContext<'_>,
+    name: &str,
+    args: &Value,
+    activity: Option<&mut ToolActivity>,
+) -> ToolResult {
     let repaired = repair_stringified_args(args);
     let args = repaired.as_ref().unwrap_or(args);
     if ephemeral_tool_denied(name, ctx.ephemeral_parent_id.is_some(), ctx.is_skill_scout)
@@ -145,6 +159,12 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, args: &Value) -> To
         "write_file" => write_file::exec(ctx, args).await,
         "search_web" => web_search::exec(ctx, args).await,
         "search_integrations" => search_integrations::exec(ctx, args).await,
+        "show_integrations" => {
+            let Some(activity) = activity else {
+                return ToolResult::Error("This tool needs a chat to show integrations".into());
+            };
+            show_integrations::exec(ctx, args, &mut activity.shown_integrations).await
+        }
         "attach_integration" => attach_integration::exec(ctx, args).await,
         "create_http_integration" => create_http_integration::exec(ctx, args).await,
         "list_http_integrations" => list_http_integrations::exec(ctx, args).await,
@@ -152,7 +172,9 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, args: &Value) -> To
         "delete_http_integration" => delete_http_integration::exec(ctx, args).await,
         "create_inbound_webhook" => create_inbound_webhook::exec(ctx, args).await,
         "create_mcp_integration" => create_mcp_integration::exec(ctx, args).await,
-        "create_remote_mcp_integration" => create_remote_mcp_integration::exec(ctx, args).await,
+        "create_remote_mcp_integration" => {
+            create_remote_mcp_integration::exec(ctx, args, activity).await
+        }
         "create_schedule" => create_schedule::exec(ctx, args).await,
         "list_schedules" => list_schedules::exec(ctx, args).await,
         "update_schedule" => update_schedule::exec(ctx, args).await,
@@ -198,7 +220,14 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, args: &Value) -> To
                         ));
                     }
                 };
-                return match ctx.mcp.call_tool(int_id, original_name, arguments).await {
+                let call = if activity.is_some() && ctx.ephemeral_parent_id.is_none() {
+                    ctx.mcp
+                        .call_tool_for_agent(int_id, original_name, arguments)
+                        .await
+                } else {
+                    ctx.mcp.call_tool(int_id, original_name, arguments).await
+                };
+                return match call {
                     Ok(result) => {
                         // In-band tool error -> ToolResult::Error, not Success.
                         if matches!(result.is_error, Some(true)) {
@@ -216,7 +245,16 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, args: &Value) -> To
                             }
                         }
                     }
-                    Err(crate::mcp::McpError::NeedsAuthorization(msg)) => ToolResult::Error(msg),
+                    Err(crate::mcp::McpError::NeedsAuthorization(msg)) => {
+                        if let Some(activity) =
+                            activity.filter(|_| ctx.ephemeral_parent_id.is_none())
+                        {
+                            activity.awaiting_authorization.push(int_id.clone());
+                            ToolResult::Error("The integration needs authorization in chat. End your turn; Saturn will let you know when it connects.".into())
+                        } else {
+                            ToolResult::Error(msg)
+                        }
+                    }
                     Err(e) => ToolResult::Error(format!(
                         "MCP call failed (transport / server error): {}. The integration may have \
                          crashed or never connected; check its status and recreate if needed.",

@@ -681,8 +681,11 @@ async fn fire_emits_trigger_fired_and_message_sent_events() {
 
     let mut saw_message_sent = false;
     let mut saw_trigger_fired = false;
+    let mut saw_status_change = false;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while std::time::Instant::now() < deadline && !(saw_message_sent && saw_trigger_fired) {
+    while std::time::Instant::now() < deadline
+        && !(saw_message_sent && saw_trigger_fired && saw_status_change)
+    {
         let recv =
             tokio::time::timeout(std::time::Duration::from_millis(100), events_rx.recv()).await;
         match recv {
@@ -697,6 +700,16 @@ async fn fire_emits_trigger_fired_and_message_sent_events() {
             Ok(Ok(SystemEvent::MessageSent { to, .. })) if to == agent.id => {
                 saw_message_sent = true;
             }
+            Ok(Ok(SystemEvent::IntegrationUpdated {
+                id, fields_changed, ..
+            })) if id == watcher_id => {
+                assert_eq!(fields_changed, ["status"]);
+                assert!(fetch_config(&pool, &watcher_id)
+                    .await
+                    .last_polled_at
+                    .is_some());
+                saw_status_change = true;
+            }
             Ok(Ok(_)) => {}           // unrelated events; keep draining
             Ok(Err(_)) | Err(_) => {} // recv error or timeout — keep polling
         }
@@ -704,6 +717,10 @@ async fn fire_emits_trigger_fired_and_message_sent_events() {
     assert!(
         saw_message_sent,
         "MessageSent for the agent must be emitted"
+    );
+    assert!(
+        saw_status_change,
+        "first poll must publish its persisted status"
     );
     assert!(
         saw_trigger_fired,

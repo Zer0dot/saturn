@@ -61,6 +61,7 @@ mod tests {
             id: Some("u".into()),
         };
         let row = |from: &str, id: Option<&str>| crate::models::HistoryEntry {
+            integration_ids: Vec::new(),
             origin: None,
             msg_type: None,
             role: "User".into(),

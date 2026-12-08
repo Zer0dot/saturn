@@ -7,7 +7,7 @@ use axum::http::{Method, StatusCode};
 use base64::Engine as _;
 use saturn::db;
 use saturn::events::SystemEvent;
-use saturn::mcp::remote::oauth::Grant;
+use saturn::mcp::remote::{oauth::Grant, waiters};
 use saturn::mcp::remote::{RemoteAuthMode, RemoteSpec};
 use saturn::mcp::{McpError, McpSupervisor, McpTiming};
 use serde_json::{json, Value};
@@ -25,6 +25,7 @@ struct Provider {
     revoked: Arc<Mutex<Vec<String>>>,
     refreshes: Arc<Mutex<u32>>,
     unavailable: Arc<Mutex<bool>>,
+    mcp_unavailable: Arc<Mutex<bool>>,
 }
 
 struct McpEndpoint {
@@ -34,6 +35,9 @@ struct McpEndpoint {
 
 impl Respond for McpEndpoint {
     fn respond(&self, req: &Request) -> ResponseTemplate {
+        if *self.provider.mcp_unavailable.lock().unwrap() {
+            return ResponseTemplate::new(503);
+        }
         let auth = req
             .headers
             .get("authorization")
@@ -255,15 +259,27 @@ fn spec(id: &str, url: &str) -> RemoteSpec {
 
 /// POST authorize; returns (authorization URL, browser nonce cookie pair).
 async fn authorize(app: &axum::Router, cookie: &str, id: &str) -> (url::Url, String) {
-    let response = app
-        .clone()
-        .oneshot(common::req(
-            Method::POST,
-            &format!("/api/v1/integrations/{id}/mcp/authorize"),
-            cookie,
-        ))
+    read_authorization(authorize_request(app, cookie, id, None).await).await
+}
+
+async fn authorize_request(
+    app: &axum::Router,
+    cookie: &str,
+    id: &str,
+    agent_id: Option<&str>,
+) -> axum::response::Response {
+    let mut url = format!("/api/v1/integrations/{id}/mcp/authorize");
+    if let Some(agent_id) = agent_id {
+        url.push_str(&format!("?agent_id={agent_id}"));
+    }
+    app.clone()
+        .oneshot(common::req(Method::POST, &url, cookie))
         .await
-        .unwrap();
+        .unwrap()
+}
+
+async fn read_authorization(response: axum::response::Response) -> (url::Url, String) {
+    assert_eq!(response.headers()["cache-control"], "no-store");
     let set_cookie = response
         .headers()
         .get("set-cookie")
@@ -335,12 +351,14 @@ async fn oauth_flow_discovers_registers_exchanges_refreshes_and_revokes() {
             id,
             agent_id,
             integration_name: name,
+            inline,
         } = event
         {
             assert_eq!(
                 (id.as_str(), agent_id.as_str(), name.as_str()),
                 (row.id.as_str(), agent.id.as_str(), "linear")
             );
+            assert!(!inline);
             announced = true;
         }
     }
@@ -384,6 +402,10 @@ async fn oauth_flow_discovers_registers_exchanges_refreshes_and_revokes() {
     assert_eq!(status_of(&pool, &row.id).await, "connected");
     let tools = state.mcp.list_tools(&row.id).await.unwrap();
     assert_eq!(tools[0].name, "echo");
+    assert!(db::get_next_message(&pool, &agent.id, None)
+        .await
+        .unwrap()
+        .is_none());
 
     let blob = db::get_mcp_oauth_record(&pool, &row.id)
         .await
@@ -468,6 +490,390 @@ async fn oauth_flow_discovers_registers_exchanges_refreshes_and_revokes() {
         .await
         .unwrap()
         .is_none());
+}
+
+async fn app_with_announcing_mcp() -> (axum::Router, saturn::api::AppState) {
+    let (_, mut state) = common::test_app_with_config_and_state(common::test_config()).await;
+    state.mcp =
+        McpSupervisor::with_events(state.pool.clone(), Default::default(), state.events.clone());
+    (saturn::api::router(state.clone()), state)
+}
+
+async fn record_waiters(pool: &sqlx::SqlitePool, integration: &str, agents: &[&str]) {
+    let mut tx = pool.begin().await.unwrap();
+    for agent in agents {
+        waiters::record(&mut tx, agent, integration).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+}
+
+async fn waiter_count(pool: &sqlx::SqlitePool, integration: &str) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM mcp_authorization_waiters WHERE integration_id = ?")
+        .bind(integration)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn inline_oauth_requires_same_viewer_and_current_persistent_agent_reach() {
+    let mocks = mocks(None).await;
+    let (app, state) = app_with_announcing_mcp().await;
+    let owner = common::make_test_cookie(&app, "owner").await.unwrap();
+    let other_viewer = common::make_test_cookie(&app, "other").await.unwrap();
+    let pool = &state.pool;
+    let (agent, row) = remote_row(pool, &mocks.mcp_url).await;
+    let offscope = common::create_test_agent(pool, "offscope", None).await;
+    let fork = db::create_ephemeral_agent(
+        pool, "fork", None, None, None, None, None, None, &agent.id, None,
+    )
+    .await
+    .unwrap();
+    db::create_agent_integration(pool, &fork.id, &row.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        authorize_request(&app, &owner, &row.id, Some(&agent.id))
+            .await
+            .status(),
+        StatusCode::CONFLICT,
+    );
+    let mut events = state.events.subscribe();
+    assert!(matches!(
+        state
+            .mcp
+            .register_remote_for_tool(spec(&row.id, &mocks.mcp_url))
+            .await,
+        Err(McpError::NeedsAuthorization(_))
+    ));
+    assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
+        event, SystemEvent::IntegrationAuthorizationRequired { id, inline: true, .. } if id == row.id
+    )));
+    assert!(matches!(
+        state.mcp.call_tool_for_agent(&row.id, "echo", None).await,
+        Err(McpError::NeedsAuthorization(_))
+    ));
+    assert!(matches!(
+        state.mcp.call_tool_for_agent("missing", "echo", None).await,
+        Err(McpError::NotRegistered(_))
+    ));
+    let without_operator = owner.split(';').next().unwrap();
+    let denied = authorize_request(&app, without_operator, &row.id, Some(&agent.id)).await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        common::body_json(denied).await["code"],
+        "human_authority_required"
+    );
+    for denied in [&offscope.id, &fork.id] {
+        assert_eq!(
+            authorize_request(&app, &owner, &row.id, Some(denied))
+                .await
+                .status(),
+            StatusCode::NOT_FOUND,
+        );
+    }
+    let (auth, nonce) =
+        read_authorization(authorize_request(&app, &owner, &row.id, Some(&agent.id)).await).await;
+    *mocks.provider.challenge.lock().unwrap() = Some(param(&auth, "code_challenge"));
+    let query = format!("code=good-code&state={}", param(&auth, "state"));
+    let (status, _) = callback(&app, &format!("{other_viewer}; {nonce}"), &query).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    db::detach_or_delete_integration(pool, &agent.id, &row.id)
+        .await
+        .unwrap();
+    let (status, _) = callback(&app, &format!("{owner}; {nonce}"), &query).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(mocks.provider.valid.lock().unwrap().is_empty());
+    assert_eq!(waiter_count(pool, &row.id).await, 0);
+    db::create_agent_integration(pool, &agent.id, &row.id)
+        .await
+        .unwrap();
+    record_waiters(pool, &row.id, &[&fork.id]).await;
+    assert_eq!(waiter_count(pool, &row.id).await, 0);
+    sqlx::query(
+        "CREATE TRIGGER require_replayable_grant BEFORE UPDATE ON mcp_oauth
+        WHEN (SELECT json_extract(config, '$.status') FROM integrations
+              WHERE id = NEW.integration_id) != 'connecting'
+        BEGIN SELECT RAISE(ABORT, 'grant would be skipped after restart'); END",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let (status, page) = callback(&app, &format!("{owner}; {nonce}"), &query).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(status_of(pool, &row.id).await, "connected");
+    assert_eq!(waiter_count(pool, &row.id).await, 0);
+    assert!(db::get_next_message(pool, &agent.id, None)
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        authorize_request(&app, &owner, &row.id, Some(&agent.id))
+            .await
+            .status(),
+        StatusCode::CONFLICT,
+    );
+}
+
+#[tokio::test]
+async fn inline_oauth_state_cannot_be_redeemed_from_another_canvas() {
+    let mocks = mocks(None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("users.db");
+    let (first, state) = common::test_app_on_user_store(
+        common::test_config(),
+        dir.path(),
+        &store,
+        db::DEFAULT_CANVAS_ID,
+    )
+    .await;
+    let (second, second_state) =
+        common::test_app_on_user_store(common::test_config(), dir.path(), &store, "other-canvas")
+            .await;
+    let cookie = common::make_test_cookie(&first, "owner").await.unwrap();
+    assert_eq!(
+        second
+            .clone()
+            .oneshot(common::get_req("/api/v1/me", &cookie))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    let (agent, row) = remote_row(&state.pool, &mocks.mcp_url).await;
+    assert!(matches!(
+        state
+            .mcp
+            .register_remote_for_tool(spec(&row.id, &mocks.mcp_url))
+            .await,
+        Err(McpError::NeedsAuthorization(_))
+    ));
+    assert_eq!(
+        authorize_request(&second, &cookie, &row.id, Some(&agent.id))
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let (auth, nonce) =
+        read_authorization(authorize_request(&first, &cookie, &row.id, Some(&agent.id)).await)
+            .await;
+    *mocks.provider.challenge.lock().unwrap() = Some(param(&auth, "code_challenge"));
+    let query = format!("code=good-code&state={}", param(&auth, "state"));
+    let browser = format!("{cookie}; {nonce}");
+    let (status, page) = callback(&second, &browser, &query).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        page.contains("unknown or already-used authorization state"),
+        "{page}"
+    );
+    assert!(mocks.provider.valid.lock().unwrap().is_empty());
+    assert_eq!(waiter_count(&second_state.pool, &row.id).await, 0);
+    let (status, page) = callback(&first, &browser, &query).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(status_of(&state.pool, &row.id).await, "connected");
+}
+
+#[tokio::test]
+async fn reconnect_only_suppresses_authorization_toasts_for_reachable_waiters() {
+    for (has_waiter, detach) in [(false, false), (true, false), (true, true)] {
+        let mocks = mocks(None).await;
+        let (_, state) = app_with_announcing_mcp().await;
+        quick(&state.mcp);
+        let pool = &state.pool;
+        let (agent, row) = remote_row(pool, &mocks.mcp_url).await;
+        let keeper = common::create_test_agent(pool, "keeper", None).await;
+        db::create_agent_integration(pool, &keeper.id, &row.id)
+            .await
+            .unwrap();
+        if has_waiter {
+            record_waiters(pool, &row.id, &[&agent.id]).await;
+        }
+        if detach {
+            db::detach_or_delete_integration(pool, &agent.id, &row.id)
+                .await
+                .unwrap();
+        }
+        let mut events = state.events.subscribe();
+        *mocks.provider.mcp_unavailable.lock().unwrap() = true;
+        assert!(state
+            .mcp
+            .register_remote(spec(&row.id, &mocks.mcp_url))
+            .await
+            .is_err());
+        assert_eq!(status_of(pool, &row.id).await, "error");
+        *mocks.provider.mcp_unavailable.lock().unwrap() = false;
+        let inline = tokio::time::timeout(common::WAIT_DEADLINE, async {
+            loop {
+                if let SystemEvent::IntegrationAuthorizationRequired { id, inline, .. } =
+                    events.recv().await.unwrap()
+                {
+                    assert_eq!(id, row.id);
+                    break inline;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(inline, has_waiter && !detach);
+        assert_eq!(status_of(pool, &row.id).await, "needs_authorization");
+    }
+}
+
+#[tokio::test]
+async fn inline_callback_does_not_keep_a_waiter_if_saving_the_grant_fails() {
+    let mocks = mocks(None).await;
+    let (app, state) = common::test_app_with_config_and_state(common::test_config()).await;
+    let cookie = common::make_test_cookie(&app, "owner").await.unwrap();
+    let pool = &state.pool;
+    let (agent, row) = remote_row(pool, &mocks.mcp_url).await;
+    assert!(matches!(
+        state
+            .mcp
+            .register_remote_for_tool(spec(&row.id, &mocks.mcp_url))
+            .await,
+        Err(McpError::NeedsAuthorization(_))
+    ));
+    let (auth, nonce) =
+        read_authorization(authorize_request(&app, &cookie, &row.id, Some(&agent.id)).await).await;
+    *mocks.provider.challenge.lock().unwrap() = Some(param(&auth, "code_challenge"));
+    let query = format!("code=good-code&state={}", param(&auth, "state"));
+    sqlx::query(
+        "CREATE TRIGGER refuse_grant BEFORE UPDATE ON mcp_oauth
+                BEGIN SELECT RAISE(ABORT, 'injected grant write failure'); END",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let (status, _) = callback(&app, &format!("{cookie}; {nonce}"), &query).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(waiter_count(pool, &row.id).await, 0);
+    assert_eq!(status_of(pool, &row.id).await, "needs_authorization");
+    assert!(db::get_next_message(pool, &agent.id, None)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn authorization_waiters_drain_only_after_connection_and_preserve_workstream() {
+    let mocks = mocks(None).await;
+    let (app, state) = common::test_app_with_config_and_state(common::test_config()).await;
+    quick(&state.mcp);
+    let cookie = common::make_test_cookie(&app, "owner").await.unwrap();
+    let pool = &state.pool;
+    let (agent, row) = remote_row(pool, &mocks.mcp_url).await;
+    let detached = common::create_test_agent(pool, "detached", None).await;
+    let terminated = common::create_test_agent(pool, "terminated", None).await;
+    let newcomer = common::create_test_agent(pool, "newcomer", None).await;
+    for attached in [&detached, &terminated, &newcomer] {
+        db::create_agent_integration(pool, &attached.id, &row.id)
+            .await
+            .unwrap();
+    }
+    db::set_agent_workstream(pool, &agent.id, Some("work"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        state
+            .mcp
+            .register_remote_for_tool(spec(&row.id, &mocks.mcp_url))
+            .await,
+        Err(McpError::NeedsAuthorization(_))
+    ));
+    record_waiters(
+        pool,
+        &row.id,
+        &[&agent.id, &agent.id, &detached.id, &terminated.id],
+    )
+    .await;
+    assert_eq!(waiter_count(pool, &row.id).await, 3);
+    db::detach_or_delete_integration(pool, &detached.id, &row.id)
+        .await
+        .unwrap();
+    db::force_terminate_agent(pool, &terminated.id)
+        .await
+        .unwrap();
+
+    let (auth, nonce) = authorize(&app, &cookie, &row.id).await;
+    *mocks.provider.challenge.lock().unwrap() = Some(param(&auth, "code_challenge"));
+    *mocks.provider.mcp_unavailable.lock().unwrap() = true;
+    let query = format!("code=good-code&state={}", param(&auth, "state"));
+    let (status, page) = callback(&app, &format!("{cookie}; {nonce}"), &query).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert!(page.contains("connecting failed"), "{page}");
+    state.mcp.notify_authorization_waiters(&row.id).await;
+    assert!(db::get_next_message(pool, &agent.id, Some("work"))
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(waiter_count(pool, &row.id).await, 3);
+
+    *mocks.provider.mcp_unavailable.lock().unwrap() = false;
+    common::wait_until(
+        "background reconnect drained waiters",
+        common::WAIT_DEADLINE,
+        || async { waiter_count(pool, &row.id).await == 0 },
+    )
+    .await;
+    assert_eq!(status_of(pool, &row.id).await, "connected");
+    assert!(db::list_ready_agents(pool)
+        .await
+        .unwrap()
+        .iter()
+        .any(|ready| ready.agent.id == agent.id));
+    let notice = db::get_next_message(pool, &agent.id, Some("work"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(notice.sender, db::MessageSender::System);
+    assert_eq!(notice.msg_type, db::MessageType::System);
+    assert_eq!(notice.urgency, db::Urgency::Normal);
+    assert_eq!(notice.workstream.as_deref(), Some("work"));
+    assert!(notice.payload.contains(&row.id));
+    assert!(notice.payload.contains("No earlier tool call was retried"));
+    for agent in [&detached, &terminated, &newcomer] {
+        assert!(db::get_next_message(pool, &agent.id, None)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    record_waiters(pool, &row.id, &[&newcomer.id, &newcomer.id]).await;
+    sqlx::query(
+        "CREATE TRIGGER refuse_waiter_drain BEFORE DELETE ON mcp_authorization_waiters
+                BEGIN SELECT RAISE(ABORT, 'injected waiter deletion failure'); END",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    state.mcp.notify_authorization_waiters(&row.id).await;
+    assert_eq!(waiter_count(pool, &row.id).await, 1);
+    assert!(db::get_next_message(pool, &newcomer.id, None)
+        .await
+        .unwrap()
+        .is_none());
+    sqlx::query("DROP TRIGGER refuse_waiter_drain")
+        .execute(pool)
+        .await
+        .unwrap();
+    state.mcp.notify_authorization_waiters(&row.id).await;
+    state.mcp.notify_authorization_waiters(&row.id).await;
+    assert_eq!(waiter_count(pool, &row.id).await, 0);
+    let notice = db::get_next_message(pool, &newcomer.id, None)
+        .await
+        .unwrap()
+        .unwrap();
+    db::mark_message_processed(pool, &notice.id).await.unwrap();
+    assert!(db::get_next_message(pool, &newcomer.id, None)
+        .await
+        .unwrap()
+        .is_none());
+    let requests = mocks._mcp.received_requests().await.unwrap();
+    assert!(!requests
+        .iter()
+        .filter_map(|request| serde_json::from_slice::<Value>(&request.body).ok())
+        .any(|body| body["method"] == "tools/call"));
 }
 
 #[tokio::test]
@@ -624,7 +1030,7 @@ async fn bearer_and_stdio_integrations_cannot_be_authorized() {
 async fn connect_with_grant(
     mocks: &Mocks,
 ) -> (axum::Router, saturn::api::AppState, db::Integration) {
-    let (app, state) = common::test_app_with_config_and_state(common::test_config()).await;
+    let (app, state) = app_with_announcing_mcp().await;
     let cookie = common::make_test_cookie(&app, "owner").await.unwrap();
     let (_, row) = remote_row(&state.pool, &mocks.mcp_url).await;
     let (auth_url, nonce) = authorize(&app, &cookie, &row.id).await;
@@ -637,6 +1043,33 @@ async fn connect_with_grant(
     .await;
     assert_eq!(status, StatusCode::OK, "{page}");
     (app, state, row)
+}
+
+#[tokio::test]
+async fn concurrent_tool_calls_see_the_same_parked_authorization_state() {
+    let mocks = mocks(None).await;
+    let (_app, state, row) = connect_with_grant(&mocks).await;
+    db::take_mcp_oauth_record(&state.pool, &row.id)
+        .await
+        .unwrap();
+    let mut events = state.events.subscribe();
+    let calls = (0..4).map(|_| state.mcp.call_tool_for_agent(&row.id, "echo", None));
+    for result in futures::future::join_all(calls).await {
+        assert!(
+            matches!(result, Err(McpError::NeedsAuthorization(ref message)) if message.contains("linear")),
+            "{result:?}"
+        );
+    }
+    assert_eq!(status_of(&state.pool, &row.id).await, "needs_authorization");
+    let announcements: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            SystemEvent::IntegrationAuthorizationRequired { id, inline, .. } if id == row.id => {
+                Some(inline)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(announcements, [true]);
 }
 
 #[tokio::test]

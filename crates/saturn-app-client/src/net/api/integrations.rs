@@ -2,7 +2,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 
 use super::{api_call, api_call_unit, delete, get, post, put, BASE_URL};
-use crate::models::{HttpAuthKind, Integration, IntegrationSummary};
+use crate::models::{HttpAuthKind, Integration, IntegrationEmbed, IntegrationSummary};
 
 /// `GET /agents/{id}/integrations` — list summaries connected to this agent.
 pub async fn fetch_integrations(agent_id: &str) -> Result<Vec<IntegrationSummary>, String> {
@@ -10,6 +10,17 @@ pub async fn fetch_integrations(agent_id: &str) -> Result<Vec<IntegrationSummary
         get(&format!("{BASE_URL}/agents/{agent_id}/integrations")),
         None,
         "fetch_integrations",
+        false,
+    )
+    .await
+}
+
+pub async fn fetch_integration_embeds(agent_id: &str) -> Result<Vec<IntegrationEmbed>, String> {
+    api_call(
+        get(&format!("{BASE_URL}/agents/{agent_id}/integration-embeds"))
+            .cache(web_sys::RequestCache::NoStore),
+        None,
+        "fetch_integration_embeds",
         false,
     )
     .await
@@ -307,12 +318,14 @@ pub struct McpAuthorization {
 
 /// `POST /integrations/{id}/mcp/authorize`: prepares the provider consent
 /// link; also sets the browser nonce cookie the callback checks.
-pub async fn authorize_mcp_integration(id: &str) -> Result<McpAuthorization, String> {
-    api_call(
-        post(&format!("{BASE_URL}/integrations/{id}/mcp/authorize")),
-        None,
-        "authorize_mcp_integration",
-        true,
-    )
-    .await
+pub async fn authorize_mcp_integration(
+    id: &str,
+    agent_id: Option<&str>,
+) -> Result<McpAuthorization, String> {
+    let endpoint = format!("{BASE_URL}/integrations/{id}/mcp/authorize");
+    let mut request = post(&endpoint);
+    if let Some(agent) = agent_id {
+        request = request.query([("agent_id", agent)]);
+    }
+    api_call(request, None, "authorize_mcp_integration", true).await
 }

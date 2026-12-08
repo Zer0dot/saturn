@@ -3,14 +3,14 @@
 //! nonce cookie; `GET /mcp/oauth/callback` redeems it and reconnects.
 
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
 use serde::Deserialize;
 
-use super::{db_error, error_response, AppState};
+use super::{auth, db_error, error_response, AppState};
 use crate::db;
 use crate::events::{self, IntegrationActor, SystemEvent};
 use crate::mcp::remote::{self, oauth};
@@ -47,9 +47,16 @@ fn redirect_uri(state: &AppState, headers: &HeaderMap) -> Result<String, String>
     ))
 }
 
+#[derive(Deserialize)]
+struct AuthorizeQuery {
+    agent_id: Option<String>,
+}
+
 async fn authorize(
     State(state): State<AppState>,
+    auth::CurrentUser(user): auth::CurrentUser,
     Path(int_id): Path<String>,
+    Query(query): Query<AuthorizeQuery>,
     headers: HeaderMap,
     jar: CookieJar,
 ) -> Response {
@@ -60,6 +67,9 @@ async fn authorize(
             "Remote MCP OAuth is not available on hosted Saturn yet; use a bearer token",
         );
     }
+    if query.agent_id.is_some() && !super::operator::has_callback_authority(&state, &headers) {
+        return super::operator::forbidden();
+    }
     let row = match db::get_integration(&state.pool, &int_id).await {
         Ok(Some(row)) => row,
         Ok(None) => {
@@ -67,10 +77,23 @@ async fn authorize(
         }
         Err(e) => return db_error(e),
     };
-    if row.kind != "mcp"
-        || !remote::is_remote(&row)
-        || row.config.get("auth").and_then(|v| v.as_str()) == Some("bearer")
-    {
+    if let Some(agent_id) = &query.agent_id {
+        match remote::waiters::agent_can_reach(&state.pool, &row.id, agent_id).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return error_response(StatusCode::NOT_FOUND, "not_found", "Integration not found")
+            }
+            Err(e) => return db_error(e),
+        }
+        if !remote::needs_authorization(&row) {
+            return error_response(
+                StatusCode::CONFLICT,
+                "not_awaiting_authorization",
+                "Integration is not waiting for authorization",
+            );
+        }
+    }
+    if !remote::is_oauth_remote(&row) {
         return error_response(
             StatusCode::CONFLICT,
             "not_oauth",
@@ -80,6 +103,12 @@ async fn authorize(
     let Some(server) = row.config.get("server_target").and_then(|v| v.as_str()) else {
         return error_response(StatusCode::CONFLICT, "not_oauth", "Integration has no URL");
     };
+    let inline = query.agent_id.map(|agent_id| oauth::InlineContext {
+        user_id: user.id,
+        agent_id,
+        canvas_id: state.config.paths.canvas_id.clone(),
+        server: server.to_string(),
+    });
     let redirect = match redirect_uri(&state, &headers) {
         Ok(uri) => uri,
         Err(msg) => return error_response(StatusCode::CONFLICT, "callback_base_unavailable", &msg),
@@ -90,6 +119,7 @@ async fn authorize(
         &row.id,
         server,
         &redirect,
+        inline,
     )
     .await
     {
@@ -104,6 +134,7 @@ async fn authorize(
                 .build();
             (
                 jar.add(cookie),
+                [(header::CACHE_CONTROL, "no-store")],
                 Json(serde_json::json!({
                     "authorization_url": started.authorization_url,
                     "expires_in": oauth::STATE_TTL_SECS,
@@ -152,6 +183,7 @@ fn page(status: StatusCode, title: &str, detail: &str) -> Response {
 async fn callback(
     State(state): State<AppState>,
     Query(query): Query<CallbackQuery>,
+    headers: HeaderMap,
     jar: CookieJar,
 ) -> Response {
     let Some(state_param) = query.state.as_deref().filter(|s| !s.is_empty()) else {
@@ -165,8 +197,27 @@ async fn callback(
         jar.get(&cookie_name(integration_id))
             .map(|c| c.value().to_string())
     };
+    let inline_allowed = |integration_id: String, inline: oauth::InlineContext| {
+        let (state, headers) = (&state, &headers);
+        async move {
+            match check_inline_context(state, headers, &integration_id, &inline).await {
+                Ok(allowed) => allowed,
+                Err(e) => {
+                    tracing::warn!(error = %e, "mcp oauth: could not validate inline context");
+                    false
+                }
+            }
+        }
+    };
     if let Some(error) = query.error.as_deref() {
-        let _ = oauth::cancel(&state.pool, state_param, lookup).await;
+        let _ = oauth::cancel(
+            &state.pool,
+            &state.credential_key,
+            state_param,
+            lookup,
+            inline_allowed,
+        )
+        .await;
         let detail = format!("The provider returned “{error}”. Start again from Saturn.");
         return page(StatusCode::BAD_REQUEST, "Authorization cancelled", &detail);
     }
@@ -184,6 +235,7 @@ async fn callback(
         code,
         query.iss.as_deref(),
         lookup,
+        inline_allowed,
     )
     .await
     {
@@ -245,4 +297,30 @@ async fn callback(
         ),
     };
     (cleared, response).into_response()
+}
+
+async fn check_inline_context(
+    state: &AppState,
+    headers: &HeaderMap,
+    integration_id: &str,
+    inline: &oauth::InlineContext,
+) -> Result<bool, sqlx::Error> {
+    let Some(user) = auth::session_user(state, headers).await? else {
+        return Ok(false);
+    };
+    if user.id != inline.user_id || state.config.paths.canvas_id != inline.canvas_id {
+        return Ok(false);
+    }
+    if db::user_store::is_attached(&state.pool).await?
+        && !db::may_use_canvas(&state.pool, &state.config.paths.canvas_id, &user.id).await?
+    {
+        return Ok(false);
+    }
+    remote::waiters::inline_agent_can_authorize(
+        &state.pool,
+        integration_id,
+        &inline.agent_id,
+        &inline.server,
+    )
+    .await
 }
