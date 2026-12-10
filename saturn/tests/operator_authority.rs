@@ -62,6 +62,8 @@ async fn agent_mintable_login_has_no_runtime_authority() {
         (Method::GET, "/api/v1/graph"),
         (Method::GET, "/api/v1/events"),
         (Method::GET, "/api/v1/provider-keys"),
+        (Method::GET, "/api/v1/settings/tool-approval"),
+        (Method::PUT, "/api/v1/settings/tool-approval"),
         (Method::GET, "/api/v1/canvas/export"),
         (Method::GET, "/api/v1/files/secret.txt"),
         (Method::GET, "/api/v1/auth/github/status"),

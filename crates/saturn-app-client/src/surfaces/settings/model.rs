@@ -571,7 +571,8 @@ pub const CONTROLS: &[ControlDestination] = &[
         category: Category::ToolApproval,
         id: "tool-approval",
         label: "Tool approval",
-        keywords: "auto mode jev rules deny allow second layer blocked decisions",
+        keywords:
+            "auto mode jev rules deny allow second layer blocked decisions llm judge instructions",
     },
     ControlDestination {
         category: Category::Runtime,

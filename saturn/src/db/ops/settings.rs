@@ -1,4 +1,4 @@
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 
 pub async fn get_setting(pool: &SqlitePool, key: &str) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
@@ -56,14 +56,22 @@ pub async fn set_settings_atomic(
     pairs: &[(&str, &str)],
 ) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
+    write_settings(&mut tx, pairs).await?;
+    tx.commit().await
+}
+
+pub(crate) async fn write_settings(
+    conn: &mut SqliteConnection,
+    pairs: &[(&str, &str)],
+) -> Result<(), sqlx::Error> {
     for (key, value) in pairs {
         sqlx::query("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)")
             .bind(key)
             .bind(value)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
     }
-    tx.commit().await
+    Ok(())
 }
 
 /// Boot migration: materialize each absent per-tier effort key from the

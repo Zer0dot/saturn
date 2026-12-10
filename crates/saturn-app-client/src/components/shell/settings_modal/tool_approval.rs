@@ -12,6 +12,7 @@ use crate::net::api;
 use saturn_app_client::surfaces::settings::jev_thresholds::JevThresholds;
 use saturn_app_client::surfaces::settings::tool_approval::{
     decisions_summary, judgment_summary_line, mode_summary, rules_summary, section,
+    JUDGE_INSTRUCTIONS_HELP, JUDGE_INSTRUCTIONS_LABEL, JUDGE_INSTRUCTIONS_UNREADABLE,
 };
 use saturn_app_client::ui::Disclosure;
 
@@ -28,6 +29,7 @@ struct Form {
     deny: Signal<Vec<String>>,
     layer: Signal<SecondLayerSettings>,
     cutoffs: Signal<JevCutoffs>,
+    judge_instructions: Signal<Option<String>>,
     stored: Signal<Option<ToolApprovalSettings>>,
 }
 
@@ -56,6 +58,9 @@ impl Form {
         if let Ok(mut c) = self.cutoffs.try_write() {
             *c = s.cutoffs();
         }
+        if let Ok(mut draft) = self.judge_instructions.try_write() {
+            *draft = None;
+        }
         if let Ok(mut stored) = self.stored.try_write() {
             *stored = Some(s);
         }
@@ -80,6 +85,7 @@ pub fn ToolApprovalSection() -> Element {
         deny: use_signal(Vec::<String>::new),
         layer: use_signal(SecondLayerSettings::default),
         cutoffs: use_signal(|| JevCutoffs::defaults(true)),
+        judge_instructions: use_signal(|| None),
         stored: use_signal(|| None::<ToolApprovalSettings>),
     };
     let Form {
@@ -89,20 +95,29 @@ pub fn ToolApprovalSection() -> Element {
         deny,
         layer,
         cutoffs,
+        mut judge_instructions,
         stored,
     } = form;
     let mut saving = use_signal(|| false);
     let mut error_msg = use_signal(|| None::<String>);
+    let mut load_error = use_signal(|| false);
+    let mut load_revision = use_signal(|| 0_u32);
     let provider_keys = use_context::<Signal<ProviderKeysState>>();
     let jev_key = provider_keys.read().summary.jev;
     let models_registry = use_context::<Signal<ModelsState>>();
     let tier_models = use_context::<Signal<TierModelsState>>();
 
     use_effect(move || {
+        let _ = load_revision();
         wasm_bindgen_futures::spawn_local(async move {
             match api::fetch_tool_approval().await {
                 Ok(s) => form.apply(s),
-                Err(e) => report_api_error(&mut toasts, "Fetch tool approval settings", &e),
+                Err(e) => {
+                    if let Ok(mut failed) = load_error.try_write() {
+                        *failed = true;
+                    }
+                    report_api_error(&mut toasts, "Fetch tool approval settings", &e);
+                }
             }
         });
     });
@@ -136,9 +151,21 @@ pub fn ToolApprovalSection() -> Element {
             rules,
             layer.read().clone(),
             jev_cutoffs,
-        );
-        saving.set(true);
+        )
+        .with_judge_instructions(&loaded, judge_instructions.read().as_deref());
+        let payload = match payload {
+            Ok(payload) => payload,
+            Err(error) => {
+                error_msg.set(Some(error));
+                return;
+            }
+        };
         error_msg.set(None);
+        if payload.is_empty() {
+            judge_instructions.set(None);
+            return;
+        }
+        saving.set(true);
         wasm_bindgen_futures::spawn_local(async move {
             match api::save_tool_approval(&payload).await {
                 Ok(saved) => {
@@ -175,6 +202,18 @@ pub fn ToolApprovalSection() -> Element {
         None => (None, None),
     };
     let loaded = stored.read().is_some();
+    let (instructions, instructions_unreadable) = match stored.read().as_ref() {
+        Some(settings) => (
+            settings.readable_judge_instructions().map(|text| {
+                judge_instructions
+                    .read()
+                    .clone()
+                    .unwrap_or_else(|| text.into())
+            }),
+            settings.judge_instructions_error.is_some(),
+        ),
+        None => (None, false),
+    };
     let mode_header = mode_summary(&mode.read());
     let judgment_header = {
         let current = layer.read();
@@ -230,6 +269,18 @@ pub fn ToolApprovalSection() -> Element {
                     if let Some(warning) = unroutable {
                         p { class: "text-xs text-red-400", "{warning}" }
                     }
+                    if let Some(text) = instructions {
+                        label { class: "text-xs text-gray-300", r#for: "legacy-judge-instructions", "{JUDGE_INSTRUCTIONS_LABEL}" }
+                        textarea { id: "legacy-judge-instructions", rows: "4",
+                            class: "w-full min-w-0 px-3 py-2 bg-gray-800 border border-gray-600 rounded-md text-sm text-gray-200 focus:outline-none focus:border-gold",
+                            style: "resize:vertical;", aria_describedby: "legacy-judge-instructions-help", spellcheck: "false", value: text,
+                            disabled: saving(),
+                            oninput: move |evt| if !saving() { judge_instructions.set(Some(evt.value())); },
+                        }
+                        p { id: "legacy-judge-instructions-help", class: "text-xs text-mute", "{JUDGE_INSTRUCTIONS_HELP}" }
+                    } else if instructions_unreadable {
+                        p { class: "text-xs text-red-400", role: "alert", "{JUDGE_INSTRUCTIONS_UNREADABLE} Reopen Settings to retry." }
+                    }
                 }
                 Disclosure { id: "legacy-tool-approval-rules", storage_key: section::RULES, title: "Rules",
                     summary: rules_header,
@@ -257,7 +308,7 @@ pub fn ToolApprovalSection() -> Element {
                     }
                 }
                 if let Some(ref err) = *error_msg.read() {
-                    p { class: "text-xs text-red-400", "{err}" }
+                    p { class: "text-xs text-red-400", role: "alert", "{err}" }
                 }
                 button {
                     class: "self-start text-xs px-3 py-1.5 rounded font-medium disabled:opacity-50",
@@ -265,6 +316,11 @@ pub fn ToolApprovalSection() -> Element {
                     disabled: saving(),
                     onclick: on_save,
                     if saving() { "Saving…" } else { "Save" }
+                }
+            } else if load_error() {
+                p { class: "text-xs text-red-400", role: "alert", "Could not load tool approval settings." }
+                button { class: "self-start text-xs px-3 py-1.5 rounded border border-gray-700", r#type: "button",
+                    onclick: move |_| { load_error.set(false); load_revision += 1; }, "Retry tool approval"
                 }
             } else {
                 p { class: "text-xs text-mute", "Loading…" }

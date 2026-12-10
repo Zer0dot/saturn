@@ -1,7 +1,10 @@
 //! Auto-mode tool approval settings and the decision audit log.
 
 use super::{db_error, error_response, AppState};
-use crate::approval::{self, Mode, Rules, SecondLayer, SecondLayerModel};
+use crate::approval::{
+    self, instructions, InstructionsUpdate, Mode, Rules, SecondLayer, SecondLayerModel,
+    SettingsWriteError,
+};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -26,6 +29,9 @@ struct Settings {
     rules: Option<Rules>,
     /// `None` when unreadable; `second_layer_error` says why.
     second_layer: Option<SecondLayer>,
+    judge_instructions: Option<instructions::JudgeInstructions>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    judge_instructions_error: Option<&'static str>,
     jev_allow_below: f64,
     /// Jev scores at or above this block without the LLM verdict.
     jev_block_at: f64,
@@ -44,7 +50,7 @@ struct Settings {
 /// Optional fields keep their stored value when omitted or null.
 #[derive(Deserialize)]
 struct SettingsUpdate {
-    mode: Mode,
+    mode: Option<Mode>,
     #[serde(default)]
     rules: Option<Rules>,
     #[serde(default)]
@@ -53,7 +59,9 @@ struct SettingsUpdate {
     jev_allow_below: Option<f64>,
     #[serde(default)]
     jev_block_at: Option<f64>,
-    /// Required to replace a rules or second-layer value that cannot be read.
+    #[serde(default)]
+    judge_instructions: Option<String>,
+    /// Required to replace a setting that cannot be read.
     #[serde(default)]
     replace_unreadable: bool,
 }
@@ -83,7 +91,14 @@ async fn current(state: &AppState) -> Settings {
     };
     let layer_on = second_layer.as_ref().is_none_or(|l| l.enabled);
     let jev_block_at = approval::load_jev_block_at(&state.pool, layer_on).await;
+    let (judge_instructions, judge_instructions_error) = match instructions::load(&state.pool).await
+    {
+        Ok(text) => (Some(text), None),
+        Err(error) => (None, Some(error)),
+    };
     Settings {
+        judge_instructions,
+        judge_instructions_error,
         mode: approval::effective_mode(&state.pool, &state.config).await,
         rules,
         second_layer,
@@ -194,17 +209,32 @@ async fn put_settings(
         return error_response(
             StatusCode::BAD_REQUEST,
             "invalid_body",
-            "expected {mode: \"off\"|\"auto\", rules?: {allow: [..], deny: [..]}, \
+            "expected {mode?: \"off\"|\"auto\", rules?: {allow: [..], deny: [..]}, \
              second_layer?: {enabled: bool, model: \"cheap\"|\"<model id>\"}, \
-             jev_allow_below?: number, jev_block_at?: number, replace_unreadable?: bool}",
+             jev_allow_below?: number, jev_block_at?: number, judge_instructions?: string, \
+             replace_unreadable?: bool}",
         );
     };
     if let Some(Err(message)) = body.rules.as_ref().map(Rules::validate) {
         return error_response(StatusCode::BAD_REQUEST, "invalid_rules", &message);
     }
+    if body.mode.is_none()
+        && body.rules.is_none()
+        && body.second_layer.is_none()
+        && body.jev_allow_below.is_none()
+        && body.jev_block_at.is_none()
+        && body.judge_instructions.is_none()
+    {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_body",
+            "send at least one tool approval setting",
+        );
+    }
     let native = state.config.selfhost.native;
-    if let Some(message) =
-        crate::tools::agent_ns::native_off_refusal(native, &state.config, body.mode)
+    if let Some(message) = body
+        .mode
+        .and_then(|mode| crate::tools::agent_ns::native_off_refusal(native, &state.config, mode))
     {
         return error_response(StatusCode::CONFLICT, "native_requires_approval", &message);
     }
@@ -219,6 +249,24 @@ async fn put_settings(
             return error_response(StatusCode::BAD_REQUEST, "invalid_second_layer", &message)
         }
     };
+    let instructions = match body
+        .judge_instructions
+        .as_deref()
+        .map(instructions::JudgeInstructions::parse)
+        .transpose()
+    {
+        Ok(text) => text.map(|text| InstructionsUpdate {
+            text,
+            replace_unreadable: body.replace_unreadable,
+        }),
+        Err(message) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_judge_instructions",
+                &message,
+            )
+        }
+    };
     let cutoffs = approval::JevCutoffs {
         allow_below: body.jev_allow_below,
         block_at: body.jev_block_at,
@@ -229,23 +277,31 @@ async fn put_settings(
     if let Some(message) = unseen_replacement(&state, &body).await {
         return error_response(StatusCode::CONFLICT, "unreadable_setting", &message);
     }
-    if let Err(message) = approval::save_all_settings(
+    match approval::save_all_settings(
         &state.pool,
         body.mode,
         body.rules.as_ref(),
         layer.as_ref(),
         cutoffs,
+        instructions,
     )
     .await
     {
-        tracing::error!(error = %message, "tool approval settings write failed");
-        return error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "db_error",
-            "Internal database error",
-        );
+        Ok(()) => Json(current(&state).await).into_response(),
+        Err(SettingsWriteError::InstructionsUnreadable(message)) => error_response(
+            StatusCode::CONFLICT,
+            "unreadable_setting",
+            &format!("{message}; resend with replace_unreadable: true to overwrite them"),
+        ),
+        Err(error) => {
+            tracing::error!(%error, "tool approval settings write failed");
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "db_error",
+                "Internal database error",
+            )
+        }
     }
-    Json(current(&state).await).into_response()
 }
 
 #[derive(Deserialize)]

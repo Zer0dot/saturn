@@ -165,6 +165,7 @@ fn tool_approval_fixture() -> ToolApprovalData {
         }),
         layer_enabled: true,
         layer_model: CHEAP_MODEL.into(),
+        judge_instructions: Some(String::new()),
         cheap_label: "Fixture cheap model".into(),
         models: vec![(
             "Fixture provider".into(),
@@ -816,6 +817,11 @@ impl SettingsFixture {
     }
     fn tool_approval(&mut self, intent: ToolApprovalIntent) {
         use ToolApprovalIntent::*;
+        if self.data.role != Role::Admin
+            && !matches!(intent, Reload | RefreshDecisions | OpenProviders)
+        {
+            return;
+        }
         let data = &mut self.data.tool_approval;
         match intent {
             Reload | Discard => *data = tool_approval_fixture(),
@@ -837,6 +843,7 @@ impl SettingsFixture {
                         data.layer_enabled = enabled;
                     }
                     LayerModel(model) => data.layer_model = model,
+                    JudgeInstructions(value) => data.judge_instructions = Some(value),
                     Cutoffs(cutoffs) => data.cutoffs = cutoffs.clamped(),
                     RuleAdd(list) => {
                         if let Some(rows) = &mut data.rules {

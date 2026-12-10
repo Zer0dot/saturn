@@ -384,10 +384,13 @@ pub(super) fn use_configuration_with_controls(
         Category::Connections => Some(provider_sections.connections),
         Category::ToolApproval => {
             let forward = approval.on_intent;
+            let readonly = settings_data.readonly();
             Some(rsx! {
-                ToolApprovalView { data: approval.data, on_intent: move |intent| match intent {
+                ToolApprovalView { data: approval.data, readonly, on_intent: move |intent| match intent {
                     ToolApprovalIntent::OpenProviders => on_settings.call(SettingsIntent::Navigate(Category::Models)),
-                    intent => forward.call(intent),
+                    ToolApprovalIntent::Reload | ToolApprovalIntent::RefreshDecisions => forward.call(intent),
+                    intent if !readonly => forward.call(intent),
+                    _ => {},
                 } }
             })
         }

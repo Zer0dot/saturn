@@ -23,6 +23,8 @@ pub struct Draft {
     pub rules: ToolApprovalRules,
     pub layer: SecondLayerSettings,
     pub cutoffs: JevCutoffs,
+    // Edit intent only: None follows refreshed server state; Some("") clears.
+    judge_instructions: Option<String>,
 }
 
 impl Draft {
@@ -32,7 +34,38 @@ impl Draft {
             rules: stored.rules.clone().unwrap_or_default(),
             layer: stored.second_layer.clone().unwrap_or_default(),
             cutoffs: stored.cutoffs(),
+            judge_instructions: None,
         }
+    }
+
+    fn rebase(&mut self, previous: &Self, next: &Self) {
+        fn follow<T: Clone + PartialEq>(current: &mut T, before: &T, after: &T) {
+            if current == before {
+                current.clone_from(after);
+            }
+        }
+        follow(&mut self.mode, &previous.mode, &next.mode);
+        follow(&mut self.rules, &previous.rules, &next.rules);
+        follow(
+            &mut self.layer.enabled,
+            &previous.layer.enabled,
+            &next.layer.enabled,
+        );
+        follow(
+            &mut self.layer.model,
+            &previous.layer.model,
+            &next.layer.model,
+        );
+        follow(
+            &mut self.cutoffs.allow_below,
+            &previous.cutoffs.allow_below,
+            &next.cutoffs.allow_below,
+        );
+        follow(
+            &mut self.cutoffs.block_at,
+            &previous.cutoffs.block_at,
+            &next.cutoffs.block_at,
+        );
     }
 }
 
@@ -99,6 +132,12 @@ impl State {
             }
             LayerModel(model) if layer => draft.layer.model = model,
             Cutoffs(cutoffs) if layer => draft.cutoffs = cutoffs.clamped(),
+            JudgeInstructions(value) => {
+                let Some(loaded) = stored.readable_judge_instructions() else {
+                    return false;
+                };
+                draft.judge_instructions = (value != loaded).then_some(value);
+            }
             RuleAdd(list) if rules => rules_mut(&mut draft.rules, list).push(String::new()),
             RuleEdit(list, index, value) if rules => {
                 match rules_mut(&mut draft.rules, list).get_mut(index) {
@@ -130,20 +169,33 @@ impl State {
             allow_tools: clean_rules(&draft.rules.allow_tools),
             deny: clean_rules(&draft.rules.deny),
         };
-        Ok(ToolApprovalUpdate::new(
-            stored,
-            draft.mode,
-            rules,
-            draft.layer,
-            cutoffs,
-        ))
+        ToolApprovalUpdate::new(stored, draft.mode, rules, draft.layer, cutoffs)
+            .with_judge_instructions(stored, draft.judge_instructions.as_deref())
     }
 
     pub fn begin_save(&mut self) -> Option<(u64, ToolApprovalUpdate)> {
-        if self.pending || self.draft.is_none() {
+        if self.pending || self.loading || self.draft.is_none() {
             return None;
         }
         match self.update() {
+            Ok(update) if update.is_empty() => {
+                let blocked = self
+                    .draft
+                    .as_ref()
+                    .is_some_and(|draft| draft.judge_instructions.is_some())
+                    && self
+                        .stored
+                        .as_ref()
+                        .and_then(ToolApprovalSettings::readable_judge_instructions)
+                        .is_none();
+                if blocked {
+                    self.save_error =
+                        Some("Refresh tool approval before saving LLM judge instructions.".into());
+                } else {
+                    self.discard();
+                }
+                None
+            }
             Ok(update) => {
                 self.pending = true;
                 self.save_ticket += 1;
@@ -165,10 +217,28 @@ impl State {
         self.pending = false;
         match result {
             Ok(saved) => {
+                let previously_readable = self
+                    .stored
+                    .as_ref()
+                    .and_then(ToolApprovalSettings::readable_judge_instructions)
+                    .is_some();
+                let now_readable = saved.readable_judge_instructions().is_some();
+                let retained = self
+                    .draft
+                    .take()
+                    .and_then(|draft| draft.judge_instructions)
+                    .filter(|_| !previously_readable || !now_readable);
+                if let Some(text) = retained {
+                    let mut draft = Draft::from_stored(&saved);
+                    draft.judge_instructions = Some(text);
+                    self.draft = Some(draft);
+                    self.note =
+                        Some("Other settings saved. LLM judge instructions not saved.".into());
+                } else {
+                    self.note = Some("Saved.".into());
+                }
                 self.stored = Some(saved);
-                self.draft = None;
                 self.other_cutoffs = None;
-                self.note = Some("Saved.".into());
             }
             Err(error) => self.save_error = Some(error),
         }
@@ -196,6 +266,33 @@ impl State {
             needs_guard: false,
             error: self.save_error.clone(),
         }]
+    }
+
+    fn hydrate(&mut self, settings: ToolApprovalSettings, jev_key: bool) {
+        if let (Some(draft), Some(stored)) = (self.draft.as_mut(), self.stored.as_ref()) {
+            let refreshed = Draft::from_stored(&settings);
+            draft.rebase(&Draft::from_stored(stored), &refreshed);
+            let before = stored.readable_judge_instructions();
+            let after = settings.readable_judge_instructions();
+            let normalized = draft
+                .judge_instructions
+                .as_deref()
+                .and_then(|value| crate::models::normalize_judge_instructions(value).ok());
+            if normalized
+                .as_deref()
+                .is_some_and(|value| Some(value) == before || Some(value) == after)
+            {
+                draft.judge_instructions = None;
+            }
+            if *draft == refreshed {
+                self.draft = None;
+                self.other_cutoffs = None;
+                self.save_error = None;
+            }
+        }
+        self.stored = Some(settings);
+        self.jev_key = jev_key;
+        self.load_error = None;
     }
 
     pub fn reset_session(&mut self, session: Option<SectionSession>) {
@@ -271,6 +368,12 @@ pub fn project(
             stored.second_layer_error.as_deref(),
         )
     });
+    let readable = stored.readable_judge_instructions();
+    data.judge_instructions_readonly = readable.is_none();
+    data.judge_instructions = draft
+        .judge_instructions
+        .or_else(|| readable.map(str::to_owned));
+    data.judge_instructions_unreadable = stored.judge_instructions_error.is_some();
     data.layer_enabled = draft.layer.enabled;
     data.cheap_label = models.picker_label_for(&cheap).unwrap_or(cheap);
     data.pinned_missing = (draft.layer.model != CHEAP_MODEL && !listed).then(|| {
@@ -335,15 +438,7 @@ impl Context {
             state.loading = false;
             match (settings, keys) {
                 (Ok(settings), Ok(keys)) => {
-                    state.stored = Some(settings);
-                    state.jev_key = keys.jev;
-                    state.load_error = None;
-                    if state.draft.as_ref().is_some_and(|draft| {
-                        Some(draft) == state.stored.as_ref().map(Draft::from_stored).as_ref()
-                    }) {
-                        state.draft = None;
-                        state.other_cutoffs = None;
-                    }
+                    state.hydrate(settings, keys.jev);
                 }
                 _ => {
                     state.load_error = Some(
@@ -543,6 +638,130 @@ mod tests {
         let mut tiers = TierModelsState::default();
         tiers.tiers.cheap = "haiku".into();
         tiers
+    }
+
+    #[test]
+    fn judge_instructions_refresh_preserves_concurrent_server_value_on_unrelated_save() {
+        let mut state = loaded(r#"{"mode":"auto","judge_instructions":"original"}"#);
+        assert!(state.edit(ToolApprovalIntent::Mode("off".into())));
+        state.hydrate(
+            stored(r#"{"mode":"auto","judge_instructions":"changed elsewhere"}"#),
+            false,
+        );
+        let view = project(&state, &models(), &tiers(), 0);
+        assert_eq!(
+            view.judge_instructions.as_deref(),
+            Some("changed elsewhere")
+        );
+        let (_, update) = state.begin_save().unwrap();
+        assert_eq!(
+            serde_json::to_value(update).unwrap(),
+            serde_json::json!({"mode":"off"})
+        );
+    }
+
+    #[test]
+    fn judge_instructions_failed_save_keeps_draft_and_success_hydrates_clear() {
+        let mut state = loaded(r#"{"mode":"auto","judge_instructions":"original"}"#);
+        assert!(state.edit(ToolApprovalIntent::JudgeInstructions(" \t\r\n".into())));
+        let (ticket, update) = state.begin_save().unwrap();
+        assert_eq!(
+            serde_json::to_value(update).unwrap(),
+            serde_json::json!({"judge_instructions":""})
+        );
+        state.finish_save(ticket, Err("read failed".into()));
+        assert_eq!(
+            project(&state, &models(), &tiers(), 0)
+                .judge_instructions
+                .as_deref(),
+            Some(" \t\r\n")
+        );
+        let (ticket, _) = state.begin_save().unwrap();
+        state.finish_save(
+            ticket,
+            Ok(stored(r#"{"mode":"auto","judge_instructions":""}"#)),
+        );
+        assert_eq!(
+            project(&state, &models(), &tiers(), 0)
+                .judge_instructions
+                .as_deref(),
+            Some("")
+        );
+        assert!(state.targets().is_empty());
+    }
+
+    #[test]
+    fn judge_instructions_unreadable_disables_only_the_field_and_can_reload() {
+        let mut state = loaded(
+            r#"{"mode":"auto","judge_instructions":null,"judge_instructions_error":"unreadable"}"#,
+        );
+        assert!(!state.edit(ToolApprovalIntent::JudgeInstructions("replacement".into())));
+        let view = project(&state, &models(), &tiers(), 0);
+        assert!(view.judge_instructions_unreadable);
+        assert!(view.judge_instructions.is_none());
+        assert!(state.edit(ToolApprovalIntent::Mode("off".into())));
+        state.hydrate(
+            stored(r#"{"mode":"auto","judge_instructions":"restored"}"#),
+            false,
+        );
+        let view = project(&state, &models(), &tiers(), 0);
+        assert!(!view.judge_instructions_unreadable);
+        assert_eq!(view.judge_instructions.as_deref(), Some("restored"));
+        assert_eq!(
+            serde_json::to_value(state.update().unwrap()).unwrap(),
+            serde_json::json!({"mode":"off"})
+        );
+    }
+
+    #[test]
+    fn unreadable_refresh_and_unrelated_save_keep_a_dirty_instructions_draft() {
+        let mut state = loaded(
+            r#"{"mode":"auto","judge_instructions":"original","rules":{"allow":["echo"]},"second_layer":{"enabled":true,"model":"cheap"}}"#,
+        );
+        let unreadable = r#"{"mode":"off","judge_instructions":null,"judge_instructions_error":"unreadable","rules":{"deny":["echo"]},"second_layer":{"enabled":false,"model":"cheap"},"jev_allow_below":0.1,"jev_block_at":0.4}"#;
+        assert!(state.edit(ToolApprovalIntent::JudgeInstructions(
+            "unsaved guidance".into()
+        )));
+        state.hydrate(stored(unreadable), false);
+        let view = project(&state, &models(), &tiers(), 0);
+        assert_eq!(view.judge_instructions.as_deref(), Some("unsaved guidance"));
+        assert!(view.judge_instructions_readonly);
+        assert!(state.targets()[0].blocks_close());
+        assert!(state.update().unwrap().is_empty());
+        assert!(state.begin_save().is_none());
+        assert!(!state.pending);
+
+        assert!(state.edit(ToolApprovalIntent::Mode("auto".into())));
+        let (ticket, update) = state.begin_save().unwrap();
+        assert_eq!(
+            serde_json::to_value(update).unwrap(),
+            serde_json::json!({"mode":"auto"})
+        );
+        state.finish_save(ticket, Ok(stored(&unreadable.replace("off", "auto"))));
+        assert!(state.targets()[0].blocks_close());
+        let view = project(&state, &models(), &tiers(), 0);
+        assert_eq!(view.judge_instructions.as_deref(), Some("unsaved guidance"));
+        assert!(view.judge_instructions_readonly);
+
+        state.hydrate(
+            stored(r#"{"mode":"off","judge_instructions":"original","rules":{"deny":["printf"]},"second_layer":{"enabled":true,"model":"llm2"},"jev_allow_below":0.2,"jev_block_at":0.6}"#),
+            false,
+        );
+        let view = project(&state, &models(), &tiers(), 0);
+        assert_eq!(view.judge_instructions.as_deref(), Some("unsaved guidance"));
+        assert!(!view.judge_instructions_readonly);
+        let (ticket, update) = state.begin_save().unwrap();
+        assert_eq!(
+            serde_json::to_value(update).unwrap(),
+            serde_json::json!({"judge_instructions":"unsaved guidance"})
+        );
+        state.finish_save(
+            ticket,
+            Ok(stored(
+                r#"{"mode":"auto","judge_instructions":"unsaved guidance"}"#,
+            )),
+        );
+        assert!(state.targets().is_empty());
     }
 
     #[test]

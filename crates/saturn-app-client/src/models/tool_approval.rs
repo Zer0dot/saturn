@@ -60,12 +60,24 @@ pub struct ToolApprovalSettings {
     pub rules_error: Option<String>,
     #[serde(default)]
     pub second_layer_error: Option<String>,
+    #[serde(default)]
+    pub judge_instructions: Option<String>,
+    #[serde(default)]
+    pub judge_instructions_error: Option<String>,
     /// The pinned second-layer model is gone; its judgments are denied.
     #[serde(default)]
     pub second_layer_unroutable: Option<String>,
 }
 
 impl ToolApprovalSettings {
+    pub fn readable_judge_instructions(&self) -> Option<&str> {
+        if self.judge_instructions_error.is_some() {
+            None
+        } else {
+            self.judge_instructions.as_deref()
+        }
+    }
+
     pub fn cutoffs(&self) -> JevCutoffs {
         JevCutoffs {
             allow_below: self.jev_allow_below,
@@ -78,7 +90,8 @@ impl ToolApprovalSettings {
 /// so saving never writes UI defaults over a value nobody could see.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ToolApprovalUpdate {
-    pub mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rules: Option<ToolApprovalRules>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -87,6 +100,8 @@ pub struct ToolApprovalUpdate {
     pub jev_allow_below: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub jev_block_at: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    judge_instructions: Option<String>,
 }
 
 impl ToolApprovalUpdate {
@@ -98,8 +113,11 @@ impl ToolApprovalUpdate {
         cutoffs: JevCutoffs,
     ) -> Self {
         let layer_readable = loaded.second_layer.is_some();
+        // Older runtimes without judge instructions require a mode on every save.
+        let legacy =
+            loaded.judge_instructions.is_none() && loaded.judge_instructions_error.is_none();
         Self {
-            mode,
+            mode: (legacy || mode != loaded.mode).then_some(mode),
             rules: loaded
                 .rules
                 .as_ref()
@@ -114,8 +132,45 @@ impl ToolApprovalUpdate {
                 .then_some(cutoffs.allow_below),
             jev_block_at: (layer_readable && loaded.jev_block_at != cutoffs.block_at)
                 .then_some(cutoffs.block_at),
+            judge_instructions: None,
         }
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.mode.is_none()
+            && self.rules.is_none()
+            && self.second_layer.is_none()
+            && self.jev_allow_below.is_none()
+            && self.jev_block_at.is_none()
+            && self.judge_instructions.is_none()
+    }
+
+    pub fn with_judge_instructions(
+        mut self,
+        loaded: &ToolApprovalSettings,
+        draft: Option<&str>,
+    ) -> Result<Self, String> {
+        if let (Some(stored), Some(draft)) = (loaded.readable_judge_instructions(), draft) {
+            let normalized = normalize_judge_instructions(draft)?;
+            self.judge_instructions = (normalized != stored).then_some(normalized);
+        }
+        Ok(self)
+    }
+}
+
+pub fn normalize_judge_instructions(draft: &str) -> Result<String, String> {
+    let normalized = draft.replace("\r\n", "\n").replace('\r', "\n");
+    if normalized
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+    {
+        return Err("LLM judge instructions cannot contain control characters other than newlines and tabs.".into());
+    }
+    let trimmed = normalized.trim();
+    if trimmed.len() > 4096 {
+        return Err("LLM judge instructions must be at most 4096 UTF-8 bytes.".into());
+    }
+    Ok(trimmed.into())
 }
 
 /// How judgment runs for this key and layer setting; `None` when calls
@@ -169,6 +224,9 @@ pub fn save_error_message(raw: &str) -> String {
         .to_owned();
     match parsed.as_ref().and_then(|v| v["code"].as_str()) {
         Some("native_requires_approval") => format!("Native mode requires approval: {message}"),
+        Some("unreadable_setting") => {
+            "A stored setting could not be read. Reload Tool approval before retrying.".into()
+        }
         _ => message,
     }
 }
@@ -211,6 +269,89 @@ mod tests {
     }
 
     const READABLE: &str = r#"{"mode":"auto","rules":{"allow":["git status"],"allow_tools":["mcp_x"],"deny":["rm -rf"]},"second_layer":{"enabled":false,"model":"gpt-4o"},"jev_allow_below":0.35}"#;
+
+    #[test]
+    fn judge_instructions_put_preserves_untouched_unreadable_and_legacy_settings() {
+        for (input, draft, expected) in [
+            (
+                r#"{"mode":"auto","judge_instructions":"previous"}"#,
+                None,
+                None,
+            ),
+            (
+                r#"{"mode":"auto","judge_instructions":"previous"}"#,
+                Some(" previous\r\n"),
+                None,
+            ),
+            (
+                r#"{"mode":"auto","judge_instructions":"previous"}"#,
+                Some(" \r\n\t"),
+                Some(""),
+            ),
+            (
+                r#"{"mode":"auto","judge_instructions":""}"#,
+                Some(" One\r\nTwo\rThree "),
+                Some("One\nTwo\nThree"),
+            ),
+            (
+                r#"{"mode":"auto","judge_instructions":null,"judge_instructions_error":"unreadable"}"#,
+                Some("replacement"),
+                None,
+            ),
+            (r#"{"mode":"auto"}"#, Some("replacement"), None),
+        ] {
+            let settings = loaded(input);
+            let update = ToolApprovalUpdate::new(
+                &settings,
+                "off".into(),
+                ToolApprovalRules::default(),
+                SecondLayerSettings::default(),
+                settings.cutoffs(),
+            )
+            .with_judge_instructions(&settings, draft)
+            .unwrap();
+            let mut want = serde_json::json!({"mode":"off"});
+            if let Some(value) = expected {
+                want["judge_instructions"] = value.into();
+            }
+            assert_eq!(serde_json::to_value(update).unwrap(), want);
+        }
+    }
+
+    #[test]
+    fn an_instructions_only_update_does_not_send_unchanged_mode() {
+        let s = loaded(r#"{"mode":"auto","judge_instructions":"before"}"#);
+        let update = ToolApprovalUpdate::new(
+            &s,
+            s.mode.clone(),
+            ToolApprovalRules::default(),
+            SecondLayerSettings::default(),
+            s.cutoffs(),
+        )
+        .with_judge_instructions(&s, Some("after"))
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(update).unwrap(),
+            serde_json::json!({"judge_instructions":"after"})
+        );
+    }
+
+    #[test]
+    fn judge_instructions_bounds_normalized_utf8_and_rejects_controls() {
+        let max = "é".repeat(2048);
+        assert_eq!(
+            normalize_judge_instructions(&format!("\r\n{max}\t ")).unwrap(),
+            max
+        );
+        assert!(normalize_judge_instructions(&format!("{max}x")).is_err());
+        assert_eq!(
+            normalize_judge_instructions(" a\r\nb\rc\td ").unwrap(),
+            "a\nb\nc\td"
+        );
+        for control in ['\0', '\u{000b}', '\u{007f}', '\u{0085}'] {
+            assert!(normalize_judge_instructions(&format!("{control}text")).is_err());
+        }
+    }
 
     #[test]
     fn settings_parse() {

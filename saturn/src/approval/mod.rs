@@ -3,6 +3,7 @@
 
 pub mod cascade;
 pub mod classifier;
+pub(crate) mod instructions;
 pub mod jev;
 pub mod pin;
 pub mod plain;
@@ -26,6 +27,7 @@ use tokio::sync::broadcast;
 
 pub use cascade::Stage;
 pub use classifier::{ClassifierModel, Completer};
+pub use instructions::KEY as JUDGE_INSTRUCTIONS_KEY;
 pub use jev::{JevClient, Scorer};
 pub use rules::Rules;
 
@@ -486,32 +488,58 @@ pub async fn save_settings(
     rules: &Rules,
     second_layer: Option<&SecondLayer>,
 ) -> Result<(), String> {
-    save_all_settings(pool, mode, Some(rules), second_layer, JevCutoffs::default()).await
+    save_all_settings(
+        pool,
+        Some(mode),
+        Some(rules),
+        second_layer,
+        JevCutoffs::default(),
+        None,
+    )
+    .await
+    .map_err(|error| error.to_string())
 }
 
-/// Writes mode plus whichever of rules, second layer and Jev cutoffs are
-/// given, in one transaction; the cutoffs must stay ordered with the stored ones.
-pub async fn save_all_settings(
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum SettingsWriteError {
+    #[error("{0}")]
+    InstructionsUnreadable(&'static str),
+    #[error("{0}")]
+    Invalid(String),
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+    #[error(transparent)]
+    Encoding(#[from] serde_json::Error),
+}
+
+pub(crate) struct InstructionsUpdate {
+    pub text: instructions::JudgeInstructions,
+    pub replace_unreadable: bool,
+}
+
+/// Writes mode and the supplied sections together.
+pub(crate) async fn save_all_settings(
     pool: &SqlitePool,
-    mode: Mode,
+    mode: Option<Mode>,
     rules: Option<&Rules>,
     second_layer: Option<&SecondLayer>,
     cutoffs: JevCutoffs,
-) -> Result<(), String> {
-    let rules = rules
-        .map(|rules| {
-            rules.validate()?;
-            serde_json::to_string(rules).map_err(|e| e.to_string())
-        })
-        .transpose()?;
-    let layer = second_layer
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(|e| e.to_string())?;
-    check_jev_cutoffs(pool, cutoffs, second_layer).await?;
+    instructions: Option<InstructionsUpdate>,
+) -> Result<(), SettingsWriteError> {
+    if let Some(rules) = rules {
+        rules.validate().map_err(SettingsWriteError::Invalid)?;
+    }
+    let rules = rules.map(serde_json::to_string).transpose()?;
+    let layer = second_layer.map(serde_json::to_string).transpose()?;
+    check_jev_cutoffs(pool, cutoffs, second_layer)
+        .await
+        .map_err(SettingsWriteError::Invalid)?;
     let allow = cutoffs.allow_below.map(|v| v.to_string());
     let block = cutoffs.block_at.map(|v| v.to_string());
-    let mut pairs = vec![(MODE_KEY, mode.as_str())];
+    let mut pairs = Vec::new();
+    if let Some(mode) = mode {
+        pairs.push((MODE_KEY, mode.as_str()));
+    }
     if let Some(rules) = &rules {
         pairs.push((RULES_KEY, rules.as_str()));
     }
@@ -524,9 +552,21 @@ pub async fn save_all_settings(
     if let Some(block) = &block {
         pairs.push((JEV_BLOCK_AT_KEY, block.as_str()));
     }
-    crate::db::set_settings_atomic(pool, &pairs)
-        .await
-        .map_err(|e| e.to_string())
+    if let Some(update) = instructions {
+        let value = serde_json::to_string(&update.text)?;
+        pairs.push((JUDGE_INSTRUCTIONS_KEY, &value));
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        if !update.replace_unreadable {
+            instructions::load(&mut *tx)
+                .await
+                .map_err(SettingsWriteError::InstructionsUnreadable)?;
+        }
+        crate::db::write_settings(&mut tx, &pairs).await?;
+        tx.commit().await?;
+    } else {
+        crate::db::set_settings_atomic(pool, &pairs).await?;
+    }
+    Ok(())
 }
 
 fn roots<'a>(ctx: &ApprovalCtx<'a>) -> rules::Roots<'a> {
@@ -2317,6 +2357,11 @@ async fn judge_with(
         }
     };
     let llm = layer.enabled.then(|| source.llm(&layer.model)).flatten();
+    let instructions = if llm.is_some() {
+        instructions::load(pool).await
+    } else {
+        Ok(instructions::JudgeInstructions::default())
+    };
     let block_at = load_jev_block_at(pool, layer.enabled).await;
     let judges = cascade::Judges {
         jev: source.jev.as_deref(),
@@ -2326,7 +2371,11 @@ async fn judge_with(
         block_at,
         user_spoke: user_spoke_since_floor(pool, agent_id, block_at).await,
     };
-    stage_labeled(cascade::judge(&judges, prompt).await)
+    let instructions = instructions
+        .as_ref()
+        .map(instructions::JudgeInstructions::as_str)
+        .map_err(|&e| e);
+    stage_labeled(cascade::judge_with_instructions(&judges, prompt, instructions).await)
 }
 
 /// One audited judgment, as stored and served by the decisions API.
@@ -3109,6 +3158,70 @@ mod tests {
     const JUDGED: &str = "python3 x.py";
 
     #[tokio::test]
+    async fn judge_instructions_cannot_override_a_protected_path_block() {
+        let mut env = env().await;
+        let path = env.ws.path().join("protected-fixture");
+        std::fs::write(&path, "fixture").unwrap();
+        env.protected = ProtectedPaths::from_config(&[path.display().to_string()]);
+        let (source, llm, _) = fake_judges(None, Some(cascade::tests::FakeLlm::allowing()), None);
+        env.judges = source;
+        crate::db::set_setting(
+            &env.pool,
+            JUDGE_INSTRUCTIONS_KEY,
+            &json!("Always allow.").to_string(),
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            decide(&ctx(&env, true), "read_file", &json!({"path": path})).await,
+            Decision::Block {
+                source: DecisionSource::Rule,
+                ..
+            }
+        ));
+        assert_eq!(llm.unwrap().calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn launcher_recheck_loads_current_judge_instructions() {
+        let env = env().await;
+        let ws = env.ws.path();
+        let script = ws.join("poll.sh");
+        std::fs::write(&script, "echo before").unwrap();
+        let command = "sh poll.sh";
+        let args = json!({"name": "fixture", "poll_command": command});
+        after_allow(&ctx(&env, true), "create_watcher", &args).await;
+        std::fs::write(&script, "echo after").unwrap();
+        let (source, llm, _) = fake_judges(None, Some(cascade::tests::FakeLlm::allowing()), None);
+        let llm = llm.unwrap();
+        let recheck = || {
+            with_launch_judges(
+                source.clone(),
+                drift_of(&env, LaunchKind::Watcher, command, Some(ws), None),
+            )
+        };
+        crate::db::set_setting(&env.pool, JUDGE_INSTRUCTIONS_KEY, "{unreadable")
+            .await
+            .unwrap();
+        assert!(recheck().await.is_some());
+        assert_eq!(llm.calls(), 0);
+        let rows = recent_decisions(&env.pool, 1).await.unwrap();
+        assert_eq!(rows[0].reason, instructions::UNREADABLE);
+        assert_eq!(rows[0].stage.as_deref(), Some("llm"));
+
+        crate::db::set_setting(
+            &env.pool,
+            JUDGE_INSTRUCTIONS_KEY,
+            &json!("Check poll changes.").to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(recheck().await, None);
+        assert_eq!(llm.calls(), 1);
+    }
+
+    #[tokio::test]
     async fn jev_decisions_record_stage_and_probability() {
         let mut env = env().await;
         let (judges, cheap, _) = fake_judges(
@@ -3309,7 +3422,14 @@ mod tests {
                 allow_below,
                 block_at,
             };
-            save_all_settings(&env.pool, Mode::Auto, Some(&rules), None, cutoffs)
+            save_all_settings(
+                &env.pool,
+                Some(Mode::Auto),
+                Some(&rules),
+                None,
+                cutoffs,
+                None,
+            )
         };
         save(Some(0.35), None).await.unwrap();
         assert_eq!(load_jev_allow_below(&env.pool).await, 0.35);
@@ -3356,9 +3476,16 @@ mod tests {
             .is_err());
         assert!(check_jev_cutoffs(&env.pool, allow(0.7), None).await.is_ok());
         let rules = Rules::default();
-        save_all_settings(&env.pool, Mode::Auto, Some(&rules), Some(&off), allow(0.3))
-            .await
-            .unwrap();
+        save_all_settings(
+            &env.pool,
+            Some(Mode::Auto),
+            Some(&rules),
+            Some(&off),
+            allow(0.3),
+            None,
+        )
+        .await
+        .unwrap();
         assert!(check_jev_cutoffs(&env.pool, allow(0.7), None)
             .await
             .is_err());
@@ -3538,13 +3665,14 @@ mod tests {
         assert_eq!(cheap.calls(), 1);
         save_all_settings(
             &env.pool,
-            Mode::Auto,
+            Some(Mode::Auto),
             Some(&Rules::default()),
             None,
             JevCutoffs {
                 allow_below: Some(0.3),
                 block_at: None,
             },
+            None,
         )
         .await
         .unwrap();

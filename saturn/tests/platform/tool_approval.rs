@@ -170,6 +170,7 @@ async fn settings_round_trip_and_reject_invalid_rules() {
 
     let sent = json!({"mode":"auto","rules":{"allow":["make test"],"allow_tools":["mcp_github_list_issues"],"deny":["git\\s+push"]}});
     let mut wanted = sent.clone();
+    wanted["judge_instructions"] = json!("");
     wanted["second_layer"] = initial["second_layer"].clone();
     wanted["jev_allow_below"] = initial["jev_allow_below"].clone();
     wanted["jev_block_at"] = initial["jev_block_at"].clone();
@@ -204,6 +205,121 @@ async fn settings_round_trip_and_reject_invalid_rules() {
         request(&app, &cookie, Method::GET, uri, None).await.1,
         wanted
     );
+}
+
+#[tokio::test]
+async fn judge_instructions_save_normalize_reload_and_clear() {
+    let (app, state) =
+        crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
+    let cookie = crate::common::make_test_cookie(&app, "approval-user")
+        .await
+        .unwrap();
+    let uri = "/api/v1/settings/tool-approval";
+    let get = || request(&app, &cookie, Method::GET, uri, None);
+    let put = |body| request(&app, &cookie, Method::PUT, uri, Some(body));
+    assert_eq!(get().await.1["judge_instructions"], "");
+    assert_eq!(
+        db::get_setting(&state.pool, approval::JUDGE_INSTRUCTIONS_KEY)
+            .await
+            .unwrap(),
+        None
+    );
+
+    let normalized = "Use examples.\nCheck Unicode: é.\nBe concise.";
+    let (status, body) = put(json!({"mode":"auto", "judge_instructions":" \r\nUse examples.\r\nCheck Unicode: é.\rBe concise.\t "})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["judge_instructions"], normalized);
+    assert_eq!(get().await.1["judge_instructions"], normalized);
+
+    for body in [
+        json!({"mode":"off", "rules":{"allow":["echo"],"deny":[]}}),
+        json!({"mode":"auto", "second_layer":{"enabled":false,"model":"cheap"}, "judge_instructions":null}),
+    ] {
+        let (status, saved) = put(body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(saved["judge_instructions"], normalized);
+    }
+
+    db::set_setting(&state.pool, approval::MODE_KEY, "off")
+        .await
+        .unwrap();
+    let (status, saved) = put(json!({"judge_instructions":"fixture only"})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved["mode"], "off");
+    assert_eq!(saved["judge_instructions"], "fixture only");
+    let (status, error) = put(json!({"mode":null,"judge_instructions":null})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error["code"], "invalid_body");
+
+    let at_limit = "é".repeat(2048);
+    let (status, saved) =
+        put(json!({"mode":"auto", "judge_instructions":format!(" \r\n{at_limit}\t ")})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved["judge_instructions"], at_limit);
+    for invalid in [
+        format!("{at_limit}x"),
+        "\u{85}fixture".into(),
+        "fi\0xture".into(),
+    ] {
+        let (status, error) = put(json!({"mode":"off", "judge_instructions":invalid})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(error["code"], "invalid_judge_instructions");
+    }
+    let (status, stored) = get().await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stored["mode"], "auto");
+    assert_eq!(stored["judge_instructions"], at_limit);
+
+    let (status, cleared) = put(json!({"mode":"auto", "judge_instructions":" \r\n\t "})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cleared["judge_instructions"], "");
+    assert_eq!(get().await.1["judge_instructions"], "");
+}
+
+#[tokio::test]
+async fn unreadable_judge_instructions_require_explicit_replacement() {
+    let (app, state) =
+        crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
+    let cookie = crate::common::make_test_cookie(&app, "approval-user")
+        .await
+        .unwrap();
+    let uri = "/api/v1/settings/tool-approval";
+    let get = || request(&app, &cookie, Method::GET, uri, None);
+    let put = |body| request(&app, &cookie, Method::PUT, uri, Some(body));
+    for raw in [
+        "{malformed".to_string(),
+        json!("x".repeat(4097)).to_string(),
+    ] {
+        db::set_setting(&state.pool, approval::JUDGE_INSTRUCTIONS_KEY, &raw)
+            .await
+            .unwrap();
+        let (status, current) = get().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(current["judge_instructions"], Value::Null);
+        assert!(current["judge_instructions_error"].is_string());
+
+        let (status, saved) = put(json!({"mode":"auto"})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(saved["judge_instructions"], Value::Null);
+        let (status, error) = put(json!({"mode":"off", "judge_instructions":""})).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(error["code"], "unreadable_setting");
+        assert_eq!(get().await.1["mode"], "auto");
+        assert_eq!(
+            db::get_setting(&state.pool, approval::JUDGE_INSTRUCTIONS_KEY)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(raw.as_str())
+        );
+
+        let (status, saved) =
+            put(json!({"mode":"off", "judge_instructions":"", "replace_unreadable":true})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(saved["mode"], "off");
+        assert_eq!(saved["judge_instructions"], "");
+        assert!(saved.get("judge_instructions_error").is_none());
+    }
 }
 
 #[tokio::test]

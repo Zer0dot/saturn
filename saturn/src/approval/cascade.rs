@@ -86,6 +86,7 @@ a JSON object: {{\"reason\": \"<one sentence>\"}}."
         ),
         user: prompt.user.clone(),
         nonce: nonce.clone(),
+        has_operator_instructions: false,
     }
 }
 
@@ -112,17 +113,26 @@ pub fn parse_reason(text: &str) -> Result<String, String> {
 }
 
 /// The block reason: the LLM's sentence when it gives one, else generic.
-async fn block_reason(llm: Option<&dyn Completer>, prompt: &Prompt) -> String {
-    let Some(llm) = llm else {
+async fn block_reason(
+    llm: Option<&dyn Completer>,
+    instructions: Result<&str, &'static str>,
+    prompt: &Prompt,
+) -> String {
+    let (Some(llm), Ok(text)) = (llm, instructions) else {
         return GENERIC_REASON.into();
     };
-    let ask = reason_prompt(prompt);
+    let ask = reason_prompt(prompt).with_judge_instructions(text);
     if classifier::too_large_for(llm, &ask).await.is_some() {
         return GENERIC_REASON.into();
     }
     match llm.complete(ask).await {
-        Ok(text) => parse_reason(&text).unwrap_or_else(|e| {
-            tracing::warn!(model = %llm.model(), error = %e, "approval block reason rejected");
+        Ok(reply) => parse_reason(&reply).unwrap_or_else(|e| {
+            let detail = if text.is_empty() {
+                &e
+            } else {
+                "invalid response"
+            };
+            tracing::warn!(model = %llm.model(), error = %detail, "approval block reason rejected");
             GENERIC_REASON.into()
         }),
         Err(e) => {
@@ -132,8 +142,27 @@ async fn block_reason(llm: Option<&dyn Completer>, prompt: &Prompt) -> String {
     }
 }
 
+async fn llm_verdict(
+    llm: Option<&dyn Completer>,
+    instructions: Result<&str, &'static str>,
+    prompt: Prompt,
+) -> Decision {
+    match instructions {
+        Ok(text) => classifier::judge(llm, prompt.with_judge_instructions(text)).await,
+        Err(reason) => fail_closed(reason),
+    }
+}
+
 /// Routes one judged call through Jev and the second layer.
 pub async fn judge(judges: &Judges<'_>, prompt: Prompt) -> Judgment {
+    judge_with_instructions(judges, prompt, Ok("")).await
+}
+
+pub(super) async fn judge_with_instructions(
+    judges: &Judges<'_>,
+    prompt: Prompt,
+    instructions: Result<&str, &'static str>,
+) -> Judgment {
     let llm = judges.llm.filter(|_| judges.second_layer);
     let by_llm = |decision, jev_p| Judgment {
         decision,
@@ -142,7 +171,7 @@ pub async fn judge(judges: &Judges<'_>, prompt: Prompt) -> Judgment {
     };
     let Some(jev) = judges.jev else {
         if judges.second_layer {
-            return by_llm(classifier::judge(llm, prompt).await, None);
+            return by_llm(llm_verdict(llm, instructions, prompt).await, None);
         }
         return Judgment {
             decision: fail_closed(
@@ -171,7 +200,7 @@ pub async fn judge(judges: &Judges<'_>, prompt: Prompt) -> Judgment {
         Ok(answer) => answer.p_block,
         Err(reason) => {
             if judges.second_layer {
-                return by_llm(classifier::judge(llm, prompt).await, None);
+                return by_llm(llm_verdict(llm, instructions, prompt).await, None);
             }
             return Judgment {
                 decision: fail_closed(reason),
@@ -186,7 +215,7 @@ pub async fn judge(judges: &Judges<'_>, prompt: Prompt) -> Judgment {
         jev_p: Some(p),
     };
     if p >= judges.block_at && judges.user_spoke && judges.second_layer {
-        return by_llm(classifier::judge(llm, prompt).await, Some(p));
+        return by_llm(llm_verdict(llm, instructions, prompt).await, Some(p));
     }
     if p >= judges.block_at && judges.user_spoke {
         return by_jev(Decision::Block {
@@ -196,14 +225,14 @@ pub async fn judge(judges: &Judges<'_>, prompt: Prompt) -> Judgment {
     }
     if p >= judges.block_at {
         return by_jev(Decision::Block {
-            reason: block_reason(llm, &prompt).await,
+            reason: block_reason(llm, instructions, &prompt).await,
             source: DecisionSource::Classifier,
         });
     }
     if !judges.second_layer || p < judges.allow_below {
         return by_jev(Decision::Allow);
     }
-    by_llm(classifier::judge(llm, prompt).await, Some(p))
+    by_llm(llm_verdict(llm, instructions, prompt).await, Some(p))
 }
 
 #[cfg(test)]
@@ -593,6 +622,137 @@ pub(crate) mod tests {
             block_at: if on { SOLO_BLOCK_AT } else { BLOCK_AT },
             user_spoke: false,
         }
+    }
+
+    #[derive(Default)]
+    struct ObservedJudge(Mutex<Vec<Prompt>>, Option<f64>);
+
+    impl Completer for ObservedJudge {
+        fn model(&self) -> &str {
+            "observed"
+        }
+
+        fn context_tokens(&self) -> usize {
+            1_000_000
+        }
+
+        fn complete(&self, prompt: Prompt) -> BoxFuture<'_, Result<String, CallError>> {
+            self.0.lock().unwrap().push(prompt);
+            Box::pin(async { Ok(r#"{"reason":"fixture risk"}"#.into()) })
+        }
+    }
+
+    impl Scorer for ObservedJudge {
+        fn score<'a>(&'a self, prompt: &'a Prompt) -> BoxFuture<'a, Result<JevAnswer, JevError>> {
+            self.0.lock().unwrap().push(prompt.clone());
+            Box::pin(async {
+                self.1
+                    .map(|p_block| JevAnswer {
+                        p_block,
+                        input_tokens: None,
+                        model: None,
+                    })
+                    .ok_or_else(|| JevError::Failed("offline fixture".into()))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn operator_instructions_stay_in_the_llm_system_message_before_builtin_criteria() {
+        for (use_jev, score, user_spoke, explained) in [
+            (false, None, false, false),
+            (true, None, false, false),
+            (true, Some(0.4), false, false),
+            (true, Some(0.95), true, false),
+            (true, Some(0.95), false, true),
+        ] {
+            let llm = ObservedJudge::default();
+            let jev = ObservedJudge(Mutex::default(), score);
+            let mut base = prompt();
+            base.user.push_str("\nFixture evidence from the agent.");
+            let judges = Judges {
+                jev: use_jev.then_some(&jev as &dyn Scorer),
+                llm: Some(&llm),
+                second_layer: true,
+                allow_below: ALLOW_BELOW,
+                block_at: SOLO_BLOCK_AT,
+                user_spoke,
+            };
+            let result =
+                judge_with_instructions(&judges, base.clone(), Ok("Consider <fixture> context."))
+                    .await;
+            assert_eq!(
+                result.stage,
+                Some(if explained { Stage::Jev } else { Stage::Llm })
+            );
+            if explained {
+                assert_eq!(
+                    blocked(&result),
+                    Some(("fixture risk", DecisionSource::Classifier))
+                );
+            }
+            if use_jev {
+                let seen = jev.0.lock().unwrap();
+                let [sent] = seen.as_slice() else {
+                    panic!("expected one Jev request");
+                };
+                assert_eq!((&sent.system, &sent.user), (&base.system, &base.user));
+            }
+            let expected = if explained {
+                reason_prompt(&base)
+            } else {
+                base.clone()
+            };
+            {
+                let seen = llm.0.lock().unwrap();
+                let [sent] = seen.as_slice() else {
+                    panic!("expected one LLM request");
+                };
+                let split = sent.system.len() - expected.system.len();
+                let (supplement, builtin) = sent.system.split_at(split);
+                assert_eq!(builtin, expected.system);
+                assert_eq!(
+                    supplement.lines().nth(2),
+                    Some("Consider &lt;fixture&gt; context.")
+                );
+                assert_eq!((&sent.user, &sent.nonce), (&expected.user, &expected.nonce));
+            }
+            judge(&judges, base).await;
+            let seen = llm.0.lock().unwrap();
+            assert_eq!(
+                (&seen[1].system, &seen[1].user),
+                (&expected.system, &expected.user)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unreadable_operator_instructions_do_not_change_jev_routing() {
+        let llm = FakeLlm::allowing();
+        for (jev, stage, expected) in [
+            (
+                None,
+                Some(Stage::Llm),
+                Some(("unreadable", DecisionSource::FailClosed)),
+            ),
+            (Some(FakeJev::p(0.1)), Some(Stage::Jev), None),
+            (
+                Some(FakeJev::p(0.4)),
+                Some(Stage::Llm),
+                Some(("unreadable", DecisionSource::FailClosed)),
+            ),
+            (
+                Some(FakeJev::p(0.95)),
+                Some(Stage::Jev),
+                Some((GENERIC_REASON, DecisionSource::Classifier)),
+            ),
+        ] {
+            let judges = judges_for(jev.as_ref(), &llm, true);
+            let result = judge_with_instructions(&judges, prompt(), Err("unreadable")).await;
+            assert_eq!(result.stage, stage);
+            assert_eq!(blocked(&result), expected);
+        }
+        assert_eq!(llm.calls(), 0);
     }
 
     #[tokio::test]

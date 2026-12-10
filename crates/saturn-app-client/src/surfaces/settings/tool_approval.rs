@@ -91,6 +91,9 @@ pub struct ToolApprovalData {
     /// `Some` while the stored second layer is unreadable.
     pub layer_note: Option<String>,
     pub layer_enabled: bool,
+    pub judge_instructions: Option<String>,
+    pub judge_instructions_unreadable: bool,
+    pub judge_instructions_readonly: bool,
     pub layer_model: String,
     pub cheap_label: String,
     /// Label of a pinned model that is no longer dispatchable.
@@ -112,6 +115,7 @@ pub enum ToolApprovalIntent {
     Mode(String),
     LayerEnabled(bool),
     LayerModel(String),
+    JudgeInstructions(String),
     Cutoffs(JevCutoffs),
     RuleAdd(RuleList),
     RuleEdit(RuleList, usize, String),
@@ -227,11 +231,17 @@ impl DecisionsView {
 
 /// Second-layer value that follows the canvas cheap tier.
 pub const CHEAP_MODEL: &str = "cheap";
+pub const JUDGE_INSTRUCTIONS_LABEL: &str = "LLM judge instructions";
+pub const JUDGE_INSTRUCTIONS_HELP: &str =
+    "Sent to the configured LLM provider, not Jev. Do not include secrets. Clear and save to remove.";
+pub const JUDGE_INSTRUCTIONS_UNREADABLE: &str =
+    "LLM judge instructions could not be loaded. Editing is unavailable.";
 
 #[component]
 pub fn ToolApprovalView(
     data: ToolApprovalData,
     on_intent: EventHandler<ToolApprovalIntent>,
+    #[props(default)] readonly: bool,
 ) -> Element {
     let busy = data.status.pending;
     rsx! {
@@ -248,7 +258,7 @@ pub fn ToolApprovalView(
                     if data.error.is_none() { p { role: "status", "Loading tool approval…" } }
                 } else {
                     label { class: "provider-field", r#for: "tool-approval-mode", span { "Mode" }
-                        select { id: "tool-approval-mode", class: "settings-input", value: data.mode.clone(), disabled: busy,
+                        select { id: "tool-approval-mode", class: "settings-input", value: data.mode.clone(), disabled: busy || readonly,
                             onchange: move |event| on_intent.call(ToolApprovalIntent::Mode(event.value())),
                             option { value: "off", selected: data.mode == "off", "Off · every tool call runs unjudged" }
                             option { value: "auto", selected: data.mode == "auto", "Auto · rules, then judgment" }
@@ -259,20 +269,22 @@ pub fn ToolApprovalView(
             if data.loaded {
                 Disclosure { id: "settings-tool-approval-judgment", storage_key: section::JUDGMENT, title: "Judgment",
                     summary: data.judgment_header(),
-                    {judgment(&data, on_intent)}
+                    {judgment(&data, on_intent, readonly)}
                 }
                 Disclosure { id: "settings-tool-approval-rules", storage_key: section::RULES, title: "Rules",
                     summary: data.rules_header(),
-                    {rules(&data, on_intent)}
+                    {rules(&data, on_intent, readonly)}
                 }
-                section { class: "settings-section", id: "settings-tool-approval-apply",
-                    div { class: "ui-actions",
-                        ActionButton { label: "Discard changes", disabled: !data.status.dirty || busy,
-                            onclick: move |_| on_intent.call(ToolApprovalIntent::Discard) }
-                        ActionButton { label: "Apply tool approval", tone: ButtonTone::Primary, disabled: !data.status.dirty, busy,
-                            onclick: move |_| on_intent.call(ToolApprovalIntent::Save) }
+                if !readonly {
+                    section { class: "settings-section", id: "settings-tool-approval-apply",
+                        div { class: "ui-actions",
+                            ActionButton { label: "Discard changes", disabled: !data.status.dirty || busy,
+                                onclick: move |_| on_intent.call(ToolApprovalIntent::Discard) }
+                            ActionButton { label: "Apply tool approval", tone: ButtonTone::Primary, disabled: !data.status.dirty, busy,
+                                onclick: move |_| on_intent.call(ToolApprovalIntent::Save) }
+                        }
+                        FormFeedback { status: data.status.clone() }
                     }
-                    FormFeedback { status: data.status.clone() }
                 }
             }
             Disclosure { id: "settings-tool-approval-decisions", storage_key: section::DECISIONS, title: "Recent decisions",
@@ -283,8 +295,13 @@ pub fn ToolApprovalView(
     }
 }
 
-fn judgment(data: &ToolApprovalData, on_intent: EventHandler<ToolApprovalIntent>) -> Element {
-    let busy = data.status.pending;
+fn judgment(
+    data: &ToolApprovalData,
+    on_intent: EventHandler<ToolApprovalIntent>,
+    readonly: bool,
+) -> Element {
+    let busy = data.status.pending || readonly;
+    let instructions_readonly = readonly || data.judge_instructions_readonly;
     let jev = if data.jev_key {
         "Jev key configured"
     } else {
@@ -331,6 +348,23 @@ fn judgment(data: &ToolApprovalData, on_intent: EventHandler<ToolApprovalIntent>
                     None => rsx! { p { class: "ui-error", "No Jev key and the second layer is off: every call that needs judgment is blocked." } },
                 }
             }
+            if let Some(text) = data.judge_instructions.clone() {
+                div { class: "provider-field",
+                    label { r#for: "tool-approval-judge-instructions", "{JUDGE_INSTRUCTIONS_LABEL}" }
+                    textarea { id: "tool-approval-judge-instructions", class: "settings-input", rows: "4",
+                        style: "width:100%;min-width:0;resize:vertical;",
+                        aria_describedby: "tool-approval-judge-instructions-help", spellcheck: "false", value: text,
+                        readonly: instructions_readonly, disabled: data.status.pending,
+                        oninput: move |event| if !busy && !instructions_readonly { on_intent.call(ToolApprovalIntent::JudgeInstructions(event.value())); },
+                    }
+                    p { id: "tool-approval-judge-instructions-help", class: "ui-secondary", "{JUDGE_INSTRUCTIONS_HELP}" }
+                }
+            }
+            if data.judge_instructions_readonly && data.judge_instructions.is_some() {
+                p { class: "ui-error", role: "alert", "Draft kept. Refresh tool approval before saving these instructions." }
+            } else if data.judge_instructions_unreadable {
+                p { class: "ui-error", role: "alert", "{JUDGE_INSTRUCTIONS_UNREADABLE} Refresh tool approval to retry." }
+            }
             if let Some(warning) = data.unroutable.clone() {
                 p { class: "ui-error", role: "alert", "Second-layer model unavailable: {warning}. Judgments that need it are blocked until another model is chosen." }
             }
@@ -338,8 +372,12 @@ fn judgment(data: &ToolApprovalData, on_intent: EventHandler<ToolApprovalIntent>
     }
 }
 
-fn rules(data: &ToolApprovalData, on_intent: EventHandler<ToolApprovalIntent>) -> Element {
-    let busy = data.status.pending;
+fn rules(
+    data: &ToolApprovalData,
+    on_intent: EventHandler<ToolApprovalIntent>,
+    readonly: bool,
+) -> Element {
+    let busy = data.status.pending || readonly;
     rsx! {
         div { class: "tool-approval-rules",
             if let Some(rows) = data.rules.clone() {
@@ -430,6 +468,28 @@ mod tests {
             }]),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn read_only_judge_instructions_are_selectable_without_save_actions() {
+        let mut data = ready();
+        data.judge_instructions = Some("Workspace policy".into());
+        let mut dom = VirtualDom::new_with_props(
+            |data: ToolApprovalData| rsx! { ToolApprovalView { data, readonly: true, on_intent: |_| {} } },
+            data,
+        );
+        dom.rebuild_in_place();
+        let output = dioxus_ssr::render(&dom);
+        let field = output
+            .split_once("<textarea")
+            .unwrap()
+            .1
+            .split_once('>')
+            .unwrap()
+            .0;
+        assert!(field.contains("readonly"));
+        assert!(!field.contains("disabled"));
+        assert!(!output.contains("Apply tool approval"));
     }
 
     #[test]
