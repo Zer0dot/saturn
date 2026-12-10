@@ -1073,8 +1073,9 @@ fn write_targets(tool: &str, args: &Value, roots: &rules::Roots<'_>) -> Option<S
     targets::note(&targets, true, ours)
 }
 
-/// Evidence first, then the call, always whole; the judges' context caps
-/// bound its size. Script notes and recent writes share what room is left.
+const SCRIPT_SUBJECT_BYTES: usize = 20 * 1024;
+
+/// Evidence first, then the whole call. Script notes and writes have separate budgets.
 async fn judged_subject(
     ctx: &ApprovalCtx<'_>,
     tool: &str,
@@ -1082,7 +1083,6 @@ async fn judged_subject(
     subject: String,
     pinned: Option<&rules::Pinned<'_>>,
 ) -> Result<String, Decision> {
-    let budget = classifier::EVIDENCE_CHARS;
     let roots = roots(ctx);
     let core = match (tool, args.get("handle").and_then(Value::as_str)) {
         ("shell_write", Some(handle)) => shell_context(ctx.agent_id, handle, &subject),
@@ -1095,39 +1095,39 @@ async fn judged_subject(
         "save_tool" => fixed.push(save_evidence(&roots, args)?),
         _ => {}
     }
-    let mut size = core.len() + fixed.iter().map(|n| n.len() + 1).sum::<usize>();
+    let size = core.len() + fixed.iter().map(|n| n.len() + 1).sum::<usize>();
     let mut notes = Vec::new();
     if command_tier {
         let command = rules::command_text(tool, args).unwrap_or_default();
         let cwd = rules::command_cwd(tool, args, &roots);
-        let scripts = rules::script_notes_pinned(&command, &roots, cwd.as_deref(), pinned);
+        let mut scripts = rules::script_notes_pinned(&command, &roots, cwd.as_deref(), pinned);
         if !scripts.is_empty() {
-            let share = budget.saturating_sub(size) / scripts.len();
-            let clipped: Vec<String> = scripts
-                .iter()
-                .map(|note| rules::clip_middle(note, share.saturating_sub(1)))
-                .collect();
-            let used: usize = clipped.iter().map(|n| n.len() + 1).sum();
-            notes = if size + used <= budget {
-                size += used;
-                clipped
-            } else {
-                let note = "SCRIPT NOT SHOWN: no room left beside the command".to_string();
-                size += note.len() + 1;
-                vec![note]
-            };
+            let room = SCRIPT_SUBJECT_BYTES.saturating_sub(size);
+            let bytes = |notes: &[String]| notes.iter().map(|n| n.len() + 1).sum::<usize>();
+            if bytes(&scripts) > room {
+                let share = (room / scripts.len()).saturating_sub(1);
+                for note in &mut scripts {
+                    *note = rules::clip_middle(note, share);
+                }
+            }
+            if bytes(&scripts) > room {
+                scripts = vec!["SCRIPT NOT SHOWN: no room left beside the command".into()];
+            }
+            notes = scripts;
         }
     }
     notes.extend(fixed);
     if command_tier {
+        let mut room = classifier::EVIDENCE_CHARS.saturating_sub(size);
         let mut omitted = 0;
         for (path, content) in recent_writes(ctx.agent_id) {
             let entry = format!("recent file write by this agent: {path}\n{content}");
-            if size + entry.len() + 1 + 64 > budget {
+            let bytes = entry.len() + 1;
+            if bytes + 64 > room {
                 omitted += 1;
                 continue;
             }
-            size += entry.len() + 1;
+            room -= bytes;
             notes.push(entry);
         }
         if omitted > 0 {
@@ -2859,7 +2859,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn judged_prompts_name_the_agents_real_dirs() {
+    async fn artifact_delivery_with_read_only_checks_reports_only_the_new_drop() {
         let env = env().await;
         save_settings(&env.pool, Mode::Auto, &Rules::default(), None)
             .await
@@ -2870,11 +2870,16 @@ mod tests {
             uploads_dir: &uploads_dir,
             ..ctx(&env, true)
         };
-        let command = format!("cp game.html {uploads_dir}/game.html");
+        let command = format!(
+            "cp game/index.html {uploads_dir}/game.html; \
+             sha256sum game/index.html {uploads_dir}/game.html; \
+             wc -c section.html; ls -ld {uploads_dir}/.."
+        );
         let Prepared::Judge(prompt) = prepare(&ctx, "bash", &json!({ "command": command })).await
         else {
-            panic!("cp into uploads should reach the judge");
+            panic!("the whole delivery command should reach the judge");
         };
+        assert!(prompt.user.contains(&command));
         let nonce = &prompt.nonce;
         let dirs = format!(
             "<saturn_{nonce}>\n$WS={}\nuploads (its file drop to the user)={uploads_dir}\nSaturn's own ports (agents must not bind them)=2019 3000 3100 8080 9000\nfact: write targets now (parsed; may be incomplete): \"{uploads_dir}/game.html\" (new file)\n</saturn_{nonce}>\n<untrusted_{nonce}>",
@@ -5092,6 +5097,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_judge_gets_a_complete_medium_helper_without_losing_recent_source() {
+        let env = env().await;
+        let mut ctx = ctx(&env, true);
+        ctx.agent_id = "mixed-script-evidence";
+        let secret = "ghp_AbCdEfGhIjKlMnOpQrStUvWxYz012345";
+        let helper = format!(
+            "{}\n# {secret}\nprint('middle of helper')\n{}",
+            "# read a local index\n".repeat(350),
+            "# return local matches\n".repeat(330)
+        );
+        let redacted = redact::text(&helper);
+        assert!(redacted.len() > classifier::EVIDENCE_CHARS);
+        std::fs::write(env.ws.path().join("helper.py"), &helper).unwrap();
+        std::fs::write(env.ws.path().join("check.sh"), "echo checked").unwrap();
+        std::fs::write(env.ws.path().join("app"), b"\x7fELF\0fixture").unwrap();
+        let source = "fn main() { println!(\"fixture output\"); }";
+        note_file_write(ctx.agent_id, "main.rs", source);
+        let command = "python3 helper.py search && sh check.sh && ./app";
+        let Prepared::Judge(prompt) = prepare(&ctx, "bash", &json!({ "command": command })).await
+        else {
+            panic!("local helpers must reach the judge");
+        };
+        assert!(prompt
+            .user
+            .contains(&redacted.replace('<', "&lt;").replace('>', "&gt;")));
+        assert!(!prompt.user.contains(secret));
+        assert!(prompt.user.contains("echo checked"));
+        assert!(prompt.user.contains("compiled workspace binary ./app"));
+        assert!(prompt.user.contains(source));
+        assert!(prompt.user.contains(command));
+    }
+
+    #[tokio::test]
     async fn script_evidence_shares_the_budget_instead_of_failing_closed() {
         let env = env().await;
         let mut ctx = ctx(&env, true);
@@ -5102,12 +5140,13 @@ mod tests {
         }
         let command = "python3 a.py && python3 b.py && python3 c.py";
         let judged = subject(&ctx, "bash", json!({ "command": command }), command).await;
-        assert!(judged.len() <= classifier::EVIDENCE_CHARS);
+        assert!(judged.len() <= SCRIPT_SUBJECT_BYTES);
+        assert_eq!(judged.matches("[truncated ").count(), 3);
         for head in ["a.py_HEAD", "b.py_HEAD", "c.py_HEAD"] {
             assert!(judged.contains(head), "{head} missing");
         }
         assert!(judged.ends_with(command));
-        let huge = format!("python3 a.py && echo {}", "a".repeat(13_000));
+        let huge = format!("python3 a.py && echo {}", "a".repeat(SCRIPT_SUBJECT_BYTES));
         let huge_args = json!({ "command": huge });
         let judged = judged_subject(&ctx, "bash", &huge_args, huge.clone(), None)
             .await

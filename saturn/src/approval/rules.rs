@@ -1520,7 +1520,7 @@ pub fn command_heads(command: &str) -> Vec<&str> {
     heads
 }
 
-const SCRIPT_BYTES: u64 = 8 * 1024;
+const SCRIPT_BYTES: u64 = 16 * 1024;
 const INTERPRETERS: &[&str] = &[
     "python", "python3", "node", "ruby", "perl", "bash", "sh", "zsh", "deno", "bun", "npx",
 ];
@@ -3141,6 +3141,26 @@ mod tests {
                 "{note}"
             );
         }
+    }
+
+    #[test]
+    fn script_evidence_shows_the_whole_source_up_to_the_limit() {
+        let f = fixture();
+        let roots = roots(&f);
+        let tail = "\nprint('helper')\n";
+        let mut script = format!("#{}{tail}", "x".repeat(16 * 1024 - tail.len() - 1));
+        let path = f.ws.join("helper.py");
+        let evidence = || script_evidence("python3 helper.py", &roots, Some(&f.ws)).unwrap();
+        std::fs::write(&path, &script).unwrap();
+        assert_eq!(
+            evidence(),
+            format!("Contents of script helper.py:\n{script}")
+        );
+        script.push('\n');
+        std::fs::write(&path, &script).unwrap();
+        let excerpt = evidence();
+        assert!(excerpt.contains("[truncated "));
+        assert!(excerpt.len() < script.len());
     }
 
     #[test]
