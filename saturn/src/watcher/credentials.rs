@@ -3,7 +3,13 @@
 use crate::api::integrations::CredentialRef;
 use crate::credentials::CredentialKey;
 use crate::db::{self, SqlitePool};
+use sha2::{Digest, Sha256};
 use tracing::warn;
+
+pub(super) struct PollCredentials {
+    pub plaintext: Vec<(String, String)>,
+    pub first_encrypted_digest: Option<[u8; 32]>,
+}
 
 /// Resolve + decrypt `credential_refs` into `(env_name, plaintext)` pairs.
 /// Each ref resolves id-first, falling back to legacy name lookup, batched
@@ -13,9 +19,13 @@ pub(super) async fn resolve_poll_credentials(
     credential_key: &CredentialKey,
     integration_id: &str,
     refs: &[CredentialRef],
-) -> Result<Vec<(String, String)>, String> {
+) -> Result<PollCredentials, String> {
+    let mut resolved = PollCredentials {
+        plaintext: Vec::with_capacity(refs.len()),
+        first_encrypted_digest: None,
+    };
     if refs.is_empty() {
-        return Ok(Vec::new());
+        return Ok(resolved);
     }
 
     let ids: Vec<&str> = refs
@@ -39,7 +49,6 @@ pub(super) async fn resolve_poll_credentials(
         Err(e) => return Err(db_error_summary(integration_id, &e)),
     };
 
-    let mut plaintext: Vec<(String, String)> = Vec::with_capacity(refs.len());
     for cref in refs {
         let blob = cref
             .source_credential_id
@@ -55,7 +64,12 @@ pub(super) async fn resolve_poll_credentials(
             ));
         };
         match crate::credentials::decrypt(credential_key, blob) {
-            Ok(plain) => plaintext.push((cref.name.clone(), plain)),
+            Ok(plain) => {
+                if resolved.plaintext.is_empty() {
+                    resolved.first_encrypted_digest = Some(Sha256::digest(blob).into());
+                }
+                resolved.plaintext.push((cref.name.clone(), plain));
+            }
             Err(e) => {
                 return Err(format!(
                     "credential decrypt failed for env var '{}' (source '{}'): {}",
@@ -64,7 +78,7 @@ pub(super) async fn resolve_poll_credentials(
             }
         }
     }
-    Ok(plaintext)
+    Ok(resolved)
 }
 
 /// Log + format a credential-lookup DB failure into an agent-facing message.

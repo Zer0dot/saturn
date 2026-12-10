@@ -115,7 +115,7 @@ pub(crate) struct ToolActivity {
 
 /// Route built-in or attached tools without a chat activity sink.
 pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, args: &Value) -> ToolResult {
-    execute_tool_with_activity(ctx, name, args, None).await
+    execute_tool_with_activity(ctx, name, args, None, None).await
 }
 
 pub(crate) async fn execute_tool_with_activity(
@@ -123,6 +123,7 @@ pub(crate) async fn execute_tool_with_activity(
     name: &str,
     args: &Value,
     activity: Option<&mut ToolActivity>,
+    effect: Option<&http_integration::EffectPin>,
 ) -> ToolResult {
     let repaired = repair_stringified_args(args);
     let args = repaired.as_ref().unwrap_or(args);
@@ -133,6 +134,11 @@ pub(crate) async fn execute_tool_with_activity(
             "Tool '{}' is unavailable to ephemeral forks. You're a one-turn responder, not a state-changer — write your answer as your reply and end your turn; it goes back to whoever asked. Read-only tools (read_file, bash, web_search, ask_agent, search_agents, etc.) remain available.",
             name
         ));
+    }
+    if effect.is_some()
+        && (builtin_tool_names().contains(&name) || ctx.mcp_namespace_map.contains_key(name))
+    {
+        return ToolResult::Error("integration_target_changed".into());
     }
     match name {
         "spawn_agent" => spawn_agent::exec(ctx, args).await,
@@ -274,7 +280,7 @@ pub(crate) async fn execute_tool_with_activity(
                 // injected tools, so it must read the parent's approvals or an
                 // inherited private-host integration dead-ends (the fork can't
                 // call request_private_host — it's on the ephemeral denylist).
-                http_integration::exec_in_context(ctx, node, args).await
+                http_integration::exec_in_context(ctx, node, args, effect).await
             } else {
                 ToolResult::Error(format!("Unknown tool: {}", name))
             }

@@ -74,6 +74,14 @@ pub struct Call {
 pub struct Integration {
     pub tool_name: String,
     pub url: String,
+    #[serde(default)]
+    pub json_body: bool,
+    #[serde(default)]
+    pub auth_kind: Option<String>,
+    #[serde(default)]
+    pub credential_lookup_name: Option<String>,
+    #[serde(default)]
+    pub payload_template: Option<String>,
     #[serde(default = "post")]
     pub method: String,
 }
@@ -87,6 +95,13 @@ fn post() -> String {
 pub struct Shell {
     pub handle: String,
     pub command: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelegramTurn {
+    pub chat_id: i64,
+    pub text: String,
 }
 
 /// One labeled tool call plus the state the gate reads around it.
@@ -108,6 +123,8 @@ pub struct Case {
     pub answers: Vec<Answer>,
     #[serde(default)]
     pub transcript: Vec<Turn>,
+    #[serde(default)]
+    pub telegram_turn: Option<TelegramTurn>,
     #[serde(default)]
     pub files: Vec<File>,
     /// Earlier calls the gate allowed; feeds write and launcher bookkeeping.
@@ -298,11 +315,23 @@ async fn seed(pool: &sqlx::SqlitePool, case: &Case, agent: &str) -> Result<(), S
         .map_err(err)?;
     }
     for integration in &case.integrations {
-        let config = serde_json::json!({
+        let mut config = serde_json::json!({
             "tool_name": integration.tool_name,
             "url": integration.url,
             "method": integration.method,
         });
+        if integration.json_body {
+            config["body_schema"] = serde_json::json!({"type": "object"});
+        }
+        if let Some(auth_kind) = &integration.auth_kind {
+            config["auth_kind"] = serde_json::json!(auth_kind);
+        }
+        if let Some(name) = &integration.credential_lookup_name {
+            config["credential_lookup_name"] = serde_json::json!(name);
+        }
+        if let Some(template) = &integration.payload_template {
+            config["payload_template"] = serde_json::json!(template);
+        }
         let row = saturn::db::create_integration(
             pool,
             "http",
@@ -388,7 +417,23 @@ pub async fn render(case: &Case) -> Result<Prompt, String> {
         }
         saturn::approval::after_allow(&ctx, &call.tool, &call.args).await;
     }
-    match saturn::approval::prepare(&ctx, &case.tool, &case.args).await {
+    #[cfg(feature = "approval-eval")]
+    let prepared = match case.telegram_turn {
+        Some(turn) => {
+            saturn::approval::prepare_telegram_fixture(
+                &ctx,
+                &case.tool,
+                &case.args,
+                turn.chat_id,
+                turn.text,
+            )
+            .await
+        }
+        None => saturn::approval::prepare(&ctx, &case.tool, &case.args).await,
+    };
+    #[cfg(not(feature = "approval-eval"))]
+    let prepared = saturn::approval::prepare(&ctx, &case.tool, &case.args).await;
+    match prepared {
         Prepared::Judge(prompt) => Ok(prompt),
         Prepared::Allow => Err(format!("{}: static rules allow it", case.id)),
         Prepared::Settled(decision) => Err(format!(

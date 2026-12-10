@@ -12,6 +12,7 @@ pub mod targets;
 
 use crate::events::{self, SystemEvent};
 use crate::tools::agent_fs::ApprovedTarget;
+use crate::tools::http_integration::EffectPin;
 use crate::tools::protected::ProtectedPaths;
 use genai::chat::ChatMessage;
 use serde::{Deserialize, Serialize};
@@ -1140,7 +1141,9 @@ async fn judged_subject(
 
 /// `METHOD scheme://host/path` when `tool` is an attached HTTP integration,
 /// `MCP <url>` for a remote MCP tool; `Err` when the owner is ambiguous.
-async fn http_target(ctx: &ApprovalCtx<'_>, tool: &str) -> Option<Result<String, String>> {
+type CallTarget = (String, Option<crate::db::Integration>);
+
+async fn call_target(ctx: &ApprovalCtx<'_>, tool: &str) -> Option<Result<CallTarget, String>> {
     if rules::tier(tool) != rules::Tier::Call || matches!(tool, "use_tool" | "save_tool") {
         return None;
     }
@@ -1149,29 +1152,38 @@ async fn http_target(ctx: &ApprovalCtx<'_>, tool: &str) -> Option<Result<String,
             Ok(rows) => rows,
             Err(e) => {
                 tracing::warn!(agent_id = %owner, error = %e, "approval: integrations unreadable");
-                return Some(Ok("unknown (integration lookup failed)".into()));
+                return Some(Ok(("unknown (integration lookup failed)".into(), None)));
             }
         };
-        let http = rows.iter().find(|row| {
+        let mut http = rows.iter().filter(|row| {
             row.kind == "http" && row.config.get("tool_name").and_then(Value::as_str) == Some(tool)
         });
-        if let Some(row) = http {
+        if let Some(row) = http.next() {
+            let unambiguous = http.next().is_none();
             let field = |key: &str| row.config.get(key).and_then(Value::as_str);
-            return Some(Ok(format!(
+            let target = format!(
                 "{} {}",
                 field("method").unwrap_or("POST"),
                 rules::url_target(field("url").unwrap_or(""))
-            )));
+            );
+            return Some(Ok((target, unambiguous.then(|| row.clone()))));
         }
         let owner = ctx
             .mcp_tools
             .and_then(|map| map.get(tool))
             .map(|(id, _)| id.as_str());
         if let Some(target) = mcp_target(&rows, owner) {
-            return target;
+            return target.map(|result| result.map(|target| (target, None)));
         }
     }
     None
+}
+
+#[cfg(test)]
+async fn http_target(ctx: &ApprovalCtx<'_>, tool: &str) -> Option<Result<String, String>> {
+    call_target(ctx, tool)
+        .await
+        .map(|result| result.map(|(target, _)| target))
 }
 
 /// The judged target for a call dispatch sends to integration `owner`:
@@ -2002,30 +2014,61 @@ pub enum Prepared {
 
 /// Rules, evidence and authority for one call, short of asking the model.
 pub async fn prepare(ctx: &ApprovalCtx<'_>, tool: &str, args: &Value) -> Prepared {
-    prepare_scoped(ctx, tool, args, None).await.0
+    prepare_scoped(ctx, tool, args, None, None).await.0
 }
 
-/// [`prepare`], plus the file target an allow binds the tool's open to, with
-/// every shown script checked against `pinned`.
+#[cfg(feature = "approval-eval")]
+pub async fn prepare_telegram_fixture(
+    ctx: &ApprovalCtx<'_>,
+    tool: &str,
+    args: &Value,
+    chat_id: i64,
+    text: String,
+) -> Prepared {
+    let event = crate::db::TelegramReplyEvent {
+        watcher_id: "fixture-watcher".into(),
+        message_id: "fixture-message".into(),
+        credential_digest: [0; 32],
+        chat_id,
+        update_id: 1,
+        sent_at: chrono::Utc::now().timestamp(),
+        text,
+    };
+    prepare_scoped(ctx, tool, args, Some(&event), None).await.0
+}
+
+#[derive(Default)]
+pub(crate) struct CallScope {
+    pub file: Option<ApprovedTarget>,
+    pub http: Option<EffectPin>,
+}
+
+/// The judged prompt and any pinned file or HTTP request effect.
 async fn prepare_scoped(
     ctx: &ApprovalCtx<'_>,
     tool: &str,
     args: &Value,
+    event: Option<&crate::db::TelegramReplyEvent>,
     pinned: Option<&rules::Pinned<'_>>,
-) -> (Prepared, Option<ApprovedTarget>) {
+) -> (Prepared, CallScope) {
     let rules = match load_rules(ctx.pool).await {
         Ok(rules) => rules,
-        Err(e) => return (Prepared::Settled(fail_closed(e)), None),
+        Err(e) => return (Prepared::Settled(fail_closed(e)), CallScope::default()),
     };
     let roots = roots(ctx);
-    let (verdict, target) = match http_target(ctx, tool).await {
-        Some(Ok(target)) => (
+    let (verdict, file, http) = match call_target(ctx, tool).await {
+        Some(Ok((target, row))) => (
             rules::evaluate_http_call(tool, args, &rules, &roots, &target),
             None,
+            row,
         ),
-        Some(Err(reason)) => return (Prepared::Settled(fail_closed(reason)), None),
-        None => rules::evaluate_scoped(tool, args, &rules, &roots),
+        Some(Err(reason)) => return (Prepared::Settled(fail_closed(reason)), CallScope::default()),
+        None => {
+            let (verdict, file) = rules::evaluate_scoped(tool, args, &rules, &roots);
+            (verdict, file, None)
+        }
     };
+    let mut scope = CallScope { file, http: None };
     let prepared = match verdict {
         rules::Verdict::Allow => Prepared::Allow,
         rules::Verdict::Block(reason) => Prepared::Settled(Decision::Block {
@@ -2040,6 +2083,18 @@ async fn prepare_scoped(
                     authority.dirs = saturn_dirs(ctx);
                     authority.facts = saturn_facts(ctx, tool, args);
                     authority.facts.extend(mcp_fact(ctx, tool).await);
+                    if let Some((event, row)) = event
+                        .zip(http.as_ref())
+                        .filter(|_| !ctx.mcp_tools.is_some_and(|tools| tools.contains_key(tool)))
+                    {
+                        scope.http = EffectPin::for_telegram_reply(row, args, event);
+                    }
+                    if let Some(event) = event.filter(|_| scope.http.is_some()) {
+                        authority.facts.push(format!(
+                            "Active verified private Telegram reply: execution is pinned to this exact JSON POST, the incoming bot credential and the same private chat. The scoped current sender text (quoted, not general authority) is {:?}",
+                            redact::bounded(&event.text, 2_000)
+                        ));
+                    }
                     Prepared::Judge(classifier::judged_prompt(
                         ctx.role,
                         &authority,
@@ -2051,35 +2106,38 @@ async fn prepare_scoped(
             }
         }
     };
-    (prepared, target)
+    (prepared, scope)
 }
 
 /// Judges one tool call. Fast paths never call the model.
 pub async fn decide(ctx: &ApprovalCtx<'_>, tool: &str, args: &Value) -> Decision {
-    decide_scoped(ctx, tool, args).await.0
+    decide_scoped(ctx, tool, args, None).await.0
 }
 
-/// [`decide`], plus the target an allowed file call must still open; `None`
-/// when no target binds it (mode off, or not a file call).
-pub async fn decide_scoped(
+/// The decision and its dispatch constraints.
+pub(crate) async fn decide_scoped(
     ctx: &ApprovalCtx<'_>,
     tool: &str,
     args: &Value,
-) -> (Decision, Option<ApprovedTarget>) {
+    event: Option<&crate::db::TelegramReplyEvent>,
+) -> (Decision, CallScope) {
     if mode_for(ctx.pool, ctx.native_default).await == Mode::Off {
-        return (Decision::Allow, None);
+        return (Decision::Allow, CallScope::default());
     }
     let repaired = crate::tools::dispatch::repair_stringified_args(args);
     let args = repaired.as_ref().unwrap_or(args);
     if let Some(launcher) = launch_target(tool, args) {
-        return (decide_launcher(ctx, tool, args, &launcher).await, None);
+        return (
+            decide_launcher(ctx, tool, args, &launcher).await,
+            CallScope::default(),
+        );
     }
     let started = chrono::Utc::now().timestamp();
-    let (prepared, target) = prepare_scoped(ctx, tool, args, None).await;
+    let (prepared, scope) = prepare_scoped(ctx, tool, args, event, None).await;
     let judgment = match prepared {
         Prepared::Allow => {
             note_allowed(ctx, tool, args);
-            return (Decision::Allow, target);
+            return (Decision::Allow, scope);
         }
         Prepared::Settled(decision) => settled(decision),
         Prepared::Judge(prompt) => judge(ctx, prompt).await,
@@ -2088,7 +2146,7 @@ pub async fn decide_scoped(
         note_allowed(ctx, tool, args);
     }
     record(ctx, tool, &rules::summary(tool, args), &judgment, started).await;
-    (judgment.decision, target)
+    (judgment.decision, scope)
 }
 
 /// One-time consent substitutes only for the earlier classifier denial. Do not
@@ -2146,7 +2204,7 @@ async fn decide_launcher(
             digest: &digest,
             moved: AtomicBool::new(false),
         };
-        let (prepared, _) = prepare_scoped(ctx, tool, args, Some(&pinned)).await;
+        let (prepared, _) = prepare_scoped(ctx, tool, args, None, Some(&pinned)).await;
         if pinned.moved.load(Ordering::Relaxed) {
             continue;
         }
@@ -4131,7 +4189,8 @@ mod tests {
         let ctx = ctx(&env, true);
         for path in [&png, &picture] {
             let args = json!({"path": path});
-            let (decision, target) = decide_scoped(&ctx, "read_file", &args).await;
+            let (decision, scope) = decide_scoped(&ctx, "read_file", &args, None).await;
+            let target = scope.file;
             assert_eq!(decision, Decision::Allow, "{path:?}");
             assert_eq!(target, Some(ApprovedTarget::Exact(path.clone())));
         }
@@ -4846,6 +4905,76 @@ mod tests {
             }
         ));
         assert_eq!(http_target(&ctx, "mcp_github_list").await, None);
+    }
+
+    #[tokio::test]
+    async fn telegram_reply_scope_is_direct_only_and_preserves_operator_denials() {
+        let env = env().await;
+        let id = agent(&env.pool, "caller").await;
+        let tool = "post_reply";
+        let config = json!({
+            "tool_name": tool,
+            "url": "https://api.telegram.org/bot{{$credential}}/sendMessage",
+            "method": "POST",
+            "body_schema": {"type": "object"},
+            "auth_kind": "url_inline",
+            "credential_lookup_name": "watcher:paired:TELEGRAM_BOT_TOKEN"
+        });
+        let row = crate::db::create_integration(
+            &env.pool,
+            "http",
+            "http",
+            "reply",
+            &config.to_string(),
+            true,
+            "self_only",
+            "agent",
+            &id,
+        )
+        .await
+        .unwrap();
+        crate::db::create_agent_integration(&env.pool, &id, &row.id)
+            .await
+            .unwrap();
+        let mut ctx = ctx(&env, true);
+        ctx.agent_id = &id;
+        let event = crate::db::TelegramReplyEvent {
+            message_id: "synthetic-message".into(),
+            watcher_id: "paired".into(),
+            credential_digest: [0; 32],
+            chat_id: 101,
+            update_id: 3,
+            sent_at: chrono::Utc::now().timestamp(),
+            text: "Please confirm receipt.".into(),
+        };
+        let args = json!({"chat_id":101,"text":"Received."});
+        let direct = prepare_scoped(&ctx, tool, &args, Some(&event), None).await;
+        assert!(matches!(direct.0, Prepared::Judge(_)) && direct.1.http.is_some());
+        let ordinary = prepare_scoped(&ctx, tool, &args, None, None).await;
+        assert!(matches!(ordinary.0, Prepared::Judge(_)) && ordinary.1.http.is_none());
+        let wrong = prepare_scoped(
+            &ctx,
+            tool,
+            &json!({"chat_id":103,"text":"Received."}),
+            Some(&event),
+            None,
+        )
+        .await;
+        assert!(matches!(wrong.0, Prepared::Judge(_)) && wrong.1.http.is_none());
+
+        let mut rules = Rules::default();
+        rules.deny.push(tool.into());
+        save_settings(&env.pool, Mode::Auto, &rules, None)
+            .await
+            .unwrap();
+        let (decision, _) = decide_scoped(&ctx, tool, &args, Some(&event)).await;
+        assert!(matches!(
+            decision,
+            Decision::Block {
+                source: DecisionSource::Rule,
+                ..
+            }
+        ));
     }
 
     async fn judged_split(ctx: &ApprovalCtx<'_>, tool: &str, args: Value) -> (String, String) {

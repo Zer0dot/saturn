@@ -338,3 +338,34 @@ async fn mcp_waiter_migration_marker_failure_rolls_back_table() {
     run_migrations(&pool).await.unwrap();
     assert_eq!(max_applied(&pool).await, LATEST_MIGRATION_ID);
 }
+
+#[tokio::test]
+async fn telegram_reply_migration_marker_failure_rolls_back_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = DatabaseConfig {
+        path: dir
+            .path()
+            .join("telegram.db")
+            .to_string_lossy()
+            .into_owned(),
+        ..Default::default()
+    };
+    let pool = create_pool(&cfg).await.unwrap();
+    run_migrations_through(&pool, 39).await.unwrap();
+    sqlx::query("CREATE TRIGGER fail_reply_marker BEFORE INSERT ON schema_migrations WHEN NEW.id=40 BEGIN SELECT RAISE(ABORT,'fixture'); END")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let before = schema(&pool).await;
+    assert!(run_migrations(&pool).await.is_err());
+    pool.close().await;
+    let pool = create_pool(&cfg).await.unwrap();
+    assert_eq!(max_applied(&pool).await, 39);
+    assert_eq!(schema(&pool).await, before);
+    sqlx::query("DROP TRIGGER fail_reply_marker")
+        .execute(&pool)
+        .await
+        .unwrap();
+    run_migrations(&pool).await.unwrap();
+    assert_eq!(max_applied(&pool).await, LATEST_MIGRATION_ID);
+}

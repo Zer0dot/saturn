@@ -16,7 +16,7 @@ use tracing::{info, warn};
 /// 4KB head taken from stdout on fire; full payload also written to
 /// `/workspace/agents/<agent>/.watcher/<id>.last_output` for `read_file`.
 /// Stays well under the executor's 30K tool-response cap.
-const STDOUT_INLINE_CAP: usize = 4096;
+pub(super) const STDOUT_INLINE_CAP: usize = 4096;
 
 /// Per-stderr-entry cap (4KB).
 const STDERR_ENTRY_CAP: usize = 4096;
@@ -71,7 +71,8 @@ pub(super) async fn handle_fire(
     now_secs: i64,
     duration_ms: i64,
     credentials: &[(String, String)],
-) {
+    telegram_delivery: Option<&db::TelegramReplyDelivery>,
+) -> bool {
     let stdout_str = String::from_utf8_lossy(&stdout).to_string();
     // Scrub applies only to the diag-only path; the agent-facing trigger
     // prompt and overflow file stay unscrubbed (agent's own data, unlike
@@ -174,19 +175,20 @@ pub(super) async fn handle_fire(
                 }
                 _ => {
                     warn!(integration_id = %watcher.id, "watcher: invalid current delivery configuration");
-                    return;
+                    return false;
                 }
             }
         }
-        Ok(None) => return, // deleted while the poll was running
-        Ok(Some(_)) => return,
+        Ok(None) => return false, // deleted while the poll was running
+        Ok(Some(_)) => return false,
         Err(error) => {
             warn!(integration_id = %watcher.id, %error, "watcher: delivery configuration unavailable");
-            return;
+            return false;
         }
     };
     // Persistent: System message into the target's inbox (permanent history).
     // Default: ephemeral fork, same spawn-callback ask shape as schedule fires.
+    let mut delivered = false;
     if persistent {
         let sender = MessageSender::System;
         let urgency = if priority {
@@ -203,20 +205,34 @@ pub(super) async fn handle_fire(
                 crate::interrupt::InterruptCause::PriorityMessage,
             );
         }
-        match db::create_message(
-            pool,
-            &sender,
-            &target.id,
-            MessageType::System,
-            urgency,
-            None, // triggers cross workstreams
-            &payload,
-            None,
-            None,
-        )
-        .await
-        {
-            Ok(msg) => {
+        let enqueued = if let Some(delivery) = telegram_delivery {
+            db::enqueue_telegram_reply_message(
+                pool,
+                &watcher.id,
+                &target.id,
+                urgency,
+                &payload,
+                delivery,
+            )
+            .await
+        } else {
+            db::create_message(
+                pool,
+                &sender,
+                &target.id,
+                MessageType::System,
+                urgency,
+                None,
+                &payload,
+                None,
+                None,
+            )
+            .await
+            .map(Some)
+        };
+        match enqueued {
+            Ok(Some(msg)) => {
+                delivered = true;
                 events::emit_message_sent_with_payload(events, &msg, public_payload.clone());
                 events::emit(
                     events,
@@ -234,6 +250,7 @@ pub(super) async fn handle_fire(
                     "watcher: fired"
                 );
             }
+            Ok(None) => {}
             Err(e) => warn!(
                 integration_id = %watcher.id,
                 target_id = %target.id,
@@ -242,6 +259,23 @@ pub(super) async fn handle_fire(
             ),
         }
     } else {
+        if let Some(delivery) = telegram_delivery {
+            match db::advance_telegram_poll_cursor(
+                pool,
+                &watcher.id,
+                &delivery.previous_cursor,
+                &delivery.next_cursor,
+            )
+            .await
+            {
+                Ok(true) => {}
+                Ok(false) => return false,
+                Err(error) => {
+                    warn!(integration_id = %watcher.id, %error, "watcher: failed to advance Telegram offset");
+                    return false;
+                }
+            }
+        }
         // Long polls widen the fire window: recheck so a target terminated
         // mid-poll doesn't get a live fork turn. State still advances below.
         match db::get_agent(pool, &target.id).await {
@@ -261,7 +295,7 @@ pub(super) async fn handle_fire(
                     &truncated_for_diag,
                 )
                 .await;
-                return;
+                return false;
             }
             Err(e) => {
                 warn!(
@@ -279,7 +313,7 @@ pub(super) async fn handle_fire(
                     &truncated_for_diag,
                 )
                 .await;
-                return;
+                return false;
             }
         }
         match crate::trigger_fork::spawn_trigger_fork(
@@ -297,6 +331,7 @@ pub(super) async fn handle_fire(
         .await
         {
             Ok(fork_id) => {
+                delivered = true;
                 // Mirrors the scheduler's ephemeral path: agent_id names the fork.
                 events::emit(
                     events,
@@ -333,6 +368,7 @@ pub(super) async fn handle_fire(
         &truncated_for_diag,
     )
     .await;
+    delivered
 }
 
 /// Post-fire state write shared by every fire exit (delivered or skipped):
@@ -404,12 +440,24 @@ fn render_on_fire_template(
     overflow_path: Option<&str>,
 ) -> String {
     let overflow = overflow_path.unwrap_or("<no overflow file>");
-    template
-        .replace("{stdout}", stdout)
-        .replace("{timestamp}", timestamp)
-        .replace("{watcher_name}", watcher_name)
-        .replace("{watcher_id}", watcher_id)
-        .replace("{overflow_path}", overflow)
+    let mut rendered = String::new();
+    for part in template.split_inclusive('}') {
+        if let Some(start) = part.rfind('{') {
+            let value = match &part[start..] {
+                "{stdout}" => stdout,
+                "{timestamp}" => timestamp,
+                "{watcher_name}" => watcher_name,
+                "{watcher_id}" => watcher_id,
+                "{overflow_path}" => overflow,
+                other => other,
+            };
+            rendered.push_str(&part[..start]);
+            rendered.push_str(value);
+        } else {
+            rendered.push_str(part);
+        }
+    }
+    rendered
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -834,6 +882,19 @@ mod tests {
             None, // legacy non-isolated mode
         );
         assert!(out.contains("<no overflow file>"));
+    }
+
+    #[test]
+    fn render_on_fire_template_does_not_reinterpret_trigger_payload() {
+        let out = render_on_fire_template(
+            "time={timestamp} {stdout}",
+            "incoming {timestamp} {overflow_path}",
+            "now",
+            "watcher",
+            "id",
+            Some("file"),
+        );
+        assert_eq!(out, "time=now incoming {timestamp} {overflow_path}");
     }
 
     #[test]

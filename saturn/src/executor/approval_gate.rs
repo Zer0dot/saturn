@@ -1,8 +1,7 @@
-use crate::approval::{self, ApprovalCtx, ClassifierModel, JudgeSource, OwnedApproval};
+use crate::approval::{self, ApprovalCtx, CallScope, ClassifierModel, JudgeSource, OwnedApproval};
 use crate::db::{self, Agent, AgentStatus};
 use crate::interrupt::InterruptCause;
 use crate::provider_keys::{ProviderKeys, ProviderName};
-use crate::tools::agent_fs::ApprovedTarget;
 use crate::tools::ToolContext;
 use genai::chat::ChatMessage;
 use serde_json::Value;
@@ -169,10 +168,11 @@ impl ExecutorContext {
         args: &Value,
         transcript: &[ChatMessage],
         mcp_tools: &std::collections::HashMap<String, (String, String)>,
-    ) -> (approval::Decision, Option<ApprovedTarget>) {
+        telegram_reply: Option<&db::TelegramReplyEvent>,
+    ) -> (approval::Decision, CallScope) {
         let judges = self.approval_judges();
         let ctx = self.approval_ctx(agent, &judges, transcript, mcp_tools);
-        Box::pin(approval::decide_scoped(&ctx, tool, args)).await
+        Box::pin(approval::decide_scoped(&ctx, tool, args, telegram_reply)).await
     }
 
     pub(super) async fn wait_for_write_approval(

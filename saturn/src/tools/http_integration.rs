@@ -1,6 +1,9 @@
 //! HTTP integration execution — derives tool definitions from integration
 //! configs and executes HTTP requests when agents call injected tools.
 
+mod effect;
+pub(crate) use effect::EffectPin;
+
 use super::{ToolContext, ToolResult};
 #[path = "http_private_artifact.rs"]
 pub(crate) mod private_artifact;
@@ -94,24 +97,41 @@ fn augment_schema_with_url_placeholders(body_schema: &Value, url_placeholders: &
     schema
 }
 
-pub async fn exec_in_context(
+pub(crate) async fn exec_in_context(
     ctx: &ToolContext<'_>,
     catalog: &Integration,
     args: &Value,
+    effect: Option<&EffectPin>,
 ) -> ToolResult {
-    let _guard = artifact::lock_policy(&catalog.id).await;
-    let node = match db::get_integration(ctx.pool, &catalog.id).await {
+    with_current_integration(ctx.pool, &catalog.id, effect, |node| async move {
+        exec_current(
+            ctx,
+            &node,
+            args,
+            ctx.ephemeral_parent_id.unwrap_or(ctx.agent_id),
+            false,
+            effect,
+        )
+        .await
+    })
+    .await
+}
+
+async fn with_current_integration<F: std::future::Future<Output = ToolResult>>(
+    pool: &SqlitePool,
+    id: &str,
+    effect: Option<&EffectPin>,
+    run: impl FnOnce(Integration) -> F,
+) -> ToolResult {
+    let _guard = artifact::lock_policy(id).await;
+    let node = match db::get_integration(pool, id).await {
         Ok(Some(node)) if node.kind == "http" => node,
         _ => return ToolResult::Error("integration_unavailable".into()),
     };
-    exec_current(
-        ctx,
-        &node,
-        args,
-        ctx.ephemeral_parent_id.unwrap_or(ctx.agent_id),
-        false,
-    )
-    .await
+    if effect.is_some_and(|pin| !pin.matches(&node)) {
+        return ToolResult::Error("integration_target_changed".into());
+    }
+    run(node).await
 }
 
 pub(crate) async fn exec_brokered(ctx: &ToolContext<'_>, name: &str, args: &Value) -> ToolResult {
@@ -129,7 +149,7 @@ pub(crate) async fn exec_brokered(ctx: &ToolContext<'_>, name: &str, args: &Valu
     else {
         return unavailable();
     };
-    exec_current(ctx, &current, args, ctx.agent_id, true).await
+    exec_current(ctx, &current, args, ctx.agent_id, true, None).await
 }
 
 async fn attached_http(ctx: &ToolContext<'_>, name: &str) -> Option<Integration> {
@@ -150,6 +170,7 @@ async fn exec_current(
     args: &Value,
     grant_owner: &str,
     brokered: bool,
+    effect: Option<&EffectPin>,
 ) -> ToolResult {
     let mode = match artifact::mode(&node.config) {
         Ok(mode) => mode,
@@ -164,6 +185,7 @@ async fn exec_current(
             ctx.credential_key,
             None,
             brokered,
+            effect,
         )
         .await;
     }
@@ -182,6 +204,7 @@ async fn exec_current(
         ctx.credential_key,
         Some((ctx, workspace)),
         brokered,
+        effect,
     )
     .await
     {
@@ -217,9 +240,20 @@ pub async fn exec(
         Ok(_) => return ToolResult::Error("private_artifact_owner_context_required".into()),
         Err(code) => return ToolResult::Error(code.into()),
     }
-    exec_inner(&node, args, pool, agent_id, credential_key, None, false).await
+    exec_inner(
+        &node,
+        args,
+        pool,
+        agent_id,
+        credential_key,
+        None,
+        false,
+        None,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn exec_inner(
     node: &Integration,
     args: &Value,
@@ -228,6 +262,7 @@ async fn exec_inner(
     credential_key: &CredentialKey,
     private: Option<(&ToolContext<'_>, std::path::PathBuf)>,
     brokered: bool,
+    effect: Option<&EffectPin>,
 ) -> ToolResult {
     let url_template = match node.config.get("url").and_then(|v| v.as_str()) {
         Some(u) => u,
@@ -330,6 +365,9 @@ async fn exec_inner(
                 }
             }
         };
+        if effect.is_some_and(|pin| !pin.matches_credential(&blob)) {
+            return ToolResult::Error("integration_target_changed".into());
+        }
         match credentials::decrypt(credential_key, &blob) {
             Ok(plaintext) => Some(plaintext),
             Err(e) => {
@@ -386,7 +424,16 @@ async fn exec_inner(
     };
 
     let grants = super::ssrf_guard::agent_host_grants(pool, agent_id).await;
-    if private.is_some() || brokered {
+    if let Some(pin) = effect {
+        if credential_value
+            .as_deref()
+            .is_some_and(|secret| reflects_credential(body.as_bytes(), secret, header_auth_kind))
+            || !pin.authorize_request(pool, &url, &body, body_is_json).await
+        {
+            return ToolResult::Error("integration_target_changed".into());
+        }
+    }
+    if private.is_some() || brokered || effect.is_some() {
         let limit = if private.is_some() {
             artifact::limit(&node.config).expect("private limit checked")
         } else {
@@ -403,12 +450,12 @@ async fn exec_inner(
             Duration::from_secs(30),
             &grants,
             limit,
-            brokered,
+            brokered || effect.is_some(),
         )
         .await;
         return match (response, private) {
             (Ok((_, bytes)), _)
-                if brokered
+                if (brokered || effect.is_some())
                     && credential_value.as_deref().is_some_and(|secret| {
                         reflects_credential(&bytes, secret, header_auth_kind)
                     }) =>
@@ -527,6 +574,26 @@ pub async fn send_guarded_request(
     let status = resp.status().as_u16();
     let resp_body = resp.text().await.unwrap_or_default();
     Ok((status, truncate_response_body(resp_body)))
+}
+
+pub(crate) async fn send_guarded_get_response(
+    url: &str,
+    timeout: Duration,
+    grants: &super::ssrf_guard::HostGrants,
+) -> Result<reqwest::Response, String> {
+    send_guarded_response(
+        url,
+        "GET",
+        AuthKind::None,
+        None,
+        &[],
+        None,
+        false,
+        timeout,
+        grants,
+        false,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -813,5 +880,62 @@ mod private_transport_tests {
             "unsupported_content_encoding"
         );
         task.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod effect_custody_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn telegram_reply_reaches_only_the_matching_integration_snapshot() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        db::run_migrations(&pool).await.unwrap();
+        let agent = db::create_agent(&pool, "sender", None, None, None, None, None, None, false)
+            .await
+            .unwrap();
+        let config = effect::tests::config();
+        let stored = config.to_string();
+        let create = || {
+            db::create_integration(
+                &pool,
+                "http",
+                "http",
+                "reply",
+                &stored,
+                true,
+                "self_only",
+                "agent",
+                &agent.id,
+            )
+        };
+        let first = create().await.unwrap();
+        let replacement = create().await.unwrap();
+        let args = json!({ "chat_id": 101, "text": "Hi!" });
+        let pin = EffectPin::for_telegram_reply(&first, &args, &effect::tests::event()).unwrap();
+        let allowed = with_current_integration(&pool, &first.id, Some(&pin), |node| async move {
+            ToolResult::Success(node.config)
+        })
+        .await;
+        assert!(matches!(allowed, ToolResult::Success(config_sent) if config_sent == config));
+
+        let never_send = |_| async { panic!("changed integration reached request execution") };
+        let switched =
+            with_current_integration(&pool, &replacement.id, Some(&pin), never_send).await;
+        assert!(
+            matches!(switched, ToolResult::Error(code) if code == "integration_target_changed")
+        );
+
+        let mut updated = config;
+        updated["url"] = json!("https://different.example.invalid/send");
+        db::update_integration(&pool, &first.id, None, Some(&updated.to_string()), None)
+            .await
+            .unwrap();
+        let moved = with_current_integration(&pool, &first.id, Some(&pin), never_send).await;
+        assert!(matches!(moved, ToolResult::Error(code) if code == "integration_target_changed"));
     }
 }

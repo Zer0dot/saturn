@@ -28,7 +28,7 @@ use super::{ExecutorContext, ExecutorError};
 /// An admitted dispatch either borrows the current model call or owns the
 /// exact previously denied invocation claimed by this request.
 enum ToolInvocation {
-    Current(Option<tools::agent_fs::ApprovedTarget>),
+    Current(crate::approval::CallScope),
     Retry(DeniedWrite, tokio::time::Instant),
 }
 
@@ -503,7 +503,11 @@ impl ExecutorContext {
     /// Streams LLM responses and executes tool calls in a loop.
     pub(super) async fn run_tool_loop(
         &self,
-        (agent, approval_user): (&Agent, Option<&str>),
+        (agent, approval_user, telegram_reply): (
+            &Agent,
+            Option<&str>,
+            Option<&crate::db::TelegramReplyEvent>,
+        ),
         messages: &mut Vec<ChatMessage>,
         interrupt_rx: &mut watch::Receiver<Option<crate::interrupt::InterruptCause>>,
         github: Option<&GithubAuth>,
@@ -979,18 +983,19 @@ impl ExecutorContext {
                         } else {
                             None
                         };
-                        let (decision, target) = Box::pin(self.judge_tool(
+                        let (decision, scope) = Box::pin(self.judge_tool(
                             agent,
                             &call.fn_name,
                             &dispatch_args,
                             transcript,
                             &mcp_namespace_map,
+                            telegram_reply,
                         ))
                         .await;
                         match decision {
-                            crate::approval::Decision::Allow => Ok(ToolInvocation::Current(target)),
+                            crate::approval::Decision::Allow => Ok(ToolInvocation::Current(scope)),
                             blocked => Err(ToolResult::Error(
-                                blocked_writes.blocked(blocked, target, candidate),
+                                blocked_writes.blocked(blocked, scope.file, candidate),
                             )),
                         }
                     };
@@ -1000,23 +1005,34 @@ impl ExecutorContext {
                     let (tool_ctx, mcp_namespace_map) = (&tool_ctx, &mcp_namespace_map);
                     let dispatch = move |invocation| async move {
                         let retry;
-                        let (name, args, approved, expires) = match invocation {
-                            ToolInvocation::Current(target) => {
-                                (call.fn_name.as_str(), dispatch_args_ref, target, None)
-                            }
+                        let (name, args, approved, http, expires) = match invocation {
+                            ToolInvocation::Current(scope) => (
+                                call.fn_name.as_str(),
+                                dispatch_args_ref,
+                                scope.file,
+                                scope.http,
+                                None,
+                            ),
                             ToolInvocation::Retry(write, expires) => {
                                 retry = write;
                                 (
                                     retry.name,
                                     &retry.args,
                                     Some(tools::agent_fs::ApprovedTarget::RetryWrite(retry.pin)),
+                                    None,
                                     Some(expires),
                                 )
                             }
                         };
                         let run = Box::pin(tools::agent_fs::with_approved_target(
                             approved,
-                            tools::execute_tool_with_activity(tool_ctx, name, args, Some(activity)),
+                            tools::execute_tool_with_activity(
+                                tool_ctx,
+                                name,
+                                args,
+                                Some(activity),
+                                http.as_ref(),
+                            ),
                         ));
                         if let Some(expires) = expires {
                             let result =

@@ -1,13 +1,14 @@
 //! Poll dispatch: run one due watcher end-to-end — shell `poll_command`
 //! mode and the in-process `http_poll` mode.
 
-use super::credentials::resolve_poll_credentials;
+use super::credentials::{resolve_poll_credentials, PollCredentials};
 use super::diag::{combine_stdio_for_diag, truncate_for_diag};
 use super::outcome::{
     advance_no_target, apply_tight_loop_floor, cfg_consecutive_after_error, compute_next_no_fire,
-    handle_error, handle_fire, preserved_last_errors, summarize_stderr,
+    handle_error, handle_fire, preserved_last_errors, summarize_stderr, STDOUT_INLINE_CAP,
 };
 use super::state_write::{apply_poll_outcome, vec_to_json_array};
+use super::telegram;
 use crate::api::integrations::{HttpPollConfig, WatcherConfig, WatcherRequest};
 use crate::config::Config;
 use crate::credentials::CredentialKey;
@@ -240,7 +241,7 @@ pub(super) async fn run_watcher_poll(ctx: PollContext<'_>, watcher: Integration)
 
     // Decrypt credential_refs; plaintext is owned here (extra_env's &str refs
     // borrow it). A failing credential aborts the poll, surfaced via last_errors.
-    let credential_plaintext: Vec<(String, String)> =
+    let resolved_credentials =
         match resolve_poll_credentials(pool, credential_key, &watcher.id, &cfg.credential_refs)
             .await
         {
@@ -267,13 +268,14 @@ pub(super) async fn run_watcher_poll(ctx: PollContext<'_>, watcher: Integration)
             &cfg,
             &hp,
             workspace_dir.as_deref(),
-            &credential_plaintext,
+            &resolved_credentials,
             now_secs,
         )
         .await;
         return;
     }
 
+    let credential_plaintext = resolved_credentials.plaintext;
     let script_base = workspace_dir
         .clone()
         .or_else(|| config.tools.bash.working_dir.as_ref().map(PathBuf::from))
@@ -408,6 +410,7 @@ pub(super) async fn run_watcher_poll(ctx: PollContext<'_>, watcher: Integration)
                 now_secs,
                 duration_ms,
                 &diagnostic_plaintext,
+                None,
             )
             .await;
         }
@@ -564,7 +567,7 @@ async fn run_http_poll(
     cfg: &WatcherConfig,
     hp: &HttpPollConfig,
     workspace_dir: Option<&std::path::Path>,
-    credentials: &[(String, String)],
+    resolved_credentials: &PollCredentials,
     now_secs: i64,
 ) {
     let run = PollRun {
@@ -575,8 +578,28 @@ async fn run_http_poll(
     };
     // Single credential maps to `{{$credential}}`; None when the watcher
     // polls an unauthenticated URL.
+    let credentials = &resolved_credentials.plaintext;
     let credential = credentials.first().map(|(_, v)| v.as_str());
     let cursor = hp.cursor.clone().unwrap_or_default();
+    let catalog_poll = telegram::is_catalog_poll(watcher, cfg, hp);
+    let offset = if catalog_poll {
+        match telegram::numeric_cursor(&cursor) {
+            Some(offset) if credential.is_some_and(telegram::safe_bot_token) => Some(offset),
+            _ => {
+                run.err(
+                    "Invalid Telegram bot token or poll offset".into(),
+                    "credential_error",
+                    None,
+                    None,
+                    credentials,
+                )
+                .await;
+                return;
+            }
+        }
+    } else {
+        None
+    };
     let timeout = Duration::from_secs(cfg.timeout_seconds.max(1) as u64);
     let started = Instant::now();
     // Watcher polls run unattended; grants come from the owning agent's
@@ -584,23 +607,31 @@ async fn run_http_poll(
     let grants = crate::tools::ssrf_guard::agent_host_grants(pool, &target.id).await;
 
     // 1. Credentialed fetch, in-process.
-    let (status, resp_body) =
-        match perform_watcher_request(&hp.request, credential, &cursor, None, timeout, &grants)
+    let response = if catalog_poll {
+        let url = render_request_template(&hp.request.url, credential, &cursor, None);
+        match crate::tools::http_integration::send_guarded_get_response(&url, timeout, &grants)
             .await
         {
-            Ok(v) => v,
-            Err(e) => {
-                run.err(
-                    format!("http_poll request failed: {}", e),
-                    "error",
-                    None,
-                    Some(started.elapsed().as_millis() as i64),
-                    credentials,
-                )
-                .await;
-                return;
-            }
-        };
+            Ok(response) => telegram::read_response(response).await,
+            Err(error) => Err(error),
+        }
+    } else {
+        perform_watcher_request(&hp.request, credential, &cursor, None, timeout, &grants).await
+    };
+    let (status, resp_body) = match response {
+        Ok(v) => v,
+        Err(e) => {
+            run.err(
+                format!("http_poll request failed: {}", e),
+                "error",
+                None,
+                Some(started.elapsed().as_millis() as i64),
+                credentials,
+            )
+            .await;
+            return;
+        }
+    };
     if !(200..300).contains(&status) {
         let diag = truncate_for_diag(resp_body.as_bytes(), credentials);
         run.err(
@@ -613,6 +644,38 @@ async fn run_http_poll(
         .await;
         return;
     }
+
+    let observed_at = chrono::Utc::now().timestamp();
+    let updates = if let Some(offset) = offset {
+        match telegram::Updates::parse(status, &resp_body, offset) {
+            Some(updates) if updates.next_cursor.is_some() => Some(updates),
+            Some(_) => {
+                let elapsed = started.elapsed();
+                apply_tight_loop_floor(cfg, elapsed).await;
+                run.record_no_fire(
+                    b"",
+                    elapsed.as_millis() as i64,
+                    credentials,
+                    "watcher: failed to advance after empty Telegram poll",
+                )
+                .await;
+                return;
+            }
+            None => {
+                run.err(
+                    "Invalid Telegram getUpdates envelope or update IDs".into(),
+                    "error",
+                    None,
+                    Some(started.elapsed().as_millis() as i64),
+                    credentials,
+                )
+                .await;
+                return;
+            }
+        }
+    } else {
+        None
+    };
 
     // 2. Non-credentialed post_process: body on stdin, no credential in env.
     let extra_env: Vec<(&str, &str)> = vec![
@@ -671,7 +734,7 @@ async fn run_http_poll(
     };
 
     // 3. Parse the post_process result. Empty/whitespace stdout = no fire.
-    let result: PostProcessResult = if pp_out.stdout.iter().all(u8::is_ascii_whitespace) {
+    let mut result: PostProcessResult = if pp_out.stdout.iter().all(u8::is_ascii_whitespace) {
         PostProcessResult::default()
     } else {
         match serde_json::from_slice(&pp_out.stdout) {
@@ -691,8 +754,61 @@ async fn run_http_poll(
         }
     };
 
-    // 4. Persist cursor even on no-fire, so a dropped message still advances.
-    if let Some(new_cursor) = result.cursor.as_deref() {
+    let delivery = if target.id == watcher.created_by_id && cfg.on_fire_message.contains("{stdout}")
+    {
+        match (
+            &updates,
+            &result.fire,
+            resolved_credentials.first_encrypted_digest,
+        ) {
+            (Some(updates), Some(fire), Some(digest)) => updates
+                .delivery(fire, &cursor, digest, observed_at)
+                .filter(|(payload, _)| payload.len() <= STDOUT_INLINE_CAP)
+                .map(|(fire, delivery)| {
+                    result.fire = Some(fire);
+                    delivery
+                }),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    // A typed delivery commits its cursor with the inbox message.
+    if catalog_poll {
+        if let Some(next_cursor) = updates
+            .as_ref()
+            .filter(|_| delivery.is_none())
+            .and_then(|updates| updates.next_cursor.as_deref())
+        {
+            let error = match db::advance_telegram_poll_cursor(
+                pool,
+                &watcher.id,
+                &cursor,
+                next_cursor,
+            )
+            .await
+            {
+                Ok(true) => None,
+                Ok(false) => Some("Telegram poll cursor changed before delivery".to_owned()),
+                Err(error) => {
+                    warn!(integration_id = %watcher.id, %error, "watcher: failed to advance Telegram offset");
+                    Some("Failed to persist Telegram poll cursor".to_owned())
+                }
+            };
+            if let Some(error) = error {
+                run.err(
+                    error,
+                    "error",
+                    None,
+                    Some(elapsed.as_millis() as i64),
+                    credentials,
+                )
+                .await;
+                return;
+            }
+        }
+    } else if let Some(new_cursor) = result.cursor.as_deref() {
         if hp.cursor.as_deref() != Some(new_cursor) {
             if let Err(e) = db::set_watcher_poll_cursor(pool, &watcher.id, new_cursor).await {
                 warn!(
@@ -704,27 +820,34 @@ async fn run_http_poll(
         }
     }
 
-    // 5. Best-effort credentialed acks — a failed ack must never suppress fire.
-    if let Some(ack_req) = &hp.ack_request {
-        for item in &result.ack {
-            if let Err(e) =
-                perform_watcher_request(ack_req, credential, &cursor, Some(item), timeout, &grants)
-                    .await
-            {
-                debug!(
-                    integration_id = %watcher.id,
-                    error = %e,
-                    "watcher: http_poll ack request failed"
-                );
+    let ack_items = &result.ack;
+    let acknowledge = || async {
+        if let Some(ack_req) = &hp.ack_request {
+            for item in ack_items {
+                if let Err(error) = perform_watcher_request(
+                    ack_req,
+                    credential,
+                    &cursor,
+                    Some(item),
+                    timeout,
+                    &grants,
+                )
+                .await
+                {
+                    debug!(integration_id = %watcher.id, %error, "watcher: http_poll ack request failed");
+                }
             }
         }
+    };
+    // Typed polls acknowledge only after the inbox transaction commits.
+    if delivery.is_none() {
+        acknowledge().await;
     }
 
-    // 6. Fire (non-empty payload) or advance the no-fire state.
     apply_tight_loop_floor(cfg, elapsed).await;
     match result.fire {
         Some(fire) if !fire.is_empty() => {
-            handle_fire(
+            let fired = handle_fire(
                 pool,
                 events,
                 config,
@@ -737,8 +860,12 @@ async fn run_http_poll(
                 now_secs,
                 elapsed.as_millis() as i64,
                 credentials,
+                delivery.as_ref(),
             )
             .await;
+            if fired && delivery.is_some() {
+                acknowledge().await;
+            }
         }
         _ => {
             run.record_no_fire(

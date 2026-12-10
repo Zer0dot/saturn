@@ -13,6 +13,7 @@ mod prompt;
 pub(crate) mod prompt_cache;
 mod setup;
 mod streaming;
+mod telegram_reply;
 mod tool_approval_retry;
 mod webp;
 use streaming::TurnEnd;
@@ -488,9 +489,14 @@ impl ExecutorContext {
 
         crate::ask_snapshot::publish(&self.interrupt_map, &agent.id, &messages);
 
+        let telegram_reply = telegram_reply::for_batch(&self.pool, agent, &batch).await;
         let mut end = self
             .run_tool_loop(
-                (agent, tool_approval_retry::turn_user(agent, &batch)),
+                (
+                    agent,
+                    tool_approval_retry::turn_user(agent, &batch),
+                    telegram_reply.as_ref(),
+                ),
                 &mut messages,
                 interrupt_rx,
                 github.auth(),

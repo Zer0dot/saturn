@@ -111,6 +111,9 @@ pub fn find_by_slug(slug: &str) -> Option<CatalogEntry> {
     catalog().into_iter().find(|e| e.slug == slug)
 }
 
+pub(crate) const TELEGRAM_GET_UPDATES: &str =
+    "https://api.telegram.org/bot{{$credential}}/getUpdates?offset={{cursor}}&timeout=25";
+
 fn telegram_entry() -> CatalogEntry {
     // Watcher (long-poll inbound) + HTTP integration (sendMessage outbound);
     // no MCP layer needed. Both halves share one TELEGRAM_BOT_TOKEN,
@@ -168,9 +171,7 @@ fn telegram_entry() -> CatalogEntry {
             },
             http_poll: Some(HttpPollConfig {
                 request: WatcherRequest {
-                    url:
-                        "https://api.telegram.org/bot{{$credential}}/getUpdates?offset={{cursor}}&timeout=25"
-                            .into(),
+                    url: TELEGRAM_GET_UPDATES.into(),
                     method: "GET".into(),
                     headers: std::collections::HashMap::new(),
                     body: None,
