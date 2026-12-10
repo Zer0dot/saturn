@@ -842,6 +842,7 @@ mod tests {
 }
 
 /// Default/missing legacy timestamps and values outside the browser Date range are unknown.
+#[cfg(any(target_arch = "wasm32", test))]
 pub(super) fn valid_recorded_timestamp(value: f64) -> bool {
     value.is_finite() && value > 0.0 && value <= 8_640_000_000_000.0
 }
@@ -849,31 +850,50 @@ pub(super) fn valid_recorded_timestamp(value: f64) -> bool {
 pub(super) fn recorded_dates(
     entries: &[HistoryEntry],
 ) -> std::collections::HashMap<String, RecordedMessageDate> {
-    entries
-        .iter()
-        .filter_map(|entry| {
-            if !valid_recorded_timestamp(entry.created_at) {
-                return None;
-            }
-            recorded_date(entry.created_at).map(|date| (stable_id(entry), date))
-        })
-        .collect()
-}
-
-#[cfg(target_arch = "wasm32")]
-fn recorded_date(timestamp: f64) -> Option<RecordedMessageDate> {
-    let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(timestamp * 1000.0));
-    date.get_time().is_finite().then(|| RecordedMessageDate {
-        label: crate::helpers::format::format_local_datetime(timestamp),
-        datetime: date.to_iso_string().into(),
-    })
-}
-
-// The product formatter uses the browser's timezone; native source/SSR checks
-// supply explicit fixture metadata instead of inventing a server-side timezone.
-#[cfg(not(target_arch = "wasm32"))]
-fn recorded_date(_timestamp: f64) -> Option<RecordedMessageDate> {
-    None
+    #[cfg(target_arch = "wasm32")]
+    {
+        // Reuse ICU setup across this projection, but pick up the browser's
+        // current timezone on the next projection, not just on page load.
+        let mut format = None;
+        entries
+            .iter()
+            .filter_map(|entry| {
+                if !valid_recorded_timestamp(entry.created_at) {
+                    return None;
+                }
+                let date =
+                    js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(entry.created_at * 1000.0));
+                if !date.get_time().is_finite() {
+                    return None;
+                }
+                let format = format.get_or_insert_with(|| {
+                    let locales = js_sys::Array::of1(&"en-US".into());
+                    js_sys::Intl::DateTimeFormat::new(
+                        &locales,
+                        &crate::helpers::format::local_datetime_options(),
+                    )
+                    .format()
+                });
+                let label = format
+                    .call1(&wasm_bindgen::JsValue::UNDEFINED, &date)
+                    .ok()?
+                    .as_string()?;
+                Some((
+                    stable_id(entry),
+                    RecordedMessageDate {
+                        label,
+                        datetime: date.to_iso_string().into(),
+                    },
+                ))
+            })
+            .collect()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        // The browser owns timezone formatting; native SSR fixtures supply the label.
+        let _ = entries;
+        Default::default()
+    }
 }
 
 #[cfg(test)]

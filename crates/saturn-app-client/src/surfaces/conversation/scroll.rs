@@ -159,9 +159,13 @@ fn apply(memory: &std::cell::RefCell<ScrollMemory>, id: &str, following: bool) -
     let switched = memory.current.as_deref() != Some(id);
     let restored_mode = memory.mode(id, following);
     let previous = memory.positions.get(id);
-    let anchor_top = previous
-        .and_then(|position| position.anchor.as_ref())
-        .and_then(|anchor| entry_offset(&element, &anchor.entry_id));
+    let anchor_top = if restored_mode {
+        None
+    } else {
+        previous
+            .and_then(|position| position.anchor.as_ref())
+            .and_then(|anchor| entry_offset(&element, &anchor.entry_id))
+    };
     let target = target_top(
         previous,
         restored_mode,
@@ -279,16 +283,22 @@ fn entry_offset(element: &web_sys::HtmlElement, id: &str) -> Option<f64> {
 
 #[cfg(target_arch = "wasm32")]
 fn measure(element: &web_sys::HtmlElement, following: bool) -> Position {
-    let boundary = element.get_bounding_client_rect().top();
-    let anchor = entries(element)
-        .into_iter()
-        .find(|entry| entry.get_bounding_client_rect().bottom() > boundary)
-        .and_then(|entry| {
+    // The first user scroll away from the bottom captures a reading anchor.
+    let anchor = if following {
+        None
+    } else {
+        let boundary = element.get_bounding_client_rect().top();
+        entries(element).into_iter().find_map(|entry| {
+            let rect = entry.get_bounding_client_rect();
+            if rect.bottom() <= boundary {
+                return None;
+            }
             Some(Anchor {
                 entry_id: entry.get_attribute("data-entry-id")?,
-                offset: entry.get_bounding_client_rect().top() - boundary,
+                offset: rect.top() - boundary,
             })
-        });
+        })
+    };
     Position {
         top: element.scroll_top(),
         following,

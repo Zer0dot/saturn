@@ -37,7 +37,6 @@ pub(super) fn use_width() -> Signal<f64> {
 pub(super) struct DrawerPaint {
     pub visible: bool,
     pub settled: bool,
-    pub progress: f64,
 }
 
 impl DrawerPaint {
@@ -46,11 +45,6 @@ impl DrawerPaint {
         Self {
             visible: width > 0.5,
             settled: target > 0.5 && width >= target - 0.5,
-            progress: if target > 0.5 {
-                (width / target).clamp(0., 1.)
-            } else {
-                0.
-            },
         }
     }
 }
@@ -93,8 +87,9 @@ impl DrawerObserver {
                     inner.get_bounding_client_rect().width(),
                 );
                 let mut paint = paint;
-                if let Ok(mut current) = paint.try_write() {
-                    if *current != measured {
+                // CSS owns the fade. A no-op signal write still notifies the shell.
+                if paint.try_peek().is_ok_and(|current| *current != measured) {
+                    if let Ok(mut current) = paint.try_write() {
                         *current = measured;
                     }
                 };
@@ -143,7 +138,6 @@ mod tests {
             DrawerPaint {
                 visible: true,
                 settled: false,
-                progress: 0.5,
             }
         );
         assert!(DrawerPaint::measured(410., 410.).settled);

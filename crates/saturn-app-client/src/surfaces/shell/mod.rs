@@ -147,10 +147,9 @@ pub fn ShellFrame(
         if direct_create { " ui-shell-snap" } else { "" },
     );
     let style = format!(
-        "--ui-shell-width:{}px;--ui-shell-reveal:{};--ui-shell-info-opacity:{};--ui-shell-inspector-width:{}px;",
+        "--ui-shell-width:{}px;--ui-shell-reveal:{};--ui-shell-inspector-width:{}px;",
         sidebar.width(),
         if sidebar.collapsed { 0 } else { 1 },
-        1. - drawer_paint.progress,
         drawer_width(),
     );
     let capture_id = resize_id.clone();

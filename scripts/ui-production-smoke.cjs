@@ -73,6 +73,13 @@ async function until(read, check, label) {
 
     await select('Atlas');
     await page.locator('.cv-transcript').getByText('A real adapter renders this history.',{exact:false}).waitFor();
+    const dates = await page.locator('.cv-transcript .cv-message-date').evaluateAll(nodes => nodes.map((node, i) => {
+      const date = new Date((i + 1) * 1000);
+      return [node.dateTime === date.toISOString(), node.textContent === date.toLocaleString('en-US', {
+        weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
+      })];
+    }));
+    assert.deepEqual(dates, [[true,true],[true,true]], 'history dates keep ISO metadata and browser-local formatting');
     await input.fill('Atlas draft stays local');
     await select('Juniper');
     assert.equal(await input.inputValue(),'','other agent does not borrow Atlas draft');
@@ -157,6 +164,19 @@ async function until(read, check, label) {
     await page.mouse.wheel(0,40);
     await workMap.locator('.work-map-hint').evaluate(h=>new Promise((ok,no)=>{const t0=performance.now();
       (function poll(){const c=getComputedStyle(h);c.display!=='none'&&c.opacity==='1'?ok():performance.now()-t0>1200?no(new Error('plain wheel did not show the zoom hint')):requestAnimationFrame(poll);})();}));
+
+    // Keyboard-open keeps the opener inert through the transition, then moves
+    // focus inside; Escape restores the opener only after the drawer closes.
+    await page.getByRole('button',{name:'Close Loadout',exact:true}).click();
+    const openLoadout = page.getByRole('button',{name:'Open Loadout',exact:true});
+    await openLoadout.press('Enter');
+    await page.waitForFunction(()=>document.activeElement?.classList.contains('ui-shell-loadout-close'));
+    assert.equal(await openLoadout.count(),0,'open drawer hides the opener from keyboard and assistive technology');
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(()=>{
+      const info=document.querySelector('.ui-shell-info');
+      return info===document.activeElement && !info.inert && getComputedStyle(info).opacity==='1';
+    });
 
     snapshot=await state();
     assert.deepEqual(snapshot.unexpected,[],'all API operations use explicit existing transport contracts');

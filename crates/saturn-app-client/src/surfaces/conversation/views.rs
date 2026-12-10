@@ -516,6 +516,10 @@ fn MessageBody(
 ) -> Element {
     let used = std::cell::RefCell::new(std::collections::HashSet::new());
     let rendered = crate::ui::markdown::render_markdown_with_text(&text, &|text| {
+        // Check the decoded text run, so escaped/entity markers still work.
+        if !text.is_empty() && !text.contains("[File: ") && !text.contains("[attachment:") {
+            return rsx! { "{text}" };
+        }
         let parts = super::content::parts(text, &attachments, &mut used.borrow_mut());
         rsx! {
             for part in parts {

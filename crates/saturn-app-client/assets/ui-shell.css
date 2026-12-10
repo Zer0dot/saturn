@@ -137,7 +137,7 @@
 .saturn-ui .ui-shell-header-avatar-edit:disabled { cursor: default; opacity: 0; }
 
 .saturn-ui .ui-shell-header-button { padding: 7px 8px; border-radius: 6px; white-space: nowrap; pointer-events: auto; }
-.saturn-ui .ui-shell-info { width: 28px; height: 28px; min-width: 28px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 5px; background: transparent; color: #aaa59d; font-size: 17px; cursor: pointer; opacity: var(--ui-shell-info-opacity,1); pointer-events: auto; }
+.saturn-ui .ui-shell-info { width: 28px; height: 28px; min-width: 28px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 5px; background: transparent; color: #aaa59d; font-size: 17px; cursor: pointer; opacity: calc(1 - var(--ui-shell-drawer-progress)); pointer-events: auto; }
 .saturn-ui .ui-shell-info:hover { background: #22211f; color: #eee9e0; }
 .saturn-ui .ui-shell-info[inert] { pointer-events: none; }
 .saturn-ui .ui-shell-loadout-open { --ui-shell-drawer-progress: 1; }

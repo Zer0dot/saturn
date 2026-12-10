@@ -49,13 +49,18 @@ pub fn relative_future(timestamp: f64) -> String {
 /// Format an epoch second as absolute local time via the browser's locale.
 pub fn format_local_datetime(timestamp: f64) -> String {
     let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(timestamp * 1000.0));
+    date.to_locale_string("en-US", &local_datetime_options())
+        .into()
+}
+
+pub(crate) fn local_datetime_options() -> js_sys::Object {
     let opts = js_sys::Object::new();
     let _ = js_sys::Reflect::set(&opts, &"weekday".into(), &"short".into());
     let _ = js_sys::Reflect::set(&opts, &"month".into(), &"short".into());
     let _ = js_sys::Reflect::set(&opts, &"day".into(), &"numeric".into());
     let _ = js_sys::Reflect::set(&opts, &"hour".into(), &"numeric".into());
     let _ = js_sys::Reflect::set(&opts, &"minute".into(), &"2-digit".into());
-    date.to_locale_string("en-US", &opts).into()
+    opts
 }
 
 pub fn format_file_size(bytes: u64) -> String {
