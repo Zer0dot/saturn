@@ -190,7 +190,7 @@ impl State {
                         .is_none();
                 if blocked {
                     self.save_error =
-                        Some("Refresh tool approval before saving LLM judge instructions.".into());
+                        Some("Refresh tool approval before saving judge instructions.".into());
                 } else {
                     self.discard();
                 }
@@ -232,8 +232,7 @@ impl State {
                     let mut draft = Draft::from_stored(&saved);
                     draft.judge_instructions = Some(text);
                     self.draft = Some(draft);
-                    self.note =
-                        Some("Other settings saved. LLM judge instructions not saved.".into());
+                    self.note = Some("Other settings saved. Judge instructions not saved.".into());
                 } else {
                     self.note = Some("Saved.".into());
                 }

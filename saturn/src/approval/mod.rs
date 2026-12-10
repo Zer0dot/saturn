@@ -2357,7 +2357,7 @@ async fn judge_with(
         }
     };
     let llm = layer.enabled.then(|| source.llm(&layer.model)).flatten();
-    let instructions = if llm.is_some() {
+    let instructions = if source.jev.is_some() || llm.is_some() {
         instructions::load(pool).await
     } else {
         Ok(instructions::JudgeInstructions::default())
@@ -3164,7 +3164,11 @@ mod tests {
         std::fs::write(&path, "fixture").unwrap();
         env.protected = ProtectedPaths::from_config(&[path.display().to_string()]);
         let (source, llm, _) = fake_judges(None, Some(cascade::tests::FakeLlm::allowing()), None);
-        env.judges = source;
+        let jev = std::sync::Arc::new(cascade::tests::FakeJev::p(0.0));
+        env.judges = JudgeSource {
+            jev: Some(jev.clone()),
+            ..source
+        };
         crate::db::set_setting(
             &env.pool,
             JUDGE_INSTRUCTIONS_KEY,
@@ -3181,6 +3185,39 @@ mod tests {
             }
         ));
         assert_eq!(llm.unwrap().calls(), 0);
+        assert_eq!(*jev.calls.lock().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn unreadable_settings_block_jev_only_until_repaired() {
+        let mut env = env().await;
+        let jev = std::sync::Arc::new(cascade::tests::FakeJev::p(0.0));
+        env.judges.jev = Some(jev.clone());
+        store_layer(&env, false, SecondLayerModel::Cheap).await;
+        let args = json!({"command": JUDGED});
+        crate::db::set_setting(&env.pool, JUDGE_INSTRUCTIONS_KEY, "{unreadable")
+            .await
+            .unwrap();
+        assert_eq!(
+            decide(&ctx(&env, true), "bash", &args).await,
+            Decision::Block {
+                source: DecisionSource::FailClosed,
+                reason: instructions::UNREADABLE.into()
+            }
+        );
+        assert_eq!(*jev.calls.lock().unwrap(), 0);
+        crate::db::set_setting(
+            &env.pool,
+            JUDGE_INSTRUCTIONS_KEY,
+            &json!("Fixture guidance.").to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            decide(&ctx(&env, true), "bash", &args).await,
+            Decision::Allow
+        );
+        assert_eq!(*jev.calls.lock().unwrap(), 1);
     }
 
     #[tokio::test]

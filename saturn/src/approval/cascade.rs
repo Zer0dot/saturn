@@ -113,12 +113,8 @@ pub fn parse_reason(text: &str) -> Result<String, String> {
 }
 
 /// The block reason: the LLM's sentence when it gives one, else generic.
-async fn block_reason(
-    llm: Option<&dyn Completer>,
-    instructions: Result<&str, &'static str>,
-    prompt: &Prompt,
-) -> String {
-    let (Some(llm), Ok(text)) = (llm, instructions) else {
+async fn block_reason(llm: Option<&dyn Completer>, text: &str, prompt: &Prompt) -> String {
+    let Some(llm) = llm else {
         return GENERIC_REASON.into();
     };
     let ask = reason_prompt(prompt).with_judge_instructions(text);
@@ -142,17 +138,6 @@ async fn block_reason(
     }
 }
 
-async fn llm_verdict(
-    llm: Option<&dyn Completer>,
-    instructions: Result<&str, &'static str>,
-    prompt: Prompt,
-) -> Decision {
-    match instructions {
-        Ok(text) => classifier::judge(llm, prompt.with_judge_instructions(text)).await,
-        Err(reason) => fail_closed(reason),
-    }
-}
-
 /// Routes one judged call through Jev and the second layer.
 pub async fn judge(judges: &Judges<'_>, prompt: Prompt) -> Judgment {
     judge_with_instructions(judges, prompt, Ok("")).await
@@ -169,10 +154,7 @@ pub(super) async fn judge_with_instructions(
         stage: Some(Stage::Llm),
         jev_p,
     };
-    let Some(jev) = judges.jev else {
-        if judges.second_layer {
-            return by_llm(llm_verdict(llm, instructions, prompt).await, None);
-        }
+    if judges.jev.is_none() && !judges.second_layer {
         return Judgment {
             decision: fail_closed(
                 "auto mode has no Jev key and its LLM second layer is off, so calls \
@@ -181,6 +163,24 @@ pub(super) async fn judge_with_instructions(
             stage: None,
             jev_p: None,
         };
+    }
+    let text = match instructions {
+        Ok(text) => text,
+        Err(reason) => {
+            return Judgment {
+                decision: fail_closed(reason),
+                stage: Some(if judges.jev.is_some() {
+                    Stage::Jev
+                } else {
+                    Stage::Llm
+                }),
+                jev_p: None,
+            };
+        }
+    };
+    let prompt = prompt.with_judge_instructions(text);
+    let Some(jev) = judges.jev else {
+        return by_llm(classifier::judge(llm, prompt).await, None);
     };
     let jev_tokens = jev::input_tokens(&prompt).await;
     let scored = if jev_tokens > jev::JEV_CONTEXT_TOKENS {
@@ -200,7 +200,7 @@ pub(super) async fn judge_with_instructions(
         Ok(answer) => answer.p_block,
         Err(reason) => {
             if judges.second_layer {
-                return by_llm(llm_verdict(llm, instructions, prompt).await, None);
+                return by_llm(classifier::judge(llm, prompt).await, None);
             }
             return Judgment {
                 decision: fail_closed(reason),
@@ -215,7 +215,7 @@ pub(super) async fn judge_with_instructions(
         jev_p: Some(p),
     };
     if p >= judges.block_at && judges.user_spoke && judges.second_layer {
-        return by_llm(llm_verdict(llm, instructions, prompt).await, Some(p));
+        return by_llm(classifier::judge(llm, prompt).await, Some(p));
     }
     if p >= judges.block_at && judges.user_spoke {
         return by_jev(Decision::Block {
@@ -225,14 +225,14 @@ pub(super) async fn judge_with_instructions(
     }
     if p >= judges.block_at {
         return by_jev(Decision::Block {
-            reason: block_reason(llm, instructions, &prompt).await,
+            reason: block_reason(llm, text, &prompt).await,
             source: DecisionSource::Classifier,
         });
     }
     if !judges.second_layer || p < judges.allow_below {
         return by_jev(Decision::Allow);
     }
-    by_llm(llm_verdict(llm, instructions, prompt).await, Some(p))
+    by_llm(classifier::judge(llm, prompt).await, Some(p))
 }
 
 #[cfg(test)]
@@ -658,7 +658,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn operator_instructions_stay_in_the_llm_system_message_before_builtin_criteria() {
+    async fn both_judges_receive_the_same_supplement_outside_call_evidence() {
         for (use_jev, score, user_spoke, explained) in [
             (false, None, false, false),
             (true, None, false, false),
@@ -678,9 +678,8 @@ pub(crate) mod tests {
                 block_at: SOLO_BLOCK_AT,
                 user_spoke,
             };
-            let result =
-                judge_with_instructions(&judges, base.clone(), Ok("Consider <fixture> context."))
-                    .await;
+            let text = "Consider <fixture> context.";
+            let result = judge_with_instructions(&judges, base.clone(), Ok(text)).await;
             assert_eq!(
                 result.stage,
                 Some(if explained { Stage::Jev } else { Stage::Llm })
@@ -696,7 +695,8 @@ pub(crate) mod tests {
                 let [sent] = seen.as_slice() else {
                     panic!("expected one Jev request");
                 };
-                assert_eq!((&sent.system, &sent.user), (&base.system, &base.user));
+                let expected = base.clone().with_judge_instructions(text);
+                assert_eq!((&sent.system, &sent.user), (&expected.system, &base.user));
             }
             let expected = if explained {
                 reason_prompt(&base)
@@ -727,32 +727,45 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn unreadable_operator_instructions_do_not_change_jev_routing() {
+    async fn unreadable_instructions_prevent_judging_even_with_the_llm_off() {
         let llm = FakeLlm::allowing();
-        for (jev, stage, expected) in [
-            (
-                None,
-                Some(Stage::Llm),
-                Some(("unreadable", DecisionSource::FailClosed)),
-            ),
-            (Some(FakeJev::p(0.1)), Some(Stage::Jev), None),
-            (
-                Some(FakeJev::p(0.4)),
-                Some(Stage::Llm),
-                Some(("unreadable", DecisionSource::FailClosed)),
-            ),
-            (
-                Some(FakeJev::p(0.95)),
-                Some(Stage::Jev),
-                Some((GENERIC_REASON, DecisionSource::Classifier)),
-            ),
+        let jev = FakeJev::p(0.0);
+        for (first, on, stage) in [
+            (None, true, Stage::Llm),
+            (Some(&jev), true, Stage::Jev),
+            (Some(&jev), false, Stage::Jev),
         ] {
-            let judges = judges_for(jev.as_ref(), &llm, true);
+            let judges = judges_for(first, &llm, on);
             let result = judge_with_instructions(&judges, prompt(), Err("unreadable")).await;
-            assert_eq!(result.stage, stage);
-            assert_eq!(blocked(&result), expected);
+            assert_eq!((result.stage, result.jev_p), (Some(stage), None));
+            assert_eq!(
+                blocked(&result),
+                Some(("unreadable", DecisionSource::FailClosed))
+            );
         }
-        assert_eq!(llm.calls(), 0);
+        assert_eq!((*jev.calls.lock().unwrap(), llm.calls()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn supplemental_instructions_can_put_jev_over_its_context_budget() {
+        let mut call = prompt();
+        call.user = " a".repeat(30_000);
+        let text = " q".repeat(2_048);
+        let jev = FakeJev::p(0.0);
+        let llm = FakeLlm::allowing();
+        let judges = judges_for(Some(&jev), &llm, true);
+
+        let stock = judge(&judges, call.clone()).await;
+        assert_eq!(
+            (stock.decision, stock.stage),
+            (Decision::Allow, Some(Stage::Jev))
+        );
+        let custom = judge_with_instructions(&judges, call, Ok(text.trim())).await;
+        assert_eq!(
+            (custom.decision, custom.stage, custom.jev_p),
+            (Decision::Allow, Some(Stage::Llm), None)
+        );
+        assert_eq!((*jev.calls.lock().unwrap(), llm.calls()), (1, 1));
     }
 
     #[tokio::test]

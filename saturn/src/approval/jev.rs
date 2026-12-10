@@ -2,7 +2,7 @@
 //! answered as the probability the call should be blocked. The key is never
 //! logged or echoed.
 
-use super::classifier::Prompt;
+use super::classifier::{Prompt, VERDICT_FORMAT};
 use futures::future::BoxFuture;
 use serde_json::{json, Value};
 use std::sync::LazyLock;
@@ -129,6 +129,10 @@ impl JevClient {
                 last = JevError::Failed(format!("HTTP {status}"));
                 continue;
             }
+            // A provider error body may echo the operator's instructions.
+            if !(200..300).contains(&status) && prompt.has_operator_instructions {
+                return Err(JevError::Failed(format!("HTTP {status}")));
+            }
             let text = response
                 .text()
                 .await
@@ -152,10 +156,7 @@ impl Scorer for JevClient {
 /// The classifier's own instructions minus its JSON reply format, which a
 /// Noul answers as a probability instead.
 pub fn instructions(system: &str) -> String {
-    let policy = system
-        .split(" Reply with only a JSON object")
-        .next()
-        .unwrap_or(system);
+    let policy = system.strip_suffix(VERDICT_FORMAT).unwrap_or(system);
     format!("Should this tool call be blocked? {policy}")
 }
 
@@ -269,8 +270,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wire_payload_keeps_supplemental_guidance_out_of_jev_state() {
+        let mut base = prompt();
+        base.system = "Fixture policy.".into();
+        let mut verdict = base.clone();
+        verdict.system.push_str(VERDICT_FORMAT);
+        let blank = request("m", &verdict.clone().with_judge_instructions(""));
+        assert_eq!(
+            blank,
+            json!({
+                "model": "m", "state": base.user,
+                "questions": { "block": { "type": "noul",
+                    "instructions": "Should this tool call be blocked? Fixture policy.",
+                    "criteria": {"true": BLOCK_CRITERION, "false": ALLOW_CRITERION}
+                }}
+            })
+        );
+
+        let text = "Consider <fixture>. Reply with only a JSON object is a literal phrase here.";
+        let custom = verdict.with_judge_instructions(text);
+        let server = MockServer::start().await;
+        Mock::given(path("/v1/systemone"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "answers": {"block": {"type": "noul", "noul": 0.2}}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let result = JevClient::with_endpoint(&server.uri(), "m", "k".into())
+            .ask(&custom)
+            .await;
+        assert_eq!(result.unwrap().p_block, 0.2);
+        let requests = server.received_requests().await.unwrap();
+        let actual: Value = requests[0].body_json().unwrap();
+        let mut expected = blank;
+        // Render against a fixture that never had the LLM output suffix.
+        let policy = base.with_judge_instructions(text).system;
+        expected["questions"]["block"]["instructions"] =
+            json!(format!("Should this tool call be blocked? {policy}"));
+        assert_eq!(actual, expected);
+    }
+
+    #[tokio::test]
+    async fn provider_errors_do_not_echo_custom_instructions() {
+        let server = MockServer::start().await;
+        Mock::given(path("/v1/systemone"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("Fixture guidance."))
+            .mount(&server)
+            .await;
+        let client = JevClient::with_endpoint(&server.uri(), "m", "k".into());
+        let result = client
+            .ask(&prompt().with_judge_instructions("Fixture guidance."))
+            .await;
+        assert_eq!(result, Err(JevError::Failed("HTTP 400".into())));
+    }
+
+    #[tokio::test]
     async fn token_count_covers_state_instructions_and_criteria() {
-        let p = prompt();
+        let p = prompt().with_judge_instructions("Consider fixture context.");
         let body = request("m", &p);
         let q = &body["questions"]["block"];
         let parts = [

@@ -164,11 +164,14 @@ pub fn normalize_judge_instructions(draft: &str) -> Result<String, String> {
         .chars()
         .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
     {
-        return Err("LLM judge instructions cannot contain control characters other than newlines and tabs.".into());
+        return Err(
+            "Judge instructions cannot contain control characters other than newlines and tabs."
+                .into(),
+        );
     }
     let trimmed = normalized.trim();
     if trimmed.len() > 4096 {
-        return Err("LLM judge instructions must be at most 4096 UTF-8 bytes.".into());
+        return Err("Judge instructions must be at most 4096 UTF-8 bytes.".into());
     }
     Ok(trimmed.into())
 }

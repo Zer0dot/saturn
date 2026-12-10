@@ -231,11 +231,11 @@ impl DecisionsView {
 
 /// Second-layer value that follows the canvas cheap tier.
 pub const CHEAP_MODEL: &str = "cheap";
-pub const JUDGE_INSTRUCTIONS_LABEL: &str = "LLM judge instructions";
+pub const JUDGE_INSTRUCTIONS_LABEL: &str = "Judge instructions";
 pub const JUDGE_INSTRUCTIONS_HELP: &str =
-    "Sent to the configured LLM provider, not Jev. Do not include secrets. Clear and save to remove.";
+    "Sent to Jev and your LLM provider when used. Do not include secrets. Clear and save to remove.";
 pub const JUDGE_INSTRUCTIONS_UNREADABLE: &str =
-    "LLM judge instructions could not be loaded. Editing is unavailable.";
+    "Judge instructions could not be loaded. Editing is unavailable.";
 
 #[component]
 pub fn ToolApprovalView(

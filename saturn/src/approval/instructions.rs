@@ -4,7 +4,7 @@ use sqlx::SqliteExecutor;
 pub const KEY: &str = "tool_approval_judge_instructions";
 const MAX_BYTES: usize = 4_096;
 
-pub(super) const UNREADABLE: &str = "stored LLM judge instructions are unreadable";
+pub(super) const UNREADABLE: &str = "stored judge instructions are unreadable";
 
 #[derive(Default, Serialize)]
 #[serde(transparent)]
@@ -17,12 +17,12 @@ impl JudgeInstructions {
             .chars()
             .any(|c| c.is_control() && c != '\n' && c != '\t')
         {
-            return Err("LLM judge instructions cannot contain control characters".into());
+            return Err("Judge instructions cannot contain control characters".into());
         }
         let text = text.trim();
         if text.len() > MAX_BYTES {
             return Err(format!(
-                "LLM judge instructions must be at most {MAX_BYTES} UTF-8 bytes"
+                "Judge instructions must be at most {MAX_BYTES} UTF-8 bytes"
             ));
         }
         Ok(Self(text.into()))
