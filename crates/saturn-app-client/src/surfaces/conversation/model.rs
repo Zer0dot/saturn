@@ -448,10 +448,20 @@ pub struct HumanRequest {
 #[derive(Clone, PartialEq)]
 pub enum RequestContent {
     Questions(Vec<QuestionDisplay>),
+    ToolApproval {
+        preview: String,
+    },
     /// No credential value can enter this display model.
     Protected {
         label: String,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolApprovalChoice {
+    AllowOnce,
+    Deny,
 }
 
 impl HumanRequest {
@@ -544,6 +554,10 @@ pub enum ConversationIntent {
     },
     SubmitAnswer(String),
     DeclineRequest(String),
+    DecideToolApproval {
+        request_id: String,
+        decision: ToolApprovalChoice,
+    },
     MinimizeRequest(String),
     RestoreRequest(String),
     OpenProtectedRequest(String),

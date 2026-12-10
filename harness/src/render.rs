@@ -621,7 +621,7 @@ mod tests {
         assert!(system.contains("from=system"), "got {system}");
     }
 
-    /// `(variant, fields)` for every struct variant of `SystemEvent`, read
+    /// `(variant, fields)` for each wire-visible struct variant of `SystemEvent`, read
     /// from the enum body only — scanning the whole file lets a field name
     /// from a test literal masquerade as a real event field.
     fn event_variants() -> Vec<(String, Vec<String>)> {
@@ -637,17 +637,24 @@ mod tests {
             .0;
 
         let mut out: Vec<(String, Vec<String>)> = Vec::new();
+        let mut skip_variant = false;
+        let mut fields = None;
         for line in body.lines() {
             let indent = line.len() - line.trim_start().len();
             let t = line.trim_end();
-            if indent == 4 && t.ends_with('{') {
-                let name = t.trim().trim_end_matches(" {").to_string();
-                out.push((name, Vec::new()));
+            if indent == 4 && matches!(t.trim(), "#[serde(skip)]" | "#[serde(skip_serializing)]") {
+                skip_variant = true;
+            } else if indent == 4 && t.ends_with('{') {
+                fields = if std::mem::take(&mut skip_variant) {
+                    None
+                } else {
+                    let name = t.trim().trim_end_matches(" {").to_string();
+                    out.push((name, Vec::new()));
+                    Some(out.len() - 1)
+                };
             } else if indent == 8 {
-                if let Some((f, _)) = t.trim().split_once(':') {
-                    if let Some(last) = out.last_mut() {
-                        last.1.push(f.to_string());
-                    }
+                if let (Some(index), Some((field, _))) = (fields, t.trim().split_once(':')) {
+                    out[index].1.push(field.to_string());
                 }
             }
         }

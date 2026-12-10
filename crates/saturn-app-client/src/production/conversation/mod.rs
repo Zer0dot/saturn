@@ -26,6 +26,7 @@ use crate::helpers::message_markers as markers;
 use super::contract::{
     ConversationAdapter, CreateCommitted, CreateControls, CreateOptions, CreateTarget,
 };
+use crate::components::shell::tool_approval::use_tool_approvals;
 use crate::models::{
     AgentStatus, AskUserState, CurrentUserState, DraftsState, GraphState, ModelsState,
     ProviderKeysState, StreamingState, TierModelsState, ToastKind, ToastState, UiState,
@@ -182,6 +183,7 @@ pub(super) fn use_conversation(
     let controls = controls::use_controls(history.clone());
     let on_controls = controls.on_intent;
     let conv_answers = answers;
+    let tool_approvals = use_tool_approvals();
     let mut conv_history = history.clone();
     let on_conversation = use_callback(move |intent: ConversationIntent| {
         match intent {
@@ -249,6 +251,12 @@ pub(super) fn use_conversation(
             }
             ConversationIntent::DeclineRequest(id) => {
                 conv_answers.decline(id);
+            }
+            ConversationIntent::DecideToolApproval {
+                request_id,
+                decision,
+            } => {
+                tool_approvals.decide(request_id, decision);
             }
             ConversationIntent::MinimizeRequest(id) => conv_answers.set_minimized(id, true),
             ConversationIntent::RestoreRequest(id) => conv_answers.set_minimized(id, false),

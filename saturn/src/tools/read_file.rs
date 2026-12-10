@@ -799,6 +799,122 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn approved_write_uses_the_pinned_parent_and_normal_tool_result() {
+        use crate::tools::agent_fs::{
+            with_approved_target, with_retry_window, ApprovedTarget, WritePin,
+        };
+        let (_db_dir, pool, agent) = test_agent().await;
+        let fixture = Fixture::new(&pool, &[]);
+        let ctx = fixture.ctx(&pool, &agent.id);
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("original");
+        std::fs::create_dir(&parent).unwrap();
+        let path = parent.join("fictional.txt");
+        let args = serde_json::json!({ "path": path, "content": "fictional original" });
+        let pin = WritePin::capture(&ctx, path.to_str().unwrap())
+            .await
+            .unwrap();
+        let (_tx, rx) = tokio::sync::watch::channel(None);
+        let expires = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        let outcome = with_retry_window(
+            expires,
+            rx.clone(),
+            with_approved_target(
+                Some(ApprovedTarget::RetryWrite(pin)),
+                crate::tools::execute_tool(&ctx, "write_file", &args),
+            ),
+        )
+        .await;
+        assert!(
+            matches!(outcome, ToolResult::Success(v) if v["created"] == true && v["new_hash"] == super::sha256_hex("fictional original"))
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "fictional original"
+        );
+
+        let second = parent.join("never-created.txt");
+        let second_args = serde_json::json!({ "path": second, "content": "must not write" });
+        let pin = WritePin::capture(&ctx, second.to_str().unwrap())
+            .await
+            .unwrap();
+        std::fs::rename(&parent, temp.path().join("moved")).unwrap();
+        std::fs::create_dir(&parent).unwrap();
+        let drifted = with_retry_window(
+            expires,
+            rx,
+            with_approved_target(
+                Some(ApprovedTarget::RetryWrite(pin)),
+                crate::tools::execute_tool(&ctx, "write_file", &second_args),
+            ),
+        )
+        .await;
+        assert!(matches!(drifted, ToolResult::Error(_)));
+        assert!(!second.exists());
+        assert!(!temp.path().join("moved/never-created.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn approved_edit_still_checks_the_opened_inode_and_cancellation() {
+        use crate::tools::agent_fs::{
+            with_approved_target, with_retry_window, ApprovedTarget, WritePin,
+        };
+        let (_db_dir, pool, agent) = test_agent().await;
+        let fixture = Fixture::new(&pool, &[]);
+        let ctx = fixture.ctx(&pool, &agent.id);
+        let temp = tempfile::tempdir().unwrap();
+        let path = std::fs::canonicalize(temp.path())
+            .unwrap()
+            .join("fictional.txt");
+        std::fs::write(&path, "before").unwrap();
+        assert!(matches!(
+            crate::tools::execute_tool(&ctx, "read_file", &serde_json::json!({ "path": path }))
+                .await,
+            ToolResult::Success(_)
+        ));
+        let args = serde_json::json!({ "path": path, "old_string": "before", "new_string": "after", "expected_hash": super::sha256_hex("before") });
+        let pin = WritePin::capture(&ctx, path.to_str().unwrap())
+            .await
+            .unwrap();
+        let original = temp.path().join("moved.txt");
+        std::fs::rename(&path, &original).unwrap();
+        std::fs::write(&path, "before").unwrap();
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        let expires = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        let drifted = with_retry_window(
+            expires,
+            rx.clone(),
+            with_approved_target(
+                Some(ApprovedTarget::RetryWrite(pin)),
+                crate::tools::execute_tool(&ctx, "edit_file", &args),
+            ),
+        )
+        .await;
+        assert!(matches!(drifted, ToolResult::Error(_)));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "before");
+        assert_eq!(std::fs::read_to_string(original).unwrap(), "before");
+
+        let pin = WritePin::capture(&ctx, path.to_str().unwrap())
+            .await
+            .unwrap();
+        crate::tools::agent_fs::seam::before("mutation", &path, move || {
+            tx.send(Some(crate::interrupt::InterruptCause::OperatorStop))
+                .unwrap();
+        });
+        let stopped = with_retry_window(
+            expires,
+            rx,
+            with_approved_target(
+                Some(ApprovedTarget::RetryWrite(pin)),
+                crate::tools::execute_tool(&ctx, "edit_file", &args),
+            ),
+        )
+        .await;
+        assert!(matches!(stopped, ToolResult::Error(e) if e.contains("expired or was cancelled")));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "before");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn dispatched_file_tools_open_only_the_approved_target() {

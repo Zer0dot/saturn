@@ -362,6 +362,7 @@ impl ComposedFixture {
                         .map(|q| q.prompt.clone())
                         .unwrap_or_default(),
                     RequestContent::Protected { label } => label.clone(),
+                    RequestContent::ToolApproval { .. } => "Tool approval".into(),
                 };
                 Some(NeedsYouRow {
                     agent_id: agent.id.clone(),

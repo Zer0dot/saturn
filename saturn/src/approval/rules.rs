@@ -246,6 +246,7 @@ pub fn tier(tool: &str) -> Tier {
         | "send_message"
         | "search_agents"
         | "ask_user"
+        | "request_tool_approval"
         | "ask_agent"
         | "list_pending_callbacks"
         | "defer_callback_reminders"

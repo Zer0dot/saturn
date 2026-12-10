@@ -472,6 +472,7 @@ impl ConversationFixture {
                     }
                 }
             }
+            ConversationIntent::DecideToolApproval { .. } => {},
             ConversationIntent::OpenProtectedRequest(_) => self.output = "Protected flow placeholder · no credential is collected or stored in this preview".into(),
             ConversationIntent::PreviewAttachment(id) => {
                 self.attachment_preview = self.conversation.entries.iter().find_map(|entry| match entry {

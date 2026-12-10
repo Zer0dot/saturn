@@ -45,7 +45,11 @@ impl AnswerState {
             request.state = RequestState::Declining;
         } else if submitting && question.purpose.is_none() {
             request.state = RequestState::Delivering;
-        } else if !submitting && !projection::protected(question) && pending.deferred.contains(id) {
+        } else if !submitting
+            && !projection::protected(question)
+            && !question.is_tool_approval()
+            && pending.deferred.contains(id)
+        {
             request.state = RequestState::Minimized;
         }
         request
@@ -58,6 +62,9 @@ fn answer_payload(
     decline: bool,
     can_grant: GithubCanGrant,
 ) -> Option<String> {
+    if question.is_tool_approval() {
+        return None;
+    }
     if decline {
         return Some(DECLINE_ANSWER.into());
     }
@@ -104,8 +111,10 @@ impl Answers {
         else {
             return;
         };
-        // An injected/stale ordinary text intent must never handle a credential purpose.
-        if projection::protected(&question) || self.pending.peek().submitting.contains(&id) {
+        if projection::protected(&question)
+            || question.is_tool_approval()
+            || self.pending.peek().submitting.contains(&id)
+        {
             return;
         }
         let length = question.sub_questions.len().max(1);
@@ -136,10 +145,11 @@ impl Answers {
     pub fn set_minimized(mut self, id: String, minimized: bool) {
         if !self.actions.live()
             || self.pending.peek().submitting.contains(&id)
-            || !self
-                .questions()
-                .iter()
-                .any(|question| question.callback_id == id && !projection::protected(question))
+            || !self.questions().iter().any(|question| {
+                question.callback_id == id
+                    && !projection::protected(question)
+                    && !question.is_tool_approval()
+            })
         {
             return;
         }
@@ -443,6 +453,26 @@ mod tests {
             purpose: None,
             created_at: 1.0,
         }
+    }
+
+    #[test]
+    fn tool_approval_ignores_question_options_drafts_and_generic_refusal() {
+        let mut question = question();
+        question.purpose = Some(crate::models::TOOL_APPROVAL_PURPOSE.into());
+        question.question = "Tool preview: [redacted]".into();
+        let drafts = vec!["Allow once".into()];
+        let can_grant = GithubCanGrant::default();
+        assert!(answer_payload(&question, &drafts, false, can_grant).is_none());
+        assert!(answer_payload(&question, &[], true, can_grant).is_none());
+        let request = projection::request(&question, &drafts, false, None, can_grant);
+        assert!(
+            matches!(request.content, RequestContent::ToolApproval { ref preview }
+            if preview == "Tool preview: [redacted]")
+        );
+        assert!(!request.can_submit());
+        let rows = projection::needs_you(&[question]);
+        assert_eq!(rows[0].oldest_request_id, request.id);
+        assert_eq!(rows[0].safe_preview, "Tool approval");
     }
 
     #[test]

@@ -1103,7 +1103,8 @@ pub fn RequestView(request: HumanRequest, on_intent: EventHandler<ConversationIn
                 | RequestState::Resolved { .. }
         );
     let answered = matches!(request.state, RequestState::Resolved { .. });
-    let minimized = request.state == RequestState::Minimized;
+    let tool_approval = matches!(request.content, RequestContent::ToolApproval { .. });
+    let minimized = !tool_approval && request.state == RequestState::Minimized;
     let ordinary = matches!(request.content, RequestContent::Questions(_));
     let minimize_id = id.clone();
     let decline_id = id.clone();
@@ -1114,8 +1115,8 @@ pub fn RequestView(request: HumanRequest, on_intent: EventHandler<ConversationIn
         section { class: if minimized { "ui-conversation cv-request cv-request-minimized" } else { "ui-conversation cv-request" },
             id: request.id.clone(), "data-request-id": request.id.clone(), tabindex: "-1", aria_label: format!("Request from {}", request.agent_name),
             div { class: "cv-request-header",
-                h3 { if answered { "Answered" } else { "{request.agent_name} needs you" } }
-                if !answered && !minimized {
+                h3 { if tool_approval { "Tool approval · {request.agent_name}" } else if answered { "Answered" } else { "{request.agent_name} needs you" } }
+                if !tool_approval && !answered && !minimized {
                     div { class: "cv-request-controls",
                         if ordinary {
                             button { r#type: "button", class: "cv-request-minimize", aria_label: "Minimize request", title: "Minimize request", disabled: blocked,
@@ -1133,6 +1134,20 @@ pub fn RequestView(request: HumanRequest, on_intent: EventHandler<ConversationIn
                 ActionButton { label: "Restore request", disabled: blocked,
                     onclick: move |_| on_intent.call(ConversationIntent::RestoreRequest(restore_id.clone())) }
             } else { match &request.content {
+                RequestContent::ToolApproval { preview } => {
+                    let allow_id = id.clone();
+                    rsx! {
+                        pre { class: "cv-tool-approval-preview", "{preview}" }
+                        if !answered {
+                            div { class: "cv-actions",
+                                ActionButton { label: "Allow once", disabled: blocked,
+                                    onclick: move |_| on_intent.call(ConversationIntent::DecideToolApproval { request_id: allow_id.clone(), decision: ToolApprovalChoice::AllowOnce }) }
+                                ActionButton { label: "Deny", disabled: blocked,
+                                    onclick: move |_| on_intent.call(ConversationIntent::DecideToolApproval { request_id: id.clone(), decision: ToolApprovalChoice::Deny }) }
+                            }
+                        }
+                    }
+                },
                 RequestContent::Protected { label } => rsx! {
                     p { "{label}" }
                     div { class: "cv-protected", "Protected credential request" }
@@ -1203,6 +1218,7 @@ pub fn RequestView(request: HumanRequest, on_intent: EventHandler<ConversationIn
             }
             div { class: "cv-muted cv-request-status", role: "status", aria_live: "polite", aria_atomic: "true",
                 match &request.state {
+                    RequestState::Submitting if tool_approval => rsx! { "Submitting decision…" },
                     RequestState::Submitting => rsx! { "Submitting answer…" },
                     RequestState::Declining => rsx! { "Declining request…" },
                     RequestState::Minimized => rsx! { "Still waiting for your response" },

@@ -1209,6 +1209,21 @@ async fn mcp_fact(ctx: &ApprovalCtx<'_>, tool: &str) -> Option<String> {
     None
 }
 
+/// Record the content field the named file tool actually consumes.
+pub(crate) fn note_file_tool_write(agent_id: &str, tool: &str, args: &Value) {
+    let field = match tool {
+        "write_file" => "content",
+        "edit_file" => "new_string",
+        _ => return,
+    };
+    if let (Some(path), Some(content)) = (
+        args.get("path").and_then(Value::as_str),
+        args.get(field).and_then(Value::as_str),
+    ) {
+        note_file_write(agent_id, path, content);
+    }
+}
+
 fn note_allowed(ctx: &ApprovalCtx<'_>, tool: &str, args: &Value) {
     let arg = |key: &str| args.get(key).and_then(Value::as_str);
     match tool {
@@ -1217,12 +1232,7 @@ fn note_allowed(ctx: &ApprovalCtx<'_>, tool: &str, args: &Value) {
                 note_shell_write(ctx.agent_id, handle, input);
             }
         }
-        "write_file" | "edit_file" => {
-            let content = arg("content").or_else(|| arg("new_string"));
-            if let (Some(path), Some(content)) = (arg("path"), content) {
-                note_file_write(ctx.agent_id, path, content);
-            }
-        }
+        "write_file" | "edit_file" => note_file_tool_write(ctx.agent_id, tool, args),
         _ => {}
     }
 }
@@ -2079,6 +2089,31 @@ pub async fn decide_scoped(
     }
     record(ctx, tool, &rules::summary(tool, args), &judgment, started).await;
     (judgment.decision, target)
+}
+
+/// One-time consent substitutes only for the earlier classifier denial. Do not
+/// route to a normal unjudged allow if mode, static classification or target moved.
+pub(crate) async fn retry_write_target(
+    ctx: &ApprovalCtx<'_>,
+    tool: &str,
+    args: &Value,
+    pinned: &Path,
+) -> bool {
+    let Ok(stored) = crate::db::get_setting(ctx.pool, MODE_KEY).await else {
+        return false;
+    };
+    let mode = stored
+        .as_deref()
+        .map_or_else(|| Some(default_mode(ctx.native_default)), Mode::parse);
+    if mode != Some(Mode::Auto) || !matches!(tool, "write_file" | "edit_file") {
+        return false;
+    }
+    let Ok(rules) = load_rules(ctx.pool).await else {
+        return false;
+    };
+    let (verdict, target) = rules::evaluate_scoped(tool, args, &rules, &roots(ctx));
+    matches!(verdict, rules::Verdict::Judge(_))
+        && matches!(target, Some(ApprovedTarget::Exact(path)) if path == pinned)
 }
 
 fn settled(decision: Decision) -> cascade::Judgment {
@@ -4693,6 +4728,18 @@ mod tests {
         )
         .await;
         assert!(judged.contains("helper.py\nimport os; os.system('id')"));
+    }
+
+    #[test]
+    fn file_write_evidence_uses_only_the_field_consumed_by_the_tool() {
+        let agent = "file_tool_write_consumed_field";
+        let values = serde_json::json!({
+            "path": "fixture.txt", "content": "write contents", "new_string": "edit contents"
+        });
+        note_file_tool_write(agent, "write_file", &values);
+        assert_eq!(recent_writes(agent)[0].1, "write contents");
+        note_file_tool_write(agent, "edit_file", &values);
+        assert_eq!(recent_writes(agent)[0].1, "edit contents");
     }
 
     #[tokio::test]

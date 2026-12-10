@@ -469,6 +469,32 @@ fn failed_attachment_blocks_ready_composer_until_retry_or_removal() {
 }
 
 #[test]
+fn tool_approval_renders_preview_and_only_fixed_decisions() {
+    let html = render(|| {
+        let request = HumanRequest {
+            id: "approval".into(),
+            agent_name: "Atlas".into(),
+            eligible: true,
+            content: RequestContent::ToolApproval {
+                preview: "Tool: read\nPreview: <redacted>".into(),
+            },
+            state: RequestState::Pending,
+        };
+        rsx! { RequestView { request, on_intent: |_| {} } }
+    });
+    assert!(html.contains("Tool approval · Atlas"));
+    assert!(
+        html.contains("Tool: read\nPreview: &#60;redacted&#62;"),
+        "{html}"
+    );
+    assert!(html.contains(">Allow once</button>"));
+    assert!(html.contains(">Deny</button>"));
+    assert_eq!(html.matches("<button").count(), 2);
+    assert!(!html.contains("<textarea"));
+    assert!(!html.contains("<input"));
+}
+
+#[test]
 fn protected_request_has_no_credential_input_or_value() {
     let html = render(|| {
         let request = HumanRequest {

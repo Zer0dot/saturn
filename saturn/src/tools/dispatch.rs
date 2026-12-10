@@ -139,6 +139,9 @@ pub(crate) async fn execute_tool_with_activity(
         "send_message" => send_message::exec(ctx, args).await,
         "search_agents" => search_agents::exec(ctx, args).await,
         "ask_user" => ask_user::exec(ctx, args).await,
+        "request_tool_approval" => {
+            ToolResult::Error("Tool approval requires the active turn's blocked call".into())
+        }
         "ask_agent" => ask_agent::exec(ctx, args).await,
         "list_pending_callbacks" => list_pending_callbacks::exec(ctx, args).await,
         "defer_callback_reminders" => defer_callback_reminders::exec(ctx, args).await,

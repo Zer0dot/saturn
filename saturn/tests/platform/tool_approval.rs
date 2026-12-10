@@ -920,3 +920,227 @@ async fn saves_never_replace_unreadable_rules_or_second_layer_unasked() {
     assert_eq!(replaced["second_layer"], cheap);
     assert!(replaced.get("rules_error").is_none());
 }
+
+#[derive(Clone)]
+struct TypedRetry {
+    path: std::path::PathBuf,
+    escalate: bool,
+    agent_bodies: Arc<Mutex<Vec<Value>>>,
+    classifier_calls: Arc<AtomicUsize>,
+}
+
+impl Respond for TypedRetry {
+    fn respond(&self, request: &ModelRequest) -> ResponseTemplate {
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        if body["stream"].as_bool() != Some(true) {
+            self.classifier_calls.fetch_add(1, Ordering::SeqCst);
+            return ResponseTemplate::new(200).set_body_json(completion(
+                r#"{"allow":false,"reason":"fixture asked the judge to decline"}"#,
+            ));
+        }
+        let mut bodies = self.agent_bodies.lock().unwrap();
+        let round = bodies.len();
+        bodies.push(body);
+        let script = match round {
+            0 => stream(
+                "",
+                Some((
+                    "write_file",
+                    json!({"path":self.path,"content":"fictional payload"}),
+                )),
+            ),
+            1 if self.escalate => stream(
+                "",
+                Some(("request_tool_approval", json!({"blocked_call_id":"latest"}))),
+            )
+            .replace("call-1", "call-2"),
+            _ => stream("Finished.", None),
+        };
+        ResponseTemplate::new(200)
+            .insert_header("content-type", "text/event-stream")
+            .set_body_string(script)
+    }
+}
+
+#[tokio::test]
+async fn typed_approval_is_quiet_until_requested_and_only_retries_once() {
+    for case in [
+        "quiet",
+        "allow",
+        "deny",
+        "drift",
+        "mode_changed",
+        "actor_changed",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("original");
+        std::fs::create_dir(&parent).unwrap();
+        let path = parent.join("fictional.txt");
+        let mut config = crate::common::test_config();
+        config.tools.sandbox.enabled = true;
+        config.tools.sandbox.allowed_paths = vec![root.path().display().to_string()];
+        let (app, state) = crate::common::test_app_with_config_and_state(config).await;
+        let cookie = crate::common::make_test_cookie(&app, "approval-viewer")
+            .await
+            .unwrap();
+        let viewer = db::get_user_by_name(&state.pool, "approval-viewer")
+            .await
+            .unwrap()
+            .unwrap();
+        approval::save_settings(
+            &state.pool,
+            approval::Mode::Auto,
+            &approval::Rules::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        let agent = crate::common::create_test_agent(&state.pool, "typed approval", None).await;
+        assert!(db::transition_agent_status(
+            &state.pool,
+            &agent.id,
+            db::AgentStatus::Idle,
+            db::AgentStatus::Executing
+        )
+        .await
+        .unwrap());
+        db::create_message(
+            &state.pool,
+            &db::MessageSender::User(viewer.id.clone()),
+            &agent.id,
+            db::MessageType::Standard,
+            db::Urgency::Normal,
+            None,
+            "Create a fictional fixture",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let source = TypedRetry {
+            path: path.clone(),
+            escalate: case != "quiet",
+            agent_bodies: Default::default(),
+            classifier_calls: Default::default(),
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(source.clone())
+            .mount(&server)
+            .await;
+        let ctx = executor(&state, format!("{}/", server.uri()));
+        let mut events = state.events.subscribe();
+        let turn_agent = agent.clone();
+        let turn = tokio::spawn(async move { run_turn(&ctx, &turn_agent).await });
+        if case != "quiet" {
+            let id = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                loop {
+                    let SystemEvent::ForViewer { viewer_id, event } = events.recv().await.unwrap()
+                    else {
+                        continue;
+                    };
+                    assert_eq!(viewer_id, viewer.id);
+                    if let SystemEvent::AgentAskUser {
+                        callback_id,
+                        target_user,
+                        purpose,
+                        question,
+                        options,
+                        ..
+                    } = *event
+                    {
+                        assert_eq!(purpose.as_deref(), Some("tool_approval"));
+                        assert_eq!(target_user.as_deref(), Some(viewer.id.as_str()));
+                        assert!(options.is_empty());
+                        assert!(question.contains("fictional.txt"));
+                        assert!(!question.contains("fictional payload"));
+                        break callback_id;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert!(!path.exists());
+            let (status, pending) = request(
+                &app,
+                &cookie,
+                Method::GET,
+                "/api/v1/callbacks/pending",
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(pending.as_array().unwrap().len(), 1);
+            assert_eq!(pending[0]["id"], id);
+            if case == "drift" {
+                std::fs::rename(&parent, root.path().join("moved")).unwrap();
+                std::fs::create_dir(&parent).unwrap();
+            }
+            if case == "mode_changed" {
+                approval::save_settings(
+                    &state.pool,
+                    approval::Mode::Off,
+                    &approval::Rules::default(),
+                    None,
+                )
+                .await
+                .unwrap();
+            }
+            if case == "actor_changed" {
+                assert!(db::transition_agent_status(
+                    &state.pool,
+                    &agent.id,
+                    db::AgentStatus::Executing,
+                    db::AgentStatus::Idle
+                )
+                .await
+                .unwrap());
+            }
+            let uri = format!("/api/v1/agents/{}/tool-approvals/{id}", agent.id);
+            let decision = if case == "deny" { "deny" } else { "allow_once" };
+            assert_eq!(
+                request(
+                    &app,
+                    &cookie,
+                    Method::POST,
+                    &uri,
+                    Some(json!({"decision":decision}))
+                )
+                .await
+                .0,
+                StatusCode::OK
+            );
+            assert!(!request(
+                &app,
+                &cookie,
+                Method::POST,
+                &uri,
+                Some(json!({"decision":"allow_once"}))
+            )
+            .await
+            .0
+            .is_success());
+        }
+        turn.await.unwrap();
+        assert_eq!(source.classifier_calls.load(Ordering::SeqCst), 1, "{case}");
+        let bodies = source.agent_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), if case == "quiet" { 2 } else { 3 }, "{case}");
+        let messages = bodies.last().unwrap()["messages"].as_array().unwrap();
+        let result = messages
+            .iter()
+            .rev()
+            .find(|msg| msg["role"] == "tool")
+            .unwrap();
+        let result: Value = serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
+        if case == "allow" {
+            assert_eq!(result["created"], true);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "fictional payload");
+        } else {
+            assert!(result["error"].is_string(), "{case}");
+            assert!(!path.exists(), "{case}");
+        }
+        assert!(!root.path().join("moved/fictional.txt").exists());
+        assert!(!std::iter::from_fn(|| events.try_recv().ok())
+            .any(|event| event.event_name() == "agent.ask_user"));
+    }
+}

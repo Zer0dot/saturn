@@ -23,6 +23,14 @@ pub fn get_tool_definitions() -> Vec<Tool> {
         send_message::tool(),
         search_agents::tool(),
         ask_user::tool(),
+        Tool::new("request_tool_approval")
+            .with_description("Ask a human to allow one exact, eligible Auto Mode retry or deny it. Use the blocked-call ID or 'latest' (this turn). Returns the retried tool's result.")
+            .with_schema(serde_json::json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"blocked_call_id": {"type": "string"}},
+                "required": ["blocked_call_id"]
+            })),
         ask_agent::tool(),
         list_pending_callbacks::tool(),
         defer_callback_reminders::tool(),
@@ -84,6 +92,7 @@ pub fn builtin_tool_names() -> &'static [&'static str] {
         "send_message",
         "search_agents",
         "ask_user",
+        "request_tool_approval",
         "ask_agent",
         "list_pending_callbacks",
         "defer_callback_reminders",
@@ -157,6 +166,7 @@ pub fn is_ephemeral_disabled(name: &str) -> bool {
             | "write_file"
             | "edit_file"
             | "ask_user"
+            | "request_tool_approval"
             // A fork answers with its output; its own ask isn't its to manage.
             | "list_pending_callbacks"
             | "defer_callback_reminders"

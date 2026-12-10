@@ -9,6 +9,7 @@ pub mod spotlight;
 #[cfg(feature = "ui-gallery")]
 pub mod spotlight_demo;
 mod toasts;
+pub(crate) mod tool_approval;
 mod toolbar;
 
 pub use add_provider_modal::AddProviderModal;

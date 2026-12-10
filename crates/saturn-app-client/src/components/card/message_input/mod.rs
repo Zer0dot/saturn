@@ -14,9 +14,10 @@ use handlers::{get_file_input, ingest_files};
 use markers::{pending_attachment_meta, resolve_markers, strip_marker};
 
 use crate::components::shell::question_answer::{
-    can_answer_question, is_credential_purpose, submit_user_answer, BatchedQuestionForm,
-    QuestionAnswerControls, QuestionText, UserAnswer,
+    is_credential_purpose, submit_user_answer, BatchedQuestionForm, QuestionAnswerControls,
+    QuestionText, UserAnswer,
 };
+use crate::components::shell::tool_approval::ToolApprovalControls;
 use crate::helpers::dom::{add_listener, revoke_object_urls, ListenerHandle};
 use crate::models::{
     AgentStatus, AskUserState, CurrentUserState, DraftsState, GraphState, ModelsState,
@@ -45,7 +46,7 @@ fn composer_enabled(agent_id: &str) -> bool {
 fn active_question_index(pending: &[PendingQuestion], deferred: &HashSet<String>) -> Option<usize> {
     pending
         .iter()
-        .position(|q| !deferred.contains(&q.callback_id))
+        .position(|q| q.is_tool_approval() || !deferred.contains(&q.callback_id))
 }
 
 fn questions_for_chat(
@@ -58,9 +59,7 @@ fn questions_for_chat(
     };
     pending
         .iter()
-        .filter(|question| {
-            question.agent_id == agent_id && can_answer_question(&question.target_user, Some(my_id))
-        })
+        .filter(|question| question.agent_id == agent_id && question.is_for_user(my_id))
         .cloned()
         .collect()
 }
@@ -477,6 +476,14 @@ pub fn MessageInput(agent_id: String) -> Element {
         }
         let idx = active_idx.expect("should_take_over implies an active question");
         let q = &pending_for_agent[idx];
+        if q.is_tool_approval() {
+            return rsx! {
+                div { class: "p-2 border-t border-gold/40", style: "background-color: rgba(232,154,60,0.06);",
+                    h3 { class: "font-mono text-[10px] text-amber font-bold mb-2", "TOOL APPROVAL" }
+                    ToolApprovalControls { key: "{q.callback_id}", callback_id: q.callback_id.clone(), preview: q.question.clone() }
+                }
+            };
+        }
         let n = pending_for_agent.len();
         let pos = idx + 1;
         let is_cred = is_credential_purpose(&q.purpose);
@@ -582,6 +589,9 @@ pub fn MessageInput(agent_id: String) -> Element {
     }
     // Deferred or yielded questions surface as a banner that reopens takeover.
     let pending_count = pending_for_agent.len();
+    let has_approval = pending_for_agent
+        .iter()
+        .any(PendingQuestion::is_tool_approval);
     let banner_cbs: Vec<String> = pending_for_agent
         .iter()
         .map(|q| q.callback_id.clone())
@@ -601,7 +611,7 @@ pub fn MessageInput(agent_id: String) -> Element {
                 button {
                     class: "w-full flex items-center gap-2 px-3 py-1.5 border border-amber/40 cursor-pointer transition-colors hover:bg-amber/10",
                     style: "border-radius: 2px; background-color: rgba(232,154,60,0.06);",
-                    title: "Answer the agent's pending question",
+                    title: if has_approval { "View pending requests" } else { "Answer the agent's pending question" },
                     onclick: move |_| {
                         // Un-defer questions; force takeover open over any draft.
                         let mut st = ask_user.write();
@@ -615,7 +625,9 @@ pub fn MessageInput(agent_id: String) -> Element {
                     span {
                         class: "font-mono text-[10px] text-amber font-bold",
                         style: "letter-spacing: 0.16em;",
-                        if pending_count == 1 {
+                        if has_approval {
+                            "{pending_count} PENDING — VIEW"
+                        } else if pending_count == 1 {
                             "1 PENDING — ANSWER"
                         } else {
                             "{pending_count} PENDING — ANSWER"
@@ -1052,6 +1064,33 @@ mod tests {
                 .handle_event(name, event.clone().into_any(), detached);
             assert!(event.default_action_enabled());
         }
+    }
+
+    #[test]
+    fn legacy_chat_tool_approval_takes_over_with_only_fixed_decisions() {
+        let output = Rc::new(RefCell::new(None));
+        let mut dom = VirtualDom::new_with_props(composer_fixture, output.clone());
+        dom.rebuild_in_place();
+        let mut controls = output.borrow().unwrap();
+        dom.in_runtime(|| {
+            let mut approval = q("approval");
+            approval.question = "Read preview: <redacted>".into();
+            approval.options = vec!["Ignored option".into()];
+            approval.target_user = Some("alice".into());
+            approval.purpose = Some(crate::models::TOOL_APPROVAL_PURPOSE.into());
+            controls
+                .questions
+                .write()
+                .upsert_for_user(approval, Some("alice"));
+        });
+        render_composer(&mut dom);
+        let html = dioxus_ssr::render(&dom);
+        assert!(html.contains("Read preview: &#60;redacted&#62;"));
+        assert!(html.contains(">Allow once</button>"));
+        assert!(html.contains(">Deny</button>"));
+        assert_eq!(html.matches("<button").count(), 2);
+        assert!(!html.contains("Ignored option"));
+        assert!(!html.contains("<textarea"));
     }
 
     #[test]

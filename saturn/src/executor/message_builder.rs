@@ -72,7 +72,7 @@ fn directives(top_level: bool) -> &'static str {
     }
 }
 
-const AUTO_APPROVAL: &str = "- Auto mode reviews risky tool calls. A blocked call returns an error with the reason: choose another approach, or ask the user with `ask_user`; their explicit approval in chat lets a retry pass.\n";
+const AUTO_APPROVAL: &str = "- Auto mode reviews risky tool calls. Follow the guidance in the denial; only use the approval mechanism it offers for that call.\n";
 
 /// Work method plus the single closed ask-first list.
 fn how_to_work(workdir_phrase: &str, auto_approval: bool) -> String {

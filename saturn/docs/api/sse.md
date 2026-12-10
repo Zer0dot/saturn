@@ -578,6 +578,12 @@ render values ending in `_credential` as masked/locked input and unknown/null va
 `request_github_repo` sends `github_repo_grant`; this is an ordinary Approve/Deny ask, not a credential form.
 Respond through `/inbox` or `/priority` with `callback_id`; the agent remains unblocked while waiting.
 
+**`tool_approval`** is a runtime-only purpose, delivered only to the targeted
+human. `question` is a redacted action preview; `options` and `sub_questions`
+are empty. Use the typed `POST /agents/{id}/tool-approvals/{callback_id}` route,
+not `/inbox` or `/priority`. A terminal callback event removes the card; the
+retried tool returns its result in the agent's active turn.
+
 **Credential purposes:**
 
 - **`integration_credential`**: emitted by `create_http_integration`. The user's answer is encrypted at rest and linked to the integration's `credential_id`. The agent's history shows `Answer: [credential supplied; Saturn will substitute at request time]` rather than the plaintext.

@@ -15,6 +15,11 @@ pub enum IntegrationActor {
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SystemEvent {
+    #[serde(skip)]
+    ForViewer {
+        viewer_id: String,
+        event: Box<SystemEvent>,
+    },
     AgentSpawned {
         /// Persistent agent whose history was inherited; None on persistent spawns.
         /// Visualizer uses this to decide orbital-satellite vs canvas-citizen
@@ -486,9 +491,20 @@ pub enum SystemEvent {
 }
 
 impl SystemEvent {
+    pub(crate) fn for_viewer(self, viewer_id: &str) -> Option<Self> {
+        match self {
+            Self::ForViewer {
+                viewer_id: target,
+                event,
+            } => (target == viewer_id).then_some(*event),
+            event => Some(event),
+        }
+    }
+
     /// SSE event name (e.g. "agent.spawned")
     pub fn event_name(&self) -> &'static str {
         match self {
+            Self::ForViewer { event, .. } => event.event_name(),
             Self::AgentSpawned { .. } => "agent.spawned",
             Self::AgentUpdated { .. } => "agent.updated",
             Self::AgentTerminated { .. } => "agent.terminated",

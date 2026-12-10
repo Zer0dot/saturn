@@ -1,6 +1,8 @@
 use serde::Deserialize;
 
-use super::{api_call, get, post, BASE_URL};
+use saturn_app_client::surfaces::conversation::ToolApprovalChoice;
+
+use super::{api_call, api_call_unit, get, post, BASE_URL};
 use crate::models::{AskedQuestion, AskedQuestionStatus, Asker, PendingQuestion};
 
 /// Typed asker on a `Callback` row. `id` is omitted when `kind == "system"`.
@@ -52,6 +54,22 @@ pub async fn fetch_pending_callbacks() -> Result<Vec<PendingCallback>, String> {
         get(&format!("{BASE_URL}/callbacks/pending")),
         None,
         "fetch_pending_callbacks",
+        false,
+    )
+    .await
+}
+
+pub async fn decide_tool_approval(
+    agent_id: &str,
+    callback_id: &str,
+    decision: ToolApprovalChoice,
+) -> Result<(), String> {
+    api_call_unit(
+        post(&format!(
+            "{BASE_URL}/agents/{agent_id}/tool-approvals/{callback_id}"
+        )),
+        Some(&serde_json::json!({ "decision": decision })),
+        "decide_tool_approval",
         false,
     )
     .await

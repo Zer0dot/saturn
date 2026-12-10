@@ -13,6 +13,7 @@ mod prompt;
 pub(crate) mod prompt_cache;
 mod setup;
 mod streaming;
+mod tool_approval_retry;
 mod webp;
 use streaming::TurnEnd;
 mod utilities;
@@ -489,7 +490,7 @@ impl ExecutorContext {
 
         let mut end = self
             .run_tool_loop(
-                agent,
+                (agent, tool_approval_retry::turn_user(agent, &batch)),
                 &mut messages,
                 interrupt_rx,
                 github.auth(),

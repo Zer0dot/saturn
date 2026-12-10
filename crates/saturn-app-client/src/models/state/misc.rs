@@ -54,7 +54,9 @@ mod workstream_state_tests {
     }
 }
 
-/// A pending `ask_user` callback from an agent that needs a user response.
+pub const TOOL_APPROVAL_PURPOSE: &str = "tool_approval";
+
+/// A pending request from an agent that needs a user response.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingQuestion {
     pub agent_id: String,
@@ -70,6 +72,19 @@ pub struct PendingQuestion {
     /// `_credential` (e.g. `mcp_credential`) request a masked-input + lock affordance.
     pub purpose: Option<String>,
     pub created_at: f64,
+}
+
+impl PendingQuestion {
+    pub fn is_tool_approval(&self) -> bool {
+        self.purpose.as_deref() == Some(TOOL_APPROVAL_PURPOSE)
+    }
+
+    pub fn is_for_user(&self, user_id: &str) -> bool {
+        match self.target_user.as_deref() {
+            Some(target) => target == user_id,
+            None => !self.is_tool_approval(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -116,12 +131,7 @@ impl AskUserState {
         };
         self.pending
             .iter()
-            .filter(|question| {
-                question
-                    .target_user
-                    .as_deref()
-                    .is_none_or(|target| target == my_id)
-            })
+            .filter(|question| question.is_for_user(my_id))
             .cloned()
             .collect()
     }
@@ -141,11 +151,7 @@ impl AskUserState {
         let Some(my_id) = my_id else {
             return false;
         };
-        let for_me = match question.target_user.as_deref() {
-            None => true,
-            Some(target) => target == my_id,
-        };
-        if !for_me {
+        if !question.is_for_user(my_id) {
             return false;
         }
         self.upsert(question)
@@ -166,10 +172,7 @@ impl AskUserState {
         }
         let questions: Vec<PendingQuestion> = questions
             .into_iter()
-            .filter(|question| match question.target_user.as_deref() {
-                None => true,
-                Some(target) => my_id == Some(target),
-            })
+            .filter(|question| my_id.is_some_and(|user| question.is_for_user(user)))
             .collect();
         let fetched_ids: HashSet<String> =
             questions.iter().map(|q| q.callback_id.clone()).collect();
@@ -209,7 +212,44 @@ impl AskUserState {
     /// POST), `false` if a sibling instance already claimed it. Synchronous so
     /// two listeners on one keypress can't both pass before one marks in-flight.
     pub fn claim_submit(&mut self, callback_id: &str) -> bool {
-        self.submitting.insert(callback_id.to_string())
+        !self
+            .pending
+            .iter()
+            .any(|question| question.callback_id == callback_id && question.is_tool_approval())
+            && self.submitting.insert(callback_id.to_string())
+    }
+
+    fn tool_approval(&self, callback_id: &str, user_id: &str) -> Option<&PendingQuestion> {
+        if self.session_user_id.as_deref() != Some(user_id) {
+            return None;
+        }
+        self.pending.iter().find(|question| {
+            question.callback_id == callback_id
+                && question.is_tool_approval()
+                && question.is_for_user(user_id)
+        })
+    }
+
+    pub fn claim_tool_approval(
+        &mut self,
+        callback_id: &str,
+        user_id: &str,
+    ) -> Option<(String, u64)> {
+        let agent_id = self.tool_approval(callback_id, user_id)?.agent_id.clone();
+        self.submitting
+            .insert(callback_id.to_string())
+            .then_some((agent_id, self.session_revision))
+    }
+
+    pub fn tool_approval_is_current(
+        &self,
+        callback_id: &str,
+        user_id: &str,
+        revision: u64,
+    ) -> bool {
+        revision == self.session_revision
+            && self.submitting.contains(callback_id)
+            && self.tool_approval(callback_id, user_id).is_some()
     }
 
     /// Release a submit claim after the send completes or fails, so a retry can resubmit.
@@ -234,6 +274,34 @@ mod ask_user_state_tests {
             purpose: None,
             created_at: 1.0,
         }
+    }
+
+    #[test]
+    fn approval_is_targeted_decision_only_and_settles_without_resurrection() {
+        let approval = |target_user| PendingQuestion {
+            purpose: Some(TOOL_APPROVAL_PURPOSE.into()),
+            options: vec![],
+            ..question("approval", target_user)
+        };
+        let mut state = AskUserState::default();
+        assert!(!state.upsert_for_user(approval(None), Some("alice")));
+        assert!(!state.upsert_for_user(approval(Some("alice")), Some("alice")));
+        assert!(state.upsert_for_user(approval(Some("alice")), Some("alice")));
+        let refresh = state.begin_refresh(Some("alice"));
+        state.reconcile_refresh(refresh, vec![approval(Some("alice"))], Some("alice"));
+        assert_eq!(state.questions_for_user(Some("alice")).len(), 1);
+        assert!(!state.claim_submit("approval"));
+        assert!(state.claim_tool_approval("approval", "alice").is_none());
+        let (agent, revision) = state.claim_tool_approval("approval", "alice").unwrap();
+        assert_eq!(agent, "agent-1");
+        assert!(state.claim_tool_approval("approval", "alice").is_none());
+        assert!(state.tool_approval_is_current("approval", "alice", revision));
+
+        let stale = state.begin_refresh(Some("alice"));
+        state.remove_pending("approval");
+        state.reconcile_refresh(stale, vec![approval(Some("alice"))], Some("alice"));
+        assert!(!state.tool_approval_is_current("approval", "alice", revision));
+        assert!(state.questions_for_user(Some("alice")).is_empty());
     }
 
     #[test]

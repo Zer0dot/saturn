@@ -1,13 +1,16 @@
 use crate::approval::{self, ApprovalCtx, ClassifierModel, JudgeSource, OwnedApproval};
-use crate::db::Agent;
+use crate::db::{self, Agent, AgentStatus};
 use crate::interrupt::InterruptCause;
 use crate::provider_keys::{ProviderKeys, ProviderName};
 use crate::tools::agent_fs::ApprovedTarget;
+use crate::tools::ToolContext;
 use genai::chat::ChatMessage;
 use serde_json::Value;
 use std::future::Future;
 use std::sync::{Arc, RwLock};
 use tokio::sync::watch;
+use tokio::time::Instant;
+use uuid::Uuid;
 
 use super::ExecutorContext;
 
@@ -159,23 +162,100 @@ impl ExecutorContext {
         }
     }
 
-    /// Auto-mode verdict for one call: the file target an allow binds the
-    /// tool's open to, or the tool error to return.
-    pub(super) async fn approval_block(
+    pub(super) async fn judge_tool(
         &self,
         agent: &Agent,
         tool: &str,
         args: &Value,
         transcript: &[ChatMessage],
         mcp_tools: &std::collections::HashMap<String, (String, String)>,
-    ) -> Result<Option<ApprovedTarget>, String> {
+    ) -> (approval::Decision, Option<ApprovedTarget>) {
         let judges = self.approval_judges();
         let ctx = self.approval_ctx(agent, &judges, transcript, mcp_tools);
-        let (decision, target) = Box::pin(approval::decide_scoped(&ctx, tool, args)).await;
-        match decision.blocked_message() {
-            Some(blocked) => Err(blocked),
-            None => Ok(target),
+        Box::pin(approval::decide_scoped(&ctx, tool, args)).await
+    }
+
+    pub(super) async fn wait_for_write_approval(
+        &self,
+        agent: &Agent,
+        user: &str,
+        (id, call, expires): (Uuid, super::tool_approval_retry::DeniedWrite, Instant),
+        tool_ctx: &ToolContext<'_>,
+        transcript: &[ChatMessage],
+        mcp_tools: &std::collections::HashMap<String, (String, String)>,
+    ) -> Result<(super::tool_approval_retry::DeniedWrite, Instant), String> {
+        let current = || async {
+            tokio::time::timeout_at(expires, async {
+                self.recheck_approved_write(agent, &call, tool_ctx, transcript, mcp_tools)
+                    .await
+                    && self.approval_actor_current(agent, user).await
+                    && Instant::now() < expires
+            })
+            .await
+            .unwrap_or(false)
+        };
+        if !current().await {
+            return Err(
+                "Tool approval unavailable: the actor, target, mode, or expiry changed".into(),
+            );
         }
+        let decision = {
+            let _park =
+                crate::skills::sync_wait::ParkGuard::new(self.sync_parked.clone(), id.to_string());
+            crate::approval_requests::request(
+                &self.pool,
+                &self.events,
+                agent,
+                user,
+                call.preview().to_string(),
+                expires,
+            )
+            .await
+        };
+        use crate::approval_requests::Decision;
+        match decision {
+            Ok(Decision::AllowOnce) => {}
+            Ok(Decision::Deny) => return Err("The user denied the blocked tool call".into()),
+            Err(_) => return Err("Tool approval expired, was cancelled, or is unavailable".into()),
+        }
+        if !current().await {
+            return Err("Approved call not run: the actor, target, mode, or expiry changed".into());
+        }
+        Ok((call, expires))
+    }
+
+    async fn approval_actor_current(&self, agent: &Agent, user: &str) -> bool {
+        if !matches!(
+            crate::approval_requests::recipient_is_current(
+                &self.pool,
+                &self.config.paths.canvas_id,
+                user,
+            )
+            .await,
+            Ok(true)
+        ) {
+            return false;
+        }
+        matches!(db::get_agent(&self.pool, &agent.id).await, Ok(Some(current))
+            if current.status == AgentStatus::Executing
+                && current.created_at == agent.created_at
+                && current.workstream == agent.workstream
+                && current.ephemeral_parent_id.is_none()
+                && !current.is_skill_scout)
+    }
+
+    async fn recheck_approved_write(
+        &self,
+        agent: &Agent,
+        call: &super::tool_approval_retry::DeniedWrite,
+        tool_ctx: &crate::tools::ToolContext<'_>,
+        transcript: &[ChatMessage],
+        mcp_tools: &std::collections::HashMap<String, (String, String)>,
+    ) -> bool {
+        let judges = JudgeSource::default();
+        let ctx = self.approval_ctx(agent, &judges, transcript, mcp_tools);
+        approval::retry_write_target(&ctx, call.name, &call.args, call.pin.path()).await
+            && call.target_is_current(tool_ctx).await
     }
 
     /// Owned gate for actions a running tool brokers on the agent's behalf.

@@ -9,9 +9,11 @@ use super::question_answer::{
     is_credential_purpose, submit_user_answer, BatchedQuestionForm, QuestionAnswerControls,
     QuestionText, UserAnswer,
 };
-use super::QUESTIONS_PANEL_ANCHOR_ID;
+use super::{tool_approval::ToolApprovalControls, QUESTIONS_PANEL_ANCHOR_ID};
 use crate::helpers::dom::{add_listener, ListenerHandle};
-use crate::models::{AskUserState, CurrentUserState, PendingSendsState, ToastState, UiState};
+use crate::models::{
+    AskUserState, CurrentUserState, PendingSendsState, ToastState, UiState, TOOL_APPROVAL_PURPOSE,
+};
 
 const PANEL_ID: &str = "questions-panel";
 
@@ -236,6 +238,7 @@ fn QuestionCard(
     let pending_sends = use_context::<Signal<PendingSendsState>>();
     let sending = use_signal(|| false);
 
+    let is_approval = purpose.as_deref() == Some(TOOL_APPROVAL_PURPOSE);
     let is_credential = is_credential_purpose(&purpose);
     let is_batch = sub_questions.len() > 1;
 
@@ -260,7 +263,9 @@ fn QuestionCard(
                     "{agent_title}"
                 }
                 span { class: "text-gray-500 text-[10px]",
-                    if is_credential {
+                    if is_approval {
+                        "requests tool approval"
+                    } else if is_credential {
                         "asks for a credential"
                     } else if is_batch {
                         "asks {sub_questions.len()} questions"
@@ -276,51 +281,57 @@ fn QuestionCard(
                         "\u{1F512}"
                     }
                 }
-                button {
-                    class: "ml-auto text-gray-500 hover:text-gray-200 text-sm leading-none px-1 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed",
-                    title: "Dismiss (sends \"User declined to answer.\")",
-                    disabled: sending(),
-                    onclick: {
-                        let agent_id = agent_id.clone();
-                        let callback_id = callback_id.clone();
-                        move |_| submit_user_answer(
-                            ask_user,
-                            pending_sends,
-                            toasts,
-                            sending,
-                            agent_id.clone(),
-                            callback_id.clone(),
-                            is_credential,
-                            UserAnswer::Decline,
-                        )
-                    },
-                    "\u{00D7}"
+                if !is_approval {
+                    button {
+                        class: "ml-auto text-gray-500 hover:text-gray-200 text-sm leading-none px-1 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed",
+                        title: "Dismiss (sends \"User declined to answer.\")",
+                        disabled: sending(),
+                        onclick: {
+                            let agent_id = agent_id.clone();
+                            let callback_id = callback_id.clone();
+                            move |_| submit_user_answer(
+                                ask_user,
+                                pending_sends,
+                                toasts,
+                                sending,
+                                agent_id.clone(),
+                                callback_id.clone(),
+                                is_credential,
+                                UserAnswer::Decline,
+                            )
+                        },
+                        "\u{00D7}"
+                    }
                 }
             }
 
-            // Single-question body; batches use the grouped form below instead.
-            if !is_batch {
-                QuestionText {
-                    text: question.clone(),
-                    class: "text-gray-200 text-xs mb-3 break-words",
-                }
-            }
-
-            if is_batch {
-                BatchedQuestionForm {
-                    agent_id: agent_id.clone(),
-                    callback_id: callback_id.clone(),
-                    sub_questions: sub_questions.clone(),
-                    sending,
-                }
+            if is_approval {
+                ToolApprovalControls { callback_id, preview: question }
             } else {
-                QuestionAnswerControls {
-                    agent_id: agent_id.clone(),
-                    callback_id: callback_id.clone(),
-                    options: options.clone(),
-                    is_credential,
-                    sending,
-                    purpose: purpose.clone(),
+                // Single-question body; batches use the grouped form below instead.
+                if !is_batch {
+                    QuestionText {
+                        text: question.clone(),
+                        class: "text-gray-200 text-xs mb-3 break-words",
+                    }
+                }
+
+                if is_batch {
+                    BatchedQuestionForm {
+                        agent_id: agent_id.clone(),
+                        callback_id: callback_id.clone(),
+                        sub_questions: sub_questions.clone(),
+                        sending,
+                    }
+                } else {
+                    QuestionAnswerControls {
+                        agent_id: agent_id.clone(),
+                        callback_id: callback_id.clone(),
+                        options: options.clone(),
+                        is_credential,
+                        sending,
+                        purpose: purpose.clone(),
+                    }
                 }
             }
         }

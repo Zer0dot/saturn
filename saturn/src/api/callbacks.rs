@@ -1,10 +1,11 @@
 use super::auth::CurrentUser;
-use super::{db_error, error_response, validate_pagination, AppState};
+use super::{db_error, error_response, require_live_agent, validate_pagination, AppState};
+use crate::approval_requests::{self, Decision, DecisionError};
 use crate::db;
-use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::extract::{rejection::JsonRejection, Path, Query, State};
+use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::Json;
 use serde::Deserialize;
 use std::str::FromStr;
@@ -13,6 +14,10 @@ pub fn routes() -> axum::Router<AppState> {
     axum::Router::new()
         .route("/agents/{id}/callbacks", get(get_callbacks))
         .route("/agents/{id}/asked-questions", get(get_asked_questions))
+        .route(
+            "/agents/{id}/tool-approvals/{callback_id}",
+            post(post_tool_approval),
+        )
         // User-scoped: the unified collection + the missing point read.
         .route("/callbacks", get(list_callbacks))
         .route("/callbacks/{id}", get(get_callback_by_id))
@@ -185,12 +190,98 @@ async fn list_callbacks(
 }
 
 /// Pending user-facing callbacks the user can answer (untargeted + targeted).
-/// Used to prepopulate login questions; alias of GET /callbacks?role=pending.
+/// Also restores volatile tool approvals for this authenticated viewer.
 async fn get_pending_for_user(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
 ) -> Response {
-    json_or_db_error(db::get_pending_user_callbacks(&state.pool, &user.id).await)
+    let mut pending = match db::get_pending_user_callbacks(&state.pool, &user.id).await {
+        Ok(rows) => rows,
+        Err(error) => return db_error(error),
+    };
+    pending.extend(approval_requests::pending_for(
+        &state.pool,
+        &state.events,
+        &user.id,
+    ));
+    pending.sort_by_key(|callback| callback.created_at);
+    ([(header::CACHE_CONTROL, "no-store")], Json(pending)).into_response()
+}
+
+struct ToolApprovalDecision(Decision);
+
+impl<'de> Deserialize<'de> for ToolApprovalDecision {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, IgnoredAny, MapAccess, Visitor};
+
+        struct DecisionObject;
+        impl<'de> Visitor<'de> for DecisionObject {
+            type Value = ToolApprovalDecision;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object containing exactly one string decision")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let decision = match map.next_entry::<String, String>()?.as_ref() {
+                    Some((name, value)) if name == "decision" => match value.as_str() {
+                        "allow_once" => Decision::AllowOnce,
+                        "deny" => Decision::Deny,
+                        _ => return Err(A::Error::unknown_variant(value, &["allow_once", "deny"])),
+                    },
+                    _ => return Err(A::Error::missing_field("decision")),
+                };
+                if map.next_key::<IgnoredAny>()?.is_some() {
+                    return Err(A::Error::custom("expected only one decision field"));
+                }
+                Ok(ToolApprovalDecision(decision))
+            }
+        }
+        deserializer.deserialize_map(DecisionObject)
+    }
+}
+
+async fn post_tool_approval(
+    State(state): State<AppState>,
+    Path((agent_id, callback_id)): Path<(String, String)>,
+    CurrentUser(user): CurrentUser,
+    body: Result<Json<ToolApprovalDecision>, JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_body",
+            "expected {decision: \"allow_once\" | \"deny\"}",
+        );
+    };
+    if let Err(response) = require_live_agent(&state.pool, &agent_id, "Agent is terminated").await {
+        return response;
+    }
+    if crate::interrupt::terminal_signal_pending(&state.interrupt_map, &agent_id) {
+        return error_response(
+            StatusCode::CONFLICT,
+            "approval_cancelled",
+            "Agent is stopping",
+        );
+    }
+    match approval_requests::decide(
+        &state.pool,
+        &state.events,
+        &agent_id,
+        &user.id,
+        &callback_id,
+        body.0,
+    ) {
+        Ok(()) => Json(serde_json::json!({})).into_response(),
+        Err(DecisionError::Missing) => {
+            error_response(StatusCode::NOT_FOUND, "not_found", "Approval not found")
+        }
+        Err(DecisionError::Expired) => error_response(
+            StatusCode::CONFLICT,
+            "approval_expired",
+            "Approval has expired",
+        ),
+    }
 }
 
 /// The current user's outbound asks (via POST /agents/:id/ask), pending and
@@ -204,4 +295,23 @@ async fn get_asked_by_user(
     CurrentUser(user): CurrentUser,
 ) -> Response {
     json_or_db_error(db::get_user_asked_callbacks(&state.pool, &user.id).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ToolApprovalDecision;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn approval_decision_rejects_any_extra_or_duplicate_field(
+            key in prop_oneof![Just(String::from("decision")), any::<String>()],
+            allow in any::<bool>(),
+        ) {
+            let action = if allow { "allow_once" } else { "deny" };
+            let key = serde_json::to_string(&key).unwrap();
+            let body = format!(r#"{{"decision":"{action}",{key}:"{action}"}}"#);
+            prop_assert!(serde_json::from_str::<ToolApprovalDecision>(&body).is_err());
+        }
+    }
 }

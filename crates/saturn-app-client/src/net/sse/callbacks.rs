@@ -125,6 +125,9 @@ fn question_with_options(question: &str, options: &[String]) -> String {
 
 /// Notification copy includes every question and selectable option.
 fn ask_user_toast_message(pending: &PendingQuestion) -> String {
+    if pending.is_tool_approval() {
+        return format!("{} requests tool approval", pending.agent_title);
+    }
     let context = if pending.sub_questions.len() > 1 {
         pending
             .sub_questions

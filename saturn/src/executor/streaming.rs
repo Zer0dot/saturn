@@ -16,6 +16,7 @@ use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
 use super::message_builder::build_tool_results_message;
+use super::tool_approval_retry::{self, BlockedWrites, DeniedWrite};
 use super::utilities::{
     args_fingerprint, cap_tool_response, check_failed_call_cap, check_send_message_dup_cap,
     emit_history_entry, interrupted_tool_result_payload, is_refusal_stop, is_truncated_stop,
@@ -23,6 +24,13 @@ use super::utilities::{
     stub_cut_off_tool_calls, truncation_notice, CUT_OFF_TOOL_ERROR, TURN_MAX_OUTPUT_TOKENS,
 };
 use super::{ExecutorContext, ExecutorError};
+
+/// An admitted dispatch either borrows the current model call or owns the
+/// exact previously denied invocation claimed by this request.
+enum ToolInvocation {
+    Current(Option<tools::agent_fs::ApprovedTarget>),
+    Retry(DeniedWrite, tokio::time::Instant),
+}
 
 /// How a turn finished. Only `Answered` leaves the model's own words as the
 /// last history row; the others end on executor-authored prose (or nothing),
@@ -136,6 +144,9 @@ impl ExecutorContext {
                 namespaced.clone(),
                 (integration_id.clone(), t.name.to_string()),
             );
+        }
+        if agent.ephemeral_parent_id.is_some() || agent.is_skill_scout {
+            tools_def.retain(|tool| tool.name.as_str() != tool_approval_retry::TOOL);
         }
         if matches!(
             genai::adapter::AdapterKind::from_model(self.model.as_str()),
@@ -492,7 +503,7 @@ impl ExecutorContext {
     /// Streams LLM responses and executes tool calls in a loop.
     pub(super) async fn run_tool_loop(
         &self,
-        agent: &Agent,
+        (agent, approval_user): (&Agent, Option<&str>),
         messages: &mut Vec<ChatMessage>,
         interrupt_rx: &mut watch::Receiver<Option<crate::interrupt::InterruptCause>>,
         github: Option<&GithubAuth>,
@@ -530,6 +541,7 @@ impl ExecutorContext {
         let mut mid_turn_compactions: u32 = 0;
         const MAX_MID_TURN_COMPACTIONS: u32 = 2;
         let mut continued = false;
+        let mut blocked_writes = BlockedWrites::default();
 
         loop {
             if tool_round >= max_tool_rounds {
@@ -939,39 +951,87 @@ impl ExecutorContext {
                 } else {
                     let transcript: &[ChatMessage] = messages;
                     let verdict = async {
-                        Box::pin(self.approval_block(
+                        if call.fn_name == tool_approval_retry::TOOL {
+                            let user = approval_user.ok_or_else(|| {
+                                ToolResult::Error(
+                                    "Tool approval requires this turn's single originating human"
+                                        .into(),
+                                )
+                            })?;
+                            let claimed = blocked_writes
+                                .claim(&dispatch_args)
+                                .map_err(|error| ToolResult::Error(error.into()))?;
+                            return self
+                                .wait_for_write_approval(
+                                    agent,
+                                    user,
+                                    claimed,
+                                    &tool_ctx,
+                                    transcript,
+                                    &mcp_namespace_map,
+                                )
+                                .await
+                                .map(|(write, expires)| ToolInvocation::Retry(write, expires))
+                                .map_err(ToolResult::Error);
+                        }
+                        let candidate = if approval_user.is_some() {
+                            DeniedWrite::capture(&tool_ctx, &call.fn_name, &dispatch_args).await
+                        } else {
+                            None
+                        };
+                        let (decision, target) = Box::pin(self.judge_tool(
                             agent,
                             &call.fn_name,
                             &dispatch_args,
                             transcript,
                             &mcp_namespace_map,
                         ))
-                        .await
-                        .map_err(ToolResult::Error)
+                        .await;
+                        match decision {
+                            crate::approval::Decision::Allow => Ok(ToolInvocation::Current(target)),
+                            blocked => Err(ToolResult::Error(
+                                blocked_writes.blocked(blocked, target, candidate),
+                            )),
+                        }
                     };
                     let latch = interrupt_rx.clone();
                     let activity = &mut activity;
                     let dispatch_args_ref = &dispatch_args;
                     let (tool_ctx, mcp_namespace_map) = (&tool_ctx, &mcp_namespace_map);
-                    let dispatch = move |approved| {
+                    let dispatch = move |invocation| async move {
+                        let retry;
+                        let (name, args, approved, expires) = match invocation {
+                            ToolInvocation::Current(target) => {
+                                (call.fn_name.as_str(), dispatch_args_ref, target, None)
+                            }
+                            ToolInvocation::Retry(write, expires) => {
+                                retry = write;
+                                (
+                                    retry.name,
+                                    &retry.args,
+                                    Some(tools::agent_fs::ApprovedTarget::RetryWrite(retry.pin)),
+                                    Some(expires),
+                                )
+                            }
+                        };
                         let run = Box::pin(tools::agent_fs::with_approved_target(
                             approved,
-                            tools::execute_tool_with_activity(
-                                tool_ctx,
-                                &call.fn_name,
-                                dispatch_args_ref,
-                                Some(activity),
-                            ),
+                            tools::execute_tool_with_activity(tool_ctx, name, args, Some(activity)),
                         ));
-                        async move {
-                            if call.fn_name == "use_tool" {
-                                let mut gate =
-                                    self.approval_broker(agent, transcript, mcp_namespace_map);
-                                gate.interrupt = Some(latch);
-                                crate::approval::with_broker(gate, run).await
-                            } else {
-                                run.await
+                        if let Some(expires) = expires {
+                            let result =
+                                tools::agent_fs::with_retry_window(expires, latch, run).await;
+                            if matches!(result, ToolResult::Success(_)) {
+                                crate::approval::note_file_tool_write(&agent.id, name, args);
                             }
+                            result
+                        } else if name == "use_tool" {
+                            let mut gate =
+                                self.approval_broker(agent, transcript, mcp_namespace_map);
+                            gate.interrupt = Some(latch);
+                            crate::approval::with_broker(gate, run).await
+                        } else {
+                            run.await
                         }
                     };
                     // Dropping the tool future on interrupt cancels it. Caveat:

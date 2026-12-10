@@ -54,7 +54,9 @@ pub(super) fn needs_you(questions: &[PendingQuestion]) -> Vec<NeedsYouRow> {
                 agent_name: question.agent_title.clone(),
                 pending_requests: 1,
                 oldest_request_id: question.callback_id.clone(),
-                safe_preview: if protected(&question) {
+                safe_preview: if question.is_tool_approval() {
+                    "Tool approval".into()
+                } else if protected(&question) {
                     "Protected credential request".into()
                 } else if !question.sub_questions.is_empty() {
                     format!("{} questions", question.sub_questions.len())
@@ -74,7 +76,11 @@ pub(super) fn request(
     error: Option<&String>,
     can_grant: GithubCanGrant,
 ) -> HumanRequest {
-    let content = if protected(question) {
+    let content = if question.is_tool_approval() {
+        RequestContent::ToolApproval {
+            preview: question.question.clone(),
+        }
+    } else if protected(question) {
         RequestContent::Protected {
             label:
                 "Provide this value in the protected form. It will not appear in this conversation."

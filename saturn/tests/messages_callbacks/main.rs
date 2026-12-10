@@ -17,4 +17,5 @@ mod private_host_grant_callback;
 mod send_message_fulfill_reopen;
 mod send_message_priority;
 mod send_to_terminated_asker;
+mod tool_approval;
 mod watcher_credential_callback;

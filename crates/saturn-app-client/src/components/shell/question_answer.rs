@@ -430,15 +430,6 @@ pub(crate) fn is_withheld(answer: &str, withheld: &[String]) -> bool {
         .any(|option| option.trim().eq_ignore_ascii_case(answer.trim()))
 }
 
-/// Whether the current user may answer this ask. A `None` target means anyone
-/// can answer; otherwise only the explicitly targeted user.
-pub(crate) fn can_answer_question(target_user: &Option<String>, my_id: Option<&str>) -> bool {
-    match target_user {
-        None => true,
-        Some(tid) => my_id == Some(tid.as_str()),
-    }
-}
-
 /// The focused element, or None when focus rests nowhere.
 fn active_element() -> Option<web_sys::Element> {
     web_sys::window()
@@ -2067,18 +2058,5 @@ mod tests {
         // After release (send completed/failed), a retry can submit again.
         st.release_submit("cb-1");
         assert!(st.claim_submit("cb-1"));
-    }
-
-    #[test]
-    fn untargeted_question_answerable_by_anyone() {
-        assert!(can_answer_question(&None, Some("u1")));
-        assert!(can_answer_question(&None, None));
-    }
-
-    #[test]
-    fn targeted_question_only_by_target() {
-        assert!(can_answer_question(&Some("u1".into()), Some("u1")));
-        assert!(!can_answer_question(&Some("u1".into()), Some("u2")));
-        assert!(!can_answer_question(&Some("u1".into()), None));
     }
 }

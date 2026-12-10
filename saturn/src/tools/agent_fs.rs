@@ -262,6 +262,99 @@ pub enum ApprovedTarget {
     },
     /// Judged by the classifier as exactly this canonical target.
     Exact(PathBuf),
+    /// One human-approved write to the same canonical target and file state.
+    RetryWrite(WritePin),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WritePin {
+    path: PathBuf,
+    target: WriteTarget,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WriteTarget {
+    Existing(FileStamp),
+    Absent(FileStamp),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStamp {
+    device: u64,
+    inode: u64,
+    changed: (i64, i64),
+    modified: (i64, i64),
+    size: u64,
+}
+
+impl From<&std::fs::Metadata> for FileStamp {
+    fn from(meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt as _;
+        Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            size: meta.len(),
+        }
+    }
+}
+
+impl WritePin {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn is_new(&self) -> bool {
+        matches!(self.target, WriteTarget::Absent(_))
+    }
+
+    /// Capture in the same filesystem view and identity as the eventual write.
+    pub(crate) async fn capture(ctx: &super::ToolContext<'_>, raw: &str) -> Option<Self> {
+        let path = super::read_file::resolve_path(ctx, raw);
+        let sandbox = ctx.sandbox.clone();
+        let protected = ctx.protected_paths.clone();
+        with_agent_fs(ctx.config.bash.user.as_deref(), move || {
+            super::protected::validate_tool_path(&sandbox, &protected, &path, "written").ok()?;
+            let path = super::sandbox::safe_canonicalize(&path).ok()?;
+            let target = match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_file() => {
+                    use std::os::unix::fs::MetadataExt as _;
+                    if meta.nlink() != 1 {
+                        return None;
+                    }
+                    WriteTarget::Existing((&meta).into())
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    let parent = std::fs::symlink_metadata(path.parent()?).ok()?;
+                    if !parent.is_dir() {
+                        return None;
+                    }
+                    WriteTarget::Absent((&parent).into())
+                }
+                _ => return None,
+            };
+            Some(Self { path, target })
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    fn check_existing(&self, meta: &std::fs::Metadata) -> std::io::Result<()> {
+        use std::os::unix::fs::MetadataExt as _;
+        match &self.target {
+            WriteTarget::Existing(stamp) if meta.nlink() == 1 && *stamp == meta.into() => Ok(()),
+            _ => Err(bound_denied("file changed after tool approval")),
+        }
+    }
+
+    fn check_parent(&self, meta: &std::fs::Metadata) -> std::io::Result<()> {
+        match &self.target {
+            WriteTarget::Absent(stamp) if *stamp == meta.into() => Ok(()),
+            _ => Err(bound_denied("file or parent changed after tool approval")),
+        }
+    }
 }
 
 impl ApprovedTarget {
@@ -273,6 +366,7 @@ impl ApprovedTarget {
                     && !(*write && crate::approval::rules::exec_bearing_canonical(canonical))
             }
             Self::Exact(target) => canonical == target,
+            Self::RetryWrite(pin) => canonical == pin.path,
         }
     }
 }
@@ -289,30 +383,89 @@ pub async fn with_approved_target<F: std::future::Future>(
     APPROVED.scope(target, fut).await
 }
 
+#[derive(Clone)]
+struct RetryWindow {
+    expires: tokio::time::Instant,
+    interrupt: tokio::sync::watch::Receiver<Option<crate::interrupt::InterruptCause>>,
+    active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+tokio::task_local! {
+    static RETRY_WINDOW: RetryWindow;
+}
+
+/// The blocking filesystem task may outlive its dispatch future. Revoking
+/// this window on drop lets the actual mutation check stop/expiry itself.
+pub(crate) async fn with_retry_window<F: std::future::Future>(
+    expires: tokio::time::Instant,
+    interrupt: tokio::sync::watch::Receiver<Option<crate::interrupt::InterruptCause>>,
+    fut: F,
+) -> F::Output {
+    struct Revoke(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for Revoke {
+        fn drop(&mut self) {
+            self.0.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+    let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let _revoke = Revoke(active.clone());
+    RETRY_WINDOW
+        .scope(
+            RetryWindow {
+                expires,
+                interrupt,
+                active,
+            },
+            fut,
+        )
+        .await
+}
+
 /// The path policy an agent file tool re-applies to the inode it opens.
 #[derive(Clone)]
 pub(crate) struct OpenPolicy {
     pub sandbox: super::sandbox::SandboxPolicy,
     pub protected: super::protected::ProtectedPaths,
     pub approved: Option<ApprovedTarget>,
+    retry: Option<RetryWindow>,
 }
 
 impl OpenPolicy {
     pub(crate) fn of(ctx: &super::ToolContext<'_>) -> Self {
         // The gate resolves in the core view; a managed worker view differs.
-        let approved = match super::agent_ns::managed_config() {
-            Some(_) => None,
-            None => APPROVED.try_with(Clone::clone).ok().flatten(),
-        };
+        let approved = APPROVED
+            .try_with(Clone::clone)
+            .ok()
+            .flatten()
+            .filter(|scope| {
+                matches!(scope, ApprovedTarget::RetryWrite(_))
+                    || super::agent_ns::managed_config().is_none()
+            });
         Self {
             sandbox: ctx.sandbox.clone(),
             protected: ctx.protected_paths.clone(),
             approved,
+            retry: RETRY_WINDOW.try_with(Clone::clone).ok(),
         }
+    }
+
+    fn check_retry_window(&self) -> std::io::Result<()> {
+        if matches!(&self.approved, Some(ApprovedTarget::RetryWrite(_)))
+            && !self.retry.as_ref().is_some_and(|window| {
+                window.active.load(std::sync::atomic::Ordering::Acquire)
+                    && window.interrupt.has_changed().is_ok()
+                    && window.interrupt.borrow().is_none()
+                    && tokio::time::Instant::now() < window.expires
+            })
+        {
+            return Err(bound_denied("tool approval expired or was cancelled"));
+        }
+        Ok(())
     }
 
     /// Re-applies every layer to `canonical`, the exact path about to be opened.
     fn check(&self, canonical: &Path) -> std::io::Result<()> {
+        self.check_retry_window()?;
         super::protected::validate_tool_path(&self.sandbox, &self.protected, canonical, "accessed")
             .map_err(|e| bound_denied(&e))?;
         match &self.approved {
@@ -343,6 +496,9 @@ fn open_bound(
     require_regular(&file)?;
     use std::os::unix::fs::MetadataExt as _;
     let meta = file.metadata()?;
+    if let Some(ApprovedTarget::RetryWrite(pin)) = &policy.approved {
+        pin.check_existing(&meta)?;
+    }
     if meta.nlink() > 1 && policy.protected.holds_inode(meta.dev(), meta.ino()) {
         return Err(bound_denied("file is a hard link to a protected path"));
     }
@@ -534,6 +690,10 @@ pub(crate) fn write_bound_replace(
         return Err(changed_since_read());
     }
     file.rewind()?;
+    if let Some(ApprovedTarget::RetryWrite(pin)) = &policy.approved {
+        pin.check_existing(&file.metadata()?)?;
+    }
+    policy.check_retry_window()?;
     file.set_len(0)?;
     file.write_all(bytes)
 }
@@ -556,10 +716,17 @@ pub(crate) fn write_bound_new(
     let (Some(parent), Some(name)) = (canonical.parent(), canonical.file_name()) else {
         return Err(bound_denied("path names no file"));
     };
-    let dir = open_dir_creating(parent)?;
+    let dir = if let Some(ApprovedTarget::RetryWrite(pin)) = &policy.approved {
+        let dir = open_no_symlinks(parent, READ | libc::O_DIRECTORY)?;
+        pin.check_parent(&dir.metadata()?)?;
+        dir
+    } else {
+        open_dir_creating(parent)?
+    };
     let name =
         std::ffi::CString::new(name.as_bytes()).map_err(|_| bound_denied("path contains NUL"))?;
     let flags = open_flags(WRITE) | libc::O_EXCL | libc::O_NOFOLLOW;
+    policy.check_retry_window()?;
     let mut file = match open_at(dir.as_raw_fd(), &name, flags, open_mode(WRITE)) {
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             return Err(std::io::Error::new(
@@ -1194,6 +1361,7 @@ mod tests {
             sandbox: Default::default(),
             protected: Default::default(),
             approved: None,
+            retry: None,
         };
         assert!(read_bound(&linked, &policy).is_err());
     }
@@ -1213,6 +1381,7 @@ mod tests {
                 .display()
                 .to_string()]),
             approved: None,
+            retry: None,
         };
         let note = ws.join("note.txt");
         std::fs::write(&note, "ok").unwrap();
@@ -1282,6 +1451,7 @@ mod tests {
             sandbox: Default::default(),
             protected: Default::default(),
             approved,
+            retry: None,
         };
         assert_eq!(read_bound(&note, &policy(within.clone())).unwrap(), b"ok");
         assert_eq!(

@@ -1297,7 +1297,7 @@ Every question asked OF the agent — callbacks whose responder is an ephemeral 
 
 ### GET /callbacks/pending
 
-**Alias of `GET /callbacks?role=pending`** (kept for back-compat). Returns all pending user-facing callbacks (`to_agent` is null) that the current user can answer: untargeted callbacks (any user) plus callbacks specifically targeted at this user. Excludes callbacks targeted at other users.
+Returns pending user-facing callbacks (`to_agent` is null) that the current user can answer: untargeted ordinary callbacks, ordinary callbacks addressed to this user, and volatile typed tool approvals addressed to this user. Unlike this endpoint, `GET /callbacks?role=pending` lists only persisted callbacks. Neither includes callbacks targeted at another user.
 
 Used by the visualizer to prepopulate `ask_user` questions on login (since SSE events are ephemeral and missed if the user wasn't connected).
 
@@ -1306,6 +1306,24 @@ Used by the visualizer to prepopulate `ask_user` questions on login (since SSE e
 Each callback includes `question` (the question text) and `options` (array of choices, or `null` for free-form). A **batched** `ask_user` callback instead carries its questions in `sub_questions` (an array of `{"question", "options"}` objects) with `question`/`options` null — render it as one grouped form and answer with a JSON `[{"question", "answer"}, …]` payload. The `asker` object identifies who asked (typically `{kind: "agent", id: ...}` for `ask_user`-shaped callbacks).
 
 **Status:** 200, 401 (`unauthorized`), 500
+
+---
+
+### POST /agents/{id}/tool-approvals/{callback_id}
+
+Accepts only `{"decision":"allow_once"}` or `{"decision":"deny"}` from the selected
+human. The visualizer receives a `purpose: "tool_approval"` entry through
+`GET /callbacks/pending` and a targeted `agent.ask_user` event. Its `question`
+contains a redacted action preview, not arguments; render only **Allow once**
+and **Deny**. It is not answerable through the normal callback or inbox APIs.
+
+Only an explicit request from the blocked turn opens this card. Requests expire
+and are not restored after a runtime restart. An accepted `allow_once` is not
+an execution result: the runtime rechecks policy and the pinned target before
+retrying. V1 supports pinnable `write_file` and `edit_file` calls, not shell
+commands or actions from skill forks.
+
+**Response:** 200 `{}` if accepted; 4xx for invalid, unavailable, or unauthorized responses.
 
 ---
 
