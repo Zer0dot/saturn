@@ -556,7 +556,13 @@ pub fn other_scroll_key(query: &str, sort: ChecklistSort) -> String {
 }
 
 #[component]
-pub fn ModelChecklist(view: ChecklistView, on_intent: EventHandler<ProviderIntent>) -> Element {
+pub fn ModelChecklist(
+    view: ChecklistView,
+    /// Extra controls in the Models head, before Rediscover.
+    #[props(default)]
+    head_actions: Option<Element>,
+    on_intent: EventHandler<ProviderIntent>,
+) -> Element {
     let row_id = view.row.clone();
     let pending = view.status.pending;
     let dirty = view.added + view.removed > 0;
@@ -573,6 +579,7 @@ pub fn ModelChecklist(view: ChecklistView, on_intent: EventHandler<ProviderInten
         div { class: "provider-models", "data-provider-models": view.row.clone(),
             div { class: "provider-models-head",
                 h4 { "Models" }
+                {head_actions}
                 if view.can_discover {
                     DiscoverButton { label: "Rediscover models", busy: view.rediscovering, disabled: pending,
                         onclick: { let row = row_id.clone(); move |_| on_intent.call(ProviderIntent::Rediscover(row.clone())) } }

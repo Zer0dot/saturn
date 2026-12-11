@@ -39,71 +39,182 @@ use tier_models::TierModelsSection;
 use tool_approval::ToolApprovalSection;
 use web_search::WebSearchSection;
 
+/// Navigation categories of the legacy modal. Purely presentational: every
+/// section stays mounted so drafts and in-flight saves survive switching.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Category {
+    Profile,
+    Keyboard,
+    Connection,
+    Models,
+    Instructions,
+    ToolApproval,
+    WebSearch,
+    Github,
+    Network,
+    Runtime,
+}
+
+impl Category {
+    const PERSONAL: [Self; 3] = [Self::Profile, Self::Keyboard, Self::Connection];
+    const CANVAS: [Self; 7] = [
+        Self::Models,
+        Self::Instructions,
+        Self::ToolApproval,
+        Self::WebSearch,
+        Self::Github,
+        Self::Network,
+        Self::Runtime,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Profile => "Profile & display",
+            Self::Keyboard => "Keyboard shortcuts",
+            Self::Connection => "Connection",
+            Self::Models => "Models & providers",
+            Self::Instructions => "Instructions",
+            Self::ToolApproval => "Tool approval",
+            Self::WebSearch => "Web search",
+            Self::Github => "GitHub",
+            Self::Network => "Network access",
+            Self::Runtime => "Runtime & data",
+        }
+    }
+
+    fn slug(self) -> &'static str {
+        match self {
+            Self::Profile => "profile",
+            Self::Keyboard => "keyboard",
+            Self::Connection => "connection",
+            Self::Models => "models",
+            Self::Instructions => "instructions",
+            Self::ToolApproval => "tool-approval",
+            Self::WebSearch => "web-search",
+            Self::Github => "github",
+            Self::Network => "network",
+            Self::Runtime => "runtime",
+        }
+    }
+}
+
 #[component]
 pub fn SettingsModal(on_close: EventHandler) -> Element {
+    // Opens on provider keys: the no-key spawn gate sends people here.
+    let mut active = use_signal(|| Category::Models);
+    let current = active();
+    let groups = [
+        ("Personal", Category::PERSONAL.to_vec()),
+        ("Canvas", Category::CANVAS.to_vec()),
+    ];
     rsx! {
+        document::Stylesheet { href: asset!("/assets/ui-settings-legacy.css") }
         ModalBackdrop {
             on_close: move |_| on_close.call(()),
             backdrop_class: "fixed inset-0 bg-black/50 z-50 flex items-center justify-center".to_string(),
             div {
-                class: "relative shadow-2xl w-[440px] max-h-[85vh] flex flex-col",
-                style: "max-width: calc(100vw - 2rem); background-color: rgba(20,26,36,0.85); backdrop-filter: blur(8px); border: 1px solid rgba(212,168,87,0.55); border-radius: 2px;",
-                span { class: "brk tl" }
-                span { class: "brk tr" }
-                span { class: "brk bl" }
-                span { class: "brk br" }
+                class: "settings-legacy shadow-2xl",
+                role: "dialog",
+                aria_modal: "true",
+                aria_labelledby: "settings-legacy-heading",
                 div {
-                    class: "flex items-center justify-between p-4 border-b border-gray-700",
-                    div {
-                        class: "flex items-center gap-2",
-                        span { class: "w-1.5 h-1.5 bg-gold", style: "border-radius: 1px;" }
-                        h3 {
-                            class: "font-mono text-[11px] text-cream font-bold",
-                            style: "letter-spacing: 0.22em;",
-                            "SETTINGS"
-                        }
-                    }
+                    class: "sl-bar",
+                    h2 { id: "settings-legacy-heading", "Settings" }
                     button {
-                        class: "text-mute hover:text-cream text-lg leading-none",
+                        class: "sl-close",
+                        r#type: "button",
+                        aria_label: "Close settings",
                         onclick: move |_| on_close.call(()),
                         "\u{00d7}"
                     }
                 }
                 div {
-                    class: "flex-1 overflow-y-auto",
-                    RtkSavingsRow {}
-                    div { class: "border-t border-gray-800" }
-                    SystemPromptSection { on_close }
-                    div { class: "border-t border-gray-800" }
-                    ProvidersAndModelsSection {}
-                    div { class: "border-t border-gray-800" }
-                    TierModelsSection {}
-                    div { class: "border-t border-gray-800" }
-                    DefaultTierSection {}
-                    div { class: "border-t border-gray-800" }
-                    DefaultReasoningEffortSection {}
-                    div { class: "border-t border-gray-800" }
-                    WebSearchSection {}
-                    div { class: "border-t border-gray-800" }
-                    ToolApprovalSection {}
-                    div { class: "border-t border-gray-800" }
-                    DisplaySection {}
-                    div { class: "border-t border-gray-800" }
-                    KeyboardSection {}
-                    div { class: "border-t border-gray-800" }
-                    DisplayNameSection {}
-                    div { class: "border-t border-gray-800" }
-                    GithubSection {}
-                    div { class: "border-t border-gray-800" }
-                    HostGrantsSection {}
-                    div { class: "border-t border-gray-800" }
-                    BackupSection {}
-                    div { class: "border-t border-gray-800" }
-                    CanvasControlsSection {}
-                    div { class: "border-t border-gray-800" }
-                    ConnectionSection {}
+                    class: "sl-body",
+                    nav {
+                        class: "sl-nav",
+                        aria_label: "Settings categories",
+                        for (group, items) in groups {
+                            div {
+                                key: "{group}",
+                                class: "sl-nav-group",
+                                p { class: "sl-nav-heading", "{group}" }
+                                for item in items {
+                                    button {
+                                        key: "{item.slug()}",
+                                        class: "sl-nav-item",
+                                        r#type: "button",
+                                        aria_current: if item == current { "page" } else { "false" },
+                                        onclick: move |_| active.set(item),
+                                        {item.label()}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    div {
+                        class: "sl-main",
+                        Panel { category: Category::Profile, active: current,
+                            DisplayNameSection {}
+                            DisplaySection {}
+                        }
+                        Panel { category: Category::Keyboard, active: current, solo: true,
+                            KeyboardSection {}
+                        }
+                        Panel { category: Category::Connection, active: current, solo: true,
+                            ConnectionSection {}
+                        }
+                        Panel { category: Category::Models, active: current,
+                            TierModelsSection {}
+                            DefaultTierSection {}
+                            DefaultReasoningEffortSection {}
+                            ProvidersAndModelsSection {}
+                        }
+                        Panel { category: Category::Instructions, active: current,
+                            SystemPromptSection { on_close }
+                        }
+                        Panel { category: Category::ToolApproval, active: current, solo: true,
+                            ToolApprovalSection {}
+                        }
+                        Panel { category: Category::WebSearch, active: current, solo: true,
+                            WebSearchSection {}
+                        }
+                        Panel { category: Category::Github, active: current, solo: true,
+                            GithubSection {}
+                        }
+                        Panel { category: Category::Network, active: current, solo: true,
+                            HostGrantsSection {}
+                        }
+                        Panel { category: Category::Runtime, active: current,
+                            div { class: "sl-card", RtkSavingsRow {} }
+                            CanvasControlsSection {}
+                            BackupSection {}
+                        }
+                    }
                 }
             }
+        }
+    }
+}
+
+/// One category's sections. Inactive panels are hidden, never unmounted.
+/// `solo` marks a panel whose single section repeats the category title.
+#[component]
+fn Panel(
+    category: Category,
+    active: Category,
+    #[props(default)] solo: bool,
+    children: Element,
+) -> Element {
+    let slug = category.slug();
+    rsx! {
+        section {
+            class: "sl-panel",
+            id: "settings-legacy-{slug}",
+            aria_labelledby: "settings-legacy-{slug}-title",
+            "data-active": if category == active { "true" } else { "false" },
+            "data-solo": if solo { "true" } else { "false" },
+            h2 { class: "sl-title", id: "settings-legacy-{slug}-title", {category.label()} }
+            {children}
         }
     }
 }
@@ -116,15 +227,33 @@ pub(super) fn SettingsSection(
 ) -> Element {
     rsx! {
         div {
-            class: "p-4 flex flex-col gap-3",
-            h4 {
-                class: "text-xs font-semibold uppercase tracking-wide text-gray-400",
-                "{title}"
-            }
+            class: "sl-section",
+            h3 { class: "sl-section-title", "{title}" }
             if let Some(description) = description {
-                p { class: "text-xs text-gray-500", "{description}" }
+                p { class: "sl-note", "{description}" }
             }
             {children}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Category;
+
+    #[test]
+    fn every_category_is_reachable_from_exactly_one_group() {
+        let all: Vec<Category> = Category::PERSONAL
+            .into_iter()
+            .chain(Category::CANVAS)
+            .collect();
+        assert_eq!(all.len(), 10);
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                assert_ne!(a, b);
+                assert_ne!(a.slug(), b.slug());
+                assert_ne!(a.label(), b.label());
+            }
         }
     }
 }

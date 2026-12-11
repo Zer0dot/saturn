@@ -9,7 +9,7 @@ use crate::helpers::provider_models::{is_builtin, supports_discovery};
 use crate::net::api;
 use dioxus::prelude::*;
 use saturn_app_client::surfaces::settings::{
-    providers::{checklist, ModelsProvidersView, ProviderIntent},
+    providers::{checklist, ModelsProvidersView, ProviderIntent, RefreshProviders},
     Category,
 };
 use state::{inputs_target, Snapshot, State};
@@ -378,7 +378,8 @@ pub fn use_sections(input: SectionsInput) -> SectionsOutput {
         Default::default()
     };
     SectionsOutput {
-        models: rsx! { ModelsProvidersView { data, on_intent: move |intent| context.intent(intent) } },
+        models: rsx! { ModelsProvidersView { data, external_refresh: true, on_intent: move |intent| context.intent(intent) } },
+        models_actions: rsx! { RefreshProviders { on_intent: move |intent| context.intent(intent) } },
         connections: connections.connections,
         overlays: connections.overlays,
         targets,

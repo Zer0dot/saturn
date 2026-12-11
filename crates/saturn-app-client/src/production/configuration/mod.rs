@@ -379,6 +379,8 @@ pub(super) fn use_configuration_with_controls(
         rsx! { p { "Select an existing agent to view its Loadout." } }
     };
     let mut settings_data = snapshot.settings.clone();
+    let category_actions =
+        (settings_data.category == Category::Models).then_some(provider_sections.models_actions);
     let category_content = match settings_data.category {
         Category::Models => Some(provider_sections.models),
         Category::Connections => Some(provider_sections.connections),
@@ -427,7 +429,7 @@ pub(super) fn use_configuration_with_controls(
     drop(snapshot);
 
     let overlays = rsx! {
-        SettingsView { data: settings_data, category_content, on_intent: on_settings, on_editor_request: request_editor,
+        SettingsView { data: settings_data, category_content, category_actions, on_intent: on_settings, on_editor_request: request_editor,
             capabilities: SettingsCapabilities {
                 categories: Some(data::live_settings_categories()),
                 forms: Some(vec![FormId::Account, FormId::Provider, FormId::Tier, FormId::Model, FormId::Instructions]),

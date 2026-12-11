@@ -280,6 +280,7 @@ pub fn use_connections(input: SectionsInput) -> SectionsOutput {
         on_guard,
         read_targets,
         models: rsx! {},
+        models_actions: rsx! {},
         overlays: rsx! {},
     }
 }

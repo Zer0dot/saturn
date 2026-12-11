@@ -1,6 +1,6 @@
 use super::state::*;
 use crate::helpers::provider_models::{
-    key_only, label_for, prefill_tiers, supports_discovery, PROVIDERS,
+    is_builtin, key_only, label_for, prefill_tiers, supports_discovery, PROVIDERS,
 };
 use crate::models::{placeholder_defaults_for, DiscoveredContextDefaults, ModelEntry, TierName};
 use saturn_app_client::surfaces::settings::providers::checklist::{
@@ -142,6 +142,110 @@ pub fn checklist_view(state: &State, snapshot: &Snapshot, row: &str) -> Option<C
     Some(view)
 }
 
+/// The provider list row whose Models box edits one registry entry.
+struct RowOwner {
+    id: String,
+    label: String,
+    /// The row is an editable provider surface; otherwise it is listed
+    /// read-only so the model's overrides stay reachable.
+    listed: bool,
+}
+
+fn models_only(slot: &str, label: String) -> RowOwner {
+    RowOwner {
+        id: format!("models-only:{slot}"),
+        label,
+        listed: false,
+    }
+}
+
+/// Maps an entry to its row by the stable custom-provider id when the server
+/// sends one, else by its backend key slot; display names only break ties for
+/// older payloads that carry no id.
+fn row_owner(state: &State, snapshot: &Snapshot, model: &ModelEntry) -> RowOwner {
+    let group_or = |fallback: &str| {
+        if model.group.is_empty() {
+            fallback.to_string()
+        } else {
+            model.group.clone()
+        }
+    };
+    if model.provider != "custom" {
+        let slot = model.provider.as_str();
+        let known = is_builtin(slot) && !key_only(slot);
+        if known && (snapshot.keys.get(slot) || state.chosen == slot) {
+            return RowOwner {
+                id: slot.to_string(),
+                label: label_for(slot).to_string(),
+                listed: true,
+            };
+        }
+        let label = if known {
+            label_for(slot).to_string()
+        } else {
+            group_or(slot)
+        };
+        return models_only(slot, label);
+    }
+    let stable = model.provider_id.as_deref().filter(|id| !id.is_empty());
+    let provider = match stable {
+        Some(id) => snapshot.custom.iter().find(|p| p.id == id),
+        None => {
+            let mut named = snapshot
+                .custom
+                .iter()
+                .filter(|p| p.display_name == model.group);
+            match (named.next(), named.next()) {
+                (Some(provider), None) => Some(provider),
+                _ => None,
+            }
+        }
+    };
+    let Some(provider) = provider else {
+        return match stable {
+            Some(id) => models_only(&format!("custom:{id}"), group_or("Custom provider")),
+            None => models_only(
+                &format!("group:{}", model.group),
+                group_or("Custom provider"),
+            ),
+        };
+    };
+    let account = |id: &str, label: &str| RowOwner {
+        id: id.into(),
+        label: label.into(),
+        listed: true,
+    };
+    match provider.managed_by.as_deref() {
+        None => RowOwner {
+            id: format!("custom:{}", provider.id),
+            label: provider.display_name.clone(),
+            listed: true,
+        },
+        // Mirrors when `provider_rows` lists the sign-in rows.
+        Some("codex")
+            if snapshot.codex.as_ref().is_some_and(|codex| {
+                codex.connected || codex.pending_login || state.chosen == "codex"
+            }) =>
+        {
+            account("codex", "ChatGPT subscription")
+        }
+        Some("claude")
+            if snapshot.claude.as_ref().is_some_and(|claude| {
+                claude.connected
+                    || claude.needs_relogin
+                    || claude.pending_login
+                    || state.chosen == "claude"
+            }) =>
+        {
+            account("claude", "Claude")
+        }
+        Some(_) => models_only(
+            &format!("custom:{}", provider.id),
+            provider.display_name.clone(),
+        ),
+    }
+}
+
 pub fn project(state: &State) -> ModelsProvidersData {
     let mut data = ModelsProvidersData {
         loaded: state.snapshot.is_some(),
@@ -155,6 +259,74 @@ pub fn project(state: &State) -> ModelsProvidersData {
     };
     let query = state.query.trim().to_lowercase();
     let matches = |value: &str| query.is_empty() || value.to_lowercase().contains(&query);
+    // Rows a search keeps for their models: a matching model (alias ids
+    // included) or an override holding an unapplied draft or an error.
+    let mut kept = std::collections::BTreeSet::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for model in &snapshot.models {
+        let owner = row_owner(state, snapshot, model);
+        if !query.is_empty()
+            && [&model.label, &model.id, &model.group, &model.genai_name]
+                .into_iter()
+                .any(|value| matches(value))
+        {
+            kept.insert(owner.id.clone());
+        }
+        let key = &model.genai_name;
+        if !model.dispatchable || !seen.insert(key.clone()) {
+            continue;
+        }
+        let baseline = snapshot
+            .context
+            .overrides
+            .get(key)
+            .cloned()
+            .unwrap_or_default();
+        let draft = state
+            .contexts
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| ContextDraft::new(baseline.clone()));
+        let defaults = placeholder_defaults_for(
+            &snapshot.context.global,
+            snapshot.context.discovered.get(key),
+            baseline.max_tokens,
+        );
+        let status = state.status(&format!("context:{key}"));
+        if status.dirty || status.error.is_some() {
+            kept.insert(owner.id.clone());
+        }
+        if !owner.listed {
+            match data.models_only.iter_mut().find(|row| row.id == owner.id) {
+                Some(row) => row.model_count += 1,
+                None => data.models_only.push(ModelsOnlyRow {
+                    id: owner.id.clone(),
+                    label: owner.label.clone(),
+                    model_count: 1,
+                }),
+            }
+        }
+        data.contexts.push(ContextRow {
+            key: key.clone(),
+            label: model.label.clone(),
+            provider: owner.id,
+            max_tokens: draft.max,
+            compact_threshold: draft.threshold,
+            retain_percent: draft.retain,
+            max_output_tokens: draft.output,
+            defaults: format!(
+                "Inherited window {}, compact {}, retained tail {} tokens, output {}",
+                defaults.max_tokens,
+                defaults.compact_threshold,
+                defaults.compact_tail_tokens,
+                output_limit_label(snapshot.context.discovered.get(key))
+            ),
+            has_override: snapshot.context.overrides.contains_key(key),
+            status,
+        });
+    }
+    data.models_only
+        .retain(|row| matches(&row.label) || kept.contains(&row.id));
     data.catalog = PROVIDERS
         .iter()
         .filter(|p| matches(p.label))
@@ -163,7 +335,9 @@ pub fn project(state: &State) -> ModelsProvidersData {
     data.builtins = PROVIDERS
         .iter()
         .map(|p| (p.id, p.label))
-        .filter(|(id, label)| (snapshot.keys.get(id) || state.chosen == *id) && matches(label))
+        .filter(|(id, label)| {
+            (snapshot.keys.get(id) || state.chosen == *id) && (matches(label) || kept.contains(*id))
+        })
         .map(|(id, label)| ProviderRow {
             key_only: key_only(id),
             id: id.to_string(),
@@ -196,7 +370,8 @@ pub fn project(state: &State) -> ModelsProvidersData {
         .filter(|provider| {
             provider.managed_by.is_none()
                 && (matches(&provider.display_name)
-                    || provider.models.iter().any(|model| matches(&model.model_id)))
+                    || provider.models.iter().any(|model| matches(&model.model_id))
+                    || kept.contains(&format!("custom:{}", provider.id)))
         })
         .map(|provider| {
             let row = format!("custom:{}", provider.id);
@@ -250,54 +425,6 @@ pub fn project(state: &State) -> ModelsProvidersData {
     }
     data.ladder = ladder(state, snapshot);
     data.selected = state.row.clone();
-    let mut seen = std::collections::BTreeSet::new();
-    data.contexts = snapshot
-        .models
-        .iter()
-        .filter(|model| {
-            model.dispatchable
-                && (matches(&model.label) || matches(&model.id) || matches(&model.group))
-        })
-        .filter_map(|model| {
-            let key = &model.genai_name;
-            if !seen.insert(key.clone()) {
-                return None;
-            }
-            let baseline = snapshot
-                .context
-                .overrides
-                .get(key)
-                .cloned()
-                .unwrap_or_default();
-            let draft = state
-                .contexts
-                .get(key)
-                .cloned()
-                .unwrap_or_else(|| ContextDraft::new(baseline.clone()));
-            let defaults = placeholder_defaults_for(
-                &snapshot.context.global,
-                snapshot.context.discovered.get(key),
-                baseline.max_tokens,
-            );
-            Some(ContextRow {
-                key: key.clone(),
-                label: model.label.clone(),
-                max_tokens: draft.max,
-                compact_threshold: draft.threshold,
-                retain_percent: draft.retain,
-                max_output_tokens: draft.output,
-                defaults: format!(
-                    "Inherited window {}, compact {}, retained tail {} tokens, output {}",
-                    defaults.max_tokens,
-                    defaults.compact_threshold,
-                    defaults.compact_tail_tokens,
-                    output_limit_label(snapshot.context.discovered.get(key))
-                ),
-                has_override: snapshot.context.overrides.contains_key(key),
-                status: state.status(&format!("context:{key}")),
-            })
-        })
-        .collect();
     data
 }
 pub fn tier(value: &str) -> Option<TierName> {
@@ -654,6 +781,167 @@ mod tests {
         assert!(super::super::actions::removal_confirmation(&state, "openai").is_none());
         let jev_like = project(&loaded(None));
         assert!(jev_like.builtins.iter().all(|r| r.checklist.is_none()));
+    }
+
+    fn entry(value: serde_json::Value) -> ModelEntry {
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn custom_entry(genai: &str, provider_id: Option<&str>, group: &str) -> ModelEntry {
+        entry(serde_json::json!({
+            "id": genai, "genai_name": genai, "provider": "custom", "provider_id": provider_id,
+            "label": genai, "group": group, "dispatchable": true,
+        }))
+    }
+
+    /// Custom providers sharing one display name, a sign-in-owned one, one
+    /// owned by an unknown manager, and models of every ownership.
+    fn with_owners() -> State {
+        let mut state = with_custom();
+        let snapshot = state.snapshot.as_mut().unwrap();
+        snapshot.keys.set("anthropic", true);
+        let provider = |id: &str, name: &str, managed: Option<&str>| {
+            let mut provider = custom_provider();
+            provider.id = id.into();
+            provider.display_name = name.into();
+            provider.managed_by = managed.map(String::from);
+            provider
+        };
+        snapshot.custom.extend([
+            provider("or2", "OpenRouter", None),
+            provider("cx", "ChatGPT", Some("codex")),
+            provider("mg", "Managed", Some("operator")),
+        ]);
+        snapshot.codex =
+            Some(serde_json::from_value(serde_json::json!({"connected": true})).unwrap());
+        snapshot.models.extend([
+            custom_entry("openai::a", Some("or"), "OpenRouter"),
+            custom_entry("openai::b", Some("or2"), "OpenRouter"),
+            custom_entry("openai_resp::c", Some("cx"), "ChatGPT"),
+            custom_entry("openai::d", Some("mg"), "Managed"),
+            custom_entry("openai::e", Some("gone"), "Gone"),
+            custom_entry("openai::f", None, "Managed"),
+            custom_entry("openai::g", None, "OpenRouter"),
+            entry(serde_json::json!({
+                "id": "mistral-x", "genai_name": "mistral-x", "provider": "mistral",
+                "label": "Mistral X", "group": "Mistral", "dispatchable": true,
+            })),
+        ]);
+        state
+    }
+
+    fn owner(data: &ModelsProvidersData, key: &str) -> String {
+        data.contexts
+            .iter()
+            .find(|context| context.key == key)
+            .map(|context| context.provider.clone())
+            .unwrap_or_else(|| panic!("no override row for {key}"))
+    }
+
+    #[test]
+    fn overrides_project_onto_rows_by_stable_provider_id_then_backend_slot() {
+        let mut state = with_owners();
+        let data = project(&state);
+        for (key, row) in [
+            ("haiku", "anthropic"),
+            // Same display name, separate providers: the id decides.
+            ("openai::a", "custom:or"),
+            ("openai::b", "custom:or2"),
+            ("openai_resp::c", "codex"),
+            ("openai::d", "models-only:custom:mg"),
+            ("openai::e", "models-only:custom:gone"),
+            // Older payloads carry no id: a unique name resolves, a shared one
+            // is never guessed.
+            ("openai::f", "models-only:custom:mg"),
+            ("openai::g", "models-only:group:OpenRouter"),
+            ("mistral-x", "models-only:mistral"),
+        ] {
+            assert_eq!(owner(&data, key), row, "{key}");
+        }
+        let models_only: Vec<_> = data
+            .models_only
+            .iter()
+            .map(|row| (row.id.as_str(), row.label.as_str(), row.model_count))
+            .collect();
+        assert_eq!(
+            models_only,
+            [
+                ("models-only:custom:mg", "Managed", 2),
+                ("models-only:custom:gone", "Gone", 1),
+                ("models-only:group:OpenRouter", "OpenRouter", 1),
+                ("models-only:mistral", "Mistral", 1),
+            ]
+        );
+        assert!(
+            data.custom
+                .iter()
+                .all(|row| row.id != "mg" && row.id != "cx"),
+            "managed providers gain no editable row"
+        );
+        let reachable = |data: &ModelsProvidersData| {
+            let rows: Vec<String> = provider_rows(data).into_iter().map(|row| row.id).collect();
+            data.contexts
+                .iter()
+                .filter(|context| !rows.contains(&context.provider))
+                .map(|context| context.key.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(reachable(&data), Vec::<String>::new());
+        // Signed out of the subscription: its models keep a read-only row.
+        state.snapshot.as_mut().unwrap().codex = None;
+        let data = project(&state);
+        assert_eq!(owner(&data, "openai_resp::c"), "models-only:custom:cx");
+        assert_eq!(reachable(&data), Vec::<String>::new());
+        state.row = "models-only:custom:cx".into();
+        let html = html(project(&state));
+        assert!(html.contains("Models only · 1 models"));
+        assert!(html.contains("openai_resp::c › Overrides"));
+        assert!(!html.contains("Remove provider…"));
+        assert!(!html.contains("type=\"password\""));
+    }
+
+    #[test]
+    fn search_keeps_rows_reachable_by_model_alias_and_unapplied_override_draft() {
+        let mut state = with_custom();
+        let snapshot = state.snapshot.as_mut().unwrap();
+        snapshot.keys.set("anthropic", true);
+        snapshot.keys.set("openai", true);
+        snapshot.models.extend([
+            // Shares haiku's genai name: one override row, two searchable ids.
+            entry(serde_json::json!({
+                "id": "anthropic::haiku-alias", "genai_name": "haiku", "provider": "anthropic",
+                "label": "Haiku alias", "dispatchable": true,
+            })),
+            custom_entry("openai::qwen/coder", Some("or"), "OpenRouter"),
+        ]);
+        state.query = "alias".into();
+        let data = project(&state);
+        let builtins: Vec<_> = data.builtins.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(builtins, ["anthropic"]);
+        assert!(data.custom.is_empty());
+        let haiku: Vec<_> = data.contexts.iter().filter(|c| c.key == "haiku").collect();
+        assert_eq!(haiku.len(), 1);
+        assert_eq!(haiku[0].provider, "anthropic");
+        // An unapplied override keeps its provider listed through the search.
+        let key = "openai::qwen/coder";
+        state.contexts.insert(
+            key.into(),
+            ContextDraft {
+                max: "9000".into(),
+                ..ContextDraft::new(Default::default())
+            },
+        );
+        assert!(state.guards.edit(&format!("context:{key}"), true));
+        let data = project(&state);
+        assert_eq!(data.custom.len(), 1);
+        let draft = data.contexts.iter().find(|c| c.key == key).unwrap();
+        assert_eq!(
+            (draft.provider.as_str(), draft.max_tokens.as_str()),
+            ("custom:or", "9000")
+        );
+        assert!(draft.status.dirty);
+        state.row = "custom:or".into();
+        assert!(html(project(&state)).contains("value=\"9000\""));
     }
 
     #[test]

@@ -47,6 +47,8 @@ pub enum SectionGuardCommand {
 
 pub struct SectionsOutput {
     pub models: Element,
+    /// Models-wide actions shown beside the category title.
+    pub models_actions: Element,
     pub connections: Element,
     pub overlays: Element,
     pub targets: Vec<SectionTarget>,
@@ -58,6 +60,7 @@ impl Default for SectionsOutput {
     fn default() -> Self {
         Self {
             models: rsx! {},
+            models_actions: rsx! {},
             connections: rsx! {},
             overlays: rsx! {},
             targets: Vec::new(),

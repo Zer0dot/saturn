@@ -6,18 +6,20 @@ use crate::models::{
 };
 use crate::net::api;
 
-/// One model's context overrides, rendered under a provider group. A chevron
-/// header reveals the four labeled inputs; blank fields fall back to globals.
+/// One model's context overrides, hosted by the provider's Models dropdown.
+/// The host picks which editor is `active`; an inactive editor renders nothing
+/// but stays mounted, so its draft inputs and any in-flight save survive a
+/// selection change. Blank fields fall back to globals.
 #[component]
 pub fn ModelRowEditor(
     model_key: String,
     concrete_id: String,
     current: Option<ModelContextOverride>,
     global: GlobalContextConfig,
+    active: bool,
 ) -> Element {
     let mut model_context = use_context::<Signal<ModelContextState>>();
     let mut toasts = use_context::<Signal<ToastState>>();
-    let mut open = use_signal(|| false);
     let mut saving = use_signal(|| false);
     let mut dirty = use_signal(|| false);
     let just_saved = use_signal(|| false);
@@ -116,7 +118,11 @@ pub fn ModelRowEditor(
         });
     };
 
-    let chevron = if open() { "\u{25be}" } else { "\u{25b8}" };
+    // Hooks above keep running while hidden; only the markup is skipped.
+    if !active {
+        return rsx! {};
+    }
+
     let caption = format!(
         "Blank keeps the global {}-token tail",
         fmt_thousands(global.compact_tail_tokens)
@@ -133,13 +139,12 @@ pub fn ModelRowEditor(
 
     rsx! {
         div {
-            class: "flex flex-col border-l border-gray-700 ml-1",
+            class: "sl-model-override-editor flex flex-col border-l border-gray-700 ml-1",
+            "data-model-key": "{model_key}",
             div {
                 class: "flex items-center gap-2 px-2 py-1.5",
-                button {
+                div {
                     class: "flex items-center gap-2 min-w-0 flex-1 text-left",
-                    onclick: move |_| open.toggle(),
-                    span { class: "text-[10px] text-mute w-2 flex-shrink-0", "{chevron}" }
                     span {
                         class: "text-xs text-cream font-mono truncate",
                         title: "{model_key}",
@@ -167,8 +172,7 @@ pub fn ModelRowEditor(
                     }
                 }
             }
-            if open() {
-                div {
+            div {
                     class: "flex flex-col gap-1.5 px-2 pb-2 pt-1",
                     div {
                         class: "flex items-center justify-between gap-3",
@@ -232,7 +236,6 @@ pub fn ModelRowEditor(
                     if let Some(ref err) = *error_msg.read() {
                         p { class: "text-xs text-red-400", "{err}" }
                     }
-                }
             }
         }
     }

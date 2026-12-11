@@ -86,6 +86,8 @@ pub struct CustomProviderDraft {
 pub struct ContextRow {
     pub key: String,
     pub label: String,
+    /// Provider list row id (see [`provider_rows`]) whose Models box edits it.
+    pub provider: String,
     pub max_tokens: String,
     pub compact_threshold: String,
     pub retain_percent: String,
@@ -93,6 +95,15 @@ pub struct ContextRow {
     pub defaults: String,
     pub has_override: bool,
     pub status: FormStatus,
+}
+/// A provider this surface cannot edit (managed elsewhere or unknown to this
+/// client) that still serves models: listed only for their overrides.
+#[derive(Clone, Default, PartialEq)]
+pub struct ModelsOnlyRow {
+    /// List row id, as [`ContextRow::provider`] names it.
+    pub id: String,
+    pub label: String,
+    pub model_count: usize,
 }
 #[derive(Clone, Default, PartialEq)]
 pub struct CodexView {
@@ -132,6 +143,8 @@ pub struct ModelsProvidersData {
     pub claude: ClaudeView,
     pub ladder: LadderData,
     pub contexts: Vec<ContextRow>,
+    /// Read-only providers whose models keep their overrides reachable.
+    pub models_only: Vec<ModelsOnlyRow>,
     /// Selected list row id (see [`provider_rows`]); empty/unknown → first.
     pub selected: String,
 }
@@ -266,26 +279,80 @@ pub fn provider_rows(data: &ModelsProvidersData) -> Vec<ListRow> {
             checked: None,
         });
     }
-    let overrides = data.contexts.iter().filter(|row| row.has_override).count();
-    rows.push(ListRow {
-        id: "contexts".into(),
-        name: "Model context overrides".into(),
-        status: match overrides {
-            0 => "No overrides".into(),
-            1 => "1 override".into(),
-            n => format!("{n} overrides"),
-        },
-        mark: "⋯".into(),
-        checked: None,
-    });
+    for row in &data.models_only {
+        if rows.iter().any(|listed| listed.id == row.id) {
+            continue;
+        }
+        rows.push(ListRow {
+            id: row.id.clone(),
+            name: row.label.clone(),
+            status: format!("Models only · {} models", row.model_count),
+            mark: mark(&row.label),
+            checked: None,
+        });
+    }
     rows
+}
+
+/// The context rows a provider's Models box offers, in catalog order.
+pub fn row_overrides(contexts: &[ContextRow], row: &str) -> Vec<ContextRow> {
+    contexts
+        .iter()
+        .filter(|context| context.provider == row)
+        .cloned()
+        .collect()
+}
+
+/// The user's choice in one provider's overrides menu: `(row, model key)`,
+/// with `None` for an explicitly closed editor.
+pub type OverridePick = (String, Option<String>);
+
+/// The override editor a provider's Models box shows: the pick made for that
+/// row, else the first override holding an unapplied draft or an error.
+pub fn open_override(
+    pick: Option<&OverridePick>,
+    row: &str,
+    overrides: &[ContextRow],
+) -> Option<String> {
+    match pick {
+        Some((picked, key)) if picked == row => key
+            .clone()
+            .filter(|key| overrides.iter().any(|context| context.key == *key)),
+        _ => overrides
+            .iter()
+            .find(|context| context.status.dirty || context.status.error.is_some())
+            .map(|context| context.key.clone()),
+    }
+}
+
+/// Menu label for one model's overrides, with its stored or draft state.
+pub fn override_label(context: &ContextRow) -> String {
+    let state = if context.status.dirty {
+        " · unsaved"
+    } else if context.has_override {
+        " · override set"
+    } else {
+        ""
+    };
+    format!("{} › Overrides{state}", context.label)
+}
+
+#[component]
+pub fn RefreshProviders(on_intent: EventHandler<ProviderIntent>) -> Element {
+    rsx! {
+        ActionButton { label: "Refresh providers", onclick: move |_| on_intent.call(ProviderIntent::Reload) }
+    }
 }
 
 #[component]
 pub fn ModelsProvidersView(
     data: ModelsProvidersData,
     on_intent: EventHandler<ProviderIntent>,
+    /// The host shows [`RefreshProviders`] beside its category title.
+    #[props(default)]
+    external_refresh: bool,
 ) -> Element {
+    let overrides_pick = use_signal(|| None::<OverridePick>);
     let rows = provider_rows(&data);
     let selected = rows
         .iter()
@@ -294,6 +361,7 @@ pub fn ModelsProvidersView(
         .map(|row| row.id.clone())
         .unwrap_or_default();
     let toolbar = rsx! {
+        h3 { "Providers" }
         input { id: "provider-search", class: "settings-input", r#type: "search", value: data.query.clone(),
             placeholder: "Search providers & models…", aria_label: "Search providers and models", autocomplete: "off", spellcheck: "false",
             oninput: move |event| on_intent.call(ProviderIntent::Query(event.value())) }
@@ -306,12 +374,13 @@ pub fn ModelsProvidersView(
             if data.codex.available { option { value: "codex", "ChatGPT subscription (Codex)" } }
         }
     };
-    let inspector = inspector(&data, &selected, on_intent);
+    let inspector = inspector(&data, &selected, overrides_pick, on_intent);
     rsx! {
         document::Stylesheet { href: asset!("/assets/ui-providers.css") }
         div { class: "providers-settings", "data-testid": "settings-providers",
-            div { class: "provider-heading", h2 { "Models & providers" }
-                ActionButton { label: "Refresh providers", onclick: move |_| on_intent.call(ProviderIntent::Reload) }
+            // Shown while loading and on error too, so a failed load can retry.
+            if !external_refresh {
+                div { class: "provider-toolbar", RefreshProviders { on_intent } }
             }
             if let Some(error) = data.error.clone() { p { class: "ui-error", role: "alert", "{error}" } }
             if !data.loaded {
@@ -327,42 +396,160 @@ pub fn ModelsProvidersView(
     }
 }
 
+/// The Models head menu that opens one model's overrides beside the list.
+#[component]
+fn OverridesMenu(
+    overrides: Vec<ContextRow>,
+    open: Option<String>,
+    /// The closed choice reads as the list the box shows.
+    closed_label: String,
+    on_pick: EventHandler<Option<String>>,
+) -> Element {
+    rsx! {
+        select { class: "settings-input provider-override-select", aria_label: "Models: open per-model overrides",
+            value: open.clone().unwrap_or_default(),
+            onchange: move |event: FormEvent| {
+                let key = event.value();
+                on_pick.call((!key.is_empty()).then_some(key));
+            },
+            option { value: "", selected: open.is_none(), "{closed_label}" }
+            for context in overrides {
+                option { key: "{context.key}", value: context.key.clone(), selected: open.as_deref() == Some(context.key.as_str()),
+                    {override_label(&context)}
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn OverrideEditor(
+    row: ContextRow,
+    on_close: EventHandler<()>,
+    on_intent: EventHandler<ProviderIntent>,
+) -> Element {
+    rsx! {
+        div { class: "provider-overrides", role: "group", aria_label: "Overrides for {row.label}", "data-context": row.key.clone(),
+            div { class: "provider-overrides-head",
+                span { class: "provider-crumb", "Models › " b { "{row.label}" } " › Overrides" }
+                button { r#type: "button", class: "ui-icon-button", aria_label: "Close overrides, back to models",
+                    onclick: move |_| on_close.call(()), "×" }
+            }
+            p { class: "settings-help", "{row.key} · {row.defaults}" }
+            for (index, label, value) in [(0usize, "Context token limit", row.max_tokens.clone()), (1, "Compact threshold tokens", row.compact_threshold.clone()), (2, "Retained history %", row.retain_percent.clone()), (3, "Max output tokens", row.max_output_tokens.clone())] {
+                Field { id: format!("context-{}-{index}", row.key), label, value, disabled: row.status.pending,
+                    oninput: { let key = row.key.clone(); move |value| on_intent.call(ProviderIntent::ContextField(key.clone(), index, value)) } }
+            }
+            p { class: "settings-help", "Blank fields inherit discovered/global values. Reset removes only this model's overrides, not history." }
+            div { class: "provider-overrides-foot",
+                ActionButton { label: "Reset overrides", disabled: !row.has_override, busy: row.status.pending,
+                    onclick: { let key = row.key.clone(); move |_| on_intent.call(ProviderIntent::ResetContext(key.clone())) } }
+                span { class: "provider-spacer" }
+                ActionButton { label: "Discard context draft", disabled: row.status.pending || !row.status.dirty,
+                    onclick: { let key = row.key.clone(); move |_| on_intent.call(ProviderIntent::Discard(format!("context:{key}"))) } }
+                ActionButton { label: "Apply context overrides", tone: ButtonTone::Primary, busy: row.status.pending, disabled: !row.status.dirty,
+                    onclick: { let key = row.key.clone(); move |_| on_intent.call(ProviderIntent::SaveContext(key.clone())) } }
+            }
+            FormFeedback { status: row.status.clone() }
+        }
+    }
+}
+
+/// One provider's Models box: its checklist or catalog, with the overrides
+/// menu in the head and the open override editor beside it.
+#[component]
+fn ProviderModels(
+    row: String,
+    overrides: Vec<ContextRow>,
+    pick: Signal<Option<OverridePick>>,
+    #[props(default)] checklist: Option<ChecklistView>,
+    /// Catalog entries listed when the provider has no checklist.
+    #[props(default)]
+    catalog: Vec<String>,
+    on_intent: EventHandler<ProviderIntent>,
+) -> Element {
+    if checklist.is_none() && catalog.is_empty() && overrides.is_empty() {
+        return rsx! {};
+    }
+    let mut pick = pick;
+    let open = open_override(pick.read().as_ref(), &row, &overrides);
+    let editor = open
+        .as_ref()
+        .and_then(|key| overrides.iter().find(|context| context.key == *key))
+        .cloned();
+    let menu_row = row.clone();
+    let menu = (!overrides.is_empty()).then(|| {
+        rsx! {
+            OverridesMenu { overrides: overrides.clone(), open: open.clone(),
+                closed_label: if checklist.is_some() { "Models: checklist only" } else { "Models: overrides closed" },
+                on_pick: move |key| pick.set(Some((menu_row.clone(), key))) }
+        }
+    });
+    let close_row = row.clone();
+    let override_open = editor.is_some().to_string();
+    rsx! {
+        div { class: "provider-mods", "data-override-open": override_open,
+            if let Some(view) = checklist {
+                ModelChecklist { view, head_actions: menu.clone(), on_intent }
+            } else {
+                div { class: "provider-models", "data-provider-models": row.clone(),
+                    div { class: "provider-models-head",
+                        h4 { "Models" }
+                        {menu}
+                    }
+                    if !catalog.is_empty() {
+                        details { summary { "View catalog models" }
+                            ul { class: "provider-model-list", for model in catalog { li { "{model}" } } }
+                        }
+                    }
+                }
+            }
+            if let Some(context) = editor {
+                OverrideEditor { row: context, on_intent,
+                    on_close: move |_| pick.set(Some((close_row.clone(), None))) }
+            }
+        }
+    }
+}
+
 fn inspector(
     data: &ModelsProvidersData,
     selected: &str,
+    pick: Signal<Option<OverridePick>>,
     on_intent: EventHandler<ProviderIntent>,
 ) -> Element {
+    let overrides = row_overrides(&data.contexts, selected);
     if let Some(row) = data.builtins.iter().find(|row| row.id == selected).cloned() {
         return rsx! {
             section { class: "provider-card", key: "{row.id}", "data-provider": row.id.clone(),
-                h3 { "{row.label}" }
-                p { class: "settings-help", if row.configured { "Key configured · not connection-tested" } else { "No key configured" }
-                    if !row.key_only { " · {row.model_count} catalog models" } }
+                div { class: "provider-card-head",
+                    h3 { "{row.label}" }
+                    span { class: "settings-badge", "data-state": if row.configured { "ok" } else { "none" },
+                        if row.configured { "Key configured · not connection-tested" } else { "No key configured" } }
+                    if !row.key_only { span { class: "settings-badge", "{row.model_count} catalog models" } }
+                }
                 if row.key_only {
                     p { class: "settings-help", "Scores auto-mode tool calls (Settings → Tool approval); serves no models." }
                 }
-                p { class: "settings-help", "Keys are write-only. Saved means configured, not verified. Provider changes apply to later model requests." }
-                Field { id: format!("provider-key-{}", row.id), label: "New API key", value: row.key.clone(), secret: true,
-                    disabled: row.status.pending, oninput: { let id = row.id.clone(); move |value| on_intent.call(ProviderIntent::Key(id.clone(), value)) } }
-                div { class: "ui-actions",
-                    ActionButton { label: "Apply key", disabled: row.key.trim().is_empty(), busy: row.status.pending,
+                div { class: "provider-keyrow",
+                    Field { id: format!("provider-key-{}", row.id), label: "New API key", value: row.key.clone(), secret: true,
+                        disabled: row.status.pending, oninput: { let id = row.id.clone(); move |value| on_intent.call(ProviderIntent::Key(id.clone(), value)) } }
+                    ActionButton { label: "Apply key", tone: ButtonTone::Primary, disabled: row.key.trim().is_empty(), busy: row.status.pending,
                         onclick: { let id = row.id.clone(); move |_| on_intent.call(ProviderIntent::SaveKey(id.clone())) } }
                     ActionButton { label: "Discard key draft", disabled: !row.status.dirty || row.status.pending,
                         onclick: { let id = row.id.clone(); move |_| on_intent.call(ProviderIntent::Discard(format!("provider:{id}"))) } }
                     if row.configured {
+                        span { class: "provider-spacer" }
                         if row.can_discover && row.checklist.is_none() { ActionButton { label: "Refresh models", disabled: row.status.pending,
                             onclick: { let id = row.id.clone(); move |_| on_intent.call(ProviderIntent::Discover(id.clone())) } } }
                         ActionButton { label: "Remove stored key…", tone: ButtonTone::Danger, disabled: row.status.pending,
                             onclick: { let id = row.id.clone(); move |_| on_intent.call(ProviderIntent::RemoveKey(id.clone())) } }
                     }
                 }
+                p { class: "settings-help", "Keys are write-only. Saved means configured, not verified. Provider changes apply to later model requests." }
                 FormFeedback { status: row.status.clone() }
-                if let Some(view) = row.checklist.clone() {
-                    ModelChecklist { view, on_intent }
-                } else if !row.key_only {
-                    details { summary { "View catalog models" }
-                        ul { class: "provider-model-list", for model in row.models { li { "{model}" } } }
-                    }
+                if !row.key_only {
+                    ProviderModels { row: row.id.clone(), overrides, pick, checklist: row.checklist.clone(), catalog: row.models.clone(), on_intent }
                 }
             }
         };
@@ -375,24 +562,29 @@ fn inspector(
         return rsx! {
             section { class: "provider-card", key: "{row.id}", "data-custom-provider": row.id.clone(),
                 div { class: "provider-card-head",
-                    div { class: "provider-card-title",
-                        h3 { "{row.label}" }
-                        p { class: "settings-help", "{row.url} · {row.protocol} protocol · "
-                            if row.configured { span { class: "provider-key-ok", "Key configured" } } else { "Keyless" } }
+                    h3 { "{row.label}" }
+                    span { class: "settings-badge", "data-state": if row.configured { "ok" } else { "none" },
+                        if row.configured { "Key configured" } else { "Keyless" } }
+                    span { class: "settings-badge", "Custom" }
+                }
+                dl { class: "provider-facts",
+                    dt { "Endpoint" } dd { code { "{row.url}" } }
+                    dt { "Protocol" } dd { "{row.protocol}" }
+                }
+                div { class: "provider-keyrow",
+                    label { class: "provider-field", r#for: format!("custom-key-{}", row.id), span { "Replace API key" }
+                        input { id: format!("custom-key-{}", row.id), class: "settings-input", r#type: "password", value: row.key.clone(),
+                            autocomplete: "off", spellcheck: "false", disabled: row.status.pending,
+                            oninput: { let id = row.id.clone(); move |event: FormEvent| on_intent.call(ProviderIntent::CustomKey(id.clone(), event.value())) } }
                     }
+                    ActionButton { label: "Apply", tone: ButtonTone::Primary, aria_label: "Apply replacement key".to_string(), busy: row.status.pending, disabled: row.key.trim().is_empty(),
+                        onclick: { let id = row.id.clone(); move |_| on_intent.call(ProviderIntent::SaveCustomKey(id.clone())) } }
+                    span { class: "provider-spacer" }
                     ActionButton { label: "Remove provider…", tone: ButtonTone::Danger, disabled: row.status.pending,
                         onclick: { let id = row.id.clone(); move |_| on_intent.call(ProviderIntent::RemoveCustom(id.clone())) } }
                 }
-                div { class: "provider-keyrow",
-                    input { id: format!("custom-key-{}", row.id), class: "settings-input", r#type: "password", value: row.key.clone(),
-                        placeholder: "Replace API key", aria_label: "Replace API key", autocomplete: "off", spellcheck: "false",
-                        disabled: row.status.pending,
-                        oninput: { let id = row.id.clone(); move |event: FormEvent| on_intent.call(ProviderIntent::CustomKey(id.clone(), event.value())) } }
-                    ActionButton { label: "Apply", aria_label: "Apply replacement key".to_string(), busy: row.status.pending, disabled: row.key.trim().is_empty(),
-                        onclick: { let id = row.id.clone(); move |_| on_intent.call(ProviderIntent::SaveCustomKey(id.clone())) } }
-                }
                 FormFeedback { status: row.status.clone() }
-                ModelChecklist { view: row.checklist.clone(), on_intent }
+                ProviderModels { row: format!("custom:{}", row.id), overrides, pick, checklist: row.checklist.clone(), on_intent }
             }
         };
     }
@@ -466,6 +658,7 @@ fn inspector(
                             onclick: move |_| on_intent.call(ProviderIntent::CodexComplete) }
                     }
                     FormFeedback { status: codex.status.clone() }
+                    ProviderModels { row: "codex", overrides, pick, on_intent }
                 }
             }
         }
@@ -498,37 +691,29 @@ fn inspector(
                             onclick: move |_| on_intent.call(ProviderIntent::ClaudeComplete) }
                     }
                     FormFeedback { status: claude.status.clone() }
+                    ProviderModels { row: "claude", overrides, pick, on_intent }
                 }
             }
         }
-        "contexts" => {
-            let contexts = data.contexts.clone();
-            rsx! {
-                section { class: "provider-card", h3 { "Model context overrides" }
-                    p { class: "settings-help", "Blank fields inherit discovered/global values. Reset removes only this model's overrides, not history." }
-                    if contexts.is_empty() { p { class: "settings-help", "No dispatchable models match." } }
-                    for row in contexts {
-                        details { class: "provider-context", key: "{row.key}", summary { "{row.label}" }
-                            p { class: "settings-help", "{row.key} · {row.defaults}" }
-                            for (index, label, value) in [(0usize, "Context token limit", row.max_tokens.clone()), (1, "Compact threshold tokens", row.compact_threshold.clone()), (2, "Retained history %", row.retain_percent.clone()), (3, "Max output tokens", row.max_output_tokens.clone())] {
-                                Field { id: format!("context-{}-{index}", row.key), label, value, disabled: row.status.pending,
-                                    oninput: { let key = row.key.clone(); move |value| on_intent.call(ProviderIntent::ContextField(key.clone(), index, value)) } }
-                            }
-                            div { class: "ui-actions",
-                                ActionButton { label: "Apply context overrides", busy: row.status.pending, disabled: !row.status.dirty,
-                                    onclick: { let key = row.key.clone(); move |_| on_intent.call(ProviderIntent::SaveContext(key.clone())) } }
-                                ActionButton { label: "Discard context draft", disabled: row.status.pending || !row.status.dirty,
-                                    onclick: { let key = row.key.clone(); move |_| on_intent.call(ProviderIntent::Discard(format!("context:{key}"))) } }
-                                ActionButton { label: "Reset overrides", disabled: !row.has_override, busy: row.status.pending,
-                                    onclick: { let key = row.key.clone(); move |_| on_intent.call(ProviderIntent::ResetContext(key.clone())) } }
-                            }
-                            FormFeedback { status: row.status.clone() }
-                        }
+        _ => match data
+            .models_only
+            .iter()
+            .find(|row| row.id == selected)
+            .cloned()
+        {
+            Some(row) => rsx! {
+                section { class: "provider-card", key: "{row.id}", "data-models-only": row.id.clone(),
+                    div { class: "provider-card-head",
+                        h3 { "{row.label}" }
+                        span { class: "settings-badge", "Read only" }
+                        span { class: "settings-badge", "{row.model_count} models" }
                     }
+                    p { class: "settings-help", "This provider's sign-in, key and model list are managed elsewhere. Only per-model overrides are edited here." }
+                    ProviderModels { row: row.id.clone(), overrides, pick, on_intent }
                 }
-            }
-        }
-        _ => rsx! { p { class: "settings-help", "Choose a provider." } },
+            },
+            None => rsx! { p { class: "settings-help", "Choose a provider." } },
+        },
     }
 }
 

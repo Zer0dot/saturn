@@ -151,18 +151,28 @@ fn sync_all(c: JevCutoffs) {
     sync_input(BLOCK_NUM, c.block_at);
 }
 
-/// Jev's allow/block cutoffs on one zoned bar, with the LLM layer toggle.
+/// Jev's allow/block cutoffs on one zoned bar, with the LLM layer toggle
+/// unless `hide_toggle` is set.
 /// The owner applies `on_toggle` and replays its cutoffs via `cutoffs`.
 #[component]
 pub fn JevThresholds(
     cutoffs: JevCutoffs,
     llm_on: bool,
     #[props(default)] disabled: bool,
+    /// Drops the built-in LLM toggle when the owner renders its own.
+    #[props(default)]
+    hide_toggle: bool,
     on_cutoffs: EventHandler<JevCutoffs>,
     on_toggle: EventHandler<bool>,
 ) -> Element {
     let mut from_stack = use_signal(|| false);
     let mut error = use_signal(|| None::<&'static str>);
+    // A toggle outside this component clears a stale input error too.
+    use_effect(use_reactive((&llm_on,), move |(_llm_on,)| {
+        if error.peek().is_some() {
+            error.set(None);
+        }
+    }));
     // Inputs can fire again before the owner re-renders with new props.
     let mut live = use_signal(|| cutoffs);
     use_effect(use_reactive((&cutoffs,), move |(cutoffs,)| {
@@ -200,19 +210,21 @@ pub fn JevThresholds(
             "data-testid": "jev-thresholds",
             div {
                 class: "jev-picker-head",
-                h4 { class: "jev-picker-title", "Jev thresholds" }
-                label { class: "jev-toggle-label", r#for: "jev-llm-toggle", "LLM second layer" }
-                button {
-                    id: "jev-llm-toggle",
-                    r#type: "button",
-                    class: "jev-toggle",
-                    disabled,
-                    aria_pressed: "{llm_on}",
-                    onclick: move |_| {
-                        error.set(None);
-                        on_toggle.call(!llm_on);
-                    },
-                    span { class: "jev-toggle-knob" }
+                h4 { class: "jev-picker-title", if hide_toggle { "Thresholds" } else { "Jev thresholds" } }
+                if !hide_toggle {
+                    label { class: "jev-toggle-label", r#for: "jev-llm-toggle", "LLM second layer" }
+                    button {
+                        id: "jev-llm-toggle",
+                        r#type: "button",
+                        class: "jev-toggle",
+                        disabled,
+                        aria_pressed: "{llm_on}",
+                        onclick: move |_| {
+                            error.set(None);
+                            on_toggle.call(!llm_on);
+                        },
+                        span { class: "jev-toggle-knob" }
+                    }
                 }
             }
             div {

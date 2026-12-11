@@ -17,6 +17,22 @@
 .settings-split-empty{padding:16px 12px;color:var(--ui-muted)}
 .settings-split-inspector{padding:14px 16px;min-width:0;overflow-wrap:anywhere;display:grid;gap:12px;align-content:start}
 .settings-split-back{display:none;justify-self:start;border:0;background:transparent;color:var(--ui-accent);padding:4px 0;cursor:pointer}
+.settings-split{border-radius:10px;background:var(--ui-surface)}
+.settings-split-list{border-bottom-left-radius:10px;overflow:hidden}
+.settings-split-toolbar{padding:10px 12px}
+.settings-split-toolbar h3{margin:0 4px 0 0;font-size:14px;font-weight:600;white-space:nowrap}
+.settings-split-row{padding:8px 12px}
+.settings-split-row:hover{background:var(--ui-raised)}
+.settings-split-mark{background:var(--ui-raised)}
+.settings-split-row:focus-visible{outline-offset:-2px}
+.settings-split-item:last-child{border-bottom:0}
+.settings-split-inspector{padding:16px 20px 20px}
+/* Providers: the list scrolls inside the height the inspector sets. */
+@media(min-width:821px){
+#providers-split{min-height:344px}
+#providers-split .settings-split-list{position:relative}
+#providers-split .settings-split-rows{position:absolute;inset:0;max-height:none}
+}
 @media(max-width:820px){
 .settings-split{grid-template-columns:minmax(0,1fr)}
 .settings-split-list{border-right:0}
@@ -24,4 +40,5 @@
 .settings-split[data-drilled=false] .settings-split-inspector{display:none}
 .settings-split[data-drilled=true] .settings-split-list,.settings-split[data-drilled=true] .settings-split-toolbar{display:none}
 .settings-split-back{display:inline-block}
+.settings-split-inspector{padding:14px 16px 16px}
 }

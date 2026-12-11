@@ -75,6 +75,9 @@ pub fn SettingsView(
     on_editor_request: EventHandler<EditorRequest>,
     #[props(default)] capabilities: SettingsCapabilities,
     #[props(default)] category_content: Option<Element>,
+    /// Category-wide actions shown beside the category title.
+    #[props(default)]
+    category_actions: Option<Element>,
 ) -> Element {
     let category = data.category;
     let categories: Vec<_> = Category::ALL
@@ -123,7 +126,7 @@ pub fn SettingsView(
                     }
                     main { class: "ui-settings-content settings-content",
                         if !data.query.trim().is_empty() {
-                            h2 { "Search settings" }
+                            header { class: "settings-page-head", h2 { "Search settings" } }
                             if search_results.is_empty() { p { class: "ui-secondary", "No matching controls" } }
                             for result in search_results {
                                 button { class: "settings-search-result", r#type: "button",
@@ -132,7 +135,14 @@ pub fn SettingsView(
                                 }
                             }
                         } else {
-                            h2 { "{category.label()}" }
+                            header { class: "settings-page-head",
+                                h2 { "{category.label()}" }
+                                if capabilities.allows(category) {
+                                    if let Some(actions) = category_actions.clone() {
+                                        div { class: "settings-page-actions", {actions} }
+                                    }
+                                }
+                            }
                             if readonly { p { class: "settings-scope", "Canvas configuration · Read only" } }
                             if !capabilities.allows(category) {
                                 p { class: "ui-secondary", "Not available on this backend" }

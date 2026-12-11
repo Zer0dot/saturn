@@ -178,6 +178,7 @@ pub fn normalize_judge_instructions(draft: &str) -> Result<String, String> {
 
 /// How judgment runs for this key and layer setting; `None` when calls
 /// needing judgment are always denied.
+#[cfg(any(feature = "ui-production", test))]
 pub fn judgment_summary(jev_key: bool, layer: &SecondLayerSettings) -> Option<&'static str> {
     match (jev_key, layer.enabled) {
         (true, true) => {

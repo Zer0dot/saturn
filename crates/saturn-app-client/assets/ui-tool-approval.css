@@ -1,0 +1,57 @@
+/* Tool approval: numbered flow a judged call passes through, with side cards. */
+.saturn-ui .tool-approval-settings[data-layout=flow]{display:grid;gap:16px;min-width:0;max-width:1120px;container-type:inline-size}
+.ta-top{display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px;min-width:0}
+.ta-top p{flex:1 1 220px;min-width:0;margin:0;overflow-wrap:anywhere}
+.ta-top .ui-button{margin-left:auto}
+.ta-layout{display:grid;gap:24px;align-items:start;min-width:0}
+.ta-side{display:grid;gap:16px;align-content:start;min-width:0}
+@container (min-width:900px){
+.ta-layout{grid-template-columns:minmax(0,1.2fr) minmax(300px,1fr);gap:24px 40px}
+}
+
+/* Stages */
+.saturn-ui .ta-flow{display:grid;margin:0;padding:0;list-style:none;min-width:0;counter-reset:ta-stage}
+.ta-stage{position:relative;display:grid;gap:8px;align-content:start;min-width:0;padding:0 0 20px 40px}
+.ta-stage>*{min-width:0;margin-top:0;margin-bottom:0}
+/* Unnumbered marker by default; only live Auto steps (data-step) count. */
+.ta-stage::before{content:"";position:absolute;left:7px;top:15px;box-sizing:border-box;width:10px;height:10px;border:1px solid var(--ui-border);border-radius:50%;background:var(--ui-panel)}
+.ta-stage::after{content:"";position:absolute;left:12px;top:38px;bottom:-2px;width:1px;background:var(--ui-divider)}
+.ta-stage[data-inactive=true]::before{border-style:dashed}
+.ta-flow[data-flow=auto] .ta-stage[data-step]{counter-increment:ta-stage}
+.ta-flow[data-flow=auto] .ta-stage[data-step]::before{content:counter(ta-stage);left:0;top:8px;display:grid;place-items:center;width:24px;height:24px;font-size:12px;font-weight:600}
+.ta-head{display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px;min-height:40px}
+.saturn-ui .ta-head h3{margin:0;font-size:inherit;font-weight:600}
+.ta-head h3 label{cursor:pointer}
+.ta-note{color:var(--ui-muted);font-size:12px}
+.ta-head>.ui-button,.ta-head>.ui-toggle{margin-left:auto}
+.ta-end{position:relative;min-width:0;padding-left:40px}
+.ta-end::before{content:"";position:absolute;left:7px;top:5px;width:10px;height:10px;border-radius:50%;background:var(--ui-border)}
+.ta-end strong{font-weight:600}
+
+/* Mode selector */
+.saturn-ui .ta-modes{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:8px;min-width:0;margin:0;padding:0;border:0}
+.ta-modes label{display:flex;align-items:flex-start;gap:10px;min-width:0;padding:8px 10px;border:1px solid var(--ui-border);border-radius:var(--ui-radius-control);background:var(--ui-bg);cursor:pointer}
+.ta-modes label:has(input:checked){border-color:var(--ui-accent);background:var(--ui-selected)}
+.ta-modes label:has(input:disabled){cursor:default;opacity:.6}
+.ta-modes label:has(input:focus-visible){outline:2px solid var(--ui-focus);outline-offset:1px}
+.saturn-ui .ta-modes input{flex:none;margin:3px 0 0;accent-color:var(--ui-accent)}
+.ta-modes span{display:grid;gap:2px;min-width:0;overflow-wrap:anywhere}
+.ta-modes small{color:var(--ui-muted);font-size:12px}
+
+/* Stage bodies */
+.ta-layer{display:grid;gap:12px;min-width:0}
+.ta-layer>*{margin:0;min-width:0}
+.ta-layer .provider-field{display:grid;gap:6px}
+.saturn-ui .ta-layer select.settings-input{width:100%;min-width:0}
+
+/* Side cards */
+.ta-card{display:grid;gap:8px;min-width:0;padding:14px 16px 16px;border:1px solid var(--ui-divider);border-radius:8px;background:var(--ui-bg)}
+.ta-card>*{margin:0;min-width:0}
+.ta-card label{font-weight:600}
+.saturn-ui .ta-card textarea.settings-input{display:block;box-sizing:border-box;width:100%;min-width:0;min-height:120px;resize:vertical;line-height:1.6}
+.ta-apply{display:flex;align-items:center;flex-wrap:wrap;justify-content:flex-end;gap:8px;min-width:0;padding-top:12px;border-top:1px solid var(--ui-divider)}
+.ta-apply .provider-feedback{flex:1 1 180px;min-width:0;min-height:0}
+@media(max-width:640px){
+.ta-stage,.ta-end{padding-left:34px}
+.ta-top .ui-button,.ta-head>.ui-button{margin-left:0}
+}

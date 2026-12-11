@@ -1019,13 +1019,24 @@ mod tests {
         assert!(html.contains("Allow below 0.3"));
         assert!(html.contains("Block at 0.75 or above"));
         assert!(html.contains("Reset to defaults"));
-        assert!(!html.contains("tool-approval-second-layer"));
+        let toggle = |html: &str| -> bool {
+            let (_, attributes) = html
+                .split_once("id=\"tool-approval-second-layer\"")
+                .unwrap();
+            attributes
+                .split_once('>')
+                .unwrap()
+                .0
+                .contains("checked=true")
+        };
+        assert!(toggle(&html));
+        assert!(!html.contains("id=\"jev-llm-toggle\""));
         state.edit(ToolApprovalIntent::LayerEnabled(false));
         let html = render(project(&state, &models(), &tiers(), 0));
         assert!(!html.contains("jev-allow-below"));
         assert!(!html.contains("jev-allow-range"));
         assert!(html.contains("id=\"jev-block-at\""));
-        assert!(html.contains("aria-pressed=\"false\""));
+        assert!(!toggle(&html));
     }
 
     #[test]

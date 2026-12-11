@@ -97,3 +97,77 @@
     .saturn-ui.settings-lane .settings-split-toolbar:has(.settings-inventory-oneline) input[type=search] { flex: 1 1 100%; max-width: none; }
     .saturn-ui.settings-lane .settings-split-toolbar .settings-inventory-oneline .settings-filter { flex: 1 1 calc(50% - 4px); max-width: none; }
 }
+
+/* Pipeline: one calm shell, card, type and control scale for every category. */
+@media (min-width: 641px) {
+    .saturn-ui.ui-dialog.ui-settings-dialog.settings-lane { width: min(1180px, calc(100vw - 48px)); }
+}
+.saturn-ui.settings-lane .ui-settings-layout { grid-template-columns: 204px minmax(0, 1fr); }
+.saturn-ui.settings-lane .settings-searchbar { padding: 10px 20px; background: var(--ui-bg); }
+.saturn-ui.settings-lane .settings-searchbar .settings-input { max-width: 420px; }
+.saturn-ui.settings-lane .settings-navigation { padding: 16px 12px; background: var(--ui-bg); }
+.saturn-ui.settings-lane .ui-nav-group { margin: 0 10px 6px; font-size: 11px; font-weight: 600; letter-spacing: .05em; }
+.saturn-ui.settings-lane .ui-nav-group:not(:first-child) { margin-top: 20px; }
+.saturn-ui.settings-lane .ui-nav-button { padding: 7px 10px; color: var(--ui-muted); }
+.saturn-ui.settings-lane .ui-nav-button:hover,
+.saturn-ui.settings-lane .ui-nav-button[aria-current="page"] { color: var(--ui-text); }
+.saturn-ui.settings-lane :is(button, input, textarea, select, summary, a):focus-visible { outline: 2px solid var(--ui-focus); outline-offset: 2px; }
+.saturn-ui.settings-lane .settings-content { padding: 22px 28px 32px; }
+.saturn-ui.settings-lane .settings-page-head { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; min-height: 32px; margin: 0 0 16px; }
+.saturn-ui.settings-lane .settings-page-head h2 { margin: 0 auto 0 0; font-size: 18px; font-weight: 600; }
+.saturn-ui.settings-lane .settings-page-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.saturn-ui.settings-lane .settings-scope { margin: -8px 0 16px; font-size: 12px; }
+.saturn-ui.settings-lane .settings-content h3 { margin: 0; font-size: 14px; font-weight: 600; }
+.saturn-ui.settings-lane .ui-button,
+.saturn-ui.settings-lane .ui-select,
+.saturn-ui.settings-lane .settings-input { min-height: 32px; padding-top: 5px; padding-bottom: 5px; }
+.saturn-ui.settings-lane .settings-category-page { display: grid; gap: 16px; min-width: 0; align-content: start; }
+.saturn-ui.settings-lane .settings-category-page > * { min-width: 0; }
+.saturn-ui.settings-lane .settings-category-page > :is(p, .settings-action-row, .ui-actions) { margin: 0; }
+.saturn-ui.settings-lane .settings-section { display: grid; gap: 10px; align-content: start; min-width: 0; max-width: 760px; margin: 0; padding: 16px 18px; border: 1px solid var(--ui-divider); border-radius: 10px; background: var(--ui-surface); scroll-margin: 16px; }
+.saturn-ui.settings-lane .settings-section > * { min-width: 0; }
+.saturn-ui.settings-lane .settings-section > :is(p, .settings-field, .settings-action-row, .settings-caption, .settings-card) { margin: 0; }
+.saturn-ui.settings-lane .settings-section > :is(.ui-button, .settings-badge, .settings-avatar) { justify-self: start; }
+.saturn-ui.settings-lane .settings-section > .ui-actions { margin-left: 0; justify-content: flex-end; flex-wrap: wrap; }
+.saturn-ui.settings-lane .settings-section > label { color: var(--ui-muted); font-size: 12px; }
+.saturn-ui.settings-lane .settings-section > .ui-setting-row { padding: 10px 0; }
+.saturn-ui.settings-lane .settings-section > .ui-setting-row:first-child { padding-top: 0; }
+.saturn-ui.settings-lane .settings-section > .ui-setting-row:last-child { padding-bottom: 0; border-bottom: 0; }
+.saturn-ui.settings-lane .settings-section > summary { cursor: pointer; font-weight: 600; }
+.saturn-ui.settings-lane .settings-section .ui-secondary,
+.saturn-ui.settings-lane .settings-help { margin: 0; color: var(--ui-muted); font-size: 12px; }
+.saturn-ui.settings-lane .settings-section:has(> .settings-split) { max-width: none; padding: 0; border: 0; background: transparent; }
+.saturn-ui.settings-lane .settings-section.production-files { max-width: none; }
+.saturn-ui.settings-lane details.settings-section { display: block; }
+.saturn-ui.settings-lane details.settings-section > summary ~ * { margin-top: 10px; }
+.saturn-ui.settings-lane .production-preferences > label { margin: 6px 0 -4px; }
+.saturn-ui.settings-lane .settings-highlight { outline-offset: 2px; }
+.saturn-ui.settings-lane .settings-card { border-radius: 8px; background: var(--ui-panel); }
+.saturn-ui.settings-lane .settings-badge { padding: 2px 9px; border-radius: 99px; font-size: 11.5px; white-space: nowrap; }
+.saturn-ui.settings-lane .settings-caption { margin: 0; font-size: 12px; }
+.saturn-ui.settings-lane .settings-step { display: inline-grid; place-items: center; flex: none; width: 20px; height: 20px; border: 1px solid var(--ui-border); border-radius: 50%; color: var(--ui-text); font-size: 11px; font-weight: 600; font-style: normal; }
+.saturn-ui.settings-lane .ui-base { margin-top: 2px; font-size: 12px; }
+.saturn-ui.settings-lane .ui-base > summary { color: var(--ui-muted); }
+.saturn-ui.settings-lane .ui-base > p { margin: 8px 0 0; padding: 8px 12px; border-left: 2px solid var(--ui-border); border-radius: 0 6px 6px 0; background: var(--ui-bg); }
+.saturn-ui.settings-lane .ui-disclosure { margin: 0; border-radius: 8px; background: var(--ui-bg); }
+.saturn-ui.settings-lane .ui-disclosure-title { font-weight: 600; }
+.saturn-ui.settings-lane .settings-inventory-detail { display: grid; gap: 12px; align-content: start; margin-top: 0; }
+.saturn-ui.settings-lane .settings-inventory-detail > * { min-width: 0; margin-top: 0; margin-bottom: 0; }
+.saturn-ui.settings-lane .settings-inventory-detail > .ui-button { justify-self: start; }
+.saturn-ui.settings-lane .settings-inventory-detail .settings-card-heading h3 { margin: 0; }
+.saturn-ui.settings-lane .settings-inventory-detail .settings-facts { margin: 0; }
+.saturn-ui.settings-lane .settings-search-result { padding: 10px 12px; border-radius: 6px; }
+.saturn-ui.settings-lane .settings-status { padding: 4px 20px; background: var(--ui-bg); font-size: 12px; }
+.saturn-ui.settings-lane .settings-status p { margin: 2px 0; }
+.saturn-ui.settings-lane .ui-close-guard { background: var(--ui-bg); }
+.saturn-ui.settings-lane .settings-dialog-body { display: grid; gap: 12px; }
+.saturn-ui.settings-lane .settings-dialog-body > * { margin-top: 0; margin-bottom: 0; }
+@media (max-width: 820px) {
+    .saturn-ui.settings-lane .ui-settings-layout { grid-template-columns: minmax(0, 1fr); }
+    .saturn-ui.settings-lane .settings-navigation { padding: 0; }
+}
+@media (max-width: 640px) {
+    .saturn-ui.settings-lane .settings-content { padding: 16px 16px 24px; }
+    .saturn-ui.settings-lane .settings-section { padding: 14px; }
+    .saturn-ui.settings-lane .settings-searchbar .settings-input { max-width: none; }
+}

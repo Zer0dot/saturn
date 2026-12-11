@@ -19,7 +19,10 @@ pub fn DefaultReasoningEffortSection() -> Element {
         SettingsSection {
             title: "Default Reasoning Effort", description: "Thinking budget for agents that don't override it. No effect on models without reasoning.",
             div {
-                class: "flex gap-2",
+                class: "sl-seg",
+                role: "group",
+                aria_label: "Default reasoning effort",
+                "data-wrap": "true",
                 for (effort, _) in EFFORTS {
                     DefaultReasoningEffortButton { effort: effort.to_string(), current: current.clone() }
                 }
@@ -40,8 +43,9 @@ fn DefaultReasoningEffortButton(effort: String, current: String) -> Element {
 
     rsx! {
         button {
-            class: "flex-1 text-xs px-3 py-1.5 rounded border transition-colors disabled:opacity-50 flex items-center justify-center gap-1",
-            class: if is_current { "border-gold text-gold bg-gold/10" } else { "border-gray-700 text-mute hover:text-cream hover:border-gray-600" },
+            class: "sl-seg-btn",
+            r#type: "button",
+            aria_pressed: if is_current { "true" } else { "false" },
             disabled: saving() || is_current,
             onclick: move |_| {
                 if saving() { return; }

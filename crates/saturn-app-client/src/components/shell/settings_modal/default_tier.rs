@@ -15,7 +15,9 @@ pub fn DefaultTierSection() -> Element {
         SettingsSection {
             title: "Default Tier", description: "Tier used by agents that don't pin a model.",
             div {
-                class: "flex gap-2",
+                class: "sl-seg",
+                role: "group",
+                aria_label: "Default tier",
                 DefaultTierButton { tier: TierName::Cheap,    current }
                 DefaultTierButton { tier: TierName::Normal,   current }
                 DefaultTierButton { tier: TierName::Powerful, current }
@@ -54,8 +56,9 @@ fn DefaultTierButton(tier: TierName, current: TierName) -> Element {
 
     rsx! {
         button {
-            class: "flex-1 text-xs px-3 py-1.5 rounded border transition-colors disabled:opacity-50 flex items-center justify-center gap-1",
-            class: if is_current { "border-gold text-gold bg-gold/10" } else { "border-gray-700 text-mute hover:text-cream hover:border-gray-600" },
+            class: "sl-seg-btn",
+            r#type: "button",
+            aria_pressed: if is_current { "true" } else { "false" },
             disabled: saving() || is_current,
             onclick: move |_| {
                 if saving() { return; }

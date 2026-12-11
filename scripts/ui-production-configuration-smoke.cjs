@@ -63,7 +63,9 @@ async function until(read,predicate,label){const end=Date.now()+12000;do{const v
   await page.getByRole('button',{name:'Open Settings',exact:true}).click();
   const settings=page.getByRole('dialog',{name:'Settings',exact:true});await settings.waitFor();
   await until(()=>settings.evaluate(node=>getComputedStyle(node).backgroundColor),v=>v==='rgb(17, 18, 19)','Settings foundation styles');
-  const box=await settings.boundingBox();assert.ok(box.x>0 && box.y>0 && Math.abs(box.width-960)<1,'styled centered bounded Settings, not an unstyled white native dialog');
+  const box=await settings.boundingBox(),{width}=page.viewportSize();
+  assert.ok(box && box.y>0 && box.width>900 && box.width<=width-48 && Math.abs(box.x-(width-box.width)/2)<1,
+    'desktop Settings is wide, centered and keeps viewport gutters');
   assert.equal(await settings.getByRole('button',{name:'Account',exact:true}).count(),1);
   assert.equal(await settings.getByRole('button',{name:'Models & providers',exact:true}).count(),1);
   await settings.getByRole('button',{name:'Instructions',exact:true}).click();
