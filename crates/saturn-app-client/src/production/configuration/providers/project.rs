@@ -306,21 +306,29 @@ pub fn project(state: &State) -> ModelsProvidersData {
                 }),
             }
         }
+        let model_id = if owner.id.starts_with("custom:") {
+            model
+                .id
+                .split_once("::")
+                .map_or(model.id.as_str(), |(_, raw)| raw)
+        } else {
+            &model.id
+        };
         data.contexts.push(ContextRow {
             key: key.clone(),
+            model_id: model_id.to_string(),
             label: model.label.clone(),
             provider: owner.id,
             max_tokens: draft.max,
             compact_threshold: draft.threshold,
             retain_percent: draft.retain,
             max_output_tokens: draft.output,
-            defaults: format!(
-                "Inherited window {}, compact {}, retained tail {} tokens, output {}",
-                defaults.max_tokens,
-                defaults.compact_threshold,
-                defaults.compact_tail_tokens,
-                output_limit_label(snapshot.context.discovered.get(key))
-            ),
+            inherited: [
+                format!("Inherited · {}", defaults.max_tokens),
+                format!("Inherited · {}", defaults.compact_threshold),
+                format!("Inherited · {} tokens", defaults.compact_tail_tokens),
+                output_limit_label(snapshot.context.discovered.get(key)),
+            ],
             has_override: snapshot.context.overrides.contains_key(key),
             status,
         });
@@ -354,7 +362,10 @@ pub fn project(state: &State) -> ModelsProvidersData {
                 .models
                 .iter()
                 .filter(|model| model.provider == *id)
-                .map(|model| format!("{} · {}", model.label, model.id))
+                .map(|model| CatalogModel {
+                    id: model.id.clone(),
+                    label: model.label.clone(),
+                })
                 .collect(),
             model_count: snapshot
                 .models
@@ -439,8 +450,8 @@ pub fn tier(value: &str) -> Option<TierName> {
 /// Blank output-limit default: the reported limit, else the provider's.
 fn output_limit_label(discovered: Option<&DiscoveredContextDefaults>) -> String {
     match discovered.and_then(|d| d.max_output_tokens) {
-        Some(n) => format!("{n} tokens (reported)"),
-        None => "provider default".into(),
+        Some(n) => format!("Inherited · {n}"),
+        None => "Provider default".into(),
     }
 }
 #[cfg(test)]
@@ -654,6 +665,19 @@ mod tests {
             .as_ref()
             .expect("registered model has switches");
         assert_eq!(inputs.model, "openai::qwen/coder");
+        let data = project(&state);
+        let context = data
+            .contexts
+            .iter()
+            .find(|c| c.key == inputs.model)
+            .unwrap();
+        assert_eq!(
+            (context.provider.as_str(), context.model_id.as_str()),
+            ("custom:or", coder.id.as_str())
+        );
+        let html = html(data);
+        assert!(html.contains("aria-label=\"Overrides for qwen/coder\""));
+        assert!(!html.contains("aria-label=\"Overrides for sakana/fugu\""));
         assert_eq!(inputs.switches[0].forced, Some(true));
         assert_eq!(inputs.switches[1].forced, None);
         assert!(inputs.switches[2].unsupported);
@@ -721,7 +745,7 @@ mod tests {
         let targets = state.targets();
         let target = targets.iter().find(|t| t.id == "models:custom:or").unwrap();
         assert!(target.dirty, "staged checklist edits trip the close prompt");
-        assert_eq!(target.label, "Model checklist");
+        assert_eq!(target.label, "Models");
         let view = project(&state).custom[0].checklist.clone();
         assert_eq!((view.added, view.removed), (1, 1));
         let confirmation = super::super::actions::removal_confirmation(&state, "custom:or");
@@ -895,7 +919,7 @@ mod tests {
         state.row = "models-only:custom:cx".into();
         let html = html(project(&state));
         assert!(html.contains("Models only · 1 models"));
-        assert!(html.contains("openai_resp::c › Overrides"));
+        assert!(html.contains("Overrides for openai_resp::c"));
         assert!(!html.contains("Remove provider…"));
         assert!(!html.contains("type=\"password\""));
     }

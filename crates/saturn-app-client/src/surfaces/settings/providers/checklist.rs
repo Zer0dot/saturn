@@ -1,8 +1,8 @@
 //! Per-provider model checklist: saved models stay grouped where they were
 //! until Save, so toggles and staging never move rows under the cursor.
-use super::{FormStatus, ProviderIntent};
+use super::{CatalogModel, ContextRow, FormStatus, OverrideEditor, ProviderIntent};
 use dioxus::prelude::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Other rows rendered at once; search narrows the rest.
 pub const OTHER_RENDER_CAP: usize = 200;
@@ -246,6 +246,7 @@ pub struct ChecklistRow {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ChecklistView {
+    pub catalog_ids: BTreeSet<String>,
     /// Provider list row id the intents address.
     pub row: String,
     pub can_discover: bool,
@@ -256,7 +257,7 @@ pub struct ChecklistView {
     /// This provider's save is in flight.
     pub saving: bool,
     pub enabled: Vec<ChecklistRow>,
-    /// Ids staged through Add; listed under the add field until Save.
+    /// IDs staged through Add; kept separate from saved models until Save.
     pub staged: Vec<ChecklistRow>,
     pub other_total: usize,
     pub other_matches: usize,
@@ -408,6 +409,7 @@ pub fn project_checklist(
     let (add, remove) = draft.payload(items);
     ChecklistView {
         row: context.row,
+        catalog_ids: items.iter().map(|item| item.id.clone()).collect(),
         can_discover: context.can_discover,
         can_add: context.can_add,
         discovery,
@@ -463,33 +465,139 @@ fn ModelRow(
     row: ChecklistRow,
     provider: String,
     disabled: bool,
+    #[props(default)] read_only: bool,
+    #[props(default)] context: Option<ContextRow>,
+    #[props(default)] expanded: bool,
+    #[props(default)] on_toggle: Option<EventHandler<String>>,
     on_intent: EventHandler<ProviderIntent>,
 ) -> Element {
     let (before, hit, after) = match row.highlight {
-        Some((start, end)) => (
-            row.id[..start].to_string(),
-            row.id[start..end].to_string(),
-            row.id[end..].to_string(),
-        ),
-        None => (row.id.clone(), String::new(), String::new()),
+        Some((start, end)) => (&row.id[..start], &row.id[start..end], &row.id[end..]),
+        None => (row.id.as_str(), "", ""),
+    };
+    let model_name = rsx! {
+        span { class: "provider-model-id",
+            "{before}"
+            if !hit.is_empty() { mark { "{hit}" } }
+            "{after}"
+            if let Some(label) = &row.label { small { "{label}" } }
+        }
     };
     let id = row.id.clone();
     let provider_row = provider.clone();
+    let panel_id = context
+        .as_ref()
+        .map(|context| format!("model-overrides-{}", context.key));
     rsx! {
-        label { class: "provider-model-row", "data-changed": row.changed.to_string(),
-            input { r#type: "checkbox", class: "provider-model-check", checked: row.checked, disabled,
-                onchange: move |event| on_intent.call(ProviderIntent::ModelChecked(provider.clone(), id.clone(), event.checked())) }
-            span { class: "provider-model-id",
-                "{before}"
-                if !hit.is_empty() { mark { "{hit}" } }
-                "{after}"
-                if let Some(label) = row.label { small { "{label}" } }
+        div { class: "provider-model-item", "data-expanded": expanded.to_string(),
+            div { class: "provider-model-row", "data-changed": row.changed.to_string(),
+                if let (Some(context), Some(on_toggle)) = (&context, on_toggle) {
+                    button { r#type: "button", class: "provider-model-chevron", aria_label: "Overrides for {id}",
+                        aria_expanded: expanded.to_string(), aria_controls: panel_id.as_deref().filter(|_| expanded),
+                        onclick: { let key = context.key.clone(); move |_| on_toggle.call(key.clone()) } }
+                } else {
+                    span { class: "provider-model-chevron-space", aria_hidden: "true" }
+                }
+                if read_only {
+                    {model_name}
+                } else {
+                    label { class: "provider-model-pick",
+                        input { r#type: "checkbox", class: "provider-model-check", checked: row.checked, disabled,
+                            onchange: move |event| on_intent.call(ProviderIntent::ModelChecked(provider.clone(), id.clone(), event.checked())) }
+                        {model_name}
+                    }
+                }
+                if row.tag.is_some() || row.inputs.is_some() || context.as_ref().is_some_and(|c| c.status.dirty || c.has_override || c.status.error.is_some()) {
+                    div { class: "provider-model-badges",
+                        if let Some(tag) = row.tag { span { class: tag.class(), "{tag.label()}" } }
+                        if let Some(inputs) = row.inputs {
+                            ModelInputSwitches { inputs, provider: provider_row, disabled: disabled || row.inputs_busy, on_intent }
+                        }
+                        if let Some(context) = &context {
+                            if context.status.error.is_some() { span { class: "provider-tag provider-tag-retired", "Override error" } }
+                            else if context.status.dirty { span { class: "provider-tag provider-tag-new", "Override draft" } }
+                            else if context.has_override { span { class: "provider-tag", "Override set" } }
+                        }
+                    }
+                }
             }
-            if let Some(tag) = row.tag { span { class: tag.class(), "{tag.label()}" } }
-            if let Some(inputs) = row.inputs {
-                ModelInputSwitches { inputs, provider: provider_row, disabled: disabled || row.inputs_busy, on_intent }
+            if let (true, Some(row), Some(id)) = (expanded, context, panel_id) {
+                OverrideEditor { row, id, on_intent }
             }
         }
+    }
+}
+
+fn catalog_row(id: String, label: &str) -> ChecklistRow {
+    ChecklistRow {
+        label: (!label.is_empty() && label != id).then(|| label.to_string()),
+        id,
+        ..Default::default()
+    }
+}
+
+fn rows_height(total: usize) -> String {
+    format!("--model-row-space:{}px", (total.clamp(1, 8) * 44).max(184))
+}
+
+#[component]
+pub(super) fn ModelCatalog(
+    catalog: Vec<CatalogModel>,
+    overrides: Vec<ContextRow>,
+    open: Option<String>,
+    on_toggle: EventHandler<String>,
+    on_intent: EventHandler<ProviderIntent>,
+) -> Element {
+    let by_id: BTreeMap<_, _> = overrides.iter().map(|c| (c.model_id.as_str(), c)).collect();
+    let listed: BTreeSet<_> = catalog.iter().map(|m| m.id.as_str()).collect();
+    let extra: Vec<_> = overrides
+        .iter()
+        .filter(|c| !listed.contains(c.model_id.as_str()))
+        .collect();
+    let query = use_signal(String::new);
+    let search = query.read().trim().to_lowercase();
+    let total = catalog.len() + extra.len();
+    let models: Vec<_> = catalog
+        .iter()
+        .filter(|m| model_matches(&search, &m.id, Some(&m.label)))
+        .collect();
+    let extra: Vec<_> = extra
+        .into_iter()
+        .filter(|c| model_matches(&search, &c.model_id, Some(&c.label)))
+        .collect();
+    rsx! {
+        ModelFilter { label: "Search catalog models", query }
+        for scroll in [&search] {
+            div { key: "{scroll}", class: "provider-models-viewport", role: "region", tabindex: "0", aria_label: "Catalog models", style: rows_height(total),
+                if models.is_empty() && extra.is_empty() { p { class: "provider-models-empty", "No models match." } }
+                for model in &models {
+                    ModelRow { key: "listed:{model.id}", row: catalog_row(model.id.clone(), &model.label),
+                        provider: String::new(), disabled: false, read_only: true,
+                        context: by_id.get(model.id.as_str()).map(|c| (*c).clone()),
+                        expanded: by_id.get(model.id.as_str()).is_some_and(|c| open.as_deref() == Some(c.key.as_str())), on_toggle, on_intent }
+                }
+                for context in &extra {
+                    ModelRow { key: "extra:{context.key}", row: catalog_row(context.model_id.clone(), &context.label),
+                        provider: String::new(), disabled: false, read_only: true, context: (*context).clone(),
+                        expanded: open.as_deref() == Some(context.key.as_str()), on_toggle, on_intent }
+                }
+            }
+        }
+    }
+}
+
+fn model_matches(query: &str, id: &str, label: Option<&str>) -> bool {
+    query.is_empty()
+        || id.to_lowercase().contains(query)
+        || label.is_some_and(|label| label.to_lowercase().contains(query))
+}
+
+#[component]
+fn ModelFilter(label: String, mut query: Signal<String>) -> Element {
+    rsx! {
+        input { class: "settings-input provider-models-filter", r#type: "search", value: query.read().clone(),
+            placeholder: "Search models…", aria_label: label, autocomplete: "off", spellcheck: "false",
+            oninput: move |event| query.set(event.value()) }
     }
 }
 
@@ -558,11 +666,35 @@ pub fn other_scroll_key(query: &str, sort: ChecklistSort) -> String {
 #[component]
 pub fn ModelChecklist(
     view: ChecklistView,
-    /// Extra controls in the Models head, before Rediscover.
-    #[props(default)]
-    head_actions: Option<Element>,
+    #[props(default)] overrides: Vec<ContextRow>,
+    #[props(default)] open: Option<String>,
+    #[props(default)] on_toggle: Option<EventHandler<String>>,
     on_intent: EventHandler<ProviderIntent>,
 ) -> Element {
+    let query = use_signal(String::new);
+    let search = query.read().trim().to_lowercase();
+    let by_id: BTreeMap<_, _> = overrides.iter().map(|c| (c.model_id.as_str(), c)).collect();
+    let extra: Vec<_> = overrides
+        .iter()
+        .filter(|c| !view.catalog_ids.contains(&c.model_id))
+        .collect();
+    let total = view.enabled.len() + view.staged.len() + extra.len();
+    let primary: Vec<_> = view
+        .enabled
+        .iter()
+        .chain(&view.staged)
+        .filter(|m| model_matches(&search, &m.id, m.label.as_deref()))
+        .collect();
+    let extra: Vec<_> = extra
+        .into_iter()
+        .filter(|c| model_matches(&search, &c.model_id, Some(&c.label)))
+        .collect();
+    let expanded = |model: &str| {
+        by_id
+            .get(model)
+            .is_some_and(|c| open.as_deref() == Some(c.key.as_str()))
+    };
+    let context = |model: &str| by_id.get(model).map(|c| (*c).clone());
     let row_id = view.row.clone();
     let pending = view.status.pending;
     let dirty = view.added + view.removed > 0;
@@ -574,12 +706,11 @@ pub fn ModelChecklist(
         format!("{} of {} match", view.other_matches, view.other_total)
     };
     let capped = view.other_matches > view.other.len() && view.open;
-    let open = view.open;
+    let other_open = view.open;
     rsx! {
         div { class: "provider-models", "data-provider-models": view.row.clone(),
             div { class: "provider-models-head",
                 h4 { "Models" }
-                {head_actions}
                 if view.can_discover {
                     DiscoverButton { label: "Rediscover models", busy: view.rediscovering, disabled: pending,
                         onclick: { let row = row_id.clone(); move |_| on_intent.call(ProviderIntent::Rediscover(row.clone())) } }
@@ -601,17 +732,30 @@ pub fn ModelChecklist(
                 if view.enabled.is_empty() {
                     p { class: "provider-models-empty", "No models enabled yet. Open Other to pick some." }
                 }
-                for model in view.enabled.clone() {
-                    ModelRow { key: "{model.id}", row: model, provider: row_id.clone(), disabled: pending, on_intent }
+                if total > 0 {
+                    ModelFilter { label: "Search enabled models", query }
+                    for scroll in [&search] {
+                        div { key: "{scroll}", class: "provider-models-viewport", role: "region", tabindex: "0", aria_label: "Enabled models", style: rows_height(total),
+                            if primary.is_empty() && extra.is_empty() { p { class: "provider-models-empty", "No models match." } }
+                            for model in &primary {
+                                ModelRow { key: "model:{model.id}", row: (*model).clone(), provider: row_id.clone(), disabled: pending,
+                                    context: context(&model.id), expanded: expanded(&model.id), on_toggle, on_intent }
+                            }
+                            for context in &extra {
+                                ModelRow { key: "extra:{context.key}", row: catalog_row(context.model_id.clone(), &context.label),
+                                    provider: row_id.clone(), disabled: pending, read_only: true, context: (*context).clone(),
+                                    expanded: open.as_deref() == Some(context.key.as_str()), on_toggle, on_intent }
+                            }
+                        }
+                    }
                 }
             }
-            details { class: "provider-models-other", open,
-                summary { class: "provider-models-ghead", aria_expanded: open.to_string(),
-                    onclick: { let row = row_id.clone(); move |event: MouseEvent| { event.prevent_default(); on_intent.call(ProviderIntent::OtherOpen(row.clone(), !open)) } },
+            details { class: "provider-models-other", open: other_open,
+                summary { class: "provider-models-ghead", aria_expanded: other_open.to_string(),
+                    onclick: { let row = row_id.clone(); move |event: MouseEvent| { event.prevent_default(); on_intent.call(ProviderIntent::OtherOpen(row.clone(), !other_open)) } },
                     span { span { class: "provider-models-chev", "›" } " Other · {view.other_total}" }
-                    if !open { span { class: "provider-models-hint", "Click to browse" } }
                 }
-                if open {
+                if other_open {
                     div { class: "provider-models-tools",
                         input { class: "settings-input", r#type: "search", value: view.query.clone(),
                             placeholder: "Search other models…", aria_label: "Search other models", autocomplete: "off", spellcheck: "false",
@@ -632,10 +776,10 @@ pub fn ModelChecklist(
                     }
                     // A new key remounts the scroller, so it starts at the top.
                     for scroll in [other_scroll_key(&view.query, view.sort)] {
-                        div { key: "{scroll}", class: "provider-models-rows", "data-scroll-key": "{scroll}",
+                        div { key: "{scroll}", class: "provider-models-rows", role: "region", tabindex: "0", aria_label: "Other models", "data-scroll-key": "{scroll}",
                             if view.other.is_empty() { p { class: "provider-models-empty", "No models match." } }
-                            for model in view.other.clone() {
-                                ModelRow { key: "{model.id}", row: model, provider: row_id.clone(), disabled: pending, on_intent }
+                            for model in &view.other {
+                                ModelRow { key: "{model.id}", row: model.clone(), provider: row_id.clone(), disabled: pending, context: context(&model.id), expanded: expanded(&model.id), on_toggle, on_intent }
                             }
                         }
                     }
@@ -651,9 +795,6 @@ pub fn ModelChecklist(
                     button { r#type: "button", class: "ui-button", disabled: pending || view.manual_input.trim().is_empty(),
                         onclick: { let row = row_id.clone(); move |_| on_intent.call(ProviderIntent::AddManual(row.clone())) }, "Add" }
                 }
-                for model in view.staged.clone() {
-                    ModelRow { key: "{model.id}", row: model, provider: row_id.clone(), disabled: pending, on_intent }
-                }
             }
             div { class: "provider-models-bar", "data-active": active.to_string(),
                 if let Some(error) = view.status.error.clone() {
@@ -667,7 +808,7 @@ pub fn ModelChecklist(
                 button { r#type: "button", class: "ui-button", disabled: pending || !active, tabindex: if active { "0" } else { "-1" },
                     onclick: { let row = row_id.clone(); move |_| on_intent.call(ProviderIntent::Discard(format!("models:{row}"))) }, "Revert" }
                 button { r#type: "button", class: "ui-button ui-button-primary", disabled: pending || !dirty, tabindex: if active { "0" } else { "-1" },
-                    onclick: { let row = row_id.clone(); move |_| on_intent.call(ProviderIntent::SaveModels(row.clone())) }, "Save" }
+                    onclick: { let row = row_id.clone(); move |_| on_intent.call(ProviderIntent::SaveModels(row.clone())) }, "Save models" }
             }
         }
     }

@@ -135,11 +135,16 @@ pub fn SettingsView(
                                 }
                             }
                         } else {
-                            header { class: "settings-page-head",
+                            header { class: "settings-page-head", "data-category": if category == Category::ToolApproval { "tool-approval" },
                                 h2 { "{category.label()}" }
                                 if capabilities.allows(category) {
                                     if let Some(actions) = category_actions.clone() {
                                         div { class: "settings-page-actions", {actions} }
+                                    } else if category == Category::ToolApproval && category_content.is_none() && matches!(data.load, LoadState::Ready) {
+                                        div { class: "settings-page-actions",
+                                            tool_approval::ToolApprovalRefresh { busy: data.tool_approval.status.pending,
+                                                on_refresh: move |_| on_intent.call(SettingsIntent::ToolApproval(tool_approval::ToolApprovalIntent::Reload)) }
+                                        }
                                     }
                                 }
                             }
@@ -163,7 +168,7 @@ pub fn SettingsView(
                                         Category::Models => rsx! { Models { data: data.clone(), on_intent, capabilities: capabilities.clone() } },
                                         Category::Instructions if capabilities.allows_form(FormId::Instructions) => rsx! { Instructions { data: data.clone(), on_intent } },
                                         Category::Connections => rsx! { Connections { data: data.clone(), on_intent } },
-                                        Category::ToolApproval => rsx! { tool_approval::ToolApprovalView { data: data.tool_approval.clone(), readonly,
+                                        Category::ToolApproval => rsx! { tool_approval::ToolApprovalView { data: data.tool_approval.clone(), readonly, refresh_in_header: true,
                                             on_intent: move |intent| on_intent.call(SettingsIntent::ToolApproval(intent)) } },
                                         Category::Runtime => rsx! { Runtime { data: data.clone(), on_intent } },
                                         Category::Account | Category::Instructions | Category::Files | Category::Agents => rsx! { p { "Not available on this backend" } },

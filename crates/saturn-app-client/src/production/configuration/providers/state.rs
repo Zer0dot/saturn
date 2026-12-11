@@ -456,7 +456,7 @@ pub fn label(id: &str) -> String {
     } else if id.starts_with("custom:") {
         "Custom provider".into()
     } else if id.starts_with("models:") {
-        "Model checklist".into()
+        "Models".into()
     } else if id.starts_with("discover:") {
         "Model discovery".into()
     } else if id.starts_with("tier:") {

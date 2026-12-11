@@ -53,12 +53,13 @@ fn pending_context_retains_controlled_sibling_fields_and_disables_mutations() {
     let html = render(|| {
         rsx! { ModelsProvidersView { data: ModelsProvidersData { loaded: true,
             builtins: vec![ProviderRow { id: "openai".into(), label: "OpenAI".into(), configured: true, ..Default::default() }],
-            contexts: vec![ContextRow { key: "openai::synthetic".into(), label: "Synthetic".into(), provider: "openai".into(), max_tokens: "8000".into(), compact_threshold: "6000".into(), retain_percent: "30".into(), max_output_tokens: "16000".into(), has_override: true,
+            contexts: vec![ContextRow { key: "openai::synthetic".into(), model_id: "synthetic".into(), label: "Synthetic".into(), provider: "openai".into(), max_tokens: "8000".into(), compact_threshold: "6000".into(), retain_percent: "30".into(), max_output_tokens: "16000".into(), has_override: true,
                 status: FormStatus { pending: true, dirty: true, ..Default::default() }, ..Default::default() }], ..Default::default()
         }, on_intent: |_| {} } }
     });
     // The unapplied draft opens its editor inside the provider's Models box.
-    assert!(html.contains("data-override-open=\"true\""));
+    assert!(html.contains("aria-controls=\"model-overrides-openai::synthetic\""));
+    assert!(html.contains("id=\"model-overrides-openai::synthetic\""));
     assert!(html.contains("Overrides for Synthetic"));
     assert!(!html.contains("Model context overrides"));
     assert!(html.contains("value=\"8000\""));
@@ -73,6 +74,7 @@ fn pending_context_retains_controlled_sibling_fields_and_disables_mutations() {
 fn nested(selected: &str) -> ModelsProvidersData {
     let context = |key: &str, provider: &str, has_override: bool| ContextRow {
         key: key.into(),
+        model_id: key.into(),
         label: key.into(),
         provider: provider.into(),
         has_override,
@@ -110,22 +112,22 @@ fn nested(selected: &str) -> ModelsProvidersData {
 fn subscription_and_models_only_rows_nest_only_their_own_overrides() {
     let codex =
         render(|| rsx! { ModelsProvidersView { data: nested("codex"), on_intent: |_| {} } });
-    assert!(codex.contains("Models: open per-model overrides"));
-    assert!(codex.contains("codex-model › Overrides · override set"));
-    assert!(!codex.contains("claude-model › Overrides"));
-    assert!(!codex.contains("managed-model › Overrides"));
-    // Closed until picked: no editor, no draft, nothing to apply.
-    assert!(codex.contains("data-override-open=\"false\""));
-    assert!(!codex.contains("Apply context overrides"));
+    assert!(codex.contains("aria-label=\"Overrides for codex-model\""));
+    assert!(codex.contains("Override set"));
+    assert!(!codex.contains("Overrides for claude-model"));
+    assert!(!codex.contains("Overrides for managed-model"));
+    assert!(!codex.contains("provider-model-check"));
+    assert!(codex.contains("aria-expanded=\"false\""));
+    assert!(!codex.contains("Apply overrides"));
     let claude =
         render(|| rsx! { ModelsProvidersView { data: nested("claude"), on_intent: |_| {} } });
-    assert!(claude.contains("claude-model › Overrides"));
-    assert!(!claude.contains("codex-model › Overrides"));
+    assert!(claude.contains("Overrides for claude-model"));
+    assert!(!claude.contains("Overrides for codex-model"));
     let managed = render(
         || rsx! { ModelsProvidersView { data: nested("models-only:custom:m1"), on_intent: |_| {} } },
     );
     assert!(managed.contains("Models only · 1 models"));
-    assert!(managed.contains("managed-model › Overrides"));
+    assert!(managed.contains("Overrides for managed-model"));
     assert!(managed.contains("Read only"));
     for mutation in ["type=\"password\"", "Remove", "Disconnect", "Apply key"] {
         assert!(!managed.contains(mutation), "{mutation}");
@@ -138,7 +140,7 @@ fn subscription_and_models_only_rows_nest_only_their_own_overrides() {
     assert!(!orphan.contains("Overrides"));
 }
 #[test]
-fn override_editor_follows_the_rows_pick_else_its_first_draft_or_error() {
+fn override_picks_preserve_each_providers_closed_state_and_draft() {
     let row = |key: &str, dirty: bool| ContextRow {
         key: key.into(),
         provider: "openai".into(),
@@ -152,30 +154,19 @@ fn override_editor_follows_the_rows_pick_else_its_first_draft_or_error() {
     let overrides = row_overrides(&contexts, "openai");
     assert_eq!(overrides.len(), 3);
     assert!(row_overrides(&contexts, "anthropic").is_empty());
+    assert_eq!(open_override(None, &overrides).as_deref(), Some("b"));
+    let mut picks = OverridePicks::new();
+    picks.insert("openai".into(), None);
+    picks.insert("anthropic".into(), Some("other".into()));
+    assert_eq!(open_override(picks.get("openai"), &overrides), None);
+    picks.insert("openai".into(), Some("c".into()));
     assert_eq!(
-        open_override(None, "openai", &overrides).as_deref(),
-        Some("b")
-    );
-    let pick = |row: &str, key: Option<&str>| (row.to_string(), key.map(String::from));
-    assert_eq!(
-        open_override(Some(&pick("openai", Some("c"))), "openai", &overrides).as_deref(),
+        open_override(picks.get("openai"), &overrides).as_deref(),
         Some("c")
     );
-    // Explicitly closed stays closed; a pick made on another row does not apply.
-    assert_eq!(
-        open_override(Some(&pick("openai", None)), "openai", &overrides),
-        None
-    );
-    assert_eq!(
-        open_override(Some(&pick("anthropic", Some("c"))), "openai", &overrides).as_deref(),
-        Some("b")
-    );
-    assert_eq!(
-        open_override(Some(&pick("openai", Some("gone"))), "openai", &overrides),
-        None
-    );
-    assert_eq!(override_label(&overrides[1]), " › Overrides · unsaved");
+    assert!(overrides[1].status.dirty);
 }
+
 #[test]
 fn external_refresh_moves_the_button_out_and_keeps_it_through_load_and_error() {
     let inline = render(

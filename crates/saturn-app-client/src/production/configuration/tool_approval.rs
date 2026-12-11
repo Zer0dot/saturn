@@ -1,6 +1,6 @@
 use super::sections::{SectionGuardCommand, SectionSession, SectionTarget, SectionsInput};
 use crate::models::{
-    clean_rules, judgment_summary, relative_time, save_error_message, JevCutoffs, ModelsState,
+    clean_rules, judgment_summary, save_error_message, JevCutoffs, ModelsState,
     SecondLayerSettings, TierModelsState, ToolApprovalDecision, ToolApprovalRevision,
     ToolApprovalRules, ToolApprovalSettings, ToolApprovalUpdate, DECISIONS_LIMIT,
 };
@@ -9,8 +9,7 @@ use dioxus::prelude::*;
 use saturn_app_client::surfaces::settings::{
     providers::FormStatus,
     tool_approval::{
-        DecisionView, DecisionsView, RuleList, RuleRows, ToolApprovalData, ToolApprovalIntent,
-        CHEAP_MODEL,
+        DecisionsView, RuleList, RuleRows, ToolApprovalData, ToolApprovalIntent, CHEAP_MODEL,
     },
     Category,
 };
@@ -322,22 +321,7 @@ pub fn project(
     let decisions = match &state.decisions {
         None => DecisionsView::Loading,
         Some(Err(())) => DecisionsView::Failed,
-        Some(Ok(rows)) => DecisionsView::Ready(
-            rows.iter()
-                .map(|row| DecisionView {
-                    id: row.id.clone(),
-                    blocked: row.decision == "block",
-                    tool: row.tool.clone(),
-                    summary: row.summary.clone(),
-                    reason: row.reason.clone(),
-                    detail: format!(
-                        "{} · {}",
-                        row.provenance(),
-                        relative_time(now_secs, row.created_at)
-                    ),
-                })
-                .collect(),
-        ),
+        Some(Ok(rows)) => DecisionsView::Ready(rows.iter().map(|row| row.view(now_secs)).collect()),
     };
     let mut data = ToolApprovalData {
         error: state.load_error.clone(),

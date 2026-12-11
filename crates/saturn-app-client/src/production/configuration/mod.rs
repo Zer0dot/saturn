@@ -19,7 +19,7 @@ use dioxus::prelude::*;
 use saturn_app_client::surfaces::{
     loadout::{CommitMode, LoadoutCapabilities, LoadoutView, SharedEditor},
     settings::{
-        tool_approval::{ToolApprovalIntent, ToolApprovalView},
+        tool_approval::{ToolApprovalIntent, ToolApprovalRefresh, ToolApprovalView},
         Category, FormId, SettingsCapabilities, SettingsIntent, SettingsView,
     },
     shell::{AgentAction, ShellIntent},
@@ -379,8 +379,17 @@ pub(super) fn use_configuration_with_controls(
         rsx! { p { "Select an existing agent to view its Loadout." } }
     };
     let mut settings_data = snapshot.settings.clone();
-    let category_actions =
-        (settings_data.category == Category::Models).then_some(provider_sections.models_actions);
+    let category_actions = match settings_data.category {
+        Category::Models => Some(provider_sections.models_actions),
+        Category::ToolApproval => {
+            let forward = approval.on_intent;
+            Some(rsx! {
+                ToolApprovalRefresh { busy: approval.data.status.pending,
+                    on_refresh: move |_| forward.call(ToolApprovalIntent::Reload) }
+            })
+        }
+        _ => None,
+    };
     let category_content = match settings_data.category {
         Category::Models => Some(provider_sections.models),
         Category::Connections => Some(provider_sections.connections),
@@ -388,7 +397,7 @@ pub(super) fn use_configuration_with_controls(
             let forward = approval.on_intent;
             let readonly = settings_data.readonly();
             Some(rsx! {
-                ToolApprovalView { data: approval.data, readonly, on_intent: move |intent| match intent {
+                ToolApprovalView { data: approval.data, readonly, refresh_in_header: true, on_intent: move |intent| match intent {
                     ToolApprovalIntent::OpenProviders => on_settings.call(SettingsIntent::Navigate(Category::Models)),
                     ToolApprovalIntent::Reload | ToolApprovalIntent::RefreshDecisions => forward.call(intent),
                     intent if !readonly => forward.call(intent),

@@ -3,15 +3,15 @@ use dioxus::prelude::*;
 use super::SettingsSection;
 use crate::helpers::errors::report_api_error;
 use crate::models::{
-    clean_rules as clean, relative_time, save_error_message as parse_api_error, JevCutoffs,
-    ModelsState, ProviderKeysState, SecondLayerSettings, TierModelsState, ToastKind, ToastState,
-    ToolApprovalDecision, ToolApprovalRevision, ToolApprovalRules, ToolApprovalSettings,
-    ToolApprovalUpdate, CHEAP_MODEL, DECISIONS_LIMIT,
+    clean_rules as clean, save_error_message as parse_api_error, JevCutoffs, ModelsState,
+    ProviderKeysState, SecondLayerSettings, TierModelsState, ToastKind, ToastState,
+    ToolApprovalRevision, ToolApprovalRules, ToolApprovalSettings, ToolApprovalUpdate, CHEAP_MODEL,
+    DECISIONS_LIMIT,
 };
 use crate::net::api;
 use saturn_app_client::surfaces::settings::jev_thresholds::JevThresholds;
 use saturn_app_client::surfaces::settings::tool_approval::{
-    decisions_summary, rules_summary, section, JUDGE_INSTRUCTIONS_HELP, JUDGE_INSTRUCTIONS_LABEL,
+    rules_summary, section, DecisionsView, JudgeInstructionsLabel, RecentDecisions,
     JUDGE_INSTRUCTIONS_UNREADABLE,
 };
 use saturn_app_client::ui::Disclosure;
@@ -145,7 +145,7 @@ pub fn ToolApprovalSection() -> Element {
     });
 
     let rev = use_context::<Signal<ToolApprovalRevision>>();
-    let decisions = use_resource(move || async move {
+    let mut decisions = use_resource(move || async move {
         let _ = rev.read().0;
         api::fetch_tool_approval_decisions(DECISIONS_LIMIT).await
     });
@@ -231,13 +231,13 @@ pub fn ToolApprovalSection() -> Element {
     } else {
         rules_summary(&allow.read(), &allow_tools.read(), &deny.read())
     };
-    let decisions_header = match &*decisions.read_unchecked() {
-        None => "Loading…".to_string(),
-        Some(Err(_)) => "Unavailable".into(),
-        Some(Ok(rows)) => decisions_summary(
-            rows.len(),
-            rows.iter().filter(|row| row.decision == "block").count(),
-        ),
+    let decisions_view = match &*decisions.read_unchecked() {
+        None => DecisionsView::Loading,
+        Some(Err(_)) => DecisionsView::Failed,
+        Some(Ok(rows)) => {
+            let now = now_secs();
+            DecisionsView::Ready(rows.iter().map(|row| row.view(now)).collect())
+        }
     };
 
     rsx! {
@@ -308,14 +308,13 @@ pub fn ToolApprovalSection() -> Element {
                 if let Some(text) = instructions {
                     div {
                         class: "sl-field",
-                        label { class: "sl-label", r#for: "legacy-judge-instructions", "{JUDGE_INSTRUCTIONS_LABEL}" }
-                        textarea { id: "legacy-judge-instructions", rows: "4",
+                        JudgeInstructionsLabel { input_id: "legacy-judge-instructions", privacy_id: "legacy-judge-privacy" }
+                        textarea { id: "legacy-judge-instructions", rows: "4", aria_describedby: "legacy-judge-privacy",
                             class: "w-full min-w-0 px-3 py-2 text-sm focus:outline-none",
-                            style: "resize:vertical;", aria_describedby: "legacy-judge-instructions-help", spellcheck: "false", value: text,
+                            style: "resize:vertical;", spellcheck: "false", value: text,
                             disabled: saving(),
                             oninput: move |evt| if !saving() { judge_instructions.set(Some(evt.value())); },
                         }
-                        p { id: "legacy-judge-instructions-help", class: "sl-note", "{JUDGE_INSTRUCTIONS_HELP}" }
                     }
                 } else if instructions_unreadable {
                     p { class: "text-xs text-red-400", role: "alert", "{JUDGE_INSTRUCTIONS_UNREADABLE} Reopen Settings to retry." }
@@ -339,22 +338,8 @@ pub fn ToolApprovalSection() -> Element {
             } else {
                 p { class: "sl-note", "Loading…" }
             }
-            Disclosure { id: "legacy-tool-approval-decisions", storage_key: section::DECISIONS, title: "Recent decisions",
-                summary: decisions_header, default_open: true,
-                match &*decisions.read_unchecked() {
-                    None => rsx! { p { class: "text-xs text-mute", "Loading…" } },
-                    Some(Err(_)) => rsx! { p { class: "text-xs text-rose-400", "Could not load decisions." } },
-                    Some(Ok(rows)) if rows.is_empty() => rsx! { p { class: "text-xs text-mute", "No decisions yet." } },
-                    Some(Ok(rows)) => rsx! {
-                        div {
-                            class: "flex flex-col gap-1.5",
-                            for row in rows.iter() {
-                                DecisionRow { key: "{row.id}", row: row.clone() }
-                            }
-                        }
-                    },
-                }
-            }
+            RecentDecisions { id: "legacy-tool-approval-decisions", state: decisions_view,
+                on_refresh: move |_| decisions.restart() }
         }
     }
 }
@@ -573,28 +558,6 @@ fn RuleList(label: &'static str, placeholder: &'static str, rows: Signal<Vec<Str
                     }
                 }
             }
-        }
-    }
-}
-
-#[component]
-fn DecisionRow(row: ToolApprovalDecision) -> Element {
-    let blocked = row.decision == "block";
-    let when = relative_time(now_secs(), row.created_at);
-    rsx! {
-        div {
-            class: "sl-decision-row",
-            div {
-                class: "sl-decision-meta",
-                span {
-                    "data-decision": if blocked { "block" } else { "allow" },
-                    if blocked { "Blocked" } else { "Allowed" }
-                }
-                span { class: "text-cream font-mono", "{row.tool}" }
-                span { class: "text-mute ml-auto", "{row.provenance()} · {when}" }
-            }
-            p { class: "text-gray-400 font-mono break-all", "{row.summary}" }
-            p { class: "text-mute", "{row.reason}" }
         }
     }
 }

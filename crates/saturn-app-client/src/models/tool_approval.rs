@@ -22,10 +22,8 @@ fn default_jev_block_at() -> f64 {
     DEFAULT_JEV_BLOCK_AT
 }
 
-/// Rows shown in the Recent decisions list.
-pub const DECISIONS_LIMIT: u32 = 20;
-
-pub use saturn_app_client::surfaces::settings::tool_approval::CHEAP_MODEL;
+use saturn_app_client::surfaces::settings::tool_approval::DecisionView;
+pub use saturn_app_client::surfaces::settings::tool_approval::{CHEAP_MODEL, DECISIONS_LIMIT};
 
 /// The LLM layer behind Jev; `model` is `"cheap"` or a model id.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -207,6 +205,21 @@ pub struct ToolApprovalDecision {
 }
 
 impl ToolApprovalDecision {
+    pub fn view(&self, now_secs: i64) -> DecisionView {
+        DecisionView {
+            id: self.id.clone(),
+            blocked: self.decision == "block",
+            tool: self.tool.clone(),
+            summary: self.summary.clone(),
+            reason: self.reason.clone(),
+            detail: format!(
+                "{} · {}",
+                self.provenance(),
+                relative_time(now_secs, self.created_at)
+            ),
+        }
+    }
+
     /// `stage · p=0.42` for the decision row; falls back to `source`.
     pub fn provenance(&self) -> String {
         let stage = self.stage.as_deref().unwrap_or(&self.source);

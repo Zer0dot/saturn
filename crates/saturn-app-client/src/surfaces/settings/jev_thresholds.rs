@@ -276,19 +276,19 @@ pub fn JevThresholds(
                         r#for: ALLOW_NUM,
                         span { class: "jev-swatch jev-swatch-allow" }
                         "Allow <"
-                    }
-                    input {
-                        id: ALLOW_NUM,
-                        class: "jev-num",
-                        r#type: "number",
-                        min: "0",
-                        max: "1",
-                        step: "0.01",
-                        disabled,
-                        aria_invalid: "{invalid}",
-                        aria_describedby: if invalid { "jev-error" },
-                        value: "{c.allow_below}",
-                        onchange: move |evt| commit(Handle::Allow, evt.value(), true),
+                        input {
+                            id: ALLOW_NUM,
+                            class: "jev-num",
+                            r#type: "number",
+                            min: "0",
+                            max: "1",
+                            step: "0.01",
+                            disabled,
+                            aria_invalid: "{invalid}",
+                            aria_describedby: if invalid { "jev-error" },
+                            value: "{c.allow_below}",
+                            onchange: move |evt| commit(Handle::Allow, evt.value(), true),
+                        }
                     }
                     span {
                         class: "jev-key",
@@ -301,19 +301,19 @@ pub fn JevThresholds(
                     r#for: BLOCK_NUM,
                     span { class: "jev-swatch jev-swatch-block" }
                     "Block ≥"
-                }
-                input {
-                    id: BLOCK_NUM,
-                    class: "jev-num",
-                    r#type: "number",
-                    min: "0",
-                    max: "1",
-                    step: "0.01",
-                    disabled,
-                    aria_invalid: "{invalid}",
-                    aria_describedby: if invalid { "jev-error" },
-                    value: "{c.block_at}",
-                    onchange: move |evt| commit(Handle::Block, evt.value(), true),
+                    input {
+                        id: BLOCK_NUM,
+                        class: "jev-num",
+                        r#type: "number",
+                        min: "0",
+                        max: "1",
+                        step: "0.01",
+                        disabled,
+                        aria_invalid: "{invalid}",
+                        aria_describedby: if invalid { "jev-error" },
+                        value: "{c.block_at}",
+                        onchange: move |evt| commit(Handle::Block, evt.value(), true),
+                    }
                 }
                 button {
                     r#type: "button",

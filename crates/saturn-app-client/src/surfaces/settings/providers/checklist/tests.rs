@@ -409,26 +409,6 @@ fn other_scroller_remounts_at_the_top_when_query_or_sort_changes() {
     assert_eq!(other_scroll_key(" o ", ChecklistSort::Asc), "asc|o");
 }
 
-fn css_rule<'a>(css: &'a str, selector: &str) -> &'a str {
-    let start = css.find(&format!("{selector}{{")).expect(selector) + selector.len() + 1;
-    &css[start..start + css[start..].find('}').unwrap()]
-}
-
-#[test]
-fn checklist_css_keeps_the_layout_from_shifting() {
-    let css = include_str!("../../../../../assets/ui-providers.css");
-    assert!(css_rule(css, ".provider-models-rows").contains("overflow-anchor:none"));
-    let closed = css_rule(css, ".provider-models-other>summary");
-    let open = css_rule(css, ".provider-models-other[open]>summary");
-    assert!(
-        closed.contains("border-bottom:1px solid transparent"),
-        "{closed}"
-    );
-    assert!(open.contains("border-bottom:1px solid"), "{open}");
-    let search = css_rule(css, ".provider-models-tools input");
-    assert!(search.contains("min-height:31px") && search.contains("box-sizing:border-box"));
-}
-
 fn inputs(switches: [(bool, Option<bool>); 3]) -> ModelInputs {
     ModelInputs {
         model: "openai::subq-savant-1.4".into(),

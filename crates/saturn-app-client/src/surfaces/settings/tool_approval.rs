@@ -4,6 +4,9 @@ use super::providers::{FormFeedback, FormStatus};
 use crate::ui::{ActionButton, ButtonTone, Disclosure};
 use dioxus::prelude::*;
 
+mod recent_decisions;
+pub use recent_decisions::{RecentDecisions, DECISIONS_LIMIT};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RuleList {
     Allow,
@@ -163,7 +166,7 @@ pub fn judgment_summary_line(jev_key: bool, layer: Option<(bool, &str)>) -> Stri
     }
 }
 
-pub fn decisions_summary(total: usize, blocked: usize) -> String {
+fn decisions_summary(total: usize, blocked: usize) -> String {
     if total == 0 {
         "None yet".into()
     } else {
@@ -217,31 +220,39 @@ impl ToolApprovalData {
     }
 }
 
-impl DecisionsView {
-    fn header(&self) -> String {
-        match self {
-            Self::Loading => "Loading…".into(),
-            Self::Failed => "Unavailable".into(),
-            Self::Ready(rows) => {
-                decisions_summary(rows.len(), rows.iter().filter(|row| row.blocked).count())
-            }
+/// Second-layer value that follows the canvas cheap tier.
+pub const CHEAP_MODEL: &str = "cheap";
+const JUDGE_INSTRUCTIONS_PRIVACY: &str = "Sent to judge providers. Don’t include secrets.";
+
+#[component]
+pub fn JudgeInstructionsLabel(input_id: String, privacy_id: String) -> Element {
+    rsx! {
+        div { class: "ta-instructions-heading",
+            label { class: "ta-instructions-label", r#for: input_id, "Judge instructions" }
+            span { class: "ta-instructions-privacy", id: privacy_id, "{JUDGE_INSTRUCTIONS_PRIVACY}" }
         }
     }
 }
-
-/// Second-layer value that follows the canvas cheap tier.
-pub const CHEAP_MODEL: &str = "cheap";
-pub const JUDGE_INSTRUCTIONS_LABEL: &str = "Judge instructions";
-pub const JUDGE_INSTRUCTIONS_HELP: &str =
-    "Sent to Jev and your LLM provider when used. Do not include secrets. Clear and save to remove.";
 pub const JUDGE_INSTRUCTIONS_UNREADABLE: &str =
     "Judge instructions could not be loaded. Editing is unavailable.";
+
+#[component]
+pub fn ToolApprovalRefresh(busy: bool, on_refresh: EventHandler<()>) -> Element {
+    rsx! {
+        button { class: "ui-button ta-refresh", r#type: "button", aria_label: "Refresh tool approval",
+            aria_disabled: busy.to_string(), aria_busy: busy.to_string(),
+            onclick: move |_| { if !busy { on_refresh.call(()); } },
+            "Refresh"
+        }
+    }
+}
 
 #[component]
 pub fn ToolApprovalView(
     data: ToolApprovalData,
     on_intent: EventHandler<ToolApprovalIntent>,
     #[props(default)] readonly: bool,
+    #[props(default)] refresh_in_header: bool,
 ) -> Element {
     let busy = data.status.pending;
     // Off skips every later stage; their saved settings stay editable.
@@ -253,9 +264,11 @@ pub fn ToolApprovalView(
         document::Stylesheet { href: asset!("/assets/ui-tool-approval.css") }
         div { class: "tool-approval-settings", id: "settings-tool-approval", "data-testid": "settings-tool-approval",
             "data-layout": "flow",
-            div { class: "ta-top",
-                if let Some(error) = data.error.clone() { p { class: "ui-error", role: "alert", "{error}" } }
-                ActionButton { label: "Refresh tool approval", disabled: busy, onclick: move |_| on_intent.call(ToolApprovalIntent::Reload) }
+            if let Some(error) = data.error.clone() {
+                p { class: "ta-load-error ui-error", role: "alert", "{error}" }
+            }
+            if !refresh_in_header {
+                ToolApprovalRefresh { busy, on_refresh: move |_| on_intent.call(ToolApprovalIntent::Reload) }
             }
             div { class: "ta-layout",
                 ol { class: "ta-flow", aria_label: "Approval pipeline", "data-flow": if data.loaded && auto { "auto" },
@@ -287,10 +300,8 @@ pub fn ToolApprovalView(
                     if data.loaded {
                         {judge_instructions(&data, on_intent, readonly)}
                     }
-                    Disclosure { id: "settings-tool-approval-decisions", storage_key: section::DECISIONS, title: "Recent decisions",
-                        summary: data.decisions.header(), default_open: true,
-                        {decisions(&data.decisions, on_intent)}
-                    }
+                    RecentDecisions { id: "settings-tool-approval-decisions", state: data.decisions.clone(),
+                        on_refresh: move |_| on_intent.call(ToolApprovalIntent::RefreshDecisions) }
                 }
             }
             if data.loaded && !readonly {
@@ -462,13 +473,11 @@ fn judge_instructions(
     rsx! {
         section { class: "ta-card", id: "settings-tool-approval-instructions",
             if let Some(text) = data.judge_instructions.clone() {
-                label { r#for: "tool-approval-judge-instructions", "{JUDGE_INSTRUCTIONS_LABEL}" }
+                JudgeInstructionsLabel { input_id: "tool-approval-judge-instructions", privacy_id: "tool-approval-judge-privacy" }
                 textarea { id: "tool-approval-judge-instructions", class: "settings-input", rows: "6",
-                    aria_describedby: "tool-approval-judge-instructions-help", spellcheck: "false", value: text,
-                    readonly: instructions_readonly, disabled: data.status.pending,
+                    aria_describedby: "tool-approval-judge-privacy", spellcheck: "false", value: text, readonly: instructions_readonly || busy,
                     oninput: move |event| if !busy && !instructions_readonly { on_intent.call(ToolApprovalIntent::JudgeInstructions(event.value())); },
                 }
-                p { id: "tool-approval-judge-instructions-help", class: "ui-secondary", "{JUDGE_INSTRUCTIONS_HELP}" }
             }
             if data.judge_instructions_readonly && data.judge_instructions.is_some() {
                 p { class: "ui-error", role: "alert", "Draft kept. Refresh tool approval before saving these instructions." }
@@ -508,32 +517,6 @@ fn rules(
                 }
             } else if let Some(note) = data.rules_note.clone() {
                 p { class: "ui-error", role: "alert", "{note}" }
-            }
-        }
-    }
-}
-
-fn decisions(state: &DecisionsView, on_intent: EventHandler<ToolApprovalIntent>) -> Element {
-    rsx! {
-        div { class: "tool-approval-decisions",
-            div { class: "ui-actions",
-                ActionButton { label: "Refresh decisions", onclick: move |_| on_intent.call(ToolApprovalIntent::RefreshDecisions) }
-            }
-            match state {
-                DecisionsView::Loading => rsx! { p { role: "status", "Loading decisions…" } },
-                DecisionsView::Failed => rsx! { p { class: "ui-error", "Could not load decisions." } },
-                DecisionsView::Ready(rows) if rows.is_empty() => rsx! { p { class: "ui-secondary", "No decisions yet." } },
-                DecisionsView::Ready(rows) => rsx! {
-                    ul { class: "provider-model-list",
-                        for row in rows.clone() {
-                            li { key: "{row.id}", "data-decision": if row.blocked { "block" } else { "allow" },
-                                p { strong { if row.blocked { "Blocked " } else { "Allowed " } } code { "{row.tool}" } span { class: "ui-secondary", " · {row.detail}" } }
-                                p { code { "{row.summary}" } }
-                                p { class: "ui-secondary", "{row.reason}" }
-                            }
-                        }
-                    }
-                },
             }
         }
     }
@@ -597,6 +580,25 @@ mod tests {
         assert!(field.contains("readonly"));
         assert!(!field.contains("disabled"));
         assert!(!output.contains("Apply tool approval"));
+    }
+
+    #[test]
+    fn refreshing_keeps_the_judge_draft_selectable_with_its_privacy_description() {
+        let mut data = ready();
+        data.judge_instructions = Some("My draft".into());
+        data.status.pending = true;
+        let page = html(data);
+        let (field, _) = page
+            .split_once("<textarea")
+            .unwrap()
+            .1
+            .split_once('>')
+            .unwrap();
+        assert!(field.contains("readonly"));
+        assert!(!field.contains("disabled"));
+        assert!(field.contains("aria-describedby=\"tool-approval-judge-privacy\""));
+        assert!(page.contains("id=\"tool-approval-judge-privacy\""));
+        assert!(field.contains("value=\"My draft\""));
     }
 
     #[test]

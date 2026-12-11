@@ -39,8 +39,6 @@
 .provider-models-group,.provider-models-other{min-width:0}
 .provider-models-ghead{display:flex;justify-content:space-between;align-items:baseline;gap:8px;padding:0 2px 6px;border-bottom:1px solid var(--ui-divider);color:var(--ui-muted);font-size:12px;font-weight:500}
 .provider-models-link{border:0;background:transparent;color:var(--ui-muted);font:inherit;font-size:12px;cursor:pointer;padding:0}.provider-models-link:hover:not(:disabled){color:var(--ui-accent)}.provider-models-link:disabled{opacity:.5;cursor:default}.provider-models-link[data-hidden=true]{visibility:hidden}
-.provider-model-row{display:grid;grid-template-columns:auto minmax(0,1fr);grid-auto-flow:column;grid-auto-columns:auto;align-items:center;gap:10px;min-height:36px;padding:6px 2px;border-bottom:1px solid var(--ui-divider);cursor:pointer;box-sizing:border-box}
-.provider-model-row:hover{background:var(--ui-surface)}.provider-model-row[data-changed=true]{box-shadow:inset 3px 0 0 var(--ui-accent)}
 .provider-model-check{margin:0;width:16px;height:16px;accent-color:var(--ui-accent)}
 .provider-model-id{min-width:0;overflow-wrap:anywhere;font-size:13px}.provider-model-id small{display:block;color:var(--ui-muted);font-size:12px}
 .provider-model-id mark{background:var(--ui-selected);color:var(--ui-accent);border-radius:2px}
@@ -62,10 +60,10 @@
 .provider-models-seg button+button{border-left:1px solid var(--ui-border)}.provider-models-seg button[aria-pressed=true]{background:var(--ui-selected);color:var(--ui-accent)}
 .provider-models-seg button:focus-visible,.provider-models-link:focus-visible,.provider-model-check:focus-visible{outline:2px solid var(--ui-focus);outline-offset:1px}
 .provider-models-meta{display:flex;justify-content:space-between;gap:8px;min-height:18px;padding:8px 2px 4px;color:var(--ui-muted);font-size:12px}
-.provider-models-rows{height:min(340px,50vh);overflow-y:auto;overflow-anchor:none;overscroll-behavior:contain;margin-bottom:10px;contain:content}
+.provider-models-rows{height:min(340px,50dvh);overflow-y:auto;overflow-anchor:none;margin-bottom:10px;padding:4px;scroll-padding:4px;scrollbar-gutter:stable;box-sizing:border-box}
 .provider-models-add{display:flex;gap:8px;flex-wrap:wrap}.provider-models-add input{flex:1 1 200px;min-width:0}
-.provider-models-bar{position:sticky;bottom:0;z-index:2;display:flex;align-items:center;gap:8px;min-height:44px;padding:6px 0;border-top:1px solid var(--ui-divider);background:var(--ui-bg);box-sizing:border-box}
-.provider-models-bar[data-active=false]{visibility:hidden}.provider-models-bar-text{margin-right:auto;min-width:0;font-size:12px;color:var(--ui-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.provider-models-bar-text b{color:var(--ui-accent);font-weight:600}
+.provider-models-bar{display:flex;align-items:center;gap:8px;min-height:44px;padding:6px 0;border-top:1px solid var(--ui-divider);background:var(--ui-bg);box-sizing:border-box}
+.provider-models-bar-text{margin-right:auto;min-width:0;font-size:12px;color:var(--ui-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.provider-models-bar-text b{color:var(--ui-accent);font-weight:600}
 
 /* Pipeline: tier ladder card with a full-width, equal-segment effort control. */
 .provider-toolbar{display:flex;justify-content:flex-end}
@@ -106,33 +104,48 @@
 .provider-steps>li>.ui-button{justify-self:start}
 .provider-steps p{margin:0}
 
-/* Models box: checklist or catalog, with per-model overrides opened from its head. */
-.provider-mods{display:grid;gap:16px;align-items:start;min-width:0}
-.provider-models{padding:12px;border:1px solid var(--ui-divider);border-radius:8px;background:var(--ui-bg)}
+.provider-models{container-type:inline-size;padding:12px;border:1px solid var(--ui-divider);border-radius:8px;background:var(--ui-bg)}
 .provider-models-head{flex-wrap:wrap}
-.provider-models-count{color:var(--ui-muted);font-size:12px}
-.saturn-ui .provider-models .provider-models-head .provider-override-select{flex:0 1 250px;width:auto;min-width:0;max-width:100%}
-.provider-overrides{order:-1;display:grid;gap:10px;align-content:start;min-width:0;padding:12px;border:1px solid var(--ui-divider);border-radius:8px;background:var(--ui-bg)}
-.provider-overrides p{margin:0}
-.provider-overrides-head{display:flex;align-items:center;gap:8px;min-height:32px}
-.provider-crumb{flex:1;min-width:0;color:var(--ui-muted);font-size:12px;overflow-wrap:anywhere}
-.provider-crumb b{color:var(--ui-text);font-weight:600}
-.provider-overrides-foot{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
-@media(min-width:1100px){
-.provider-mods[data-override-open=true]{grid-template-columns:minmax(0,1fr) minmax(240px,300px)}
-.provider-overrides{order:0}
+.provider-models-filter{margin:8px 0}
+.provider-models-viewport{block-size:min(var(--model-row-space),50dvh);overflow-y:auto;scrollbar-gutter:stable;padding:4px;scroll-padding:4px;box-sizing:border-box}
+.provider-models-viewport:focus-visible,.provider-models-rows:focus-visible{outline:2px solid var(--ui-focus);outline-offset:-2px}
+.provider-model-item{min-width:0;border-bottom:1px solid var(--ui-divider)}
+.provider-model-item[data-expanded=true]{background:var(--ui-surface)}
+.provider-model-row{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:4px 8px;min-height:40px;padding:4px 2px}
+.provider-model-row:hover{background:var(--ui-surface)}
+.provider-model-row[data-changed=true]{box-shadow:inset 3px 0 0 var(--ui-accent)}
+.provider-model-chevron,.provider-model-chevron-space{width:32px;height:32px}
+.provider-model-chevron{display:grid;place-items:center;border:0;border-radius:4px;background:none;color:var(--ui-muted);cursor:pointer}
+.provider-model-chevron:hover{background:var(--ui-raised)}
+.provider-model-chevron::before{content:"";width:7px;height:7px;border:solid currentColor;border-width:0 2px 2px 0;transform:translateX(-2px) rotate(-45deg)}
+.provider-model-chevron[aria-expanded=true]{color:var(--ui-accent)}
+.provider-model-chevron[aria-expanded=true]::before{transform:translateY(-2px) rotate(45deg)}
+.provider-model-chevron:focus-visible{outline:2px solid var(--ui-focus);outline-offset:-2px}
+.provider-model-pick{display:flex;align-items:flex-start;gap:8px;min-width:0;cursor:pointer}
+.provider-model-pick .provider-model-check{flex:none;margin-top:2px}
+.provider-model-badges{display:flex;flex-wrap:wrap;align-items:center;gap:4px}
+.provider-model-inputs{flex-wrap:wrap}
+.provider-overrides{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:start;gap:10px;margin:0 4px 8px 42px;padding:10px;border:1px solid var(--ui-divider);border-radius:var(--ui-radius-control);background:var(--ui-bg)}
+.provider-overrides>.ui-button{width:100%;grid-column:2}
+.provider-overrides>.provider-feedback{grid-column:1/-1;min-height:0;overflow-wrap:anywhere}
+.provider-overrides>.provider-feedback:empty{display:none}
+.provider-overrides-secondary{display:flex;gap:6px;flex-wrap:wrap}
+.provider-overrides-secondary>.ui-button{white-space:normal}
+.provider-overrides-reset{grid-column:1/-1;border-top:1px solid var(--ui-divider);padding-top:8px}
+@container (max-width:460px){
+.provider-model-row{grid-template-columns:auto minmax(0,1fr)}
+.provider-model-badges{grid-column:2}
+.provider-overrides{grid-template-columns:minmax(0,1fr);margin-left:4px}
+.provider-overrides>.ui-button{grid-column:1}
+}
+@media (pointer:coarse){
+.provider-model-chevron,.provider-model-chevron-space{width:44px;height:44px}
 }
 
 .tool-approval-rules{display:grid;gap:14px}
 .saturn-ui .tool-approval-rules .settings-field{margin:0;gap:6px}
 .saturn-ui .tool-approval-rules .ui-setting-row{gap:8px;padding:0;border-bottom:0}
 .saturn-ui .tool-approval-rules input.settings-input{font-family:var(--ui-mono);font-size:12px}
-.tool-approval-decisions{display:grid;gap:10px}
-.tool-approval-decisions .ui-actions{margin-left:0;justify-content:flex-end}
-.tool-approval-decisions p{margin:0}
-.tool-approval-decisions li{display:grid;gap:2px;padding:8px 0;border-top:1px solid var(--ui-divider)}
-.tool-approval-decisions li[data-decision=block] strong{color:var(--ui-danger)}
-.tool-approval-decisions code{font-family:var(--ui-mono);font-size:12px;overflow-wrap:anywhere}
 @media(max-width:640px){
 .provider-keyrow .provider-field{flex:1 1 100%}
 }

@@ -847,3 +847,33 @@ fn list_categories_use_list_inspector_and_rail_has_no_select() {
         "simple categories stay single column"
     );
 }
+
+#[cfg(feature = "ui-gallery")]
+#[test]
+fn tool_approval_header_keeps_refresh_available_when_settings_fail() {
+    use dioxus::prelude::*;
+    fn root() -> Element {
+        let mut data = super::preview::SettingsFixture::default().data;
+        data.open = true;
+        data.category = Category::ToolApproval;
+        data.load = LoadState::Ready;
+        data.tool_approval = tool_approval::ToolApprovalData {
+            error: Some("Could not load tool approval settings".into()),
+            ..Default::default()
+        };
+        rsx! { SettingsView { data, on_intent: |_| {}, on_editor_request: |_| {} } }
+    }
+    let mut dom = VirtualDom::new(root);
+    dom.rebuild_in_place();
+    let page = dioxus_ssr::render(&dom);
+    let (head, body) = page
+        .split_once("data-category=\"tool-approval\"")
+        .unwrap()
+        .1
+        .split_once("</header>")
+        .unwrap();
+    assert!(head.contains("aria-label=\"Refresh tool approval\""));
+    assert!(head.contains(">Refresh</button>"));
+    assert!(!body.contains("aria-label=\"Refresh tool approval\""));
+    assert!(body.contains("role=\"alert\">Could not load tool approval settings"));
+}
