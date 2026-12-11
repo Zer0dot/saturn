@@ -33,10 +33,7 @@ fn request_markdown_uses_chat_renderer_for_prompt_and_options() {
     assert!(html.contains("aria-pressed=\"false\""));
 }
 #[test]
-fn minimized_preview_is_plain_and_resolved_answer_stays_literal() {
-    let html = render(RequestState::Minimized);
-    assert!(html.contains("Choose bold and code"));
-    assert!(!html.contains("Choose **bold**"));
+fn resolved_answer_stays_literal() {
     let resolved = render(RequestState::Resolved {
         answered_by: "Alex".into(),
         answers: vec!["**literal answer**".into()],

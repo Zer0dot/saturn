@@ -803,6 +803,8 @@ pub fn ConversationPreview() -> Element {
             Conversation { display: fixture.read().conversation.clone(), composer_focus_id: Some(format!("{}-text", fixture.read().composer.id)), on_intent: move |intent| fixture.write().conversation_intent(intent),
                 copy_feedback: clipboard.read().feedback.clone(), on_copy: move |request| copy_fixture_message(clipboard, request) }
             Composer { display: fixture.read().composer.clone(), on_intent: move |intent| fixture.write().composer_intent(intent),
+                request_tab: Some(rsx! { MinimizedRequestTab { conversation_id: fixture.read().conversation.id.clone(),
+                    requests: fixture.read().conversation.minimized_requests(), on_intent: move |intent| fixture.write().conversation_intent(intent) } }),
                 on_attachments: move |selection| fixture.write().select_attachments(selection)
             }
             ModelPicker { display: model_picker_fixture(&picked.read().0, &picked.read().1), on_intent: move |intent| {

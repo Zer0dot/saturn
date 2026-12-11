@@ -124,6 +124,12 @@ pub fn Conversation(
     );
     let auto_older_cursor = display.older_cursor.clone();
     let reading_ready = matches!(display.history, HistoryState::Ready { .. });
+    let minimized = display.minimized_requests();
+    let mut display = display;
+    display.entries.retain(|entry| {
+        !matches!(entry, TranscriptEntry::Request(request) if request.minimized_question_count().is_some())
+    });
+    use_request_tab_focus(&display, &minimized);
     let latest_assistant = display.entries.iter().rev().find_map(|entry| match entry {
         TranscriptEntry::Assistant {
             id,
@@ -191,7 +197,7 @@ pub fn Conversation(
                         }
                     }
                 }
-                if display.entries.is_empty() && display.queue.is_empty() && matches!(display.history, HistoryState::Ready { .. }) {
+                if display.entries.is_empty() && minimized.is_empty() && display.queue.is_empty() && matches!(display.history, HistoryState::Ready { .. }) {
                     p { class: "cv-empty", "Start a conversation" }
                 }
                 for (index, entry) in display.entries.iter().enumerate() {
@@ -613,9 +619,82 @@ pub fn AgentErrorNotice(error: AgentErrorDisplay, on_retry: EventHandler<()>) ->
     }
 }
 
+fn request_tab_id(conversation_id: &str) -> String {
+    format!("{conversation_id}-request-tab")
+}
+
+fn use_request_tab_focus(display: &ConversationDisplay, minimized: &[MinimizedRequest]) {
+    use super::focus::FocusSnapshot;
+    let previous =
+        use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(Vec::<MinimizedRequest>::new())));
+    let restored = previous.borrow().iter().find_map(|request| {
+        display.entries.iter().find_map(|entry| match entry {
+            TranscriptEntry::Request(visible) if visible.id == request.id => {
+                Some(visible.id.clone())
+            }
+            _ => None,
+        })
+    });
+    *previous.borrow_mut() = minimized.to_vec();
+    let minimized_focus = minimized.iter().find_map(|request| {
+        let focus = FocusSnapshot::within(&request.id);
+        focus.was_focused().then_some(focus)
+    });
+    let tab_id = request_tab_id(&display.id);
+    let tab_focus = FocusSnapshot::within_scope(&tab_id, Some(&display.id));
+    use_effect(use_reactive(
+        (
+            &minimized_focus,
+            &tab_id,
+            &tab_focus,
+            &restored,
+            &display.id,
+        ),
+        move |(minimized_focus, tab_id, tab_focus, restored, history_id)| {
+            if let Some(focus) = minimized_focus {
+                focus.restore(std::slice::from_ref(&tab_id), Some(&tab_id));
+            }
+            if let Some(id) = restored {
+                tab_focus.reveal(std::slice::from_ref(&id));
+            } else {
+                tab_focus.restore(std::slice::from_ref(&history_id), None);
+            }
+        },
+    ));
+}
+
+#[component]
+pub fn MinimizedRequestTab(
+    conversation_id: String,
+    requests: Vec<MinimizedRequest>,
+    on_intent: EventHandler<ConversationIntent>,
+) -> Element {
+    let count: usize = requests.iter().map(|request| request.questions).sum();
+    if count == 0 {
+        return rsx! {};
+    }
+    let noun = if count == 1 { "question" } else { "questions" };
+    let label = format!("Restore {count} minimized {noun}");
+    rsx! {
+        button { id: request_tab_id(&conversation_id), class: "cv-request-tab", r#type: "button",
+            aria_label: label.clone(), title: label, aria_controls: conversation_id,
+            onclick: move |_| {
+                for request in &requests {
+                    on_intent.call(ConversationIntent::RestoreRequest(request.id.clone()));
+                }
+            },
+            svg { width: "12", height: "12", view_box: "0 0 12 12", "aria-hidden": "true",
+                path { d: "M2.5 7.5 6 4l3.5 3.5", fill: "none", stroke: "currentColor", stroke_width: "1.5", stroke_linecap: "round", stroke_linejoin: "round" }
+            }
+            "{count}"
+        }
+    }
+}
+
 #[component]
 pub fn Composer(
     display: ComposerDisplay,
+    #[props(default)] request_tab: Option<Element>,
     #[props(default)] submit_disabled: bool,
     #[props(default)] commands: Vec<SlashCommand>,
     #[props(default)] ask_available: bool,
@@ -685,6 +764,7 @@ pub fn Composer(
                     if !files.is_empty() { on_attachments.call(AttachmentSelection::Files { source: AttachmentSource::Drop, files }); }
                 }
             },
+            {request_tab}
             if show_menu {
                 div { id: menu_id.clone(), role: "listbox", aria_label: "Commands", class: "cv-command-menu",
                     "data-compact": (matches.len() == 1).to_string(),
@@ -1104,19 +1184,20 @@ pub fn RequestView(request: HumanRequest, on_intent: EventHandler<ConversationIn
         );
     let answered = matches!(request.state, RequestState::Resolved { .. });
     let tool_approval = matches!(request.content, RequestContent::ToolApproval { .. });
-    let minimized = !tool_approval && request.state == RequestState::Minimized;
     let ordinary = matches!(request.content, RequestContent::Questions(_));
     let minimize_id = id.clone();
     let decline_id = id.clone();
-    let restore_id = id.clone();
     let can_submit = request.can_submit();
+    if request.minimized_question_count().is_some() {
+        return rsx! {};
+    }
     rsx! {
         Styles {}
-        section { class: if minimized { "ui-conversation cv-request cv-request-minimized" } else { "ui-conversation cv-request" },
+        section { class: "ui-conversation cv-request",
             id: request.id.clone(), "data-request-id": request.id.clone(), tabindex: "-1", aria_label: format!("Request from {}", request.agent_name),
             div { class: "cv-request-header",
                 h3 { if tool_approval { "Tool approval · {request.agent_name}" } else if answered { "Answered" } else { "{request.agent_name} needs you" } }
-                if !tool_approval && !answered && !minimized {
+                if !tool_approval && !answered {
                     div { class: "cv-request-controls",
                         if ordinary {
                             button { r#type: "button", class: "cv-request-minimize", aria_label: "Minimize request", title: "Minimize request", disabled: blocked,
@@ -1127,13 +1208,7 @@ pub fn RequestView(request: HumanRequest, on_intent: EventHandler<ConversationIn
                     }
                 }
             }
-            if minimized {
-                if let RequestContent::Questions(questions) = &request.content {
-                    if let Some(question) = questions.first() { p { class: "cv-minimized-question", "{crate::ui::markdown::markdown_to_plain(&question.prompt)}" } }
-                }
-                ActionButton { label: "Restore request", disabled: blocked,
-                    onclick: move |_| on_intent.call(ConversationIntent::RestoreRequest(restore_id.clone())) }
-            } else { match &request.content {
+            match &request.content {
                 RequestContent::ToolApproval { preview } => {
                     let allow_id = id.clone();
                     rsx! {
@@ -1211,7 +1286,7 @@ pub fn RequestView(request: HumanRequest, on_intent: EventHandler<ConversationIn
                         }
                     }
                 },
-            } }
+            }
             match &request.state {
                 RequestState::Failed(error) => rsx! { Feedback { state: FeedbackState::Error(error.clone()) } },
                 _ => rsx! {},
@@ -1221,7 +1296,6 @@ pub fn RequestView(request: HumanRequest, on_intent: EventHandler<ConversationIn
                     RequestState::Submitting if tool_approval => rsx! { "Submitting decision…" },
                     RequestState::Submitting => rsx! { "Submitting answer…" },
                     RequestState::Declining => rsx! { "Declining request…" },
-                    RequestState::Minimized => rsx! { "Still waiting for your response" },
                     RequestState::Resolved { answered_by, .. } => rsx! { "Answered by {answered_by}" },
                     _ if !request.eligible => rsx! { "Waiting for an eligible person" },
                     _ => rsx! {},

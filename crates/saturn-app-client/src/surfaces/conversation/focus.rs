@@ -35,6 +35,10 @@ struct FocusScope {
 
 impl FocusSnapshot {
     pub fn within(id: &str) -> Self {
+        Self::within_scope(id, None)
+    }
+
+    pub fn within_scope(id: &str, owner_id: Option<&str>) -> Self {
         #[cfg(target_arch = "wasm32")]
         {
             use wasm_bindgen::JsCast;
@@ -48,11 +52,19 @@ impl FocusSnapshot {
                 .active_element()
                 .filter(|active| container.contains(Some(active)))
                 .and_then(|active| active.dyn_into().ok());
-            let scope_element = container
+            let owner = if let Some(id) = owner_id {
+                let Some(owner) = document.get_element_by_id(id) else {
+                    return Self::default();
+                };
+                owner
+            } else {
+                container
+            };
+            let scope_element = owner
                 .closest("[data-conversation-id]")
                 .ok()
                 .flatten()
-                .unwrap_or(container);
+                .unwrap_or(owner);
             let attribute = if scope_element.has_attribute("data-conversation-id") {
                 "data-conversation-focus-scope"
             } else {
@@ -69,12 +81,32 @@ impl FocusSnapshot {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let _ = id;
+            let _ = (id, owner_id);
             Self::default()
         }
     }
 
+    pub fn was_focused(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        return self.active.is_some();
+        #[cfg(not(target_arch = "wasm32"))]
+        false
+    }
+
+    pub fn reveal(&self, targets: &[String]) {
+        self.restore_focus(targets, None, false);
+    }
+
     pub fn restore(&self, targets: &[String], composer_focus_id: Option<&str>) {
+        self.restore_focus(targets, composer_focus_id, true);
+    }
+
+    fn restore_focus(
+        &self,
+        targets: &[String],
+        composer_focus_id: Option<&str>,
+        prevent_scroll: bool,
+    ) {
         #[cfg(target_arch = "wasm32")]
         {
             use wasm_bindgen::JsCast;
@@ -98,7 +130,7 @@ impl FocusSnapshot {
                 return;
             }
             let options = web_sys::FocusOptions::new();
-            options.set_prevent_scroll(true);
+            options.set_prevent_scroll(prevent_scroll);
             for id in targets {
                 if let Some(target) = document
                     .get_element_by_id(id)
@@ -122,7 +154,7 @@ impl FocusSnapshot {
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
-        let _ = (targets, composer_focus_id);
+        let _ = (targets, composer_focus_id, prevent_scroll);
     }
 }
 

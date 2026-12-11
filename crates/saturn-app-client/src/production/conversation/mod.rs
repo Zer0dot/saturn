@@ -593,6 +593,7 @@ pub(super) fn use_conversation(
         on_create_only: use_callback(move |target| actions.create_only(target)),
     };
     let submit_disabled = selected.is_some() && model_writes.read().contains(&key);
+    let request_tab = rsx! { MinimizedRequestTab { conversation_id: conversation.id.clone(), requests: conversation.minimized_requests(), on_intent: on_conversation } };
     ConversationAdapter {
         model_picker_ready,
         create: create_controls,
@@ -614,7 +615,7 @@ pub(super) fn use_conversation(
                     }
                 } }
             }
-            Composer { display, commands, ask_available, command_target, submit_disabled, placeholder: if selected.is_none() { "What will you build next?" } else { "Message…" }, on_intent: on_composer, on_attachments }
+            Composer { display, request_tab: Some(request_tab), commands, ask_available, command_target, submit_disabled, placeholder: if selected.is_none() { "What will you build next?" } else { "Message…" }, on_intent: on_composer, on_attachments }
             if let Some(display) = picker { ModelPicker { display, on_intent: on_pick } }
         },
         overlays: rsx! {

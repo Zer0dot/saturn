@@ -17,6 +17,31 @@ pub struct ConversationDisplay {
     pub scroll: ScrollState,
 }
 
+impl ConversationDisplay {
+    pub fn minimized_requests(&self) -> Vec<MinimizedRequest> {
+        self.entries
+            .iter()
+            .filter_map(|entry| match entry {
+                TranscriptEntry::Request(request) => {
+                    request
+                        .minimized_question_count()
+                        .map(|questions| MinimizedRequest {
+                            id: request.id.clone(),
+                            questions,
+                        })
+                }
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub struct MinimizedRequest {
+    pub(super) id: String,
+    pub(super) questions: usize,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CompactingInfo {
     pub token_count: Option<u64>,
@@ -465,6 +490,19 @@ pub enum ToolApprovalChoice {
 }
 
 impl HumanRequest {
+    pub(super) fn minimized_question_count(&self) -> Option<usize> {
+        match &self.content {
+            RequestContent::Questions(questions)
+                if self.eligible
+                    && self.state == RequestState::Minimized
+                    && !questions.is_empty() =>
+            {
+                Some(questions.len())
+            }
+            _ => None,
+        }
+    }
+
     pub fn can_submit(&self) -> bool {
         self.eligible
             && matches!(self.state, RequestState::Pending | RequestState::Failed(_))

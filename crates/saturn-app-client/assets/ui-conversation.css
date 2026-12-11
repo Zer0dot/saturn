@@ -118,8 +118,31 @@
 .saturn-ui .ui-conversation .cv-request-controls button { border: 0; background: transparent; color: var(--ui-muted); font-size: 18px; min-width: 28px; min-height: 28px; cursor: pointer; }
 .saturn-ui .ui-conversation .cv-request-controls button:hover { color: var(--ui-text); background: var(--ui-surface); }
 .saturn-ui .ui-conversation .cv-request-controls button:disabled { cursor: default; opacity: .45; }
-.saturn-ui .ui-conversation.cv-request-minimized { padding: 12px 18px; }
-.saturn-ui .ui-conversation .cv-minimized-question { color: var(--ui-muted); margin: 0 0 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.saturn-ui .cv-composer:has(> .cv-request-tab) {
+    --cv-request-tab-height: 30px;
+    --cv-request-tab-gap: 6px;
+    --cv-request-tab-clearance: calc(var(--cv-request-tab-height) + var(--cv-request-tab-gap));
+}
+.saturn-ui .cv-composer > .cv-request-tab {
+    position: absolute;
+    inset-inline-end: 12px;
+    bottom: calc(100% + var(--cv-request-tab-gap));
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    min-width: 40px;
+    height: var(--cv-request-tab-height);
+    padding: 3px 9px;
+    border: 1px solid var(--ui-border);
+    border-radius: 8px 8px 0 0;
+    background: var(--ui-surface);
+    color: var(--ui-accent);
+    font: inherit;
+    cursor: pointer;
+}
+.saturn-ui .cv-composer > .cv-request-tab:hover { background: var(--ui-raised); }
+.saturn-ui .cv-composer > .cv-request-tab:focus-visible { outline: 2px solid var(--ui-focus); outline-offset: -3px; }
 
 .saturn-ui .ui-conversation .cv-question { border: 0; padding: 0; margin: 0 0 16px; min-width: 0; }
 .saturn-ui .ui-conversation .cv-question legend { padding: 0; margin-bottom: 12px; font-size: 14px; }
@@ -191,6 +214,7 @@
 .saturn-ui .ui-conversation .cv-resize { position:absolute; top:-6px; left:8px; right:8px; height:12px; border:0; padding:0; background:transparent; cursor:ns-resize; touch-action:none; }
 .saturn-ui .ui-conversation .cv-resize:focus-visible { outline:1px solid var(--ui-accent); }
 .saturn-ui .ui-conversation .cv-auto-size { position:absolute; top:-18px; right:44px; border:0; background:var(--ui-surface); color:var(--ui-muted); font-size:10px; border-radius:3px; }
+.saturn-ui .cv-composer:has(> .cv-request-tab) > .cv-auto-size { right: auto; inset-inline-start: 14px; }
 .saturn-ui .ui-conversation .cv-composer-text { max-height:min(360px,45dvh); }
 
 .saturn-ui .cv-transcript-content { max-width:740px; margin:0 auto; }
@@ -267,6 +291,10 @@
 .saturn-ui .cv-command span { flex:1; min-width:0; color:#989185; font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .saturn-ui .cv-command em { flex:none; font-size:9px; font-style:normal; margin-left:auto; color:#706b62; }
 .saturn-ui .cv-command[aria-selected=true] { background:#2a2823; }
+.saturn-ui .cv-composer:has(> .cv-request-tab) > .cv-command-menu {
+    bottom: calc(100% + 10px + var(--cv-request-tab-clearance));
+    max-height: min(252px, calc(100dvh - 175px - var(--cv-request-tab-clearance)));
+}
 .saturn-ui .cv-command-menu[data-pointer-active=true] .cv-command[aria-selected=true] { background:transparent; }
 .saturn-ui .cv-command-menu[data-pointer-active=true] .cv-command:hover { background:#2a2823; }
 .saturn-ui .cv-command-footer { flex:none; background:#151617; font-size:9px; color:#756f65; padding:8px 10px 5px; }

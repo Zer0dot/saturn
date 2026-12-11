@@ -132,8 +132,13 @@ impl ComposedFixture {
                 self.start.enter_new_chat();
                 self.loadout_open = false;
             }
-            ShellIntent::SelectAgent(id) | ShellIntent::OpenRequest { agent_id: id, .. } => {
-                self.select(id)
+            ShellIntent::SelectAgent(id) => self.select(id),
+            ShellIntent::OpenRequest {
+                agent_id,
+                request_id,
+            } => {
+                self.select(agent_id);
+                self.conversation_intent(ConversationIntent::RestoreRequest(request_id));
             }
             ShellIntent::ToggleSidebar => self.sidebar.collapsed = !self.sidebar.collapsed,
             ShellIntent::SidebarChanged(state) => self.sidebar = state,
@@ -595,6 +600,10 @@ pub(super) fn ComposedPreview() -> Element {
     let planet_motion = APPROVED_PLANET_MOTION.to_string();
     let planet_still = APPROVED_PLANET_STILL.to_string();
     let composer_focus_id = format!("{}-text", chat.composer.id);
+    let request_tab = rsx! { MinimizedRequestTab {
+        conversation_id: chat.conversation.id.clone(), requests: chat.conversation.minimized_requests(),
+        on_intent: move |intent| fixture.write().conversation_intent(intent),
+    } };
     rsx! {
         div { class: "ui-composed-preview",
             div { class: "ui-composed-controls", aria_label: "Composed fixture controls",
@@ -642,7 +651,7 @@ pub(super) fn ComposedPreview() -> Element {
                         on_intent: move |intent| fixture.write().conversation_intent(intent) }
                 },
                 composer: rsx! {
-                    Composer { display: chat.composer,
+                    Composer { display: chat.composer, request_tab: Some(request_tab),
                         placeholder: if phase == StartPhase::Start { "What will you accomplish next?" } else { "Message…" },
                         on_intent: move |intent| {
                             let transitioned = fixture.write().composer_intent(intent);

@@ -1602,7 +1602,7 @@ fn idle_conversation_has_no_working_motion_or_status() {
 }
 
 #[test]
-fn ordinary_request_has_distinct_refuse_minimize_and_restore_controls() {
+fn ordinary_request_has_distinct_refuse_and_minimize_controls() {
     fn request(state: RequestState) -> HumanRequest {
         HumanRequest {
             id: "same-callback".into(),
@@ -1624,15 +1624,6 @@ fn ordinary_request_has_distinct_refuse_minimize_and_restore_controls() {
     assert!(pending.contains("aria-label=\"Minimize request\""));
     assert!(pending.contains("Kept answer"));
     assert!(pending.contains("data-request-id=\"same-callback\""));
-    let minimized = render(
-        || rsx! { RequestView { request: request(RequestState::Minimized), on_intent: |_| {} } },
-    );
-    assert!(minimized.contains("data-request-id=\"same-callback\""));
-    assert!(minimized.contains("Restore request"));
-    assert!(minimized.contains("Still waiting for your response"));
-    assert!(!minimized.contains("<textarea"));
-    assert!(!minimized.contains("Submit answer"));
-    assert!(!minimized.contains("Answered by"));
     let declining = render(
         || rsx! { RequestView { request: request(RequestState::Declining), on_intent: |_| {} } },
     );
@@ -1640,6 +1631,66 @@ fn ordinary_request_has_distinct_refuse_minimize_and_restore_controls() {
     assert!(!declining.contains("Submitting answer…"));
     assert!(!declining.contains("Answered by"));
     assert!(declining.contains("class=\"cv-request-decline\" aria-label=\"Refuse to answer\" title=\"Refuse to answer\" disabled"));
+}
+
+#[test]
+fn one_composer_tab_counts_only_minimized_ordinary_questions() {
+    let html = render(|| {
+        let question = QuestionDisplay {
+            prompt: "Minimized prompt".into(),
+            options: vec![],
+            draft: "Deferred draft".into(),
+            withheld: vec![],
+        };
+        let request = HumanRequest {
+            id: "batch".into(),
+            agent_name: "Atlas".into(),
+            eligible: true,
+            content: RequestContent::Questions(vec![question.clone(), question.clone()]),
+            state: RequestState::Minimized,
+        };
+        let mut display = conversation();
+        display.entries.extend([
+            TranscriptEntry::Request(request.clone()),
+            TranscriptEntry::Request(HumanRequest {
+                id: "single".into(),
+                content: RequestContent::Questions(vec![question.clone()]),
+                ..request.clone()
+            }),
+            TranscriptEntry::Request(HumanRequest {
+                id: "protected".into(),
+                content: RequestContent::Protected {
+                    label: "Protected prompt".into(),
+                },
+                state: RequestState::Pending,
+                ..request.clone()
+            }),
+            TranscriptEntry::Request(HumanRequest {
+                id: "open".into(),
+                content: RequestContent::Questions(vec![QuestionDisplay {
+                    prompt: "Open prompt".into(),
+                    ..question
+                }]),
+                state: RequestState::Pending,
+                ..request
+            }),
+        ]);
+        let tab = rsx! { MinimizedRequestTab {
+            conversation_id: display.id.clone(), requests: display.minimized_requests(), on_intent: |_| {},
+        } };
+        rsx! {
+            Conversation { display, on_intent: |_| {} }
+            Composer { display: composer(), request_tab: Some(tab), on_intent: |_| {}, on_attachments: |_| {} }
+        }
+    });
+    assert_eq!(html.matches("class=\"cv-request-tab\"").count(), 1);
+    assert!(html.contains("aria-label=\"Restore 3 minimized questions\""));
+    for id in ["batch", "single"] {
+        assert!(!html.contains(&format!("data-entry-id=\"{id}\"")));
+    }
+    assert!(!html.contains("Minimized prompt"));
+    assert!(html.contains("Open prompt"));
+    assert!(html.contains("Provide securely"));
 }
 
 #[test]

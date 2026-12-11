@@ -57,8 +57,8 @@ async function until(read, predicate, label, timeout=20000) {
   };
   const callback=id=>api('GET','callbacks/'+id);
   const pending=()=>api('GET','callbacks/pending');
-  const expanded=id=>page.locator(`.cv-request:not(.cv-request-minimized)[data-request-id="${id}"]`);
-  const minimized=id=>page.locator(`.cv-request-minimized[data-request-id="${id}"]`);
+  const expanded=id=>page.locator(`.cv-request[data-request-id="${id}"]`);
+  const minimized=page.locator('.cv-composer > .cv-request-tab');
   const shot=name=>page.screenshot({path:path.join(output,name+'.png'),fullPage:true});
   const create=async title=>{const agent=await api('POST','agents',{title});owned.push(agent.id);return agent;};
   const open=async id=>{
@@ -103,20 +103,21 @@ async function until(read, predicate, label, timeout=20000) {
     assert.equal(posts.length-before,1,'refusal produces exactly one POST and no invented answer');
     validateDeclinePosts(posts,{agentId:agent.id,callbackId:request.id});
     await until(()=>expanded(request.id).count(),count=>count===0,'confirmed refusal clears the request');
-    assert.equal(await minimized(request.id).count(),0);
+    assert.equal(await minimized.count(),0);
     await until(()=>page.locator('.cv-transcript').innerText(),text=>text.includes(decline),'canonical refusal stays visible');
     assert(!(await page.locator('.cv-transcript').innerText()).includes('Do not submit this draft'),
       'refusal is not a fabricated answer from the populated draft');
   };
   const restore=async id=>{
-    await minimized(id).getByRole('button',{name:'Restore request',exact:true}).click();
-    await expanded(id).waitFor();assert.equal(await minimized(id).count(),0);
+    await minimized.click();
+    await expanded(id).waitFor();assert.equal(await minimized.count(),0);
   };
   const minimize=async id=>{
     const before=posts.length;
     await expanded(id).getByRole('button',{name:'Minimize request',exact:true}).click();
-    await minimized(id).waitFor();assert.equal(await expanded(id).count(),0);
-    await sleep(200);assert.equal(posts.length,before,'minimize is presentation-only, not a submission');
+    await minimized.waitFor();assert.equal(await expanded(id).count(),0);
+    assert.equal(await minimized.innerText(),'2');
+    assert.equal(posts.length,before,'minimize is presentation-only, not a submission');
     assert.equal((await callback(id)).status,'pending');
   };
   const check=async(name,action)=>{
@@ -129,7 +130,7 @@ async function until(read, predicate, label, timeout=20000) {
     const agent=await create('UI controls '+(reduced?'static':'motion'));await open(agent.id);
     await page.evaluate(installLabelSampler,{groupSelector:'details.cv-activity > summary .cv-inline-tool-label',
       labelSelector:'.cv-inline-tool-current[data-tool-label], .cv-inline-tool-previous[aria-hidden=true]',
-      expandedSelector:'.cv-request:not(.cv-request-minimized)[data-request-id]',minimizedSelector:'.cv-request-minimized[data-request-id]'});
+      expandedSelector:'.cv-request[data-request-id]',minimizedSelector:'.cv-composer > .cv-request-tab'});
     try {
       await api('POST',`agents/${agent.id}/inbox`,{payload:marker});
       const request=await getPending(agent);await expanded(request.id).waitFor();
@@ -140,10 +141,10 @@ async function until(read, predicate, label, timeout=20000) {
       await sleep(350);
       const frames=await page.evaluate(()=>{window.__controlsLabelSamples.stopped=true;return window.__controlsLabelSamples.frames;});
       write(reduced?'controls-reduced-motion.json':'controls-label-motion.json',frames);
-      validateLabelSamples(frames,{labels,fallbacks,reduced,minimizedId:request.id});
+      validateLabelSamples(frames,{labels,fallbacks,reduced,minimizedId:request.id,questionCount:request.sub_questions.length});
       assert(fallbacks.includes(await current.innerText()),'current label cannot retain earlier metadata');
       assert.equal((await callback(request.id)).status,'pending');
-      assert.equal(await minimized(request.id).count(),1);
+      assert.equal(await minimized.count(),1);
       await shot(reduced?'controls-05-static-fallback':'controls-04-live-fallback');
       await restore(request.id);
       assert.equal(await expanded(request.id).getByRole('textbox',{name:'Answer: Add a note',exact:true}).inputValue(),'Retained during live labels');

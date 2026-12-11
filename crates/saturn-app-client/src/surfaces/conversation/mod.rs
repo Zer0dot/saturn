@@ -15,7 +15,8 @@ pub use model_picker::{
     ModelPicker, ModelPickerDisplay, ModelPickerGroup, ModelPickerIntent, ModelPickerRow,
 };
 pub use views::{
-    ActivityView, AgentErrorNotice, AttachmentPreview, Composer, Conversation, RequestView,
+    ActivityView, AgentErrorNotice, AttachmentPreview, Composer, Conversation, MinimizedRequestTab,
+    RequestView,
 };
 
 #[cfg(feature = "ui-gallery")]

@@ -13,13 +13,14 @@ function installLabelSampler({groupSelector, labelSelector, expandedSelector, mi
         opacity:Number(style.opacity)}];
     });
     const ids = selector => [...document.querySelectorAll(selector)].map(node => node.dataset.requestId);
-    state.frames.push({at, labels, expanded:ids(expandedSelector), minimized:ids(minimizedSelector)});
+    const minimized = Number(document.querySelector(minimizedSelector)?.textContent || 0);
+    state.frames.push({at, labels, expanded:ids(expandedSelector), minimized});
     requestAnimationFrame(sample);
   };
   requestAnimationFrame(sample);
 }
 
-function validateLabelSamples(frames, {labels, fallbacks, reduced=false, minimizedId}) {
+function validateLabelSamples(frames, {labels, fallbacks, reduced=false, minimizedId, questionCount}) {
   assert(Array.isArray(frames) && frames.length > 3, 'actual animation frames required');
   assert(frames.every(frame => Number.isFinite(frame.at) && Array.isArray(frame.labels)), 'malformed samples');
   const seen = frames.flatMap(frame => frame.labels.map(row => row.text));
@@ -42,7 +43,7 @@ function validateLabelSamples(frames, {labels, fallbacks, reduced=false, minimiz
     const overlap = frames.filter(frame => frame.labels.some(row => row.text === oldText)
       && frame.labels.some(row => row.text === newText));
     assert(overlap.length >= 3, 'old and new labels must actually coexist during replacement');
-    assert(overlap.every(frame => frame.minimized.includes(minimizedId) && !frame.expanded.includes(minimizedId)),
+    assert(overlap.every(frame => frame.minimized === questionCount && !frame.expanded.includes(minimizedId)),
       'the same pending request must stay minimized throughout replacement');
     const old = overlap.map(frame => frame.labels.find(row => row.text === oldText));
     const next = overlap.map(frame => frame.labels.find(row => row.text === newText));

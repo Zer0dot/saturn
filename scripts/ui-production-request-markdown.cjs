@@ -7,15 +7,22 @@ assert(['127.0.0.1','localhost'].includes(base.hostname));
 const prompt='Choose **bold** with `code`.\n\n- First\n- Second\n\n[Docs](https://example.com) [Unsafe](javascript:alert%281%29)\n\n<script>window.badMarkdown=1</script>';
 const option='**Recommended** — use `safe`\n\n[Details](https://example.com)';
 (async()=>{
- const browser=await chromium.launch({headless:true}),ctx=await browser.newContext({viewport:{width:1440,height:1000}});
+ const browser=await chromium.launch({headless:true, ...(process.env.CHROMIUM_PATH?{executablePath:process.env.CHROMIUM_PATH}:{})}),ctx=await browser.newContext({viewport:{width:1440,height:1000},reducedMotion:'reduce'});
  await ctx.routeWebSocket('**/ws',s=>{s.send(JSON.stringify({type:'welcome',user_id:'test-user',positions:[],users:[]}));s.onMessage(()=>{});});
  await ctx.route('https://example.com/**',r=>r.fulfill({status:200,contentType:'text/html',body:'<title>Synthetic docs</title>'}));
  const page=await ctx.newPage(),errors=[],receipt={};page.on('pageerror',e=>errors.push(e.message));
  const out=process.env.UI_REQUEST_OUTPUT;if(out)await fs.mkdir(out,{recursive:true});
  const capture=async name=>{if(out)await page.screenshot({path:path.join(out,name+'.png')});};
  try{
-  await ctx.request.post(new URL('/__test/control',base).href,{data:{reset:true,callbacks:[{id:'markdown-question',asker:{kind:'agent',id:'atlas'},created_at:3,question:prompt,options:[option,'Plain option']}]}});
-  await page.goto(new URL('?ui-production=1',base).href);await page.locator('.ui-shell-agent-row').filter({hasText:'Atlas'}).first().click();await page.waitForTimeout(750);
+  const asker={kind:'agent',id:'atlas'};
+  const setup=await ctx.request.post(new URL('/__test/control',base).href,{data:{reset:true,callbacks:[
+    {id:'markdown-question',asker,created_at:3,question:prompt,options:[option,'Plain option']},
+    {id:'question-batch',asker,created_at:4,question:'Two follow-ups',options:[],sub_questions:[
+      {question:'First follow-up',options:[]},{question:'Second follow-up',options:[]}
+    ]}
+  ]}});
+  assert(setup.ok());
+  await page.goto(new URL('?ui-production=1',base).href);await page.locator('.ui-shell-agent-row').filter({hasText:'Atlas'}).first().click();
   const card=page.locator('[data-request-id="markdown-question"]');await card.waitFor();await capture('request-before-assert');
   assert.equal(await card.locator('.cv-question-prompt strong').textContent(),'bold');
   assert.equal(await card.locator('.cv-question-prompt li').count(),2);
@@ -36,9 +43,62 @@ const option='**Recommended** — use `safe`\n\n[Details](https://example.com)';
   const popupPromise=page.waitForEvent('popup');await card.getByRole('link',{name:'Details',exact:true}).click();
   const popup=await popupPromise;await popup.waitForLoadState();assert.equal(await popup.title(),'Synthetic docs');await popup.close();
   assert.equal(await draft.inputValue(),option,'link navigation does not select/change an answer');
-  await card.getByRole('button',{name:'Minimize request',exact:true}).click();await card.getByRole('button',{name:'Restore request',exact:true}).waitFor();
-  assert(!(await card.locator('.cv-minimized-question').textContent()).includes('**'));
-  await card.getByRole('button',{name:'Restore request',exact:true}).click();await draft.waitFor();assert.equal(await draft.inputValue(),option);
+  const batch=page.locator('[data-request-id="question-batch"]');
+  const composer=page.locator('.cv-composer');
+  const messageDraft=composer.getByRole('textbox',{name:'Message',exact:true});
+  const tab=count=>composer.getByRole('button',{name:`Restore ${count} minimized ${count===1?'question':'questions'}`,exact:true});
+  await messageDraft.fill('Unsent chat draft');
+  await batch.getByRole('textbox',{name:'Answer: First follow-up',exact:true}).fill('Unsent batch answer');
+  assert.equal(await composer.locator('.cv-request-tab').count(),0);
+  const minimize=card.getByRole('button',{name:'Minimize request',exact:true});
+  await minimize.focus();await page.keyboard.press('Enter');
+  await card.waitFor({state:'detached'});await tab(1).waitFor();
+  await page.waitForFunction(()=>document.activeElement?.classList.contains('cv-request-tab'));
+  await batch.getByRole('button',{name:'Minimize request',exact:true}).click();
+  await batch.waitFor({state:'detached'});await tab(3).waitFor();
+  assert.equal(await composer.locator('.cv-request-tab').count(),1);
+  assert.equal(await tab(3).innerText(),'3');
+  await page.setViewportSize({width:390,height:720});
+  const backdrop=page.getByRole('button',{name:'Close navigation',exact:true});
+  await backdrop.click({position:{x:350,y:350}});
+  await backdrop.waitFor({state:'detached'});
+  await page.waitForFunction(()=>{
+    const tab=document.querySelector('.cv-request-tab');
+    if(!tab)return false;
+    const t=tab.getBoundingClientRect(), c=tab.parentElement.getBoundingClientRect();
+    const gap=c.top-t.bottom;
+    return t.left>=0&&t.right<=innerWidth&&c.right-t.right>=8&&c.right-t.right<=20&&gap>=6&&gap<=8;
+  });
+  await tab(3).click({trial:true});
+  await tab(3).focus();await page.keyboard.press('Space');
+  await tab(3).waitFor({state:'detached'});
+  await page.waitForFunction(()=>document.activeElement?.id==='markdown-question');
+  await draft.waitFor();assert.equal(await draft.inputValue(),option);
+  assert.equal(await batch.getByRole('textbox',{name:'Answer: First follow-up',exact:true}).inputValue(),'Unsent batch answer');
+  assert.equal(await messageDraft.inputValue(),'Unsent chat draft');
+  assert.equal(await composer.locator('.cv-request-tab').count(),0);
+
+  await batch.getByRole('button',{name:'Minimize request',exact:true}).click();
+  const grip=composer.getByRole('button',{name:'Composer height',exact:true});
+  await grip.press('ArrowUp');
+  const autoSize=composer.getByRole('button',{name:'Auto size',exact:true});
+  await autoSize.waitFor();
+  await messageDraft.fill('/');
+  const commands=composer.getByRole('listbox',{name:'Commands'});
+  await commands.waitFor();
+  const [tabBox,menuBox,gripBox,autoBox]=await Promise.all([
+    tab(2).boundingBox(),commands.boundingBox(),grip.boundingBox(),autoSize.boundingBox()
+  ]);
+  assert(tabBox&&menuBox&&gripBox&&autoBox);
+  assert(menuBox.y+menuBox.height<=tabBox.y,'command menu clears the tab');
+  assert(tabBox.y+tabBox.height<=gripBox.y,'tab clears the resize grip');
+  assert(autoBox.x+autoBox.width<=tabBox.x,'auto-size control clears the tab');
+  await grip.click({trial:true});
+  await autoSize.click({trial:true});
+  await tab(2).click();
+  await batch.waitFor();
+  assert.equal(await messageDraft.inputValue(),'/','restoring does not consume a command draft');
+  await messageDraft.fill('Unsent chat draft');
   await card.getByRole('button',{name:'Plain option',exact:true}).focus();await page.keyboard.press('Enter');
   await page.waitForFunction(()=>document.querySelector('.cv-answer-input')?.value==='Plain option');
   await draft.fill('Custom **literal** answer');
