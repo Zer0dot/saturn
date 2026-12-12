@@ -4,7 +4,8 @@ import json
 import pathlib
 import tempfile
 import threading
-import time
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
 import unittest
 import urllib.error
 import urllib.request
@@ -65,15 +66,52 @@ class TransportTest(unittest.TestCase):
         self.assertEqual(len(snapshot["inbox"]["created-1"]), 1)
         self.assertEqual(snapshot["inbox"]["created-1"][0]["msg_type"], "standard")
 
+    def overlap(self, key, during, **options):
+        self.request("/__test/control", "POST", {"delays": {key: 100}, **options})
+        paused, resume = threading.Event(), threading.Event()
+
+        def pause(_):
+            paused.set()
+            resume.wait(5)
+
+        with patch.object(module, "time") as clock, ThreadPoolExecutor(1) as executor:
+            clock.sleep.side_effect = pause
+            method, route = key.split()
+            body = {"payload": "first"} if method == "POST" else None
+            first = executor.submit(self.request, "/api/v1" + route, method, body)
+            try:
+                self.assertTrue(paused.wait(3))
+                self.request("/__test/control", "POST", {"delays": {}})
+                second = during()
+            finally:
+                resume.set()
+            return first.result(), second
+
     def test_stale_override_captured_before_response_delay(self):
-        self.request("/__test/control", "POST", {"responses": {"GET /agents/atlas": {"body": {"title": "Old response"}}}, "delays": {"GET /agents/atlas": 100}})
-        output = []
-        reader = threading.Thread(target=lambda: output.append(self.request("/api/v1/agents/atlas")))
-        reader.start()
-        time.sleep(0.04)
-        self.request("/__test/control", "POST", {"responses": {"GET /agents/atlas": {"body": {"title": "New response"}}}})
-        reader.join()
-        self.assertEqual(output[0][1]["title"], "Old response")
+        key = "GET /agents/atlas"
+        old = {key: {"body": {"title": "Old response"}}}
+        new = {key: {"body": {"title": "New response"}}}
+        first, _ = self.overlap(key, lambda: self.request(
+            "/__test/control", "POST", {"responses": new}), responses=old)
+        self.assertEqual(first[1]["title"], "Old response")
+
+    def test_overlapping_sends_have_distinct_message_ids(self):
+        route = "/agents/atlas/inbox"
+        first, second = self.overlap("POST " + route, lambda: self.request(
+            "/api/v1" + route, "POST", {"payload": "second"}))
+        self.assertEqual((first[0], second[0]), (201, 201))
+        self.assertNotEqual(first[1]["id"], second[1]["id"])
+
+    def test_history_pages_respect_order_and_exclusive_cursor(self):
+        route = "/api/v1/agents/atlas/history"
+        for query, expected in [("", [1, 2]), ("?order=asc&offset=1", [2]),
+                                ("?order=desc&limit=1", [2]), ("?order=desc&before_seq=2", [1])]:
+            status, rows = self.request(route + query)
+            self.assertEqual(status, 200)
+            self.assertEqual([row["seq"] for row in rows], expected)
+        for query in ["offset=-1", "limit=0", "limit=501", "before_seq=0", "before_seq=2&offset=1"]:
+            status, error = self.request(route + "?" + query)
+            self.assertEqual((status, error["code"]), (400, "invalid_query_param"))
 
     def test_credentials_and_callback_payloads_redacted_in_logs(self):
         for route, body in [("/provider-keys", {"value": "SYNTHETIC_TEST_VALUE"}),

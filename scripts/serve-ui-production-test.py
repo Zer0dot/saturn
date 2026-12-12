@@ -107,6 +107,7 @@ class State:
         self.lock = threading.RLock()
         self.data = seed()
         self.listeners = set()
+        self.message_count = 0
 
     def emit(self, name, data):
         payload = ("event: " + name + "\ndata: " + json.dumps(data) + "\n\n").encode()
@@ -248,6 +249,37 @@ class Handler(SimpleHTTPRequestHandler):
             with state.lock:
                 state.listeners.discard(listener)
 
+    def history(self, rows):
+        query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+        order = query.get("order", ["asc"])[0]
+        if order not in ("asc", "desc"):
+            self.send_error(400, "Expected asc or desc")
+            return
+        try:
+            offset = int(query.get("offset", ["0"])[0])
+            limit = int(query.get("limit", ["50"])[0])
+            before = int(query["before_seq"][0]) if "before_seq" in query else None
+            if not 0 <= offset < 2**63 or not 0 < limit <= 500:
+                raise ValueError
+            if before is not None and (offset or not 0 < before < 2**63):
+                raise ValueError
+        except ValueError:
+            return self.json({"error": "Invalid history page", "code": "invalid_query_param"}, 400)
+
+        # Fixture histories are stored chronologically, oldest first.
+        ordered = reversed(rows) if order == "desc" else iter(rows)
+        page = []
+        for row in ordered:
+            if before is not None and row.get("seq", 0) >= before:
+                continue
+            if offset:
+                offset -= 1
+                continue
+            page.append(row)
+            if len(page) == limit:
+                break
+        return self.json(page)
+
     def api(self, method, path, body):
         state = self.server.state
         if not path.startswith("/api/v1/"):
@@ -314,14 +346,7 @@ class Handler(SimpleHTTPRequestHandler):
                 if match and match[1] in data["agents"]:
                     agent_id, section = match.groups()
                     if section == "history":
-                        # Existing wrapper requests descending order then reverses.
-                        query = parse_qs(urlsplit(self.path).query)
-                        rows = list(reversed(data["history"].get(agent_id, [])))
-                        if "before_seq" in query:
-                            rows = [r for r in rows if r.get("seq", 0) < int(query["before_seq"][0])]
-                        offset = int(query.get("offset", ["0"])[0])
-                        limit = int(query.get("limit", ["50"])[0])
-                        return self.json(rows[offset:offset + limit])
+                        return self.history(data["history"].get(agent_id, []))
                     if section == "inbox": return self.json(data["inbox"].get(agent_id, []))
                     if section == "skills":
                         return self.json({"skills":[{**data["skills"][name],"attached_at":5,"attached_by":"user","use_count":0}
@@ -452,7 +477,9 @@ class Handler(SimpleHTTPRequestHandler):
                 else:
                     payload = "Question: protected request\n\nAnswer: [credential redacted]" if protected else body["payload"]
                 urgency = "normal" if callback_id or match[2] == "inbox" else "priority"
-                row = {"id": reserved or "message-" + str(len(data["requests"])), "sender": {"kind": "user", "id": data["user"]["id"]},
+                state.message_count += 1
+                row = {"id": reserved or f"message-{state.message_count}",
+                       "sender": {"kind": "user", "id": data["user"]["id"]},
                        "to_agent": agent_id, "urgency": urgency,
                        "msg_type": "callback_response" if callback_id else "standard", "payload": payload, "processed": False,
                        "created_at": 3, "attachments": body.get("attachments", []), "callback_id": callback_id}
