@@ -8,6 +8,8 @@ use crate::helpers::color::user_color;
 use crate::helpers::format::truncate_text;
 use crate::models::{GraphState, HistoryEntry};
 
+mod tools;
+
 /// Classify a history entry into a chat message kind.
 enum MessageKind {
     User,
@@ -63,31 +65,6 @@ fn has_tool_calls(content: &Value) -> bool {
     get_tool_call(content).is_some()
 }
 
-/// Non-empty text/reasoning parts from a mixed Assistant content array, for
-/// splitting "thinking out loud" text into a bubble ahead of the tool call.
-/// `None` if there's no text content worth rendering.
-fn extract_text_parts(content: &Value) -> Option<Value> {
-    let arr = content.as_array()?;
-    let is_reasoning = |item: &Value| {
-        item.get("ReasoningContent")
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| !s.trim().is_empty())
-    };
-    let parts: Vec<Value> = arr
-        .iter()
-        .filter(|item| get_text(item).is_some() || is_reasoning(item))
-        .cloned()
-        .collect();
-    let has_content = parts
-        .iter()
-        .any(|item| get_text(item).is_some_and(|s| !s.trim().is_empty()) || is_reasoning(item));
-    if has_content {
-        Some(Value::Array(parts))
-    } else {
-        None
-    }
-}
-
 /// Join `ReasoningContent` parts (genai's normalized extended-thinking) from
 /// an assistant entry's content array. `None` when there's no reasoning.
 pub(super) fn extract_reasoning(content: &Value) -> Option<String> {
@@ -138,62 +115,6 @@ pub(super) fn strip_envelope(text: &str) -> &str {
         }
     }
     text
-}
-
-/// Extract the provider-assigned `call_id` (e.g. `"toolu_…"`), used as the
-/// stable key for merged ToolUse items since timestamp-only keys collide
-/// when an agent calls multiple tools in the same second.
-fn extract_call_id(content: &Value) -> Option<String> {
-    if let Some(id) = get_tool_call(content)
-        .and_then(|v| v.get("call_id"))
-        .and_then(|c| c.as_str())
-    {
-        return Some(id.to_string());
-    }
-    get_tool_response(content)
-        .and_then(|v| v.get("call_id"))
-        .and_then(|c| c.as_str())
-        .map(|s| s.to_string())
-}
-
-/// Name fields probed on tool-call parts, in priority order.
-const CALL_NAME_FIELDS: &[&str] = &["fn_name", "name", "function", "function_name", "tool_name"];
-/// Name fields probed on tool-response parts, in priority order.
-const RESPONSE_NAME_FIELDS: &[&str] = &["fn_name", "name", "tool_name"];
-
-/// Resolve a tool name via the field cascade, falling back to the call_id
-/// prefix (`"bash:0"` → `"bash"`). `None` if neither is present.
-fn tool_name_from_fields(part: &Value, fields: &[&str]) -> Option<String> {
-    if let Some(n) = fields
-        .iter()
-        .find_map(|f| part.get(*f).and_then(|v| v.as_str()))
-    {
-        return Some(n.to_string());
-    }
-    let call_id = part.get("call_id").and_then(|c| c.as_str())?;
-    Some(match call_id.rsplit_once(':') {
-        Some((name, _)) => name.to_string(),
-        None => call_id.to_string(),
-    })
-}
-
-/// Tool function name from a call or response entry.
-fn extract_tool_name(content: &Value) -> String {
-    if let Some(n) = get_tool_call(content).and_then(|v| tool_name_from_fields(v, CALL_NAME_FIELDS))
-    {
-        return n;
-    }
-    if let Some(n) =
-        get_tool_response(content).and_then(|v| tool_name_from_fields(v, RESPONSE_NAME_FIELDS))
-    {
-        return n;
-    }
-    "tool".to_string()
-}
-
-/// Tool name from a single `tool_call` part (not a full content value).
-fn tool_name_from_part(part: &Value) -> String {
-    tool_name_from_fields(part, CALL_NAME_FIELDS).unwrap_or_else(|| "tool".to_string())
 }
 
 /// Agent-comm tools get a "Sent X a message…" row and never fold into a
@@ -473,28 +394,32 @@ pub(super) fn build_display_items(
     graph: &GraphState,
     sender_info: &SenderInfo,
 ) -> Vec<(String, DisplayItem)> {
-    let raw = build_display_items_raw(entries, graph, sender_info);
-    let coalesced = coalesce_tool_runs(raw);
-    // Also fold remaining runs of N≥2 different-named singleton tool calls
-    // into a muted summary row (same-name runs already became ToolUseBatch).
-    let coalesced = coalesce_singleton_tool_runs(coalesced);
-    // Suffix key collisions with a counter; keep first occurrence unsuffixed
-    // so the no-collision case preserves any expand/collapse state.
-    let mut seen: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    let mut raw = build_display_items_raw(entries, graph, sender_info);
+    // Expanded groups use child keys too, before top-level key deduplication.
+    let mut seen = std::collections::HashMap::new();
+    for item in &mut raw {
+        if let DisplayItem::ToolUse { key, .. } = item {
+            distinguish_key(key, &mut seen);
+        }
+    }
+    let coalesced = tools::coalesce_singleton_tool_runs(tools::coalesce_tool_runs(raw));
+    seen.clear();
     coalesced
         .into_iter()
         .map(|item| {
-            let base = item.key();
-            let count = seen.entry(base.clone()).or_insert(0);
-            let key = if *count == 0 {
-                base
-            } else {
-                format!("{base}#{count}")
-            };
-            *count += 1;
+            let mut key = item.key();
+            distinguish_key(&mut key, &mut seen);
             (key, item)
         })
         .collect()
+}
+
+fn distinguish_key(key: &mut String, seen: &mut std::collections::HashMap<String, usize>) {
+    let count = seen.entry(key.clone()).or_default();
+    if *count > 0 {
+        *key = format!("{key}#{count}");
+    }
+    *count += 1;
 }
 
 fn build_display_items_raw(
@@ -509,129 +434,11 @@ fn build_display_items_raw(
         let kind = classify_entry(entry, graph);
         match kind {
             MessageKind::ToolUse => {
-                let ts_i64 = entry.created_at as i64;
-                let is_call = entry.role == "Assistant";
-                if is_call {
-                    // Text before a tool call becomes a bubble first or it is dropped.
-                    if let Some(text_content) = extract_text_parts(&entry.content) {
-                        let mut text_entry = entry.clone();
-                        text_entry.content = text_content;
-                        items.push(DisplayItem::AssistantMsg(text_entry));
-                    }
-
-                    // One Assistant entry may carry N calls; pair by call_id.
-                    let calls = iter_tool_calls(&entry.content);
-                    let next = entries.get(i + 1);
-                    let has_result = next.is_some_and(|n| n.role == "Tool");
-                    let responses: Vec<&Value> = if has_result {
-                        iter_tool_responses(&next.unwrap().content)
-                    } else {
-                        Vec::new()
-                    };
-                    let response_by_id: std::collections::HashMap<String, &Value> = responses
-                        .iter()
-                        .filter_map(|v| {
-                            v.get("call_id")
-                                .and_then(|c| c.as_str())
-                                .map(|id| (id.to_string(), *v))
-                        })
-                        .collect();
-
-                    if calls.is_empty() {
-                        // Defensive fallback: classified as ToolUse but no
-                        // tool_call parts found; don't drop the entry.
-                        let tool_name = extract_tool_name(&entry.content);
-                        let call_id = extract_call_id(&entry.content)
-                            .unwrap_or_else(|| format!("ts{ts_i64}-{i}"));
-                        items.push(DisplayItem::ToolUse {
-                            key: format!("tool-{call_id}-{ts_i64}"),
-                            comm: comm_label(&tool_name, Some(&entry.content), graph),
-                            tool_name,
-                            call_entry: Some(entry.clone()),
-                            result_entry: next.cloned().map(Box::new),
-                        });
-                    } else {
-                        for (idx, call_part) in calls.iter().enumerate() {
-                            let call_part = *call_part;
-                            let call_id = call_part
-                                .get("call_id")
-                                .and_then(|c| c.as_str())
-                                .map(|s| s.to_string())
-                                .unwrap_or_else(|| format!("ts{ts_i64}-{i}-{idx}"));
-                            let unique_key = format!("tool-{call_id}-{ts_i64}");
-                            let tool_name = tool_name_from_part(call_part);
-
-                            // Match by call_id, falling back to positional pairing.
-                            let matched = response_by_id
-                                .get(&call_id)
-                                .copied()
-                                .or_else(|| responses.get(idx).copied());
-
-                            let mut call_entry = entry.clone();
-                            call_entry.content = wrap_single_part("ToolCall", call_part);
-
-                            let result_entry = matched.map(|resp| {
-                                let mut e = next.unwrap().clone();
-                                e.content = wrap_single_part("ToolResponse", resp);
-                                e
-                            });
-
-                            items.push(DisplayItem::ToolUse {
-                                key: unique_key,
-                                comm: comm_label(&tool_name, Some(&call_entry.content), graph),
-                                tool_name,
-                                call_entry: Some(call_entry),
-                                result_entry: result_entry.map(Box::new),
-                            });
-                        }
-                    }
-
-                    if let Some(next) = next.filter(|_| has_result) {
-                        append_integration_embeds(&mut items, next);
-                        i += 2;
-                        continue;
-                    }
-                } else {
-                    // Orphaned standalone Tool entry (no preceding Assistant
-                    // call); may carry multiple tool_response parts.
-                    let responses = iter_tool_responses(&entry.content);
-                    if responses.is_empty() {
-                        let tool_name = extract_tool_name(&entry.content);
-                        let call_id = extract_call_id(&entry.content)
-                            .unwrap_or_else(|| format!("ts{ts_i64}-{i}"));
-                        items.push(DisplayItem::ToolUse {
-                            key: format!("tool-{call_id}-{ts_i64}"),
-                            comm: comm_label(&tool_name, None, graph),
-                            tool_name,
-                            call_entry: None,
-                            result_entry: Some(Box::new(entry.clone())),
-                        });
-                    } else {
-                        for (idx, resp_part) in responses.iter().enumerate() {
-                            let resp_part = *resp_part;
-                            let call_id = resp_part
-                                .get("call_id")
-                                .and_then(|c| c.as_str())
-                                .map(|s| s.to_string())
-                                .unwrap_or_else(|| format!("ts{ts_i64}-{i}-{idx}"));
-                            // A colon-less provider call_id is an opaque id,
-                            // not a name — "tool" keeps orphan rows coalescing.
-                            let tool_name = tool_name_from_fields(resp_part, RESPONSE_NAME_FIELDS)
-                                .filter(|n| *n != call_id)
-                                .unwrap_or_else(|| "tool".to_string());
-                            let mut result_entry = entry.clone();
-                            result_entry.content = wrap_single_part("ToolResponse", resp_part);
-                            items.push(DisplayItem::ToolUse {
-                                key: format!("tool-{call_id}-{ts_i64}"),
-                                comm: comm_label(&tool_name, None, graph),
-                                tool_name,
-                                call_entry: None,
-                                result_entry: Some(Box::new(result_entry)),
-                            });
-                        }
-                    }
-                    append_integration_embeds(&mut items, entry);
-                }
+                let result = entries
+                    .get(i + 1)
+                    .filter(|next| entry.role == "Assistant" && next.role == "Tool");
+                tools::append_tools(&mut items, entry, result, i, graph);
+                i += usize::from(result.is_some());
             }
             MessageKind::User => {
                 let (name, color) = resolve_user_sender(&entry.from, sender_info);
@@ -660,131 +467,6 @@ fn build_display_items_raw(
     items
 }
 
-fn append_integration_embeds(items: &mut Vec<DisplayItem>, row: &HistoryEntry) {
-    let ids = row.tool_integration_ids();
-    if !ids.is_empty() {
-        let row_id = row.seq.unwrap_or(row.created_at as i64);
-        items.push(DisplayItem::IntegrationEmbeds {
-            key: format!("tool-integrations-{row_id}"),
-            integration_ids: ids.to_vec(),
-        });
-    }
-}
-
-/// Collapse N≥2 consecutive same-named `ToolUse` items into one
-/// `ToolUseBatch`. In-flight items (no result yet) join immediately to
-/// avoid a one-frame flash before snapping into the batch.
-fn coalesce_tool_runs(items: Vec<DisplayItem>) -> Vec<DisplayItem> {
-    let mut out: Vec<DisplayItem> = Vec::with_capacity(items.len());
-    let mut i = 0;
-    while i < items.len() {
-        let DisplayItem::ToolUse {
-            tool_name: run_name,
-            ..
-        } = &items[i]
-        else {
-            out.push(items[i].clone());
-            i += 1;
-            continue;
-        };
-
-        let run_name = run_name.clone();
-        let mut run_end = i;
-        while run_end + 1 < items.len() {
-            match &items[run_end + 1] {
-                DisplayItem::ToolUse { tool_name, .. } if *tool_name == run_name => {
-                    run_end += 1;
-                }
-                _ => break,
-            }
-        }
-
-        let batch_len = run_end - i + 1;
-        if batch_len < 2 {
-            out.push(items[i].clone());
-            i += 1;
-            continue;
-        }
-
-        let mut batch_items: Vec<ToolBatchItem> = Vec::with_capacity(batch_len);
-        for it in &items[i..=run_end] {
-            if let DisplayItem::ToolUse {
-                key,
-                comm,
-                call_entry,
-                result_entry,
-                ..
-            } = it
-            {
-                batch_items.push(ToolBatchItem {
-                    key: key.clone(),
-                    comm: comm.clone(),
-                    call_entry: call_entry.clone(),
-                    result_entry: result_entry.as_deref().cloned(),
-                });
-            }
-        }
-
-        // Key off the first item's stable call_id+ts key; including the last
-        // timestamp would shift identity as new tools join, losing expand state.
-        let batch_key = batch_items
-            .first()
-            .map(|x| format!("batch-{run_name}-{}", x.key))
-            .unwrap_or_else(|| format!("batch-{run_name}"));
-
-        out.push(DisplayItem::ToolUseBatch {
-            key: batch_key,
-            comm_label: comm_batch_header(&run_name, &batch_items),
-            tool_name: run_name,
-            items: batch_items,
-        });
-
-        i = run_end + 1;
-    }
-    out
-}
-
-/// Second pass: wraps remaining runs of N≥2 differently-named singleton
-/// `ToolUse` items into a `ToolUseGroup` summary. `ToolUseBatch` items are
-/// excluded to avoid forcing two clicks to see an individual call.
-fn coalesce_singleton_tool_runs(items: Vec<DisplayItem>) -> Vec<DisplayItem> {
-    // Comm rows keep their custom copy visible — never folded into a group.
-    let groupable = |it: &DisplayItem| matches!(it, DisplayItem::ToolUse { tool_name, .. } if !is_comm_tool(tool_name));
-    let mut out: Vec<DisplayItem> = Vec::with_capacity(items.len());
-    let mut i = 0;
-    while i < items.len() {
-        if !groupable(&items[i]) {
-            out.push(items[i].clone());
-            i += 1;
-            continue;
-        }
-
-        let mut run_end = i;
-        while run_end + 1 < items.len() && groupable(&items[run_end + 1]) {
-            run_end += 1;
-        }
-
-        let run_len = run_end - i + 1;
-        if run_len < 2 {
-            out.push(items[i].clone());
-            i += 1;
-            continue;
-        }
-
-        let group_items: Vec<DisplayItem> = items[i..=run_end].to_vec();
-        // Key off the first child so expand state survives new siblings joining.
-        let group_key = format!("group-{}", group_items[0].key());
-
-        out.push(DisplayItem::ToolUseGroup {
-            key: group_key,
-            items: group_items,
-        });
-
-        i = run_end + 1;
-    }
-    out
-}
-
 pub(super) fn get_text(value: &Value) -> Option<&str> {
     match value {
         Value::String(s) => Some(s.as_str()),
@@ -795,46 +477,25 @@ pub(super) fn get_text(value: &Value) -> Option<&str> {
 
 /// Dual-case part lookup: genai serializes PascalCase (`ToolCall`) while
 /// older snapshots use snake_case; returns every matching part, in order.
-fn iter_parts<'a>(value: &'a Value, pascal: &str, snake: &str) -> Vec<&'a Value> {
-    match value {
-        Value::Object(map) => map
-            .get(pascal)
-            .or(map.get(snake))
-            .map(|v| vec![v])
-            .unwrap_or_default(),
-        Value::Array(arr) => arr
-            .iter()
-            .filter_map(|item| {
-                item.as_object()
-                    .and_then(|m| m.get(pascal).or(m.get(snake)))
-            })
-            .collect(),
-        _ => Vec::new(),
-    }
+fn iter_parts<'a>(
+    value: &'a Value,
+    pascal: &'static str,
+    snake: &'static str,
+) -> impl Iterator<Item = &'a Value> {
+    value
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| std::slice::from_ref(value))
+        .iter()
+        .filter_map(move |item| item.get(pascal).or_else(|| item.get(snake)))
 }
 
-/// First `ToolCall` part only; use `iter_tool_calls` when parallel calls matter.
 pub(super) fn get_tool_call(value: &Value) -> Option<&Value> {
-    iter_parts(value, "ToolCall", "tool_call")
-        .into_iter()
-        .next()
+    iter_parts(value, "ToolCall", "tool_call").next()
 }
 
-/// First `ToolResponse` part only — see `get_tool_call`.
 pub(super) fn get_tool_response(value: &Value) -> Option<&Value> {
-    iter_parts(value, "ToolResponse", "tool_response")
-        .into_iter()
-        .next()
-}
-
-/// All `ToolCall` parts, in order — one Assistant entry may carry several on
-/// parallel tool calls; `build_display_items_raw` emits one row per call.
-fn iter_tool_calls(value: &Value) -> Vec<&Value> {
-    iter_parts(value, "ToolCall", "tool_call")
-}
-
-fn iter_tool_responses(value: &Value) -> Vec<&Value> {
-    iter_parts(value, "ToolResponse", "tool_response")
+    iter_parts(value, "ToolResponse", "tool_response").next()
 }
 
 /// Edit (destructive conversation reset) needs certainty, not the styling
@@ -910,14 +571,6 @@ pub(super) fn extract_full_text(content: &Value) -> String {
     out
 }
 
-/// Wrap one ToolCall/ToolResponse part as a synthetic single-part content
-/// array so existing Array-content renderers work on split parallel calls.
-fn wrap_single_part(key: &str, part: &Value) -> Value {
-    let mut m = serde_json::Map::new();
-    m.insert(key.to_string(), part.clone());
-    Value::Array(vec![Value::Object(m)])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -952,6 +605,82 @@ mod tests {
             json!([{"ToolResponse": {"call_id": format!("{name}:0"), "content": "ok"}}]),
             ts,
         )
+    }
+
+    #[test]
+    fn partial_parallel_results_never_borrow_another_calls_response() {
+        let calls = entry(
+            "Assistant",
+            json!([
+                {"ToolCall":{"call_id":"a","fn_name":"lookup"}},
+                {"ToolCall":{"call_id":"b","fn_name":"lookup"}}
+            ]),
+            1.0,
+        );
+        let mut result = entry(
+            "Tool",
+            json!([
+                {"ToolResponse":{"call_id":"b","fn_name":"lookup","content":"second"}},
+                {"ToolResponse":{"call_id":"c","fn_name":"lookup","content":"orphan"}}
+            ]),
+            2.0,
+        );
+        result.integration_ids.push("canonical".into());
+        let rows = build_display_items(&[calls, result], &GraphState::default(), &sender());
+        let [(_, DisplayItem::ToolUseBatch { items, .. }), (
+            _,
+            DisplayItem::IntegrationEmbeds {
+                integration_ids, ..
+            },
+        )] = rows.as_slice()
+        else {
+            panic!("expected calls and only one embed row");
+        };
+        assert_eq!(integration_ids, &["canonical"]);
+        assert_eq!(items.len(), 3);
+        assert!(items[0].result_entry.is_none());
+        assert_eq!(
+            items[1].result_entry.as_ref().unwrap().content[0]["ToolResponse"]["content"],
+            "second"
+        );
+        assert!(items[2].call_entry.is_none());
+        assert_eq!(
+            items[2].result_entry.as_ref().unwrap().content[0]["ToolResponse"]["content"],
+            "orphan"
+        );
+    }
+
+    #[test]
+    fn repeated_ids_keep_distinct_batch_keys_and_consume_results_in_order() {
+        let call = json!({"tool_call":{"call_id":"shared","fn_name":"lookup"}});
+        let calls = entry(
+            "Assistant",
+            json!([call, call, {"tool_call":{"fn_name":"lookup"}}]),
+            1.0,
+        );
+        let results = entry(
+            "Tool",
+            json!([
+                {"tool_response":{"call_id":"shared","content":"one"}},
+                {"tool_response":{"call_id":"shared","content":"two"}},
+                {"tool_response":{"content":"legacy"}}
+            ]),
+            2.0,
+        );
+        let rows = build_display_items(&[calls, results], &GraphState::default(), &sender());
+        let [(_, DisplayItem::ToolUseBatch { items, .. })] = rows.as_slice() else {
+            panic!("expected one lookup batch");
+        };
+        assert_ne!(items[0].key, items[1].key);
+        let bodies: Vec<_> = items
+            .iter()
+            .map(|item| {
+                item.result_entry.as_ref().unwrap().content[0]["ToolResponse"]["content"]
+                    .as_str()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(bodies, ["one", "two", "legacy"]);
     }
 
     #[test]
