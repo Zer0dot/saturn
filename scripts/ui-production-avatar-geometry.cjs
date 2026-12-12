@@ -111,7 +111,6 @@ function verify(value, size, label, picture) {
     await snapshot('rail');
     await selected('atlas');
     await snapshot('rail-root-selected');
-    await page.getByRole('button',{name:'Open Loadout',exact:true}).click();
     await page.locator('.work-map-node').first().waitFor();
     for (const [id,title,,,picture] of cases) {
       const node = page.locator('.work-map-node').filter({hasText:title});
@@ -132,7 +131,6 @@ function verify(value, size, label, picture) {
     if (output) await page.screenshot({path:path.join(output,'work-map.png')});
     await page.locator('.work-map-node').filter({hasText:'Juniper'}).click();
     assert.equal(await row('juniper').getAttribute('aria-current'), 'page');
-    await page.locator('.ui-shell-loadout-close').click();
     await page.setViewportSize({width:390,height:1000});
     await snapshot('narrow-rail');
     await page.getByRole('button',{name:'Expand sidebar',exact:true}).click();

@@ -7,7 +7,6 @@ use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SectionId {
-    Work,
     Agent,
     Model,
     Instructions,
@@ -20,7 +19,6 @@ pub enum SectionId {
 impl SectionId {
     pub fn title(self) -> &'static str {
         match self {
-            Self::Work => "Work",
             Self::Agent => "Agent",
             Self::Model => "Model & effort",
             Self::Instructions => "Instructions",
@@ -33,7 +31,6 @@ impl SectionId {
 
     pub fn slug(self) -> &'static str {
         match self {
-            Self::Work => "work",
             Self::Agent => "agent",
             Self::Model => "model",
             Self::Instructions => "instructions",
@@ -61,7 +58,7 @@ pub struct OpenSections(BTreeSet<SectionId>);
 
 impl Default for OpenSections {
     fn default() -> Self {
-        Self([SectionId::Work, SectionId::Model].into())
+        Self([SectionId::Model].into())
     }
 }
 
@@ -107,11 +104,9 @@ pub fn is_schedule(item: &AttachedItem) -> bool {
     item.kind == EditorKind::Schedule
 }
 
-/// `None` for sections without a collapsed value (Advanced; Work is supplied
-/// by its owner).
 pub fn section_summary(model: &LoadoutModel, id: SectionId) -> Option<Summary> {
     Some(match id {
-        SectionId::Work | SectionId::Advanced => return None,
+        SectionId::Advanced => return None,
         SectionId::Agent => Summary::text(model.name.trim()),
         SectionId::Model => {
             let effort = match &model.model.effort {

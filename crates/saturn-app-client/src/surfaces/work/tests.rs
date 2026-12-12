@@ -10,264 +10,111 @@ fn pairs(edges: &[(&str, &str)]) -> BTreeSet<(String, String)> {
 fn map(edges: &[(&str, &str)]) -> MapLayout {
     let p = pairs(edges);
     let members = p.iter().flat_map(|(a, b)| [a.clone(), b.clone()]).collect();
-    layout(&members, &p, &BTreeSet::new())
-}
-fn layer(m: &MapLayout, id: &str) -> usize {
-    m.node(id).unwrap().layer
-}
-fn centre(m: &MapLayout, id: &str) -> f64 {
-    m.node(id).unwrap().left + NODE_WIDTH / 2.
-}
-fn edge<'a>(m: &'a MapLayout, f: &str, t: &str) -> &'a MapEdge {
-    m.edges.iter().find(|e| e.from == f && e.to == t).unwrap()
+    layout(&members, &p, None)
 }
 #[test]
-fn base_scenario_layers_down_by_waits_on_without_back_edges() {
-    let m = map(&[("dave", "ui"), ("ui", "reviewer"), ("atlas", "reviewer")]);
-    assert_eq!(m.nodes.len(), 4);
-    assert_eq!((layer(&m, "atlas"), layer(&m, "dave")), (0, 0));
-    assert_eq!(layer(&m, "ui"), 1);
-    assert_eq!(layer(&m, "reviewer"), 2);
-    assert!(m.edges.iter().all(|e| !e.back));
-    assert_eq!(m.edges.len(), 3);
-    // UI delivery sits under Dave; Reviewer under its nearest parent.
-    assert_eq!(centre(&m, "ui"), centre(&m, "dave"));
-    assert_eq!(centre(&m, "reviewer"), centre(&m, "ui"));
-    // Atlas's row-skipping edge has a clear column: straight drop, no gutter.
-    let atlas = edge(&m, "atlas", "reviewer");
-    assert_eq!(atlas.path.matches('H').count(), 1);
-    assert!(atlas
-        .path
-        .starts_with(&format!("M{} ", centre(&m, "atlas"))));
+fn inner_orbit_prioritizes_shared_dependencies_then_id() {
+    let m = map(&[("a", "hub"), ("b", "hub"), ("hub", "c"), ("hub", "d")]);
+    let inner: Vec<_> = m
+        .nodes
+        .iter()
+        .filter(|n| n.ring == 1)
+        .map(|n| n.id.as_str())
+        .collect();
+    assert_eq!(inner, ["a", "b", "hub"]);
+    assert_eq!(m.edges.len(), 4);
+    assert!(m.edges.iter().all(|e| e.from == "hub" || e.to == "hub"));
 }
 
 #[test]
-fn transitive_waits_are_never_drawn() {
-    let m = map(&[("dave", "ui"), ("ui", "reviewer"), ("atlas", "ui")]);
-    let drawn: BTreeSet<_> = m
+fn only_direct_in_group_cycle_links_are_marked() {
+    let members = ["a", "b", "c", "d", "e"].map(String::from).into();
+    let p = pairs(&[
+        ("a", "b"),
+        ("b", "c"),
+        ("c", "a"),
+        ("c", "d"),
+        ("d", "e"),
+        ("e", "d"),
+        ("a", "a"),
+        ("e", "outside"),
+    ]);
+    let m = layout(&members, &p, None);
+    assert_eq!(m.edges.len(), 6);
+    let plain: Vec<_> = m
         .edges
         .iter()
+        .filter(|e| !e.cycle)
         .map(|e| (e.from.as_str(), e.to.as_str()))
         .collect();
-    assert_eq!(
-        drawn,
-        [("atlas", "ui"), ("dave", "ui"), ("ui", "reviewer")].into()
-    );
-    assert!(m
-        .edges
-        .iter()
-        .all(|e| e.from != "atlas" || e.to != "reviewer"));
+    assert_eq!(plain, [("c", "d")]);
 }
 
 #[test]
-fn shared_dependency_is_drawn_once_with_merging_lines() {
-    let m = map(&[
-        ("dave", "ui"),
-        ("ui", "reviewer"),
-        ("atlas", "ui"),
-        ("atlas", "reviewer"),
-    ]);
-    assert_eq!(m.nodes.iter().filter(|n| n.id == "reviewer").count(), 1);
-    assert_eq!(m.edges.iter().filter(|e| e.to == "reviewer").count(), 2);
-    // UI delivery centres between its two waiters; the skip routes by rule.
-    assert_eq!(
-        centre(&m, "ui"),
-        (centre(&m, "atlas") + centre(&m, "dave")) / 2.
-    );
-    let skip = edge(&m, "atlas", "reviewer");
-    let ui = centre(&m, "ui");
-    let atlas = centre(&m, "atlas");
-    let jogs = skip.path.matches('H').count() == 2;
-    assert_eq!(jogs, (ui - atlas).abs() < NODE_WIDTH / 2. + 4.);
-}
-
-#[test]
-fn row_skip_blocked_by_an_agent_in_its_column_jogs_to_its_own_gutter() {
-    let m = map(&[("dave", "ui"), ("ui", "reviewer"), ("dave", "reviewer")]);
-    assert_eq!(centre(&m, "ui"), centre(&m, "dave"));
-    let skip = edge(&m, "dave", "reviewer");
-    assert_eq!(skip.path.matches('H').count(), 2, "{}", skip.path);
-    let gutter: f64 = skip
-        .path
-        .split('H')
-        .nth(1)
-        .unwrap()
-        .split(' ')
-        .next()
-        .unwrap()
-        .parse()
-        .unwrap();
-    assert!(
-        gutter > centre(&m, "dave") + NODE_WIDTH / 2.,
-        "right gutter: {gutter}"
-    );
-    assert!(gutter < m.width);
-    // Plain edges stay down-across-down.
-    assert_eq!(edge(&m, "dave", "ui").path.matches('H').count(), 1);
-}
-
-#[test]
-fn two_agent_cycle_has_one_back_edge_routed_around_the_right() {
-    let m = map(&[("atlas", "lyra"), ("lyra", "atlas")]);
-    let back: Vec<_> = m.edges.iter().filter(|e| e.back).collect();
-    assert_eq!(back.len(), 1);
-    assert_eq!(
-        (back[0].from.as_str(), back[0].to.as_str()),
-        ("lyra", "atlas")
-    );
-    assert_eq!((layer(&m, "atlas"), layer(&m, "lyra")), (0, 1));
-    let right_x: f64 = back[0]
-        .path
-        .split(" Q")
-        .nth(1)
-        .unwrap()
-        .split(' ')
-        .next()
-        .unwrap()
-        .parse()
-        .unwrap();
-    assert!(right_x > centre(&m, "atlas").max(centre(&m, "lyra")) + NODE_WIDTH / 2.);
-    assert!(right_x < m.width);
-}
-
-#[test]
-fn layout_is_independent_of_input_order_and_identical_for_every_member() {
-    let edges = [
-        ("dave", "ui"),
-        ("ui", "reviewer"),
-        ("atlas", "reviewer"),
-        ("reviewer", "dave"),
-    ];
-    let reference = map(&edges);
-    let mut reversed = edges;
-    reversed.reverse();
-    assert_eq!(map(&reversed), reference);
-    // Selection is not an input: the same group yields the same layout for
-    // every member, so only the highlight can change.
-    for _member in ["atlas", "dave", "reviewer", "ui"] {
-        assert_eq!(map(&edges), reference);
-    }
-    // Removing a fulfilled callback relayouts from the group alone.
-    let fewer = map(&edges[..3]);
-    assert_eq!(fewer.edges.len(), 3);
-}
-
-#[test]
-fn no_node_enters_the_hint_strip_and_viewport_caps_at_260() {
-    let m = map(&[("a", "b"), ("b", "c"), ("c", "d"), ("d", "e")]);
-    let bottom = m.nodes.iter().map(|n| n.top + 32.).fold(0., f64::max);
-    assert!(bottom <= m.height);
-    assert_eq!(m.viewport_height(), MAX_VIEWPORT + HINT_STRIP);
-    let small = map(&[("a", "b")]);
-    assert_eq!(small.viewport_height(), small.height + 28. + HINT_STRIP);
-}
-
-#[test]
-fn fit_centers_nodes_and_routed_edges_instead_of_unused_plane_space() {
-    let cases = [
-        (map(&[("a", "c"), ("b", "d"), ("d", "c")]), (6., 186.)),
-        (map(&[("a", "b"), ("b", "a")]), (6., 96.)),
-        (map(&[("a", "b"), ("b", "c"), ("a", "c")]), (6., 104.)),
-        (
-            map(&[("a", "c"), ("c", "d"), ("a", "d"), ("b", "e"), ("e", "d")]),
-            (8., 208.),
-        ),
-    ];
-    for (map, (left, right)) in cases {
-        assert_eq!(map.content_x, (left, right));
-        for width in [142., 285., 355., 565.] {
-            let fit = Camera::fit(
-                map.content_x,
-                map.height,
-                Viewport {
-                    width,
-                    height: map.viewport_height(),
-                    strip: HINT_STRIP,
-                },
-            );
-            let left_margin = fit.x + left * fit.zoom;
-            let right_margin = width - (fit.x + right * fit.zoom);
-            assert!((left_margin - right_margin).abs() < 1e-9);
-            assert!(left_margin >= 14. - 1e-9);
+fn reciprocal_waits_curve_apart_and_stop_outside_the_target() {
+    let m = map(&[("a", "b"), ("b", "a")]);
+    let a = m.edges[0].path(1.);
+    let b = m.edges[1].path(1.);
+    let control_y = |s: &str| {
+        s.split_once('Q')
+            .unwrap()
+            .1
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<f64>()
+            .unwrap()
+    };
+    assert!(control_y(&a) * control_y(&b) < 0.);
+    for z in [0.25, 0.6, 1., 3.] {
+        let (w, h, _) = node_dims(z);
+        for edge in &m.edges {
+            let target = m.node(&edge.to).unwrap();
+            let path = edge.path(z);
+            let mut end = path
+                .split_whitespace()
+                .rev()
+                .map(|n| n.parse::<f64>().unwrap());
+            let (y, x) = (end.next().unwrap(), end.next().unwrap());
+            assert!((x - target.x).abs() * z > w / 2. || (y - target.y).abs() * z > h / 2.);
         }
     }
 }
 
 #[test]
-fn reveal_of_outer_nodes_keeps_a_width_limited_camera_fitted() {
-    let map = map(&[("a", "e"), ("b", "e"), ("c", "e"), ("d", "e")]);
-    let view = Viewport {
-        width: 285.,
-        height: map.viewport_height(),
-        strip: HINT_STRIP,
-    };
-    let fit = Camera::fit(map.content_x, map.height, view);
-    assert!(fit.zoom < 1.);
-    for id in ["a", "d"] {
-        let node = map.node(id).unwrap();
-        let bounds = (node.left, node.top, NODE_WIDTH, 52.);
-        assert_eq!(fit.reveal(bounds, view), fit);
+fn live_additions_use_nearby_free_sites_without_moving_survivors() {
+    let before = map(&[("a", "b"), ("b", "c"), ("c", "d")]);
+    let members = ["a", "b", "c", "e"].map(String::from).into();
+    let p = pairs(&[("a", "b"), ("b", "c"), ("a", "e")]);
+    let after = layout(&members, &p, Some(&before));
+    for id in ["a", "b", "c"] {
+        assert_eq!(before.node(id), after.node(id));
     }
+    assert!(after.node("d").is_none());
+    let e = after.node("e").unwrap();
+    let a = after.node("a").unwrap();
+    assert!((e.x - a.x).hypot(e.y - a.y) < 150.);
 }
 
 #[test]
-fn camera_fits_never_above_one_and_clamps_pan_and_zoom() {
-    let view = Viewport {
-        width: 300.,
-        height: 200.,
-        strip: HINT_STRIP,
-    };
-    let small = Camera::fit((0., 100.), 60., view);
-    assert_eq!(small.zoom, 1.);
-    assert!(small.fit);
-    let big = Camera::fit((0., 2000.), 2000., view);
-    assert_eq!(big.zoom, MIN_ZOOM);
-    let z = small.zoom_at(150., 100., 5., (100., 60.), view);
-    assert_eq!(z.zoom, MAX_ZOOM);
-    assert!(!z.fit);
-    let far = small.pan(-10_000., 10_000., (100., 60.), view);
-    assert_eq!(far.x, 48. - 100.);
-    assert_eq!(far.y, 200. - 48.);
-    assert_eq!(Camera::wheel_factor(-1000.), 1.1);
-    assert_eq!(Camera::wheel_factor(1000.), 0.9);
-    // Zoom keeps the point under the pointer fixed.
-    let c = Camera {
-        x: 10.,
-        y: 10.,
-        zoom: 1.,
-        fit: false,
-    };
-    let z = c.zoom_at(
-        110.,
-        60.,
-        1.1,
-        (1000., 1000.),
-        Viewport {
-            width: 1000.,
-            height: 1000.,
-            strip: 0.,
-        },
-    );
-    assert!(((110. - z.x) / z.zoom - 100.).abs() < 1e-9);
-}
-
-#[test]
-fn reveal_pans_only_enough_and_leaves_visible_nodes_alone() {
-    let view = Viewport {
-        width: 300.,
-        height: 200.,
-        strip: HINT_STRIP,
-    };
-    let c = Camera {
-        x: 0.,
-        y: 0.,
-        zoom: 1.,
-        fit: true,
-    };
-    assert_eq!(c.reveal((50., 50., 84., 32.), view), c);
-    let moved = c.reveal((400., 50., 84., 32.), view);
-    assert_eq!(moved.x, 300. - 14. - 400. - 84.);
-    assert!(!moved.fit);
+fn large_orbits_stay_separated_as_waits_accumulate() {
+    let mut previous = None;
+    for size in [64, 80, 100] {
+        let p: BTreeSet<_> = (1..size)
+            .map(|i| ((i - 1).to_string(), i.to_string()))
+            .collect();
+        let members = (0..size).map(|i| i.to_string()).collect();
+        let m = layout(&members, &p, previous.as_ref());
+        assert_eq!(m.nodes.len(), size);
+        for (i, a) in m.nodes.iter().enumerate() {
+            let radius = (a.x / RING_X).hypot(a.y / RING_Y);
+            assert!((radius - a.ring as f64).abs() < 1e-8);
+            for b in &m.nodes[..i] {
+                assert!((a.x - b.x).abs() >= 92. || (a.y - b.y).abs() >= 59.);
+            }
+        }
+        previous = Some(m);
+    }
 }
 
 fn graph(edges: &[(&str, &str)]) -> crate::work_graph::WorkGraph {
@@ -320,9 +167,9 @@ fn projection_is_the_wait_group_and_layout_ignores_selection() {
     assert!(WorkMapModel::project(&g, "loner", "m", row).is_none());
     let from_a = WorkMapModel::project(&g, "a", "m", row).unwrap();
     let from_c = WorkMapModel::project(&g, "c", "m", row).unwrap();
-    assert_eq!(from_a.group_key(), "a b c");
+    assert_eq!(from_a.members().len(), 3);
     assert_eq!(from_a.layout(), from_c.layout());
-    assert_eq!(from_a.group_key(), from_c.group_key());
+    assert_eq!(from_a.members(), from_c.members());
 }
 
 #[test]
@@ -362,8 +209,8 @@ fn reciprocal_callbacks_render_both_arrows_without_error_styling() {
     assert!(!html.contains("is-stuck"), "{html}");
     assert_eq!(html.matches("ui-shell-avatar-error").count(), 1);
     assert!(
-        !html.contains("work-map-fit"),
-        "fit button only when off-fit"
+        html.contains("work-map-fit"),
+        "fit remains available after live changes"
     );
     assert_eq!(html.matches("work-map-node").count(), 3);
 }
@@ -386,4 +233,30 @@ fn zoom_hint_starts_off_and_names_why_it_is_up() {
     let html = dioxus_ssr::render(&dom);
     assert!(html.contains(r#"data-hint="false""#), "{html}");
     assert!(html.contains("+ scroll to zoom"), "{html}");
+}
+
+#[test]
+fn fit_contains_every_agent_and_pointer_zoom_preserves_its_world_point() {
+    let m = map(&[("a", "b"), ("a", "c"), ("a", "d"), ("d", "c"), ("a", "e")]);
+    let view = Viewport {
+        width: 310.,
+        height: 154.,
+    };
+    let bounds = m.bounds();
+    let camera = Camera::fit(bounds, view);
+    let (x, y) = camera.origin(view);
+    let (w, h, _) = node_dims(camera.zoom);
+    for n in &m.nodes {
+        assert!((w / 2. ..=view.width - w / 2.).contains(&(x + n.x * camera.zoom)));
+        assert!((h / 2. ..=view.height - h / 2.).contains(&(y + n.y * camera.zoom)));
+    }
+    let next = camera.zoom_at(110., 90., 1.75, bounds, view);
+    let (u, v) = next.origin(view);
+    assert!(((110. - x) / camera.zoom - (110. - u) / next.zoom).abs() < 1e-8);
+    assert!(((90. - y) / camera.zoom - (90. - v) / next.zoom).abs() < 1e-8);
+    let panned = next.pan(24., -12., bounds, view);
+    assert!((panned.origin(view).0 - u - 24.).abs() < 1e-8);
+    let far = panned.pan(1e6, 1e6, bounds, view);
+    let at = far.reveal(0., 0., view).origin(view);
+    assert!(at.0 <= view.width - 39. && at.1 <= view.height - 25.);
 }

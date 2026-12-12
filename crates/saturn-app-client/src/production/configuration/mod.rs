@@ -13,7 +13,6 @@ pub(super) mod sections;
 mod skills;
 mod tool_approval;
 mod transport;
-mod work;
 
 use dioxus::prelude::*;
 use saturn_app_client::surfaces::{
@@ -31,7 +30,7 @@ use super::contract::{ConfigurationAdapter, CreateControls};
 use super::management::{self, contract::ManagementCommitted};
 use crate::models::{
     CurrentUserState, GraphState, IntegrationsState, ModelsState, SkillLoadoutRevision,
-    TierModelsState, UiState, WorkState,
+    TierModelsState, UiState,
 };
 use data::{ConfigurationState, Destination};
 use draft::SavePart;
@@ -63,8 +62,6 @@ pub(super) fn use_configuration_with_controls(
     let tiers = use_context::<Signal<TierModelsState>>();
     let revision = use_context::<Signal<SkillLoadoutRevision>>();
     let integrations = use_context::<Signal<IntegrationsState>>();
-    let work_state = try_use_context::<Signal<WorkState>>();
-    let work_map = work::use_projection(work_state, context.graph, context.ui);
     let reduced_motion = motion::use_reduced_motion();
 
     use_effect(move || {
@@ -342,16 +339,9 @@ pub(super) fn use_configuration_with_controls(
         let save_id = id.clone();
         let refresh_id = id.clone();
         let unapplied = draft.dirty() || busy;
-        let map = work_map.read();
-        let work_size = map.as_ref().map_or(0, |map| map.agents.len());
-        let work_slot = map.as_ref().map(|_| {
-            let instance = model.instance_id.clone();
-            let selected = id.clone();
-            rsx! { work::WorkSection { map: work_map, instance, selected } }
-        });
         rsx! {
             LoadoutView { model, show_heading: false, on_intent: on_loadout, name_can_apply,
-                on_apply_name, unapplied, work: work_slot, work_size,
+                on_apply_name, unapplied,
                 footer: rsx! {
                     div { class: "ui-actions",
                         ActionButton { label: "Reset agent configuration", disabled: reset_disabled,

@@ -752,6 +752,8 @@ pub fn Composer(
         locked,
         on_intent,
     );
+    #[cfg(target_arch = "wasm32")]
+    super::caret::use_caret(input_id.clone(), &display);
     let keyboard_sizing = sizing.clone();
     rsx! {
         Styles {}

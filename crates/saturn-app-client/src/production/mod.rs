@@ -7,6 +7,7 @@ mod management;
 mod navigation;
 mod rail;
 mod shortcuts;
+mod work;
 
 // Every real adapter is integrated. Still opt-in behind compile feature and
 // explicit query; legacy remains default and no rollout is implied.
@@ -405,7 +406,7 @@ pub(crate) fn ProductionRoot() -> Element {
                 planet_src: APPROVED_PLANET_MOTION.to_string(),
                 planet_still_src: APPROVED_PLANET_STILL.to_string(),
                 reduced_motion: config.reduced_motion, loadout_open: config.loadout_open,
-                conversation: chat.history, composer: rsx! { {chat.composer} {config.agent_picker} }, loadout: config.loadout,
+                conversation: chat.history, composer: rsx! { work::WorkDock {} {chat.composer} {config.agent_picker} }, loadout: config.loadout,
                 on_intent: route, switch,
                 keyboard_shortcuts: false, launcher_hint, show_hotkey_hints: show_hints, on_unhandled_escape,
             }

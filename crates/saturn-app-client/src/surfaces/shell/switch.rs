@@ -3,7 +3,7 @@
 //! links, routes) swaps instantly.
 //!
 //! Hook contract for content that must stay live and sharp (the Work map):
-//! an element inside the drawer with `data-switch-members="<id> <id> …"`
+//! an element inside the composer slot with `data-switch-members="<id> <id> …"`
 //! listing the shown wait group is cut out of the glass when it lists both the
 //! current and the next agent, and input inside any `[data-switch-members]`
 //! is never dropped. `AgentSwitch` is provided as context; `target()` is the
@@ -93,7 +93,7 @@ impl AgentSwitch {
         }
         let shell = self.shell_id.peek().clone();
         dom::release_focus(&shell);
-        let hole = current.and_then(|current| dom::map_hole(&shell, current, &id));
+        let hole = current.and_then(|current| dom::map_hole(&shell, Some((current, &id))));
         let mut motion = self.motion;
         motion
             .write()
@@ -139,6 +139,10 @@ pub fn use_agent_switch(shell_id: &str, on_swap: Callback<SwitchSelection>) -> A
                 let now = dom::next_frame().await;
                 let frame = motion.write().advance(now);
                 level.set(frame.level);
+                // The incoming composer can move the dock during reveal.
+                if hole.peek().is_some() && target.peek().is_none() {
+                    hole.set(dom::map_hole(&shell_id.peek(), None));
+                }
                 if let Some(selection) = frame.swap {
                     let shell = shell_id.peek().clone();
                     let scroll = dom::drawer_scroll(&shell);
@@ -230,6 +234,13 @@ pub(super) fn drops_input(ancestors: &[(&str, bool)]) -> bool {
         }
     }
     covered
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn shares_map(members: &str, current: &str, next: &str) -> bool {
+    [current, next]
+        .iter()
+        .all(|id| members.split_whitespace().any(|member| member == *id))
 }
 
 mod dom {
@@ -330,44 +341,33 @@ mod dom {
         let _ = shell;
     }
 
-    /// The map's rect, clipped to the drawer viewport, when both agents share it.
-    pub fn map_hole(shell: &str, current: &str, next: &str) -> Option<GlassHole> {
+    pub fn map_hole(shell: &str, pair: Option<(&str, &str)>) -> Option<GlassHole> {
         #[cfg(target_arch = "wasm32")]
         {
             let document = document()?;
-            let drawer = document
-                .query_selector(&format!("#{shell}-loadout[data-open=true]"))
+            let map = document
+                .get_element_by_id(shell)?
+                .query_selector(".ui-shell-composer [data-switch-members]")
                 .ok()??;
-            let list = drawer.query_selector_all("[data-switch-members]").ok()?;
-            let map = (0..list.length())
-                .filter_map(|i| list.item(i))
-                .filter_map(|node| wasm_bindgen::JsCast::dyn_into::<web_sys::Element>(node).ok())
-                .find(|element| {
-                    let members = element
-                        .get_attribute("data-switch-members")
-                        .unwrap_or_default();
-                    let members: Vec<_> = members.split_whitespace().collect();
-                    members.contains(&current) && members.contains(&next)
-                })?;
+            if let Some((current, next)) = pair {
+                let members = map.get_attribute("data-switch-members")?;
+                if !shares_map(&members, current, next) {
+                    return None;
+                }
+            }
             let glass = document
                 .get_element_by_id(&glass_id(shell))?
                 .get_bounding_client_rect();
             let map = map.get_bounding_client_rect();
-            let view = drawer
-                .query_selector(".ui-shell-loadout-scroll")
-                .ok()
-                .flatten()
-                .map(|v| v.get_bounding_client_rect())
-                .unwrap_or_else(|| drawer.get_bounding_client_rect());
             clip_hole(
                 (map.left(), map.top(), map.right(), map.bottom()),
-                (view.left(), view.top(), view.right(), view.bottom()),
+                (glass.left(), glass.top(), glass.right(), glass.bottom()),
                 (glass.left(), glass.top()),
             )
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let _ = (shell, current, next);
+            let _ = (shell, pair);
             None
         }
     }
@@ -482,7 +482,7 @@ mod dom {
     }
 }
 
-/// Intersect the map with the drawer viewport, in glass coordinates.
+/// Intersect the map with the glass viewport, in glass coordinates.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(super) fn clip_hole(
     map: (f64, f64, f64, f64),
@@ -533,14 +533,22 @@ mod tests {
         ]));
         assert!(!drops_input(&[
             ("work-node", false),
-            ("work-map", true),
-            ("ui-shell-loadout", false)
+            ("work-dock", true),
+            ("ui-shell-composer", false),
+            ("ui-shell-main", false)
         ]));
         assert!(!drops_input(&[]));
     }
 
     #[test]
-    fn map_hole_is_clipped_to_drawer_viewport_in_glass_coordinates() {
+    fn glass_keeps_only_a_shared_dock_sharp() {
+        assert!(shares_map("alpha beta gamma", "alpha", "gamma"));
+        assert!(!shares_map("alpha beta", "alp", "beta"));
+        assert!(!shares_map("alpha beta", "alpha", "gamma"));
+    }
+
+    #[test]
+    fn map_hole_is_clipped_to_glass_viewport_in_glass_coordinates() {
         let hole = clip_hole(
             (900., 40., 1300., 400.),
             (880., 100., 1320., 900.),

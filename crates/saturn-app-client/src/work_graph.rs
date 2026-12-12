@@ -270,7 +270,7 @@ impl WorkGraph {
 }
 
 /// Tarjan's algorithm, iterative so deep chains can't overflow the wasm stack.
-fn strongly_connected<'a>(
+pub(crate) fn strongly_connected<'a>(
     adjacency: &'a BTreeMap<&'a str, BTreeSet<&'a str>>,
 ) -> Vec<Vec<&'a str>> {
     struct Frame<'a> {

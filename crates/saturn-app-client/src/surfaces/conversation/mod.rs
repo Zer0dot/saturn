@@ -1,5 +1,7 @@
 //! Controlled conversation views; submission and authority belong to adapters.
 mod asks;
+#[cfg(any(target_arch = "wasm32", test))]
+mod caret;
 mod commands;
 mod content;
 mod focus;

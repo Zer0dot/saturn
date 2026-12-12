@@ -393,3 +393,31 @@
 .saturn-ui .cv-model-divider { flex: none; height: 1px; margin: 5px 4px; background: #302e2a; }
 .saturn-ui .cv-model-group + .cv-model-group { margin-top: 4px; padding-top: 4px; border-top: 1px solid #302e2a; }
 .saturn-ui .cv-model-group-name { padding: 6px 9px 3px; color: #6f6b64; font-size: 10px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; }
+
+/* Leave room for send controls even with a resized draft and an open dock. */
+.saturn-ui .ui-shell-composer:has(> .work-dock) {
+    display: flex;
+    flex-direction: column;
+    max-height: calc(100cqh - 176px);
+}
+.saturn-ui .ui-shell-composer > .work-dock {
+    flex: none;
+    max-height: min(466px, 55dvh, max(104px, 100cqh - 340px));
+    margin-bottom: 10px;
+}
+.saturn-ui .work-dock ~ :is(.cv-composer, .cv-model-pick) { width: 100%; }
+.saturn-ui .work-dock ~ .cv-model-pick { flex: none; }
+.saturn-ui .work-dock ~ .cv-composer:has(> .cv-auto-size) { margin-top: 10px; }
+.saturn-ui .work-dock ~ .cv-composer:has(> .cv-request-tab) { margin-top: var(--cv-request-tab-clearance); }
+.saturn-ui .work-dock ~ .cv-composer .cv-composer-input {
+    display: flex;
+    flex-direction: column;
+    min-height: var(--ui-composer-input-min-height);
+}
+@media (max-height: 700px) {
+    .saturn-ui .ui-shell-main:has(.work-dock) { grid-template-rows: 65px minmax(0, 1fr) minmax(0, max-content) 8px; }
+    .saturn-ui .ui-shell-composer:has(> .work-dock) { max-height: calc(100cqh - 73px); }
+}
+@media (max-height: 500px) {
+    .saturn-ui .ui-shell-composer > .work-dock { max-height: min(48dvh, max(96px, 100cqh - 246px)); }
+}

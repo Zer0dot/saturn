@@ -387,25 +387,64 @@
 /* Recent rows show only the agent name. */
 .saturn-ui .ui-shell-recent-list .ui-shell-agent-text > span { display: none; }
 
-/* Work wait map (#466 PR4): mini pan/zoom canvas in the Loadout drawer. */
-.saturn-ui .work-map { position: relative; overflow: hidden; margin: 4px 0 0; border: 1px solid var(--ui-divider); border-radius: 8px; background: var(--ui-bg); cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; }
-.saturn-ui .work-map[data-grabbing=true] { cursor: grabbing; }
-.saturn-ui .work-map:focus-visible { outline: 2px solid var(--ui-focus); outline-offset: 2px; }
-.saturn-ui .work-map-plane { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
-.saturn-ui .work-map-plane[data-animate=true] { transition: transform 280ms cubic-bezier(.2,.75,.2,1); }
-.saturn-ui .work-map-edges { position: absolute; inset: 0; overflow: visible; }
-.saturn-ui .work-map-edge { fill: none; stroke: #777168; stroke-width: 1.2; }
-.saturn-ui .work-map-edge.is-hot { stroke: var(--ui-text); stroke-width: 1.5; }
-.saturn-ui .work-map-node { position: absolute; width: 84px; display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 4px 2px; border: 0; border-radius: 7px; background: transparent; color: var(--ui-text); font: inherit; font-size: 11.5px; font-weight: 600; cursor: pointer; transition: background 160ms; }
-.saturn-ui .work-map-node:hover { background: var(--ui-raised); }
-.saturn-ui .work-map-node[data-current=true] { background: var(--ui-selected); }
-.saturn-ui .work-map-node:focus-visible { outline: 2px solid var(--ui-focus); outline-offset: 1px; }
-.saturn-ui .work-map-node .ui-shell-avatar { width: 24px; height: 24px; flex-basis: 24px; font-size: 10px; }
-.saturn-ui .work-map-name { max-width: 80px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.saturn-ui .work-map-node[data-status=idle] .work-map-name { color: var(--ui-muted); font-weight: 500; }
-.saturn-ui .work-map-fit { position: absolute; right: 6px; bottom: 6px; width: 26px; height: 26px; padding: 0; display: grid; place-items: center; border: 1px solid var(--ui-divider); border-radius: var(--ui-radius-control); background: var(--ui-raised); color: var(--ui-muted); cursor: pointer; }
-.saturn-ui .work-map-fit:hover { color: var(--ui-text); }
-.saturn-ui .work-map-fit svg { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+/* Work dock */
+.saturn-ui .work-dock { container: work / inline-size; width:100%; min-width:0; display:flex; flex-direction:column; overflow:hidden; border:1px solid var(--ui-divider); border-radius:14px; color:var(--ui-text); background:#151617; font-size:12px; }
+.saturn-ui .work-dock[data-collapsed=true] > :not(.work-toolbar) { display:none; }
+.saturn-ui .work-dock button { font:inherit; color:inherit; background:transparent; border:0; padding:0 8px; border-radius:7px; cursor:pointer; }
+.saturn-ui .work-dock button:hover { background:#292824; color:#efddbd; }
+.saturn-ui .work-dock :focus-visible { outline:2px solid var(--ui-focus); outline-offset:-2px; }
+.saturn-ui :is(.work-toolbar,.work-info,.work-links,.work-tools) { display:flex; flex:none; align-items:center; white-space:nowrap; gap:10px; height:39px; padding:0 10px; }
+.saturn-ui .work-toolbar { cursor:default; }
+.saturn-ui .work-count { font:11px var(--ui-mono); color:#b6afa2; background:#292825; padding:2px 5px; border-radius:4px; }
+.saturn-ui .work-toolbar > .work-summary,.saturn-ui .work-info span { color:#a39d94; }
+.saturn-ui .work-toolbar .work-cycle { color:#eda797; height:32px; }
+.saturn-ui .work-tools { margin-left:auto; padding:0; gap:2px; font:11px var(--ui-mono); color:#b6afa2; }
+.saturn-ui .work-tools button { display:grid; place-items:center; height:32px; width:29px; font:16px sans-serif; }
+.saturn-ui .work-map-fit svg { fill:none; stroke:currentColor; stroke-width:1.5; stroke-linecap:round; stroke-linejoin:round; }
+.saturn-ui :is(.work-info,.work-links) { border-top:1px solid var(--ui-divider); }
+.saturn-ui .work-info select { max-width:45%; min-width:0; padding:4px 7px; background:#292825; color:var(--ui-text); border:0; border-radius:6px; font:inherit; }
+.saturn-ui .work-info span { overflow:hidden; text-overflow:ellipsis; }
+.saturn-ui .work-info button { height:34px; margin-left:auto; }
+.saturn-ui .work-links { overflow:auto; scrollbar-width:thin; gap:6px; height:34px; font-size:11px; color:#a39d94; }
+.saturn-ui .work-links span { color:#deb06a; font-weight:600; }
+.saturn-ui .work-links span + span,.saturn-ui .work-links button + span { margin-left:8px; color:#8bbbd8; }
+.saturn-ui .work-links button { background:#252524; color:#eee9e0; height:25px; }
+.saturn-ui .work-map { position:relative; overflow:clip; height:354px; min-height:0; background:radial-gradient(ellipse at center,#191919,#0d0e0f); cursor:grab; touch-action:none; user-select:none; -webkit-user-select:none; }
+.saturn-ui .work-map[data-grabbing=true] { cursor:grabbing; }
+.saturn-ui .work-map-plane { position:absolute; left:0; top:0; transform-origin:0 0; }
+.saturn-ui .work-map-plane[data-animate=true] { transition:transform 200ms cubic-bezier(.2,.75,.2,1); }
+.saturn-ui .work-map-edges { position:absolute; overflow:visible; pointer-events:none; }
+.saturn-ui .work-map-edge { fill:none; }
+.saturn-ui .work-map .work-map-node { position:absolute; transform:translate(-50%,-50%) scale(var(--inverse)); width:var(--node-width); height:var(--node-height); display:flex; flex-direction:column; align-items:center; justify-content:center; gap:2px; border:1px solid transparent; padding:0; font-size:var(--label); line-height:1.12; font-weight:550; border-radius:10px; background:#141515; }
+.saturn-ui .work-map-node[data-relation=muted] { opacity:.55; }
+.saturn-ui .work-map-node:hover { background:#252420; opacity:1; }
+.saturn-ui .work-map-node[data-current=true] { background:#292419; color:#eec180; border-color:#8c6d3e; }
+.saturn-ui .work-map-node .ui-shell-avatar { width:var(--avatar); height:var(--avatar); flex-basis:var(--avatar); font-size:var(--glyph); }
+.saturn-ui .work-map-node[data-relation=from] .ui-shell-avatar { box-shadow:0 0 0 1px #87b3d5; }
+.saturn-ui .work-map-node[data-relation=to] .ui-shell-avatar { box-shadow:0 0 0 1px #dba955; }
+.saturn-ui .work-map-node[data-current=true] .ui-shell-avatar { background:#5a4423; color:#f3cf8e; }
+.saturn-ui .work-map-node[data-cycle=true]::after { content:'↻'; position:absolute; top:-4px; right:-2px; color:#edaa99; font-size:12px; background:#211919; border-radius:50%; line-height:13px; width:13px; }
+.saturn-ui .work-map-name { max-width:100%; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.saturn-ui [data-dot=true] .ui-shell-exec-orbit { display:none; }
+.saturn-ui [data-dot=true] .work-map-name { display:none; }
+.saturn-ui [data-dot=true] .work-map-node { border-radius:50%; border-color:transparent; background:transparent; }
+.saturn-ui [data-dot=true] [data-current=true] .ui-shell-avatar { box-shadow:0 0 0 2px #deb06a; }
+@container work (max-width:600px) {
+    .saturn-ui .work-toolbar :is(.work-summary,svg:not(.work-tools svg)) { display:none; }
+    .saturn-ui :is(.work-toolbar,.work-info,.work-links) { gap:4px; padding:0 5px; font-size:11px; }
+    .saturn-ui .work-tools { gap:0; font-size:10px; }
+    .saturn-ui .work-tools button { width:26px; padding:0; height:36px; }
+    .saturn-ui .work-toolbar .work-cycle { padding:0 1px; }
+}
+@container work (max-width:260px) {
+    .saturn-ui .work-tools span { display:none; }
+    .saturn-ui .work-tools button { width:23px; }
+    .saturn-ui .work-toolbar { gap:2px; }
+}
+@media (max-height:500px) {
+    .saturn-ui .work-links { display:none; }
+    .saturn-ui .work-info,.saturn-ui .work-toolbar { height:30px; }
+}
 .saturn-ui .work-map-hint { position: absolute; left: 6px; bottom: 6px; padding: 3px 7px; border: 1px solid var(--ui-divider); border-radius: 6px; background: var(--ui-raised); color: var(--ui-muted); font-size: 11px; line-height: 16px; opacity: 0; transition: opacity 180ms ease; pointer-events: none; white-space: nowrap; }
 .saturn-ui .work-map:not([data-hint=false]) .work-map-hint { opacity: 1; }
 .saturn-ui .work-map-hint kbd { display: inline-block; margin-right: 5px; padding: 0 4px; border: 1px solid #4b453d; border-radius: 4px; color: #c4b7a4; font: 10px var(--ui-mono); }

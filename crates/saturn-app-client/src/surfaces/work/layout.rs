@@ -1,310 +1,320 @@
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
+use std::f64::consts::TAU;
 
-/// Column width, row height and node width in map pixels.
-pub const COLUMN: f64 = 96.;
-pub const ROW: f64 = 74.;
-pub const NODE_WIDTH: f64 = 84.;
-const AVATAR: f64 = 12.;
-const GUTTER: f64 = 22.;
-/// Reserved bottom strip for the zoom hint; no node overlaps it.
-pub const HINT_STRIP: f64 = 26.;
-pub const MAX_VIEWPORT: f64 = 260.;
+pub const RING_X: f64 = 141.;
+pub const RING_Y: f64 = 75.;
+
+/// Screen width, height and whether to show just a dot.
+pub fn node_dims(zoom: f64) -> (f64, f64, bool) {
+    if zoom < 0.515 {
+        let side = (54. * zoom).min(29.);
+        (side, side, true)
+    } else {
+        ((88. * zoom).min(72.), (57. * zoom).min(45.), false)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MapNode {
     pub id: String,
-    pub layer: usize,
-    /// Node box top-left in map pixels.
-    pub left: f64,
-    pub top: f64,
+    pub x: f64,
+    pub y: f64,
+    pub ring: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MapEdge {
-    /// Waiting agent.
     pub from: String,
-    /// Awaited agent.
     pub to: String,
-    /// Closes a cycle; routed around the right side.
-    pub back: bool,
-    /// SVG path data (orthogonal: down, across, down).
-    pub path: String,
+    pub cycle: bool,
+    start: Site,
+    end: Site,
+    control: (f64, f64),
+}
+
+impl MapEdge {
+    pub fn path(&self, zoom: f64) -> String {
+        let (w, h, _) = node_dims(zoom);
+        let (cx, cy) = self.control;
+        let clip = |site: Site| {
+            let dx = cx - site.x;
+            let dy = cy - site.y;
+            let scale = (dx.abs() / (w / 2. + 2.)).max(dy.abs() / (h / 2. + 2.));
+            let f = (1. / (zoom * scale)).min(0.87);
+            (site.x + f * dx, site.y + f * dy)
+        };
+        let (x, y) = clip(self.start);
+        let (u, v) = clip(self.end);
+        format!("M{x:.2} {y:.2}Q{cx:.2} {cy:.2} {u:.2} {v:.2}")
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MapLayout {
-    pub width: f64,
-    pub height: f64,
     pub nodes: Vec<MapNode>,
     pub edges: Vec<MapEdge>,
-    /// Horizontal span of the node boxes and routed arrows, not the plane.
-    pub(super) content_x: (f64, f64),
 }
 
 impl MapLayout {
-    /// Visible canvas height: content up to 260px plus the hint strip.
-    pub fn viewport_height(&self) -> f64 {
-        (self.height + 28.).min(MAX_VIEWPORT) + HINT_STRIP
-    }
-
     pub fn node(&self, id: &str) -> Option<&MapNode> {
         self.nodes.iter().find(|node| node.id == id)
     }
 }
 
-/// Lays out a wait group from its members and direct open-callback pairs
-/// (`waiter → awaited`) only. The result never depends on selection or input
-/// order; `working` only nudges arrowheads clear of the orbit ring.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+struct Site {
+    x: f64,
+    y: f64,
+    // Ring zero is unplaced.
+    ring: usize,
+}
+
+impl Site {
+    fn overlaps(self, other: Self) -> bool {
+        other.ring != 0 && (self.x - other.x).abs() < 92. && (self.y - other.y).abs() < 59.
+    }
+
+    fn distance(self, other: Self) -> f64 {
+        ((self.x - other.x) / 1.52).hypot(self.y - other.y)
+    }
+}
+
+fn sites(ring: usize, count: usize, taken: &[Site]) -> impl Iterator<Item = Site> + '_ {
+    (0..count)
+        .map(move |i| {
+            let theta =
+                TAU * i as f64 / count as f64 + if ring.is_multiple_of(2) { 0.08 } else { 0. };
+            Site {
+                x: RING_X * ring as f64 * theta.cos(),
+                y: RING_Y * ring as f64 * theta.sin(),
+                ring,
+            }
+        })
+        .filter(|p| !taken.iter().any(|&q| p.overlaps(q)))
+}
+
+fn arrange(positions: &mut [Site], neighbors: &[BTreeSet<usize>]) {
+    let mut outer = positions.iter().map(|p| p.ring).max().unwrap_or(0);
+    let incremental = outer != 0;
+    let mut todo = Vec::new();
+    let mut near = vec![0; positions.len()];
+    for (i, p) in positions.iter().enumerate() {
+        if p.ring == 0 {
+            todo.push(i);
+        } else {
+            for &j in &neighbors[i] {
+                near[j] += 1;
+            }
+        }
+    }
+    let mut slots = Vec::new();
+    if incremental && !todo.is_empty() {
+        for r in 1..=outer {
+            slots.extend(sites(r, 24 * r, positions));
+        }
+    }
+    while !todo.is_empty() {
+        if slots.is_empty() || (incremental && !slots.iter().any(|p| p.ring > outer)) {
+            let r = outer + 1;
+            let count = if incremental {
+                24 * r
+            } else if r == 1 && todo.len() <= 14 {
+                let hubs = neighbors.iter().filter(|a| a.len() > 1).count();
+                todo.len().min(hubs.clamp(3, 6))
+            } else {
+                todo.len().min(6 * r)
+            };
+            slots.extend(sites(r, count, positions));
+            if !incremental {
+                outer = r;
+            }
+            if slots.is_empty() {
+                continue;
+            }
+        }
+        let priority = |i: usize| {
+            let bonus = if incremental || outer > 1 {
+                30 * near[i]
+            } else {
+                0
+            };
+            (Reverse(neighbors[i].len() + bonus), i)
+        };
+        let idx = (0..todo.len()).min_by_key(|&k| priority(todo[k])).unwrap();
+        let i = todo.swap_remove(idx);
+        let cost = |p: &Site| {
+            neighbors[i]
+                .iter()
+                .map(|&j| positions[j])
+                .filter(|q| q.ring != 0)
+                .map(|q| p.distance(q))
+                .sum::<f64>()
+        };
+        let p = *slots
+            .iter()
+            .min_by(|a, b| cost(a).total_cmp(&cost(b)))
+            .unwrap();
+        positions[i] = p;
+        outer = outer.max(p.ring);
+        slots.retain(|q| !q.overlaps(p));
+        for &j in &neighbors[i] {
+            near[j] += 1;
+        }
+    }
+    if !incremental {
+        improve(positions, neighbors);
+    }
+}
+
+// Shorten links by swapping within a ring, never moving survivors.
+fn improve(positions: &mut [Site], neighbors: &[BTreeSet<usize>]) {
+    let energy = |i: usize, sites: &[Site]| {
+        neighbors[i]
+            .iter()
+            .map(|&j| sites[i].distance(sites[j]))
+            .sum::<f64>()
+    };
+    for _ in 0..4 {
+        let mut changed = false;
+        for i in 0..positions.len() {
+            for j in i + 1..positions.len() {
+                if positions[i].ring != positions[j].ring {
+                    continue;
+                }
+                let before = energy(i, positions) + energy(j, positions);
+                positions.swap(i, j);
+                if before - energy(i, positions) - energy(j, positions) < 0.01 {
+                    positions.swap(i, j);
+                } else {
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+fn route(a: Site, b: Site, reciprocal: bool, positions: &[Site]) -> (f64, f64) {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let len = dx.hypot(dy);
+    // Positive bends put opposite waits on opposite sides of the chord.
+    let bends: &[f64] = if reciprocal {
+        &[48., 88., 140., 210.]
+    } else {
+        &[10., -14., 50., -50., 104., -104., 170., -170.]
+    };
+    let mut best = (0., 0.);
+    let mut low = f64::INFINITY;
+    for &bend in bends {
+        let cx = (a.x + b.x) / 2. - dy / len * bend;
+        let cy = (a.y + b.y) / 2. + dx / len * bend;
+        // The clipped tangent must reach past even a full-size label.
+        if [a, b]
+            .iter()
+            .any(|p| (cx - p.x).abs() * 0.87 < 45. && (cy - p.y).abs() * 0.87 < 30.)
+        {
+            continue;
+        }
+        let mut score = bend.abs() * 0.05;
+        for step in 0..17 {
+            let t = 0.06 + 0.055 * step as f64;
+            let s = 1. - t;
+            let x = a.x * s * s + 2. * cx * s * t + b.x * t * t;
+            let y = a.y * s * s + 2. * cy * s * t + b.y * t * t;
+            if positions
+                .iter()
+                .any(|&q| (q.x - x).abs() < 45. && (q.y - y).abs() < 30. && q != a && q != b)
+            {
+                score += 100.;
+                if score >= low {
+                    break;
+                }
+            }
+        }
+        if score < low {
+            low = score;
+            best = (cx, cy);
+            if score < 100. {
+                break;
+            }
+        }
+    }
+    best
+}
+
 pub fn layout(
     members: &BTreeSet<String>,
     pairs: &BTreeSet<(String, String)>,
-    working: &BTreeSet<String>,
+    previous: Option<&MapLayout>,
 ) -> MapLayout {
-    let group: Vec<&str> = members.iter().map(String::as_str).collect();
-    // Direct waits within the group, as references into `members`.
-    let adj: BTreeMap<&str, Vec<&str>> = group
-        .iter()
-        .map(|k| {
-            let outs = group
-                .iter()
-                .copied()
-                .filter(|t| t != k && pairs.contains(&((*k).to_owned(), (*t).to_owned())))
-                .collect();
-            (*k, outs)
-        })
-        .collect();
-    let has_incoming = |k: &str| adj.values().any(|outs| outs.contains(&k));
-
-    // Back edges by DFS from sorted sources, then any remaining members.
-    #[derive(Clone, Copy, PartialEq)]
-    enum Visit {
-        Open,
-        Done,
-    }
-    fn dfs<'a>(
-        k: &'a str,
-        adj: &BTreeMap<&'a str, Vec<&'a str>>,
-        state: &mut BTreeMap<&'a str, Visit>,
-        order: &mut Vec<&'a str>,
-        back: &mut BTreeSet<(&'a str, &'a str)>,
-    ) {
-        state.insert(k, Visit::Open);
-        order.push(k);
-        for &c in &adj[k] {
-            match state.get(c) {
-                Some(Visit::Open) => {
-                    back.insert((k, c));
-                }
-                Some(Visit::Done) => {}
-                None => dfs(c, adj, state, order, back),
-            }
-        }
-        state.insert(k, Visit::Done);
-    }
-    let mut state = BTreeMap::new();
-    let mut order = Vec::new();
-    let mut back = BTreeSet::new();
-    let starts = group
-        .iter()
-        .copied()
-        .filter(|k| !has_incoming(k))
-        .chain(group.iter().copied());
-    for k in starts {
-        if !state.contains_key(k) {
-            dfs(k, &adj, &mut state, &mut order, &mut back);
-        }
-    }
-    let rank = |k: &str| order.iter().position(|o| *o == k).unwrap_or(usize::MAX);
-    let parents = |k: &str| -> Vec<&str> {
-        group
-            .iter()
-            .copied()
-            .filter(|p| adj[p].contains(&k) && !back.contains(&(*p, k)))
-            .collect()
-    };
-
-    // Longest path over forward edges; down = waits on.
-    let mut level: BTreeMap<&str, usize> = BTreeMap::new();
-    fn level_of<'a>(
-        k: &'a str,
-        parents: &dyn Fn(&str) -> Vec<&'a str>,
-        level: &mut BTreeMap<&'a str, usize>,
-    ) -> usize {
-        if let Some(l) = level.get(k) {
-            return *l;
-        }
-        let l = parents(k)
-            .into_iter()
-            .map(|p| level_of(p, parents, level) + 1)
-            .max()
-            .unwrap_or(0);
-        level.insert(k, l);
-        l
-    }
-    for k in &group {
-        level_of(k, &parents, &mut level);
-    }
-    let depth = level.values().copied().max().map_or(0, |l| l + 1);
-    let mut layers: Vec<Vec<&str>> = vec![Vec::new(); depth];
-    for k in &group {
-        layers[level[k]].push(k);
-    }
-    for layer in &mut layers {
-        layer.sort_by_key(|k| rank(k));
-    }
-
-    let base_width = layers.iter().map(Vec::len).max().unwrap_or(0) as f64 * COLUMN;
-    let mut x: BTreeMap<&str, f64> = BTreeMap::new();
-    for (i, layer) in layers.iter().enumerate() {
-        let mut xs: Vec<f64> = layer
-            .iter()
-            .enumerate()
-            .map(|(j, k)| {
-                let all = parents(k);
-                let near: Vec<_> = all
-                    .iter()
-                    .filter(|p| level[**p] + 1 == i)
-                    .copied()
-                    .collect();
-                let ps = if near.is_empty() { all } else { near };
-                if i > 0 && !ps.is_empty() {
-                    ps.iter().map(|p| x[p]).sum::<f64>() / ps.len() as f64
-                } else {
-                    (j as f64 + 0.5) * base_width / layer.len() as f64
-                }
-            })
-            .collect();
-        let mut idx: Vec<usize> = (0..xs.len()).collect();
-        idx.sort_by(|a, b| xs[*a].total_cmp(&xs[*b]).then(a.cmp(b)));
-        let mut prev = f64::NEG_INFINITY;
-        for j in idx {
-            xs[j] = xs[j].max(prev + COLUMN);
-            prev = xs[j];
-        }
-        let lo = xs.iter().copied().fold(f64::INFINITY, f64::min);
-        let hi = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let shift = if lo < COLUMN / 2. {
-            COLUMN / 2. - lo
-        } else if hi > base_width - COLUMN / 2. {
-            base_width - COLUMN / 2. - hi
-        } else {
-            0.
-        };
-        for (k, xv) in layer.iter().zip(xs) {
-            x.insert(k, xv + shift);
-        }
-    }
-
-    struct Raw<'a> {
-        f: &'a str,
-        t: &'a str,
-        back: bool,
-    }
-    let raw: Vec<Raw> = group
-        .iter()
-        .flat_map(|f| {
-            adj[f].iter().map(|&t| Raw {
-                f,
-                t,
-                back: back.contains(&(*f, t)),
-            })
-        })
-        .collect();
-    let blocked = |e: &Raw| {
-        !e.back
-            && level[e.t] > level[e.f] + 1
-            && group.iter().any(|k| {
-                level[k] > level[e.f]
-                    && level[k] < level[e.t]
-                    && (x[k] - x[e.f]).abs() < NODE_WIDTH / 2. + 4.
-            })
-    };
-    let right = |e: &Raw| x[e.f] >= base_width / 2.;
-    let skip_left: Vec<usize> = (0..raw.len())
-        .filter(|i| blocked(&raw[*i]) && !right(&raw[*i]))
-        .collect();
-    let skip_right: Vec<usize> = (0..raw.len())
-        .filter(|i| blocked(&raw[*i]) && right(&raw[*i]))
-        .collect();
-    let gutter = if skip_left.is_empty() { 0. } else { GUTTER };
-    let cx = |k: &str| x[k] + gutter;
-    let cy = |k: &str| level[k] as f64 * ROW + 16.;
-
-    let mut content_x =
-        group
-            .iter()
-            .map(|k| cx(k))
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(left, right), x| {
-                (
-                    left.min(x - NODE_WIDTH / 2.),
-                    right.max(x + NODE_WIDTH / 2.),
-                )
-            });
-    if group.is_empty() {
-        content_x = (0., 0.);
-    }
-    let edges = raw
+    let index: BTreeMap<_, _> = members
         .iter()
         .enumerate()
-        .map(|(i, e)| {
-            let (x1, x2) = (cx(e.f), cx(e.t));
-            let path = if e.back {
-                let r = x1.max(x2) + NODE_WIDTH / 2. + 6.;
-                content_x.1 = content_x.1.max(r);
-                let (ya, yb) = (cy(e.f), cy(e.t));
-                format!(
-                    "M{} {ya} H{} Q{r} {ya} {r} {} V{} Q{r} {yb} {} {yb} H{}",
-                    x1 + AVATAR,
-                    r - 8.,
-                    ya - 8.,
-                    yb + 8.,
-                    r - 8.,
-                    x2 + AVATAR + 4.
-                )
-            } else {
-                let y1 = cy(e.f) + 32.;
-                let y2 = cy(e.t) - AVATAR - if working.contains(e.t) { 15. } else { 10. };
-                let ym = y2 - 9.;
-                let lane = |set: &[usize], base: f64| {
-                    set.iter()
-                        .position(|j| *j == i)
-                        .map(|n| base + n as f64 * 6.)
-                };
-                match lane(&skip_right, base_width + gutter + 8.).or_else(|| lane(&skip_left, 8.)) {
-                    Some(g) => {
-                        content_x.0 = content_x.0.min(g);
-                        content_x.1 = content_x.1.max(g);
-                        format!("M{x1} {y1} V{} H{g} V{ym} H{x2} V{y2}", y1 + 8.)
-                    }
-                    None => format!("M{x1} {y1} V{ym} H{x2} V{y2}"),
-                }
-            };
-            MapEdge {
-                from: e.f.into(),
-                to: e.t.into(),
-                back: e.back,
-                path,
-            }
-        })
+        .map(|(i, id)| (id.as_str(), i))
         .collect();
-    let nodes = group
-        .iter()
-        .map(|k| MapNode {
-            id: (*k).into(),
-            layer: level[k],
-            left: cx(k) - NODE_WIDTH / 2.,
-            top: cy(k) - 16.,
-        })
-        .collect();
-    MapLayout {
-        width: base_width
-            + gutter
-            + NODE_WIDTH / 2.
-            + 10.
-            + if skip_right.is_empty() { 0. } else { 16. },
-        height: (depth.max(1) - 1) as f64 * ROW + 54.,
-        nodes,
-        edges,
-        content_x,
+    let mut outgoing: BTreeMap<_, BTreeSet<_>> =
+        index.keys().map(|&id| (id, BTreeSet::new())).collect();
+    let mut neighbors = vec![BTreeSet::new(); members.len()];
+    for (from, to) in pairs {
+        let (Some(&i), Some(&j)) = (index.get(from.as_str()), index.get(to.as_str())) else {
+            continue;
+        };
+        if i != j {
+            outgoing.get_mut(from.as_str()).unwrap().insert(to.as_str());
+            neighbors[i].insert(j);
+            neighbors[j].insert(i);
+        }
     }
+    let mut positions = vec![Site::default(); members.len()];
+    if let Some(last) = previous {
+        for n in &last.nodes {
+            if let Some(&i) = index.get(n.id.as_str()) {
+                positions[i] = Site {
+                    x: n.x,
+                    y: n.y,
+                    ring: n.ring,
+                };
+            }
+        }
+    }
+    arrange(&mut positions, &neighbors);
+    let nodes = members
+        .iter()
+        .zip(&positions)
+        .map(|(id, p)| MapNode {
+            id: id.clone(),
+            x: p.x,
+            y: p.y,
+            ring: p.ring,
+        })
+        .collect();
+    let mut component = vec![0; members.len()];
+    for (c, group) in crate::work_graph::strongly_connected(&outgoing)
+        .into_iter()
+        .enumerate()
+    {
+        for id in group {
+            component[index[id]] = c;
+        }
+    }
+    let mut edges = Vec::new();
+    for (&from, targets) in &outgoing {
+        for &to in targets {
+            let (i, j) = (index[from], index[to]);
+            let (start, end) = (positions[i], positions[j]);
+            edges.push(MapEdge {
+                from: from.to_owned(),
+                to: to.to_owned(),
+                cycle: component[i] == component[j],
+                start,
+                end,
+                control: route(start, end, outgoing[to].contains(from), &positions),
+            });
+        }
+    }
+    MapLayout { nodes, edges }
 }

@@ -507,7 +507,6 @@ fn collapsed_sections_summarise_values_and_split_schedules_from_integrations() {
         Some("1")
     );
     assert!(value(SectionId::Advanced).is_none());
-    assert!(value(SectionId::Work).is_none());
 
     let mut empty = model.clone();
     empty.skills.clear();

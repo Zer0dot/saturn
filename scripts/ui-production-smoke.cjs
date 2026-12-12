@@ -45,9 +45,11 @@ async function until(read, check, label) {
     await page.locator('.ui-shell-agent-row[aria-current="page"]').filter({hasText:name}).first().waitFor();
   };
   try {
-    // Atlas waits on Juniper, so the Loadout's Work section maps both agents.
+    // Atlas waits on Juniper, so the Work dock maps both agents.
     await control({reset:true,work:{agents:[{id:'atlas',name:'Atlas',status:'idle'},
-      {id:'juniper',name:'Juniper',status:'idle'}],edges:[{callback_id:'test-wait',from:'atlas',
+      {id:'juniper',name:'Juniper',status:'idle'},{id:'missing',name:'Offline',status:'idle'}],edges:[
+      {callback_id:'stale-wait',from:'atlas',to:'missing',created_at:'2026-01-01T00:00:00Z'},
+      {callback_id:'test-wait',from:'atlas',
       to:'juniper',created_at:'2026-01-01T00:00:00Z'}]}});
     const url=new URL(base);url.searchParams.set('ui-production','1');
     await page.goto(url.href);
@@ -145,17 +147,41 @@ async function until(read, check, label) {
     // left-sidebar picks (with or without the drawer open).
     assert.equal(await glassPlays(()=>select('Juniper')),false,'rail pick swaps without the glass');
     await page.getByRole('button',{name:'Open Loadout',exact:true}).click();
-    const mapNode=name=>page.locator('.ui-shell-loadout .work-map-node').filter({hasText:name});
+    const mapNode=name=>page.locator('.work-dock .work-map-node').filter({hasText:name});
     await mapNode('Atlas').waitFor();
+    const dock=page.locator('.work-dock');
+    assert.equal(await page.locator('.work-map').count(),1,'only one map with the drawer open');
+    const priority=page.locator('.cv-priority input');
+    await input.fill('Check this before shipping');
+    await priority.check();
+    await input.evaluate(el=>el.setSelectionRange(6,10,'backward'));
+    const selection=()=>input.evaluate(el=>[el.value,el.selectionStart,el.selectionEnd,el.selectionDirection]);
+    const draft=await selection();
+    const picker=dock.getByLabel("Switch chat");
+    await picker.selectOption("missing");
+    assert.equal(await picker.inputValue(),"juniper","rejected picks must not mislabel the recipient");
+    const geometry=()=>dock.locator('.work-map-node').evaluateAll(nodes=>nodes.map(el=>{
+      const box=el.getBoundingClientRect(), field=el.closest('.work-map').getBoundingClientRect();
+      return [el.dataset.id, box.x-field.x, box.y-field.y];
+    }));
+    const before=await geometry();
+    await dock.getByRole('button',{name:'Collapse work map'}).press('Enter');
+    await page.locator('.work-map').waitFor({state:'hidden'});
+    await dock.getByRole('button',{name:'Expand work map'}).press('Space');
+    await mapNode('Atlas').waitFor();
+    assert.deepEqual(await geometry(),before,'restoring the dock keeps the camera');
     assert.equal(await glassPlays(async()=>{
       await mapNode('Atlas').click();
       await page.locator('.ui-shell-agent-row[aria-current="page"]').filter({hasText:'Atlas'}).first().waitFor();
     }),true,'Work map navigation plays the glass');
     assert.equal(await glassPlays(()=>select('Juniper')),false,'rail pick with the drawer open swaps without the glass');
+    assert.deepEqual(await selection(),draft);
+    assert.ok(await priority.isChecked());
+    assert.deepEqual(await geometry(),before,"switching chats does not move nodes");
 
     // Shortcut hints are off by default: hovering the Work map keeps the zoom
     // hint hidden, but a plain wheel (trying to scroll the map) flashes it.
-    const workMap=page.locator('.ui-shell-loadout .work-map').first();
+    const workMap=page.locator('.work-dock .work-map').first();
     const hintShown=()=>workMap.locator('.work-map-hint').evaluate(h=>{const c=getComputedStyle(h);return c.display!=='none'&&c.opacity!=='0';});
     const mapBox=await workMap.boundingBox();
     await page.mouse.move(mapBox.x+mapBox.width/2,mapBox.y+mapBox.height/2);

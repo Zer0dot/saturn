@@ -1,5 +1,4 @@
-//! Drawer Work section: the selected agent's wait map from the live wait
-//! graph (`WorkState`, kept fresh by SSE + the rail loader).
+//! The selected agent’s live wait group, independent of Loadout readiness.
 
 use crate::models::{GraphState, UiState, WorkState};
 use crate::production::navigation::projection;
@@ -11,13 +10,13 @@ use saturn_app_client::work_graph::WorkAgent;
 use std::collections::BTreeSet;
 
 #[derive(Clone, PartialEq)]
-pub(super) struct MapProjection {
-    pub agents: Vec<AgentRow>,
+struct MapProjection {
+    agents: Vec<AgentRow>,
     pairs: BTreeSet<(String, String)>,
 }
 
 impl MapProjection {
-    pub fn model(&self, instance: &str, selected: &str) -> WorkMapModel {
+    fn model(&self, instance: &str, selected: &str) -> WorkMapModel {
         WorkMapModel {
             instance: instance.to_owned(),
             agents: self.agents.clone(),
@@ -27,7 +26,7 @@ impl MapProjection {
     }
 }
 
-pub(super) fn use_projection(
+fn use_projection(
     work: Option<Signal<WorkState>>,
     graph: Signal<GraphState>,
     ui: Signal<UiState>,
@@ -130,21 +129,18 @@ fn member_row(graph: &GraphState, agent: &WorkAgent) -> AgentRow {
 /// only picks that play the agent-switch glass. While it covers, the map
 /// highlights its target from frame 0.
 #[component]
-pub(super) fn WorkSection(
-    map: Memo<Option<MapProjection>>,
-    instance: String,
-    selected: String,
-) -> Element {
+pub(super) fn WorkDock() -> Element {
+    let ui = use_context::<Signal<UiState>>();
+    let map = use_projection(try_use_context(), use_context(), ui);
     let links = try_use_context::<AgentChatLinks>();
     let switch = try_use_context::<AgentSwitch>();
     let highlight = switch.and_then(|switch| switch.target());
-    let Some(model) = map
-        .read()
-        .as_ref()
-        .map(|map| map.model(&instance, &selected))
-    else {
+    let selected = ui.read().selected_node.clone();
+    let map = map.read();
+    let (Some(map), Some(selected)) = (map.as_ref(), selected) else {
         return rsx! {};
     };
+    let model = map.model("production", &selected);
     rsx! {
         WorkMap { model, highlight, on_select: move |id: String| {
             let Some(links) = links else { return };
