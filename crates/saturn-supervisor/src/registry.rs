@@ -18,6 +18,15 @@ pub(crate) struct Snapshot {
     pub pending: Vec<String>,
 }
 
+impl Snapshot {
+    pub(crate) fn is_active(&self, id: &str, ordinal: u32) -> bool {
+        // The registry orders by unique port slot; a moved canvas must restart.
+        self.active
+            .binary_search_by_key(&ordinal, |entry| entry.ordinal)
+            .is_ok_and(|index| self.active[index].id == id)
+    }
+}
+
 pub fn valid_id(id: &str) -> bool {
     (1..=64).contains(&id.len())
         && id
@@ -156,6 +165,31 @@ pub(crate) fn mark_quarantined(store: &Path, id: &str) -> rusqlite::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_canvas_requires_the_same_id_and_port_slot() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE canvases (id TEXT PRIMARY KEY, ordinal INTEGER NOT NULL UNIQUE);
+             INSERT INTO canvases VALUES ('last', 90), ('first', 1), ('middle', 16), ('default', 0);",
+        )
+        .unwrap();
+        let snapshot = Snapshot {
+            active: active(&conn).unwrap(),
+            ..Snapshot::default()
+        };
+        for id in ["first", "middle", "last", "default", "removed"] {
+            for ordinal in [0, 1, 2, 16, 90, u32::MAX] {
+                let expected =
+                    matches!((id, ordinal), ("first", 1) | ("middle", 16) | ("last", 90));
+                assert_eq!(
+                    snapshot.is_active(id, ordinal),
+                    expected,
+                    "{id} at {ordinal}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn missing_store_and_missing_table_are_empty() {

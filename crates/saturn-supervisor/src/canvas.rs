@@ -13,7 +13,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::config::Config;
-use crate::registry::{self, Entry};
+use crate::registry;
 use crate::retirement::Retirement;
 use crate::router::Client;
 
@@ -64,7 +64,7 @@ pub fn restart_delay(recent_exits: usize) -> (State, Duration) {
 }
 
 struct Running {
-    entry: Entry,
+    ordinal: u32,
     stop: watch::Sender<bool>,
     task: JoinHandle<()>,
     forwarding: Arc<tokio::sync::RwLock<()>>,
@@ -115,34 +115,34 @@ impl Supervisor {
         self.retirement.clone()
     }
 
+    fn occupied(&self, id: &str) -> bool {
+        self.running.contains_key(id) || self.draining.contains_key(id)
+    }
+
     /// Bring the running set in line with the registry.
     async fn reconcile(&mut self, snapshot: registry::Snapshot) {
-        let wanted = snapshot.active;
         let gone: Vec<_> = self
             .running
-            .iter()
-            .filter(|(_, running)| !wanted.contains(&running.entry))
-            .map(|(id, _)| id.clone())
+            .extract_if(|id, running| !snapshot.is_active(id, running.ordinal))
             .collect();
-        for id in &gone {
-            let _ = self.running[id].stop.send(true);
+        for (_, running) in &gone {
+            let _ = running.stop.send(true);
         }
-        for id in gone {
-            let running = self.running.remove(&id).unwrap();
+        for (id, running) in gone {
             let _ = running.task.await;
             self.table.write().unwrap().remove(&id);
             self.draining.insert(id, running.forwarding);
         }
         self.draining
             .retain(|_, forwarding| forwarding.try_write().is_err());
-        if wanted.is_empty() && snapshot.pending.is_empty() {
+        if snapshot.active.is_empty() && snapshot.pending.is_empty() {
             return;
         }
         let Some(retirement) = self.storage().await else {
             return;
         };
-        for entry in wanted {
-            if self.running.contains_key(&entry.id) || self.draining.contains_key(&entry.id) {
+        for entry in snapshot.active {
+            if self.occupied(&entry.id) {
                 continue;
             }
             let Some((api_port, viz_port)) = self.config.ports(entry.ordinal) else {
@@ -177,22 +177,22 @@ impl Supervisor {
             };
             tracing::info!(id = entry.id, api_port, viz_port, "supervising canvas");
             self.running.insert(
-                entry.id.clone(),
+                entry.id,
                 Running {
-                    entry,
+                    ordinal: entry.ordinal,
                     stop,
                     task: tokio::spawn(run.run()),
                     forwarding,
                 },
             );
         }
-        let store = self.config.store.clone();
         let pending: Vec<_> = snapshot
             .pending
             .into_iter()
-            .filter(|id| !self.running.contains_key(id) && !self.draining.contains_key(id))
+            .filter(|id| !self.occupied(id))
             .collect();
         if !pending.is_empty() {
+            let store = self.config.store.clone();
             let result = tokio::task::spawn_blocking(move || {
                 for id in pending {
                     if let Err(error) = retirement.quarantine(&id) {
