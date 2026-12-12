@@ -1,6 +1,8 @@
 use super::validate::{invalid_reasoning_effort_error, unknown_model_error};
 use super::ListAgentsQuery;
-use crate::api::{db_error, error_response, require_agent, require_live_agent, AppState};
+use crate::api::{
+    db_error, ensure_agent_exists, error_response, require_agent, require_live_agent, AppState,
+};
 use crate::db::{self, AgentStatus};
 use crate::events::{self, SystemEvent};
 use axum::extract::{Path, Query, State};
@@ -1328,7 +1330,7 @@ pub(super) async fn terminate_agent(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Response {
-    if let Err(resp) = require_agent(&state.pool, &id).await {
+    if let Err(resp) = ensure_agent_exists(&state, &id).await {
         return resp;
     }
 

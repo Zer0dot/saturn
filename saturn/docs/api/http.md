@@ -1441,39 +1441,58 @@ Open agent→agent callbacks across the canvas for the Work Map. Callbacks are a
 
 ### GET /agents/{id}/history
 
-**Query params:**
-- `limit` (optional, i64, default `50`, max `500`)
-- `offset` (optional, i64, default `0`)
-- `before_seq` (optional, positive i64) — exclusive sequence bound. With `order=desc`, page older rows without offset drift during appends; cannot combine with a nonzero `offset`.
-- `order` (optional, `"asc"` | `"desc"`, default `"asc"`) — sort by `seq` (insertion order). Use `"desc"` to fetch the most-recent N entries (chat-style pagination); `offset` then walks backward into older entries. Default preserves chronological order for existing callers.
+Returns a JSON array of stored messages, including for terminated agents.
 
-**Errors:**
-- `404 not_found` (JSON `{error, code}`) — agent ID does not exist.
-- `400 invalid_query_param` (JSON `{error, code}`) — `limit` or `offset` fails the standard pagination bounds (`offset >= 0`, `0 < limit <= 500`), or `before_seq` is nonpositive/combined with a nonzero offset.
-- `400` with **plain-text** body — `order` is not exactly `asc` or `desc` (case-sensitive). Body is axum's default Query rejection format, not the usual JSON `{error, code}`. Clients parsing the error body should branch on `Content-Type` or fall back to status code only.
+| Query | Default | Bounds |
+|---|---|---|
+| `limit` | `50` | 1–500 |
+| `offset` | `0` | Nonnegative; must be zero with `before_seq` |
+| `order` | `asc` | `asc` or `desc` by `seq`, case-sensitive |
+| `before_seq` | none | Positive, exclusive upper bound on `seq` |
 
-**Response:** Array of ChatMessage JSON objects stored in the agent's history. Each entry has:
-```json
-{
-  "role": "System | User | Assistant | Tool",
-  "content": "string | ContentPart[]",
-  "created_at": 0,
-  "seq": 0,
-  "from": "system | self | self:delivered | user:<user_id>:<display_name> | <agent_id>:<title>"
-}
-```
+For chat pagination, start with `?order=desc&limit=50`. If the last row
+has `seq: 174`, request `?order=desc&limit=50&before_seq=174` next.
+New appends don't shift the cursor. Don't subtract the page size: sequences
+can have gaps. **Refetch after `agent.compaction_completed`**: compaction
+replaces history and assigns fresh sequences even to retained rows.
 
-- `seq`: monotonic per-agent insertion order — the authoritative ordering key (`created_at` is second-precision and ties). Not dense (gaps are normal); values are never reused: rows re-inserted by compaction get fresh, still-ascending values, and existing values are preserved verbatim across backup/restore. Matches the `seq` on the corresponding `agent.history_updated` SSE entry. Note that compaction *replaces* history (old entries disappear and the surviving tail is re-issued under new seqs) — refetch on `agent.compaction_completed` rather than diffing by seq across it.
-- `integration_ids` (optional array): integration references from a trusted tool outcome, also present in the matching SSE entry. Resolve current metadata through `GET /agents/{id}/integration-embeds`.
-- `from`: identifies the source — `"user:<id>:<name>"` for human messages (e.g. `"user:abc123:Alice"`), `"system"` for system-generated messages, `"self"` for the agent's own responses/tool results, `"self:delivered"` for a legacy embedded artifact materialized behind the authenticated files endpoint, or `"<agent_id>:<title>"` for messages from other agents.
+**Message fields**
 
-A reply the provider cut short at its output-token ceiling is followed by a `"system"`-labelled, `user`-role row telling the agent its reply was truncated, and the same turn continues once automatically (the continuation counts against `max_tool_rounds`). The fragment itself is kept as the preceding `"self"` row, unless it has no text and no tool call (e.g. thinking cut before its signature), which is dropped. A tool call whose arguments were cut off is not run: it is stored with `{}` arguments and answered with a tool error asking for a smaller resend, which uses that one continuation. If the continuation is cut short too, the turn ends with the notice as the last row. An ephemeral fork answers with every text segment of the turn joined across the notice and cut-off tool rows; when the turn still ended truncated, the answer ends with `[Reply cut off at the output limit.]`.
+- `seq` orders entries and matches `agent.history_updated` in [SSE](sse.md).
+  Values aren't reused and survive backup/restore. `created_at` is in Unix
+  seconds and can tie.
+- `role` is the chat role. `content` is text or an array of parts, including
+  text, tool calls and tool responses.
+- `origin` classifies the source, e.g. `user`, `agent`, `runtime`, `schedule`,
+  `watcher`, `webhook`, `compaction`, `tool_round_limit` or `unknown`.
+  `from`, when present, labels the sender: `user:<id>:<name>`,
+  `<agent_id>:<title>`, `system`, `self` or `self:delivered`.
+- `message_id` and `msg_type` identify a linked delivery when available.
+  Resolve optional `integration_ids` from trusted tool results via
+  `GET /agents/{id}/integration-embeds`.
 
-Provider API failures also land as `"system"` rows, whether or not the call is retried. A retried failure (5xx, 429, timeouts, a stream that ends without a completion event) says so and notes that the partial reply already streamed to the live preview was discarded; a failure that ends the turn says that instead. Without these a retry is invisible — the preview keeps the discarded fragment on screen and the turn simply appears to stop mid-sentence.
+New binary content uses `[File: filename (mime/type)]` placeholders.
+On read, Saturn converts eligible legacy Base64 parts to content-addressed
+uploads and marks projected `self` entries `self:delivered`. Retrieve them
+with `GET /files/{filename}`. URL sources aren't fetched. Oversized or
+unmaterializable parts don't become downloads and can remain in the JSON.
 
-Content can be a plain string or an array of structured parts (text, tool_call, tool_response). New binary content is replaced with `[File: filename (mime/type)]` text placeholders at storage time. On read, a legacy Base64 binary row is materialized under a content-addressed upload filename, projected as the same placeholder, and marked `from: "self:delivered"` when it was internal tool plumbing; URL sources and over-limit bytes are not fetched or exposed. Use `GET /files/{filename}` to retrieve the actual bytes. The `created_at` and `seq` fields are added at storage time; `from` may be projected as described above.
+**Interrupted replies**
 
-**Status:** 200, 404 (`not_found`), 500
+- A `system` notice reports provider failure and whether Saturn retries.
+  Discard any partial preview for a retried call.
+- At the output limit, Saturn keeps a nonempty fragment, adds a `system`
+  notice with user role and continues once within `max_tool_rounds`. It
+  doesn't run incomplete tool calls: it records `{}` arguments and a tool
+  error requesting a smaller resend. A second cutoff ends on the notice.
+  Ephemeral answers join text across the interruption and append
+  `[Reply cut off at the output limit.]` if still truncated.
+
+**Errors:** `400 invalid_query_param` for invalid bounds or mixed cursor and
+nonzero offset; plain-text `400` for query decoding errors (including unknown
+`order`); `404 not_found` for a missing agent; `403 access_denied` if the
+attachment worker cannot enter its filesystem view; `500 db_error` or
+`500 history_projection_failed` for database or projection task failures.
 
 ---
 

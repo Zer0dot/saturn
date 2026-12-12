@@ -1,10 +1,10 @@
-use super::helpers::{build_envelope, ensure_agent_exists, ensure_integration_belongs_to_agent};
+use super::helpers::{build_envelope, ensure_integration_belongs_to_agent};
 use super::{
     http_credential_status, CreateIntegrationRequest, HttpAuthKind, HttpIntegrationConfig,
     IntegrationConfig, UpdateIntegrationConfig, UpdateIntegrationRequest,
 };
 use crate::api::auth::CurrentUser;
-use crate::api::{db_error, error_response, AppState};
+use crate::api::{db_error, ensure_agent_exists, error_response, AppState};
 use crate::db;
 use crate::events::{self, IntegrationActor, SystemEvent};
 use crate::tools;

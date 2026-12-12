@@ -163,6 +163,18 @@ fn db_error(e: sqlx::Error) -> Response {
     )
 }
 
+async fn ensure_agent_exists(state: &AppState, agent_id: &str) -> Result<(), Response> {
+    match crate::db::agent_exists(&state.pool, agent_id).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "Agent not found",
+        )),
+        Err(e) => Err(db_error(e)),
+    }
+}
+
 /// Loads an agent or the canonical 404/500 response.
 async fn require_agent(pool: &SqlitePool, id: &str) -> Result<crate::db::Agent, Response> {
     match crate::db::get_agent(pool, id).await {

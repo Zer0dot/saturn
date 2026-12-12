@@ -4,18 +4,6 @@ use crate::db;
 use axum::http::StatusCode;
 use axum::response::Response;
 
-pub(super) async fn ensure_agent_exists(state: &AppState, agent_id: &str) -> Result<(), Response> {
-    match db::get_agent(&state.pool, agent_id).await {
-        Ok(Some(_)) => Ok(()),
-        Ok(None) => Err(error_response(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "Agent not found",
-        )),
-        Err(e) => Err(db_error(e)),
-    }
-}
-
 /// Rejects an `/agents/{agent_id}/integrations/{int_id}` path where the row
 /// isn't the agent's. Without it the path agent only selects *whose* SSRF host
 /// grants apply, while the write lands on someone else's integration.

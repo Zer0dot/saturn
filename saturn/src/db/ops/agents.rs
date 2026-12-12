@@ -886,6 +886,14 @@ pub async fn find_active_agents_by_id_prefix(
     .map(|rows| rows.into_iter().map(row_to_agent).collect())
 }
 
+/// Existence only, including terminated agents and ephemeral forks.
+pub(crate) async fn agent_exists(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM agents WHERE id = ?)")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+}
+
 pub async fn get_agent<'e, E>(pool: E, id: &str) -> Result<Option<Agent>, sqlx::Error>
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,

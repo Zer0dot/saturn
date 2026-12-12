@@ -1,4 +1,4 @@
-use super::{db_error, error_response, validate_pagination, AppState};
+use super::{db_error, ensure_agent_exists, error_response, validate_pagination, AppState};
 use crate::db::{self, HistoryOrder};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -54,10 +54,8 @@ async fn get_history(
         );
     }
 
-    match db::get_agent(&state.pool, &id).await {
-        Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found", "Agent not found"),
-        Err(e) => return db_error(e),
-        _ => {}
+    if let Err(resp) = ensure_agent_exists(&state, &id).await {
+        return resp;
     }
 
     let order = query.order.unwrap_or_default();

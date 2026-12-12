@@ -1,5 +1,8 @@
 use super::auth::CurrentUser;
-use super::{db_error, error_response, require_live_agent, validate_pagination, AppState};
+use super::{
+    db_error, ensure_agent_exists, error_response, require_live_agent, validate_pagination,
+    AppState,
+};
 use crate::approval_requests::{self, Decision, DecisionError};
 use crate::db;
 use axum::extract::{rejection::JsonRejection, Path, Query, State};
@@ -66,10 +69,8 @@ struct CallbacksQuery {
 }
 
 async fn get_callbacks(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    match db::get_agent(&state.pool, &id).await {
-        Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found", "Agent not found"),
-        Err(e) => return db_error(e),
-        _ => {}
+    if let Err(resp) = ensure_agent_exists(&state, &id).await {
+        return resp;
     }
 
     let obligations = match db::get_pending_obligations(&state.pool, &id).await {
@@ -100,10 +101,8 @@ async fn get_asked_questions(
     if let Err(resp) = validate_pagination(q.limit, q.offset) {
         return resp;
     }
-    match db::get_agent(&state.pool, &id).await {
-        Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found", "Agent not found"),
-        Err(e) => return db_error(e),
-        _ => {}
+    if let Err(resp) = ensure_agent_exists(&state, &id).await {
+        return resp;
     }
     let callbacks =
         match db::get_asked_questions_for_agent(&state.pool, &id, q.limit, q.offset).await {

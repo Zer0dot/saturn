@@ -1,6 +1,6 @@
-use super::helpers::{build_envelope, ensure_agent_exists, resolve_creator_with_name};
+use super::helpers::{build_envelope, resolve_creator_with_name};
 use super::{derive_status, IntegrationSummary, ScheduleSummary};
-use crate::api::{db_error, error_response, AppState};
+use crate::api::{db_error, ensure_agent_exists, error_response, AppState};
 use crate::db;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;

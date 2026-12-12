@@ -6,7 +6,7 @@
 
 use super::AppState;
 use crate::api::skills::enforce_enabled;
-use crate::api::{db_error, error_response, require_agent, require_live_persistent_agent};
+use crate::api::{db_error, ensure_agent_exists, error_response, require_live_persistent_agent};
 use crate::db;
 use crate::events::{self, SystemEvent};
 use axum::extract::{Path, State};
@@ -19,7 +19,7 @@ pub(super) async fn list_agent_skills(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Response {
-    if let Err(resp) = require_agent(&state.pool, &id).await {
+    if let Err(resp) = ensure_agent_exists(&state, &id).await {
         return resp;
     }
     match db::list_attached_skills(&state.pool, &id).await {

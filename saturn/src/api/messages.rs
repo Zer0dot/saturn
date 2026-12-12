@@ -1,6 +1,6 @@
 use super::auth::CurrentUser;
 use super::{
-    db_error, error_response, require_agent, require_live_agent,
+    db_error, ensure_agent_exists, error_response, require_live_agent,
     validate_attachments_in_uploads_dir, validate_pagination, AppState,
 };
 use crate::db::{self, CallbackStatus, CredentialPurpose, MessageSender, MessageType, User};
@@ -176,7 +176,7 @@ async fn get_inbox(
     Path(id): Path<String>,
     Query(query): Query<InboxQuery>,
 ) -> Response {
-    if let Err(resp) = require_agent(&state.pool, &id).await {
+    if let Err(resp) = ensure_agent_exists(&state, &id).await {
         return resp;
     }
 
@@ -195,7 +195,7 @@ async fn get_outbox(
         return resp;
     }
 
-    if let Err(resp) = require_agent(&state.pool, &id).await {
+    if let Err(resp) = ensure_agent_exists(&state, &id).await {
         return resp;
     }
 
@@ -844,7 +844,7 @@ pub(crate) async fn clear_inbox_inner(
 }
 
 async fn clear_inbox(State(state): State<AppState>, Path(agent_id): Path<String>) -> Response {
-    if let Err(resp) = require_agent(&state.pool, &agent_id).await {
+    if let Err(resp) = ensure_agent_exists(&state, &agent_id).await {
         return resp;
     }
 

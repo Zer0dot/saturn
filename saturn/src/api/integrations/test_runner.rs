@@ -1,8 +1,8 @@
 // HTTP test runner — SSRF-hardened.
 
-use super::helpers::{ensure_agent_exists, ensure_integration_belongs_to_agent};
+use super::helpers::ensure_integration_belongs_to_agent;
 use super::{HttpIntegrationConfig, TestRequest, TestResponse};
-use crate::api::{db_error, error_response, AppState};
+use crate::api::{db_error, ensure_agent_exists, error_response, AppState};
 use crate::db;
 use crate::events::{self, SystemEvent};
 use axum::extract::{Path, State};
