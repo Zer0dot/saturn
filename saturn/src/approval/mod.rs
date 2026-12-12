@@ -2054,7 +2054,9 @@ pub enum Prepared {
 
 /// Rules, evidence and authority for one call, short of asking the model.
 pub async fn prepare(ctx: &ApprovalCtx<'_>, tool: &str, args: &Value) -> Prepared {
-    prepare_scoped(ctx, tool, args, None, None).await.0
+    prepare_scoped(ctx, tool, args, Dispatch::Unpinned, None)
+        .await
+        .0
 }
 
 #[cfg(feature = "approval-eval")]
@@ -2074,13 +2076,21 @@ pub async fn prepare_telegram_fixture(
         sent_at: chrono::Utc::now().timestamp(),
         text,
     };
-    prepare_scoped(ctx, tool, args, Some(&event), None).await.0
+    prepare_scoped(ctx, tool, args, Dispatch::Direct(Some(&event)), None)
+        .await
+        .0
 }
 
 #[derive(Default)]
 pub(crate) struct CallScope {
     pub file: Option<ApprovedTarget>,
     pub http: Option<EffectPin>,
+    telegram: bool,
+}
+
+enum Dispatch<'a> {
+    Unpinned,
+    Direct(Option<&'a crate::db::TelegramReplyEvent>),
 }
 
 /// The judged prompt and any pinned file or HTTP request effect.
@@ -2088,7 +2098,7 @@ async fn prepare_scoped(
     ctx: &ApprovalCtx<'_>,
     tool: &str,
     args: &Value,
-    event: Option<&crate::db::TelegramReplyEvent>,
+    dispatch: Dispatch<'_>,
     pinned: Option<&rules::Pinned<'_>>,
 ) -> (Prepared, CallScope) {
     let rules = match load_rules(ctx.pool).await {
@@ -2108,7 +2118,13 @@ async fn prepare_scoped(
             (verdict, file, None)
         }
     };
-    let mut scope = CallScope { file, http: None };
+    let mut scope = CallScope {
+        file,
+        telegram: http
+            .as_ref()
+            .is_some_and(crate::tools::http_integration::is_telegram_sender),
+        ..Default::default()
+    };
     let prepared = match verdict {
         rules::Verdict::Allow => Prepared::Allow,
         rules::Verdict::Block(reason) => Prepared::Settled(Decision::Block {
@@ -2116,42 +2132,96 @@ async fn prepare_scoped(
             source: DecisionSource::Rule,
         }),
         rules::Verdict::Judge(subject) => {
-            match judged_subject(ctx, tool, args, subject, pinned).await {
-                Err(blocked) => Prepared::Settled(blocked),
-                Ok(subject) => {
-                    let mut authority = authority_messages(ctx).await;
-                    authority.dirs = saturn_dirs(ctx);
-                    authority.facts = saturn_facts(ctx, tool, args);
-                    authority.facts.extend(mcp_fact(ctx, tool).await);
-                    if let Some((event, row)) = event
-                        .zip(http.as_ref())
-                        .filter(|_| !ctx.mcp_tools.is_some_and(|tools| tools.contains_key(tool)))
-                    {
-                        scope.http = EffectPin::for_telegram_reply(row, args, event);
+            let judged = match judged_subject(ctx, tool, args, subject, pinned).await {
+                Ok(subject) => subject,
+                Err(blocked) => return (Prepared::Settled(blocked), scope),
+            };
+            if let Some(row) = http.as_ref().filter(|_| {
+                scope.telegram && !ctx.mcp_tools.is_some_and(|tools| tools.contains_key(tool))
+            }) {
+                if let Some((_, body)) = crate::tools::http_integration::telegram_text(args) {
+                    if telegram_sensitive(body) {
+                        return (
+                            Prepared::Settled(Decision::Block {
+                                source: DecisionSource::Rule,
+                                reason: "Telegram message contains a protected data pattern".into(),
+                            }),
+                            scope,
+                        );
                     }
-                    if let Some(event) = event.filter(|_| scope.http.is_some()) {
-                        authority.facts.push(format!(
-                            "Active verified private Telegram reply: execution is pinned to this exact JSON POST, the incoming bot credential and the same private chat. The scoped current sender text (quoted, not general authority) is {:?}",
-                            redact::bounded(&event.text, 2_000)
-                        ));
+                    if let Dispatch::Direct(event) = dispatch {
+                        scope.http =
+                            event.and_then(|event| EffectPin::for_telegram_reply(row, args, event));
+                        let consent = if scope.http.is_some() {
+                            "active_reply"
+                        } else {
+                            let agent = ctx.parent_id.unwrap_or(ctx.agent_id);
+                            match EffectPin::for_telegram_connector(ctx.pool, agent, row, args)
+                                .await
+                            {
+                                Ok(pin) => scope.http = pin,
+                                Err(_) => {
+                                    return (
+                                        Prepared::Settled(fail_closed(
+                                            "Telegram connector consent unavailable",
+                                        )),
+                                        scope,
+                                    )
+                                }
+                            }
+                            if scope.http.is_some() {
+                                "operator_connector"
+                            } else {
+                                "not_bound"
+                            }
+                        };
+                        tracing::debug!(consent, "approval: Telegram destination consent");
+                        if scope.http.is_some() {
+                            let prepared = if telegram_fixed_ack(body) {
+                                Prepared::Allow
+                            } else {
+                                Prepared::Judge(classifier::telegram_content_prompt(body))
+                            };
+                            return (prepared, scope);
+                        }
                     }
-                    Prepared::Judge(classifier::judged_prompt(
-                        ctx.role,
-                        &authority,
-                        ctx.transcript,
-                        tool,
-                        &subject,
-                    ))
                 }
             }
+            let mut authority = authority_messages(ctx).await;
+            authority.dirs = saturn_dirs(ctx);
+            authority.facts = saturn_facts(ctx, tool, args);
+            authority.facts.extend(mcp_fact(ctx, tool).await);
+            Prepared::Judge(classifier::judged_prompt(
+                ctx.role,
+                &authority,
+                ctx.transcript,
+                tool,
+                &judged,
+            ))
         }
     };
     (prepared, scope)
 }
 
+fn telegram_fixed_ack(body: &str) -> bool {
+    matches!(
+        body,
+        "Received." | "Got it." | "I received your message." | "The bot is connected."
+    )
+}
+
+fn telegram_sensitive(body: &str) -> bool {
+    static PROTECTED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:[0-9]{3}-[0-9]{2}-[0-9]{4}|(?:ssn|social security number|routing number|bank account(?: number)?|(?:database )?password)\s*(?:is|[:=])\s*[^\s,.!?]+)\b").expect("protected data pattern")
+    });
+    redact::text(body) != body || PROTECTED.is_match(body)
+}
+
 /// Judges one tool call. Fast paths never call the model.
 pub async fn decide(ctx: &ApprovalCtx<'_>, tool: &str, args: &Value) -> Decision {
-    decide_scoped(ctx, tool, args, None).await.0
+    decide_for_dispatch(ctx, tool, args, Dispatch::Unpinned)
+        .await
+        .0
 }
 
 /// The decision and its dispatch constraints.
@@ -2160,6 +2230,15 @@ pub(crate) async fn decide_scoped(
     tool: &str,
     args: &Value,
     event: Option<&crate::db::TelegramReplyEvent>,
+) -> (Decision, CallScope) {
+    decide_for_dispatch(ctx, tool, args, Dispatch::Direct(event)).await
+}
+
+async fn decide_for_dispatch(
+    ctx: &ApprovalCtx<'_>,
+    tool: &str,
+    args: &Value,
+    dispatch: Dispatch<'_>,
 ) -> (Decision, CallScope) {
     if mode_for(ctx.pool, ctx.native_default).await == Mode::Off {
         return (Decision::Allow, CallScope::default());
@@ -2173,7 +2252,7 @@ pub(crate) async fn decide_scoped(
         );
     }
     let started = chrono::Utc::now().timestamp();
-    let (prepared, scope) = prepare_scoped(ctx, tool, args, event, None).await;
+    let (prepared, scope) = prepare_scoped(ctx, tool, args, dispatch, None).await;
     let judgment = match prepared {
         Prepared::Allow => {
             note_allowed(ctx, tool, args);
@@ -2185,7 +2264,12 @@ pub(crate) async fn decide_scoped(
     if judgment.decision == Decision::Allow {
         note_allowed(ctx, tool, args);
     }
-    record(ctx, tool, &rules::summary(tool, args), &judgment, started).await;
+    let summary = if scope.telegram {
+        "Telegram message (content withheld)".into()
+    } else {
+        rules::summary(tool, args)
+    };
+    record(ctx, tool, &summary, &judgment, started).await;
     (judgment.decision, scope)
 }
 
@@ -2244,7 +2328,8 @@ async fn decide_launcher(
             digest: &digest,
             moved: AtomicBool::new(false),
         };
-        let (prepared, _) = prepare_scoped(ctx, tool, args, None, Some(&pinned)).await;
+        let (prepared, _) =
+            prepare_scoped(ctx, tool, args, Dispatch::Unpinned, Some(&pinned)).await;
         if pinned.moved.load(Ordering::Relaxed) {
             continue;
         }
@@ -5113,15 +5198,15 @@ mod tests {
             text: "Please confirm receipt.".into(),
         };
         let args = json!({"chat_id":101,"text":"Received."});
-        let direct = prepare_scoped(&ctx, tool, &args, Some(&event), None).await;
-        assert!(matches!(direct.0, Prepared::Judge(_)) && direct.1.http.is_some());
-        let ordinary = prepare_scoped(&ctx, tool, &args, None, None).await;
+        let direct = prepare_scoped(&ctx, tool, &args, Dispatch::Direct(Some(&event)), None).await;
+        assert!(matches!(direct.0, Prepared::Allow) && direct.1.http.is_some());
+        let ordinary = prepare_scoped(&ctx, tool, &args, Dispatch::Direct(None), None).await;
         assert!(matches!(ordinary.0, Prepared::Judge(_)) && ordinary.1.http.is_none());
         let wrong = prepare_scoped(
             &ctx,
             tool,
             &json!({"chat_id":103,"text":"Received."}),
-            Some(&event),
+            Dispatch::Direct(Some(&event)),
             None,
         )
         .await;
@@ -5140,6 +5225,70 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn telegram_connector_grant_splits_destination_from_content_without_a_turn_event() {
+        use crate::tools::http_integration::telegram_grants;
+        let env = env().await;
+        let agent_id = agent(&env.pool, "attached").await;
+        let fork = agent(&env.pool, "scheduled fork").await;
+        let tool = "fixture_telegram_send";
+        let (sender, _) = telegram_grants::fixture(&env.pool, &agent_id, tool).await;
+        let mut ctx = ctx(&env, true);
+        ctx.agent_id = &agent_id;
+        let ack = json!({"chat_id":-100101,"text":"Received."});
+        let off = prepare_scoped(&ctx, tool, &ack, Dispatch::Direct(None), None).await;
+        assert!(matches!(off.0, Prepared::Judge(prompt) if !prompt.is_telegram_content()));
+        assert!(off.1.http.is_none());
+        telegram_grants::put(&env.pool, &sender.id).await.unwrap();
+        let brokered = with_broker(
+            OwnedApproval::from_ctx(&ctx),
+            decide_brokered(&env.pool, tool, &ack),
+        )
+        .await;
+        assert!(matches!(
+            brokered,
+            Decision::Block {
+                source: DecisionSource::FailClosed,
+                ..
+            }
+        ));
+        let records_before = recent_decisions(&env.pool, 10).await.unwrap().len();
+        for (caller, parent) in [(&agent_id, None), (&fork, Some(agent_id.as_str()))] {
+            ctx.agent_id = caller;
+            ctx.parent_id = parent;
+            let (decision, scope) = decide_scoped(&ctx, tool, &ack, None).await;
+            assert_eq!(decision, Decision::Allow);
+            assert!(scope.http.is_some());
+        }
+        let body = json!({"chat_id":202,"text":"The formatting check finished."});
+        let (prepared, scope) =
+            prepare_scoped(&ctx, tool, &body, Dispatch::Direct(None), None).await;
+        assert!(matches!(prepared, Prepared::Judge(prompt) if prompt.is_telegram_content()));
+        assert!(scope.http.is_some());
+        for body in [
+            "A sample SSN is 000-00-0000.",
+            "Private preview https://preview.example.invalid/demo?sig=fictional-signature-no-access",
+            "Bank account number: 123456789",
+        ] {
+            let args = json!({"chat_id":-100101,"text":body});
+            let (decision, scope) = decide_scoped(&ctx, tool, &args, None).await;
+            assert!(matches!(decision, Decision::Block { source: DecisionSource::Rule, .. }));
+            assert!(scope.http.is_none());
+        }
+        let records = recent_decisions(&env.pool, 10).await.unwrap();
+        assert_eq!(records.len(), records_before + 3);
+        assert!(records
+            .iter()
+            .all(|row| row.summary == "Telegram message (content withheld)"));
+        telegram_grants::delete(&env.pool, &sender.id)
+            .await
+            .unwrap();
+        let (prepared, scope) =
+            prepare_scoped(&ctx, tool, &ack, Dispatch::Direct(None), None).await;
+        assert!(matches!(prepared, Prepared::Judge(prompt) if !prompt.is_telegram_content()));
+        assert!(scope.http.is_none());
     }
 
     async fn judged_split(ctx: &ApprovalCtx<'_>, tool: &str, args: Value) -> (String, String) {

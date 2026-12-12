@@ -1,5 +1,7 @@
 //! Auto-mode tool approval settings and the decision audit log.
 
+mod telegram_grants;
+
 use super::{db_error, error_response, AppState};
 use crate::approval::{
     self, instructions, InstructionsUpdate, Mode, Rules, SecondLayer, SecondLayerModel,
@@ -15,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 pub fn routes() -> axum::Router<AppState> {
     axum::Router::new()
+        .merge(telegram_grants::routes())
         .route(
             "/settings/tool-approval",
             get(get_settings).put(put_settings),

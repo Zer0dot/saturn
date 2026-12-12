@@ -4,7 +4,7 @@ use crate::tools::mcp_catalog::TELEGRAM_GET_UPDATES;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-pub(super) fn is_catalog_poll(
+pub(crate) fn is_catalog_poll(
     watcher: &Integration,
     cfg: &WatcherConfig,
     hp: &HttpPollConfig,

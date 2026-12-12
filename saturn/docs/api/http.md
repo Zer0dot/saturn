@@ -2687,6 +2687,16 @@ A blocked call returns a tool error to the agent; nothing waits on a human. A us
 
 **Status:** 200, 400 (`invalid_body` for a malformed body, unknown mode or unknown `second_layer` field; `invalid_rules` for an invalid deny regex or empty allow prefix; `invalid_second_layer` for an empty, whitespace-bearing, over-200-character or unregistered model id (it must be a built-in, an operator `[models.*]` entry, a custom-provider model or a discovered model; unlike a tier pin, an arbitrary `<adapter>::<model>` is refused); `invalid_judge_instructions` for disallowed controls or overlong text; `invalid_jev_threshold` when the cutoffs, with any omitted one taken from storage (an unset `jev_block_at` counts as `0.9`, or `0.5` with the second layer off after the update), break `0 <= jev_allow_below <= jev_block_at <= 1`), 401, 409 (`native_requires_approval` for mode `off` in native mode unless `selfhost.allow_unapproved_native`; `unreadable_setting` as above).
 
+### GET, PUT, DELETE /settings/tool-approval/telegram-grants/{integration_id}
+
+Requires operator authority and canvas membership where enforced. Consent covers any numeric Telegram chat, but only through the exact eligible Telegram send connector and only for agents attached to it. It does not cover other integrations or operations.
+
+- **GET:** 200 with `{"allow_any_chat": true}` if consent is current or `{"allow_any_chat": false}` if absent.
+- **PUT:** exactly `{"allow_any_chat": true}`. Returns 204, 400 for any other body, or 404 for an ineligible connector.
+- **DELETE:** Revokes consent. Returns 204 even if already revoked.
+
+Credential rotation and connector config changes invalidate consent. Auto mode still applies outbound privacy and data checks.
+
 ### GET /tool-approval/decisions
 
 **Query:** `limit` (default 50, clamped 1..200). **Response:** newest first, `[{id, agent_id, tool, summary, decision: "allow"|"block", reason, source: "rule"|"classifier"|"fail_closed", stage: "rule"|"jev"|"llm"|null, jev_p: number|null, created_at}]` (`created_at` unix seconds). `stage` is the stage that settled the call (`rule` for blocks settled before judgment, including drift too large to show; `jev` or `llm` for a call too large for that stage); it is `null` when no judge was configured and for rows written before stages were recorded. `jev_p` is Jev's block probability when Jev scored the call. Records rule blocks, judged verdicts and fail-closed blocks; fast-path allows are not recorded. The newest 5,000 rows are retained.

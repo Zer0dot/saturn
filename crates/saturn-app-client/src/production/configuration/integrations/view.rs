@@ -49,6 +49,7 @@ pub(crate) fn InventoryActions(
                     onclick: move |_| { if context.in_session(session) { context.navigate(super::super::data::Destination::Editor(EditorRequest { kind: EditorKind::Http, item_id: String::new(), agent_id: Some(create_id.clone()) })); } } }
             },
             item_actions: move |id: String| rsx! {
+                telegram_grant::GrantControl { context, integration_id: id.clone(), session }
                 if let Some((_, name)) = awaiting_grant.iter().find(|(item, _)| *item == id) {
                     McpAuthorize { integration_id: id.clone(), name: name.clone(), status: McpStatus::NeedsAuthorization }
                 }

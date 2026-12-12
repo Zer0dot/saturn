@@ -58,20 +58,34 @@ pub async fn guarded_update(
     if &current != expected {
         return Err("integration_changed_retry");
     }
-    if let Some(new_config) = config {
+    let changed = if let Some(new_config) = config {
         let value: Value =
             serde_json::from_str(new_config).map_err(|_| "invalid_response_policy")?;
         require_owner(&value, agent_id)?;
         limit(&value)?;
-    }
+        value != current
+    } else {
+        false
+    };
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|_| "integration_update_failed")?;
     // The raw-config predicate atomically couples authorization to publication.
     let result = sqlx::query("UPDATE integrations SET title = COALESCE(?, title), config = COALESCE(?, config), updated_at = ? WHERE id = ? AND config = ?")
         .bind(title).bind(config).bind(chrono::Utc::now().timestamp()).bind(integration_id).bind(&raw)
-        .execute(pool).await.map_err(|_| "integration_update_failed")?;
+        .execute(&mut *tx).await.map_err(|_| "integration_update_failed")?;
     if result.rows_affected() != 1 {
         return Err("integration_changed_retry");
     }
-    Ok(())
+    if changed {
+        sqlx::query("DELETE FROM settings WHERE key = ?")
+            .bind(format!("approval_telegram_destination:{integration_id}"))
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| "integration_update_failed")?;
+    }
+    tx.commit().await.map_err(|_| "integration_update_failed")
 }
 
 pub fn mode(config: &Value) -> Result<HttpResponseMode, &'static str> {

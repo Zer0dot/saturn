@@ -2,7 +2,8 @@
 //! configs and executes HTTP requests when agents call injected tools.
 
 mod effect;
-pub(crate) use effect::EffectPin;
+pub(crate) use effect::{telegram_text, EffectPin};
+pub(crate) mod telegram_grants;
 
 use super::{ToolContext, ToolResult};
 #[path = "http_private_artifact.rs"]
@@ -13,7 +14,12 @@ use genai::chat::Tool;
 use private_artifact as artifact;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
+use std::borrow::Cow;
 use std::time::Duration;
+
+pub(crate) fn is_telegram_sender(node: &Integration) -> bool {
+    effect::canonical_telegram_sender(node).is_some()
+}
 
 /// Derives a genai Tool from an integration config; `None` if no `tool_name`.
 /// New configs use `body_schema` (augmented with URL placeholders); legacy
@@ -25,6 +31,12 @@ pub fn derive_tool(node: &Integration) -> Option<Tool> {
         .get("tool_description")
         .and_then(|v| v.as_str())
         .unwrap_or("Make an HTTP request");
+
+    let description = if is_telegram_sender(node) {
+        Cow::Owned(format!("{description} For a simple receipt confirmation or connection test, use the plain text `Received.`."))
+    } else {
+        Cow::Borrowed(description)
+    };
 
     let url_str = node
         .config
@@ -428,7 +440,9 @@ async fn exec_inner(
         if credential_value
             .as_deref()
             .is_some_and(|secret| reflects_credential(body.as_bytes(), secret, header_auth_kind))
-            || !pin.authorize_request(pool, &url, &body, body_is_json).await
+            || !pin
+                .authorize_request(pool, node, &url, &body, body_is_json)
+                .await
         {
             return ToolResult::Error("integration_target_changed".into());
         }

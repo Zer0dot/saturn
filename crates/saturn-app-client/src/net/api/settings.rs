@@ -330,6 +330,48 @@ pub async fn save_tool_approval(
     .await
 }
 
+#[cfg(feature = "ui-production")]
+fn telegram_grant_url(id: &str) -> String {
+    format!(
+        "{BASE_URL}/settings/tool-approval/telegram-grants/{}",
+        encode_path_segment(id)
+    )
+}
+
+#[cfg(feature = "ui-production")]
+pub async fn fetch_telegram_grant(id: &str) -> Option<bool> {
+    #[derive(Deserialize)]
+    struct Grant {
+        allow_any_chat: bool,
+    }
+
+    let response = get(&telegram_grant_url(id))
+        .cache(web_sys::RequestCache::NoStore)
+        .send()
+        .await
+        .ok()?;
+    if !response.ok() {
+        return None;
+    }
+    Some(response.json::<Grant>().await.ok()?.allow_any_chat)
+}
+
+#[cfg(feature = "ui-production")]
+pub async fn save_telegram_grant(id: &str, allow: bool) -> Result<(), String> {
+    let url = telegram_grant_url(id);
+    if allow {
+        api_call_unit(
+            put(&url),
+            Some(&serde_json::json!({ "allow_any_chat": true })),
+            "grant_telegram_any_chat",
+            false,
+        )
+        .await
+    } else {
+        api_call_unit(delete(&url), None, "revoke_telegram_any_chat", false).await
+    }
+}
+
 pub async fn fetch_tool_approval_decisions(
     limit: u32,
 ) -> Result<Vec<ToolApprovalDecision>, String> {

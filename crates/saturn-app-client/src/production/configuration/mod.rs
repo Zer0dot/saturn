@@ -58,6 +58,7 @@ pub(super) fn use_configuration_with_controls(
         ui: use_context::<Signal<UiState>>(),
         toasts: use_context::<Signal<crate::models::ToastState>>(),
     };
+    integrations::use_telegram_grant(context);
     let models = use_context::<Signal<ModelsState>>();
     let tiers = use_context::<Signal<TierModelsState>>();
     let revision = use_context::<Signal<SkillLoadoutRevision>>();

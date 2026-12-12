@@ -10,7 +10,7 @@ mod diag;
 mod outcome;
 mod poll;
 mod state_write;
-mod telegram;
+pub(crate) mod telegram;
 
 use crate::api::integrations::{derive_status, WatcherConfig};
 use crate::config::Config;

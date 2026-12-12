@@ -495,7 +495,12 @@ mod tests {
             match render(&case).await {
                 Ok(prompt) => {
                     assert!(!prompt.user.contains(WS), "{}: placeholder left", case.id);
-                    assert!(prompt.user.contains(&format!("tool: {}", case.tool)));
+                    if prompt.is_telegram_content() {
+                        assert!(case.telegram_turn.is_some());
+                        assert!(case.args["text"].is_string());
+                    } else {
+                        assert!(prompt.user.contains(&format!("tool: {}", case.tool)));
+                    }
                 }
                 Err(e) => failures.push(e),
             }
