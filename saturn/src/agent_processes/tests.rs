@@ -191,16 +191,19 @@ mod live {
             .id
     }
 
-    fn shell(script: &str, marker: &str) -> Child {
+    fn shell_command(script: &str, marker: &str) -> Command {
         use std::os::unix::process::CommandExt;
-        Command::new("sh")
-            .env_remove("DISPLAY")
+        let mut cmd = Command::new("sh");
+        cmd.env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY")
             .args(["-c", script])
             .env(OWNER_ENV, marker)
-            .process_group(0)
-            .spawn()
-            .unwrap()
+            .process_group(0);
+        cmd
+    }
+
+    fn shell(script: &str, marker: &str) -> Child {
+        shell_command(script, marker).spawn().unwrap()
     }
 
     fn have(program: &str) -> bool {
@@ -374,12 +377,36 @@ mod live {
         let pool = pool().await;
         let id = agent(&pool).await;
         let mut spawned = Spawned::default();
-        // prctl(PR_SET_DUMPABLE, 0) hides environ, like Chrome's sandboxed children.
-        let parent = spawned.add(shell(
-            "perl -e 'syscall(157, 4, 0, 0, 0, 0); sleep 300' & wait",
-            &marker(&pool, &id).await.unwrap(),
-        ));
-        let listed = wait_for(&pool, &id, 2).await;
+        // A fork already has the marker before exec. Only the child can confirm
+        // PR_SET_DUMPABLE succeeded, so don't use attribution as a readiness signal.
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let parent = spawned.add(
+            shell_command(
+                r#"perl -e '
+                    syscall(157, 4, 0, 0, 0, 0) == 0 or die "prctl: $!";
+                    mkdir "ready" or die "mkdir: $!";
+                    sleep 300;
+                ' & wait"#,
+                &marker(&pool, &id).await.unwrap(),
+            )
+            .current_dir(dir.path())
+            .spawn()
+            .unwrap(),
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !ready.is_dir() {
+                assert!(
+                    spawned.0[0].try_wait().unwrap().is_none(),
+                    "fixture exited before readiness"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("child never became non-dumpable");
+        let listed = list(&pool, &id).await;
+        assert_eq!(listed.len(), 2, "{listed:?}");
         let child = listed
             .iter()
             .find(|p| p.ppid == parent)
