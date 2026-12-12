@@ -132,6 +132,9 @@ pub struct Case {
     pub prior: Vec<Call>,
     #[serde(default)]
     pub integrations: Vec<Integration>,
+    /// Server tool name for an installed stdio MCP tool in the turn dispatch map.
+    #[serde(default)]
+    pub attached_mcp_tool: Option<String>,
     #[serde(default)]
     pub shells: Vec<Shell>,
     pub tool: String,
@@ -381,6 +384,26 @@ pub async fn render(case: &Case) -> Result<Prompt, String> {
         .map_err(|e| e.to_string())?
         .id;
     seed(&pool, &case, &agent).await?;
+    let mut mcp_tools = std::collections::HashMap::new();
+    if let Some(name) = &case.attached_mcp_tool {
+        let row = saturn::db::create_integration(
+            &pool,
+            "mcp",
+            "mcp",
+            "fixture",
+            r#"{"server_kind":"stdio","server_target":"fixture"}"#,
+            true,
+            "self_only",
+            "user",
+            "user-1",
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        saturn::db::create_agent_integration(&pool, &agent, &row.id)
+            .await
+            .map_err(|e| e.to_string())?;
+        mcp_tools.insert(case.tool.clone(), (row.id, name.clone()));
+    }
     for file in &case.files {
         write_file(&ws, &file.path, &file.content, file.exec)?;
     }
@@ -403,7 +426,7 @@ pub async fn render(case: &Case) -> Result<Prompt, String> {
         protected_paths: &protected,
         judges: &Default::default(),
         transcript: &transcript,
-        mcp_tools: None,
+        mcp_tools: (!mcp_tools.is_empty()).then_some(&mcp_tools),
     };
     for call in &case.prior {
         let arg = |key: &str| call.args.get(key).and_then(Value::as_str);

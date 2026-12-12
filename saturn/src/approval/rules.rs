@@ -732,7 +732,7 @@ const CREDENTIAL_STORES: &[&[&str]] = &[
 ];
 
 /// A well-known user credential store; reads of it stay judged.
-fn is_credential_store(canonical: &Path) -> bool {
+pub(super) fn is_credential_store(canonical: &Path) -> bool {
     let names: Vec<String> = canonical
         .components()
         .filter_map(|c| match c {
@@ -2035,7 +2035,7 @@ fn read_script(
 fn script_note(raw: &str, len: u64, bytes: &[u8]) -> String {
     let unseen = |why: &str| format!("SCRIPT NOT SHOWN: {raw} ({why})");
     if is_compiled(bytes) {
-        return format!("compiled workspace binary {raw} (built from recent writes below)");
+        return format!("compiled workspace binary {raw} (build provenance unknown)");
     }
     if len > SCRIPT_READ_MAX {
         return unseen("too large to show");

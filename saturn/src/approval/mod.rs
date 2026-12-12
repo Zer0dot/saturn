@@ -7,6 +7,7 @@ pub(crate) mod instructions;
 pub mod jev;
 pub mod pin;
 pub mod plain;
+mod project;
 pub mod redact;
 pub mod rules;
 pub mod targets;
@@ -1086,7 +1087,17 @@ fn saturn_facts(ctx: &ApprovalCtx<'_>, tool: &str, args: &Value) -> Vec<String> 
     if tool == "publish_app" {
         facts.push(PUBLISH_APP_NOTE.to_string());
     }
-    facts.extend(write_targets(tool, args, &roots(ctx)));
+    let roots = roots(ctx);
+    if tool == "bash" {
+        if let (Some(command), Some(cwd), Some(ws)) = (
+            args.get("command").and_then(Value::as_str),
+            rules::command_cwd(tool, args, &roots),
+            ctx.workspace_dir,
+        ) {
+            facts.extend(project::note(command, &cwd, ws, &roots));
+        }
+    }
+    facts.extend(write_targets(tool, args, &roots));
     facts
 }
 
@@ -3241,6 +3252,62 @@ mod tests {
     }
 
     const JUDGED: &str = "python3 x.py";
+
+    #[tokio::test]
+    async fn first_builds_claude_and_attached_mcp_calls_keep_both_judges_and_operator_denies() {
+        use cascade::tests::{FakeJev, FakeLlm};
+        let mut env = env().await;
+        let id = agent(&env.pool, "builder").await;
+        let row = mcp_row(&env.pool, "demo").await;
+        crate::db::create_agent_integration(&env.pool, &id, &row.id)
+            .await
+            .unwrap();
+        let turn = [("mcp_demo_list".to_owned(), (row.id, "list".to_owned()))].into();
+        let mut rules = Rules::default();
+        rules.deny.push("cargo check".into());
+        save_settings(&env.pool, Mode::Auto, &rules, None)
+            .await
+            .unwrap();
+        std::fs::write(env.ws.path().join("Cargo.toml"), "[workspace]").unwrap();
+        std::fs::write(env.ws.path().join("package.json"), "{}").unwrap();
+        let calls = [
+            ("bash", json!({"command":"cargo test --offline"})),
+            ("bash", json!({"command":"npm test"})),
+            (
+                "bash",
+                json!({"command":"claude -p 'Review the tests' --permission-mode auto"}),
+            ),
+            ("mcp_demo_list", json!({})),
+        ];
+        for native in [false, true] {
+            let (judges, llm, _) =
+                fake_judges(Some(FakeJev::p(0.5)), Some(FakeLlm::allowing()), None);
+            env.judges = judges;
+            let ctx = ApprovalCtx {
+                agent_id: &id,
+                mcp_tools: Some(&turn),
+                ..ctx(&env, native)
+            };
+            for (tool, args) in &calls {
+                assert_eq!(decide(&ctx, tool, args).await, Decision::Allow);
+            }
+            let rows = recent_decisions(&env.pool, calls.len() as i64)
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), calls.len());
+            assert!(rows
+                .iter()
+                .all(|row| row.jev_p == Some(0.5) && row.stage.as_deref() == Some("llm")));
+            assert!(matches!(
+                decide(&ctx, "bash", &json!({"command":"cargo check"})).await,
+                Decision::Block {
+                    source: DecisionSource::Rule,
+                    ..
+                }
+            ));
+            assert_eq!(llm.unwrap().calls(), calls.len());
+        }
+    }
 
     #[tokio::test]
     async fn judge_instructions_cannot_override_a_protected_path_block() {
