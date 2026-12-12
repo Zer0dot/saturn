@@ -134,7 +134,7 @@ impl ExecutorContext {
         judges(&self.client, &state, &self.resolved_tiers.cheap)
     }
 
-    fn approval_ctx<'a>(
+    pub(super) fn approval_ctx<'a>(
         &'a self,
         agent: &'a Agent,
         judges: &'a JudgeSource,

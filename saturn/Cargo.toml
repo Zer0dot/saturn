@@ -143,6 +143,9 @@ process-wrap = { version = "9.1", default-features = false, features = ["tokio1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+toml = "0.8"
 rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(unix)'.dependencies]

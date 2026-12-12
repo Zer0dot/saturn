@@ -265,6 +265,7 @@ jobs:
         with:
           workspaces: saturn
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test --lib tools::protected_build
       - run: cargo test --lib workspace::tests::macos_mountpoints_match_only_the_workspace_subtree
       - run: cargo test --test agents lifecycle::macos_var_system_alias_reaps_without_following_workspace_symlinks
       - run: cargo test --test agents lifecycle::relative_workspace_root_reaps_terminated_leaf

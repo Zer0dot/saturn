@@ -26,7 +26,7 @@ pub fn tool() -> Tool {
              matching command/cwd index in `$WS/.saturn-rtk/output/*.json`, then its streams; \
              never rerun side effects. \
              \
-             Each call starts a fresh shell: cd, exports and aliases do not persist. \
+             Auto may isolate Cargo checks and Python tests offline; outputs temporary. Each call starts a fresh shell. \
              Omit `working_dir` for your default directory; no cd prefix is needed. \
              Relative working directories resolve there. With workspaces enabled, `$WS` is \
              your private workspace and `$SHARED` the shared one, both set in the command env."
@@ -237,7 +237,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     tool_result
 }
 
-fn completed_payload(exit_code: i32, stdout: &str, stderr: &str) -> Value {
+pub(super) fn completed_payload(exit_code: i32, stdout: &str, stderr: &str) -> Value {
     let max_len = 50_000;
     json!({
         "status": "completed",
@@ -251,7 +251,7 @@ fn completed_payload(exit_code: i32, stdout: &str, stderr: &str) -> Value {
 
 /// Absent/null → default. Invalid or over-max errors the call — silently
 /// defaulting or clamping reads as "my timeout was ignored" to the agent.
-fn validate_timeout(args: &Value, default_ms: u64, max_ms: u64) -> Result<u64, String> {
+pub(super) fn validate_timeout(args: &Value, default_ms: u64, max_ms: u64) -> Result<u64, String> {
     let requested = match args.get("timeout_ms") {
         None | Some(Value::Null) => return Ok(default_ms.min(max_ms)),
         Some(v) => match v.as_u64() {

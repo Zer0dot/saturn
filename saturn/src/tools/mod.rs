@@ -42,6 +42,8 @@ pub(crate) mod native_exec;
 pub mod oneshot;
 pub mod processes;
 pub mod protected;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod protected_build;
 pub mod publish_app;
 pub mod read_file;
 mod read_skill;

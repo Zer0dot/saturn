@@ -29,6 +29,8 @@ use super::{ExecutorContext, ExecutorError};
 /// An admitted dispatch either borrows the current model call or owns the
 /// exact previously denied invocation claimed by this request.
 enum ToolInvocation {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Protected(tools::protected_build::Build),
     Current(crate::approval::CallScope),
     Retry(DeniedWrite, tokio::time::Instant),
 }
@@ -1008,6 +1010,22 @@ impl ExecutorContext {
                                 .map(|(write, expires)| ToolInvocation::Retry(write, expires))
                                 .map_err(ToolResult::Error);
                         }
+                        #[cfg(any(target_os = "linux", target_os = "macos"))]
+                        if call.fn_name == "bash" && tools::agent_ns::is_native() {
+                            let judges = crate::approval::JudgeSource::default();
+                            let gate =
+                                self.approval_ctx(agent, &judges, transcript, &mcp_namespace_map);
+                            if let Some(build) = Box::pin(tools::protected_build::prepare(
+                                &gate,
+                                &tool_ctx.config.bash,
+                                tool_ctx.sandbox,
+                                &dispatch_args,
+                            ))
+                            .await
+                            {
+                                return Ok(ToolInvocation::Protected(build));
+                            }
+                        }
                         let candidate = if approval_user.is_some() {
                             DeniedWrite::capture(&tool_ctx, &call.fn_name, &dispatch_args).await
                         } else {
@@ -1036,6 +1054,8 @@ impl ExecutorContext {
                     let dispatch = move |invocation| async move {
                         let retry;
                         let (name, args, approved, http, expires) = match invocation {
+                            #[cfg(any(target_os = "linux", target_os = "macos"))]
+                            ToolInvocation::Protected(build) => return build.run().await,
                             ToolInvocation::Current(scope) => (
                                 call.fn_name.as_str(),
                                 dispatch_args_ref,

@@ -128,6 +128,7 @@ CONSUMERS = (
 # Runtime sources the macOS cleanup job's tests exercise; other runtime paths
 # run it only on main pushes. Files with platform cfgs also select it.
 MACOS_INPUTS = (
+    'saturn/src/tools/protected_build/*',
     'saturn/Cargo.toml', 'saturn/Cargo.lock', 'saturn/build.rs', 'saturn/.cargo/*',
     'saturn/src/lib.rs', 'saturn/src/workspace.rs', 'saturn/src/lifecycle.rs', 'saturn/src/interrupt.rs',
     'saturn/src/config/sections.rs', 'saturn/src/tools/read_file.rs', 'saturn/src/tools/agent_fs.rs',

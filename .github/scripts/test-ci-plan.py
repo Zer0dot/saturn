@@ -188,9 +188,16 @@ class MacosSelection(unittest.TestCase):
         workflow = (ROOT / '.github/workflows/ci.yml').read_text()
         job = workflow.split('  runtime-macos-workspace:\n', 1)[1].split('\n  # ', 1)[0]
         filters = re.findall(r'- run: cargo test (--lib|--test agents) (\S+)', job)
-        self.assertEqual(len(filters), 5)
+        self.assertEqual(len(filters), 6)
         for kind, name in filters:
             with self.subTest(name=name):
+                if name == 'tools::protected_build':
+                    self.assertEqual(kind, '--lib')
+                    sources = list((ROOT / 'saturn/src/tools/protected_build').glob('*.rs'))
+                    self.assertTrue(sources)
+                    for source in sources:
+                        self.assertTrue(checks.macos_input(source.relative_to(ROOT).as_posix()))
+                    continue
                 module = [part for part in name.split('::')[:-1] if part != 'tests']
                 base = 'saturn/src' if kind == '--lib' else 'saturn/tests/agents'
                 candidates = [f'{base}/{"/".join(module)}.rs', f'{base}/{"/".join(module)}/mod.rs']
