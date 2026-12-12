@@ -885,3 +885,49 @@ proptest! {
             .block_on(run(ops));
     }
 }
+
+#[tokio::test]
+async fn idle_dissolution_tracks_live_members_at_commit_not_at_scan() {
+    use db::AgentStatus::{Errored, Executing, Idle, Reconnecting};
+
+    let pool = test_pool().await;
+    let a = create_test_agent(&pool, "first", None).await;
+    let b = create_test_agent(&pool, "second", None).await;
+    for id in [&a.id, &b.id] {
+        db::set_agent_workstream(&pool, id, Some("group"))
+            .await
+            .unwrap();
+    }
+    for status in [Executing, Reconnecting, Errored] {
+        let candidates = db::list_idle_workstreams(&pool).await.unwrap();
+        assert_eq!(candidates, ["group"]);
+        assert!(
+            db::transition_agent_status(&pool, &b.id, Idle, status.clone())
+                .await
+                .unwrap()
+        );
+        let released = db::dissolve_idle_workstream(&pool, &candidates[0])
+            .await
+            .unwrap();
+        assert!(released.is_empty());
+        assert_eq!(
+            db::get_workstream_agents(&pool, "group")
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(db::transition_agent_status(&pool, &b.id, status, Idle)
+            .await
+            .unwrap());
+    }
+    assert!(db::force_terminate_agent(&pool, &b.id).await.unwrap());
+    let released = db::dissolve_idle_workstream(&pool, "group").await.unwrap();
+    assert_eq!(released, [(a.id, a.title)]);
+    assert!(db::dissolve_idle_workstream(&pool, "group")
+        .await
+        .unwrap()
+        .is_empty());
+    let terminated = db::get_agent(&pool, &b.id).await.unwrap().unwrap();
+    assert_eq!(terminated.workstream.as_deref(), Some("group"));
+}

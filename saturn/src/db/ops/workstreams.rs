@@ -45,20 +45,33 @@ pub async fn dissolve_workstream(
     pool: &SqlitePool,
     workstream: &str,
 ) -> Result<Vec<(String, String)>, sqlx::Error> {
-    // Return agent ids+titles before clearing (for event emission)
-    let agents: Vec<(String, String)> = sqlx::query_as(
-        "SELECT id, title FROM agents WHERE workstream = ? AND status != 'terminated'",
+    clear_workstream(pool, workstream, false).await
+}
+
+/// A candidate scan can race with a member waking up or joining.
+pub async fn dissolve_idle_workstream(
+    pool: &SqlitePool,
+    workstream: &str,
+) -> Result<Vec<(String, String)>, sqlx::Error> {
+    clear_workstream(pool, workstream, true).await
+}
+
+async fn clear_workstream(
+    pool: &SqlitePool,
+    workstream: &str,
+    require_idle: bool,
+) -> Result<Vec<(String, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "UPDATE agents SET workstream = NULL
+         WHERE workstream = ? AND status != 'terminated'
+           AND (NOT ? OR NOT EXISTS (
+               SELECT 1 FROM agents WHERE workstream = ? AND status NOT IN ('idle', 'terminated')
+           ))
+         RETURNING id, title",
     )
+    .bind(workstream)
+    .bind(require_idle)
     .bind(workstream)
     .fetch_all(pool)
-    .await?;
-
-    sqlx::query(
-        "UPDATE agents SET workstream = NULL WHERE workstream = ? AND status != 'terminated'",
-    )
-    .bind(workstream)
-    .execute(pool)
-    .await?;
-
-    Ok(agents)
+    .await
 }
