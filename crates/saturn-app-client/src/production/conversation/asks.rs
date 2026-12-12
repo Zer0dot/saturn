@@ -4,10 +4,67 @@ use saturn_app_client::surfaces::conversation::*;
 
 use super::{actions::Actions, flow::Session, timeline::Timed};
 use crate::models::{
-    AgentNode, AskedQuestion, AskedQuestionStatus, AskedQuestionsState, Asker, HistoryStreamState,
-    ToastKind, ToastState, ASKED_PAGE_SIZE,
+    AgentNode, AskedQuestion, AskedQuestionStatus, AskedQuestionsState, Asker, HistoryEpoch,
+    HistoryStreamState, ToastKind, ToastState, ASKED_PAGE_SIZE,
 };
 use crate::net::api;
+
+struct AskRead {
+    target: String,
+    session: Session,
+    epoch: HistoryEpoch,
+    generation: u64,
+}
+
+fn exchange_requests(
+    asked: &AskedQuestionsState,
+    target: &str,
+    only: Option<&str>,
+) -> Vec<(String, String)> {
+    let Some(rows) = asked.by_target.get(target) else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut requests = Vec::new();
+    for row in rows {
+        let id = row.exchange_id.as_deref().unwrap_or(&row.callback_id);
+        if row.invoked_skill().is_some()
+            || only.is_some_and(|wanted| wanted != id)
+            || !seen.insert(id)
+        {
+            continue;
+        }
+        requests.push((id.to_owned(), row.fork_id.clone()));
+        if only.is_some() {
+            break;
+        }
+    }
+    requests
+}
+
+fn exchange_pending(exchange: &api::AskExchangeResponse, asked: &AskedQuestionsState) -> bool {
+    if exchange
+        .turns
+        .last()
+        .is_none_or(|turn| turn.status == "pending")
+    {
+        return true;
+    }
+    // A targeted read can settle a callback before discovery or SSE catches up.
+    asked
+        .by_target
+        .get(&exchange.target_id)
+        .is_some_and(|rows| {
+            rows.iter().any(|row| {
+                row.exchange_id.as_deref() == Some(&exchange.exchange_id)
+                    && !row.status.is_terminal()
+                    && !exchange.turns.iter().any(|turn| {
+                        turn.id == row.callback_id
+                            && matches!(turn.status.as_str(), "fulfilled" | "failed")
+                    })
+            })
+        })
+}
 
 #[derive(Default)]
 pub(super) struct AskState {
@@ -24,6 +81,7 @@ pub(super) struct AskState {
     continuing: std::collections::HashSet<String>,
     collapsed: std::collections::HashSet<String>,
     exchange_errors: std::collections::HashMap<String, String>,
+    exchange_reads: std::collections::HashMap<String, u64>,
     promoted: std::collections::HashMap<String, AskPromotion>,
     refresh: u64,
 }
@@ -51,6 +109,34 @@ impl AskState {
                     || exchange.turns.iter().any(|turn| turn.asker.kind == "user")
             })
             || self.docked.get(target).is_some_and(|docked| docked == id)
+    }
+
+    fn begin_exchange(&mut self, id: &str) -> u64 {
+        let serial = self.exchange_reads.entry(id.to_owned()).or_default();
+        *serial = serial.wrapping_add(1);
+        *serial
+    }
+
+    fn finish_exchange(
+        &mut self,
+        target: &str,
+        id: String,
+        serial: u64,
+        result: Result<api::AskExchangeResponse, String>,
+    ) {
+        if self.exchange_reads.get(&id) != Some(&serial) {
+            return;
+        }
+        match result {
+            Ok(exchange) if exchange.valid_for(target, &id) => {
+                self.accept_exchange(exchange);
+                self.exchange_errors.remove(&id);
+            }
+            _ => {
+                self.exchange_errors
+                    .insert(id, "Could not load this Ask.".into());
+            }
+        }
     }
 
     fn accept_exchange(&mut self, mut incoming: api::AskExchangeResponse) {
@@ -256,8 +342,49 @@ impl Asks {
         }
     }
 
-    pub fn refresh(mut self) {
-        self.state.write().refresh += 1;
+    fn read_current(&self, read: &AskRead) -> bool {
+        let state = self.state.peek();
+        let history = self.history.peek();
+        self.actions.session_current(&read.session)
+            && state.session.as_ref() == Some(&read.session)
+            && history.connected
+            && history.epoch(&read.target) == read.epoch
+            && state.current_read(&read.target, read.generation)
+            && self.actions.ui.peek().selected_node.as_ref() == Some(&read.target)
+    }
+
+    async fn load_exchange(mut self, read: &AskRead, id: String, fork: String) {
+        if !self.read_current(read) {
+            return;
+        }
+        let serial = self.state.write().begin_exchange(&id);
+        let result = api::fetch_ask_exchange(&fork).await;
+        if self.read_current(read) {
+            self.state
+                .write()
+                .finish_exchange(&read.target, id, serial, result);
+        }
+    }
+
+    pub fn refresh(self, id: &str) {
+        let Some(target) = self.actions.ui.peek().selected_node.clone() else {
+            return;
+        };
+        if target.is_empty() || target.starts_with("local-") {
+            return;
+        }
+        let Some((id, fork)) = exchange_requests(&self.asked.peek(), &target, Some(id)).pop()
+        else {
+            return;
+        };
+        let read = AskRead {
+            epoch: self.history.peek().epoch(&target),
+            generation: self.state.peek().generation,
+            session: self.actions.flow.peek().session.clone(),
+            target,
+        };
+        // Keep the discovery resource alive while retrying a single card.
+        spawn(async move { self.load_exchange(&read, id, fork).await });
     }
 
     pub fn open_promotion(mut self, id: String) {
@@ -299,18 +426,7 @@ impl Asks {
             || !self.capable(&target)
             || exchange.promoted_agent_id.is_some()
             || self.state.peek().promoted.contains_key(&exchange_id)
-            || exchange.turns.last().is_none_or(|t| t.status == "pending")
-            || self
-                .asked
-                .peek()
-                .by_target
-                .get(&target)
-                .is_some_and(|rows| {
-                    rows.iter().any(|row| {
-                        row.exchange_id.as_deref() == Some(&exchange_id)
-                            && !row.status.is_terminal()
-                    })
-                })
+            || exchange_pending(&exchange, &self.asked.peek())
         {
             return;
         }
@@ -411,18 +527,7 @@ impl Asks {
             || !self.capable(&target)
             || exchange.promoted_agent_id.is_some()
             || self.state.peek().promoted.contains_key(&exchange_id)
-            || exchange.turns.last().is_none_or(|t| t.status == "pending")
-            || self
-                .asked
-                .peek()
-                .by_target
-                .get(&target)
-                .is_some_and(|rows| {
-                    rows.iter().any(|row| {
-                        row.exchange_id.as_deref() == Some(&exchange_id)
-                            && !row.status.is_terminal()
-                    })
-                })
+            || exchange_pending(&exchange, &self.asked.peek())
         {
             return;
         }
@@ -850,6 +955,7 @@ pub(super) fn use_asks(actions: Actions) -> Asks {
         state.selected = selected;
         state.generation = state.generation.wrapping_add(1);
         state.loading.clear();
+        state.exchange_reads.clear();
     }
     let asked = use_context::<Signal<AskedQuestionsState>>();
     let history = use_context::<Signal<HistoryStreamState>>();
@@ -887,11 +993,13 @@ pub(super) fn use_asks(actions: Actions) -> Asks {
                 return;
             }
             let result = api::fetch_asked_questions(&target, ASKED_PAGE_SIZE as u32, 0).await;
-            if !actions.session_current(&session)
-                || history.peek().epoch(&target) != epoch
-                || !state.peek().current_read(&target, generation)
-                || actions.ui.peek().selected_node.as_deref() != Some(target.as_str())
-            {
+            let read = AskRead {
+                target: target.clone(),
+                epoch,
+                session,
+                generation,
+            };
+            if !asks.read_current(&read) {
                 return;
             }
             match result {
@@ -911,45 +1019,9 @@ pub(super) fn use_asks(actions: Actions) -> Asks {
                             .write()
                             .hydrate_page(target.clone(), rows, ASKED_PAGE_SIZE);
                     }
-                    let rows = asks
-                        .asked
-                        .peek()
-                        .by_target
-                        .get(&target)
-                        .cloned()
-                        .unwrap_or_default();
-                    let mut seen = std::collections::HashSet::new();
-                    for row in rows {
-                        if row.invoked_skill().is_some() {
-                            continue;
-                        }
-                        let id = row
-                            .exchange_id
-                            .clone()
-                            .unwrap_or_else(|| row.callback_id.clone());
-                        if !seen.insert(id.clone()) {
-                            continue;
-                        }
-                        let result = api::fetch_ask_exchange(&row.fork_id).await;
-                        if !actions.session_current(&session)
-                            || history.peek().epoch(&target) != epoch
-                            || !state.peek().current_read(&target, generation)
-                        {
-                            return;
-                        }
-                        match result {
-                            Ok(exchange) if exchange.valid_for(&target, &id) => {
-                                let mut state = state.write();
-                                state.accept_exchange(exchange);
-                                state.exchange_errors.remove(&id);
-                            }
-                            _ => {
-                                state
-                                    .write()
-                                    .exchange_errors
-                                    .insert(id, "Could not load this Ask.".into());
-                            }
-                        }
+                    let requests = exchange_requests(&asks.asked.peek(), &target, None);
+                    for (id, fork) in requests {
+                        asks.load_exchange(&read, id, fork).await;
                     }
                 }
                 Err(_) => {
@@ -961,13 +1033,7 @@ pub(super) fn use_asks(actions: Actions) -> Asks {
             }
         }
     });
-    Asks {
-        state,
-        asked,
-        actions,
-        history,
-        toasts,
-    }
+    asks
 }
 
 #[cfg(test)]
@@ -1142,6 +1208,81 @@ mod exchange_tests {
     }
 
     #[test]
+    fn manual_refresh_selects_one_known_exchange_across_pages_without_changing_discovery() {
+        let mut asked = AskedQuestionsState::default();
+        let root: AskedQuestion = exchange().turns.remove(0).into();
+        let mut next = root.clone();
+        next.exchange_id = Some("root".into());
+        next.callback_id = "next".into();
+        next.fork_id = "next-fork".into();
+        let mut skill = root.clone();
+        skill.callback_id = "skill".into();
+        skill.skill_name = Some("review".into());
+        let mut legacy = root.clone();
+        legacy.callback_id = "legacy".into();
+        legacy.fork_id = "legacy-fork".into();
+        asked.hydrate_page("target".into(), vec![legacy, skill], 2);
+        asked.hydrate_page("target".into(), vec![next, root], 2);
+        let page = asked.pages["target"].clone();
+        assert_eq!(
+            exchange_requests(&asked, "target", Some("root")),
+            [("root".into(), "next-fork".into())]
+        );
+        assert_eq!(
+            exchange_requests(&asked, "target", Some("legacy")),
+            [("legacy".into(), "legacy-fork".into())]
+        );
+        assert!(exchange_requests(&asked, "target", Some("skill")).is_empty());
+        assert!(exchange_requests(&asked, "target", Some("missing")).is_empty());
+        assert!(exchange_requests(&asked, "other", Some("root")).is_empty());
+        assert_eq!(
+            exchange_requests(&asked, "target", None),
+            [
+                ("legacy".into(), "legacy-fork".into()),
+                ("root".into(), "next-fork".into()),
+            ]
+        );
+        assert_eq!(asked.pages["target"], page);
+    }
+
+    #[test]
+    fn a_retry_supersedes_only_its_own_exchange_read() {
+        let mut state = AskState::default();
+        let old = state.begin_exchange("root");
+        let other = state.begin_exchange("other");
+        let retry = state.begin_exchange("root");
+        state.finish_exchange("target", "root".into(), retry, Ok(exchange()));
+        state.finish_exchange("target", "other".into(), other, Err("offline".into()));
+        state.finish_exchange("target", "root".into(), old, Err("late failure".into()));
+        assert_eq!(state.exchanges["root"], exchange());
+        assert!(!state.exchange_errors.contains_key("root"));
+        assert!(state.exchange_errors.contains_key("other"));
+        let wrong = state.begin_exchange("other");
+        state.finish_exchange("target", "other".into(), wrong, Ok(exchange()));
+        assert!(!state.exchanges.contains_key("other"));
+        assert!(state.exchange_errors.contains_key("other"));
+    }
+
+    #[test]
+    fn retry_settles_only_matching_pending_callbacks_for_followup_and_promotion() {
+        let mut response = exchange();
+        let mut row: AskedQuestion = response.turns[0].clone().into();
+        row.exchange_id = Some("root".into());
+        row.status = AskedQuestionStatus::Pending;
+        let mut asked = AskedQuestionsState::default();
+        asked.push("target".into(), row.clone());
+        assert!(!exchange_pending(&response, &asked));
+        response.turns[0].status = "pending".into();
+        assert!(exchange_pending(&response, &asked));
+        response.turns[0].status = "failed".into();
+        assert!(!exchange_pending(&response, &asked));
+        row.callback_id = "newer".into();
+        row.fork_id = "newer-fork".into();
+        asked.push("target".into(), row);
+        assert!(exchange_pending(&response, &asked));
+    }
+
+    #[test]
     fn retries_reuse_request_identity_until_the_question_changes() {
         let mut state = AskState::default();
         assert_eq!(state.request_id("root", "Next", "first".into()), "first");
@@ -1225,10 +1366,10 @@ mod exchange_tests {
 }
 
 #[cfg(test)]
-mod skill_entry_tests {
+mod ask_view_tests {
     use super::*;
 
-    fn root() -> Element {
+    fn use_fixture() -> Asks {
         let actions = Actions {
             flow: use_signal(Default::default),
             accepted: use_signal(Default::default),
@@ -1245,7 +1386,7 @@ mod skill_entry_tests {
             create_resolver: use_signal(|| Callback::new(|_| None)),
             create_committed: use_signal(|| Callback::new(|_| {})),
         };
-        let asks = Asks {
+        Asks {
             state: use_signal(AskState::default),
             actions,
             history: use_signal(Default::default),
@@ -1266,7 +1407,53 @@ mod skill_entry_tests {
                 state.hydrate_page("target".into(), rows, ASKED_PAGE_SIZE);
                 state
             }),
-        };
+        }
+    }
+
+    #[test]
+    fn refresh_rejects_changed_selection_generation_epoch_or_session() {
+        fn check() -> Element {
+            let mut asks = use_fixture();
+            asks.actions.user.write().user = Some(crate::models::User {
+                id: "u".into(),
+                ..Default::default()
+            });
+            asks.actions.flow.write().sync_user(Some("u".into()));
+            asks.actions.ui.write().selected_node = Some("target".into());
+            asks.history.write().set_connected(true);
+            let mut read = AskRead {
+                target: "target".into(),
+                session: asks.actions.flow.peek().session.clone(),
+                generation: 1,
+                epoch: asks.history.peek().epoch("target"),
+            };
+            asks.state.set(AskState {
+                selected: Some(read.target.clone()),
+                session: Some(read.session.clone()),
+                generation: 1,
+                ..Default::default()
+            });
+            assert!(asks.read_current(&read));
+            asks.actions.ui.write().selected_node = None;
+            assert!(!asks.read_current(&read));
+            asks.actions.ui.write().selected_node = Some("target".into());
+            asks.state.write().generation += 1;
+            assert!(!asks.read_current(&read));
+            read.generation += 1;
+            assert!(asks.read_current(&read));
+            asks.history.write().invalidate("target");
+            assert!(!asks.read_current(&read));
+            read.epoch = asks.history.peek().epoch("target");
+            assert!(asks.read_current(&read));
+            asks.actions.flow.write().sync_user(None);
+            assert!(!asks.read_current(&read));
+            rsx! {}
+        }
+        VirtualDom::new(check).rebuild_in_place();
+    }
+
+    fn root() -> Element {
+        let asks = use_fixture();
         let entries = asks.entries("target");
         assert_eq!(entries.len(), 3);
         assert_eq!(

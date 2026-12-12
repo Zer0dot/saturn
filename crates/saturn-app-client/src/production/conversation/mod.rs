@@ -195,7 +195,7 @@ pub(super) fn use_conversation(
                 asks.draft(exchange_id, text)
             }
             ConversationIntent::SubmitAskFollowup(id) => asks.follow_up(id),
-            ConversationIntent::RefreshAsk(_) => asks.refresh(),
+            ConversationIntent::RefreshAsk(id) => asks.refresh(&id),
             ConversationIntent::OpenAskPromotion(id) => asks.open_promotion(id),
             ConversationIntent::NewAsk => {
                 if let Some(target) = ui.peek().selected_node.clone() {
