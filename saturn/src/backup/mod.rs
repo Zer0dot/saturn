@@ -310,9 +310,30 @@ where
     Ok(true)
 }
 
-/// Drops private-host grants from an incoming bundle. Approvals are scoped to
-/// the network of the human who gave them; on the importer's machine the same
-/// address is a different host, and no one has approved it.
+/// Consent belongs to the current canvas, never to an exported or restored copy.
+async fn scrub_canvas_permissions(db: &mut sqlx::SqliteConnection) -> Result<(), sqlx::Error> {
+    // Older bundles may predate one or more of these tables. Keep receipts as
+    // replay tombstones, never as authority on a different canvas.
+    for (table, statement) in [
+        ("agent_host_grant", "DELETE FROM main.agent_host_grant"),
+        (
+            "settings",
+            "DELETE FROM main.settings WHERE key GLOB 'approval_communication_destination:*'",
+        ),
+        (
+            "communication_reply_events",
+            "UPDATE main.communication_reply_events SET consumed = 1",
+        ),
+    ] {
+        let present: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type='table' AND name=? COLLATE NOCASE)")
+            .bind(table).fetch_one(&mut *db).await?;
+        if present {
+            sqlx::query(statement).execute(&mut *db).await?;
+        }
+    }
+    Ok(())
+}
+
 async fn scrub_imported_grants(staged: &Path) -> Result<(), BackupError> {
     let opts = SqliteConnectOptions::new()
         .filename(staged)
@@ -322,15 +343,11 @@ async fn scrub_imported_grants(staged: &Path) -> Result<(), BackupError> {
         .max_connections(1)
         .connect_with(opts)
         .await?;
-    // Pre-020 bundles have no such table; absence is success, not an error.
-    let result = sqlx::query("DELETE FROM agent_host_grant")
-        .execute(&conn)
-        .await
-        .map(|_| ())
-        .or_else(|e| match &e {
-            sqlx::Error::Database(db) if db.message().contains("no such table") => Ok(()),
-            _ => Err(e),
-        });
+    let result = async {
+        let mut db = conn.acquire().await?;
+        scrub_canvas_permissions(&mut db).await
+    }
+    .await;
     conn.close().await;
     result?;
     Ok(())
@@ -489,9 +506,7 @@ async fn scrub_plaintext_secrets(
         // Private-host grants are approvals for one human's own network. On
         // another machine the same address is a different host entirely, and
         // importing must not re-arm them without that human approving.
-        sqlx::query("DELETE FROM agent_host_grant")
-            .execute(&mut *conn)
-            .await?;
+        scrub_canvas_permissions(conn).await?;
         // Encrypted App private key = full App control, tied to this
         // instance's credential key — drop; it re-provisions on next setup.
         sqlx::query("DELETE FROM github_app")
@@ -803,8 +818,23 @@ mod tests {
     use super::*;
     use crate::config::DatabaseConfig;
 
-    /// Build a populated runtime DB at `path` (migrations + a github row + a
-    /// webhook integration + an agent), returning its pool.
+    async fn assert_no_communication_authority(pool: &SqlitePool) {
+        let remaining: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM settings WHERE key GLOB 'approval_communication_destination:*'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(remaining, 0);
+        let consumed: bool = sqlx::query_scalar(
+            "SELECT consumed FROM communication_reply_events WHERE message_id='receipt'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert!(consumed);
+    }
+
     async fn seed_runtime_db(path: &str) -> SqlitePool {
         let cfg = DatabaseConfig {
             path: path.to_string(),
@@ -910,6 +940,9 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+        sqlx::query("INSERT INTO settings(key,value) VALUES ('approval_communication_destination:example','fixture')").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO messages(id,to_agent,msg_type,payload,processed,created_at,sender_kind,sender_id) VALUES ('receipt',?,'standard','hello',0,1,'user','u1')").bind(&worker.id).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO communication_reply_events(message_id,watcher_id,credential_digest,operation,destination,update_id,sent_at,text) VALUES ('receipt','watcher',zeroblob(32),'op','room','1',1,'hello')").execute(&pool).await.unwrap();
         // Private-host approval: valid on the author's LAN, meaningless — and
         // unapproved — anywhere the bundle is imported.
         crate::db::add_agent_host_grant(
@@ -1030,6 +1063,7 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(still_pinned, 0, "the scrubbed model must not stay pinned");
+        assert_no_communication_authority(&snap).await;
         let host_grants: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agent_host_grant")
             .fetch_one(&snap)
             .await
@@ -1377,6 +1411,7 @@ mod tests {
             ..Default::default()
         };
         let reopened = crate::create_pool(&cfg).await.unwrap();
+        assert_no_communication_authority(&reopened).await;
         let grants: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agent_host_grant")
             .fetch_one(&reopened)
             .await

@@ -2687,15 +2687,17 @@ A blocked call returns a tool error to the agent; nothing waits on a human. A us
 
 **Status:** 200, 400 (`invalid_body` for a malformed body, unknown mode or unknown `second_layer` field; `invalid_rules` for an invalid deny regex or empty allow prefix; `invalid_second_layer` for an empty, whitespace-bearing, over-200-character or unregistered model id (it must be a built-in, an operator `[models.*]` entry, a custom-provider model or a discovered model; unlike a tier pin, an arbitrary `<adapter>::<model>` is refused); `invalid_judge_instructions` for disallowed controls or overlong text; `invalid_jev_threshold` when the cutoffs, with any omitted one taken from storage (an unset `jev_block_at` counts as `0.9`, or `0.5` with the second layer off after the update), break `0 <= jev_allow_below <= jev_block_at <= 1`), 401, 409 (`native_requires_approval` for mode `off` in native mode unless `selfhost.allow_unapproved_native`; `unreadable_setting` as above).
 
-### GET, PUT, DELETE /settings/tool-approval/telegram-grants/{integration_id}
+### GET, PUT, DELETE /settings/tool-approval/communication-grants/{integration_id}
 
-Requires operator authority and canvas membership where enforced. Consent covers any numeric Telegram chat, but only through the exact eligible Telegram send connector and only for agents attached to it. It does not cover other integrations or operations.
+Upgrading from the previous provider-specific endpoint requires a new opt-in here. Existing grants are retired. Queued messages remain visible but no longer confer reply permission; a fresh verified message or new grant can establish it.
 
-- **GET:** 200 with `{"allow_any_chat": true}` if consent is current or `{"allow_any_chat": false}` if absent.
-- **PUT:** exactly `{"allow_any_chat": true}`. Returns 204, 400 for any other body, or 404 for an ineligible connector.
+Requires operator authority and canvas membership where enforced. Consent covers any destination accepted by the exact trusted communication operation of the specified integration, only for agents attached to it. It does not cover other integrations or operations.
+
+- **GET:** 200 with `{"allow_any_destination": true}` if consent is current or `{"allow_any_destination": false}` if absent; 404 for an ineligible operation.
+- **PUT:** exactly `{"allow_any_destination": true}`. Returns 204, 400 for any other body, or 404 for an ineligible operation.
 - **DELETE:** Revokes consent. Returns 204 even if already revoked.
 
-Credential rotation and connector config changes invalidate consent. Auto mode still applies outbound privacy and data checks.
+Credential rotation and integration config changes invalidate consent. Auto Mode still applies outbound privacy and data checks.
 
 ### GET /tool-approval/decisions
 

@@ -369,3 +369,42 @@ async fn telegram_reply_migration_marker_failure_rolls_back_table() {
     run_migrations(&pool).await.unwrap();
     assert_eq!(max_applied(&pool).await, LATEST_MIGRATION_ID);
 }
+
+#[tokio::test]
+async fn communication_reply_migration_marker_failure_rolls_back_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = DatabaseConfig {
+        path: dir
+            .path()
+            .join("communication.db")
+            .to_string_lossy()
+            .into_owned(),
+        ..Default::default()
+    };
+    let pool = create_pool(&cfg).await.unwrap();
+    run_migrations_through(&pool, 40).await.unwrap();
+    sqlx::query("CREATE TRIGGER fail_reply_marker BEFORE INSERT ON schema_migrations WHEN NEW.id=41 BEGIN SELECT RAISE(ABORT,'fixture'); END")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let legacy = "approval_telegram_destination:legacy";
+    let unrelated = "approval_telegram_destination_other";
+    for key in [legacy, unrelated] {
+        set_setting(&pool, key, "fixture").await.unwrap();
+    }
+    let before = schema(&pool).await;
+    assert!(run_migrations(&pool).await.is_err());
+    pool.close().await;
+    let pool = create_pool(&cfg).await.unwrap();
+    assert_eq!(max_applied(&pool).await, 40);
+    assert_eq!(schema(&pool).await, before);
+    assert!(get_setting(&pool, legacy).await.unwrap().is_some());
+    sqlx::query("DROP TRIGGER fail_reply_marker")
+        .execute(&pool)
+        .await
+        .unwrap();
+    run_migrations(&pool).await.unwrap();
+    assert_eq!(max_applied(&pool).await, LATEST_MIGRATION_ID);
+    assert!(get_setting(&pool, legacy).await.unwrap().is_none());
+    assert!(get_setting(&pool, unrelated).await.unwrap().is_some());
+}

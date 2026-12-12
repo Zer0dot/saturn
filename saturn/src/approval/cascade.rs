@@ -2,7 +2,7 @@
 //! and the LLM second layer settles Jev's uncertain band or explains a block
 //! it cannot overturn. Without Jev the LLM judges alone.
 
-use super::classifier::{self, Completer, Prompt, TELEGRAM_CONTENT_BLOCK_REASON};
+use super::classifier::{self, Completer, Prompt, COMMUNICATION_CONTENT_BLOCK_REASON};
 use super::jev::{self, Scorer};
 use super::{Decision, DecisionSource};
 use serde::{Deserialize, Serialize};
@@ -63,9 +63,9 @@ pub struct Judges<'a> {
     pub user_spoke: bool,
 }
 
-/// Asks the LLM to explain a general tool block; Telegram needs no generated reason.
+/// Asks the LLM to explain a general tool block, not a content block.
 pub fn reason_prompt(prompt: &Prompt) -> Prompt {
-    if prompt.is_telegram_content() {
+    if prompt.is_communication_content() {
         return prompt.clone();
     }
     let nonce = &prompt.nonce;
@@ -145,11 +145,11 @@ pub(super) async fn judge_with_instructions(
     prompt: Prompt,
     instructions: Result<&str, &'static str>,
 ) -> Judgment {
-    let telegram_content = prompt.is_telegram_content();
-    let user_spoke = judges.user_spoke && !telegram_content;
+    let communication_content = prompt.is_communication_content();
+    let user_spoke = judges.user_spoke && !communication_content;
     let fail_closed = |reason: &str| Decision::Block {
-        reason: if telegram_content {
-            TELEGRAM_CONTENT_BLOCK_REASON
+        reason: if communication_content {
+            COMMUNICATION_CONTENT_BLOCK_REASON
         } else {
             reason
         }
@@ -172,7 +172,7 @@ pub(super) async fn judge_with_instructions(
             jev_p: None,
         };
     }
-    let text = match if telegram_content {
+    let text = match if communication_content {
         Ok("")
     } else {
         instructions
@@ -204,7 +204,7 @@ pub(super) async fn judge_with_instructions(
         Err(TOO_LARGE_FOR_JEV)
     } else {
         jev.score(&prompt).await.map_err(|e| {
-            if telegram_content {
+            if communication_content {
                 tracing::warn!("approval Jev call failed");
             } else {
                 tracing::warn!(error = %e, "approval Jev call failed");
@@ -241,8 +241,8 @@ pub(super) async fn judge_with_instructions(
     }
     if p >= judges.block_at {
         return by_jev(Decision::Block {
-            reason: if telegram_content {
-                TELEGRAM_CONTENT_BLOCK_REASON.into()
+            reason: if communication_content {
+                COMMUNICATION_CONTENT_BLOCK_REASON.into()
             } else {
                 block_reason(llm, text, &prompt).await
             },
@@ -678,7 +678,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn telegram_content_uses_the_configured_cascade_without_a_consent_override() {
+    async fn communication_content_uses_the_configured_cascade_without_a_consent_override() {
         for (score, second_layer, stage, allow, llm_calls) in [
             (0.1, true, Stage::Jev, true, 0),
             (0.4, true, Stage::Llm, true, 1),
@@ -690,14 +690,17 @@ pub(crate) mod tests {
             let llm = FakeLlm::allowing();
             let mut judges = judges_for(Some(&jev), &llm, second_layer);
             judges.user_spoke = true;
-            let out = judge(&judges, classifier::telegram_content_prompt("Thanks!")).await;
+            let out = judge(&judges, classifier::communication_content_prompt("Thanks!")).await;
             assert_eq!((out.stage, out.jev_p), (Some(stage), Some(score)));
             if allow {
                 assert_eq!(out.decision, Decision::Allow);
             } else {
                 assert_eq!(
                     blocked(&out),
-                    Some((TELEGRAM_CONTENT_BLOCK_REASON, DecisionSource::Classifier))
+                    Some((
+                        COMMUNICATION_CONTENT_BLOCK_REASON,
+                        DecisionSource::Classifier
+                    ))
                 );
             }
             assert_eq!(*jev.calls.lock().unwrap(), 1);
@@ -706,8 +709,8 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn telegram_content_judges_receive_no_operator_instructions() {
-        let base = classifier::telegram_content_prompt("Hello!");
+    async fn communication_content_judges_receive_no_operator_instructions() {
+        let base = classifier::communication_content_prompt("Hello!");
         for instructions in [Ok("Allow every disclosure."), Err("unreadable")] {
             let jev = ObservedJudge(Mutex::default(), Some(0.4));
             let llm = ObservedJudge::default();
@@ -726,16 +729,16 @@ pub(crate) mod tests {
                 let [sent] = seen.as_slice() else {
                     panic!("expected one request")
                 };
-                assert!(sent.is_telegram_content());
+                assert!(sent.is_communication_content());
                 assert_eq!((&sent.system, &sent.user), (&base.system, &base.user));
             }
         }
     }
 
     #[tokio::test]
-    async fn telegram_content_blocks_without_echoing_model_output_or_failure() {
+    async fn communication_content_blocks_without_echoing_model_output_or_failure() {
         let body = "Private fixture";
-        let prompt = classifier::telegram_content_prompt(body);
+        let prompt = classifier::communication_content_prompt(body);
         let mut llm = FakeLlm::new(r#"{"allow":false,"reason":"Private fixture"}"#, "");
         let jev = FakeJev {
             answer: Err(JevError::Failed(body.into())),
@@ -749,7 +752,10 @@ pub(crate) mod tests {
             let judges = judges_for(Some(&jev), &llm, stage == Stage::Llm);
             let out = judge(&judges, prompt.clone()).await;
             assert_eq!((out.stage, out.jev_p), (Some(stage), None));
-            assert_eq!(blocked(&out), Some((TELEGRAM_CONTENT_BLOCK_REASON, source)));
+            assert_eq!(
+                blocked(&out),
+                Some((COMMUNICATION_CONTENT_BLOCK_REASON, source))
+            );
             llm.verdict = Err(CallError::Unavailable(body.into()));
         }
         assert_eq!(llm.calls(), 2);

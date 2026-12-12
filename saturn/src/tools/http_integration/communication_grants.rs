@@ -1,6 +1,6 @@
 //! Operator-owned destination consent; ordinary integration updates cannot grant it.
 
-use super::effect::{canonical_telegram_sender, config_digest};
+use super::effect::{canonical_communication_sender, config_digest};
 use crate::db::{self, Integration};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -26,7 +26,7 @@ fn key(id: &str) -> Result<String, GrantError> {
     if uuid.to_string() != id {
         return Err(GrantError::InvalidTarget);
     }
-    Ok(format!("approval_telegram_destination:{id}"))
+    Ok(format!("approval_communication_destination:{id}"))
 }
 
 pub(super) async fn attached(
@@ -62,19 +62,15 @@ async fn current(pool: &SqlitePool, id: &str) -> Result<Integration, GrantError>
         .await
         .map_err(|_| GrantError::Storage)?
         .ok_or(GrantError::InvalidTarget)?;
-    let watcher_id = canonical_telegram_sender(&node).ok_or(GrantError::InvalidTarget)?;
+    let (operation, watcher_id) =
+        canonical_communication_sender(&node).ok_or(GrantError::InvalidTarget)?;
     let watcher = db::get_integration(pool, watcher_id)
         .await
         .map_err(|_| GrantError::Storage)?
         .ok_or(GrantError::InvalidTarget)?;
-    let config: crate::api::integrations::WatcherConfig =
-        serde_json::from_value(watcher.config.clone()).map_err(|_| GrantError::InvalidTarget)?;
     if node.created_by_kind != "agent"
         || node.created_by_id != watcher.created_by_id
-        || !config
-            .http_poll
-            .as_deref()
-            .is_some_and(|hp| crate::watcher::telegram::is_catalog_poll(&watcher, &config, hp))
+        || crate::watcher::communication::poll_operation(&watcher) != Some(operation.id)
     {
         return Err(GrantError::InvalidTarget);
     }
@@ -134,8 +130,33 @@ pub(super) async fn credential_digest(
 
 #[cfg(test)]
 pub(crate) async fn fixture(pool: &SqlitePool, agent: &str, tool: &str) -> (Integration, String) {
+    fixture_for(pool, agent, tool, false).await
+}
+
+#[cfg(test)]
+pub(crate) async fn fixture_for(
+    pool: &SqlitePool,
+    agent: &str,
+    tool: &str,
+    alternate: bool,
+) -> (Integration, String) {
+    let (slug, env, poll, send) = if alternate {
+        (
+            "fixture",
+            "FIXTURE_KEY",
+            "https://inbox.example.invalid/{{$credential}}/poll",
+            "https://inbox.example.invalid/{{$credential}}/post",
+        )
+    } else {
+        (
+            "telegram",
+            "TELEGRAM_BOT_TOKEN",
+            crate::tools::mcp_catalog::TELEGRAM_GET_UPDATES,
+            crate::tools::mcp_catalog::communication::SEND_URL,
+        )
+    };
     use serde_json::json;
-    let user = db::create_user(pool, "Telegram fixture credential owner")
+    let user = db::create_user(pool, "Fixture credential owner")
         .await
         .unwrap();
     let watcher = db::create_integration(
@@ -151,12 +172,12 @@ pub(crate) async fn fixture(pool: &SqlitePool, agent: &str, tool: &str) -> (Inte
     )
     .await
     .unwrap();
-    let lookup = format!("watcher:{}:TELEGRAM_BOT_TOKEN", watcher.id);
+    let lookup = format!("watcher:{}:{env}", watcher.id);
     let cfg = json!({
-        "catalog_origin": {"slug":"telegram", "watcher_delivery_version":1},
+        "catalog_origin": {"slug":slug, "watcher_delivery_version":1},
         "poll_command":"", "on_fire_message":"{stdout}", "interval_seconds":0,
-        "credential_refs":[{"name":"TELEGRAM_BOT_TOKEN","source_credential_name":lookup}],
-        "http_poll": {"request":{"url":crate::tools::mcp_catalog::TELEGRAM_GET_UPDATES}, "post_process":""},
+        "credential_refs":[{"name":env,"source_credential_name":lookup}],
+        "http_poll": {"request":{"url":poll}, "post_process":""},
     });
     sqlx::query("UPDATE integrations SET config = ? WHERE id = ?")
         .bind(cfg.to_string())
@@ -174,6 +195,7 @@ pub(crate) async fn fixture(pool: &SqlitePool, agent: &str, tool: &str) -> (Inte
     .unwrap();
     let mut cfg = super::effect::tests::config();
     cfg["credential_lookup_name"] = json!(lookup);
+    cfg["url"] = json!(send);
     cfg["tool_name"] = json!(tool);
     let sender = db::create_integration(
         pool,

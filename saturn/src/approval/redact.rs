@@ -304,7 +304,7 @@ fn pairs(raw: &str) -> String {
     out.join("&")
 }
 
-/// `bot<id>:<token>` path segments of bot APIs such as Telegram's.
+/// `bot<id>:<token>` path segments of bot APIs.
 fn bot_segment(segment: &str) -> Option<String> {
     let (id, token) = segment.strip_prefix("bot")?.split_once(':')?;
     let id_ok = !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());

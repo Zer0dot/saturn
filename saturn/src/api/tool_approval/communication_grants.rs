@@ -1,7 +1,7 @@
-//! Operator-only management of destination consent for a Telegram connector.
+//! Operator-only management of destination consent for a trusted communication operation.
 
 use crate::api::{error_response, AppState};
-use crate::tools::http_integration::telegram_grants::{self, GrantError};
+use crate::tools::http_integration::communication_grants::{self, GrantError};
 use axum::extract::{rejection::JsonRejection, Path, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -12,7 +12,7 @@ use std::fmt;
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new().route(
-        "/settings/tool-approval/telegram-grants/{integration_id}",
+        "/settings/tool-approval/communication-grants/{integration_id}",
         get(get_grant).put(put_grant).delete(delete_grant),
     )
 }
@@ -20,7 +20,7 @@ pub(super) fn routes() -> Router<AppState> {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Grant {
-    allow_any_chat: bool,
+    allow_any_destination: bool,
 }
 
 /// Deserialize only an object, not the positional array Serde also accepts for a struct.
@@ -35,7 +35,7 @@ fn grant_object<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Grant, D::
         type Value = Grant;
 
         fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("a Telegram grant object")
+            formatter.write_str("a communication grant object")
         }
 
         fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Grant, A::Error> {
@@ -47,10 +47,12 @@ fn grant_object<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Grant, D::
 }
 
 async fn get_grant(State(state): State<AppState>, Path(integration_id): Path<String>) -> Response {
-    match telegram_grants::get(&state.pool, &integration_id).await {
-        Ok(allow_any_chat) => (
+    match communication_grants::get(&state.pool, &integration_id).await {
+        Ok(allow_any_destination) => (
             [(header::CACHE_CONTROL, "no-store")],
-            Json(Grant { allow_any_chat }),
+            Json(Grant {
+                allow_any_destination,
+            }),
         )
             .into_response(),
         Err(error) => grant_error(error),
@@ -65,16 +67,16 @@ async fn put_grant(
     if !matches!(
         body,
         Ok(Json(GrantUpdate(Grant {
-            allow_any_chat: true
+            allow_any_destination: true
         })))
     ) {
         return error_response(
             StatusCode::BAD_REQUEST,
             "invalid_body",
-            "expected {\"allow_any_chat\": true}",
+            "expected {\"allow_any_destination\": true}",
         );
     }
-    match telegram_grants::put(&state.pool, &integration_id).await {
+    match communication_grants::put(&state.pool, &integration_id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => grant_error(error),
     }
@@ -84,7 +86,7 @@ async fn delete_grant(
     State(state): State<AppState>,
     Path(integration_id): Path<String>,
 ) -> Response {
-    match telegram_grants::delete(&state.pool, &integration_id).await {
+    match communication_grants::delete(&state.pool, &integration_id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => grant_error(error),
     }
@@ -94,8 +96,8 @@ fn grant_error(error: GrantError) -> Response {
     match error {
         GrantError::InvalidTarget => error_response(
             StatusCode::NOT_FOUND,
-            "telegram_connector_not_found",
-            "Eligible Telegram connector not found",
+            "communication_connector_not_found",
+            "Eligible communication operation not found",
         ),
         GrantError::Storage => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,

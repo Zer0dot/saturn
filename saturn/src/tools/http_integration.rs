@@ -2,8 +2,8 @@
 //! configs and executes HTTP requests when agents call injected tools.
 
 mod effect;
-pub(crate) use effect::{telegram_text, EffectPin};
-pub(crate) mod telegram_grants;
+pub(crate) use effect::{communication_text, EffectPin};
+pub(crate) mod communication_grants;
 
 use super::{ToolContext, ToolResult};
 #[path = "http_private_artifact.rs"]
@@ -17,8 +17,12 @@ use sqlx::SqlitePool;
 use std::borrow::Cow;
 use std::time::Duration;
 
-pub(crate) fn is_telegram_sender(node: &Integration) -> bool {
-    effect::canonical_telegram_sender(node).is_some()
+pub(crate) fn communication_operation(node: &Integration) -> Option<&'static str> {
+    Some(effect::canonical_communication_sender(node)?.0.id)
+}
+
+pub(crate) fn is_communication_sender(node: &Integration) -> bool {
+    communication_operation(node).is_some()
 }
 
 /// Derives a genai Tool from an integration config; `None` if no `tool_name`.
@@ -32,7 +36,7 @@ pub fn derive_tool(node: &Integration) -> Option<Tool> {
         .and_then(|v| v.as_str())
         .unwrap_or("Make an HTTP request");
 
-    let description = if is_telegram_sender(node) {
+    let description = if is_communication_sender(node) {
         Cow::Owned(format!("{description} For a simple receipt confirmation or connection test, use the plain text `Received.`."))
     } else {
         Cow::Borrowed(description)
@@ -902,7 +906,7 @@ mod effect_custody_tests {
     use super::*;
 
     #[tokio::test]
-    async fn telegram_reply_reaches_only_the_matching_integration_snapshot() {
+    async fn communication_reply_reaches_only_the_matching_integration_snapshot() {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
@@ -930,7 +934,8 @@ mod effect_custody_tests {
         let first = create().await.unwrap();
         let replacement = create().await.unwrap();
         let args = json!({ "chat_id": 101, "text": "Hi!" });
-        let pin = EffectPin::for_telegram_reply(&first, &args, &effect::tests::event()).unwrap();
+        let pin =
+            EffectPin::for_communication_reply(&first, &args, &effect::tests::event()).unwrap();
         let allowed = with_current_integration(&pool, &first.id, Some(&pin), |node| async move {
             ToolResult::Success(node.config)
         })

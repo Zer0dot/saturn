@@ -331,21 +331,22 @@ pub async fn save_tool_approval(
 }
 
 #[cfg(feature = "ui-production")]
-fn telegram_grant_url(id: &str) -> String {
+fn communication_grant_url(id: &str) -> String {
     format!(
-        "{BASE_URL}/settings/tool-approval/telegram-grants/{}",
+        "{BASE_URL}/settings/tool-approval/communication-grants/{}",
         encode_path_segment(id)
     )
 }
 
 #[cfg(feature = "ui-production")]
-pub async fn fetch_telegram_grant(id: &str) -> Option<bool> {
-    #[derive(Deserialize)]
-    struct Grant {
-        allow_any_chat: bool,
-    }
+#[derive(Deserialize, serde::Serialize)]
+struct CommunicationGrant {
+    allow_any_destination: bool,
+}
 
-    let response = get(&telegram_grant_url(id))
+#[cfg(feature = "ui-production")]
+pub async fn fetch_communication_grant(id: &str) -> Option<bool> {
+    let response = get(&communication_grant_url(id))
         .cache(web_sys::RequestCache::NoStore)
         .send()
         .await
@@ -353,22 +354,36 @@ pub async fn fetch_telegram_grant(id: &str) -> Option<bool> {
     if !response.ok() {
         return None;
     }
-    Some(response.json::<Grant>().await.ok()?.allow_any_chat)
+    Some(
+        response
+            .json::<CommunicationGrant>()
+            .await
+            .ok()?
+            .allow_any_destination,
+    )
 }
 
 #[cfg(feature = "ui-production")]
-pub async fn save_telegram_grant(id: &str, allow: bool) -> Result<(), String> {
-    let url = telegram_grant_url(id);
+pub async fn save_communication_grant(id: &str, allow: bool) -> Result<(), String> {
+    let url = communication_grant_url(id);
     if allow {
         api_call_unit(
             put(&url),
-            Some(&serde_json::json!({ "allow_any_chat": true })),
-            "grant_telegram_any_chat",
+            Some(&serde_json::json!(CommunicationGrant {
+                allow_any_destination: true,
+            })),
+            "grant_communication_destination",
             false,
         )
         .await
     } else {
-        api_call_unit(delete(&url), None, "revoke_telegram_any_chat", false).await
+        api_call_unit(
+            delete(&url),
+            None,
+            "revoke_communication_destination",
+            false,
+        )
+        .await
     }
 }
 
@@ -387,6 +402,25 @@ pub async fn fetch_tool_approval_decisions(
 #[cfg(test)]
 mod tests {
     use super::encode_path_segment;
+
+    #[cfg(feature = "ui-production")]
+    #[test]
+    fn communication_grant_uses_destination_wire_shape() {
+        use super::CommunicationGrant;
+        let denied = serde_json::from_value::<CommunicationGrant>(serde_json::json!({
+            "allow_any_destination": false,
+        }))
+        .unwrap();
+        assert!(!denied.allow_any_destination);
+        assert_eq!(
+            serde_json::to_value(CommunicationGrant {
+                allow_any_destination: true,
+            })
+            .unwrap(),
+            serde_json::json!({ "allow_any_destination": true }),
+        );
+        assert!(serde_json::from_value::<CommunicationGrant>(serde_json::json!({})).is_err());
+    }
 
     #[test]
     fn encode_path_segment_escapes_slash_and_colon() {

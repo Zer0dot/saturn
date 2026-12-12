@@ -7,7 +7,7 @@ use saturn_app_client::{
     ui::ActionButton,
 };
 
-pub(in crate::production::configuration) struct TelegramGrant {
+pub(in crate::production::configuration) struct CommunicationGrant {
     id: String,
     allowed: bool,
     failed: bool,
@@ -29,29 +29,29 @@ fn selected_http(settings: &SettingsData) -> Option<String> {
     (shown.kind == "http").then(|| shown.id.clone())
 }
 
-pub(in crate::production::configuration) fn use_telegram_grant(mut context: Context) {
+pub(in crate::production::configuration) fn use_communication_grant(mut context: Context) {
     let selection = use_memo(move || {
         let state = context.state.read();
         selected_http(&state.settings).map(|id| (state.life.session, id))
     });
     use_effect(move || {
-        if context.state.peek().telegram_grant.is_some() {
-            context.state.write().telegram_grant = None;
+        if context.state.peek().communication_grant.is_some() {
+            context.state.write().communication_grant = None;
         }
         if let Some((session, id)) = selection() {
-            context.load_telegram_grant(session, id);
+            context.load_communication_grant(session, id);
         }
     });
 }
 
 impl Context {
-    fn selected_telegram_connector(self, session: u64, id: &str) -> bool {
+    fn communication_grant_selected(self, session: u64, id: &str) -> bool {
         self.in_session(session)
             && selected_http(&self.state.peek().settings).as_deref() == Some(id)
     }
 
-    fn load_telegram_grant(mut self, session: u64, id: String) {
-        if !self.selected_telegram_connector(session, &id) {
+    fn load_communication_grant(mut self, session: u64, id: String) {
+        if !self.communication_grant_selected(session, &id) {
             return;
         }
         let target = Target::Integration(id.clone());
@@ -63,28 +63,29 @@ impl Context {
             state.life.begin_read(target)
         };
         spawn(async move {
-            if !self.valid(&ticket, false) || !self.selected_telegram_connector(session, &id) {
+            if !self.valid(&ticket, false) || !self.communication_grant_selected(session, &id) {
                 return;
             }
-            let allowed = api::fetch_telegram_grant(&id).await;
-            if self.valid(&ticket, false) && self.selected_telegram_connector(session, &id) {
-                self.state.write().telegram_grant = allowed.map(|allowed| TelegramGrant {
-                    id,
-                    allowed,
-                    failed: false,
-                });
+            let allowed = api::fetch_communication_grant(&id).await;
+            if self.valid(&ticket, false) && self.communication_grant_selected(session, &id) {
+                self.state.write().communication_grant =
+                    allowed.map(|allowed| CommunicationGrant {
+                        id,
+                        allowed,
+                        failed: false,
+                    });
             }
         });
     }
 
-    fn save_telegram_grant(mut self, session: u64, id: String, allow: bool) {
-        if !self.selected_telegram_connector(session, &id) {
+    fn save_communication_grant(mut self, session: u64, id: String, allow: bool) {
+        if !self.communication_grant_selected(session, &id) {
             return;
         }
         let ticket = {
             let mut state = self.state.write();
             if !state
-                .telegram_grant
+                .communication_grant
                 .as_ref()
                 .is_some_and(|grant| grant.id == id && !grant.failed && grant.allowed != allow)
             {
@@ -100,19 +101,19 @@ impl Context {
             if !self.before_write(&ticket) {
                 return;
             }
-            if !self.selected_telegram_connector(session, &id) {
+            if !self.communication_grant_selected(session, &id) {
                 self.state.write().life.finish_write(&ticket, false);
                 return;
             }
-            let success = api::save_telegram_grant(&id, allow).await.is_ok();
+            let success = api::save_communication_grant(&id, allow).await.is_ok();
             if !self.valid(&ticket, true) {
                 return;
             }
-            let selected = self.selected_telegram_connector(session, &id);
+            let selected = self.communication_grant_selected(session, &id);
             let mut state = self.state.write();
             state.life.finish_write(&ticket, success);
             if selected {
-                state.telegram_grant = Some(TelegramGrant {
+                state.communication_grant = Some(CommunicationGrant {
                     id,
                     allowed: if success { allow } else { !allow },
                     failed: !success,
@@ -126,7 +127,7 @@ impl Context {
 pub(super) fn GrantControl(context: Context, integration_id: String, session: u64) -> Element {
     let state = context.state.read();
     let Some(grant) = state
-        .telegram_grant
+        .communication_grant
         .as_ref()
         .filter(|grant| grant.id == integration_id)
     else {
@@ -140,19 +141,19 @@ pub(super) fn GrantControl(context: Context, integration_id: String, session: u6
     drop(state);
     rsx! {
         div { class: "ui-setting-row",
-            span { "Allow ordinary Telegram messages to any chat" }
+            span { "Allow plain-text messages to any destination" }
             span { class: "settings-badge", role: "status",
                 if failed { "Unknown" } else if allowed { "On" } else { "Off" }
             }
         }
         p { class: "ui-secondary", "Off by default. Only attached agents can use this permission. Sensitive content is still checked." }
         if failed {
-            p { class: "ui-error", role: "alert", "Could not update Telegram consent." }
-            ActionButton { label: "Refresh Telegram consent", disabled: busy,
-                onclick: move |_| context.load_telegram_grant(session, integration_id.clone()) }
+            p { class: "ui-error", role: "alert", "Could not update communication permission." }
+            ActionButton { label: "Refresh communication permission", disabled: busy,
+                onclick: move |_| context.load_communication_grant(session, integration_id.clone()) }
         } else {
-            ActionButton { label: if allowed { "Revoke Telegram consent" } else { "Allow any Telegram chat" }, busy,
-                onclick: move |_| context.save_telegram_grant(session, integration_id.clone(), !allowed) }
+            ActionButton { label: if allowed { "Revoke permission" } else { "Allow any destination" }, busy,
+                onclick: move |_| context.save_communication_grant(session, integration_id.clone(), !allowed) }
         }
     }
 }

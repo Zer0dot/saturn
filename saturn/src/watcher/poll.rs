@@ -1,6 +1,7 @@
 //! Poll dispatch: run one due watcher end-to-end — shell `poll_command`
 //! mode and the in-process `http_poll` mode.
 
+use super::communication;
 use super::credentials::{resolve_poll_credentials, PollCredentials};
 use super::diag::{combine_stdio_for_diag, truncate_for_diag};
 use super::outcome::{
@@ -8,7 +9,6 @@ use super::outcome::{
     handle_error, handle_fire, preserved_last_errors, summarize_stderr, STDOUT_INLINE_CAP,
 };
 use super::state_write::{apply_poll_outcome, vec_to_json_array};
-use super::telegram;
 use crate::api::integrations::{HttpPollConfig, WatcherConfig, WatcherRequest};
 use crate::config::Config;
 use crate::credentials::CredentialKey;
@@ -581,25 +581,18 @@ async fn run_http_poll(
     let credentials = &resolved_credentials.plaintext;
     let credential = credentials.first().map(|(_, v)| v.as_str());
     let cursor = hp.cursor.clone().unwrap_or_default();
-    let catalog_poll = telegram::is_catalog_poll(watcher, cfg, hp);
-    let offset = if catalog_poll {
-        match telegram::numeric_cursor(&cursor) {
-            Some(offset) if credential.is_some_and(telegram::safe_bot_token) => Some(offset),
-            _ => {
-                run.err(
-                    "Invalid Telegram bot token or poll offset".into(),
-                    "credential_error",
-                    None,
-                    None,
-                    credentials,
-                )
-                .await;
-                return;
-            }
-        }
-    } else {
-        None
-    };
+    let adapter = communication::adapter(watcher, cfg, hp);
+    if adapter.is_some_and(|a| !(a.valid_request)(credential, &cursor)) {
+        run.err(
+            "Invalid catalog poll credential or cursor".into(),
+            "credential_error",
+            None,
+            None,
+            credentials,
+        )
+        .await;
+        return;
+    }
     let timeout = Duration::from_secs(cfg.timeout_seconds.max(1) as u64);
     let started = Instant::now();
     // Watcher polls run unattended; grants come from the owning agent's
@@ -607,12 +600,12 @@ async fn run_http_poll(
     let grants = crate::tools::ssrf_guard::agent_host_grants(pool, &target.id).await;
 
     // 1. Credentialed fetch, in-process.
-    let response = if catalog_poll {
+    let response = if adapter.is_some() {
         let url = render_request_template(&hp.request.url, credential, &cursor, None);
         match crate::tools::http_integration::send_guarded_get_response(&url, timeout, &grants)
             .await
         {
-            Ok(response) => telegram::read_response(response).await,
+            Ok(response) => communication::read_response(response).await,
             Err(error) => Err(error),
         }
     } else {
@@ -646,9 +639,9 @@ async fn run_http_poll(
     }
 
     let observed_at = chrono::Utc::now().timestamp();
-    let updates = if let Some(offset) = offset {
-        match telegram::Updates::parse(status, &resp_body, offset) {
-            Some(updates) if updates.next_cursor.is_some() => Some(updates),
+    let updates = if let Some(adapter) = adapter {
+        match (adapter.parse)(status, &resp_body, &cursor) {
+            Some(updates) if updates.next_cursor().is_some() => Some(updates),
             Some(_) => {
                 let elapsed = started.elapsed();
                 apply_tight_loop_floor(cfg, elapsed).await;
@@ -656,14 +649,14 @@ async fn run_http_poll(
                     b"",
                     elapsed.as_millis() as i64,
                     credentials,
-                    "watcher: failed to advance after empty Telegram poll",
+                    "watcher: failed to advance after empty catalog poll",
                 )
                 .await;
                 return;
             }
             None => {
                 run.err(
-                    "Invalid Telegram getUpdates envelope or update IDs".into(),
+                    "Invalid catalog poll response".into(),
                     "error",
                     None,
                     Some(started.elapsed().as_millis() as i64),
@@ -775,13 +768,13 @@ async fn run_http_poll(
     };
 
     // A typed delivery commits its cursor with the inbox message.
-    if catalog_poll {
+    if adapter.is_some() {
         if let Some(next_cursor) = updates
             .as_ref()
             .filter(|_| delivery.is_none())
-            .and_then(|updates| updates.next_cursor.as_deref())
+            .and_then(|updates| updates.next_cursor())
         {
-            let error = match db::advance_telegram_poll_cursor(
+            let error = match db::advance_communication_poll_cursor(
                 pool,
                 &watcher.id,
                 &cursor,
@@ -790,10 +783,10 @@ async fn run_http_poll(
             .await
             {
                 Ok(true) => None,
-                Ok(false) => Some("Telegram poll cursor changed before delivery".to_owned()),
+                Ok(false) => Some("catalog poll cursor changed before delivery".to_owned()),
                 Err(error) => {
-                    warn!(integration_id = %watcher.id, %error, "watcher: failed to advance Telegram offset");
-                    Some("Failed to persist Telegram poll cursor".to_owned())
+                    warn!(integration_id = %watcher.id, %error, "watcher: failed to advance catalog cursor");
+                    Some("Failed to persist catalog poll cursor".to_owned())
                 }
             };
             if let Some(error) = error {

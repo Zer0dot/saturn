@@ -5,6 +5,7 @@
 
 use crate::api::integrations::{HttpPollConfig, WatcherRequest};
 use serde::{Deserialize, Serialize};
+pub(crate) mod communication;
 
 /// A catalog entry; each half (`http_integration`/`watcher`) is optional.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -236,7 +237,7 @@ jq -cn --arg fire "$FIRE" --arg cursor "$CURSOR" --argjson ack "$ACK" '{fire: $f
                  user's @username, which the API rejects for bot-initiated sends) and \
                  `text` (message body, supports Markdown). Returns the sent message envelope."
                     .into(),
-            url: "https://api.telegram.org/bot{{$credential}}/sendMessage".into(),
+            url: communication::SEND_URL.into(),
             method: "POST".into(),
             headers: std::collections::HashMap::new(),
             body_schema: serde_json::json!({

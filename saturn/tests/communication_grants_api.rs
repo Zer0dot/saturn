@@ -88,12 +88,17 @@ async fn telegram_connector(pool: &SqlitePool, credential_owner: &str) -> String
 }
 
 fn endpoint(integration_id: &str) -> String {
-    format!("/api/v1/settings/tool-approval/telegram-grants/{integration_id}")
+    format!("/api/v1/settings/tool-approval/communication-grants/{integration_id}")
 }
 
 async fn send(app: &Router, method: Method, path: &str, cookie: &str) -> Response {
     let request = if method == Method::PUT {
-        json_req(method, path, cookie, &json!({"allow_any_chat": true}))
+        json_req(
+            method,
+            path,
+            cookie,
+            &json!({"allow_any_destination": true}),
+        )
     } else {
         req(method, path, cookie)
     };
@@ -106,27 +111,29 @@ async fn assert_grant(app: &Router, path: &str, cookie: &str, expected: bool) {
     assert_eq!(response.headers()["cache-control"], "no-store");
     assert_eq!(
         body_json(response).await,
-        json!({"allow_any_chat": expected})
+        json!({"allow_any_destination": expected})
     );
 }
 
 #[tokio::test]
-async fn telegram_consent_requires_explicit_true_and_revokes_idempotently() {
+async fn communication_consent_requires_explicit_true_and_revokes_idempotently() {
     let (app, pool, cookie) = test_app_authed().await;
     let user = db::get_user_by_name(&pool, "test_user")
         .await
         .unwrap()
         .unwrap();
-    let path = endpoint(&telegram_connector(&pool, &user.id).await);
+    let connector = telegram_connector(&pool, &user.id).await;
+    let path = endpoint(&connector);
     assert_grant(&app, &path, &cookie, false).await;
 
     for body in [
         "{}",
         "[true]",
-        r#"{"allow_any_chat":false}"#,
-        r#"{"allow_any_chat":"true"}"#,
-        r#"{"allow_any_chat":true,"allow_any_chat":true}"#,
-        r#"{"allow_any_chat":true,"credential_hash":"do-not-echo"}"#,
+        r#"{"allow_any_chat":true}"#,
+        r#"{"allow_any_destination":false}"#,
+        r#"{"allow_any_destination":"true"}"#,
+        r#"{"allow_any_destination":true,"allow_any_destination":true}"#,
+        r#"{"allow_any_destination":true,"credential_hash":"do-not-echo"}"#,
     ] {
         let (parts, _) = json_req(Method::PUT, &path, &cookie, &json!(null)).into_parts();
         let response = app
@@ -139,7 +146,7 @@ async fn telegram_consent_requires_explicit_true_and_revokes_idempotently() {
             body_json(response).await,
             json!({
                 "code": "invalid_body",
-                "error": "expected {\"allow_any_chat\": true}",
+                "error": "expected {\"allow_any_destination\": true}",
             })
         );
     }
@@ -155,6 +162,23 @@ async fn telegram_consent_requires_explicit_true_and_revokes_idempotently() {
         StatusCode::NO_CONTENT
     );
     assert_grant(&app, &path, &cookie, true).await;
+
+    let legacy = format!("/api/v1/settings/tool-approval/telegram-grants/{connector}");
+    for method in [Method::GET, Method::PUT, Method::DELETE] {
+        let response = app
+            .clone()
+            .oneshot(json_req(
+                method,
+                &legacy,
+                &cookie,
+                &json!({"allow_any_chat": true}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+    assert_grant(&app, &path, &cookie, true).await;
+
     for _ in 0..2 {
         assert_eq!(
             send(&app, Method::DELETE, &path, &cookie).await.status(),
@@ -165,7 +189,7 @@ async fn telegram_consent_requires_explicit_true_and_revokes_idempotently() {
 }
 
 #[tokio::test]
-async fn telegram_consent_requires_both_operator_authority_and_canvas_membership() {
+async fn communication_consent_requires_both_operator_authority_and_canvas_membership() {
     let dir = tempfile::tempdir().unwrap();
     let store = dir.path().join("registry-fixture.sqlite");
     let config = common::test_config();
@@ -206,7 +230,7 @@ async fn telegram_consent_requires_both_operator_authority_and_canvas_membership
 }
 
 #[test]
-fn telegram_consent_accepts_only_the_exact_true_object() {
+fn communication_consent_accepts_only_the_exact_true_object() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -230,8 +254,8 @@ fn telegram_consent_accepts_only_the_exact_true_object() {
         values.clone(),
         values
             .clone()
-            .prop_map(|value| json!({"allow_any_chat": value})),
-        values.prop_map(|extra| json!({"allow_any_chat": true, "extra": extra})),
+            .prop_map(|value| json!({"allow_any_destination": value})),
+        values.prop_map(|extra| json!({"allow_any_destination": true, "extra": extra})),
     ];
     proptest::test_runner::TestRunner::default()
         .run(&bodies, |body| {
@@ -242,7 +266,7 @@ fn telegram_consent_accepts_only_the_exact_true_object() {
                 )
                 .unwrap();
             // The invalid target trips runtime validation only after the request body passes.
-            let expected = if body == json!({"allow_any_chat": true}) {
+            let expected = if body == json!({"allow_any_destination": true}) {
                 StatusCode::NOT_FOUND
             } else {
                 StatusCode::BAD_REQUEST

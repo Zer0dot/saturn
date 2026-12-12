@@ -4,6 +4,7 @@
 mod approval_gate;
 pub use approval_gate::launch_judges;
 mod cleanup;
+mod communication_reply;
 mod gif;
 mod github_auth;
 pub mod llm_retry;
@@ -13,7 +14,6 @@ mod prompt;
 pub(crate) mod prompt_cache;
 mod setup;
 mod streaming;
-mod telegram_reply;
 mod tool_approval_retry;
 mod webp;
 use streaming::TurnEnd;
@@ -496,13 +496,13 @@ impl ExecutorContext {
             view.publish(&messages);
         }
 
-        let telegram_reply = telegram_reply::for_batch(&self.pool, agent, &batch).await;
+        let communication_reply = communication_reply::for_batch(&self.pool, agent, &batch).await;
         let mut end = self
             .run_tool_loop(
                 (
                     agent,
                     tool_approval_retry::turn_user(agent, &batch),
-                    telegram_reply.as_ref(),
+                    communication_reply.as_ref(),
                     publisher.as_ref(),
                 ),
                 &mut messages,

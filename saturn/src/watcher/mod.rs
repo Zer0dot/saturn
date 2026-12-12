@@ -5,12 +5,12 @@
 //! gives crash-safe overlap-skip. Flow: `credentials` → `poll` → `outcome` → `state_write`
 //! (chokepoint); `diag` holds shared scrub/truncation helpers.
 
+pub(crate) mod communication;
 mod credentials;
 mod diag;
 mod outcome;
 mod poll;
 mod state_write;
-pub(crate) mod telegram;
 
 use crate::api::integrations::{derive_status, WatcherConfig};
 use crate::config::Config;

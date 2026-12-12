@@ -80,7 +80,9 @@ pub async fn guarded_update(
     }
     if changed {
         sqlx::query("DELETE FROM settings WHERE key = ?")
-            .bind(format!("approval_telegram_destination:{integration_id}"))
+            .bind(format!(
+                "approval_communication_destination:{integration_id}"
+            ))
             .execute(&mut *tx)
             .await
             .map_err(|_| "integration_update_failed")?;

@@ -1,28 +1,39 @@
 use crate::api::integrations::{HttpPollConfig, WatcherConfig};
-use crate::db::{telegram_reply_is_fresh, Integration, TelegramReplyDelivery};
+use crate::db::{communication_reply_is_fresh, CommunicationReplyDelivery, Integration};
 use crate::tools::mcp_catalog::TELEGRAM_GET_UPDATES;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-pub(crate) fn is_catalog_poll(
-    watcher: &Integration,
-    cfg: &WatcherConfig,
-    hp: &HttpPollConfig,
-) -> bool {
-    watcher.kind == "watcher"
-        && watcher.created_by_kind == "agent"
-        && watcher.config["catalog_origin"]["slug"] == "telegram"
-        && watcher.config["catalog_origin"]["watcher_delivery_version"] == 1
-        && hp.request.url == TELEGRAM_GET_UPDATES
-        && hp.request.method == "GET"
-        && hp.request.headers.is_empty()
-        && hp.request.body.is_none()
-        && matches!(cfg.credential_refs.as_slice(), [r]
-            if r.name == "TELEGRAM_BOT_TOKEN"
-            && r.source_credential_name == format!("watcher:{}:TELEGRAM_BOT_TOKEN", watcher.id))
+use super::{Adapter, Batch};
+
+pub(super) const ADAPTER: Adapter = Adapter {
+    operation: crate::tools::mcp_catalog::communication::PRIMARY_OPERATION,
+    matches: is_catalog_poll,
+    valid_request: |credential, cursor| {
+        credential.is_some_and(safe_bot_token) && numeric_cursor(cursor).is_some()
+    },
+    parse: |status, body, cursor| {
+        Some(Box::new(Updates::parse(
+            status,
+            body,
+            numeric_cursor(cursor)?,
+        )?))
+    },
+    newer: |candidate, current| Some(numeric_cursor(candidate)? > numeric_cursor(current)?),
+};
+
+fn is_catalog_poll(watcher: &Integration, cfg: &WatcherConfig, hp: &HttpPollConfig) -> bool {
+    super::matches_catalog_get(
+        watcher,
+        cfg,
+        hp,
+        "telegram",
+        TELEGRAM_GET_UPDATES,
+        "TELEGRAM_BOT_TOKEN",
+    )
 }
 
-pub(super) fn safe_bot_token(token: &str) -> bool {
+fn safe_bot_token(token: &str) -> bool {
     token.split_once(':').is_some_and(|(id, secret)| {
         !id.is_empty()
             && id.bytes().all(|b| b.is_ascii_digit())
@@ -33,31 +44,11 @@ pub(super) fn safe_bot_token(token: &str) -> bool {
     })
 }
 
-pub(super) fn numeric_cursor(cursor: &str) -> Option<i64> {
+fn numeric_cursor(cursor: &str) -> Option<i64> {
     if cursor.is_empty() || !cursor.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     cursor.parse().ok()
-}
-
-pub(super) async fn read_response(
-    mut response: reqwest::Response,
-) -> Result<(u16, String), String> {
-    const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
-    let status = response.status().as_u16();
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| "Failed to read Telegram getUpdates response")?
-    {
-        if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
-            return Err("Telegram getUpdates response exceeds size limit".into());
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    let body = String::from_utf8(bytes).map_err(|_| "Telegram getUpdates response is not UTF-8")?;
-    Ok((status, body))
 }
 
 #[derive(Deserialize)]
@@ -66,7 +57,7 @@ struct Envelope {
     result: Vec<Value>,
 }
 
-pub(super) struct Updates {
+struct Updates {
     result: Vec<Value>,
     pub next_cursor: Option<String>,
 }
@@ -103,17 +94,23 @@ impl Updates {
             },
         })
     }
+}
 
-    pub fn delivery(
+impl Batch for Updates {
+    fn next_cursor(&self) -> Option<&str> {
+        self.next_cursor.as_deref()
+    }
+
+    fn delivery(
         &self,
         fire: &str,
         cursor: &str,
         credential_digest: [u8; 32],
         observed_at: i64,
-    ) -> Option<(String, TelegramReplyDelivery)> {
+    ) -> Option<(String, CommunicationReplyDelivery)> {
         let (last, earlier) = self.result.split_last()?;
         let latest = private_text(last)?;
-        if !telegram_reply_is_fresh(latest.sent_at, observed_at)
+        if !communication_reply_is_fresh(latest.sent_at, observed_at)
             || earlier.iter().any(|update| {
                 private_text(update).is_none_or(|message| message.chat_id != latest.chat_id)
             })
@@ -127,10 +124,11 @@ impl Updates {
         // Shell selects the delivery; only runtime-serialized bytes reach the typed inbox.
         Some((
             delivered.to_string(),
-            TelegramReplyDelivery {
+            CommunicationReplyDelivery {
                 credential_digest,
-                chat_id: latest.chat_id,
-                update_id: last["update_id"].as_i64()?,
+                operation: ADAPTER.operation.into(),
+                destination: latest.chat_id.to_string(),
+                update_id: last["update_id"].as_i64()?.to_string(),
                 sent_at: latest.sent_at,
                 text: latest.text.to_owned(),
                 previous_cursor: cursor.to_owned(),
@@ -191,7 +189,8 @@ mod tests {
     use super::*;
     use crate::api::integrations::CredentialRef;
     use crate::credentials::{encrypt, CredentialKey};
-    use crate::db::{self, TelegramReplyEvent};
+    use crate::db::{self, CommunicationReplyEvent};
+    use crate::watcher::communication::{poll_operation, read_response};
     use proptest::prelude::*;
     use sha2::{Digest, Sha256};
 
@@ -225,8 +224,8 @@ mod tests {
         let fire = projection(&batch);
         let (payload, delivery) = updates.delivery(&fire, "9", [3; 32], OBSERVED_AT).unwrap();
         assert_eq!(payload, fire);
-        assert_eq!(delivery.update_id, 11);
-        assert_eq!(delivery.chat_id, 2);
+        assert_eq!(delivery.update_id, "11");
+        assert_eq!(delivery.destination, "2");
         assert_eq!(delivery.text, "latest {timestamp}");
         assert_eq!(delivery.previous_cursor, "9");
         assert_eq!(delivery.next_cursor, "12");
@@ -279,7 +278,7 @@ mod tests {
     }
 
     #[test]
-    fn telegram_reply_uses_only_fresh_authenticated_message_dates() {
+    fn communication_reply_uses_only_fresh_authenticated_message_dates() {
         for (date, expected) in [
             (None, None),
             (Some(json!("1800000000")), None),
@@ -376,6 +375,13 @@ mod tests {
         watcher.config =
             json!({"catalog_origin": {"slug": "telegram", "watcher_delivery_version": 1}});
         assert!(is_catalog_poll(&watcher, &cfg, &hp));
+        let origin = watcher.config["catalog_origin"].clone();
+        watcher.config = json!(cfg);
+        watcher.config["catalog_origin"] = origin;
+        watcher.config["http_poll"] = json!(hp);
+        assert_eq!(poll_operation(&watcher), Some("telegram.sendMessage.v1"));
+        watcher.config["http_poll"]["request"]["method"] = json!("POST");
+        assert_eq!(poll_operation(&watcher), None);
         hp.request
             .headers
             .insert("Content-Type".into(), "text/plain".into());
@@ -435,7 +441,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn telegram_reply_evidence_is_atomic_message_bound_and_single_use() {
+    async fn communication_reply_evidence_is_atomic_message_bound_and_single_use() {
         let dir = tempfile::tempdir().unwrap();
         let pool = db::create_pool(&crate::config::DatabaseConfig {
             path: dir
@@ -482,7 +488,7 @@ mod tests {
         let credential = db::create_credential(&pool, &user.id, &name, encrypted)
             .await
             .unwrap();
-        let resolved = super::super::credentials::resolve_poll_credentials(
+        let resolved = crate::watcher::credentials::resolve_poll_credentials(
             &pool,
             &key,
             &watcher.id,
@@ -504,10 +510,10 @@ mod tests {
                 OBSERVED_AT,
             )
             .unwrap();
-        sqlx::query("CREATE TRIGGER fail_telegram_event BEFORE INSERT ON telegram_reply_events BEGIN SELECT RAISE(ABORT,'fixture'); END")
+        sqlx::query("CREATE TRIGGER fail_telegram_event BEFORE INSERT ON communication_reply_events BEGIN SELECT RAISE(ABORT,'fixture'); END")
             .execute(&pool).await.unwrap();
         let enqueue = || {
-            db::enqueue_telegram_reply_message(
+            db::enqueue_communication_reply_message(
                 &pool,
                 &watcher.id,
                 &agent.id,
@@ -545,28 +551,31 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            db::telegram_reply_event(&pool, &generic.id).await.unwrap(),
+            db::communication_reply_event(&pool, &generic.id)
+                .await
+                .unwrap(),
             None
         );
         assert_eq!(
-            db::telegram_reply_event(&pool, &msg.id).await.unwrap(),
-            Some(TelegramReplyEvent {
+            db::communication_reply_event(&pool, &msg.id).await.unwrap(),
+            Some(CommunicationReplyEvent {
                 message_id: msg.id.clone(),
                 watcher_id: watcher.id.clone(),
                 credential_digest: digest,
-                chat_id: 2,
-                update_id: 9,
+                operation: "telegram.sendMessage.v1".into(),
+                destination: "2".into(),
+                update_id: "9".into(),
                 sent_at: OBSERVED_AT,
                 text: "reply to this".into(),
             })
         );
         let (a, b) = tokio::join!(
-            db::consume_telegram_reply_event(&pool, &msg.id),
-            db::consume_telegram_reply_event(&pool, &msg.id)
+            db::consume_communication_reply_event(&pool, &msg.id),
+            db::consume_communication_reply_event(&pool, &msg.id)
         );
         assert_ne!(a.unwrap(), b.unwrap());
         assert_eq!(
-            db::telegram_reply_event(&pool, &msg.id).await.unwrap(),
+            db::communication_reply_event(&pool, &msg.id).await.unwrap(),
             None
         );
         assert!(enqueue().await.unwrap().is_none());

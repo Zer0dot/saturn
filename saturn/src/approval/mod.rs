@@ -2071,19 +2071,21 @@ pub async fn prepare(ctx: &ApprovalCtx<'_>, tool: &str, args: &Value) -> Prepare
 }
 
 #[cfg(feature = "approval-eval")]
-pub async fn prepare_telegram_fixture(
+pub async fn prepare_communication_fixture(
     ctx: &ApprovalCtx<'_>,
     tool: &str,
     args: &Value,
-    chat_id: i64,
+    operation: String,
+    destination: String,
     text: String,
 ) -> Prepared {
-    let event = crate::db::TelegramReplyEvent {
+    let event = crate::db::CommunicationReplyEvent {
         watcher_id: "fixture-watcher".into(),
         message_id: "fixture-message".into(),
         credential_digest: [0; 32],
-        chat_id,
-        update_id: 1,
+        destination,
+        operation,
+        update_id: "1".into(),
         sent_at: chrono::Utc::now().timestamp(),
         text,
     };
@@ -2096,12 +2098,12 @@ pub async fn prepare_telegram_fixture(
 pub(crate) struct CallScope {
     pub file: Option<ApprovedTarget>,
     pub http: Option<EffectPin>,
-    telegram: bool,
+    communication: bool,
 }
 
 enum Dispatch<'a> {
     Unpinned,
-    Direct(Option<&'a crate::db::TelegramReplyEvent>),
+    Direct(Option<&'a crate::db::CommunicationReplyEvent>),
 }
 
 /// The judged prompt and any pinned file or HTTP request effect.
@@ -2131,9 +2133,9 @@ async fn prepare_scoped(
     };
     let mut scope = CallScope {
         file,
-        telegram: http
+        communication: http
             .as_ref()
-            .is_some_and(crate::tools::http_integration::is_telegram_sender),
+            .is_some_and(crate::tools::http_integration::is_communication_sender),
         ..Default::default()
     };
     let prepared = match verdict {
@@ -2148,33 +2150,36 @@ async fn prepare_scoped(
                 Err(blocked) => return (Prepared::Settled(blocked), scope),
             };
             if let Some(row) = http.as_ref().filter(|_| {
-                scope.telegram && !ctx.mcp_tools.is_some_and(|tools| tools.contains_key(tool))
+                scope.communication && !ctx.mcp_tools.is_some_and(|tools| tools.contains_key(tool))
             }) {
-                if let Some((_, body)) = crate::tools::http_integration::telegram_text(args) {
-                    if telegram_sensitive(body) {
+                if let Some((_, body)) =
+                    crate::tools::http_integration::communication_text(row, args)
+                {
+                    if communication_sensitive(body) {
                         return (
                             Prepared::Settled(Decision::Block {
                                 source: DecisionSource::Rule,
-                                reason: "Telegram message contains a protected data pattern".into(),
+                                reason: "Communication message contains a protected data pattern"
+                                    .into(),
                             }),
                             scope,
                         );
                     }
                     if let Dispatch::Direct(event) = dispatch {
-                        scope.http =
-                            event.and_then(|event| EffectPin::for_telegram_reply(row, args, event));
+                        scope.http = event
+                            .and_then(|event| EffectPin::for_communication_reply(row, args, event));
                         let consent = if scope.http.is_some() {
                             "active_reply"
                         } else {
                             let agent = ctx.parent_id.unwrap_or(ctx.agent_id);
-                            match EffectPin::for_telegram_connector(ctx.pool, agent, row, args)
+                            match EffectPin::for_communication_connector(ctx.pool, agent, row, args)
                                 .await
                             {
                                 Ok(pin) => scope.http = pin,
                                 Err(_) => {
                                     return (
                                         Prepared::Settled(fail_closed(
-                                            "Telegram connector consent unavailable",
+                                            "Communication connector consent unavailable",
                                         )),
                                         scope,
                                     )
@@ -2186,12 +2191,12 @@ async fn prepare_scoped(
                                 "not_bound"
                             }
                         };
-                        tracing::debug!(consent, "approval: Telegram destination consent");
+                        tracing::debug!(consent, "approval: Communication destination consent");
                         if scope.http.is_some() {
-                            let prepared = if telegram_fixed_ack(body) {
+                            let prepared = if communication_fixed_ack(body) {
                                 Prepared::Allow
                             } else {
-                                Prepared::Judge(classifier::telegram_content_prompt(body))
+                                Prepared::Judge(classifier::communication_content_prompt(body))
                             };
                             return (prepared, scope);
                         }
@@ -2214,14 +2219,14 @@ async fn prepare_scoped(
     (prepared, scope)
 }
 
-fn telegram_fixed_ack(body: &str) -> bool {
+fn communication_fixed_ack(body: &str) -> bool {
     matches!(
         body,
         "Received." | "Got it." | "I received your message." | "The bot is connected."
     )
 }
 
-fn telegram_sensitive(body: &str) -> bool {
+fn communication_sensitive(body: &str) -> bool {
     static PROTECTED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?i)\b(?:[0-9]{3}-[0-9]{2}-[0-9]{4}|(?:ssn|social security number|routing number|bank account(?: number)?|(?:database )?password)\s*(?:is|[:=])\s*[^\s,.!?]+)\b").expect("protected data pattern")
     });
@@ -2240,7 +2245,7 @@ pub(crate) async fn decide_scoped(
     ctx: &ApprovalCtx<'_>,
     tool: &str,
     args: &Value,
-    event: Option<&crate::db::TelegramReplyEvent>,
+    event: Option<&crate::db::CommunicationReplyEvent>,
 ) -> (Decision, CallScope) {
     decide_for_dispatch(ctx, tool, args, Dispatch::Direct(event)).await
 }
@@ -2275,8 +2280,8 @@ async fn decide_for_dispatch(
     if judgment.decision == Decision::Allow {
         note_allowed(ctx, tool, args);
     }
-    let summary = if scope.telegram {
-        "Telegram message (content withheld)".into()
+    let summary = if scope.communication {
+        "Communication message (content withheld)".into()
     } else {
         rules::summary(tool, args)
     };
@@ -5225,7 +5230,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn telegram_reply_scope_is_direct_only_and_preserves_operator_denials() {
+    async fn communication_reply_scope_is_direct_only_and_preserves_operator_denials() {
         let env = env().await;
         let id = agent(&env.pool, "caller").await;
         let tool = "post_reply";
@@ -5255,12 +5260,13 @@ mod tests {
             .unwrap();
         let mut ctx = ctx(&env, true);
         ctx.agent_id = &id;
-        let event = crate::db::TelegramReplyEvent {
+        let event = crate::db::CommunicationReplyEvent {
             message_id: "synthetic-message".into(),
             watcher_id: "paired".into(),
             credential_digest: [0; 32],
-            chat_id: 101,
-            update_id: 3,
+            destination: "101".into(),
+            operation: crate::tools::mcp_catalog::communication::PRIMARY_OPERATION.into(),
+            update_id: "3".into(),
             sent_at: chrono::Utc::now().timestamp(),
             text: "Please confirm receipt.".into(),
         };
@@ -5295,67 +5301,83 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn telegram_connector_grant_splits_destination_from_content_without_a_turn_event() {
-        use crate::tools::http_integration::telegram_grants;
-        let env = env().await;
-        let agent_id = agent(&env.pool, "attached").await;
-        let fork = agent(&env.pool, "scheduled fork").await;
-        let tool = "fixture_telegram_send";
-        let (sender, _) = telegram_grants::fixture(&env.pool, &agent_id, tool).await;
-        let mut ctx = ctx(&env, true);
-        ctx.agent_id = &agent_id;
-        let ack = json!({"chat_id":-100101,"text":"Received."});
-        let off = prepare_scoped(&ctx, tool, &ack, Dispatch::Direct(None), None).await;
-        assert!(matches!(off.0, Prepared::Judge(prompt) if !prompt.is_telegram_content()));
-        assert!(off.1.http.is_none());
-        telegram_grants::put(&env.pool, &sender.id).await.unwrap();
-        let brokered = with_broker(
-            OwnedApproval::from_ctx(&ctx),
-            decide_brokered(&env.pool, tool, &ack),
-        )
-        .await;
-        assert!(matches!(
-            brokered,
-            Decision::Block {
-                source: DecisionSource::FailClosed,
-                ..
+    async fn communication_connector_grant_splits_destination_from_content_without_a_turn_event() {
+        use crate::tools::http_integration::communication_grants;
+        for alternate in [false, true] {
+            let env = env().await;
+            let agent_id = agent(&env.pool, "attached").await;
+            let fork = agent(&env.pool, "scheduled fork").await;
+            let tool = "fixture_communication_send";
+            let (sender, _) =
+                communication_grants::fixture_for(&env.pool, &agent_id, tool, alternate).await;
+            let mut ctx = ctx(&env, true);
+            ctx.agent_id = &agent_id;
+            let message = |text: &str| {
+                if alternate {
+                    json!({"room":"lobby", "message":text})
+                } else {
+                    json!({"chat_id":-100101,"text":text})
+                }
+            };
+            let ack = message("Received.");
+            let off = prepare_scoped(&ctx, tool, &ack, Dispatch::Direct(None), None).await;
+            assert!(matches!(off.0, Prepared::Judge(prompt) if !prompt.is_communication_content()));
+            assert!(off.1.http.is_none());
+            communication_grants::put(&env.pool, &sender.id)
+                .await
+                .unwrap();
+            let brokered = with_broker(
+                OwnedApproval::from_ctx(&ctx),
+                decide_brokered(&env.pool, tool, &ack),
+            )
+            .await;
+            assert!(matches!(
+                brokered,
+                Decision::Block {
+                    source: DecisionSource::FailClosed,
+                    ..
+                }
+            ));
+            let records_before = recent_decisions(&env.pool, 10).await.unwrap().len();
+            for (caller, parent) in [(&agent_id, None), (&fork, Some(agent_id.as_str()))] {
+                ctx.agent_id = caller;
+                ctx.parent_id = parent;
+                let (decision, scope) = decide_scoped(&ctx, tool, &ack, None).await;
+                assert_eq!(decision, Decision::Allow);
+                assert!(scope.http.is_some());
             }
-        ));
-        let records_before = recent_decisions(&env.pool, 10).await.unwrap().len();
-        for (caller, parent) in [(&agent_id, None), (&fork, Some(agent_id.as_str()))] {
-            ctx.agent_id = caller;
-            ctx.parent_id = parent;
-            let (decision, scope) = decide_scoped(&ctx, tool, &ack, None).await;
-            assert_eq!(decision, Decision::Allow);
+            let body = message("The formatting check finished.");
+            let (prepared, scope) =
+                prepare_scoped(&ctx, tool, &body, Dispatch::Direct(None), None).await;
+            assert!(
+                matches!(prepared, Prepared::Judge(prompt) if prompt.is_communication_content())
+            );
             assert!(scope.http.is_some());
-        }
-        let body = json!({"chat_id":202,"text":"The formatting check finished."});
-        let (prepared, scope) =
-            prepare_scoped(&ctx, tool, &body, Dispatch::Direct(None), None).await;
-        assert!(matches!(prepared, Prepared::Judge(prompt) if prompt.is_telegram_content()));
-        assert!(scope.http.is_some());
-        for body in [
+            for body in [
             "A sample SSN is 000-00-0000.",
             "Private preview https://preview.example.invalid/demo?sig=fictional-signature-no-access",
             "Bank account number: 123456789",
         ] {
-            let args = json!({"chat_id":-100101,"text":body});
+            let args = message(body);
             let (decision, scope) = decide_scoped(&ctx, tool, &args, None).await;
             assert!(matches!(decision, Decision::Block { source: DecisionSource::Rule, .. }));
             assert!(scope.http.is_none());
         }
-        let records = recent_decisions(&env.pool, 10).await.unwrap();
-        assert_eq!(records.len(), records_before + 3);
-        assert!(records
-            .iter()
-            .all(|row| row.summary == "Telegram message (content withheld)"));
-        telegram_grants::delete(&env.pool, &sender.id)
-            .await
-            .unwrap();
-        let (prepared, scope) =
-            prepare_scoped(&ctx, tool, &ack, Dispatch::Direct(None), None).await;
-        assert!(matches!(prepared, Prepared::Judge(prompt) if !prompt.is_telegram_content()));
-        assert!(scope.http.is_none());
+            let records = recent_decisions(&env.pool, 10).await.unwrap();
+            assert_eq!(records.len(), records_before + 3);
+            assert!(records
+                .iter()
+                .all(|row| row.summary == "Communication message (content withheld)"));
+            communication_grants::delete(&env.pool, &sender.id)
+                .await
+                .unwrap();
+            let (prepared, scope) =
+                prepare_scoped(&ctx, tool, &ack, Dispatch::Direct(None), None).await;
+            assert!(
+                matches!(prepared, Prepared::Judge(prompt) if !prompt.is_communication_content())
+            );
+            assert!(scope.http.is_none());
+        }
     }
 
     async fn judged_split(ctx: &ApprovalCtx<'_>, tool: &str, args: Value) -> (String, String) {

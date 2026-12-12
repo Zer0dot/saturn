@@ -71,7 +71,7 @@ pub(super) async fn handle_fire(
     now_secs: i64,
     duration_ms: i64,
     credentials: &[(String, String)],
-    telegram_delivery: Option<&db::TelegramReplyDelivery>,
+    communication_delivery: Option<&db::CommunicationReplyDelivery>,
 ) -> bool {
     let stdout_str = String::from_utf8_lossy(&stdout).to_string();
     // Scrub applies only to the diag-only path; the agent-facing trigger
@@ -205,8 +205,8 @@ pub(super) async fn handle_fire(
                 crate::interrupt::InterruptCause::PriorityMessage,
             );
         }
-        let enqueued = if let Some(delivery) = telegram_delivery {
-            db::enqueue_telegram_reply_message(
+        let enqueued = if let Some(delivery) = communication_delivery {
+            db::enqueue_communication_reply_message(
                 pool,
                 &watcher.id,
                 &target.id,
@@ -259,8 +259,8 @@ pub(super) async fn handle_fire(
             ),
         }
     } else {
-        if let Some(delivery) = telegram_delivery {
-            match db::advance_telegram_poll_cursor(
+        if let Some(delivery) = communication_delivery {
+            match db::advance_communication_poll_cursor(
                 pool,
                 &watcher.id,
                 &delivery.previous_cursor,
@@ -271,7 +271,7 @@ pub(super) async fn handle_fire(
                 Ok(true) => {}
                 Ok(false) => return false,
                 Err(error) => {
-                    warn!(integration_id = %watcher.id, %error, "watcher: failed to advance Telegram offset");
+                    warn!(integration_id = %watcher.id, %error, "watcher: failed to advance catalog cursor");
                     return false;
                 }
             }

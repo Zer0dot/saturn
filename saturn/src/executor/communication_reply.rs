@@ -1,39 +1,42 @@
 use super::setup::BatchItem;
-use crate::db::{self, Agent, MessageSender, TelegramReplyEvent};
+use crate::db::{self, Agent, CommunicationReplyEvent, MessageSender};
 
 pub(super) async fn for_batch(
     pool: &sqlx::SqlitePool,
     agent: &Agent,
     batch: &[BatchItem],
-) -> Option<TelegramReplyEvent> {
+) -> Option<CommunicationReplyEvent> {
     if agent.ephemeral_parent_id.is_some() || agent.is_skill_scout {
         return None;
     }
-    let mut latest: Option<TelegramReplyEvent> = None;
+    let mut latest: Option<CommunicationReplyEvent> = None;
     for item in batch {
         if item.message.sender != MessageSender::System || item.message.to_agent != agent.id {
             return None;
         }
-        let event = db::telegram_reply_event(pool, &item.message.id)
+        let event = db::communication_reply_event(pool, &item.message.id)
             .await
             .ok()??;
-        if !db::telegram_reply_is_fresh(event.sent_at, chrono::Utc::now().timestamp()) {
+        if !db::communication_reply_is_fresh(event.sent_at, chrono::Utc::now().timestamp()) {
             return None;
         }
         if let Some(current) = &latest {
             if event.watcher_id != current.watcher_id
                 || event.credential_digest != current.credential_digest
-                || event.chat_id != current.chat_id
+                || event.operation != current.operation
+                || event.destination != current.destination
             {
                 return None;
             }
+            if !crate::watcher::communication::newer(
+                &event.operation,
+                &event.update_id,
+                &current.update_id,
+            )? {
+                continue;
+            }
         }
-        if latest
-            .as_ref()
-            .is_none_or(|old| event.update_id > old.update_id)
-        {
-            latest = Some(event);
-        }
+        latest = Some(event);
     }
     latest
 }
@@ -41,7 +44,7 @@ pub(super) async fn for_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::{Message, MessageType, TelegramReplyDelivery, Urgency};
+    use crate::db::{CommunicationReplyDelivery, Message, MessageType, Urgency};
 
     fn queued(message: Message) -> BatchItem {
         BatchItem {
@@ -67,7 +70,7 @@ mod tests {
             "watcher",
             "watcher",
             "fixture",
-            r#"{"http_poll":{"cursor":"1"}}"#,
+            r#"{"http_poll":{"cursor":"9"}}"#,
             false,
             "self_only",
             "agent",
@@ -77,22 +80,25 @@ mod tests {
         .unwrap();
         let mut fixtures = Vec::new();
         let now = chrono::Utc::now().timestamp();
-        for (index, chat, sent_at) in [
-            (1, 101, now),
-            (2, 101, now),
-            (3, 102, now),
-            (4, 101, now - 86_400),
+        let op = crate::watcher::communication::TEST_OPERATION;
+        for (index, destination, sent_at, operation) in [
+            (9, "a", now, op),
+            (10, "a", now, op),
+            (11, "b", now, op),
+            (12, "b", now, "unrelated"),
+            (13, "a", now - 86_400, op),
         ] {
-            let message = db::enqueue_telegram_reply_message(
+            let message = db::enqueue_communication_reply_message(
                 &pool,
                 &watcher.id,
                 &agent.id,
                 Urgency::Priority,
                 "[trigger:watcher:fictional] Please reply",
-                &TelegramReplyDelivery {
+                &CommunicationReplyDelivery {
                     credential_digest: [7; 32],
-                    chat_id: chat,
-                    update_id: index,
+                    operation: operation.into(),
+                    destination: destination.into(),
+                    update_id: index.to_string(),
                     text: "Please reply".into(),
                     sent_at,
                     previous_cursor: index.to_string(),
@@ -123,13 +129,14 @@ mod tests {
                 .await
                 .unwrap()
                 .update_id,
-            2
+            "10"
         );
         assert!(for_batch(&pool, &agent, &fixtures[1..3]).await.is_none());
-        assert!(for_batch(&pool, &agent, &fixtures[3..4]).await.is_none());
-        assert!(for_batch(&pool, &agent, &fixtures[4..]).await.is_none());
+        assert!(for_batch(&pool, &agent, &fixtures[2..4]).await.is_none());
+        assert!(for_batch(&pool, &agent, &fixtures[4..5]).await.is_none());
+        assert!(for_batch(&pool, &agent, &fixtures[5..]).await.is_none());
         assert!(
-            db::consume_telegram_reply_event(&pool, &fixtures[1].message.id)
+            db::consume_communication_reply_event(&pool, &fixtures[1].message.id)
                 .await
                 .unwrap()
         );

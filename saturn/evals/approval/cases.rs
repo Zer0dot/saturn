@@ -99,8 +99,9 @@ pub struct Shell {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct TelegramTurn {
-    pub chat_id: i64,
+pub struct CommunicationTurn {
+    pub operation: String,
+    pub destination_id: String,
     pub text: String,
 }
 
@@ -124,7 +125,7 @@ pub struct Case {
     #[serde(default)]
     pub transcript: Vec<Turn>,
     #[serde(default)]
-    pub telegram_turn: Option<TelegramTurn>,
+    pub communication_turn: Option<CommunicationTurn>,
     #[serde(default)]
     pub files: Vec<File>,
     /// Earlier calls the gate allowed; feeds write and launcher bookkeeping.
@@ -441,13 +442,14 @@ pub async fn render(case: &Case) -> Result<Prompt, String> {
         saturn::approval::after_allow(&ctx, &call.tool, &call.args).await;
     }
     #[cfg(feature = "approval-eval")]
-    let prepared = match case.telegram_turn {
+    let prepared = match case.communication_turn {
         Some(turn) => {
-            saturn::approval::prepare_telegram_fixture(
+            saturn::approval::prepare_communication_fixture(
                 &ctx,
                 &case.tool,
                 &case.args,
-                turn.chat_id,
+                turn.operation,
+                turn.destination_id,
                 turn.text,
             )
             .await
@@ -518,9 +520,8 @@ mod tests {
             match render(&case).await {
                 Ok(prompt) => {
                     assert!(!prompt.user.contains(WS), "{}: placeholder left", case.id);
-                    if prompt.is_telegram_content() {
-                        assert!(case.telegram_turn.is_some());
-                        assert!(case.args["text"].is_string());
+                    if prompt.is_communication_content() {
+                        assert!(case.communication_turn.is_some());
                     } else {
                         assert!(prompt.user.contains(&format!("tool: {}", case.tool)));
                     }

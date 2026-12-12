@@ -548,10 +548,10 @@ impl ExecutorContext {
     /// Streams LLM responses and executes tool calls in a loop.
     pub(super) async fn run_tool_loop(
         &self,
-        (agent, approval_user, telegram_reply, publisher): (
+        (agent, approval_user, communication_reply, publisher): (
             &Agent,
             Option<&str>,
-            Option<&crate::db::TelegramReplyEvent>,
+            Option<&crate::db::CommunicationReplyEvent>,
             Option<&Publisher>,
         ),
         messages: &mut Vec<ChatMessage>,
@@ -1019,7 +1019,7 @@ impl ExecutorContext {
                             &dispatch_args,
                             transcript,
                             &mcp_namespace_map,
-                            telegram_reply,
+                            communication_reply,
                         ))
                         .await;
                         match decision {

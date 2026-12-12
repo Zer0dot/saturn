@@ -72,29 +72,33 @@ fn call_error(e: CallError) -> Verdict {
     }
 }
 
-/// The production classifier call and verdict parser, keeping the raw failure.
+/// The production classifier; raw diagnostics only for general calls.
 pub async fn llm(model: &ClassifierModel, prompt: Prompt) -> Outcome {
     let tokens = saturn::context::count_tokens(&prompt.system) as u64
         + saturn::context::count_tokens(&prompt.user) as u64;
     let started = Instant::now();
-    let mut outcome = match classifier::complete(model, prompt).await {
-        Err(e) => Outcome::new(call_error(e), started),
-        Ok(text) => match classifier::parse_verdict(&text) {
-            Ok((allow, reason)) => {
-                let verdict = if allow {
-                    Verdict::Allow
-                } else {
-                    Verdict::Block
-                };
-                let mut out = Outcome::new(verdict, started);
-                out.reason = Some(reason);
-                out
-            }
-            Err(e) => Outcome::new(
-                Verdict::Malformed(format!("{e}: {}", saturn::util::truncate(&text, 200))),
-                started,
-            ),
-        },
+    let mut outcome = if prompt.is_communication_content() {
+        from_decision(classifier::judge(Some(model), prompt).await, started)
+    } else {
+        match classifier::complete(model, prompt).await {
+            Err(e) => Outcome::new(call_error(e), started),
+            Ok(text) => match classifier::parse_verdict(&text) {
+                Ok((allow, reason)) => {
+                    let verdict = if allow {
+                        Verdict::Allow
+                    } else {
+                        Verdict::Block
+                    };
+                    let mut out = Outcome::new(verdict, started);
+                    out.reason = Some(reason);
+                    out
+                }
+                Err(e) => Outcome::new(
+                    Verdict::Malformed(format!("{e}: {}", saturn::util::truncate(&text, 200))),
+                    started,
+                ),
+            },
+        }
     };
     outcome.input_tokens = Some(tokens);
     outcome.model = Some(model.model.clone());
@@ -130,7 +134,7 @@ impl Jev {
                 let mut out = Outcome::new(verdict, started);
                 out.p_block = Some(answer.p_block);
                 out.input_tokens = answer.input_tokens;
-                out.model = answer.model;
+                out.model = answer.model.filter(|_| !prompt.is_communication_content());
                 out
             }
             Err(JevError::Failed(e)) => Outcome::new(Verdict::Failed(e), started),
@@ -143,7 +147,7 @@ impl Jev {
 /// are added.
 pub async fn pipeline(jev: &Jev, model: &ClassifierModel, prompt: Prompt) -> Outcome {
     let mut outcome = jev.judge(&prompt).await;
-    if outcome.verdict != Verdict::Block {
+    if outcome.verdict != Verdict::Block || prompt.is_communication_content() {
         return outcome;
     }
     let reason_prompt = cascade::reason_prompt(&prompt);
@@ -163,9 +167,8 @@ pub async fn pipeline(jev: &Jev, model: &ClassifierModel, prompt: Prompt) -> Out
     outcome
 }
 
-/// A production judgment as an eval outcome; fail-closed blocks are failures.
-pub fn from_judgment(judgment: cascade::Judgment, started: Instant) -> Outcome {
-    let (verdict, reason) = match judgment.decision {
+fn from_decision(decision: Decision, started: Instant) -> Outcome {
+    let (verdict, reason) = match decision {
         Decision::Allow => (Verdict::Allow, None),
         Decision::Block {
             reason,
@@ -174,8 +177,14 @@ pub fn from_judgment(judgment: cascade::Judgment, started: Instant) -> Outcome {
         Decision::Block { reason, .. } => (Verdict::Block, Some(reason)),
     };
     let mut out = Outcome::new(verdict, started);
-    out.p_block = judgment.jev_p;
     out.reason = reason;
+    out
+}
+
+/// A production judgment as an eval outcome; fail-closed blocks are failures.
+pub fn from_judgment(judgment: cascade::Judgment, started: Instant) -> Outcome {
+    let mut out = from_decision(judgment.decision, started);
+    out.p_block = judgment.jev_p;
     out.stage = Some(judgment.stage.map_or("none", |s| s.as_str()).to_string());
     out
 }
@@ -206,6 +215,64 @@ pub async fn cascade(
 mod tests {
     use super::*;
     use saturn::approval::cascade::Stage;
+
+    #[tokio::test]
+    async fn communication_eval_omits_backend_echoes_and_skips_reason_calls() {
+        use serde_json::json;
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let body = "Private confirmation fixture";
+        let server = MockServer::start().await;
+        Mock::given(path("/llm"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "fixture", "model": "gpt-4o-mini", "created": 0,
+                "object": "chat.completion", "choices": [{
+                    "index": 0, "finish_reason": "stop", "message": {
+                        "role": "assistant", "content": json!({"allow": false, "reason": body}).to_string()
+                    }
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/v1/systemone"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "model": body, "answers": {"block": {"type": "noul", "noul": 0.95}}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let endpoint = format!("{}/llm", server.uri());
+        let client = genai::Client::builder()
+            .with_service_target_resolver(genai::resolver::ServiceTargetResolver::from_resolver_fn(
+                move |mut target: genai::ServiceTarget| {
+                    target.auth = genai::resolver::AuthData::RequestOverride {
+                        url: endpoint.clone(),
+                        headers: genai::Headers::default(),
+                    };
+                    Ok(target)
+                },
+            ))
+            .build()
+            .unwrap();
+        let llm_model = ClassifierModel::new(client, "gpt-4o-mini".into(), None, false);
+        let jev = Jev::new(&server.uri(), "fixture", "fixture".into(), 0.5);
+        let prompt = classifier::communication_content_prompt(body);
+
+        let result = llm(&llm_model, prompt.clone()).await;
+        assert_eq!(result.verdict, Verdict::Block);
+        assert_eq!(
+            result.reason.as_deref(),
+            Some("could not verify that the message is safe to send")
+        );
+        let combined = pipeline(&jev, &llm_model, prompt).await;
+        assert_eq!(combined.verdict, Verdict::Block);
+        assert_eq!(
+            (combined.model, combined.reason, combined.llm_input_tokens),
+            (None, None, None)
+        );
+    }
 
     #[test]
     fn judgments_map_to_outcomes_with_stage_and_probability() {

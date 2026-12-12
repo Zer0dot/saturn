@@ -168,11 +168,17 @@ impl ExecutorContext {
         args: &Value,
         transcript: &[ChatMessage],
         mcp_tools: &std::collections::HashMap<String, (String, String)>,
-        telegram_reply: Option<&db::TelegramReplyEvent>,
+        communication_reply: Option<&db::CommunicationReplyEvent>,
     ) -> (approval::Decision, CallScope) {
         let judges = self.approval_judges();
         let ctx = self.approval_ctx(agent, &judges, transcript, mcp_tools);
-        Box::pin(approval::decide_scoped(&ctx, tool, args, telegram_reply)).await
+        Box::pin(approval::decide_scoped(
+            &ctx,
+            tool,
+            args,
+            communication_reply,
+        ))
+        .await
     }
 
     pub(super) async fn wait_for_write_approval(

@@ -307,7 +307,7 @@ pub struct ConfigurationState {
     pub integration_confirmation: Option<super::integrations::Mutation>,
     pub integration_error: Option<String>,
     pub integration_confirm_loading: bool,
-    pub telegram_grant: Option<super::integrations::TelegramGrant>,
+    pub communication_grant: Option<super::integrations::CommunicationGrant>,
     pub skill_fork: Option<SkillFork>,
 }
 
@@ -369,7 +369,7 @@ impl Default for ConfigurationState {
             integration_confirmation: None,
             integration_error: None,
             integration_confirm_loading: false,
-            telegram_grant: None,
+            communication_grant: None,
             skill_fork: None,
         }
     }

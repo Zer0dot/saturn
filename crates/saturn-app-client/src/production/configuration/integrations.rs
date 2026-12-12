@@ -1,12 +1,12 @@
+mod communication_grant;
 mod http;
 mod mutate;
 mod read;
-mod telegram_grant;
 mod view;
 
 use super::transport::Context;
+pub(super) use communication_grant::{use_communication_grant, CommunicationGrant};
 use saturn_app_client::surfaces::{EditorKind, EditorRequest};
-pub(super) use telegram_grant::{use_telegram_grant, TelegramGrant};
 pub(super) use view::{Confirmation, InventoryActions};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
