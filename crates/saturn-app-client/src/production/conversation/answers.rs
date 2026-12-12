@@ -153,11 +153,7 @@ impl Answers {
         {
             return;
         }
-        if minimized {
-            self.pending.write().deferred.insert(id);
-        } else {
-            self.pending.write().deferred.remove(&id);
-        }
+        self.pending.write().set_deferred(&id, minimized);
     }
 
     pub fn submit(self, id: String, secure_answers: Option<Vec<String>>) -> bool {

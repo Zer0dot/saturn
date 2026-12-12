@@ -151,7 +151,7 @@ pub(super) fn use_conversation(
                 .cloned()
             {
                 ui.write().selected_node = Some(agent_id);
-                pending_questions.write().deferred.remove(&request_id);
+                pending_questions.write().set_deferred(&request_id, false);
                 if projection::protected(&question) {
                     shell_answers.open_secure(request_id);
                 } else {

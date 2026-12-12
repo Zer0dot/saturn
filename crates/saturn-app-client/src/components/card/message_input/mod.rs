@@ -511,7 +511,7 @@ pub fn MessageInput(agent_id: String) -> Element {
                         style: "letter-spacing: 0.16em;",
                         title: "Minimize — answer later",
                         onclick: move |_| {
-                            ask_user.write().deferred.insert(minimize_cb.clone());
+                            ask_user.write().set_deferred(&minimize_cb, true);
                             force_open.set(false);
                         },
                         if is_cred {
@@ -579,7 +579,7 @@ pub fn MessageInput(agent_id: String) -> Element {
                     style: "letter-spacing: 0.18em; border-radius: 2px;",
                     title: "Keep this question pending and use the normal chat box",
                     onclick: move |_| {
-                        ask_user.write().deferred.insert(defer_cb.clone());
+                        ask_user.write().set_deferred(&defer_cb, true);
                         force_open.set(false);
                     },
                     "ANSWER LATER"
@@ -616,7 +616,7 @@ pub fn MessageInput(agent_id: String) -> Element {
                         // Un-defer questions; force takeover open over any draft.
                         let mut st = ask_user.write();
                         for cb in banner_cbs.iter() {
-                            st.deferred.remove(cb);
+                            st.set_deferred(cb, false);
                         }
                         drop(st);
                         force_open.set(true);

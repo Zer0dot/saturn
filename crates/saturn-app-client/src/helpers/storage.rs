@@ -4,6 +4,9 @@
 use serde::{de::DeserializeOwned, Serialize};
 
 fn storage() -> Option<web_sys::Storage> {
+    #[cfg(not(target_arch = "wasm32"))]
+    return None;
+    #[cfg(target_arch = "wasm32")]
     web_sys::window().and_then(|w| w.local_storage().ok().flatten())
 }
 

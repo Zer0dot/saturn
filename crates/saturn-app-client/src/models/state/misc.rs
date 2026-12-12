@@ -90,9 +90,7 @@ impl PendingQuestion {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AskUserState {
     pub pending: Vec<PendingQuestion>,
-    /// Callback ids deferred via "answer later" (session-scoped, no server
-    /// concept). Excluded from auto-takeover until a new question arrives or
-    /// the user reopens it; cleared when the question resolves or fails.
+    /// Browser-local callback IDs, scoped to this canvas and user.
     pub deferred: HashSet<String>,
     /// Callback ids with an answer POST in flight. `QuestionsPanel` and the
     /// in-chat takeover can both mount controls for the same callback with
@@ -110,14 +108,47 @@ pub struct PendingQuestionsRefresh {
     session_revision: u64,
 }
 
+fn deferred_key(user: &str) -> String {
+    saturn_app_client::canvas::scoped_key(&format!("saturn_deferred_v1:{user}")).into_owned()
+}
+
 impl AskUserState {
+    pub fn set_deferred(&mut self, id: &str, deferred: bool) {
+        let changed = if deferred {
+            self.deferred.insert(id.to_owned())
+        } else {
+            self.deferred.remove(id)
+        };
+        if changed {
+            self.save_deferred();
+        }
+    }
+
+    fn save_deferred(&self) {
+        if let Some(user) = &self.session_user_id {
+            crate::helpers::storage::set_json(&deferred_key(user), &self.deferred);
+        }
+    }
+
     /// Clear user-scoped state whenever the authenticated identity changes.
     pub fn sync_user(&mut self, my_id: Option<&str>) -> bool {
+        self.sync_user_with(my_id, |key| {
+            crate::helpers::storage::get_json(key).unwrap_or_default()
+        })
+    }
+
+    fn sync_user_with(
+        &mut self,
+        my_id: Option<&str>,
+        load: impl FnOnce(&str) -> HashSet<String>,
+    ) -> bool {
         if self.session_user_id.as_deref() == my_id {
             return false;
         }
         self.pending.clear();
-        self.deferred.clear();
+        self.deferred = my_id
+            .map(|user| load(&deferred_key(user)))
+            .unwrap_or_default();
         self.submitting.clear();
         self.settled.clear();
         self.session_user_id = my_id.map(str::to_string);
@@ -182,12 +213,19 @@ impl AskUserState {
         for question in questions {
             self.upsert(question);
         }
+        // Only a successful refresh can prune callbacks resolved while offline.
+        let before = self.deferred.len();
+        self.deferred
+            .retain(|id| self.pending.iter().any(|q| q.callback_id == *id));
+        if self.deferred.len() != before {
+            self.save_deferred();
+        }
     }
 
     /// Remove and tombstone a settled callback so stale refreshes cannot revive it.
     pub fn remove_pending(&mut self, callback_id: &str) {
         self.pending.retain(|q| q.callback_id != callback_id);
-        self.deferred.remove(callback_id);
+        self.set_deferred(callback_id, false);
         self.submitting.remove(callback_id);
         self.settled.insert(callback_id.to_string());
     }
@@ -274,6 +312,26 @@ mod ask_user_state_tests {
             purpose: None,
             created_at: 1.0,
         }
+    }
+
+    #[test]
+    fn minimized_questions_survive_reopen_without_hiding_new_asks() {
+        let mut state = AskUserState::default();
+        let user = Some("alice");
+        state.sync_user_with(user, |key| {
+            assert_ne!(key, deferred_key("bob"));
+            HashSet::from(["old".into(), "resolved".into()])
+        });
+        let refresh = state.begin_refresh(user);
+        state.upsert_for_user(question("live", None), user);
+        state.reconcile_refresh(refresh, vec![question("old", None)], user);
+        assert_eq!(state.deferred, HashSet::from(["old".into()]));
+        state.set_deferred("old", false);
+        state.sync_user_with(user, |_| panic!("must not reload on chat switch"));
+        assert!(state.deferred.is_empty());
+        state.set_deferred("live", true);
+        state.remove_pending("live");
+        assert!(state.deferred.is_empty());
     }
 
     #[test]
