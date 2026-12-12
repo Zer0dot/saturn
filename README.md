@@ -1,35 +1,34 @@
-# Saturn App
+# Saturn
 
-Saturn App — web-based real-time visualizer for Saturn agent swarms. Dioxus 0.7 WASM client + Axum server (Cargo workspace).
+Saturn runs agents, tools and integrations on a shared canvas. The Dioxus web
+client talks to the Rust runtime over [HTTP](saturn/docs/api/http.md) and
+[server-sent events](saturn/docs/api/sse.md).
 
-## Architecture
+## Run locally
 
-Two crates: `saturn-app-client` (UI, talks to Saturn at localhost:3000 via REST + SSE) and `saturn-app-server` (multiplayer presence + static asset host).
+For packaged installs, see [self-hosting](selfhost/README.md). From a checkout,
+choose one launcher mode:
 
-## Build / Run
+- **Native:** `./dev.sh` builds and starts the local stack. Install Rust, the
+  `wasm32-unknown-unknown` target, Dioxus CLI (`dx`) and Caddy first. Agents
+  run as your OS user with access to your files. If you already have a VM data
+  image, use `./dev.sh --native` to start a separate native canvas.
+- **VM:** `./dev.sh --vm` boots the packaged guest, not local source. Install
+  `saturn-selfhost` or set `SATURN_VM_LAUNCHER` to its path. On Linux, add
+  `--mount "$PWD":/data/workspace/project` to share this checkout.
 
-Agent-capable development runs the complete stack in the packaged managed VM:
+See [isolation boundaries](selfhost/ISOLATION.md) before choosing a mode.
 
-```sh
-SATURN_VM_LAUNCHER=/path/to/packaged/saturn ./dev.sh
-# Optional Linux project share:
-./dev.sh --mount "$PWD":/data/workspace/project
-```
+## Develop
 
-Direct native/same-UID runtime execution is unsupported and fails closed.
-See [selfhost setup](selfhost/README.md) and
-[the enforced isolation contract](selfhost/ISOLATION.md). Local frontend/core
-compilation is still supported; compiling does not start agent tools.
+The three Cargo roots build independently. Run `cargo test` in the relevant
+root; see [testing standards](TESTING.md) for coverage requirements.
 
-Workspace-wide:
+| Root | Contents |
+| --- | --- |
+| `.` | Web client, app server, hosted auth and edge, launcher and supervisor |
+| [`saturn/`](saturn/) | Agent runtime, tools, storage and API |
+| [`harness/`](harness/) | Scripted provider and HTTP/SSE client tests |
 
-```sh
-cargo build
-cargo clippy -p saturn-app-client --target wasm32-unknown-unknown
-cargo fmt
-cargo test
-```
-
-## Further Reading
-
-See `CLAUDE.md` for project context, conventions, and full architecture. See `SPEC.md` for the v1 feature spec.
+Use `python3 scripts/check.py plan --base origin/main` to see which checks
+apply to your changes.

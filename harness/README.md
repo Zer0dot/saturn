@@ -1,43 +1,22 @@
 # Saturn dev harness
 
-A scripted stand-in LLM drives a throwaway real Saturn instance: deterministic,
-provider-free end-to-end checks in seconds. This third Cargo root depends on
-neither the `saturn/` runtime nor the root workspace; it talks only over HTTP.
+The harness tests the scripted provider and HTTP/SSE clients without a real
+provider or a running Saturn instance. It is an independent Cargo root.
 
 ```sh
-cd harness && cargo build
+cd harness
+cargo test
+cargo run --bin mockllm -- --script scripts/echo.toml
 ```
 
-## Quick start
+`mockllm` prints its loopback address and serves until stopped. Omit `--script`
+for a fixed reply. `--record <path>` records requests and replies as JSONL,
+truncating the file at startup.
 
-Run from anywhere in the repo:
-
-```sh
-saturnctl up                       # mockllm + Saturn on free ports
-saturnctl spawn Scout --role researcher
-saturnctl say Scout "hello there"  # wait until the canvas is quiet
-saturnctl history Scout
-saturnctl down --purge
-```
-
-```
-user [harness] hello there
-asst [self] Acknowledged.
-```
-
-Output strips the runtime's timestamp/From/Type envelope and renders remaining
-newlines as `⏎`, one event per line.
-
-State is anchored at `<repo>/.saturn-harness`, independent of the current
-directory; override it with `--dir` or `$SATURN_HARNESS_DIR`. It contains
-`harness.json` (ports, PIDs, session cookie), generated `saturn.toml`, a default
-`script.toml`, `data/saturn.db`, logs, and `requests.jsonl`. `--fresh` wipes it.
-
-## Browser history regression
-
-- Build/serve the WASM client against an isolated `saturnctl` runtime over loopback TLS.
-- With Playwright/Chromium installed: `HARNESS_DIR=/scratch VIZ_URL=https://localhost:18131 NODE_PATH=/path/to/node_modules node harness/scripts/history-cache.cjs`.
-- Seeds disposable agents; asserts transfer reuse, cursor completeness, live appends, rewrites/reconnects, coalescing, expiry and oversize bypass. JSON timings are descriptive, not a fleet-capacity benchmark.
+**`saturnctl up` cannot start the current runtime.** It launches a bare binary
+without the required launcher context. Use [the launcher](../README.md#run-locally)
+for a real stack; it does not generate harness state. The `saturnctl` reference
+below describes the CLI used by fixtures, not a launcher quick start.
 
 ## Scripts
 
@@ -108,7 +87,11 @@ a stream that opens and then fails.
 `reasoning_effort`, and `extra_body`. Durable `requests.jsonl` survives crashes;
 the in-memory list keeps the newest 200, up to 32 MiB.
 
-## Commands
+## CLI reference
+
+State defaults to `<repo>/.saturn-harness`. Override it with `--dir` or
+`SATURN_HARNESS_DIR`. Use a disposable directory: `--fresh` wipes it and
+`harness.json` contains a session cookie.
 
 | Command | Effect |
 |---|---|
@@ -129,32 +112,14 @@ root (for example `/health`). `<agent>` accepts a full ID, unambiguous ID prefix
 or exact title. Read commands are safe to pipe into `head` or `grep -q`.
 
 `say` settles when no agent executes and no inbox contains unprocessed work.
-`--settle` controls the polling interval. It exits non-zero on timeout or an
+`--settle` sets the number of consecutive quiet polls required. `say` exits
+non-zero on timeout, an unreadable agent list or an
 errored agent; errored agents count as settled because they are not
 redispatched. Future schedules do not prevent quiescence.
 
-`watch` prints the visualizer's `GET /events` stream, one event per line:
-
-```
-agent.spawned          id=73bb6d4f title=Lead
-message.sent           id=18bde86e to=73bb6d4f msg_type=standard urgency=normal from=user:353449c7
-agent.status_changed   id=73bb6d4f status=executing
-agent.history_updated  agent_id=73bb6d4f
-agent.stream_end       agent_id=73bb6d4f
-agent.history_updated  agent_id=73bb6d4f
-agent.spawned          id=6b3c2e26 title=Helper
-message.sent           id=c2bd757f to=6b3c2e26 msg_type=standard urgency=normal from=agent:73bb6d4f
-agent.stream_chunk     agent_id=73bb6d4f
-message.processed      id=18bde86e agent_id=73bb6d4f
-agent.status_changed   id=6b3c2e26 status=executing
-agent.history_updated  agent_id=6b3c2e26
-agent.stream_end       agent_id=6b3c2e26
-message.processed      id=c2bd757f agent_id=6b3c2e26
-agent.status_changed   id=6b3c2e26 status=idle
-```
-
-`--filter` narrows output. `--until quiet` waits for at least one event before settling; `--timeout` (default 30s) is always the backstop. Exit status preserves assertion
-safety:
+`watch` prints one event per line from `/api/v1/events`. `--filter` selects
+names to print; even a filtered event arms `--until quiet`. The default
+timeout is 30 seconds.
 
 | Stop condition | Exit |
 |---|---|
@@ -164,21 +129,15 @@ safety:
 | Runtime closes lagged stream | non-zero |
 | Quiescence poll or event serialization fails | non-zero |
 
-## How it works
+## Browser history regression
 
-`up` writes `saturn.toml` beside a scratch DB and starts Saturn there because
-runtime config is CWD-relative. All three tiers, including tier healing, target mockllm:
+Requires disposable harness state, an isolated runtime, the WASM client served
+over loopback TLS and Playwright/Chromium. The script seeds agents. It checks
+cache reuse, pagination, live appends, reconnects, rewrites, coalescing, expiry
+and oversize bypass. Timings describe this run only.
 
-```toml
-[models.mock]
-adapter = "openai"
-model_name = "mock"
-endpoint = "http://127.0.0.1:<mock-port>/v1/"
-api_key_env = "MOCK_API_KEY"
+```sh
+# From the repository root
+HARNESS_DIR=/scratch VIZ_URL=https://localhost:18131 NODE_PATH=/path/to/node_modules \
+  node harness/scripts/history-cache.cjs
 ```
-
-The generated config shortens `poll_interval_ms` to 50 and lengthens
-`idle_timeout_secs`. Ports are free unless pinned; a fixed session secret keeps
-the cookie valid across restarts. Child processes lose inherited `SATURN_*`
-variables so stray environment config cannot target the real dev DB. The
-harness never touches `:3000`, `:3100`, `:8080`, or `:9000`.

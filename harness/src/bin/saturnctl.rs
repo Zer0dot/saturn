@@ -225,189 +225,9 @@ impl Args {
     }
 }
 
-// ------------------------------------------------------------------- http
-
-struct Api {
-    http: reqwest::Client,
-    base: String,
-    cookie: String,
-}
-
-impl Api {
-    fn new(base: String, cookie: String) -> Self {
-        Self {
-            http: reqwest::Client::new(),
-            base,
-            cookie,
-        }
-    }
-
-    async fn call(
-        &self,
-        method: reqwest::Method,
-        path: &str,
-        body: Option<Value>,
-    ) -> Result<Value> {
-        let url = format!("{}{}", self.base, path);
-        let mut req = self
-            .http
-            .request(method.clone(), &url)
-            .header("Cookie", &self.cookie);
-        if let Some(b) = body {
-            req = req.json(&b);
-        }
-        let resp = req
-            .send()
-            .await
-            .with_context(|| format!("{method} {url}"))?;
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            bail!("{method} {path} → {status}: {}", render::clip(&text, 300));
-        }
-        if text.trim().is_empty() {
-            return Ok(Value::Null);
-        }
-        serde_json::from_str(&text)
-            .with_context(|| format!("{path} returned non-JSON: {}", render::clip(&text, 200)))
-    }
-
-    async fn get(&self, path: &str) -> Result<Value> {
-        self.call(reqwest::Method::GET, path, None).await
-    }
-
-    /// `None` only when the resource is gone (404). Every other failure —
-    /// including a 200 whose body won't parse — is an error: silently reading
-    /// as "nothing pending" would make every scenario pass instantly.
-    async fn get_opt(&self, path: &str) -> Result<Option<Value>> {
-        let url = format!("{}{}", self.base, path);
-        let resp = self
-            .http
-            .get(&url)
-            .header("Cookie", &self.cookie)
-            .send()
-            .await
-            .with_context(|| format!("GET {url}"))?;
-        let status = resp.status();
-        if status == reqwest::StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        let text = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            bail!("GET {path} → {status}: {}", render::clip(&text, 300));
-        }
-        serde_json::from_str(&text)
-            .map(Some)
-            .with_context(|| format!("GET {path} returned non-JSON: {}", render::clip(&text, 200)))
-    }
-    async fn post(&self, path: &str, body: Value) -> Result<Value> {
-        self.call(reqwest::Method::POST, path, Some(body)).await
-    }
-
-    async fn agents(&self) -> Result<Vec<Value>> {
-        Ok(self
-            .get("/api/v1/agents")
-            .await?
-            .as_array()
-            .cloned()
-            .unwrap_or_default())
-    }
-
-    /// Resolve a full id, then an exact title, then an unambiguous id prefix.
-    /// Exact beats prefix so a real title is never shadowed by an unrelated
-    /// id that happens to share its opening characters.
-    async fn resolve_agent(&self, needle: &str) -> Result<String> {
-        let agents = self.agents().await?;
-        let id_of = |a: &Value| {
-            a.get("id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string()
-        };
-        if let Some(a) = agents.iter().find(|a| id_of(a) == needle) {
-            return Ok(id_of(a));
-        }
-        let titled: Vec<String> = agents
-            .iter()
-            .filter(|a| a.get("title").and_then(Value::as_str) == Some(needle))
-            .map(&id_of)
-            .collect();
-        let matches: Vec<String> = if titled.is_empty() {
-            agents
-                .iter()
-                .filter(|a| id_of(a).starts_with(needle))
-                .map(&id_of)
-                .collect()
-        } else {
-            titled
-        };
-        match matches.len() {
-            1 => Ok(matches[0].clone()),
-            0 => bail!("no agent matching {needle:?}"),
-            n => bail!("{needle:?} matches {n} agents — use a full id"),
-        }
-    }
-
-    /// Settle after `stable` polls with nothing executing or pending (a fresh
-    /// message is pending pre-dispatch). Errored agents count as settled: their
-    /// batch is never redispatched, so counting them would hang every `say`.
-    async fn wait_quiet(&self, timeout: Duration, stable_polls: u32) -> Result<bool> {
-        self.wait_quiet_with_agents(timeout, stable_polls)
-            .await
-            .map(|(quiet, _)| quiet)
-    }
-
-    async fn wait_quiet_with_agents(
-        &self,
-        timeout: Duration,
-        stable_polls: u32,
-    ) -> Result<(bool, Option<Vec<Value>>)> {
-        let mut last_agents = None;
-        let quiet: Result<bool> = tokio::time::timeout(timeout, async {
-            let mut stable = 0;
-            loop {
-                let agents = last_agents.insert(self.agents().await?);
-                let live: Vec<&Value> = agents
-                    .iter()
-                    .filter(|a| a.get("status").and_then(Value::as_str) != Some("errored"))
-                    .collect();
-                let busy = live.iter().any(|a| {
-                    matches!(
-                        a.get("status").and_then(Value::as_str),
-                        Some("executing") | Some("reconnecting")
-                    )
-                });
-                let mut pending = 0usize;
-                if !busy {
-                    for a in &live {
-                        let id = a.get("id").and_then(Value::as_str).unwrap_or_default();
-                        let path = format!("/api/v1/agents/{id}/inbox");
-                        // A shape change here must fail loudly: counting an
-                        // unreadable inbox as empty would pass every scenario.
-                        if let Some(inbox) = self.get_opt(&path).await? {
-                            pending += inbox
-                                .as_array()
-                                .with_context(|| format!("{path} did not return an array"))?
-                                .len();
-                        }
-                    }
-                }
-                if !busy && pending == 0 {
-                    stable += 1;
-                    if stable >= stable_polls {
-                        return Ok(true);
-                    }
-                } else {
-                    stable = 0;
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        })
-        .await
-        .unwrap_or(Ok(false));
-        Ok((quiet?, last_agents))
-    }
-}
+#[path = "saturnctl/api.rs"]
+mod api;
+use api::Api;
 
 // ------------------------------------------------------------------ process
 
@@ -960,10 +780,7 @@ async fn cmd_watch(a: &Args, api: &Api) -> Result<()> {
     let deadline = Instant::now() + timeout;
     let resp = match tokio::time::timeout_at(
         deadline.into(),
-        api.http
-            .get(format!("{}/api/v1/events", api.base))
-            .header("Cookie", &api.cookie)
-            .send(),
+        api.request(reqwest::Method::GET, "/api/v1/events").send(),
     )
     .await
     {
@@ -1119,7 +936,9 @@ async fn cmd_history(a: &Args, api: &Api) -> Result<()> {
     let entries = api
         .get(&format!("/api/v1/agents/{id}/history?limit={n}&order=desc"))
         .await?;
-    let mut entries = entries.as_array().cloned().unwrap_or_default();
+    let Value::Array(mut entries) = entries else {
+        bail!("history did not return an array");
+    };
     entries.reverse();
     outln!("{}", render::history(&entries, width));
     Ok(())
@@ -1132,8 +951,10 @@ async fn cmd_requests(a: &Args, h: &Harness) -> Result<()> {
         h.mock(),
         if full { "?full=1" } else { "" }
     );
-    let body: Value = reqwest::get(&url).await?.json().await?;
-    let all = body.as_array().cloned().unwrap_or_default();
+    let body: Value = reqwest::get(&url).await?.error_for_status()?.json().await?;
+    let all = body
+        .as_array()
+        .context("mock requests did not return an array")?;
     let n: usize = a.num("-n", 20usize)?;
     let shown = &all[all.len().saturating_sub(n)..];
     if full {

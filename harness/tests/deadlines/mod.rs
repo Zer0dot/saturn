@@ -1,43 +1,9 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-struct Reply {
-    wire: String,
-    delay: Duration,
-    hold: bool,
-}
-
+mod fixture;
+use fixture::{fake_server, Reply, Server};
 impl Reply {
-    fn json(body: &str) -> Self {
-        Self {
-            wire: format!(
-                // The fake server serves exactly one request per socket.
-                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            ),
-            delay: Duration::ZERO,
-            hold: false,
-        }
-    }
-
-    fn held_headers() -> Self {
-        Self {
-            wire: String::new(),
-            hold: true,
-            ..Self::json("")
-        }
-    }
-
-    fn stalled_body() -> Self {
-        Self {
-            wire: "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n[".into(),
-            hold: true,
-            ..Self::json("")
-        }
-    }
-
     fn status(status: &str) -> Self {
         Self {
             wire: format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"),
@@ -57,60 +23,6 @@ impl Reply {
         self.delay = delay;
         self
     }
-}
-
-struct Server {
-    base: String,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-async fn fake_server(reply: impl Fn(&str) -> Reply + Send + Sync + 'static) -> Server {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let reply = Arc::new(reply);
-    let task = tokio::spawn(async move {
-        let mut connections = tokio::task::JoinSet::new();
-        loop {
-            tokio::select! {
-                accepted = listener.accept() => {
-                    let (mut socket, _) = accepted.unwrap();
-                    let reply = reply.clone();
-                    connections.spawn(async move {
-                        let mut request = Vec::new();
-                        while !request.ends_with(b"\r\n\r\n") {
-                            let byte = socket.read_u8().await.unwrap();
-                            request.push(byte);
-                        }
-                        let request = String::from_utf8(request).unwrap();
-                        let length = request.lines().find_map(|line| {
-                            let (name, value) = line.split_once(':')?;
-                            name.eq_ignore_ascii_case("content-length")
-                                .then(|| value.trim().parse::<usize>().unwrap())
-                        }).unwrap_or(0);
-                        let mut body = vec![0; length];
-                        socket.read_exact(&mut body).await.unwrap();
-                        let path = request.split_whitespace().nth(1).unwrap();
-                        let response = reply(path);
-                        tokio::time::sleep(response.delay).await;
-                        let _ = socket.write_all(response.wire.as_bytes()).await;
-                        if response.hold {
-                            std::future::pending::<()>().await;
-                        }
-                    });
-                }
-                completed = connections.join_next(), if !connections.is_empty() => {
-                    completed.unwrap().unwrap();
-                }
-            }
-        }
-    });
-    Server { base, task }
 }
 
 async fn bounded<T>(future: impl std::future::Future<Output = T>) -> T {
@@ -257,7 +169,15 @@ async fn quiescence_preserves_stability_pending_and_errored_rules() {
 
 #[tokio::test]
 async fn quiescence_preserves_http_and_body_errors() {
-    for reply in [Reply::status("500 Internal Server Error"), Reply::json("{")] {
+    for reply in [
+        Reply::status("500 Internal Server Error"),
+        Reply::json("{"),
+        Reply::json(""),
+        Reply::json("null"),
+        Reply::json(r#"{"agents":[]}"#),
+        // Only send the partial wire data, then close the socket.
+        Reply::stalled_body(),
+    ] {
         let wire = reply.wire;
         let server = fake_server(move |_| Reply {
             wire: wire.clone(),
@@ -320,145 +240,6 @@ async fn established_sse_stalled_body_still_times_out() {
     assert_eq!(err.to_string(), "timed out after 1s with 0/1 event(s)");
 }
 
-async fn say(server: &Server) -> std::process::Output {
-    let dir = tempfile::tempdir().unwrap();
-    let port: u16 = server.base.rsplit(':').next().unwrap().parse().unwrap();
-    std::fs::write(
-        dir.path().join("harness.json"),
-        json!({
-            "dir": dir.path(),
-            "api_port": port,
-            "mock_port": port,
-            "saturn_pid": std::process::id(),
-            "mock_pid": std::process::id(),
-            "cookie": "test",
-        })
-        .to_string(),
-    )
-    .unwrap();
-    // Cargo builds the CLI alongside the harness integration tests.
-    let bin = std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join(format!("saturnctl{}", std::env::consts::EXE_SUFFIX));
-    let mut command = tokio::process::Command::new(bin);
-    command
-        .kill_on_drop(true)
-        .args([
-            "say",
-            "live",
-            "hello",
-            "--timeout",
-            "1",
-            "--settle",
-            "1",
-            "--dir",
-        ])
-        .arg(dir.path());
-    tokio::time::timeout(Duration::from_millis(1500), command.output())
-        .await
-        .expect("say exceeded its 1s quiet budget and scheduling allowance")
-        .expect("running saturnctl (build the CLI before running only its unit tests)")
-}
-
-#[tokio::test]
-async fn say_timeout_never_fetches_an_unbounded_reporting_snapshot() {
-    for have_snapshot in [false, true] {
-        let reads = Arc::new(AtomicUsize::new(0));
-        let inboxes = Arc::new(AtomicUsize::new(0));
-        let seen = reads.clone();
-        let posted = inboxes.clone();
-        let server = fake_server(move |path| match path {
-            "/api/v1/agents" => {
-                let n = seen.fetch_add(1, Ordering::SeqCst);
-                if n == 0 || (n == 1 && have_snapshot) {
-                    Reply::json(r#"[{"id":"live","title":"Snapshot","status":"idle"}]"#)
-                } else {
-                    Reply::held_headers()
-                }
-            }
-            "/api/v1/agents/live/inbox" => {
-                if posted.fetch_add(1, Ordering::SeqCst) == 0 {
-                    Reply::json("{}")
-                } else {
-                    Reply::stalled_body()
-                }
-            }
-            _ => panic!("unexpected request {path}"),
-        })
-        .await;
-        let out = say(&server).await;
-        assert_eq!(out.status.code(), Some(1));
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(stdout.contains("TIMEOUT after 1s"), "{stdout}");
-        if have_snapshot {
-            assert!(stdout.contains("Snapshot"), "{stdout}");
-        } else {
-            assert!(stdout.contains("could not confirm quiet"), "{stdout}");
-            assert!(stdout.contains("no agent state received"), "{stdout}");
-            assert!(!stdout.contains("canvas still busy"), "{stdout}");
-            assert!(!stdout.contains("no agents"), "{stdout}");
-        }
-        assert_eq!(reads.load(Ordering::SeqCst), 2);
-        assert_eq!(
-            inboxes.load(Ordering::SeqCst),
-            if have_snapshot { 2 } else { 1 }
-        );
-    }
-}
-
-#[tokio::test]
-async fn say_uses_the_settled_snapshot_for_rendering_and_errored_detection() {
-    for errored in [false, true] {
-        let reads = Arc::new(AtomicUsize::new(0));
-        let seen = reads.clone();
-        let server = fake_server(move |path| match path {
-            "/api/v1/agents" => {
-                let n = seen.fetch_add(1, Ordering::SeqCst);
-                if n < 2 {
-                    let status = if errored { "errored" } else { "idle" };
-                    Reply::json(&format!(
-                        r#"[{{"id":"live","title":"Settled","status":"{status}"}}]"#
-                    ))
-                } else {
-                    Reply::held_headers()
-                }
-            }
-            "/api/v1/agents/live/inbox" => Reply::json("[]"),
-            _ => panic!("unexpected request {path}"),
-        })
-        .await;
-        let out = say(&server).await;
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let diagnostic = || {
-            let clip =
-                |bytes: &[u8]| String::from_utf8_lossy(&bytes[..bytes.len().min(512)]).into_owned();
-            format!(
-                "errored={errored} exit={} reads={} stdout({})={:?} stderr({})={:?}",
-                out.status,
-                reads.load(Ordering::SeqCst),
-                out.stdout.len(),
-                clip(&out.stdout),
-                out.stderr.len(),
-                clip(&out.stderr),
-            )
-        };
-        assert_eq!(
-            out.status.code(),
-            Some(if errored { 1 } else { 0 }),
-            "{}",
-            diagnostic(),
-        );
-        assert!(stdout.contains("Settled"), "{}", diagnostic());
-        assert_eq!(stdout.contains("agent(s) errored"), errored, "{stdout}");
-        assert!(!stdout.contains("TIMEOUT"), "{stdout}");
-        assert_eq!(reads.load(Ordering::SeqCst), 2);
-    }
-}
-
 const EVENT: &str = "event: agent.spawned\ndata: {\"id\":\"one\",\"title\":\"T\"}\n\n";
 
 #[tokio::test]
@@ -472,4 +253,46 @@ async fn sse_handshake_and_stream_share_one_deadline() {
 async fn a_delayed_sse_handshake_can_still_reach_its_goal() {
     let server = fake_server(|_| Reply::sse(EVENT).delayed(Duration::from_millis(100))).await;
     watch(&server, &[("-n", "1")]).await.unwrap();
+}
+
+#[tokio::test]
+async fn malformed_agent_rows_cannot_confirm_quiet() {
+    for agents in [
+        r#"[{"status":"idle"}]"#,
+        r#"[{"id":"one"}]"#,
+        r#"[{"id":"one","status":"unknown"}]"#,
+    ] {
+        let server = fake_server(move |path| {
+            Reply::json(if path == "/api/v1/agents" {
+                agents
+            } else {
+                "[]"
+            })
+        })
+        .await;
+        let api = Api::new(server.base.clone(), String::new());
+        assert!(bounded(api.wait_quiet(BUDGET, 1)).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn agent_resolution_prefers_full_id_then_title_then_unique_prefix() {
+    let server = fake_server(|_| {
+        Reply::json(
+            r#"[
+        {"id":"alpha","title":"beta"},
+        {"id":"beta","title":"al"},
+        {"id":"alpaca","title":"duplicate"},
+        {"id":"bravo","title":"duplicate"}
+    ]"#,
+        )
+    })
+    .await;
+    let api = Api::new(server.base.clone(), String::new());
+    assert_eq!(api.resolve_agent("beta").await.unwrap(), "beta");
+    assert_eq!(api.resolve_agent("al").await.unwrap(), "beta");
+    assert_eq!(api.resolve_agent("bra").await.unwrap(), "bravo");
+    for ambiguous in ["duplicate", "alp"] {
+        assert!(api.resolve_agent(ambiguous).await.is_err());
+    }
 }
