@@ -54,6 +54,31 @@ pub(super) struct UpdateAgentRequest {
     avatar_transform: Option<Option<db::AvatarTransform>>,
 }
 
+async fn validate_new_title(pool: &sqlx::SqlitePool, title: &str) -> Result<(), Response> {
+    db::validate_agent_title(title)
+        .map_err(|msg| error_response(StatusCode::BAD_REQUEST, "invalid_title", &msg))?;
+    db::check_agent_name_available(pool, title)
+        .await
+        .map_err(|msg| error_response(StatusCode::CONFLICT, "name_collision", &msg))
+}
+
+async fn check_agent_cap(state: &AppState) -> Result<(), Response> {
+    let limits = &state.config.limits;
+    if !limits.enabled {
+        return Ok(());
+    }
+    db::check_persistent_agent_cap(&state.pool, limits.max_persistent_agents)
+        .await
+        .map_err(|error| match error {
+            db::AgentCapError::Database(e) => db_error(e),
+            e @ db::AgentCapError::Reached { .. } => error_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                "agent_cap_reached",
+                &e.to_string(),
+            ),
+        })
+}
+
 pub(super) async fn create_agent_handler(
     State(state): State<AppState>,
     Json(body): Json<CreateAgentRequest>,
@@ -61,28 +86,11 @@ pub(super) async fn create_agent_handler(
     // 0 = immortal.
     let idle_timeout_secs = Some(body.idle_timeout_secs.unwrap_or(0));
 
-    // Validate title shape + namespace availability (no name clash).
-    if let Err(msg) = db::validate_agent_title(&body.title) {
-        return error_response(StatusCode::BAD_REQUEST, "invalid_title", &msg);
+    if let Err(response) = validate_new_title(&state.pool, &body.title).await {
+        return response;
     }
-    if let Err(msg) = db::check_agent_name_available(&state.pool, &body.title).await {
-        return error_response(StatusCode::CONFLICT, "name_collision", &msg);
-    }
-
-    if state.config.limits.enabled {
-        match db::check_persistent_agent_cap(&state.pool, state.config.limits.max_persistent_agents)
-            .await
-        {
-            Ok(()) => {}
-            Err(db::AgentCapError::Database(e)) => return db_error(e),
-            Err(e @ db::AgentCapError::Reached { .. }) => {
-                return error_response(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "agent_cap_reached",
-                    &e.to_string(),
-                );
-            }
-        }
+    if let Err(response) = check_agent_cap(&state).await {
+        return response;
     }
 
     // `model` remains a concrete/operator pin; explicit tiers use model_tier.
@@ -134,36 +142,7 @@ pub(super) async fn create_agent_handler(
         Err(e) => return super::validate::mutation_error(e),
     };
 
-    // Create + chown the agent workspace dir so bash.user can write without sudo.
-    if state.config.workspace.enabled {
-        let agent_dir = std::path::PathBuf::from(&state.config.workspace.root)
-            .join("agents")
-            .join(&agent.id);
-        if let Err(e) = crate::workspace::ensure_live_agent_dir(
-            &state.pool,
-            &agent_dir,
-            &agent.id,
-            state.config.tools.bash.user.as_deref(),
-        )
-        .await
-        {
-            tracing::warn!("Failed to create workspace for agent {}: {}", agent.id, e);
-        }
-    }
-
-    events::emit(
-        &state.events,
-        SystemEvent::AgentSpawned {
-            id: agent.id.clone(),
-            parent_id: None,
-            title: agent.title.clone(),
-            role: agent.role.clone(),
-            ephemeral_parent_id: None,
-            avatar_path: None,
-        },
-    );
-
-    (StatusCode::CREATED, Json(agent)).into_response()
+    announce_new_agent(&state, agent, "new").await
 }
 
 pub(super) async fn update_agent_handler(
@@ -733,20 +712,8 @@ pub(super) async fn restore_agent_handler(
     }
 
     // Restore counts against the persistent-agent cap like a fresh spawn.
-    if state.config.limits.enabled {
-        match db::check_persistent_agent_cap(&state.pool, state.config.limits.max_persistent_agents)
-            .await
-        {
-            Ok(()) => {}
-            Err(db::AgentCapError::Database(e)) => return db_error(e),
-            Err(e @ db::AgentCapError::Reached { .. }) => {
-                return error_response(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "agent_cap_reached",
-                    &e.to_string(),
-                );
-            }
-        }
+    if let Err(response) = check_agent_cap(&state).await {
+        return response;
     }
 
     // Drain the inbox BEFORE flipping to idle, or the dispatcher re-picks
@@ -839,13 +806,17 @@ pub(super) struct ContinueConversationRequest {
     title: Option<String>,
 }
 
-/// Auto-derive `"<base> (<noun>)"` / `"<base> (<noun> N)"`, uniquified against
-/// existing agent names. `Err` is a ready HTTP response (409 or DB 500).
-async fn derive_suffixed_title(
+async fn copy_title(
     pool: &sqlx::SqlitePool,
+    requested: Option<String>,
     base: &str,
     noun: &str,
 ) -> Result<String, Response> {
+    if let Some(title) = requested {
+        validate_new_title(pool, &title).await?;
+        return Ok(title);
+    }
+
     for n in 1..=99u32 {
         let suffix = if n == 1 {
             format!(" ({noun})")
@@ -949,38 +920,12 @@ pub(super) async fn continue_conversation_handler(
             Err(error) => return super::ask_exchange::exchange_error(error),
         }
     } else {
-        let title = match body.title {
-            Some(t) => {
-                if let Err(msg) = db::validate_agent_title(&t) {
-                    return error_response(StatusCode::BAD_REQUEST, "invalid_title", &msg);
-                }
-                if let Err(msg) = db::check_agent_name_available(&state.pool, &t).await {
-                    return error_response(StatusCode::CONFLICT, "name_collision", &msg);
-                }
-                t
-            }
-            None => match derive_suffixed_title(&state.pool, &fork.title, "continued").await {
-                Ok(t) => t,
-                Err(resp) => return resp,
-            },
+        let title = match copy_title(&state.pool, body.title, &fork.title, "continued").await {
+            Ok(title) => title,
+            Err(response) => return response,
         };
-        if state.config.limits.enabled {
-            match db::check_persistent_agent_cap(
-                &state.pool,
-                state.config.limits.max_persistent_agents,
-            )
-            .await
-            {
-                Ok(()) => {}
-                Err(db::AgentCapError::Database(e)) => return db_error(e),
-                Err(e @ db::AgentCapError::Reached { .. }) => {
-                    return error_response(
-                        StatusCode::TOO_MANY_REQUESTS,
-                        "agent_cap_reached",
-                        &e.to_string(),
-                    )
-                }
-            }
+        if let Err(response) = check_agent_cap(&state).await {
+            return response;
         }
         match db::materialize_persistent_fork(&state.pool, &fork, &title).await {
             Ok(agent) => (agent, true),
@@ -991,7 +936,7 @@ pub(super) async fn continue_conversation_handler(
         return (StatusCode::CREATED, Json(agent)).into_response();
     }
 
-    announce_copied_agent(&state, agent, "continued").await
+    announce_new_agent(&state, agent, "continued").await
 }
 
 #[derive(serde::Deserialize)]
@@ -1026,37 +971,12 @@ pub(super) async fn duplicate_agent_handler(
         Err(resp) => return resp,
     };
 
-    let title = match body.title {
-        Some(t) => {
-            if let Err(msg) = db::validate_agent_title(&t) {
-                return error_response(StatusCode::BAD_REQUEST, "invalid_title", &msg);
-            }
-            if let Err(msg) = db::check_agent_name_available(&state.pool, &t).await {
-                return error_response(StatusCode::CONFLICT, "name_collision", &msg);
-            }
-            t
-        }
-        None => match derive_suffixed_title(&state.pool, &source.title, "copy").await {
-            Ok(t) => t,
-            Err(resp) => return resp,
-        },
+    let title = match copy_title(&state.pool, body.title, &source.title, "copy").await {
+        Ok(title) => title,
+        Err(response) => return response,
     };
-
-    // A duplicate is a fresh persistent agent; counts against the cap.
-    if state.config.limits.enabled {
-        match db::check_persistent_agent_cap(&state.pool, state.config.limits.max_persistent_agents)
-            .await
-        {
-            Ok(()) => {}
-            Err(db::AgentCapError::Database(e)) => return db_error(e),
-            Err(e @ db::AgentCapError::Reached { .. }) => {
-                return error_response(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "agent_cap_reached",
-                    &e.to_string(),
-                );
-            }
-        }
+    if let Err(response) = check_agent_cap(&state).await {
+        return response;
     }
 
     let agent =
@@ -1065,12 +985,10 @@ pub(super) async fn duplicate_agent_handler(
             Err(e) => return super::validate::mutation_error(e),
         };
 
-    announce_copied_agent(&state, agent, "duplicated").await
+    announce_new_agent(&state, agent, "duplicated").await
 }
 
-/// Workspace + spawn events + `201` for an agent copied from another;
-/// `label` only names the copy kind in the workspace-failure log.
-async fn announce_copied_agent(state: &AppState, agent: db::Agent, label: &str) -> Response {
+async fn announce_new_agent(state: &AppState, agent: db::Agent, label: &str) -> Response {
     // Fresh empty workspace: copied history may reference files it lacks.
     if state.config.workspace.enabled {
         let agent_dir = std::path::PathBuf::from(&state.config.workspace.root)

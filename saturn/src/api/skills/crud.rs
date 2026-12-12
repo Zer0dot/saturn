@@ -329,14 +329,7 @@ pub(super) async fn update_skill(
         Err(e) => return storage_error(e.into()),
     };
 
-    if let Err(e) = skills::storage::write_skill(
-        &root,
-        &name,
-        &parsed.frontmatter,
-        &parsed.body,
-        &sidecar,
-        true,
-    ) {
+    if let Err(e) = skills::storage::replace_skill(&root, &name, &skill_md, &sidecar_yaml) {
         return rollback_response(&root, &name, &snapshot, storage_error(e));
     }
 

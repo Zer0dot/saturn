@@ -262,14 +262,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         Ok(snapshot) => snapshot,
         Err(e) => return ToolResult::Error(format!("Failed to snapshot skill: {}", e)),
     };
-    if let Err(e) = skills::storage::write_skill(
-        root,
-        name,
-        &parsed.frontmatter,
-        &parsed.body,
-        &sidecar,
-        true,
-    ) {
+    if let Err(e) = skills::storage::replace_skill(root, name, &skill_md, &sidecar_yaml) {
         return rollback_error(
             root,
             name,

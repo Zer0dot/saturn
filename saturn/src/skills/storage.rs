@@ -152,18 +152,6 @@ pub fn write_skill(
     sidecar: &SaturnSidecar,
     overwrite: bool,
 ) -> Result<(), StorageError> {
-    write_skill_with(root, name, fm, body, sidecar, overwrite, &mut write_bytes)
-}
-
-fn write_skill_with(
-    root: &Path,
-    name: &str,
-    fm: &Frontmatter,
-    body: &str,
-    sidecar: &SaturnSidecar,
-    overwrite: bool,
-    write: WriteBytes<'_>,
-) -> Result<(), StorageError> {
     let dir = skill_dir(root, name);
     if dir.exists() && !overwrite {
         return Err(StorageError::AlreadyExists {
@@ -172,21 +160,34 @@ fn write_skill_with(
     }
     let skill_md = render_skill_md(fm, body)?;
     let sidecar = serde_norway::to_string(sidecar)?;
-    fs::create_dir_all(&dir)?;
-    replace_file_with(
-        root,
-        name,
-        &skill_md_path(root, name),
-        skill_md.as_bytes(),
-        write,
-    )?;
-    replace_file_with(
-        root,
-        name,
-        &sidecar_path(root, name),
-        sidecar.as_bytes(),
-        write,
-    )?;
+    replace_skill(root, name, &skill_md, &sidecar)
+}
+
+/// Publish exactly the bytes checked against the skill size limit. Each file is
+/// replaced independently; callers retain the snapshot for pair-wise rollback.
+pub(crate) fn replace_skill(
+    root: &Path,
+    name: &str,
+    skill_md: &str,
+    sidecar_yaml: &str,
+) -> Result<(), StorageError> {
+    replace_skill_with(root, name, skill_md, sidecar_yaml, &mut write_bytes)
+}
+
+fn replace_skill_with(
+    root: &Path,
+    name: &str,
+    skill_md: &str,
+    sidecar_yaml: &str,
+    write: WriteBytes<'_>,
+) -> Result<(), StorageError> {
+    fs::create_dir_all(skill_dir(root, name))?;
+    for (path, content) in [
+        (skill_md_path(root, name), skill_md),
+        (sidecar_path(root, name), sidecar_yaml),
+    ] {
+        replace_file_with(root, name, &path, content.as_bytes(), write)?;
+    }
     Ok(())
 }
 
@@ -918,6 +919,28 @@ mod tests {
     }
 
     #[test]
+    fn update_publishes_exactly_the_measured_bytes() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        write_skill(
+            root,
+            "foo",
+            &fm_with("foo", "before"),
+            "old",
+            &SaturnSidecar::default(),
+            false,
+        )
+        .unwrap();
+        let md = "---\nname: foo\ndescription: 'new'\n---\nこんにちは";
+        let yaml = "updated_at: 200\n# keep formatting\n";
+        let expected = skill_total_size_after_update(root, "foo", md, yaml, &[]).unwrap();
+        replace_skill(root, "foo", md, yaml).unwrap();
+        assert_eq!(read_skill_md(root, "foo").unwrap(), md);
+        assert_eq!(fs::read_to_string(sidecar_path(root, "foo")).unwrap(), yaml);
+        assert_eq!(skill_total_size(root, "foo").unwrap(), expected);
+    }
+
+    #[test]
     fn write_refuses_overwrite_when_not_requested() {
         let tmp = TempDir::new().unwrap();
         ensure_root(tmp.path()).unwrap();
@@ -1274,13 +1297,11 @@ mod tests {
             let (root, entered, release) = (root.clone(), entered.clone(), release.clone());
             std::thread::spawn(move || {
                 let mut write = pause_first_write(entered, release);
-                write_skill_with(
+                replace_skill_with(
                     &root,
                     "foo",
-                    &fm_with("foo", "new"),
-                    "new body\n",
-                    &SaturnSidecar::default(),
-                    true,
+                    &render_skill_md(&fm_with("foo", "new"), "new body\n").unwrap(),
+                    &serde_norway::to_string(&SaturnSidecar::default()).unwrap(),
                     &mut write,
                 )
             })
@@ -1391,13 +1412,11 @@ mod tests {
             .unwrap();
         }
 
-        let error = write_skill_with(
+        let error = replace_skill_with(
             &root,
             "foo",
-            &fm_with("foo", "new"),
-            "new body\n",
-            &sidecar,
-            true,
+            &render_skill_md(&fm_with("foo", "new"), "new body\n").unwrap(),
+            &serde_norway::to_string(&sidecar).unwrap(),
             &mut |_, _| Err(std::io::Error::other("injected write failure")),
         )
         .unwrap_err();
