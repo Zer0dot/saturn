@@ -1,3 +1,4 @@
+use crate::ask_snapshot::Publisher;
 use crate::context;
 use crate::db::{self, Agent, Integration};
 use crate::events::{self, SystemEvent};
@@ -59,6 +60,7 @@ impl TurnEnd {
 
 struct ProviderRequest<'a> {
     agent: &'a Agent,
+    publisher: Option<&'a Publisher>,
     chat: &'a ChatRequest,
     options: &'a ChatOptions,
     tool_round: u32,
@@ -75,6 +77,49 @@ enum ProviderAttempt {
     Complete(StreamEnd, AdapterKind),
     Interrupted(InterruptCause),
     Failed(ProviderFailure),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum HistoryStep {
+    Ready,
+    Compact,
+    Project,
+}
+
+#[derive(Default)]
+struct MidTurnCompactions(u8);
+
+impl MidTurnCompactions {
+    const LIMIT: u8 = 2;
+
+    fn step(&mut self, over_budget: bool) -> HistoryStep {
+        if !over_budget {
+            self.0 = 0;
+            HistoryStep::Ready
+        } else if self.0 >= Self::LIMIT {
+            HistoryStep::Project
+        } else {
+            self.0 += 1;
+            HistoryStep::Compact
+        }
+    }
+
+    fn exhaust(&mut self) {
+        self.0 = Self::LIMIT;
+    }
+}
+
+fn rebuild_history(
+    agent_id: &str,
+    messages: &mut Vec<ChatMessage>,
+    compacted: Vec<ChatMessage>,
+    target: crate::media_capabilities::MediaTarget<'_>,
+    uploads_dir: &str,
+) {
+    // Preserve standing instructions; the DB tail may contain broken tool rounds.
+    messages.truncate(1);
+    messages.extend(compacted);
+    ExecutorContext::normalize_history_for_provider(agent_id, messages, target, uploads_dir);
 }
 
 impl ExecutorContext {
@@ -234,7 +279,9 @@ impl ExecutorContext {
                 self.emit_interrupt_notice(&agent.id, cause).await?;
                 return Ok(ControlFlow::Break(cause));
             }
-            crate::ask_snapshot::publish(&self.interrupt_map, &agent.id, messages);
+            if let Some(view) = request.publisher {
+                view.publish(messages);
+            }
             let failure = match self
                 .stream_provider_attempt(request, retry, interrupt_rx)
                 .await?
@@ -381,19 +428,17 @@ impl ExecutorContext {
                 }
             };
 
-            // First REAL item this attempt: genai's `Start` is synthetic
-            // (fires pre-I/O), so only content-bearing events count as
-            // progress that restores the status after a reconnect.
-            if let Some(Ok(ev)) = &next {
-                if super::llm_retry::is_stream_progress(ev) && retry.entered_reconnecting {
-                    super::llm_retry::exit_reconnecting(&self.pool, &self.events, &agent.id).await;
-                    retry.entered_reconnecting = false;
-                }
+            if let Some(Ok(event)) = &next {
+                retry
+                    .observe_stream(&self.pool, &self.events, &agent.id, event)
+                    .await;
             }
 
             match next {
                 Some(Ok(ChatStreamEvent::Chunk(chunk))) => {
-                    crate::ask_snapshot::text(&self.interrupt_map, &agent.id, &chunk.content);
+                    if let Some(view) = request.publisher {
+                        view.text(&chunk.content);
+                    }
                     full_response_text.push_str(&chunk.content);
                     chunk_buffer.push_str(&chunk.content);
                     chunk_count += 1;
@@ -503,10 +548,11 @@ impl ExecutorContext {
     /// Streams LLM responses and executes tool calls in a loop.
     pub(super) async fn run_tool_loop(
         &self,
-        (agent, approval_user, telegram_reply): (
+        (agent, approval_user, telegram_reply, publisher): (
             &Agent,
             Option<&str>,
             Option<&crate::db::TelegramReplyEvent>,
+            Option<&Publisher>,
         ),
         messages: &mut Vec<ChatMessage>,
         interrupt_rx: &mut watch::Receiver<Option<crate::interrupt::InterruptCause>>,
@@ -539,11 +585,7 @@ impl ExecutorContext {
         // trips the identical-failure breaker for any tool.
         let failed_call_cap = self.tools_config.failed_call_repeat_cap;
         let mut failed_call_counter: HashMap<u64, u32> = HashMap::new();
-        // Caps consecutive mid-turn compactions that leave the request over the
-        // trigger; past it, a bounded request projection is used. A round that
-        // fits resets the count.
-        let mut mid_turn_compactions: u32 = 0;
-        const MAX_MID_TURN_COMPACTIONS: u32 = 2;
+        let mut compactions = MidTurnCompactions::default();
         let mut continued = false;
         let mut blocked_writes = BlockedWrites::default();
 
@@ -596,14 +638,13 @@ impl ExecutorContext {
                 budget.saturating_add(1)
             };
             let compaction_trigger = self.compaction_trigger(budget);
-            if !(standing_overflow
+            let over_budget = standing_overflow
                 || aggregate_projected
                 || !bytes_fit
-                || prompt_tokens >= compaction_trigger)
-            {
-                mid_turn_compactions = 0;
-            } else {
-                if mid_turn_compactions >= MAX_MID_TURN_COMPACTIONS {
+                || prompt_tokens >= compaction_trigger;
+            match compactions.step(over_budget) {
+                HistoryStep::Ready => {}
+                HistoryStep::Project => {
                     if context::ingress::check_request(messages, &request_tools, budget).is_err() {
                         standing.install(messages, &request_tools, budget, self, true)?;
                         context::ingress::recover_request(
@@ -613,7 +654,8 @@ impl ExecutorContext {
                             self.archive(),
                         )?;
                     }
-                } else {
+                }
+                HistoryStep::Compact => {
                     info!(
                         agent_id = %agent.id,
                         tool_round,
@@ -626,19 +668,13 @@ impl ExecutorContext {
                         .await
                     {
                         Ok((compacted, preserved_appends)) => {
-                            // The system prompt is always at index 0.
-                            let system_msg = messages.first().cloned();
-                            messages.clear();
-                            if let Some(sys) = system_msg {
-                                messages.push(sys);
-                            }
-                            messages.extend(compacted);
-                            // The rebuilt tail comes straight from the DB and can
-                            // carry broken rounds or foreign call ids just like a
-                            // turn-start load.
-                            self.normalize_history_for_provider(&agent.id, messages)
-                                .await;
-                            mid_turn_compactions += 1;
+                            rebuild_history(
+                                &agent.id,
+                                messages,
+                                compacted,
+                                self.media_target().await,
+                                &self.uploads_dir,
+                            );
                             // History prefix changed — invalidate cached SKILLS section.
                             crate::skills::prompt_cache::invalidate(
                                 &self.skills_prompt_cache,
@@ -651,7 +687,6 @@ impl ExecutorContext {
                                 "Mid-turn compaction successful; continuing turn"
                             );
                             continue;
-                            // Fall through to the LLM call with the new history.
                         }
                         Err(context::CompactionError::SummaryInputTooLarge { .. }) => {
                             // Reduction failed to yield usable bounded context.
@@ -674,7 +709,7 @@ impl ExecutorContext {
                                 budget,
                                 self.archive(),
                             )?;
-                            mid_turn_compactions = MAX_MID_TURN_COMPACTIONS;
+                            compactions.exhaust();
                         }
                         Err(error @ context::CompactionError::Ingress(_)) => {
                             return Err(error.into())
@@ -752,6 +787,7 @@ impl ExecutorContext {
 
             let request = ProviderRequest {
                 agent,
+                publisher,
                 chat: &chat_req,
                 options: &options,
                 tool_round,
@@ -794,15 +830,9 @@ impl ExecutorContext {
                 Default::default()
             };
 
-            crate::ask_snapshot::tools(
-                &self.interrupt_map,
-                &agent.id,
-                messages,
-                &assistant_msg,
-                &tool_calls,
-                &[],
-                None,
-            );
+            if let Some(view) = publisher {
+                view.tools(messages, &assistant_msg, &tool_calls, &[], None);
+            }
 
             if tool_calls.is_empty() {
                 let finalization_guard = outcome_guard;
@@ -1127,22 +1157,22 @@ impl ExecutorContext {
                 )?;
                 let content = cap_tool_response(content, &call.fn_name);
                 tool_responses.push(ToolResponse::new(call.call_id.clone(), content));
-                let binary = (!pending_binary_parts.is_empty()).then(|| {
-                    super::message_builder::tool_binary_history_references(
-                        &pending_binary_parts,
-                        &self.uploads_dir,
-                        &pending_binary_src_paths,
-                    )
-                });
-                crate::ask_snapshot::tools(
-                    &self.interrupt_map,
-                    &agent.id,
-                    messages,
-                    &assistant_msg,
-                    &tool_calls,
-                    &tool_responses,
-                    binary,
-                );
+                if let Some(view) = publisher {
+                    let binary = (!pending_binary_parts.is_empty()).then(|| {
+                        super::message_builder::tool_binary_history_references(
+                            &pending_binary_parts,
+                            &self.uploads_dir,
+                            &pending_binary_src_paths,
+                        )
+                    });
+                    view.tools(
+                        messages,
+                        &assistant_msg,
+                        &tool_calls,
+                        &tool_responses,
+                        binary,
+                    );
+                }
             }
 
             // Save tool results (includes synthetic "interrupted" entries
@@ -1268,36 +1298,7 @@ impl ExecutorContext {
 
 #[cfg(test)]
 mod tests {
-    /// `streaming.rs` source truncated at the test module, so pin needles
-    /// can't match their own test code.
-    fn code_src() -> &'static str {
-        let src = include_str!("streaming.rs");
-        &src[..src.find("#[cfg(test)]").unwrap_or(src.len())]
-    }
-
-    /// Source-grep pin: only content-bearing events (`is_stream_progress`)
-    /// exit `reconnecting` — genai's synthetic `Start` fires before any I/O
-    /// and must not flip the status back to executing.
-    #[test]
-    fn reconnect_exit_gated_on_stream_progress() {
-        let src = code_src();
-        let gate = src
-            .find("llm_retry::is_stream_progress(")
-            .expect("progress gate must exist");
-        let exit = src
-            .find("llm_retry::exit_reconnecting(")
-            .expect("exit_reconnecting call must exist");
-        let dispatch = src.find("match next").expect("event dispatch must exist");
-        assert!(
-            gate < exit && exit < dispatch,
-            "exit_reconnecting must sit inside the progress-gate block, before dispatch"
-        );
-        assert_eq!(
-            src.matches("llm_retry::exit_reconnecting(").count(),
-            1,
-            "exactly one (gated) exit_reconnecting call expected"
-        );
-    }
+    use super::*;
 
     #[test]
     fn request_projection_guards_trailing_role_before_marking_cache() {
@@ -1315,39 +1316,58 @@ mod tests {
         assert!(last.options.as_ref().unwrap().cache_control.is_some());
     }
 
-    /// Source-grep pin: the mid-turn compaction rebuild must re-run history
-    /// normalization (the DB tail can carry broken tool rounds); deleting the
-    /// call compiles clean.
     #[test]
-    fn mid_turn_rebuild_normalizes_history() {
-        let src = code_src();
-        let extend = src
-            .find("messages.extend(compacted);")
-            .expect("mid-turn rebuild must exist");
-        let norm = src[extend..]
-            .find("normalize_history_for_provider(&agent.id, messages)")
-            .expect("rebuild must be followed by normalize_history_for_provider");
-        assert!(
-            norm < 600,
-            "normalize must run in the rebuild block, before the next LLM call"
+    fn mid_turn_rebuild_repairs_cross_provider_tool_rounds() {
+        let mut messages = vec![
+            ChatMessage::system("standing"),
+            ChatMessage::user("obsolete"),
+        ];
+        let raw_id = "functions.read_file:0";
+        let call = genai::chat::ToolCall {
+            call_id: raw_id.into(),
+            fn_name: "read_file".into(),
+            fn_arguments: serde_json::json!({}),
+            thought_signatures: None,
+        };
+        let compacted = vec![
+            ChatMessage::user("summary"),
+            ChatMessage::from(vec![call]),
+            ChatMessage::user("concurrent input"),
+            ChatMessage::from(ToolResponse::new(raw_id, "observed")),
+        ];
+        rebuild_history(
+            "agent",
+            &mut messages,
+            compacted,
+            "anthropic::claude-sonnet-4-6".into(),
+            "",
         );
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[0].content.first_text(), Some("standing"));
+        assert_eq!(messages[1].content.first_text(), Some("summary"));
+        let ContentPart::ToolCall(call) = &messages[2].content.parts()[0] else {
+            panic!("missing call")
+        };
+        let ContentPart::ToolResponse(result) = &messages[3].content.parts()[0] else {
+            panic!("unpaired tool response")
+        };
+        assert_ne!(call.call_id, raw_id);
+        assert_eq!(result.call_id, call.call_id);
+        assert_eq!(result.content, "observed");
+        assert_eq!(messages[4].content.first_text(), Some("concurrent input"));
     }
 
-    /// Source-grep pin: a cap of 1 would abort after the first compaction.
     #[test]
-    fn mid_turn_compaction_cap_permits_two_compactions_before_abort() {
-        let src = include_str!("streaming.rs");
-        assert!(
-            src.contains("const MAX_MID_TURN_COMPACTIONS: u32 = 2;"),
-            "MAX_MID_TURN_COMPACTIONS must remain 2 — the abort fires only \
-             when `mid_turn_compactions >= MAX_MID_TURN_COMPACTIONS`, so a \
-             cap of 1 aborts after the FIRST compaction (off-by-one)."
-        );
-        // Also pin `>=` — changing to `>` would silently permit a third compaction.
-        assert!(
-            src.contains("mid_turn_compactions >= MAX_MID_TURN_COMPACTIONS"),
-            "abort condition must remain `>=` — `>` would let one extra \
-             compaction slip past the cap each turn"
-        );
+    fn repeated_overflow_projects_after_two_compactions_until_a_round_fits() {
+        use HistoryStep::{Compact, Project, Ready};
+        let mut budget = MidTurnCompactions::default();
+        assert_eq!(budget.step(true), Compact);
+        assert_eq!(budget.step(true), Compact);
+        assert_eq!(budget.step(true), Project);
+        assert_eq!(budget.step(true), Project);
+        assert_eq!(budget.step(false), Ready);
+        assert_eq!(budget.step(true), Compact);
+        budget.exhaust();
+        assert_eq!(budget.step(true), Project);
     }
 }

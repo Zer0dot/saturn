@@ -11,7 +11,11 @@ pub(crate) struct ActiveAskContext {
 }
 
 pub(crate) fn public_history(messages: &[ChatMessage]) -> Vec<ChatMessage> {
-    public_history_with_metadata(messages.iter().cloned().map(|message| (message, ())))
+    project(messages.iter().cloned())
+}
+
+fn project(messages: impl Iterator<Item = ChatMessage>) -> Vec<ChatMessage> {
+    public_history_with_metadata(messages.map(|message| (message, ())))
         .into_iter()
         .map(|(message, ())| message)
         .collect()
@@ -26,18 +30,17 @@ pub(crate) fn public_history_with_metadata<T>(
         .filter_map(|(message, metadata)| {
             let parts: Vec<_> = message
                 .content
-                .parts()
-                .iter()
+                .into_parts()
+                .into_iter()
                 .filter_map(|part| match part {
                     ContentPart::ReasoningContent(_)
                     | ContentPart::ThoughtSignature(_)
                     | ContentPart::Custom(_) => None,
-                    ContentPart::ToolCall(call) => {
-                        let mut call = call.clone();
+                    ContentPart::ToolCall(mut call) => {
                         call.thought_signatures = None;
                         Some(ContentPart::ToolCall(call))
                     }
-                    other => Some(other.clone()),
+                    other => Some(other),
                 })
                 .collect();
             if parts.is_empty() {
@@ -78,10 +81,9 @@ pub(crate) fn public_history_with_metadata<T>(
     history
 }
 
-fn context(
-    map: &crate::InterruptMap,
-    agent_id: &str,
-) -> Option<std::sync::Arc<std::sync::Mutex<Option<ActiveAskContext>>>> {
+type SharedContext = std::sync::Arc<std::sync::Mutex<Option<ActiveAskContext>>>;
+
+fn context(map: &crate::InterruptMap, agent_id: &str) -> Option<SharedContext> {
     map.lock()
         .unwrap()
         .get(agent_id)
@@ -100,53 +102,72 @@ pub(crate) fn capture(map: &crate::InterruptMap, agent_id: &str) -> Option<Vec<C
     Some(messages)
 }
 
-/// The fork builds its own standing prompt; retain other system history rows.
-pub(crate) fn publish(map: &crate::InterruptMap, agent_id: &str, messages: &[ChatMessage]) {
-    if let Some(context) = context(map, agent_id) {
-        *context.lock().unwrap() = Some(ActiveAskContext {
-            history: public_history(messages.get(1..).unwrap_or_default()),
+/// Bound to one turn: a late writer must not publish into its successor.
+pub(crate) struct Publisher(SharedContext);
+
+impl Publisher {
+    pub(crate) fn for_turn(
+        map: &crate::InterruptMap,
+        agent_id: &str,
+        ephemeral_parent_id: Option<&str>,
+    ) -> Option<Self> {
+        if ephemeral_parent_id.is_some() {
+            return None;
+        }
+        context(map, agent_id).map(Self)
+    }
+
+    /// The fork builds its own standing prompt; retain other system history rows.
+    pub(crate) fn publish(&self, messages: &[ChatMessage]) {
+        self.replace(messages.iter().skip(1).cloned());
+    }
+
+    fn replace(&self, messages: impl Iterator<Item = ChatMessage>) {
+        let history = project(messages);
+        *self.0.lock().unwrap() = Some(ActiveAskContext {
+            history,
             partial_text: String::new(),
         });
     }
-}
 
-pub(crate) fn text(map: &crate::InterruptMap, agent_id: &str, delta: &str) {
-    if let Some(context) = context(map, agent_id) {
-        if let Some(context) = context.lock().unwrap().as_mut() {
+    pub(crate) fn text(&self, delta: &str) {
+        if let Some(context) = self.0.lock().unwrap().as_mut() {
             context.partial_text.push_str(delta);
         }
     }
-}
 
-/// Unknown tool effects remain explicit, balanced history, not executable work.
-pub(crate) fn tools(
-    map: &crate::InterruptMap,
-    agent_id: &str,
-    messages: &[ChatMessage],
-    assistant: &ChatMessage,
-    calls: &[ToolCall],
-    responses: &[ToolResponse],
-    binary: Option<ChatMessage>,
-) {
-    let mut view = messages.to_vec();
-    view.push(assistant.clone());
-    for call in calls {
-        let response = responses
-            .iter()
-            .find(|response| response.call_id == call.call_id)
-            .cloned()
-            .unwrap_or_else(|| {
-                ToolResponse::new(
-                    call.call_id.clone(),
-                    "[Ask snapshot: this tool call has no observed result yet. Its effects are unknown; do not replay it.]",
-                )
-            });
-        view.push(ChatMessage::from(response));
+    /// Unknown tool effects remain explicit, balanced history, not executable work.
+    pub(crate) fn tools(
+        &self,
+        messages: &[ChatMessage],
+        assistant: &ChatMessage,
+        calls: &[ToolCall],
+        responses: &[ToolResponse],
+        binary: Option<ChatMessage>,
+    ) {
+        let results = calls.iter().map(|call| {
+            let response = responses
+                .iter()
+                .find(|response| response.call_id == call.call_id)
+                .cloned()
+                .unwrap_or_else(|| {
+                    ToolResponse::new(
+                        call.call_id.clone(),
+                        "[Ask snapshot: this tool call has no observed result yet. Its effects are unknown; do not replay it.]",
+                    )
+                });
+            ChatMessage::from(response)
+        });
+        self.replace(
+            messages
+                .iter()
+                .chain([assistant])
+                .skip(1)
+                .cloned()
+                .chain(results)
+                .chain(binary),
+        );
     }
-    if let Some(binary) = binary {
-        view.push(binary);
-    }
-    publish(map, agent_id, &view);
 }
 
 #[cfg(test)]
@@ -161,6 +182,18 @@ mod tests {
         let (sender, receiver) = tokio::sync::watch::channel(None);
         map.lock().unwrap().insert("receiver".into(), sender.into());
         (map, receiver)
+    }
+
+    #[test]
+    fn only_the_registered_persistent_turn_can_publish() {
+        let (map, _) = turn();
+        assert!(Publisher::for_turn(&map, "receiver", Some("parent")).is_none());
+        assert!(Publisher::for_turn(&map, "absent", None).is_none());
+        let previous = Publisher::for_turn(&map, "receiver", None).unwrap();
+        let (sender, _receiver) = tokio::sync::watch::channel(None);
+        map.lock().unwrap().insert("receiver".into(), sender.into());
+        previous.publish(&[ChatMessage::system("first"), ChatMessage::user("old")]);
+        assert!(capture(&map, "receiver").is_none());
     }
 
     #[test]
@@ -179,10 +212,11 @@ mod tests {
                 ),
             ])),
         ];
-        publish(&map, "receiver", &messages);
-        text(&map, "receiver", "partial public text");
+        let publisher = Publisher::for_turn(&map, "receiver", None).unwrap();
+        publisher.publish(&messages);
+        publisher.text("partial public text");
         let frozen = capture(&map, "receiver").unwrap();
-        text(&map, "receiver", " later output");
+        publisher.text(" later output");
         let json = serde_json::to_string(&frozen).unwrap();
         assert!(json.contains("active input") && json.contains("partial public text"));
         for private in [
@@ -219,9 +253,7 @@ mod tests {
                 .map(ContentPart::ToolCall)
                 .collect::<Vec<_>>(),
         ));
-        tools(
-            &map,
-            "receiver",
+        Publisher::for_turn(&map, "receiver", None).unwrap().tools(
             &[ChatMessage::system("identity"), ChatMessage::user("input")],
             &assistant,
             &calls,

@@ -487,7 +487,14 @@ impl ExecutorContext {
             }
         }
 
-        crate::ask_snapshot::publish(&self.interrupt_map, &agent.id, &messages);
+        let publisher = crate::ask_snapshot::Publisher::for_turn(
+            &self.interrupt_map,
+            &agent.id,
+            agent.ephemeral_parent_id.as_deref(),
+        );
+        if let Some(view) = &publisher {
+            view.publish(&messages);
+        }
 
         let telegram_reply = telegram_reply::for_batch(&self.pool, agent, &batch).await;
         let mut end = self
@@ -496,6 +503,7 @@ impl ExecutorContext {
                     agent,
                     tool_approval_retry::turn_user(agent, &batch),
                     telegram_reply.as_ref(),
+                    publisher.as_ref(),
                 ),
                 &mut messages,
                 interrupt_rx,

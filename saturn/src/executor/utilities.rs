@@ -538,8 +538,12 @@ impl ExecutorContext {
             super::llm_retry::RetryScope::Turn,
         )
         .await?;
-        self.normalize_history_for_provider(agent_id, &mut history)
-            .await;
+        Self::normalize_history_for_provider(
+            agent_id,
+            &mut history,
+            self.media_target().await,
+            &self.uploads_dir,
+        );
         Ok(history)
     }
 
@@ -772,10 +776,11 @@ impl ExecutorContext {
     /// Make loaded history safe for the outgoing provider: repair tool rounds,
     /// normalize legacy binaries, then rewrite strict Anthropic call ids. Must
     /// run before both turn requests and compaction requests.
-    pub(super) async fn normalize_history_for_provider(
-        &self,
+    pub(super) fn normalize_history_for_provider(
         agent_id: &str,
         messages: &mut Vec<ChatMessage>,
+        target: crate::media_capabilities::MediaTarget<'_>,
+        uploads_dir: &str,
     ) {
         let repairs = normalize_tool_rounds(messages);
         if repairs.total() > 0 {
@@ -790,8 +795,8 @@ impl ExecutorContext {
         }
         let binary_replacements = super::message_builder::normalize_replayed_binaries_for_provider(
             messages,
-            self.media_target().await,
-            &self.uploads_dir,
+            target,
+            uploads_dir,
         );
         if binary_replacements > 0 {
             tracing::warn!(
@@ -801,7 +806,7 @@ impl ExecutorContext {
             );
         }
         let target_is_anthropic = matches!(
-            genai::adapter::AdapterKind::from_model(self.model.as_str()),
+            genai::adapter::AdapterKind::from_model(target.model),
             Ok(genai::adapter::AdapterKind::Anthropic)
         );
         let id_rewrites = sanitize_tool_call_ids_for_provider(messages, target_is_anthropic);

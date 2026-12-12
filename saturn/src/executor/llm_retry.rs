@@ -255,6 +255,32 @@ pub struct RetryState {
     pub entered_reconnecting: bool,
 }
 
+impl RetryState {
+    pub(super) async fn observe_stream(
+        &mut self,
+        pool: &SqlitePool,
+        events: &broadcast::Sender<SystemEvent>,
+        agent_id: &str,
+        event: &genai::chat::ChatStreamEvent,
+    ) {
+        if is_stream_progress(event) {
+            self.progress(pool, events, agent_id).await;
+        }
+    }
+
+    async fn progress(
+        &mut self,
+        pool: &SqlitePool,
+        events: &broadcast::Sender<SystemEvent>,
+        agent_id: &str,
+    ) {
+        if self.entered_reconnecting {
+            exit_reconnecting(pool, events, agent_id).await;
+            self.entered_reconnecting = false;
+        }
+    }
+}
+
 /// CAS Executing→Reconnecting + SSE. A lost CAS (raced terminate) skips
 /// the event; DB errors degrade to a warn — never kill the turn over it.
 pub async fn enter_reconnecting(
@@ -368,10 +394,7 @@ where
         };
         match result {
             Ok(value) => {
-                if state.entered_reconnecting {
-                    exit_reconnecting(pool, events, agent_id).await;
-                    state.entered_reconnecting = false;
-                }
+                state.progress(pool, events, agent_id).await;
                 return Ok(value);
             }
             Err(error) => {
@@ -483,12 +506,10 @@ mod tests {
         assert!(text.contains("Retrying"), "retry framing: {text}");
     }
 
-    /// A 500-loop must not append one notice row + SSE per attempt — one
-    /// per reconnecting episode, re-armed only by real stream progress.
-    /// A live interrupt makes backoff_wait return without sleeping; clearing
-    /// it between calls keeps the retry classifier itself under test.
     #[tokio::test]
     async fn retry_loop_posts_one_notice_per_reconnecting_episode() {
+        use genai::chat::{ChatStreamEvent, StreamChunk};
+
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         db::run_migrations(&pool).await.unwrap();
         let agent = db::create_agent(&pool, "Scribe", None, None, None, None, None, None, false)
@@ -507,38 +528,43 @@ mod tests {
         let (itx, mut irx) = watch::channel::<Option<InterruptCause>>(None);
         let mut state = RetryState::default();
 
-        for _ in 0..3 {
-            let signal = itx.clone();
-            let wake = tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-                signal.send(Some(InterruptCause::OperatorStop)).unwrap();
-            });
-            let out =
-                llm_failure_backoff(&pool, &tx, &agent.id, http_error(503), &mut state, &mut irx)
-                    .await
-                    .unwrap();
-            assert_eq!(out, Some(InterruptCause::OperatorStop));
-            wake.await.unwrap();
+        for failure in 1..=3 {
+            let mut backoff = Box::pin(llm_failure_backoff(
+                &pool,
+                &tx,
+                &agent.id,
+                http_error(503),
+                &mut state,
+                &mut irx,
+            ));
+            // Interrupt only after the retry has passed its entry check.
+            assert!(futures::poll!(&mut backoff).is_pending());
+            itx.send(Some(InterruptCause::OperatorStop)).unwrap();
+            assert_eq!(backoff.await.unwrap(), Some(InterruptCause::OperatorStop));
             itx.send(None).unwrap();
             irx.borrow_and_update();
+            assert_eq!(state.attempt, failure);
+            if failure != 2 {
+                continue;
+            }
+            state
+                .observe_stream(&pool, &tx, &agent.id, &ChatStreamEvent::Start)
+                .await;
+            assert!(state.entered_reconnecting);
+            assert_eq!(
+                db::get_agent_status(&pool, &agent.id).await.unwrap(),
+                Some(db::AgentStatus::Reconnecting)
+            );
+            let chunk = ChatStreamEvent::Chunk(StreamChunk {
+                content: "ready".into(),
+            });
+            state.observe_stream(&pool, &tx, &agent.id, &chunk).await;
+            assert!(!state.entered_reconnecting);
+            assert_eq!(
+                db::get_agent_status(&pool, &agent.id).await.unwrap(),
+                Some(db::AgentStatus::Executing)
+            );
         }
-        // Stream progress ends the episode — the real exit path, then the
-        // flag reset mirroring streaming.rs's progress gate.
-        exit_reconnecting(&pool, &tx, &agent.id).await;
-        state.entered_reconnecting = false;
-        state.attempt = 0;
-        let signal = itx.clone();
-        let wake = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-            signal.send(Some(InterruptCause::OperatorStop)).unwrap();
-        });
-        assert_eq!(
-            llm_failure_backoff(&pool, &tx, &agent.id, http_error(503), &mut state, &mut irx,)
-                .await
-                .unwrap(),
-            Some(InterruptCause::OperatorStop)
-        );
-        wake.await.unwrap();
 
         let rows = db::get_history_entries(&pool, &agent.id, 50, 0, db::HistoryOrder::Asc)
             .await
