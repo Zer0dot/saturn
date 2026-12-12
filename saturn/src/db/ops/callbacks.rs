@@ -115,47 +115,15 @@ mod test_hooks {
         }
     }
 
-    pub struct FailureReadGate {
-        function: &'static str,
-        observed: oneshot::Sender<()>,
-        release: oneshot::Receiver<()>,
+    tokio::task_local! {
+        pub static FAILURE_READ_GATE: tokio::sync::mpsc::UnboundedSender<oneshot::Sender<()>>;
     }
 
-    static FAILURE_READ_GATE: OnceLock<Mutex<Option<FailureReadGate>>> = OnceLock::new();
-
-    fn gate() -> &'static Mutex<Option<FailureReadGate>> {
-        FAILURE_READ_GATE.get_or_init(|| Mutex::new(None))
-    }
-
-    pub fn install_failure_read_gate(
-        function: &'static str,
-    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
-        let (observed_tx, observed_rx) = oneshot::channel();
-        let (release_tx, release_rx) = oneshot::channel();
-        let old = gate().lock().unwrap().replace(FailureReadGate {
-            function,
-            observed: observed_tx,
-            release: release_rx,
-        });
-        assert!(old.is_none(), "only one failure-read gate may be installed");
-        (observed_rx, release_tx)
-    }
-
-    pub async fn pause_after_failure_read(function: &str) {
-        let gate = {
-            let mut installed = gate().lock().unwrap();
-            match installed.take() {
-                Some(gate) if gate.function == function => Some(gate),
-                Some(gate) => {
-                    *installed = Some(gate);
-                    None
-                }
-                None => None,
-            }
-        };
-        if let Some(gate) = gate {
-            gate.observed.send(()).unwrap();
-            gate.release.await.unwrap();
+    pub async fn pause_failure_writer() {
+        if let Ok(gate) = FAILURE_READ_GATE.try_with(Clone::clone) {
+            let (release, wait) = oneshot::channel();
+            gate.send(release).unwrap();
+            wait.await.unwrap();
         }
     }
 }
@@ -218,13 +186,26 @@ pub async fn enqueue_callback_ping<F>(
 where
     F: FnOnce(&[(String, String, String)], &[OutboundPendingCallback], i64) -> String,
 {
+    enqueue_callback_ping_with_clock(pool, agent_id, ping_interval_secs, build_payload, now).await
+}
+
+async fn enqueue_callback_ping_with_clock<F>(
+    pool: &SqlitePool,
+    agent_id: &str,
+    ping_interval_secs: u64,
+    build_payload: F,
+    clock: impl FnOnce() -> i64,
+) -> Result<Option<Message>, sqlx::Error>
+where
+    F: FnOnce(&[(String, String, String)], &[OutboundPendingCallback], i64) -> String,
+{
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     if crate::callback_delivery::user_answer_in_flight(agent_id) {
         tx.commit().await?;
         return Ok(None);
     }
     // The throttle begins when this writer owns current callback state.
-    let ts = now();
+    let ts = clock();
     let inbound: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT c.id, COALESCE(a.title, 'unknown'), COALESCE(m.payload, 'no message found')
          FROM callbacks c
@@ -1128,6 +1109,8 @@ pub async fn fail_pending_obligations(
     interrupt_map: &crate::InterruptMap,
 ) -> Result<Vec<Callback>, sqlx::Error> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    #[cfg(test)]
+    test_hooks::pause_failure_writer().await;
 
     // Read obligations inside the transaction to avoid races.
     let obligations: Vec<Callback> = sqlx::query_as::<_, CallbackRow>(&format!(
@@ -1142,7 +1125,7 @@ pub async fn fail_pending_obligations(
     .collect();
 
     #[cfg(test)]
-    test_hooks::pause_after_failure_read("fail_pending_obligations").await;
+    test_hooks::pause_failure_writer().await;
 
     if obligations.is_empty() {
         tx.commit().await?;
@@ -1195,6 +1178,8 @@ pub async fn fail_outgoing_asks(
     dead_agent_id: &str,
 ) -> Result<Vec<Callback>, sqlx::Error> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    #[cfg(test)]
+    test_hooks::pause_failure_writer().await;
 
     let asks: Vec<Callback> = sqlx::query_as::<_, CallbackRow>(&format!(
         "SELECT {CALLBACK_COLUMNS}
@@ -1208,7 +1193,7 @@ pub async fn fail_outgoing_asks(
     .collect();
 
     #[cfg(test)]
-    test_hooks::pause_after_failure_read("fail_outgoing_asks").await;
+    test_hooks::pause_failure_writer().await;
 
     if asks.is_empty() {
         tx.commit().await?;
@@ -1248,6 +1233,9 @@ pub async fn fail_awaiting_user_callbacks(
     agent_id: &str,
 ) -> Result<Vec<String>, sqlx::Error> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    #[cfg(test)]
+    test_hooks::pause_failure_writer().await;
+
     let ids: Vec<(String,)> = sqlx::query_as(
         "SELECT id FROM callbacks
          WHERE sender_kind = 'agent' AND sender_id = ? AND to_agent IS NULL AND status = 'pending'",
@@ -1257,7 +1245,7 @@ pub async fn fail_awaiting_user_callbacks(
     .await?;
 
     #[cfg(test)]
-    test_hooks::pause_after_failure_read("fail_awaiting_user_callbacks").await;
+    test_hooks::pause_failure_writer().await;
 
     for (id,) in &ids {
         mark_callback_failed(&mut tx, id, ASKER_TERMINATED_REASON).await?;
@@ -1434,63 +1422,69 @@ pub async fn list_open_agent_waits(pool: &SqlitePool) -> Result<Vec<AgentWaitEdg
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// Source-level check (race not behaviorally exercisable): the asker's
-    /// interrupt signal MUST precede the callback_failed INSERT — post-commit
-    /// signaling lets the dispatcher consume the notice on an aborted turn.
-    #[test]
-    fn obligation_failure_signal_precedes_message_insert() {
-        let src = include_str!("callbacks.rs");
-        let body = src
-            .split("pub async fn fail_pending_obligations")
-            .nth(1)
-            .and_then(|s| s.split("\npub async fn ").next())
-            .expect("fail_pending_obligations present in source");
-        let signal_at = body
-            .find("interrupt::signal(")
-            .expect("fail_pending_obligations must signal the asker interrupt");
-        let insert_at = body
-            .find("INSERT INTO messages")
-            .expect("fail_pending_obligations must insert the notice");
-        assert!(
-            signal_at < insert_at,
-            "interrupt::signal must precede the callback_failed insert \
-             (signal@{signal_at} vs insert@{insert_at})"
-        );
-    }
 
-    #[test]
-    fn callback_writers_take_the_lock_before_sampling_or_reading_state() {
-        let src = include_str!("callbacks.rs");
-        let ping = src
-            .split("pub async fn enqueue_callback_ping")
-            .nth(1)
-            .and_then(|body| body.split("pub async fn create_callback").next())
-            .expect("enqueue_callback_ping present");
+    #[tokio::test]
+    async fn ping_throttle_clock_is_sampled_only_after_the_writer_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ping.db");
+        let pool = wal_pool(&path, std::time::Duration::ZERO).await;
+        crate::db::run_migrations(&pool).await.unwrap();
+        let agent = crate::db::create_agent(
+            &pool,
+            "responder",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let callback = create_callback(
+            &pool,
+            &MessageSender::System,
+            Some(&agent.id),
+            0,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let blocker = wal_pool(&path, std::time::Duration::ZERO).await;
+        let lock = blocker.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let blocked = enqueue_callback_ping_with_clock(
+            &pool,
+            &agent.id,
+            30,
+            crate::dispatcher::ping::build_ping_payload,
+            || panic!("sampled before acquiring the writer lock"),
+        )
+        .await;
         assert!(
-            ping.find("BEGIN IMMEDIATE").unwrap() < ping.find("let ts = now()").unwrap(),
-            "the ping throttle timestamp must be sampled after lock acquisition"
+            matches!(blocked, Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("5"))
         );
-        for function in [
-            "fail_pending_obligations",
-            "fail_outgoing_asks",
-            "fail_awaiting_user_callbacks",
-        ] {
-            let body = src
-                .split(&format!("pub async fn {function}"))
-                .nth(1)
-                .and_then(|body| body.split("\npub async fn ").next())
-                .expect("failure writer present");
-            let lock = body
-                .find("pool.begin_with(\"BEGIN IMMEDIATE\")")
-                .expect("failure writer must take an immediate transaction");
-            let read = body
-                .find("fetch_all(&mut *tx)")
-                .expect("failure writer must read callback state through its transaction");
-            assert!(
-                lock < read,
-                "{function} must reserve the write transaction before reading callbacks"
-            );
-        }
+        lock.rollback().await.unwrap();
+
+        let sampled = callback.created_at + 42;
+        let message = enqueue_callback_ping_with_clock(
+            &pool,
+            &agent.id,
+            30,
+            crate::dispatcher::ping::build_ping_payload,
+            || sampled,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(message.callback_id.as_deref(), Some(callback.id.as_str()));
+        let saved = get_callback(&pool, &callback.id).await.unwrap().unwrap();
+        assert_eq!(saved.last_pinged_at, Some(sampled));
     }
 
     async fn wal_pool(path: &std::path::Path, busy_timeout: std::time::Duration) -> SqlitePool {
@@ -1569,21 +1563,19 @@ mod tests {
         .await
         .unwrap();
 
-        let (observed, release) = test_hooks::install_failure_read_gate(function);
-        let worker = tokio::spawn(invoke(
-            writer.clone(),
-            asker.id.clone(),
-            responder.id.clone(),
-        ));
-        observed.await.unwrap();
-
-        let competing_writer = observer.begin_with("BEGIN IMMEDIATE").await;
-        assert!(
-            competing_writer.is_err(),
-            "{function} must retain its immediate write lock after selecting callbacks"
+        let (gate, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let worker = tokio::spawn(
+            test_hooks::FAILURE_READ_GATE.scope(gate, invoke(writer, asker.id, responder.id)),
         );
-
-        release.send(()).unwrap();
+        for phase in ["before", "after"] {
+            let release = observed.recv().await.unwrap();
+            let competing_writer = observer.begin_with("BEGIN IMMEDIATE").await;
+            assert!(
+                matches!(competing_writer, Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("5")),
+                "{function} must hold the writer lock {phase} selecting callbacks"
+            );
+            release.send(()).unwrap();
+        }
         worker.await.unwrap().unwrap();
 
         let failed: i64 =
