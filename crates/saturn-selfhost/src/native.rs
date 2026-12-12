@@ -851,7 +851,7 @@ pub fn up(
     if persist {
         persist_mode(&cfg.data_dir, Mode::Native)?;
     }
-    crate::commands::rotate_prev_log(&plan.log);
+    crate::logs::rotate_prev_log(&plan.log);
     for m in &cfg.mounts {
         eprintln!(
             "note: agents run as you and are pointed at {}",
@@ -1111,10 +1111,6 @@ pub fn status(cfg: &Config) -> Result<()> {
     );
     println!("{}", crate::commands::launcher_line());
     Ok(())
-}
-
-pub fn logs(cfg: &Config, lines: usize, follow: bool) -> Result<()> {
-    crate::commands::tail_log(&Layout::new(&cfg.data_dir).log_file(), lines, follow)
 }
 
 /// Self-update the launcher, then install the bundle the resulting launcher

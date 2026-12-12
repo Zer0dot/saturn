@@ -16,6 +16,7 @@ mod image;
 mod image_custody;
 #[cfg(feature = "libkrun")]
 mod libkrun;
+mod logs;
 mod mounts;
 mod native;
 mod netcfg;
@@ -303,11 +304,12 @@ fn main() -> Result<()> {
             }
         }
         Command::Logs { lines, follow } => {
-            if is_native()? {
-                native::logs(&cfg, lines, follow)
+            let path = if is_native()? {
+                native::Layout::new(&cfg.data_dir).log_file()
             } else {
-                commands::logs(&cfg, lines, follow)
-            }
+                cfg.log_file()
+            };
+            Ok(logs::tail(&path, lines, follow)?)
         }
         Command::Update => {
             if is_native()? {
