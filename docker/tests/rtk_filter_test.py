@@ -72,24 +72,48 @@ class AdapterTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(list(other.iterdir()), [])
 
+
+class RetentionTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.ws = pathlib.Path(temp.name)
+        self.fd = os.open(self.ws, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, self.fd)
+
+    def test_evict_whole_captures(self):
+        for cause in ("expiry", "quota"):
+            with self.subTest(cause=cause):
+                for extension in ("stdout", "stderr", "json"):
+                    (self.ws / ("a" * 32 + "." + extension)).write_bytes(b"abc")
+                first = self.ws / ("a" * 32 + ".stdout")
+                age = module.RETENTION + 60 if cause == "expiry" else 60
+                os.utime(first, (time.time() - age,) * 2)
+                module.prune(self.fd, 0 if cause == "expiry" else module.MAX_DISK - 8)
+                self.assertEqual(list(self.ws.iterdir()), [])
+
+    def test_exact_fit_and_oversized_capture_preserve_existing_files(self):
+        recent = self.ws / ("b" * 32 + ".stdout")
+        recent.write_bytes(b"keep")
+        module.prune(self.fd, module.MAX_DISK - 4)
+        with self.assertRaises(ValueError):
+            module.prune(self.fd, module.MAX_DISK + 1)
+        self.assertEqual(recent.read_bytes(), b"keep")
+
     def test_output_quota_retention_and_unrelated_files(self):
-        fd = os.open(self.ws, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            old = "a" * 32 + ".stdout"
-            recent = "b" * 32 + ".stdout"
-            (self.ws / old).write_bytes(b"old")
-            os.utime(self.ws / old, (time.time()-module.RETENTION-1,)*2)
-            with (self.ws / recent).open("wb") as f:
-                f.truncate(module.MAX_DISK)
-            (self.ws / "unrelated").write_text("keep")
-            (self.ws / ("c"*32 + ".stderr")).symlink_to(self.ws / "unrelated")
-            module.prune(fd, 100)
-            self.assertFalse((self.ws / old).exists())
-            self.assertFalse((self.ws / recent).exists())
-            self.assertEqual((self.ws / "unrelated").read_text(), "keep")
-            self.assertTrue((self.ws / ("c"*32 + ".stderr")).is_symlink())
-        finally:
-            os.close(fd)
+        old = "a" * 32 + ".stdout"
+        recent = "b" * 32 + ".stdout"
+        (self.ws / old).write_bytes(b"old")
+        os.utime(self.ws / old, (time.time() - module.RETENTION - 1,) * 2)
+        with (self.ws / recent).open("wb") as f:
+            f.truncate(module.MAX_DISK)
+        (self.ws / "unrelated").write_text("keep")
+        (self.ws / ("c" * 32 + ".stderr")).symlink_to(self.ws / "unrelated")
+        module.prune(self.fd, 100)
+        self.assertFalse((self.ws / old).exists())
+        self.assertFalse((self.ws / recent).exists())
+        self.assertEqual((self.ws / "unrelated").read_text(), "keep")
+        self.assertTrue((self.ws / ("c" * 32 + ".stderr")).is_symlink())
 
 
 if __name__ == "__main__":

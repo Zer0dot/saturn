@@ -37,24 +37,28 @@ def private_dir(parent, name):
 
 
 def prune(fd, incoming):
-    entries = []
-    now = time.time()
+    if incoming > MAX_DISK:
+        raise ValueError("capture exceeds output quota")
+
+    captures = {}
+    size = incoming
     for name in os.listdir(fd):
         if not ARTIFACT.fullmatch(name):
             continue
         info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-        if not stat.S_ISREG(info.st_mode):
-            continue
-        if now - info.st_mtime > RETENTION:
-            os.unlink(name, dir_fd=fd)
-        else:
-            entries.append((info.st_mtime, name, info.st_size))
-    size = sum(item[2] for item in entries)
-    for _, name, length in sorted(entries):
-        if size + incoming <= MAX_DISK:
+        if stat.S_ISREG(info.st_mode):
+            capture = name.partition(".")[0]
+            captures.setdefault(capture, []).append((info.st_mtime, name, info.st_size))
+            size += info.st_size
+
+    # A descriptor is only useful while both original streams remain.
+    cutoff = time.time() - RETENTION
+    for oldest, files in sorted((min(group)[0], group) for group in captures.values()):
+        if oldest >= cutoff and size <= MAX_DISK:
             break
-        os.unlink(name, dir_fd=fd)
-        size -= length
+        for _, name, length in files:
+            os.unlink(name, dir_fd=fd)
+            size -= length
 
 
 def save(fd, name, data):
