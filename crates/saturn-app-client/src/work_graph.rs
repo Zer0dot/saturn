@@ -47,8 +47,13 @@ pub struct WorkGraph {
     /// Keyed by callback id; several callbacks may join the same pair.
     edges: BTreeMap<String, WorkEdge>,
     fetch: u64,
-    /// Callbacks resolved since the latest `begin_fetch`, masked out of its response.
-    resolved_since_fetch: HashSet<String>,
+    pending: Option<Removals>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Removals {
+    callbacks: HashSet<String>,
+    agents: HashSet<String>,
 }
 
 impl WorkGraph {
@@ -61,19 +66,29 @@ impl WorkGraph {
     /// Start a refetch. Only the newest ticket's response is applied.
     pub fn begin_fetch(&mut self) -> FetchTicket {
         self.fetch += 1;
-        self.resolved_since_fetch.clear();
+        self.pending = Some(Removals::default());
         FetchTicket(self.fetch)
     }
 
-    /// Apply a fetched snapshot. Returns false (no change) for a superseded ticket.
+    pub fn cancel_fetch(&mut self, ticket: FetchTicket) {
+        if ticket.0 == self.fetch {
+            self.pending = None;
+        }
+    }
+
+    /// Only the latest outstanding ticket can publish a snapshot.
     pub fn apply_snapshot(&mut self, ticket: FetchTicket, mut snapshot: WorkSnapshot) -> bool {
         if ticket.0 != self.fetch {
             return false;
         }
-        let resolved = std::mem::take(&mut self.resolved_since_fetch);
-        snapshot
-            .edges
-            .retain(|edge| !resolved.contains(&edge.callback_id));
+        let Some(removed) = self.pending.take() else {
+            return false;
+        };
+        snapshot.edges.retain(|edge| {
+            !removed.callbacks.contains(&edge.callback_id)
+                && !removed.agents.contains(&edge.from)
+                && !removed.agents.contains(&edge.to)
+        });
         self.replace(snapshot);
         true
     }
@@ -95,7 +110,9 @@ impl WorkGraph {
 
     /// A callback resolved (fulfilled or failed). Returns whether an edge was removed.
     pub fn remove_callback(&mut self, callback_id: &str) -> bool {
-        self.resolved_since_fetch.insert(callback_id.to_owned());
+        if let Some(removed) = &mut self.pending {
+            removed.callbacks.insert(callback_id.to_owned());
+        }
         let removed = self.edges.remove(callback_id).is_some();
         if removed {
             self.prune_agents();
@@ -105,6 +122,9 @@ impl WorkGraph {
 
     /// An agent terminated: drop it and every wait touching it.
     pub fn remove_agent(&mut self, agent_id: &str) -> bool {
+        if let Some(removed) = &mut self.pending {
+            removed.agents.insert(agent_id.to_owned());
+        }
         let before = self.edges.len();
         self.edges
             .retain(|_, edge| edge.from != agent_id && edge.to != agent_id);
@@ -470,6 +490,46 @@ mod tests {
         assert!(graph.apply_snapshot(ticket, snapshot(&[("c1", "a", "b"), ("c2", "b", "c")])));
         assert_eq!(graph.pairs(), [("b", "c")]);
         assert!(graph.agent("a").is_none());
+    }
+
+    #[test]
+    fn idle_removals_leave_no_state_before_or_after_a_fetch() {
+        let mut graph = WorkGraph::default();
+        for finish in [None, Some(false), Some(true)] {
+            if let Some(success) = finish {
+                let ticket = graph.begin_fetch();
+                graph.remove_callback("pending");
+                if success {
+                    assert!(graph.apply_snapshot(ticket, snapshot(&[])));
+                } else {
+                    graph.cancel_fetch(ticket);
+                }
+                assert!(!graph.apply_snapshot(ticket, snapshot(&[("late", "a", "b")])));
+            }
+            let before = graph.clone();
+            assert!(!graph.remove_callback("unseen"));
+            assert!(!graph.remove_agent("absent"));
+            assert_eq!(graph, before);
+        }
+    }
+
+    #[test]
+    fn stale_cancellation_cannot_revive_terminated_endpoints_or_resolved_waits() {
+        let mut graph = WorkGraph::default();
+        let old = graph.begin_fetch();
+        let current = graph.begin_fetch();
+        graph.remove_agent("b");
+        graph.remove_callback("c3");
+        graph.cancel_fetch(old);
+        let racing = snapshot(&[
+            ("c1", "a", "b"),
+            ("c2", "b", "c"),
+            ("c3", "a", "c"),
+            ("c4", "c", "d"),
+        ]);
+        assert!(graph.apply_snapshot(current, racing));
+        assert_eq!(graph.pairs(), [("c", "d")]);
+        assert!(graph.agent("b").is_none());
     }
 
     #[test]

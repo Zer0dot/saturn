@@ -4,11 +4,28 @@
 
 use crate::models::{CurrentUserState, RecentSendsState, WorkState};
 use dioxus::prelude::*;
+use saturn_app_client::work_graph::FetchTicket;
 
 /// Server rows fetched; the rail shows the first five that resolve to live agents.
 const RECENT_FETCH_LIMIT: u32 = 20;
 /// Coalesces bursts of `callback.created` / `agent.ask_agent` into one `/work` read.
 const WORK_REFETCH_DEBOUNCE_MS: u32 = 250;
+
+struct PendingWork {
+    work: Signal<WorkState>,
+    ticket: Option<FetchTicket>,
+}
+
+// A failed read or a dropped loader must release its SSE removal set.
+impl Drop for PendingWork {
+    fn drop(&mut self) {
+        if let Some(ticket) = self.ticket {
+            if let Ok(mut work) = self.work.try_write() {
+                work.graph.cancel_fetch(ticket);
+            }
+        }
+    }
+}
 
 pub(super) fn use_rail_data() -> Vec<String> {
     let current_user = use_context::<Signal<CurrentUserState>>();
@@ -45,7 +62,12 @@ pub(super) fn use_rail_data() -> Vec<String> {
                 return; // A newer invalidation owns the refetch.
             }
             let ticket = work.write().graph.begin_fetch();
+            let mut pending = PendingWork {
+                work,
+                ticket: Some(ticket),
+            };
             if let Ok(snapshot) = crate::net::api::fetch_work().await {
+                pending.ticket = None;
                 work.write().graph.apply_snapshot(ticket, snapshot);
             }
         });

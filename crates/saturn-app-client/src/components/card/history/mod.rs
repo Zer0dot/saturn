@@ -12,10 +12,9 @@ use crate::helpers::format::relative_time;
 use crate::helpers::hooks::use_tick;
 use crate::helpers::typewriter::{start_typewriter, TypewriterSignals};
 use crate::models::{
-    drain_candidates, history_now_ms, merge_history_entries, CurrentUserState, FilesState,
-    GraphState, HistoryEntry, HistoryEpoch, HistoryScrollPosition, HistoryScrollState,
-    HistorySnapshot, HistoryStreamState, PendingSend, PendingSendsState, SimState, StreamingState,
-    ToastState, UiState, HISTORY_PAGE_SIZE,
+    history_now_ms, CurrentUserState, FilesState, GraphState, HistoryEntry, HistoryEpoch,
+    HistoryScrollPosition, HistoryScrollState, HistorySnapshot, HistoryStreamState, PendingSend,
+    PendingSendsState, SimState, StreamingState, ToastState, UiState, HISTORY_PAGE_SIZE,
 };
 use crate::net::api;
 
@@ -84,7 +83,7 @@ impl HistoryInputs {
 }
 
 fn use_history_inputs(
-    entries: Signal<Vec<HistoryEntry>>,
+    history: Signal<HistorySnapshot>,
     graph: Signal<GraphState>,
     user: Signal<CurrentUserState>,
 ) -> Memo<HistoryInputs> {
@@ -110,7 +109,7 @@ fn use_history_inputs(
             .unwrap_or_else(|| ("User".into(), "#7a92b0".into(), None))
     });
     use_memo(move || HistoryInputs {
-        entries: entries(),
+        entries: history.read().entries.clone(),
         names: names(),
         sender: sender(),
     })
@@ -132,9 +131,7 @@ pub fn HistoryView(agent_id: String) -> Element {
     let history_requests = use_context::<api::HistoryRequests>();
     let history_requests_page = history_requests.clone();
 
-    let mut entries = use_signal(Vec::<HistoryEntry>::new);
-    let mut offset = use_signal(|| 0u32);
-    let mut all_loaded = use_signal(|| false);
+    let mut history = use_signal(HistorySnapshot::default);
     let mut loading = use_signal(|| false);
     let mut initial_loaded = use_signal(|| false);
     let mut needs_scroll_bottom = use_signal(|| false);
@@ -192,9 +189,7 @@ pub fn HistoryView(agent_id: String) -> Element {
     let tick = use_tick(10_000);
 
     let mut reset_view_state = move || {
-        entries.set(Vec::new());
-        offset.set(0);
-        all_loaded.set(false);
+        history.set(HistorySnapshot::default());
         loading.set(false);
         initial_loaded.set(false);
         needs_scroll_bottom.set(false);
@@ -266,11 +261,7 @@ pub fn HistoryView(agent_id: String) -> Element {
                         before_seq: None,
                     })
                     .await
-                    .map(|batch| HistorySnapshot {
-                        all_loaded: (batch.len() as u32) < batch_size,
-                        offset: batch.len() as u32,
-                        entries: batch,
-                    })
+                    .map(|batch| HistorySnapshot::from_page(batch, batch_size))
             };
             if !history_request_current(
                 &id,
@@ -323,9 +314,7 @@ pub fn HistoryView(agent_id: String) -> Element {
                             .cache
                             .admit(&id, &snapshot, history_now_ms());
                     }
-                    all_loaded.set(snapshot.all_loaded);
-                    offset.set(snapshot.offset);
-                    entries.set(snapshot.entries);
+                    history.set(snapshot);
                     initial_loaded.set(true);
                     if let Some(position) = saved_position {
                         is_at_bottom.set(position.at_bottom);
@@ -379,8 +368,9 @@ pub fn HistoryView(agent_id: String) -> Element {
             return;
         }
         let tgt_ts_i64 = tgt_ts as i64;
-        let has = entries
+        let has = history
             .read()
+            .entries
             .iter()
             .any(|e| (e.created_at as i64) == tgt_ts_i64);
         if !has {
@@ -413,18 +403,11 @@ pub fn HistoryView(agent_id: String) -> Element {
         // per-row identity (not struct equality), so two identical messages
         // landing in the same epoch second both survive.
         if initial_loaded() && history_stream.read().has_pending(&aid_effect) {
-            let pending = history_stream.write().take(&aid_effect);
-            let pending = match history_stream.peek().cache.peek(&aid_effect) {
-                Some(cached) => drain_candidates(pending, &cached.entries, &entries.peek()),
-                None => pending,
-            };
+            let pending = history_stream
+                .write()
+                .take_candidates(&aid_effect, &history.peek().entries);
             if !pending.is_empty() {
-                let mut snapshot = HistorySnapshot {
-                    entries: entries.peek().clone(),
-                    all_loaded: all_loaded(),
-                    offset: offset(),
-                };
-                let fresh = snapshot.merge_live(pending);
+                let fresh = history.write().merge_live(pending);
                 if !fresh.is_empty() {
                     // Match bubbles to fresh rows by body text: a delivered send's
                     // row can land before an older queued send's, so a count-based
@@ -438,8 +421,6 @@ pub fn HistoryView(agent_id: String) -> Element {
                             .reconcile_fresh(&aid_effect, &row_texts);
                     }
 
-                    entries.set(snapshot.entries);
-                    offset.set(snapshot.offset);
                     // Atomic swap: finalized entry replaces the streaming
                     // bubble; clearing `typewriter_anim_id` cancels the rAF loop.
                     stream_target.set(None);
@@ -524,7 +505,7 @@ pub fn HistoryView(agent_id: String) -> Element {
             if scroll_top < 40
                 && initial_loaded()
                 && connected()
-                && !all_loaded()
+                && !history.peek().all_loaded
                 && !loading()
                 && !aid2.starts_with("local-")
             {
@@ -533,10 +514,10 @@ pub fn HistoryView(agent_id: String) -> Element {
                 let requests = history_requests_page.clone();
                 let epoch = view_epoch();
                 let generation = navigation();
-                let before_seq = entries.peek().first().and_then(|entry| entry.seq);
+                let before_seq = history.peek().before_seq();
+                let current_offset = history.peek().offset;
                 loading.set(true);
                 wasm_bindgen_futures::spawn_local(async move {
-                    let current_offset = offset();
                     let bs = batch_size;
                     let old_height = {
                         let window = web_sys::window().unwrap();
@@ -568,11 +549,6 @@ pub fn HistoryView(agent_id: String) -> Element {
                     }
                     match result {
                         Ok(batch) => {
-                            if (batch.len() as u32) < bs {
-                                if let Ok(mut a) = all_loaded.try_write() {
-                                    *a = true;
-                                }
-                            }
                             {
                                 let mut fs = files_state.write();
                                 for entry in &batch {
@@ -581,24 +557,15 @@ pub fn HistoryView(agent_id: String) -> Element {
                                     }
                                 }
                             }
-                            let new_count = batch.len() as u32;
-                            let mut combined = batch;
-                            if let Ok(mut held) = entries.try_write() {
-                                merge_history_entries(&mut combined, held.clone());
-                                *held = combined;
-                                if let Ok(mut o) = offset.try_write() {
-                                    *o = current_offset + new_count;
-                                }
+                            {
+                                let mut snapshot = history.write();
+                                snapshot.prepend_older(batch, bs, current_offset);
+                                history_stream.write().cache.admit(
+                                    &id,
+                                    &snapshot,
+                                    history_now_ms(),
+                                );
                             }
-                            let snapshot = HistorySnapshot {
-                                entries: entries.peek().clone(),
-                                all_loaded: *all_loaded.peek(),
-                                offset: *offset.peek(),
-                            };
-                            history_stream
-                                .write()
-                                .cache
-                                .admit(&id, &snapshot, history_now_ms());
 
                             // Restore scroll position after prepend
                             gloo_timers::future::TimeoutFuture::new(30).await;
@@ -635,11 +602,12 @@ pub fn HistoryView(agent_id: String) -> Element {
         }
     };
 
-    let history_inputs = use_history_inputs(entries, graph, current_user);
+    let history_inputs = use_history_inputs(history, graph, current_user);
     let display_items = use_memo(move || history_inputs.read().project());
     let integration_targets = use_memo(move || {
-        if entries
+        if history
             .read()
+            .entries
             .iter()
             .any(|row| !row.tool_integration_ids().is_empty())
         {
@@ -703,7 +671,7 @@ pub fn HistoryView(agent_id: String) -> Element {
     } else {
         "display: none;"
     };
-    let empty_display = if entries.read().is_empty() && !loading() {
+    let empty_display = if history.read().entries.is_empty() && !loading() {
         ""
     } else {
         "display: none;"
@@ -1503,7 +1471,7 @@ mod projection_tests {
     use std::cell::{Cell, RefCell};
 
     type Inputs = (
-        Signal<Vec<HistoryEntry>>,
+        Signal<HistorySnapshot>,
         Signal<GraphState>,
         Signal<CurrentUserState>,
         Signal<usize>,
@@ -1515,17 +1483,20 @@ mod projection_tests {
 
     fn root() -> Element {
         let entries = use_signal(|| {
-            vec![HistoryEntry {
-                integration_ids: Vec::new(),
-                origin: None,
-                msg_type: None,
-                message_id: None,
-                seq: Some(1),
-                role: "Assistant".into(),
-                content: serde_json::json!("hello"),
-                created_at: 1.0,
-                from: None,
-            }]
+            HistorySnapshot::from_page(
+                vec![HistoryEntry {
+                    integration_ids: Vec::new(),
+                    origin: None,
+                    msg_type: None,
+                    message_id: None,
+                    seq: Some(1),
+                    role: "Assistant".into(),
+                    content: serde_json::json!("hello"),
+                    created_at: 1.0,
+                    from: None,
+                }],
+                50,
+            )
         });
         let graph = use_signal(|| GraphState {
             nodes: [(
@@ -1570,7 +1541,7 @@ mod projection_tests {
         assert_eq!(PROJECTS.with(Cell::get), 2);
         dom.in_runtime(|| {
             let (mut entries, _, _, _) = INPUTS.with(|slot| slot.borrow().unwrap());
-            entries.write()[0].content = serde_json::json!("changed");
+            entries.write().entries[0].content = serde_json::json!("changed");
         });
         dom.render_immediate(&mut NoOpMutations);
         assert_eq!(PROJECTS.with(Cell::get), 3);

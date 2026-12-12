@@ -2,37 +2,14 @@ use std::mem::size_of;
 
 use serde_json::Value;
 
-use crate::models::{merge_history_entries, HistoryEntry};
+use super::history_snapshot::{drain_candidates, merge_history_entries, HistorySnapshot};
+use crate::models::HistoryEntry;
 
 pub const HISTORY_PAGE_SIZE: u32 = 50;
 const MAX_AGENTS: usize = 8;
 const MAX_ROWS: usize = 1_000;
 const MAX_WEIGHT: usize = 4 * 1024 * 1024;
 const IDLE_MS: u64 = 5 * 60 * 1_000;
-
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct HistorySnapshot {
-    pub entries: Vec<HistoryEntry>,
-    pub all_loaded: bool,
-    pub offset: u32,
-}
-
-impl HistorySnapshot {
-    pub fn before_seq(&self) -> Option<i64> {
-        self.entries.first().and_then(|entry| entry.seq)
-    }
-
-    pub fn merge_live(&mut self, mut incoming: Vec<HistoryEntry>) -> Vec<HistoryEntry> {
-        if !self.all_loaded {
-            if let Some(first) = self.before_seq() {
-                incoming.retain(|entry| entry.seq.is_none_or(|seq| seq >= first));
-            }
-        }
-        let fresh = merge_history_entries(&mut self.entries, incoming);
-        self.offset = self.offset.saturating_add(fresh.len() as u32);
-        fresh
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HistoryEpoch {
@@ -87,6 +64,7 @@ impl HistoryCache {
         self.expire(now);
         if snapshot.entries.len() > MAX_ROWS
             || snapshot.entries.iter().any(|entry| entry.seq.is_none())
+            || !snapshot.entries.is_sorted_by_key(|entry| entry.seq)
             || retained_weight(agent_id.len(), snapshot)
                 .saturating_add(MAX_AGENTS * size_of::<RetainedHistory>())
                 > MAX_WEIGHT
@@ -96,12 +74,7 @@ impl HistoryCache {
         }
         let mut snapshot = snapshot.clone();
         if let Some(retained) = self.peek(agent_id) {
-            let missing = retained
-                .entries
-                .iter()
-                .filter(|entry| !snapshot.entries.iter().any(|held| held.seq == entry.seq))
-                .cloned()
-                .collect();
+            let missing = drain_candidates(Vec::new(), &retained.entries, &snapshot.entries);
             let fresh = merge_history_entries(&mut snapshot.entries, missing);
             snapshot.offset = snapshot
                 .offset
@@ -144,11 +117,32 @@ impl HistoryCache {
         else {
             return;
         };
+        let Some(seq) = entry.seq else {
+            self.retained.remove(index);
+            return;
+        };
         let slot = &mut self.retained[index];
-        slot.snapshot.merge_live(vec![entry.clone()]);
-        slot.weight = snapshot_weight(slot);
-        if slot.snapshot.entries.len() > MAX_ROWS || slot.weight > MAX_WEIGHT || entry.seq.is_none()
-        {
+        let snapshot = &mut slot.snapshot;
+        let entries = &mut snapshot.entries;
+        let Err(pos) = entries.binary_search_by_key(&Some(seq), |row| row.seq) else {
+            return;
+        };
+        if pos == 0 && !snapshot.all_loaded && !entries.is_empty() {
+            return;
+        }
+        if entries.len() >= MAX_ROWS {
+            self.retained.remove(index);
+            return;
+        }
+        let capacity = entries.capacity();
+        entries.insert(pos, entry.clone());
+        snapshot.offset = snapshot.offset.saturating_add(1);
+        // Charge the retained clone, whose string capacities can differ from SSE.
+        slot.weight = slot
+            .weight
+            .saturating_add((entries.capacity() - capacity) * size_of::<HistoryEntry>())
+            .saturating_add(entry_weight(&entries[pos]));
+        if slot.weight > MAX_WEIGHT {
             self.retained.remove(index);
         }
         while self.weight() > MAX_WEIGHT && !self.retained.is_empty() {
@@ -182,22 +176,26 @@ fn retained_weight(agent_capacity: usize, snapshot: &HistorySnapshot) -> usize {
                 .capacity()
                 .saturating_mul(size_of::<HistoryEntry>()),
         ),
-        |total, entry| {
-            total
-                .saturating_add(entry.role.capacity())
-                .saturating_add(entry.from.as_ref().map_or(0, String::capacity))
-                .saturating_add(json_weight(&entry.content))
-                .saturating_add(
-                    entry.integration_ids.iter().fold(
-                        entry
-                            .integration_ids
-                            .capacity()
-                            .saturating_mul(size_of::<String>()),
-                        |ids, id| ids.saturating_add(id.capacity()),
-                    ),
-                )
-        },
+        |total, entry| total.saturating_add(entry_weight(entry)),
     )
+}
+
+fn entry_weight(entry: &HistoryEntry) -> usize {
+    entry
+        .role
+        .capacity()
+        .saturating_add(entry.message_id.as_ref().map_or(0, String::capacity))
+        .saturating_add(entry.from.as_ref().map_or(0, String::capacity))
+        .saturating_add(json_weight(&entry.content))
+        .saturating_add(
+            entry.integration_ids.iter().fold(
+                entry
+                    .integration_ids
+                    .capacity()
+                    .saturating_mul(size_of::<String>()),
+                |ids, id| ids.saturating_add(id.capacity()),
+            ),
+        )
 }
 
 fn json_weight(value: &Value) -> usize {
@@ -310,6 +308,45 @@ mod tests {
         cache.admit("a", &large, 0);
         assert!(cache.peek("a").is_none());
         assert!(cache.weight() <= MAX_WEIGHT);
+    }
+
+    #[test]
+    fn retained_message_ids_count_towards_the_cache_limit() {
+        let mut cache = HistoryCache::default();
+        let mut oversized = snapshot();
+        oversized.entries[0].message_id = Some("a".repeat(MAX_WEIGHT));
+        cache.admit("a", &oversized, 0);
+        assert!(cache.peek("a").is_none());
+        cache.admit("a", &snapshot(), 1);
+        oversized.entries[0].seq = Some(30);
+        cache.append("a", &oversized.entries[0], 2);
+        assert!(cache.peek("a").is_none());
+    }
+
+    #[test]
+    fn incremental_cache_matches_full_merge_and_weight_after_reallocations() {
+        for all_loaded in [false, true] {
+            let mut view = HistorySnapshot {
+                all_loaded,
+                ..snapshot()
+            };
+            let mut cache = HistoryCache::default();
+            cache.admit("a", &view, 0);
+            for seq in [5, 10, 15, 25, 24, 24].into_iter().chain(30..100) {
+                let mut entry = row(seq);
+                entry.content = Value::Array(vec![Value::String(format!("tool result {seq}"))]);
+                entry.integration_ids = vec!["integration".into()];
+                entry.message_id = Some(seq.to_string());
+                cache.append("a", &entry, 1);
+                view.merge_live(vec![entry]);
+                let held = cache.peek("a").unwrap();
+                assert_eq!(held, &view);
+                assert_eq!(
+                    cache.weight(),
+                    MAX_AGENTS * size_of::<RetainedHistory>() + retained_weight(1, held)
+                );
+            }
+        }
     }
 
     #[test]
