@@ -148,9 +148,21 @@ async function mapScene(browser) {
   await page.evaluate(({source,srcdoc}) => {
     window.saved = null;
     window.tiles = [];
+    window.captures = 0;
     onmessage = event => {
+      if (event.data instanceof ImageBitmap) {
+        const image = event.data;
+        if (!image.width || !image.height || image.width > 1024 || image.height > 1024)
+          throw Error('Invalid scene preview dimensions');
+        const surface = new OffscreenCanvas(image.width, image.height);
+        const ctx = surface.getContext('2d');
+        ctx.drawImage(image, 0, 0);
+        image.close();
+        if (ctx.getImageData(0, 0, 1, 1).data[3]) captures++;
+        return;
+      }
       const msg = JSON.parse(event.data);
-      if (msg.type === 'ready') event.source.postMessage(JSON.stringify({type:'init',source,placement:'inline'}), '*');
+      if (msg.type === 'ready') event.source.postMessage(JSON.stringify({type:'init',source,placement:'inline',preview:true}), '*');
       else if (msg.type === 'state') window.saved = msg.state;
       else if (event.ports.length) {
         tiles.push(msg);
@@ -204,5 +216,5 @@ async function mapScene(browser) {
   await page.keyboard.press('Escape');
   assert.equal(await canvas.evaluate(el => el.dispatchEvent(new WheelEvent('wheel',
     {ctrlKey:true,deltaY:-70,cancelable:true}))), false);
-  await page.waitForFunction(() => saved.zoom === 17);
+  await page.waitForFunction(() => saved.zoom === 17 && captures > 0);
 }

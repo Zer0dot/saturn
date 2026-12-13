@@ -33,11 +33,17 @@ impl Default for SidebarState {
     }
 }
 impl SidebarState {
+    pub const RAIL_WIDTH: i32 = 46;
+
+    pub(super) fn open_width(self) -> f64 {
+        self.expanded_width.clamp(260., 480.)
+    }
+
     pub fn width(self) -> f64 {
         if self.collapsed {
-            58.
+            f64::from(Self::RAIL_WIDTH)
         } else {
-            self.expanded_width.clamp(260., 480.)
+            self.open_width()
         }
     }
     pub fn dragged(self, client_x: f64) -> Self {
@@ -323,7 +329,7 @@ mod tests {
     fn held_drag_reverses_at_exact_threshold_without_losing_the_gesture() {
         let state = SidebarState::default().dragged(207.);
         assert!(state.collapsed && state.dragging);
-        assert_eq!(state.width(), 58.);
+        assert_eq!(state.width(), 46.);
         let reopened = state.dragged(208.);
         assert!(!reopened.collapsed && reopened.dragging);
         assert_eq!(reopened.width(), 260.);
@@ -344,7 +350,7 @@ mod tests {
                 ..desktop
             }
             .width(),
-            58.
+            46.
         );
         assert!(ShellIntent::SelectAgent("atlas".into()).closes_compact_navigation());
         assert!(ShellIntent::NewChat.closes_compact_navigation());

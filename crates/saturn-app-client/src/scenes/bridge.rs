@@ -27,7 +27,8 @@ fn init(
     placement: &str,
     ports: js_sys::Array,
 ) -> bool {
-    let message = json!({"type":"init","state":state,"source":scene.source,"placement":placement});
+    let preview = ports.length() == 0 && matches!(placement, "inline" | "left" | "right");
+    let message = json!({"type":"init","preview":preview,"state":state,"source":scene.source,"placement":placement});
     target
         .post_message_with_transfer(&message.to_string().into(), "*", &ports)
         .is_ok()
@@ -76,6 +77,7 @@ pub(super) fn Frames(
     place: Place,
     network: bool,
     on_event: EventHandler<Input>,
+    on_preview: EventHandler<web_sys::ImageBitmap>,
 ) -> Element {
     let id = use_hook(random_id);
     let main = id.clone();
@@ -105,6 +107,18 @@ pub(super) fn Frames(
             } else {
                 return;
             };
+            if let Ok(image) = msg.data().dyn_into::<web_sys::ImageBitmap>() {
+                if bit == 1
+                    && ready.get() == expected
+                    && (1..=1024).contains(&image.width())
+                    && (1..=1024).contains(&image.height())
+                {
+                    on_preview.call(image);
+                } else {
+                    image.close();
+                }
+                return;
+            }
             let Some(raw) = msg.data().as_string() else {
                 return;
             };

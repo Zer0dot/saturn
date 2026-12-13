@@ -238,7 +238,7 @@ fn sidebar_starts_at_280_without_changing_compact_or_resize_limits() {
             ..sidebar
         }
         .width(),
-        58.
+        46.
     );
     assert_eq!(
         SidebarState {
@@ -631,14 +631,6 @@ fn agent_pick_closes_compact_overlay_without_a_width_transition() {
     assert_eq!(nav_close_mode(true, true), "instant");
     assert_eq!(nav_close_mode(true, false), "animated");
     assert_eq!(nav_close_mode(false, true), "animated");
-    // The instant mode drops the width/reveal transitions but keeps the drawer's.
-    let css = include_str!("../../../assets/ui-shell.css");
-    let rule = css
-        .lines()
-        .find(|line| line.contains(".ui-shell[data-nav-close=instant]"))
-        .expect("instant nav close rule");
-    assert!(!rule.contains("--ui-shell-width") && !rule.contains("--ui-shell-reveal"));
-    assert!(rule.contains("--ui-shell-drawer-progress"));
     let html = render(|| {
         rsx! { ShellFrame {
             id: "frame", navigation: NavigationModel::default(), sidebar: SidebarState::default(), phase: StartPhase::Start,

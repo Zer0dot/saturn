@@ -61,7 +61,7 @@ jobs:
               libwebkit2gtk-4.1-dev bubblewrap xdg-dbus-proxy
             /src/linux-desktop.sh /out
             cd /out
-            apt-get download xdotool libxdo3
+            apt-get download xdotool libxdo3 xclip
             for file in *.deb; do dpkg-deb -x "$file" tools; done
           '
       - name: Test outside the build container

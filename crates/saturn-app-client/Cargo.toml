@@ -13,6 +13,8 @@ regex = { version = "1", default-features = false, features = ["std", "perf", "u
 web-sys = { version = "0.3", features = [
     "MediaQueryList",
     "ResizeObserver",
+    "ResizeObserverEntry",
+    "DomRectReadOnly",
     "MutationObserver",
     "MutationObserverInit",
     "EventSource",
@@ -63,6 +65,7 @@ web-sys = { version = "0.3", features = [
     "HtmlTextAreaElement",
     "Selection",
     "HtmlCanvasElement",
+    "ImageBitmap",
     "CanvasRenderingContext2d",
     "HtmlImageElement",
 ] }

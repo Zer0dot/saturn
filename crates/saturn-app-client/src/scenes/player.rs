@@ -1,6 +1,7 @@
 use super::{
     bridge::Frames,
     model::{Draft, Event as Input, Place, Proposal, Scene, SceneKey},
+    preview::{Preview, Stamp, Still},
     window::random_id,
     Action, Deck,
 };
@@ -45,7 +46,9 @@ fn save(owner: &SceneKey, draft: &Draft) -> bool {
 async fn fetch(owner: &SceneKey, revision: i64) -> Result<Option<Scene>, &'static str> {
     let mut url = owner.endpoint();
     if revision > 0 {
-        url.push_str(&format!("?revision={revision}"));
+        // Old runtimes ignore these names and return the full viewer-scoped scene.
+        let viewer = js_sys::encode_uri_component(&owner.user_id);
+        url.push_str(&format!("?known_revision={revision}&viewer={viewer}"));
     }
     let resp = Request::get(&url)
         .credentials(RequestCredentials::Include)
@@ -150,6 +153,17 @@ pub(super) fn Player(
             .or_else(|| deck.map(|deck| deck.consent(&owner)))
             .unwrap_or_default()
     });
+    let mut still = use_signal(|| {
+        deck.and_then(|deck| {
+            deck.previews.peek().find(&Stamp {
+                owner: owner.clone(),
+                revision,
+                place,
+                grant: consent.peek().generation(),
+                state: draft.peek().state.clone(),
+            })
+        })
+    });
     let mut collapsed = use_signal(|| false);
     let requested = owner.clone();
     let wake = retry();
@@ -157,9 +171,32 @@ pub(super) fn Player(
         let key = requested.clone();
         async move {
             loop {
-                let previous = scene.peek().as_ref().map_or(0, |s| s.revision);
-                match fetch(&key, previous).await {
+                let previous = scene
+                    .peek()
+                    .as_ref()
+                    .map(|s| s.revision)
+                    .or_else(|| still.peek().as_ref().map(|p| p.stamp.revision))
+                    .unwrap_or_default();
+                // Older servers send a full 200 on each poll. After viewer validation,
+                // treat identical programs like 204 so open reviews and errors survive.
+                let response = fetch(&key, previous).await.map(|body| {
+                    body.filter(|update| {
+                        let loaded = scene.peek();
+                        let cached = still.peek();
+                        loaded
+                            .as_ref()
+                            .or_else(|| cached.as_ref().map(|p| &p.program))
+                            != Some(update)
+                    })
+                });
+                match response {
                     Ok(Some(update)) => {
+                        if still.peek().is_some() {
+                            still.set(None);
+                            if let Some(mut deck) = deck {
+                                deck.previews.write().forget(&key);
+                            }
+                        }
                         approved.set(consent.peek().refresh(&update));
                         scene.set(Some(update));
                         review.set(None);
@@ -167,11 +204,22 @@ pub(super) fn Player(
                         issue.set(None);
                     }
                     Ok(None) => {
+                        // The server matched both this viewer and the exact revision.
+                        if scene.peek().is_none() {
+                            if let Some(p) = still.peek().as_ref() {
+                                approved.set(consent.peek().refresh(&p.program));
+                                scene.set(Some(p.program.clone()));
+                            }
+                        }
                         if issue.peek().is_some() {
                             issue.set(None);
                         }
                     }
                     Err(msg) => {
+                        still.set(None);
+                        if let Some(mut deck) = deck {
+                            deck.previews.write().forget(&key);
+                        }
                         if msg != "Connection lost" {
                             consent.peek().revoke();
                             approved.set(None);
@@ -188,14 +236,32 @@ pub(super) fn Player(
             }
         }
     }));
-    let current = scene.read().clone().filter(|s| s.revision >= revision);
+    // Cached pixels can cover the round trip; frames, reads and proposals
+    // always wait for a server-confirmed scene and the current grant.
+    let validated = scene.read().is_some();
+    let preview = still
+        .read()
+        .clone()
+        .filter(|p| p.stamp.revision == revision);
+    let current = scene
+        .read()
+        .clone()
+        .or_else(|| preview.as_ref().map(|p| p.program.clone()))
+        .filter(|s| s.revision >= revision);
     let mut intersecting = use_signal(|| false);
     let visible = use_document_visible()
+        && validated
         && !collapsed()
         && intersecting()
         && !deck.is_some_and(|deck| covered(place, deck.overlay.read().is_some(), (deck.sheet)()));
     let access = current.as_ref().map_or(Access::Offline, |s| {
-        access(&s.status, &s.resources, s.revision, approved())
+        let permission = if !validated && preview.as_ref().is_some_and(|p| p.stamp.grant.is_some())
+        {
+            Some(s.revision)
+        } else {
+            approved()
+        };
+        access(&s.status, &s.resources, s.revision, permission)
     });
     let key = owner.clone();
     let frame_revision = current.as_ref().map(|s| s.revision);
@@ -215,7 +281,13 @@ pub(super) fn Player(
                     }
                 }
             }
-            Input::Error { message } => error.set(Some(message)),
+            Input::Error { message } => {
+                if let Some(mut deck) = deck {
+                    deck.previews.write().forget(&key);
+                }
+                still.set(None);
+                error.set(Some(message));
+            }
             Input::State { state } => {
                 draft.write().update(state);
                 if !save(&key, &draft.peek()) {
@@ -233,6 +305,48 @@ pub(super) fn Player(
             }
         }
     };
+    let loading = preview.is_some() && visible;
+    let _fallback = use_resource(use_reactive((&loading,), move |(loading,)| async move {
+        if loading {
+            TimeoutFuture::new(2500).await;
+            still.set(None);
+        }
+    }));
+    let on_preview = move |bitmap: web_sys::ImageBitmap| {
+        let Some(mut deck) = deck else {
+            return;
+        };
+        let loaded = scene.peek();
+        let Some(program) = loaded.as_ref().filter(|s| {
+            Some(s.revision) == frame_revision
+                && deck
+                    .room
+                    .peek()
+                    .as_ref()
+                    .is_some_and(|room| room.owns(&s.key))
+        }) else {
+            return;
+        };
+        let grant = consent.peek().generation();
+        if !program.resources.is_empty() && (grant.is_none() || approved.peek().is_none()) {
+            return;
+        }
+        deck.previews.write().remember(Preview {
+            stamp: Stamp {
+                owner: program.key.clone(),
+                revision: program.revision,
+                place,
+                grant,
+                state: draft.peek().state.clone(),
+            },
+            program: program.clone(),
+            bitmap,
+        });
+        if still.peek().is_some() {
+            still.set(None);
+        }
+    };
+    let disable_key = owner.clone();
     let loaded = scene;
     let style = place.name();
     let state = use_memo(move || draft.read().state.clone());
@@ -250,6 +364,9 @@ pub(super) fn Player(
                 title: current.as_ref().map_or_else(|| "Scene".into(), |s| s.title.clone()),
                 online: access == Access::Online,
                 on_disable: move |_| {
+                    if let Some(mut deck)=deck { deck.previews.write().forget(&disable_key); }
+                    if !validated { retry+=1; }
+                    still.set(None);
                     consent.peek().revoke();
                     approved.set(None);
                     review.set(None);
@@ -298,16 +415,17 @@ pub(super) fn Player(
                     div{class:"scene-body",
                         if visible {
                             for program in std::iter::once(scene.clone()) {
-                                Frames{key:"{program.revision}",scene:program,state:state(),place,network:access==Access::Online,on_event:on_event.clone()}
+                                Frames{key:"{program.revision}",scene:program,state:state(),place,network:access==Access::Online,on_event:on_event.clone(),on_preview}
                             }
                         }
+                        if let Some(preview)=preview { Still{preview} }
                     }
                     if access == Access::Online && scene.resources.iter().any(|s| s == "osm") {
                         a { class: "scene-attribution", href: "https://www.openstreetmap.org/copyright",
                             rel: "noopener noreferrer", target: "_blank", "© OpenStreetMap contributors"
                         }
                     }
-                    if let Some(offer)=draft.read().offer(scene.revision){
+                    if let Some(offer)=draft.read().offer(scene.revision).filter(|_|validated){
                         footer{class:"scene-foot",
                             span{class:"scene-agent","To {scene.agent_title}"}
                             button{class:"scene-review",r#type:"button",title:"Review before sending",onclick:move |_|review.set(Some(offer.clone())),

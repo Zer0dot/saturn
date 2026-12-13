@@ -39,6 +39,10 @@ async fn list(
 #[derive(Deserialize)]
 struct Poll {
     revision: Option<i64>,
+    // A separate query key makes older servers return the full viewer-bearing
+    // response instead of accepting a revision alone after a remount.
+    known_revision: Option<i64>,
+    viewer: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -54,8 +58,16 @@ async fn read(
     Path((agent, id)): Path<(String, String)>,
     Query(poll): Query<Poll>,
 ) -> Response {
+    let revision = if let Some(revision) = poll.known_revision {
+        if poll.viewer.as_ref() != Some(&user.id) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        Some(revision)
+    } else {
+        poll.revision
+    };
     let response = match db::scene(&state.pool, &agent, &id).await {
-        Ok(Some(scene)) if Some(scene.revision) == poll.revision => {
+        Ok(Some(scene)) if Some(scene.revision) == revision => {
             StatusCode::NO_CONTENT.into_response()
         }
         Ok(Some(scene)) => Json(SceneView {

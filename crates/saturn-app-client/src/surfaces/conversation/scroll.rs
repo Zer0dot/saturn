@@ -48,7 +48,13 @@ impl ScrollMemory {
     // CSS anchoring disabled only a range clamp explains movement we didn't write.
     fn movement(&self, id: &str, top: i32, max: i32) -> Option<bool> {
         let previous = self.positions.get(id)?;
-        if self.current.as_deref() != Some(id) || top == previous.top.min(max) {
+        // WebKit at fractional zoom can report an endpoint one pixel beyond
+        // scrollHeight - clientHeight. Compare in range without treating the
+        // pixel *below* the endpoint as equivalent (a real upward gesture).
+        if self.current.as_deref() != Some(id)
+            || top == previous.top
+            || top.min(max) == previous.top.min(previous.maximum).min(max)
+        {
             return None;
         }
         // At fractional scale scrollTop truncates while the range rounds.
@@ -183,7 +189,7 @@ fn apply(memory: &std::cell::RefCell<ScrollMemory>, id: &str, following: bool) -
             .and_then(|position| position.anchor.as_ref())
             .and_then(|anchor| entry_offset(&element, &anchor.entry_id))
     };
-    let current = element.scroll_top();
+    let current = element.scroll_top().min(max);
     let target = target_top(
         previous,
         restored_mode,
@@ -372,6 +378,27 @@ mod tests {
             340
         );
         assert_eq!(memory.movement("a", 900, 960), Some(true));
+    }
+
+    #[test]
+    fn webkit_wheel_endpoint_stays_following_until_the_reader_moves_up() {
+        let mut memory = ScrollMemory::default();
+        memory.remember("a", reading());
+        assert_eq!(memory.movement("a", 901, 900), Some(true));
+        memory.remember(
+            "a",
+            Position {
+                top: 901,
+                maximum: 900,
+                following: true,
+                anchor: None,
+            },
+        );
+        assert_eq!(memory.movement("a", 901, 900), None);
+        assert_eq!(memory.movement("a", 901, 940), None);
+        assert_eq!(memory.movement("a", 900, 900), None);
+        assert_eq!(memory.movement("a", 900, 940), None);
+        assert_eq!(memory.movement("a", 899, 900), Some(false));
     }
 
     #[test]

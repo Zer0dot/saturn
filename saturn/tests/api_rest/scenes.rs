@@ -30,6 +30,20 @@ async fn only_owner_revises_scene_and_clients_poll_current_revision() {
             .oneshot(get_req(&format!("{url}?revision=1"), &cookie))
     };
     assert_eq!(poll().await.unwrap().status(), StatusCode::NO_CONTENT);
+    let revisit = |viewer: &str| {
+        app.clone().oneshot(get_req(
+            &format!("{url}?known_revision=1&viewer={viewer}"),
+            &cookie,
+        ))
+    };
+    assert_eq!(
+        revisit(&user).await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        revisit("another").await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
     assert_eq!(
         app.clone()
             .oneshot(get_req(&url, ""))
@@ -55,6 +69,10 @@ async fn only_owner_revises_scene_and_clients_poll_current_revision() {
         panic!()
     };
     assert_eq!(updated["revision"], 2);
+    assert_eq!(
+        body_json(revisit(&user).await.unwrap()).await["revision"],
+        2
+    );
     assert_eq!(
         body_json(poll().await.unwrap()).await,
         json!({"scene_id":id,"agent_id":agent,"agent_title":"Owner","user_id":user,"title":"Game","revision":2,"source":"play()","placement":"inline","height":360,"status":"active","resources":[]})

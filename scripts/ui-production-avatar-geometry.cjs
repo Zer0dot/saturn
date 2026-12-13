@@ -106,9 +106,23 @@ function verify(value, size, label, picture) {
     await snapshot('expanded');
     await selected('juniper');
     await snapshot('expanded-child-selected');
+    const composer = () => page.locator('.ui-shell-composer').evaluate(el => {
+      const { x, width } = el.getBoundingClientRect();
+      return [x, width];
+    });
+    const expanded = await composer();
     await page.getByRole('button',{name:'Collapse sidebar',exact:true}).click();
-    await page.waitForFunction(() => document.querySelector('.ui-shell-sidebar').getBoundingClientRect().width === 58);
+    await page.waitForFunction(() => document.querySelector('.ui-shell-sidebar').getBoundingClientRect().width === 46);
     await snapshot('rail');
+    assert.deepEqual(await composer(), expanded, 'collapsing does not reflow the chat column');
+    for (const [id] of cases) {
+      assert.ok(await row(id).evaluate(el => {
+        const rect = el.getBoundingClientRect();
+        const avatar = el.querySelector('.ui-shell-avatar').getBoundingClientRect();
+        return rect.width >= 40 && rect.height >= 40 && Math.abs(avatar.x + avatar.width / 2 - 23) <= .5
+          && el.contains(document.elementFromPoint(23, rect.y + rect.height / 2));
+      }), `${id}: centered avatar and clickable rail target`);
+    }
     await selected('atlas');
     await snapshot('rail-root-selected');
     await page.locator('.work-map-node').first().waitFor();
@@ -136,6 +150,21 @@ function verify(value, size, label, picture) {
     await page.getByRole('button',{name:'Expand sidebar',exact:true}).click();
     await page.waitForFunction(() => document.querySelector('.ui-shell-sidebar').getBoundingClientRect().width === 280);
     await snapshot('narrow-expanded');
+    // Measure on the collapse mutation, not after Playwright waits for motion to settle.
+    await page.emulateMedia({reducedMotion:'no-preference'});
+    await row('atlas').evaluate(button => {
+      const panel = button.closest('.ui-shell-sidebar');
+      const toggle = panel.querySelector('.ui-shell-collapse');
+      const observer = new MutationObserver(() => {
+        if (toggle.getAttribute('aria-expanded') !== 'false') return;
+        observer.disconnect();
+        window.widthOnPick = panel.getBoundingClientRect().width;
+      });
+      observer.observe(toggle, {attributes:true, attributeFilter:['aria-expanded']});
+    });
+    await row('atlas').click();
+    const closed = await page.waitForFunction(() => window.widthOnPick);
+    assert.equal(await closed.jsonValue(), 46, 'compact agent pick snaps to the rail even with motion enabled');
     for (const {name,size,picture,value} of receipt.measurements) verify(value,size,name,picture);
     for (const crop of receipt.crops) assert(crop.samples.every(([r,g,b]) => r < 40 && g > 200 && b < 40),
       `${crop.id}: center-cover paints green middle of ${crop.picture}, not red/blue ends`);

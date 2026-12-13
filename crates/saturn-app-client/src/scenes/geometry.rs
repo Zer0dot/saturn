@@ -14,7 +14,7 @@ pub(super) struct Geometry {
 impl Geometry {
     fn production(viewport: f64, left: f64, right: f64) -> Self {
         // Expanded navigation and Loadout paint above the rails.
-        let start = 58;
+        let start = crate::surfaces::shell::SidebarState::RAIL_WIDTH;
         Self {
             start,
             left: (left.floor() as i32 - start).max(0),
@@ -117,12 +117,12 @@ mod tests {
         let standard = Geometry::production(1440., 370., 1070.);
         assert_eq!(
             (standard.start, standard.left, standard.right),
-            (58, 312, 370)
+            (46, 324, 370)
         );
         let wide = Geometry::production(1441., 220.5, 1220.5);
-        assert_eq!((wide.left, wide.right), (162, 220));
+        assert_eq!((wide.left, wide.right), (174, 220));
         let mobile = Geometry::production(390., 82., 366.);
-        assert_eq!((mobile.left, mobile.right), (24, 24));
+        assert_eq!((mobile.left, mobile.right), (36, 24));
     }
 
     #[test]

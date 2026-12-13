@@ -102,7 +102,7 @@
 .workspace-sheet > header button {cursor:pointer; padding:9px; color:#e6b569; border:none; font:inherit; background:transparent;}
 .workspace-sheet .workspace-widget {scroll-margin-top:60px; width:100%; max-width:100%;}
 .scene-wings .scene-surface {min-width:0;}
-.ui-shell .workspace-tab.workspace-left {left:58px;}
+.ui-shell .workspace-tab.workspace-left {left:var(--ui-shell-rail);}
 #tutorial-canvas ~ .workspace-tab {z-index:21;}
 #tutorial-canvas ~ .workspace-shade {z-index:9999;}
 #tutorial-canvas ~ .workspace-sheet {z-index:10000;}

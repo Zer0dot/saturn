@@ -148,9 +148,9 @@ pub fn ShellFrame(
         if direct_create { " ui-shell-snap" } else { "" },
     );
     let style = format!(
-        "--ui-shell-width:{}px;--ui-shell-reveal:{};--ui-shell-inspector-width:{}px;",
-        sidebar.width(),
-        if sidebar.collapsed { 0 } else { 1 },
+        "--ui-shell-expanded:{}px;--ui-shell-rail:{}px;--ui-shell-inspector-width:{}px;",
+        sidebar.open_width(),
+        SidebarState::RAIL_WIDTH,
         drawer_width(),
     );
     let capture_id = resize_id.clone();

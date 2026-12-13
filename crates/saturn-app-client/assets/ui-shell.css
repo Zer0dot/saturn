@@ -1,36 +1,45 @@
-@property --ui-shell-width { syntax: '<length>'; inherits: true; initial-value: 280px; }
-@property --ui-shell-reveal { syntax: '<number>'; inherits: true; initial-value: 1; }
-@property --ui-shell-drawer-progress { syntax: '<number>'; inherits: true; initial-value: 0; }
 .saturn-ui .ui-shell {
-    --ui-shell-drawer: 0px;
     --ui-shell-orbit-bleed: 5px;
-    --ui-shell-content-start: 58px;
-    --ui-shell-drawer-progress: 0;
-    --ui-shell-drawer-target: min(var(--ui-shell-inspector-width,410px), max(0px, calc(100cqw - var(--ui-shell-width))));
+    --ui-shell-content-start: var(--ui-shell-rail);
     --ui-shell-motion-reduced: 0;
-    --ui-shell-safe: calc(var(--ui-shell-content-start) + 24px);
+    --ui-shell-safe: 82px;
     --ui-shell-column: min(var(--ui-chat-width,700px), max(0px, calc(100cqw - var(--ui-shell-safe) - 24px)));
     --ui-shell-left: max(var(--ui-shell-safe), calc((100cqw - var(--ui-shell-column))/2));
     --ui-shell-transcript-inset: calc(var(--ui-shell-left) - var(--ui-shell-content-start));
     position: relative; isolation: isolate; container-type: size; height: 100%;
     min-height: 0; width: 100%; overflow: hidden; background: var(--ui-bg);
-    transition: --ui-shell-width 340ms cubic-bezier(.2,.75,.2,1), --ui-shell-reveal 340ms cubic-bezier(.2,.75,.2,1), --ui-shell-drawer-progress 220ms cubic-bezier(.2,.75,.2,1);
+    --ui-nav-motion: 340ms cubic-bezier(.2,.75,.2,1);
+    --ui-drawer-motion: 220ms cubic-bezier(.2,.75,.2,1);
 }
-.saturn-ui .ui-shell[data-dragging=true]:not(.ui-shell-rail) { transition: none; }
-.saturn-ui .ui-shell[data-nav-close=instant] { transition: --ui-shell-drawer-progress 220ms cubic-bezier(.2,.75,.2,1); }
+/* Animate the panel edges, not inherited properties on the entire chat. */
+.saturn-ui .ui-shell[data-dragging=true]:not(.ui-shell-rail),
+.saturn-ui .ui-shell[data-nav-close=instant] { --ui-nav-motion: 0s; }
+.saturn-ui .ui-shell[data-drawer-dragging=true] { --ui-drawer-motion: 0s; }
+.saturn-ui :is(.ui-shell-header,.ui-shell-resize,.ui-shell-loadout) { --ui-shell-width: var(--ui-shell-expanded); }
+.saturn-ui .ui-shell-rail :is(.ui-shell-header,.ui-shell-resize,.ui-shell-loadout) { --ui-shell-width: var(--ui-shell-rail); }
+.saturn-ui :is(.ui-shell-header,.ui-shell-loadout) {
+    --ui-shell-drawer-target: min(var(--ui-shell-inspector-width,410px), max(0px, calc(100cqw - var(--ui-shell-width))));
+}
 .saturn-ui .ui-shell :is(.ui-shell-collapse,.ui-shell-brand,.ui-shell-nav-row,.ui-shell-section-toggle,.ui-shell-request-row,.ui-shell-agent-row,.ui-shell-favorite-row,.ui-shell-header-button,.ui-shell-drawer-backdrop,.ui-shell-user-gear) { color: var(--ui-text); border: 0; background: transparent; cursor: pointer; font: inherit; }
 .saturn-ui .ui-shell :is(.ui-shell-collapse,.ui-shell-brand,.ui-shell-nav-row,.ui-shell-section-toggle,.ui-shell-request-row,.ui-shell-agent-row,.ui-shell-favorite-row,.ui-shell-header-button,.ui-shell-drawer-backdrop,.ui-shell-user-gear):hover:not(:disabled), .saturn-ui .ui-shell-launcher-result:hover:not(:disabled) { background-color: var(--ui-raised); }
 .saturn-ui .ui-shell [hidden] { display: none !important; }
 .saturn-ui .ui-shell-product { position: absolute; inset: 0; }
 .saturn-ui .ui-shell-sidebar {
     position: absolute; z-index: 4; left: 0; top: 0; bottom: 0;
-    width: var(--ui-shell-width); border: 0; border-right: 1px solid var(--ui-divider); border-radius: 0;
+    width: var(--ui-shell-expanded); border: 0; border-right: 1px solid var(--ui-divider); border-radius: 0;
     background: var(--ui-panel); display: flex; flex-direction: column; overflow: hidden;
-    padding: 15px calc(8px + .5px*(1 - var(--ui-shell-reveal))) 12px calc(8px + .5px*(1 - var(--ui-shell-reveal)));
-    box-shadow: 12px 0 32px rgb(0 0 0 / calc(.32 * var(--ui-shell-reveal)));
+    padding: 15px 8px 12px;
+    transition: width var(--ui-nav-motion), padding-inline var(--ui-nav-motion), box-shadow var(--ui-nav-motion);
+    box-shadow: 12px 0 32px rgb(0 0 0 / .32);
+}
+.saturn-ui .ui-shell-rail .ui-shell-sidebar {
+    padding-inline: 2px;
+    width: var(--ui-shell-rail);
+    box-shadow: none;
 }
 .saturn-ui .ui-shell-sidebar-head { height: 35px; flex-shrink: 0; position: relative; display: flex; align-items: center; }
-.saturn-ui .ui-shell-collapse { width: 28px; height: 28px; position: absolute; left: calc(4px + 2.5px*(1 - var(--ui-shell-reveal))); top: -2px; border-radius: 5px; font-size: 13px !important; color: #918c84 !important; }
+.saturn-ui .ui-shell-collapse { width: 28px; height: 28px; position: absolute; left: 4px; transition: left var(--ui-nav-motion); top: -2px; border-radius: 5px; font-size: 13px !important; color: #918c84 !important; }
+.saturn-ui .ui-shell-rail .ui-shell-collapse { left: 6.5px; }
 .saturn-ui .ui-shell-brand { display: block; position: absolute; left: 45px; top: 0; width: 80px; text-align: left; padding: 0; font-weight: 700 !important; font-size: 17px !important; letter-spacing: -.04em; }
 .saturn-ui .ui-shell-sidebar-scroll-frame { flex: 1; min-height: 0; }
 .saturn-ui .ui-shell .ui-shell-canvas-switch { position: absolute; top: -2px; left: 112px; height: 28px; display: flex; align-items: center; gap: 6px; border: 0; border-radius: 5px; background: transparent; color: #aaa399; font: inherit; cursor: pointer; }
@@ -54,7 +63,10 @@
 .saturn-ui .ui-shell-canvas-input::placeholder { color: #6f6b64; }
 
 .saturn-ui .ui-shell-sidebar-scroll { height: 100%; overflow: auto; overflow-x: hidden; padding: 0; scrollbar-width: none; }
-.saturn-ui .ui-shell-label { opacity: var(--ui-shell-reveal); transform: translateX(calc(-4px*(1 - var(--ui-shell-reveal)))); white-space: nowrap; overflow: hidden; min-width: 0; }
+.saturn-ui .ui-shell-label { transition: opacity var(--ui-nav-motion), transform var(--ui-nav-motion); white-space: nowrap; overflow: hidden; min-width: 0; }
+.saturn-ui .ui-shell-rail .ui-shell-label { opacity: 0; transform: translateX(-4px); }
+/* Agent names are already revealed by the expanding row. Avoid animating a layer per label. */
+.saturn-ui .ui-shell-agent-text.ui-shell-label { transition: none; transform: none; }
 .saturn-ui .ui-shell-nav-row { display: flex; align-items: center; gap: 12px; width: 100%; height: 42px; padding: 4px 8px; border-radius: 7px; text-align: left; white-space: nowrap; }
 .saturn-ui .ui-shell-new { font-weight: 600 !important; }
 .saturn-ui .ui-shell-nav-icon { width: 26px; flex: 0 0 26px; text-align: center; font-size: 22px; line-height: 1; }
@@ -85,10 +97,10 @@
 .saturn-ui .ui-shell-request-text > span { font-size: 11px; color: var(--ui-muted); overflow: hidden; }
 .saturn-ui .ui-shell-rail .ui-shell-request-row .ui-shell-count { display: none; }
 .saturn-ui .ui-shell-agent-row { width: 100%; display: flex; align-items: center; gap: 9px; height: 42px; padding: 0 5px; text-align: left; border-radius: 7px; position: relative; overflow: hidden; }
-.saturn-ui .ui-shell-depth-1 { padding-left: calc(5px + 30px*var(--ui-shell-reveal)); }
-.saturn-ui .ui-shell-depth-2 { padding-left: calc(5px + 60px*var(--ui-shell-reveal)); }
-.saturn-ui .ui-shell-depth-1::before, .saturn-ui .ui-shell-depth-2::before { content: ''; position: absolute; left: calc(7px + 15px*var(--ui-shell-reveal)); top: 0; height: 21px; width: 8px; border-left: 1px solid var(--ui-divider); border-bottom: 1px solid var(--ui-divider); opacity: var(--ui-shell-reveal); }
-.saturn-ui .ui-shell-depth-2::before { left: calc(7px + 45px*var(--ui-shell-reveal)); }
+.saturn-ui .ui-shell-depth-1 { padding-left: 35px; }
+.saturn-ui .ui-shell-depth-2 { padding-left: 65px; }
+.saturn-ui .ui-shell-depth-1::before, .saturn-ui .ui-shell-depth-2::before { content: ''; position: absolute; left: 22px; top: 0; height: 21px; width: 8px; border-left: 1px solid var(--ui-divider); border-bottom: 1px solid var(--ui-divider); }
+.saturn-ui .ui-shell-depth-2::before { left: 52px; }
 .saturn-ui .ui-shell-selected { background: var(--ui-selected) !important; }
 .saturn-ui .ui-shell-avatar { position: relative; isolation: isolate; display: grid; place-items: center; flex: 0 0 31px; width: 31px; height: 31px; border-radius: 50%; background: #2c2b28; color: #d9d2c7; border: 0; font-size: 12px; font-weight: 700; }
 .saturn-ui .ui-shell-avatar-glyph { position: relative; z-index: 3; }
@@ -117,14 +129,14 @@
 .saturn-ui .ui-shell-status-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--ui-shell-status-color); }
 .saturn-ui .ui-shell-status[data-stale=true], .saturn-ui .ui-shell-row-status[data-stale=true] { opacity: .6; }
 .saturn-ui .ui-shell-user { flex-shrink: 0; width: 100%; margin: 8px 0 0; border-top: 1px solid var(--ui-divider) !important; border-radius: 0; }
-.saturn-ui .ui-shell-resize { position: absolute; z-index: 5; left: calc(var(--ui-shell-width) - 4px); top: 0; bottom: 0; width: 10px; cursor: ew-resize; touch-action: none; }
+.saturn-ui .ui-shell-resize { position: absolute; z-index: 5; left: calc(var(--ui-shell-width) - 4px); transition: left var(--ui-nav-motion); top: 0; bottom: 0; width: 10px; cursor: ew-resize; touch-action: none; }
 .saturn-ui .ui-shell-rail:not([data-dragging=true]) .ui-shell-resize { pointer-events: none; visibility: hidden; }
 /* Intrinsic composer track: attachments and the resized input take space from history,
    never from the bottom viewport edge. Both fractional endpoint tracks interpolate. */
 .saturn-ui .ui-shell-main { height: 100%; position: relative; container-type: size; display: grid; grid-template-rows: 92px minmax(0,1fr) minmax(0,max-content) minmax(44px,0fr); transition: grid-template-rows 650ms cubic-bezier(.2,.75,.2,1); }
 .saturn-ui .ui-shell-start .ui-shell-main { grid-template-rows: 0px minmax(0,1fr) minmax(0,max-content) minmax(24px,1fr); }
 .saturn-ui .ui-shell-composer, .saturn-ui .ui-shell-intro, .saturn-ui .ui-shell-start-operation { left: var(--ui-shell-left); width: var(--ui-shell-column); }
-.saturn-ui .ui-shell-header { position: absolute; top: 0; right: var(--ui-shell-drawer); left: var(--ui-shell-width); width: auto; height: 65px; display: flex; align-items: center; justify-content: flex-end; padding: 0 15px; z-index: 2; pointer-events: none; transition: opacity 280ms; }
+.saturn-ui .ui-shell-header { position: absolute; top: 0; right: 0; left: var(--ui-shell-width); width: auto; height: 65px; display: flex; align-items: center; justify-content: flex-end; padding: 0 15px; z-index: 2; pointer-events: none; transition: left var(--ui-nav-motion), right var(--ui-drawer-motion), opacity 280ms; }
 .saturn-ui .ui-shell-header-actions { display: flex; flex: 0 0 auto; align-items: center; gap: 4px; }
 .saturn-ui .ui-shell-header-identity { display: flex; align-items: center; gap: 10px; flex: 1 1 auto; min-width: 0; margin-right: 12px; }
 .saturn-ui .ui-shell-header-avatar { position: relative; display: grid; place-items: center; flex: 0 0 32px; width: 32px; height: 32px; pointer-events: auto; }
@@ -136,10 +148,10 @@
 .saturn-ui .ui-shell-header-avatar-edit:disabled { cursor: default; opacity: 0; }
 
 .saturn-ui .ui-shell-header-button { padding: 7px 8px; border-radius: 6px; white-space: nowrap; pointer-events: auto; }
-.saturn-ui .ui-shell-info { width: 28px; height: 28px; min-width: 28px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 5px; background: transparent; color: #aaa59d; font-size: 17px; cursor: pointer; opacity: calc(1 - var(--ui-shell-drawer-progress)); pointer-events: auto; }
+.saturn-ui .ui-shell-info { width: 28px; height: 28px; min-width: 28px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 5px; background: transparent; color: #aaa59d; font-size: 17px; cursor: pointer; transition: opacity var(--ui-drawer-motion); pointer-events: auto; }
 .saturn-ui .ui-shell-info:hover { background: #22211f; color: #eee9e0; }
 .saturn-ui .ui-shell-info[inert] { pointer-events: none; }
-.saturn-ui .ui-shell-loadout-open { --ui-shell-drawer-progress: 1; }
+.saturn-ui .ui-shell-loadout-open .ui-shell-info { opacity: 0; }
 .saturn-ui .ui-shell-menu-dismiss { position: absolute; z-index: 8; inset: 0; }
 .saturn-ui .ui-shell-agent-menu { position: absolute; z-index: 9; width: 210px; max-width: calc(100% - 16px); max-height: calc(100% - 16px); overflow: auto; display: flex; flex-direction: column; border: 1px solid var(--ui-border); background: #18191a; border-radius: 8px; padding: 5px; box-shadow: 0 14px 36px rgb(0 0 0 / .48); transform-origin: top left; animation: ui-shell-menu-in 110ms ease; }
 .saturn-ui .ui-shell-menu-action { width: 100%; height: 31px; display: flex; align-items: center; gap: 9px; padding: 0 9px; border: 0; border-radius: 5px; background: transparent; color: #d8d2c8; font: inherit; font-size: 11.5px; text-align: left; cursor: pointer; }
@@ -179,7 +191,8 @@
 @keyframes ui-shell-planet-in { from { opacity: 0; } to { opacity: 1; } }
 .saturn-ui .ui-shell-start-operation { position: absolute; top: calc(50% + 52px); color: var(--ui-muted); z-index: 2; }
 .saturn-ui .ui-shell-chat .ui-shell-start-operation, .saturn-ui .ui-shell-transitioning .ui-shell-start-operation { top: auto; bottom: 12px; }
-.saturn-ui .ui-shell-loadout { position: absolute; z-index: 7; inset: 0 0 0 auto; width: calc(var(--ui-shell-drawer-target) * var(--ui-shell-drawer-progress)); min-width: 0; overflow: hidden; border: 0; border-radius: 0; background: #111213; box-shadow: none; padding: 0; }
+.saturn-ui .ui-shell-loadout { position: absolute; z-index: 7; inset: 0 0 0 auto; width: 0; transition: width var(--ui-drawer-motion), box-shadow var(--ui-drawer-motion); min-width: 0; overflow: hidden; border: 0; border-radius: 0; background: #111213; box-shadow: none; padding: 0; }
+.saturn-ui .ui-shell-loadout-open .ui-shell-loadout { width: var(--ui-shell-drawer-target); }
 .saturn-ui .ui-shell-loadout-resize { position: absolute; z-index: 2; left: 0; top: 0; bottom: 0; width: 8px; cursor: ew-resize; touch-action: none; outline-offset: -2px; }
 .saturn-ui .ui-shell-loadout-resize::after { content: ''; position: absolute; left: 0; top: 0; bottom: 0; width: 1px; background: transparent; transition: background 140ms; }
 .saturn-ui .ui-shell-loadout-resize:hover::after, .saturn-ui .ui-shell[data-drawer-dragging=true] .ui-shell-loadout-resize::after { background: #8b6937; }
@@ -232,11 +245,11 @@
 .saturn-ui .ui-shell-preview-human { margin-left: auto; background: var(--ui-selected); }
 .saturn-ui .ui-shell-preview-slot { border: 1px dashed var(--ui-border); border-radius: 12px; height: 78px; }
 @media (min-width:1121px) {
-    .saturn-ui .ui-shell { --ui-shell-drawer: calc(var(--ui-shell-drawer-target) * var(--ui-shell-drawer-progress)); }
+    .saturn-ui .ui-shell-loadout-open .ui-shell-header { right: var(--ui-shell-drawer-target); }
     .saturn-ui .ui-shell-drawer-backdrop { display: none; }
 }
 @media (max-width:1120px) {
-    .saturn-ui .ui-shell-loadout { box-shadow: -18px 0 42px rgb(0 0 0 / calc(.38 * var(--ui-shell-drawer-progress))); }
+    .saturn-ui .ui-shell-loadout-open .ui-shell-loadout { box-shadow: -18px 0 42px rgb(0 0 0 / .38); }
 }
 @media (max-width:900px) {
     .saturn-ui .ui-shell-header-actions { max-width: 55%; overflow: auto; }
@@ -263,7 +276,7 @@
 }
 
 /* v39 typography/density. Product-required New chat/launcher replace Goals only. */
-.saturn-ui .ui-shell-section-toggle { height: 32px; margin-top: 0; padding: 0 9px; border-radius: 0; gap: 5px; color: #918c84 !important; font-size: 10px !important; font-weight: 700 !important; letter-spacing: .07em; text-transform: uppercase; opacity: var(--ui-shell-reveal); }
+.saturn-ui .ui-shell-section-toggle { height: 32px; margin-top: 0; padding: 0 9px; border-radius: 0; gap: 5px; color: #918c84 !important; font-size: 10px !important; font-weight: 700 !important; letter-spacing: .07em; text-transform: uppercase; }
 .saturn-ui .ui-shell-disclosure { flex-basis: 9px; font-size: 12px; }
 .saturn-ui .ui-shell-count { color: var(--ui-accent); background: #3d2f1b; font-size: 10px; border-radius: 4px; letter-spacing: 0; }
 .saturn-ui .ui-shell-tree .ui-shell-count { color: #777168; background: transparent; }
@@ -288,7 +301,7 @@
 @keyframes ui-shell-moon-rear { 0%,49.9%,100%{opacity:0}50%,99.9%{opacity:1} }
 /* The v39 hierarchy has continuous child-list trunks and inline disclosure.
    Margins interpolate to zero at the rail, retaining each avatar's vertical slot. */
-.saturn-ui .ui-shell-branch-toggle { position: relative; height: 24px; display: flex; align-items: center; gap: 3px; padding: 0 3px 0 0; max-width: calc(64px*var(--ui-shell-reveal)); flex: 0 0 auto; border: 0; background: transparent; color: #777168; font: 9px var(--ui-font); cursor: pointer; }
+.saturn-ui .ui-shell-branch-toggle { position: relative; height: 24px; display: flex; align-items: center; gap: 3px; padding: 0 3px 0 0; max-width: 64px; flex: 0 0 auto; border: 0; background: transparent; color: #777168; font: 9px var(--ui-font); cursor: pointer; }
 .saturn-ui .ui-shell-branch-toggle:hover { color: #b6afa5; }
 .saturn-ui .ui-shell-branch-chevron { color: #a49b8d; font-size: 13px; }
 .saturn-ui .ui-shell-tree-line { position: relative; display: flex; align-items: center; border-radius: 6px; }
@@ -297,16 +310,20 @@
 .saturn-ui .ui-shell-tree-line:has(> .ui-shell-selected) { background: var(--ui-selected); }
 .saturn-ui .ui-shell-tree-line:hover { background: #1c1c1a; }
 .saturn-ui .ui-shell-tree-line:has(> .ui-shell-selected):hover { background: var(--ui-selected); }
-.saturn-ui .ui-shell-tree-children { position: relative; margin-left: calc(15px*var(--ui-shell-reveal)); }
-.saturn-ui .ui-shell-tree-children::before { content: ''; position: absolute; left: 7px; top: -1px; bottom: 21px; border-left: 1px solid #504735; opacity: var(--ui-shell-reveal); pointer-events: none; }
-.saturn-ui .ui-shell-tree-children > .ui-shell-tree-node > .ui-shell-tree-line { margin-left: calc(15px*var(--ui-shell-reveal)); }
-.saturn-ui .ui-shell-tree-children > .ui-shell-tree-node > .ui-shell-tree-line::before { content: ''; position: absolute; left: -8px; top: 50%; width: 8px; border-bottom: 1px solid #504735; opacity: var(--ui-shell-reveal); }
+.saturn-ui .ui-shell-tree-children { position: relative; margin-left: 15px; transition: margin-left var(--ui-nav-motion); }
+.saturn-ui .ui-shell-tree-children::before { content: ''; position: absolute; left: 7px; top: -1px; bottom: 21px; border-left: 1px solid #504735; pointer-events: none; }
+.saturn-ui .ui-shell-tree-children > .ui-shell-tree-node > .ui-shell-tree-line { margin-left: 15px; transition: margin-left var(--ui-nav-motion); }
+.saturn-ui .ui-shell-tree-children > .ui-shell-tree-node > .ui-shell-tree-line::before { content: ''; position: absolute; left: -8px; top: 50%; width: 8px; border-bottom: 1px solid #504735; }
 .saturn-ui .ui-shell-tree-children .ui-shell-agent-row { padding-left: 5px; }
 .saturn-ui .ui-shell-tree-children .ui-shell-agent-row::before { content: none; }
 .saturn-ui .ui-shell-branch-body { display: grid; grid-template-rows: 1fr; opacity: 1; transition: grid-template-rows 280ms cubic-bezier(.2,.75,.2,1), opacity 280ms; }
 .saturn-ui .ui-shell-branch-body[data-open=false] { grid-template-rows: 0fr; opacity: 0; }
 .saturn-ui .ui-shell-branch-inner { min-height: 0; overflow: hidden; }
-.saturn-ui .ui-shell-rail .ui-shell-branch-toggle { visibility: hidden; pointer-events: none; }
+.saturn-ui .ui-shell-rail :is(.ui-shell-depth-1,.ui-shell-depth-2) { padding-left: 5px; }
+.saturn-ui .ui-shell-rail .ui-shell-tree-children,
+.saturn-ui .ui-shell-rail .ui-shell-tree-children > .ui-shell-tree-node > .ui-shell-tree-line { margin-left: 0; }
+.saturn-ui .ui-shell-rail :is(.ui-shell-depth-1,.ui-shell-depth-2,.ui-shell-tree-children,.ui-shell-tree-line)::before { opacity: 0; }
+.saturn-ui .ui-shell-rail .ui-shell-branch-toggle { max-width: 0; padding: 0; visibility: hidden; pointer-events: none; }
 .saturn-ui .ui-shell-start .ui-shell-sidebar { border-right-color: #222321; }
 .saturn-ui .ui-shell-start .ui-shell-agent-text strong { color: #b8b3aa; }
 .saturn-ui .ui-shell-start .ui-shell-avatar:not(.ui-shell-avatar-working) { background: #272725; color: #b8b3aa; }

@@ -19,7 +19,7 @@ window.addEventListener('keydown', event => {
     tell({type:'escape'});
 });
 
-function start({source, placement, state}, views) {
+function start({source, placement, state, preview}, views) {
   // Source must never be parsed in the frame, even for syntax checking.
   const url = URL.createObjectURL(new Blob([
     '"use strict"; delete self.Worker; delete self.SharedWorker; (',
@@ -28,10 +28,29 @@ function start({source, placement, state}, views) {
   try { worker = new Worker(url); }
   finally { URL.revokeObjectURL(url); }
   worker.onerror = e => stop(e.message || 'Scene failed to load');
-  const draw = listen(placement, data => worker.postMessage(data));
+  const draw = listen(placement, data => {
+    worker.postMessage(data);
+    if (data.event?.type !== 'pointermove') changed();
+  });
   const epoch = performance.now();
   let pending = false, deadline, heartbeat, count = 0, period = epoch, lastProposal = -Infinity;
   let reads = 0, budget = 120, updated = epoch;
+  // Coalesce state changes and tile bursts. Never copy on the frame loop.
+  let capture, painted = false;
+  function changed(delay = 180) {
+    if (!preview || !painted) return;
+    clearTimeout(capture);
+    capture = setTimeout(() => {
+      if (stopped || reads || !canvas.width || !canvas.height) return;
+      try {
+        const scale = Math.min(1, 1024 / Math.max(canvas.width, canvas.height));
+        const copy = new OffscreenCanvas(Math.ceil(canvas.width * scale), Math.ceil(canvas.height * scale));
+        copy.getContext('2d').drawImage(canvas, 0, 0, copy.width, copy.height);
+        const image = copy.transferToImageBitmap();
+        parent.postMessage(image, '*', [image]);
+      } catch { preview = false; } // Snapshotting is optional on older WebKit.
+    }, delay);
+  }
   function read({id, kind, index, z, x, y}) {
     if (!Number.isSafeInteger(id)) return;
     const request = JSON.stringify({kind, index, z, x, y});
@@ -59,7 +78,7 @@ function start({source, placement, state}, views) {
       } catch {
         if (!stopped) worker.postMessage({type:'resource', id});
       } finally {
-        reads--;
+        if (--reads === 0) changed(60);
       }
     };
     parent.postMessage(request, '*', [port2]);
@@ -86,6 +105,7 @@ function start({source, placement, state}, views) {
       case 'done':
         if (pending) {
           pending = false;
+          if (!painted) { painted = true; changed(); }
           clearTimeout(deadline);
           // Keep checking static workers for hung input/timers within the
           // same five-second budget without waking on every display frame.
@@ -106,6 +126,7 @@ function start({source, placement, state}, views) {
         break;
       case 'error': stop(text(msg.message) || 'Scene error'); break;
       case 'state':
+        changed();
         if (msg.state !== undefined && bytes(msg.state) <= 32768) tell({type:'state', state:msg.state});
         else stop('Invalid scene state');
         break;

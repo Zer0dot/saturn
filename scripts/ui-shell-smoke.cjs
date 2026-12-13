@@ -476,12 +476,12 @@ async function exerciseLauncherCreate(browser) {
         assert.ok(Math.abs(r.composer.left - r.root.left - Math.max(82, (r.root.width - 700)/2)) < 1, 'sidebar overlays rather than shifting chat');
         assert.ok(r.composer.right <= r.root.right - 23, 'composer clears right edge');
         assert.equal(r.planet.left, r.root.left, 'planet stays viewport anchored');
-        assert.ok(Math.abs(r.sidebar.width - (collapsed ? 58 : 280)) < 1, 'rail endpoints');
+        assert.ok(Math.abs(r.sidebar.width - (collapsed ? 46 : 280)) < 1, 'rail endpoints');
         if (collapsed) {
           assert.equal(await favoriteToggle.getAttribute('tabindex'), '-1', 'hidden rail heading is not tabbable');
           assert.equal(await favoriteToggle.isVisible(), false, 'rail hides disclosure like other section headings');
           const favoriteCenter = await favoriteRows.first().locator('.ui-shell-avatar').evaluate(e => { const r=e.getBoundingClientRect(); return r.left + r.width/2 - e.closest('.ui-shell').getBoundingClientRect().left; });
-          assert.ok(Math.abs(favoriteCenter - 29) < 1, 'Favorite identity shares the existing rail center');
+          assert.ok(Math.abs(favoriteCenter - 23) < 1, 'Favorite identity shares the existing rail center');
         }
         const settings = shell.getByRole('button', { name:'Open Settings', exact:true });
         const gear = await settings.evaluate(element => { const r=element.getBoundingClientRect(); const h=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2); return r.width >= 28 && r.height >= 28 && element.contains(h); });
@@ -552,9 +552,9 @@ async function exerciseLauncherCreate(browser) {
     await shot('ui-shell-send-failed-dismissed');
     await shell.getByRole('button', { name:'New chat', exact:true }).click();
     await page.getByLabel('Reduce motion', { exact:true }).check();
-    assert.equal(await shell.evaluate(e => getComputedStyle(e).transitionDuration), '0s');
+    assert.equal(await shell.locator('.ui-shell-sidebar').evaluate(e => getComputedStyle(e).transitionDuration), '0s');
     await toggle().click();
-    assert.equal(await shell.locator('.ui-shell-sidebar').evaluate(e => Math.round(e.getBoundingClientRect().width)), 58);
+    assert.equal(await shell.locator('.ui-shell-sidebar').evaluate(e => Math.round(e.getBoundingClientRect().width)), 46);
     await exerciseComposed(browser, process.env.UI_SHELL_URL || 'http://127.0.0.1:8117/?ui-gallery=1&surface=shell', traffic, errors);
     assert.deepEqual(traffic, []); assert.deepEqual(errors, []);
     console.log('Shell geometry, held drag, first-send failures, single slot, intrinsic composed height, compact rail/overlay, reduced motion, isolation: PASS');

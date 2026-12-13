@@ -241,8 +241,86 @@ static void keymap_changed(WebKitUserContentManager *manager, WebKitJavascriptRe
     }
 }
 
-static void watch_keymap(WebKitWebView *view) {
-    // Only the isolated main-frame observer can post settings, never commands.
+// Some WebKitGTK releases deliver a trusted paste with no types or files for
+// a screenshot. Only the isolated top-frame observer can consume a recent
+// Ctrl+V, and only for the same clipboard selection. Never decode images here.
+static guint clipboard_generation;
+
+typedef struct {
+    guint generation;
+    gint64 deadline;
+} PasteKey;
+
+typedef struct {
+    guint generation;
+    JSCContext *context;
+    WebKitScriptMessageReply *reply;
+} PasteRequest;
+
+static void clipboard_changed(GtkClipboard *clipboard, GdkEventOwnerChange *event, gpointer data) {
+    (void)clipboard;
+    (void)event;
+    (void)data;
+    clipboard_generation++;
+}
+
+static void finish_paste(PasteRequest *request) {
+    webkit_script_message_reply_unref(request->reply);
+    g_object_unref(request->context);
+    g_free(request);
+}
+
+static void png_received(GtkClipboard *clipboard, GtkSelectionData *selection, gpointer data) {
+    (void)clipboard;
+    PasteRequest *request = data;
+    gint length = gtk_selection_data_get_length(selection);
+    const guchar *bytes = gtk_selection_data_get_data(selection);
+    if (request->generation == clipboard_generation && length >= 8 &&
+        !memcmp(bytes, "\x89PNG\r\n\x1a\n", 8)) {
+        if (length > 10 * 1024 * 1024) {
+            webkit_script_message_reply_return_error_message(request->reply, "Image exceeds 10 MB");
+        } else {
+            // WebKit's message reply serializer doesn't preserve ArrayBuffers.
+            g_autofree char *encoded = g_base64_encode(bytes, length);
+            g_autoptr(JSCValue) value = jsc_value_new_string(request->context, encoded);
+            webkit_script_message_reply_return_value(request->reply, value);
+        }
+    }
+    finish_paste(request);
+}
+
+static void paste_targets(GtkClipboard *clipboard, GdkAtom *targets, gint count, gpointer data) {
+    PasteRequest *request = data;
+    // GTK may insert text even when the DOM event exposes no clipboard types.
+    if (request->generation == clipboard_generation && count > 0 && !gtk_targets_include_text(targets, count)) {
+        GdkAtom png = gdk_atom_intern_static_string("image/png");
+        for (gint i = 0; i < count; i++) {
+            if (targets[i] == png) {
+                gtk_clipboard_request_contents(clipboard, png, png_received, request);
+                return;
+            }
+        }
+    }
+    finish_paste(request);
+}
+
+static gboolean paste_png(WebKitUserContentManager *manager, JSCValue *message,
+                          WebKitScriptMessageReply *reply, WebKitWebView *view) {
+    (void)manager;
+    PasteKey *key = g_object_get_data(G_OBJECT(view), "paste-key");
+    if (!key || key->deadline < g_get_monotonic_time() || key->generation != clipboard_generation ||
+        !canvas_page(webkit_web_view_get_uri(view)) || !gtk_widget_has_focus(GTK_WIDGET(view)))
+        return TRUE;
+    key->deadline = 0;
+    PasteRequest *request = g_new(PasteRequest, 1);
+    request->generation = clipboard_generation;
+    request->context = g_object_ref(jsc_value_get_context(message));
+    request->reply = webkit_script_message_reply_ref(reply);
+    gtk_clipboard_request_targets(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD), paste_targets, request);
+    return TRUE;
+}
+
+static void watch_canvas(WebKitWebView *view) {
     g_autofree char *source = g_strdup_printf(
         "if (location.origin + '/' === '%s' && /^[/](c[/][A-Za-z0-9_-]{1,64}[/]?)?$/.test(location.pathname)) {"
         "  const html = document.documentElement;"
@@ -263,8 +341,62 @@ static void watch_keymap(WebKitWebView *view) {
         "    .observe(html, {attributeFilter:['data-saturn-keymap','data-saturn-key-capture']});"
         "  for (const type of ['focusin','focusout']) document.addEventListener(type, () => sync(false), true);"
         "  sync(html.hasAttribute('data-saturn-keymap'));"
+        // Bind the gesture to the production textarea and session-revision:draft key.
+        "  const composer = el => document.hasFocus() && document.activeElement === el &&"
+        "    el.matches('textarea#production-composer-text[data-composer-owner]:enabled:not([readonly])') &&"
+        "    !html.hasAttribute('data-saturn-key-capture');"
+        "  let gesture;"
+        "  window.addEventListener('keydown', event => {"
+        "    const el = event.target;"
+        "    gesture = event.isTrusted && event.ctrlKey && event.key.toLowerCase() === 'v' && composer(el)"
+        "      ? {el, owner:el.dataset.composerOwner, href:location.href} : null;"
+        "  }, true);"
+        // Bubble after the switch shield and ordinary file/text paste handlers.
+        "  window.addEventListener('paste', async event => {"
+        "    if (!event.isTrusted || !gesture) return;"
+        "    const {el, owner, href} = gesture, data = event.clipboardData;"
+        "    gesture = null;"
+        "    const eligible = () => location.href === href && composer(el) && el.dataset.composerOwner === owner;"
+        "    if (event.target !== el || event.defaultPrevented || !eligible() || !data || data.files.length ||"
+        "        data.items.length || data.types.length) return;"
+        "    let stale = false;"
+        "    const cancel = () => { stale = true; };"
+        "    const changes = new MutationObserver(cancel);"
+        "    changes.observe(el, {attributeFilter:['data-composer-owner','readonly','disabled']});"
+        "    el.addEventListener('blur', cancel);"
+        "    window.addEventListener('pagehide', cancel);"
+        "    window.addEventListener('blur', cancel);"
+        // GTK would replace selected draft text with an empty string for an
+        // image. Don't cancel paste itself: GTK can still insert plain text.
+        "    const protect = e => {"
+        "      if (e.inputType === 'insertFromPaste' && !e.data && !e.dataTransfer) e.preventDefault();"
+        "    };"
+        "    el.addEventListener('beforeinput', protect, {once:true});"
+        "    try {"
+        "      const png = await webkit.messageHandlers.pastePNG.postMessage(null);"
+        "      if (!png || stale || !eligible()) return;"
+        "      const files = new DataTransfer();"
+        "      const raw = atob(png), bytes = new Uint8Array(raw.length);"
+        "      for (let i = 0; i < raw.length; ++i) bytes[i] = raw.charCodeAt(i);"
+        "      files.items.add(new File([bytes], 'image.png', {type:'image/png'}));"
+        "      el.dispatchEvent(new ClipboardEvent('paste', {clipboardData:files, bubbles:true, cancelable:true}));"
+        "    } catch (error) {"
+        "      if (!stale && eligible()) {"
+        "        el.setCustomValidity('Cannot paste image. Attach a PNG up to 10 MB.');"
+        "        el.reportValidity(); el.setCustomValidity('');"
+        "      }"
+        "    } finally {"
+        "      changes.disconnect();"
+        "      window.removeEventListener('blur', cancel);"
+        "      window.removeEventListener('pagehide', cancel);"
+        "      el.removeEventListener('blur', cancel);"
+        "      el.removeEventListener('beforeinput', protect);"
+        "    }"
+        "  });"
         "}", root);
     WebKitUserContentManager *manager = webkit_web_view_get_user_content_manager(view);
+    g_signal_connect_object(manager, "script-message-with-reply-received::pastePNG", G_CALLBACK(paste_png), view, 0);
+    webkit_user_content_manager_register_script_message_handler_with_reply(manager, "pastePNG", "Saturn");
     g_signal_connect_object(manager, "script-message-received::keymap", G_CALLBACK(keymap_changed), view, 0);
     webkit_user_content_manager_register_script_message_handler_in_world(manager, "keymap", "Saturn");
     WebKitUserScript *script = webkit_user_script_new_for_world(source, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
@@ -357,14 +489,22 @@ static gboolean key_press(GtkWindow *window, GdkEventKey *key, WebKitWebView *vi
         adjust_zoom(-1);
     else if (canvas && value == reset_zoom.key && mask == reset_zoom.modifiers)
         adjust_zoom(0);
-    else
+    else {
+        if (canvas && value == GDK_KEY_v && mask == GDK_CONTROL_MASK) {
+            PasteKey *paste = g_new(PasteKey, 1);
+            paste->generation = clipboard_generation;
+            paste->deadline = g_get_monotonic_time() + 2 * G_TIME_SPAN_SECOND;
+            g_object_set_data_full(G_OBJECT(view), "paste-key", paste, g_free);
+        }
         return FALSE;
+    }
     return TRUE;
 }
 
 static void loaded(WebKitWebView *view, WebKitLoadEvent event, GtkWidget *window) {
     // Popups that redirect to a browser or download never need a window.
     if (event == WEBKIT_LOAD_COMMITTED) {
+        g_object_set_data(G_OBJECT(view), "paste-key", NULL);
         webkit_web_view_set_zoom_level(view, canvas_page(webkit_web_view_get_uri(view)) ? zoom / 100.0 : 1.0);
         if (local_path(webkit_web_view_get_uri(view), ""))
             g_object_set_data(G_OBJECT(view), "github", NULL);
@@ -403,7 +543,7 @@ static GtkWidget *create_view(WebKitWebView *parent, WebKitNavigationAction *act
     gtk_window_set_title(GTK_WINDOW(window), "Saturn");
     gtk_window_set_default_size(GTK_WINDOW(window), 1280, 820);
     gtk_container_add(GTK_CONTAINER(window), view);
-    watch_keymap(WEBKIT_WEB_VIEW(view));
+    watch_canvas(WEBKIT_WEB_VIEW(view));
     g_signal_connect(window, "key-press-event", G_CALLBACK(key_press), view);
     g_signal_connect(view, "decide-policy", G_CALLBACK(decide), NULL);
     g_signal_connect(view, "scroll-event", G_CALLBACK(scroll), NULL);
@@ -446,6 +586,8 @@ static void activate(GtkApplication *application, gpointer data) {
     webkit_cookie_manager_set_persistent_storage(webkit_web_context_get_cookie_manager(context),
                                                  jar, WEBKIT_COOKIE_PERSISTENT_STORAGE_SQLITE);
     g_signal_connect(context, "download-started", G_CALLBACK(download_started), app);
+    g_signal_connect(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD), "owner-change",
+                     G_CALLBACK(clipboard_changed), NULL);
     open_window(bootstrap, FALSE);
     memset(bootstrap, 0, sizeof bootstrap);
 }

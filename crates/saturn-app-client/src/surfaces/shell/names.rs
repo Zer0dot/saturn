@@ -45,24 +45,29 @@ impl NameObserver {
         use wasm_bindgen::JsCast;
         let element = web_sys::window()?.document()?.get_element_by_id(id)?;
         let copy = element.first_element_child()?;
-        let update = {
-            let element = element.clone();
-            let copy = copy.clone();
-            move || {
-                let bounds = element.get_bounding_client_rect();
-                let text = copy.get_bounding_client_rect();
-                let next = clipped(bounds.right() - text.left(), text.width());
-                let mut overflow = overflow;
-                if let Ok(mut value) = overflow.try_write() {
-                    if *value != next {
+        // Each delivery includes only the boxes that changed. Use its measurements
+        // rather than forcing layout between individual label updates.
+        let label = element.clone();
+        let (mut available, mut content) = (0., 0.);
+        let mut overflow = overflow;
+        let callback = wasm_bindgen::closure::Closure::new(
+            move |entries: js_sys::Array, _: web_sys::ResizeObserver| {
+                for entry in entries.iter() {
+                    let entry: web_sys::ResizeObserverEntry = entry.unchecked_into();
+                    let width = entry.content_rect().width();
+                    if entry.target() == label {
+                        available = width;
+                    } else {
+                        content = width;
+                    }
+                }
+                let next = clipped(available, content);
+                if overflow.try_peek().is_ok_and(|current| *current != next) {
+                    if let Ok(mut value) = overflow.try_write() {
                         *value = next;
                     }
-                };
-            }
-        };
-        update();
-        let callback = wasm_bindgen::closure::Closure::new(
-            move |_: js_sys::Array, _: web_sys::ResizeObserver| update(),
+                }
+            },
         );
         let observer = web_sys::ResizeObserver::new(callback.as_ref().unchecked_ref()).ok()?;
         observer.observe(&element);

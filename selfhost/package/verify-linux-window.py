@@ -6,11 +6,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from queue import Queue
 from selectors import DefaultSelector, EVENT_READ
+import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
 from time import monotonic
+import zlib
 
 
 painted = Queue()
@@ -37,6 +39,8 @@ class Canvas(BaseHTTPRequestHandler):
         self.wfile.write(b'''<style>
             * { margin:0; } a { display:block; width:200px; height:80px; }
             </style>
+            <textarea id="production-composer-text" data-composer-owner="1:agent"
+                      style="position:absolute;left:440px;top:10px"></textarea>
             <a target="_blank" rel="noopener" href="/api/v1/auth/github/app/new?owner=test">GitHub</a>
             <a target="_blank" href="/attachment">Download</a>
             <a download="example.txt" id="file">Blob</a>
@@ -59,6 +63,34 @@ class Canvas(BaseHTTPRequestHandler):
             } else if (!location.hash && document.cookie.includes('fixture=local')) {
                 page = location.pathname === '/' ? 'shared' : 'github';
             }
+            const composer = document.getElementById('production-composer-text');
+            const focusComposer = () => {
+                composer.focus();
+                composer.value = 'draft';
+                composer.select();
+                if (window.webkit?.messageHandlers?.pastePNG) return fetch('/paint/exposed');
+                // Switch draft after the observer has started the first read.
+                addEventListener('paste', () => {
+                    composer.dataset.composerOwner = '2:other';
+                    fetch('/paint/switched');
+                }, {once:true});
+                fetch(document.activeElement === composer && document.hasFocus() ? '/paint/focused' : '/paint/unfocused');
+            };
+            composer.oninput = () => {
+                if (composer.value === 'synthetic') fetch('/paint/typed');
+            };
+            composer.oninvalid = () => fetch('/paint/invalid');
+            composer.onpaste = async event => {
+                const files = [...event.clipboardData.files];
+                if (!files.length) return;
+                event.preventDefault();
+                if (composer.dataset.composerOwner === '1:agent') return;
+                const file = files[0];
+                const image = await createImageBitmap(file);
+                const kept = composer.value === 'draft';
+                fetch(`/paint/pasted-${files.length}-${file.type}-${image.width}x${image.height}-${kept}`);
+                composer.select();
+            };
             const html = document.documentElement;
             const custom = JSON.stringify({
                 ZoomIn: {key: 'i', ctrl: true, alt: false, shift: false},
@@ -78,6 +110,10 @@ class Canvas(BaseHTTPRequestHandler):
                 if (e.ctrlKey) fetch('/paint/leaked-wheel');
             });
             addEventListener('keydown', e => {
+                if (e.key === 'F8') {
+                    e.preventDefault();
+                    focusComposer();
+                }
                 if (e.key === '4') {
                     requestAnimationFrame(() => fetch('/paint/width-' + innerWidth));
                 }
@@ -146,6 +182,33 @@ def check_zoom(window, original, percent):
     while abs(width(window) - original * 100 / percent) > 1:
         if monotonic() >= deadline:
             raise AssertionError(f'Expected {percent}% page zoom')
+
+
+def check_paste(window):
+    # Never touch a user's desktop clipboard when running this smoke locally.
+    if ('xvfb-run' not in os.environ.get('XAUTHORITY', '') or not os.environ['DISPLAY'].startswith(':')
+            or os.environ.get('WAYLAND_DISPLAY')):
+        raise RuntimeError('Run with xvfb-run and WAYLAND_DISPLAY unset')
+    xdo('windowfocus', window, 'key', 'F8')
+    focus = painted.get(timeout=10)
+    assert focus == '/paint/focused', focus
+
+    def chunk(kind, data):
+        return struct.pack('!I', len(data)) + kind + data + struct.pack('!I', zlib.crc32(kind + data))
+
+    png = (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('!IIBBBBB', 320, 240, 8, 2, 0, 0, 0))
+           + chunk(b'IDAT', zlib.compress((b'\0' + b'\x00\x66\xaa' * 320) * 240)) + chunk(b'IEND', b''))
+    for mime, payload, expected in [
+        ('image/png', png, '/paint/pasted-1-image/png-320x240-true'),
+        ('UTF8_STRING', b'synthetic', '/paint/typed'),
+    ]:
+        subprocess.run(['xclip', '-selection', 'clipboard', '-target', mime], input=payload, check=True, timeout=5)
+        if mime == 'image/png':
+            xdo('key', 'ctrl+v')
+            assert painted.get(timeout=10) == '/paint/switched'
+        xdo('key', 'ctrl+v')
+        actual = painted.get(timeout=10)
+        assert actual == expected, actual
 
 
 def exercise(binary, port):
@@ -226,6 +289,7 @@ def exercise(binary, port):
             assert windows() == {first}
         xdo('mousemove', '--window', first, '400', '180', 'keydown', 'ctrl', 'click', '4', 'keyup', 'ctrl')
         check_zoom(first, original, 110)
+        check_paste(first)
     os.environ['LIBGL_ALWAYS_SOFTWARE'] = '1'
     with launched(command, url, '/paint/restored') as restored:
         check_zoom(restored, original, 110)

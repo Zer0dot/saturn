@@ -175,7 +175,7 @@ const event = status => ({ name: 'agent.status_changed', data: { type: 'agent_st
     const departed = () => page.evaluate(() => window.cassiniDeparted.getAttribute('gradientTransform'));
     const oldLight = await departed(); await stableFrames('@departed', [oldLight], 'navigation unmount cancels departed status RAF');
     await page.getByRole('button', { name: 'Collapse sidebar', exact: true }).click();
-    await page.waitForFunction(() => document.querySelector('.ui-shell-sidebar').getBoundingClientRect().width === 58);
+    await page.waitForFunction(() => document.querySelector('.ui-shell-sidebar').getBoundingClientRect().width === 46);
     const verifyEdges = rows => rows.evaluateAll(nodes => {
       // Hit-test interior painted points nearest each horizontal tip, ignoring
       // the SVG boxes (which need not fit inside the scroller themselves).

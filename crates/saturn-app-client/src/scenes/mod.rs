@@ -5,6 +5,7 @@ mod geometry;
 mod layout;
 mod model;
 mod player;
+mod preview;
 mod rails;
 mod window;
 use dioxus::prelude::*;
@@ -26,6 +27,7 @@ pub struct Deck {
     room: Signal<Option<Room>>,
     items: Signal<Vec<Item>>,
     recent: Signal<Recent>,
+    previews: Signal<preview::Previews>,
     poll_delay: Signal<u32>,
     preferences: Signal<Preferences>,
     tiles: Memo<Vec<Tile>>,
@@ -78,10 +80,12 @@ impl Deck {
                 let Some(popup) = Popup::open(owner, self.consent(owner)) else {
                     return false;
                 };
+                self.previews.write().forget(owner);
                 self.windows.write().push((owner.clone(), popup));
                 self.overlay.set(None);
             }
             Action::Move(to @ (Place::Wings | Place::Immersive)) => {
+                self.previews.write().forget(owner);
                 self.overlay.set(Some((id.clone(), to)))
             }
             Action::Return => {
@@ -157,6 +161,7 @@ pub fn use_deck(viewer: Option<String>, selected: Option<String>) -> Deck {
         room,
         preferences,
         items,
+        previews: Signal::new(preview::Previews::default()),
         recent: Signal::new(Recent::default()),
         poll_delay: Signal::new(0),
         tiles,
@@ -171,6 +176,7 @@ pub fn use_deck(viewer: Option<String>, selected: Option<String>) -> Deck {
     let mut session = use_signal(|| viewer.clone());
     if *session.peek() != viewer {
         deck.recent.set(Recent::default());
+        deck.previews.set(preview::Previews::default());
         deck.consents.write().clear();
         session.set(viewer.clone());
     }
@@ -259,6 +265,7 @@ pub fn Studio(mut deck: Deck) -> Element {
                                 true
                             }
                         });
+                        deck.previews.write().reconcile(&current, &items);
                         deck.items.set(items.clone());
                     }
                     deck.recent

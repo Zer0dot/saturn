@@ -50,6 +50,10 @@ fn identity(scene: &Scene) -> String {
 impl Consent {
     pub fn approve(&self, scene: &Scene) {
         self.0.set(0, identity(scene).into());
+        self.0.set(1, random_id().into());
+    }
+    pub fn generation(&self) -> Option<String> {
+        self.0.get(1).as_string()
     }
     pub fn revoke(&self) {
         self.0.set_length(0);

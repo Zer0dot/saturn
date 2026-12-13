@@ -829,7 +829,9 @@ returns the same inventory to its owner without the viewer `user_id`.
 
 **200** the scene summary above plus `agent_id`, `agent_title`, `user_id`, `source`.
 `user_id` is the authenticated viewer. Treat source as untrusted; never run it
-in the host page. `?revision=N` returns **204** if unchanged. **404** if missing
+in the host page. `?revision=N` returns **204** if unchanged. To reuse a program
+after remount, use `?known_revision=N&viewer=ID`: the same check returns **403**
+if `viewer` is absent or no longer the authenticated user. **404** if missing
 or owned by another agent.
 
 ### POST /agents/{id}/scenes/{scene_id}/resources
