@@ -14,6 +14,10 @@ function stop(message) {
 }
 window.onpagehide = () => stop();
 window.onerror = message => stop(message);
+window.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && !event.repeat && !event.isComposing && event.isTrusted)
+    tell({type:'escape'});
+});
 
 function start({source, placement, state}, views) {
   // Source must never be parsed in the frame, even for syntax checking.
@@ -26,7 +30,7 @@ function start({source, placement, state}, views) {
   worker.onerror = e => stop(e.message || 'Scene failed to load');
   const draw = listen(placement, data => worker.postMessage(data));
   const epoch = performance.now();
-  let pending = false, deadline, count = 0, period = epoch, lastProposal = -Infinity;
+  let pending = false, deadline, heartbeat, count = 0, period = epoch, lastProposal = -Infinity;
   let reads = 0, budget = 120, updated = epoch;
   function read({id, kind, index, z, x, y}) {
     if (!Number.isSafeInteger(id)) return;
@@ -60,10 +64,10 @@ function start({source, placement, state}, views) {
     };
     parent.postMessage(request, '*', [port2]);
   }
-  function tick() {
+  function tick(timeout = 5000) {
     if (stopped) return;
     pending = true;
-    deadline = setTimeout(() => stop('Scene stopped responding'), 5000);
+    deadline = setTimeout(() => stop('Scene stopped responding'), timeout);
     worker.postMessage({type:'tick', time:(performance.now() - epoch) / 1000});
   }
   worker.onmessage = ({data}) => {
@@ -83,7 +87,21 @@ function start({source, placement, state}, views) {
         if (pending) {
           pending = false;
           clearTimeout(deadline);
-          requestAnimationFrame(tick);
+          // Keep checking static workers for hung input/timers within the
+          // same five-second budget without waking on every display frame.
+          if (msg.idle === true) {
+            heartbeat = setTimeout(() => {
+              heartbeat = undefined;
+              tick(4000);
+            }, 1000);
+          } else requestAnimationFrame(() => tick());
+        }
+        break;
+      case 'wake':
+        if (heartbeat !== undefined) {
+          clearTimeout(heartbeat);
+          heartbeat = undefined;
+          requestAnimationFrame(() => tick());
         }
         break;
       case 'error': stop(text(msg.message) || 'Scene error'); break;
@@ -101,7 +119,7 @@ function start({source, placement, state}, views) {
       case 'tone':
         if (Number.isFinite(msg.hz) && Number.isFinite(msg.seconds)) sound({hz:msg.hz, seconds:msg.seconds});
         break;
-      case 'ui': case 'controls': case 'style':
+      case 'gestures': case 'ui': case 'controls': case 'style':
         if (msg.type === 'style' || msg.side === placement) draw(msg);
         if (msg.type === 'style' || msg.side === 'right') port?.postMessage(msg);
         break;

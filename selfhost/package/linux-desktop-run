@@ -7,8 +7,25 @@ unset LD_LIBRARY_PATH LD_PRELOAD GTK_PATH GTK_MODULES GIO_EXTRA_MODULES GSETTING
 unset GIO_MODULE_DIR GDK_PIXBUF_MODULE_FILE GDK_PIXBUF_MODULEDIR GI_TYPELIB_PATH
 unset GST_PLUGIN_SYSTEM_PATH GST_PLUGIN_PATH GST_PLUGIN_SYSTEM_PATH_1_0 GST_PLUGIN_PATH_1_0
 export XDG_DATA_DIRS=/usr/share FONTCONFIG_FILE=/usr/share/fonts.conf
-export LIBGL_ALWAYS_SOFTWARE=1 LC_ALL=C.UTF-8
-export GSETTINGS_BACKEND=memory WEBKIT_DISABLE_DMABUF_RENDERER=1
+export LC_ALL=C.UTF-8 GSETTINGS_BACKEND=memory
+
+# Expose only render nodes served by bundled Mesa, never modesetting devices.
+set -- -- /usr/bin/saturn-window "$@"
+case "${LIBGL_ALWAYS_SOFTWARE:-0}" in
+    0|false|no|off)
+        for node in /dev/dri/renderD[0-9]*; do
+            [ -c "$node" ] && [ -r "$node" ] && [ -w "$node" ] || continue
+            driver=$(readlink "/sys/class/drm/${node##*/}/device/driver") || continue
+            case "${driver##*/}" in
+                i915|amdgpu|radeon|nouveau|virtio_gpu|vmwgfx)
+                    set -- --dev-bind-try "$node" "$node" "$@" ;;
+            esac
+        done ;;
+esac
+if [ "$1" = -- ]; then
+    export LIBGL_ALWAYS_SOFTWARE=1 WEBKIT_DISABLE_DMABUF_RENDERER=1
+fi
+
 # Present only the window process with the packaged filesystem layout.
 exec "$root/lib64/ld-linux-x86-64.so.2" --library-path "$root/usr/lib/x86_64-linux-gnu" \
     "$root/usr/bin/bwrap" --unshare-user --unshare-pid \
@@ -18,4 +35,4 @@ exec "$root/lib64/ld-linux-x86-64.so.2" --library-path "$root/usr/lib/x86_64-lin
     --ro-bind-try /etc/machine-id /etc/machine-id --ro-bind-try /etc/localtime /etc/localtime \
     --ro-bind "$certs" /etc/ssl/certs/ca-certificates.crt \
     --ro-bind-try /etc/hosts /etc/hosts --ro-bind-try /etc/resolv.conf /etc/resolv.conf \
-    --bind "$HOME" "$HOME" --chdir / -- /usr/bin/saturn-window "$@"
+    --bind "$HOME" "$HOME" --chdir / "$@"

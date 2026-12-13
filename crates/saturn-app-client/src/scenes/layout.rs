@@ -204,6 +204,31 @@ impl Preferences {
     }
 }
 
+pub(super) const POLL_MS: u32 = 2000;
+
+// Remember summaries, never programs, worker handles or network grants.
+#[derive(Default)]
+pub(super) struct Recent(Vec<(Room, Vec<Item>, f64)>);
+
+impl Recent {
+    pub fn remember(&mut self, room: &Room, items: Vec<Item>, now: f64) {
+        self.0.retain(|(key, _, _)| key != room);
+        if items.len() <= 64 {
+            self.0.insert(0, (room.clone(), items, now));
+            self.0.truncate(8);
+        }
+    }
+
+    pub fn revisit(&self, room: &Room, now: f64) -> (Vec<Item>, u32) {
+        self.0
+            .iter()
+            .find(|(key, _, _)| key == room)
+            .filter(|(_, _, at)| (0.0..30_000.0).contains(&(now - at)))
+            .map(|(_, items, at)| (items.clone(), POLL_MS.saturating_sub((now - at) as u32)))
+            .unwrap_or_default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,6 +241,34 @@ mod tests {
             placement: Place::Right,
             status: "active".into(),
         }
+    }
+    #[test]
+    fn a_warm_switch_restores_only_the_viewers_room_and_keeps_the_poll_deadline() {
+        let room = Room {
+            user: "u".into(),
+            agent: "a".into(),
+        };
+        let other = Room {
+            agent: "b".into(),
+            ..room.clone()
+        };
+        let mut recent = Recent::default();
+        recent.remember(&room, vec![item(1)], 100.);
+        recent.remember(&other, vec![], 200.);
+        assert_eq!(recent.revisit(&other, 300.).1, 1900);
+        assert!(recent.revisit(&other, 300.).0.is_empty());
+        let stranger = Room {
+            user: "v".into(),
+            ..room.clone()
+        };
+        assert!(recent.revisit(&stranger, 300.).0.is_empty());
+        let (items, delay) = recent.revisit(&room, 300.);
+        assert!(items == vec![item(1)]);
+        assert_eq!(delay, 1800);
+        assert_eq!(recent.revisit(&room, 2500.).1, 0);
+        assert!(recent.revisit(&room, 31_000.).0.is_empty());
+        recent.remember(&room, vec![item(1); 65], 500.);
+        assert!(recent.revisit(&room, 600.).0.is_empty());
     }
     #[test]
     fn viewer_can_restore_a_dismissed_widget_after_the_agent_moves_it() {

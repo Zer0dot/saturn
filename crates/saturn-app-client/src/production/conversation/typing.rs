@@ -11,6 +11,13 @@ struct Typing {
     carry: f64,
 }
 impl Typing {
+    fn select(&mut self, key: (String, HistoryEpoch, u64), streams: &StreamingState) {
+        // Existing text is already written. Animate only subsequent chunks.
+        let target = streams.streams.get(&key.0).cloned();
+        let live = target.is_some();
+        self.observe(key, target, live, false);
+    }
+
     fn observe(
         &mut self,
         key: (String, HistoryEpoch, u64),
@@ -70,16 +77,28 @@ pub(super) fn use_typing(
     let mut state = use_signal(Typing::default);
     let mut text = use_signal(|| None);
     let ui = use_context::<Signal<UiState>>();
+    let selected = use_memo(move || {
+        let view = history.view.read();
+        (
+            view.id.clone(),
+            history.stream.read().epoch(&view.id),
+            view.generation,
+        )
+    });
+    let key = selected();
+    if state.peek().key.as_ref() != Some(&key) {
+        state.write().select(key, &streaming.peek());
+        let target = state.peek().text();
+        if *text.peek() != target {
+            text.set(target);
+        }
+    }
     use_effect(move || {
         let view = history.view.read();
         let streams = streaming.read();
         let handoff = history.handoff.read();
         let enabled = ui.read().typewriter_enabled;
-        let key = (
-            view.id.clone(),
-            history.stream.read().epoch(&view.id),
-            view.generation,
-        );
+        let key = selected();
         let target = streams
             .streams
             .get(&view.id)
@@ -139,6 +158,23 @@ mod tests {
         state.advance(0.01, &ui);
         assert_eq!(state.text().unwrap().chars().count(), 100);
     }
+    #[test]
+    fn returning_to_a_live_agent_skips_retyping_the_existing_answer() {
+        let mut state = Typing::default();
+        let mut streams = StreamingState::default();
+        streams
+            .streams
+            .insert("a".into(), "already written 界".into());
+        let mut b = key(1);
+        b.0 = "b".into();
+        state.select(b, &streams);
+        assert_eq!(state.text(), None);
+        state.select(key(1), &streams);
+        assert_eq!(state.text().as_deref(), Some("already written 界"));
+        state.observe(key(1), Some("already written 界!".into()), true, true);
+        assert_eq!(state.text().as_deref(), Some("already written 界"));
+    }
+
     #[test]
     fn selection_epoch_and_new_turn_cannot_reveal_previous_text() {
         let mut state = Typing::default();

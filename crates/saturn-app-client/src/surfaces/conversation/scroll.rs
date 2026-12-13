@@ -1,3 +1,6 @@
+use super::ConversationIntent;
+use dioxus::prelude::EventHandler;
+
 #[derive(Clone, Default)]
 pub(super) struct ScrollController {
     #[cfg(target_arch = "wasm32")]
@@ -12,8 +15,7 @@ struct Position {
     top: i32,
     following: bool,
     anchor: Option<Anchor>,
-    #[cfg(target_arch = "wasm32")]
-    geometry: (i32, i32, i32),
+    maximum: i32,
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -28,8 +30,6 @@ struct Anchor {
 struct ScrollMemory {
     current: Option<String>,
     positions: std::collections::BTreeMap<String, Position>,
-    #[cfg(target_arch = "wasm32")]
-    expected_top: Option<i32>,
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -44,10 +44,20 @@ impl ScrollMemory {
         }
     }
 
-    fn resize_mode(&self, id: &str, fallback: bool) -> bool {
-        self.positions
-            .get(id)
-            .map_or(fallback, |position| position.following)
+    // Native scroll events can arrive after the next render or resize. With
+    // CSS anchoring disabled only a range clamp explains movement we didn't write.
+    fn movement(&self, id: &str, top: i32, max: i32) -> Option<bool> {
+        let previous = self.positions.get(id)?;
+        if self.current.as_deref() != Some(id) || top == previous.top.min(max) {
+            return None;
+        }
+        // At fractional scale scrollTop truncates while the range rounds.
+        // A tolerance outside a clamp would swallow one-pixel gestures.
+        if previous.maximum > max && previous.top >= max && top.abs_diff(max) <= 1 {
+            return None;
+        }
+        // The stream may have grown since a downward gesture hit the end.
+        Some(top > previous.top && top >= previous.maximum.min(max) - 1)
     }
 
     fn remember(&mut self, id: &str, position: Position) {
@@ -90,46 +100,35 @@ impl ScrollController {
         }
     }
 
-    pub fn observe(&self, id: &str, following: bool) {
+    pub fn observe(&self, id: &str, on_intent: EventHandler<ConversationIntent>) {
         #[cfg(target_arch = "wasm32")]
         {
             let mut watch = self.watch.borrow_mut();
-            if let Some(current) = watch.as_ref().filter(|watch| watch.id == id) {
-                current.fallback.set(following);
+            if watch.as_ref().is_some_and(|watch| watch.id == id) {
                 return;
             }
-            *watch = GeometryWatch::new(id, &self.memory, following);
+            *watch = GeometryWatch::new(id, &self.memory, on_intent);
         }
         #[cfg(not(target_arch = "wasm32"))]
-        let _ = (id, following);
+        let _ = (id, on_intent);
+    }
+
+    pub fn suspend(&self) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.watch.borrow_mut().take();
+            self.memory.borrow_mut().current = None;
+        }
     }
 
     pub fn scrolled(&self, id: &str) -> Option<bool> {
         #[cfg(target_arch = "wasm32")]
         {
             let element = element(id)?;
-            let changed = self
-                .memory
-                .borrow()
-                .positions
-                .get(id)
-                .is_some_and(|position| position.geometry != geometry(&element));
-            if changed {
-                let following = self.memory.borrow().resize_mode(id, true);
-                apply(&self.memory, id, following);
-                return None;
-            }
             let mut memory = self.memory.borrow_mut();
-            if memory
-                .expected_top
-                .take()
-                .is_some_and(|top| (top - element.scroll_top()).abs() <= 1)
-            {
-                return None;
-            }
-            let following = maximum(&element) - element.scroll_top() <= 1;
-            memory.remember(id, measure(&element, following));
-            Some(following)
+            let before = memory.positions.get(id)?.following;
+            let following = capture_movement(&mut memory, id, &element, maximum(&element))?;
+            (before != following).then_some(following)
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -143,9 +142,8 @@ impl ScrollController {
         if let Some(element) = element(id) {
             let mut memory = self.memory.borrow_mut();
             let target = maximum(&element);
-            memory.expected_top = Some(target);
             element.set_scroll_top(target);
-            memory.remember(id, measure(&element, true));
+            memory.remember(id, measure(&element, true, target));
         }
         #[cfg(not(target_arch = "wasm32"))]
         let _ = id;
@@ -153,10 +151,29 @@ impl ScrollController {
 }
 
 #[cfg(target_arch = "wasm32")]
+fn capture_movement(
+    memory: &mut ScrollMemory,
+    id: &str,
+    element: &web_sys::HtmlElement,
+    max: i32,
+) -> Option<bool> {
+    let top = element.scroll_top();
+    let following = memory.movement(id, top, max)?;
+    if following && top < max {
+        element.set_scroll_top(max);
+    }
+    memory.remember(id, measure(element, following, max));
+    Some(following)
+}
+
+#[cfg(target_arch = "wasm32")]
 fn apply(memory: &std::cell::RefCell<ScrollMemory>, id: &str, following: bool) -> Option<bool> {
     let element = element(id)?;
     let mut memory = memory.borrow_mut();
-    let switched = memory.current.as_deref() != Some(id);
+    let max = maximum(&element);
+    if let Some(mode) = capture_movement(&mut memory, id, &element, max) {
+        return (mode != following).then_some(mode);
+    }
     let restored_mode = memory.mode(id, following);
     let previous = memory.positions.get(id);
     let anchor_top = if restored_mode {
@@ -166,36 +183,34 @@ fn apply(memory: &std::cell::RefCell<ScrollMemory>, id: &str, following: bool) -
             .and_then(|position| position.anchor.as_ref())
             .and_then(|anchor| entry_offset(&element, &anchor.entry_id))
     };
+    let current = element.scroll_top();
     let target = target_top(
         previous,
         restored_mode,
-        maximum(&element),
-        if switched && previous.is_none() {
-            0
-        } else {
-            element.scroll_top()
-        },
+        max,
+        if previous.is_none() { 0 } else { current },
         anchor_top,
     );
-    memory.expected_top = Some(target);
-    element.set_scroll_top(target);
-    memory.remember(id, measure(&element, restored_mode));
+    if target != current {
+        element.set_scroll_top(target);
+    }
+    let position = if anchor_top.is_some() {
+        Position {
+            top: element.scroll_top(),
+            maximum: max,
+            following: false,
+            anchor: previous.and_then(|p| p.anchor.clone()),
+        }
+    } else {
+        measure(&element, restored_mode, max)
+    };
+    memory.remember(id, position);
     (restored_mode != following).then_some(restored_mode)
-}
-
-#[cfg(target_arch = "wasm32")]
-fn geometry(element: &web_sys::HtmlElement) -> (i32, i32, i32) {
-    (
-        element.client_width(),
-        element.client_height(),
-        element.scroll_height(),
-    )
 }
 
 #[cfg(target_arch = "wasm32")]
 struct GeometryWatch {
     id: String,
-    fallback: std::rc::Rc<std::cell::Cell<bool>>,
     observer: web_sys::ResizeObserver,
     _callback: wasm_bindgen::closure::Closure<dyn FnMut(js_sys::Array, web_sys::ResizeObserver)>,
 }
@@ -205,19 +220,29 @@ impl GeometryWatch {
     fn new(
         id: &str,
         memory: &std::rc::Rc<std::cell::RefCell<ScrollMemory>>,
-        following: bool,
+        on_intent: EventHandler<ConversationIntent>,
     ) -> Option<Self> {
         use wasm_bindgen::JsCast;
         let port = element(id)?;
         let weak = std::rc::Rc::downgrade(memory);
         let identity = id.to_owned();
-        let fallback = std::rc::Rc::new(std::cell::Cell::new(following));
-        let fallback_mode = fallback.clone();
         let callback = wasm_bindgen::closure::Closure::wrap(Box::new(
             move |_: js_sys::Array, _: web_sys::ResizeObserver| {
                 if let Some(memory) = weak.upgrade() {
-                    let following = memory.borrow().resize_mode(&identity, fallback_mode.get());
-                    apply(&memory, &identity, following);
+                    let Some(following) = memory
+                        .borrow()
+                        .positions
+                        .get(&identity)
+                        .map(|p| p.following)
+                    else {
+                        return;
+                    };
+                    if let Some(following) = apply(&memory, &identity, following) {
+                        on_intent.call(ConversationIntent::ReadingPositionChanged {
+                            conversation_id: identity.clone(),
+                            following,
+                        });
+                    }
                 }
             },
         )
@@ -229,7 +254,6 @@ impl GeometryWatch {
         }
         Some(Self {
             id: id.into(),
-            fallback,
             observer,
             _callback: callback,
         })
@@ -259,51 +283,47 @@ fn maximum(element: &web_sys::HtmlElement) -> i32 {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn entries(element: &web_sys::HtmlElement) -> Vec<web_sys::Element> {
-    use wasm_bindgen::JsCast;
-    element
-        .query_selector_all("[data-entry-id]")
-        .ok()
-        .map_or_else(Vec::new, |nodes| {
-            (0..nodes.length())
-                .filter_map(|index| nodes.item(index)?.dyn_into().ok())
-                .collect()
-        })
-}
-
-#[cfg(target_arch = "wasm32")]
 fn entry_offset(element: &web_sys::HtmlElement, id: &str) -> Option<f64> {
-    entries(element)
-        .into_iter()
-        .find(|entry| entry.get_attribute("data-entry-id").as_deref() == Some(id))
-        .map(|entry| {
-            entry.get_bounding_client_rect().top() - element.get_bounding_client_rect().top()
-        })
+    let id = id.replace('\\', "\\\\").replace('"', "\\\"");
+    let entry = element
+        .query_selector(&format!(r#"[data-entry-id="{id}"]"#))
+        .ok()??;
+    Some(entry.get_bounding_client_rect().top() - element.get_bounding_client_rect().top())
 }
 
 #[cfg(target_arch = "wasm32")]
-fn measure(element: &web_sys::HtmlElement, following: bool) -> Position {
-    // The first user scroll away from the bottom captures a reading anchor.
-    let anchor = if following {
-        None
-    } else {
-        let boundary = element.get_bounding_client_rect().top();
-        entries(element).into_iter().find_map(|entry| {
-            let rect = entry.get_bounding_client_rect();
-            if rect.bottom() <= boundary {
-                return None;
-            }
-            Some(Anchor {
-                entry_id: entry.get_attribute("data-entry-id")?,
-                offset: rect.top() - boundary,
-            })
-        })
-    };
+fn reading_anchor(element: &web_sys::HtmlElement) -> Option<Anchor> {
+    use wasm_bindgen::JsCast;
+    let boundary = element.get_bounding_client_rect().top();
+    let nodes = element.query_selector_all("[data-entry-id]").ok()?;
+    let (mut start, mut end) = (0, nodes.length());
+    while start < end {
+        let mid = start + (end - start) / 2;
+        let entry = nodes.item(mid)?.dyn_into::<web_sys::Element>().ok()?;
+        if entry.get_bounding_client_rect().bottom() <= boundary {
+            start = mid + 1;
+        } else {
+            end = mid;
+        }
+    }
+    let entry = nodes.item(start)?.dyn_into::<web_sys::Element>().ok()?;
+    Some(Anchor {
+        entry_id: entry.get_attribute("data-entry-id")?,
+        offset: entry.get_bounding_client_rect().top() - boundary,
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn measure(element: &web_sys::HtmlElement, following: bool, maximum: i32) -> Position {
     Position {
         top: element.scroll_top(),
         following,
-        anchor,
-        geometry: geometry(element),
+        maximum,
+        anchor: if following {
+            None
+        } else {
+            reading_anchor(element)
+        },
     }
 }
 
@@ -314,6 +334,7 @@ mod tests {
     fn reading() -> Position {
         Position {
             top: 240,
+            maximum: 900,
             following: false,
             anchor: Some(Anchor {
                 entry_id: "entry-4".into(),
@@ -341,7 +362,7 @@ mod tests {
         let mut memory = ScrollMemory::default();
         memory.remember("a", reading());
         assert!(memory.mode("a", true));
-        assert!(!memory.resize_mode("a", true));
+        assert_eq!(memory.movement("a", 180, 180), None);
         assert_eq!(
             target_top(memory.positions.get("a"), false, 1200, 240, Some(88.0)),
             340
@@ -350,7 +371,45 @@ mod tests {
             target_top(memory.positions.get("a"), false, 1200, 340, Some(-12.0)),
             340
         );
-        assert!(memory.resize_mode("unvisited", true));
+        assert_eq!(memory.movement("a", 900, 960), Some(true));
+    }
+
+    #[test]
+    fn fractional_bottom_clamp_preserves_following_without_masking_one_pixel_scrolls() {
+        let mut memory = ScrollMemory::default();
+        memory.remember(
+            "a",
+            Position {
+                top: 450,
+                maximum: 450,
+                following: true,
+                anchor: None,
+            },
+        );
+        assert_eq!(memory.movement("a", 396, 397), None);
+        assert_eq!(memory.movement("a", 395, 397), Some(false));
+        assert_eq!(memory.movement("a", 449, 450), Some(false));
+        memory.remember("a", reading());
+        assert_eq!(memory.movement("a", 179, 180), None);
+        assert_eq!(memory.movement("a", 239, 800), Some(false));
+    }
+
+    #[test]
+    fn upward_motion_wins_over_stream_growth_even_before_scroll_event() {
+        let mut memory = ScrollMemory::default();
+        memory.remember(
+            "a",
+            Position {
+                top: 900,
+                maximum: 900,
+                following: true,
+                anchor: None,
+            },
+        );
+        assert_eq!(memory.movement("a", 900, 960), None);
+        assert_eq!(memory.movement("a", 899, 960), Some(false));
+        assert_eq!(memory.movement("a", 790, 800), Some(false));
+        assert_eq!(memory.movement("b", 790, 800), None);
     }
 
     #[test]
@@ -373,6 +432,7 @@ mod tests {
             "agent-b",
             Position {
                 top: 900,
+                maximum: 900,
                 following: true,
                 anchor: None,
             },

@@ -50,6 +50,38 @@ async function scenario(browser, options) {
       await page.locator('.cv-transcript').evaluate(host => { host.scrollTop -= 300; });
       await page.getByRole('button', { name: /Jump to latest/ }).waitFor();
     }
+    if (options.scrollRace) {
+      const host = page.locator('.cv-transcript');
+      const jump = page.getByRole('button', { name: /Jump to latest/ });
+      const stream = page.locator('[data-entry-id="atlas-stream"]');
+      await emit([event('stream_chunk', { agent_id: 'atlas', content: 'First line.' })]);
+      await stream.filter({ hasText: 'First line.' }).waitFor();
+      // A scroll and layout change in one task precede both scroll and resize callbacks.
+      const top = await host.evaluate(node => {
+        node.scrollTop -= 100;
+        node.querySelector('.cv-transcript-content').style.paddingBottom = '120px';
+        return node.scrollTop;
+      });
+      await jump.waitFor();
+      await emit([event('stream_chunk', { agent_id: 'atlas', content: '\n\nSecond line.' })]);
+      await stream.filter({ hasText: 'Second line.' }).waitFor();
+      assert.equal(await host.evaluate(node => node.scrollTop), top);
+      await host.focus();
+      await page.keyboard.press('End');
+      await jump.waitFor({ state: 'hidden' });
+      await host.evaluate(node => {
+        node.addEventListener('scrollend', () => { window.pageUpFinished = true; }, { once: true });
+      });
+      await page.keyboard.press('PageUp');
+      await page.waitForFunction(() => window.pageUpFinished);
+      await jump.waitFor();
+      await jump.click();
+      await jump.waitFor({ state: 'hidden' });
+      assert.ok(await host.evaluate(node => node.scrollHeight - node.clientHeight - node.scrollTop <= 1));
+      assert.deepEqual(errors, []);
+      console.log(`${options.name}: PASS`);
+      return;
+    }
     if (options.heldProse) {
       await emit([event('stream_chunk', { agent_id: 'atlas', content: 'Previous reply waiting for history.' })]);
       await page.locator('[data-entry-id="atlas-stream"]').filter({ hasText: 'Previous reply waiting for history.' }).waitFor();
@@ -168,6 +200,7 @@ async function scenario(browser, options) {
   const browser = await chromium.launch({ headless: true });
   try {
     for (const options of [
+      { name: 'stream-scroll-race', scrollRace: true },
       { name: 'following' }, { name: 'empty-text-stream', emptyStream: true },
       { name: 'expanded', expanded: true }, { name: 'text-stream', text: true },
       { name: 'reading', reading: true },

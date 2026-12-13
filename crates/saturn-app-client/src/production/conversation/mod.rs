@@ -598,7 +598,7 @@ pub(super) fn use_conversation(
         model_picker_ready,
         create: create_controls,
         files: files.content,
-        history: rsx! { Conversation { display: conversation, older_asks, fill_parent: true, can_fork: !readonly, can_clear_queue: !readonly, on_intent: on_conversation, copy_feedback, on_copy, integration_embeds: Some(integration_embeds) } },
+        history: rsx! { Conversation { display: conversation, visible_stream: Some(visible_stream), older_asks, fill_parent: true, can_fork: !readonly, can_clear_queue: !readonly, on_intent: on_conversation, copy_feedback, on_copy, integration_embeds: Some(integration_embeds) } },
         composer: rsx! {
             if let Some(error) = error { p { class: "cv-muted", role: "alert", "{error}" } }
             if removing { p { role: "status", "Removing queued message…" } }

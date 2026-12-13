@@ -40,7 +40,7 @@ final class Saturn: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigat
             edit.addItem(withTitle: name, action: NSSelectorFromString(action), keyEquivalent: key)
         }
         NSApp.mainMenu = menu
-        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .scrollWheel]) { [weak self] event in
             guard let self, let window = event.window, window.contentView is WKWebView,
                   window.attachedSheet == nil,
                   self.shortcuts.handle(event, in: window, app: self) else { return event }

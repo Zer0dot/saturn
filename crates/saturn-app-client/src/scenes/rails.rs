@@ -151,7 +151,7 @@ pub(super) fn Widget(tile: Tile, #[props(default)] index: usize) -> Element {
                 div{class:"scene-link",
                     strong{title:"{tile.title}","{tile.title}"}
                     button{r#type:"button",onclick:move |_|if expanded{deck.act(&target.owner,Action::Return);}else{deck.foreground(&target);},"{label}"}
-                    if popup.is_some(){button{r#type:"button",onclick:move |_|{deck.act(&key,Action::Return);},"Dock"}}
+                    if popup.is_some(){DockButton{onclick:move |_|{deck.act(&key,Action::Return);}}}
                 }
             }
             if active || minimized {Grip{owner:tile.owner}}

@@ -177,6 +177,10 @@ typedef struct {
 static Shortcut new_window = { GDK_KEY_t, GDK_CONTROL_MASK };
 static Shortcut close_window = { GDK_KEY_w, GDK_CONTROL_MASK };
 
+static Shortcut zoom_in = { GDK_KEY_plus, GDK_CONTROL_MASK };
+static Shortcut zoom_out = { GDK_KEY_minus, GDK_CONTROL_MASK };
+static Shortcut reset_zoom = { GDK_KEY_0, GDK_CONTROL_MASK };
+
 static guint web_key(const char *name) {
     if (g_utf8_strlen(name, -1) == 1)
         return gdk_unicode_to_keyval(g_utf8_get_char(name));
@@ -231,6 +235,9 @@ static void keymap_changed(WebKitUserContentManager *manager, WebKitJavascriptRe
     if (jsc_value_object_has_property(message, "2")) {
         new_window = shortcut(message, 2, GDK_KEY_t);
         close_window = shortcut(message, 4, GDK_KEY_w);
+        zoom_in = shortcut(message, 6, GDK_KEY_plus);
+        zoom_out = shortcut(message, 8, GDK_KEY_minus);
+        reset_zoom = shortcut(message, 10, GDK_KEY_0);
     }
 }
 
@@ -247,7 +254,8 @@ static void watch_keymap(WebKitWebView *view) {
         "    if (update) {"
         "      let map;"
         "      try { map = JSON.parse(html.dataset.saturnKeymap); } catch {}"
-        "      state.push(...chord(map?.NewWindow), ...chord(map?.CloseWindow));"
+        "      state.push(...chord(map?.NewWindow), ...chord(map?.CloseWindow),"
+        "        ...chord(map?.ZoomIn), ...chord(map?.ZoomOut), ...chord(map?.ResetZoom));"
         "    }"
         "    webkit.messageHandlers.keymap.postMessage(state);"
         "  }"
@@ -263,6 +271,55 @@ static void watch_keymap(WebKitWebView *view) {
         WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END, "Saturn", NULL, NULL);
     webkit_user_content_manager_add_script(manager, script);
     webkit_user_script_unref(script);
+}
+
+// The profile owns page zoom. Consume input before WebKit dispatches to any frame.
+static char *zoom_path;
+static int zoom = 100;
+
+static void adjust_zoom(int direction) {
+    int next = direction ? CLAMP(zoom + direction * 10, 50, 300) : 100;
+    if (next == zoom)
+        return;
+    zoom = next;
+    for (GList *w = gtk_application_get_windows(app); w; w = w->next) {
+        GtkWidget *child = gtk_bin_get_child(GTK_BIN(w->data));
+        if (WEBKIT_IS_WEB_VIEW(child) && canvas_page(webkit_web_view_get_uri(WEBKIT_WEB_VIEW(child))))
+            webkit_web_view_set_zoom_level(WEBKIT_WEB_VIEW(child), zoom / 100.0);
+    }
+    g_autofree char *text = g_strdup_printf("%d", zoom);
+    if (!g_file_set_contents(zoom_path, text, -1, NULL))
+        g_warning("Cannot save page zoom");
+}
+
+static gboolean scroll(WebKitWebView *view, GdkEventScroll *event, gpointer data) {
+    (void)data;
+    if (!(event->state & GDK_CONTROL_MASK) || !canvas_page(webkit_web_view_get_uri(view)))
+        return FALSE;
+    if (event->direction == GDK_SCROLL_UP || event->direction == GDK_SCROLL_DOWN) {
+        adjust_zoom(event->direction == GDK_SCROLL_UP ? 1 : -1);
+    } else if (event->direction == GDK_SCROLL_SMOOTH) {
+        // Accumulate fractional touchpad deltas rather than stepping every event.
+        static double delta;
+        static guint32 last;
+        if (event->time - last > 250 || delta * event->delta_y < 0 || event->is_stop)
+            delta = 0;
+        last = event->time;
+        delta += event->delta_y;
+        if (delta >= 1 || delta <= -1) {
+            adjust_zoom(delta < 0 ? 1 : -1);
+            delta = 0;
+        }
+    }
+    return TRUE;
+}
+
+static gboolean zoom_in_matches(guint value, guint mask) {
+    if (value == zoom_in.key && mask == zoom_in.modifiers)
+        return TRUE;
+    return zoom_in.key == GDK_KEY_plus && zoom_in.modifiers == GDK_CONTROL_MASK &&
+        ((value == GDK_KEY_equal && mask == GDK_CONTROL_MASK) ||
+         (value == GDK_KEY_plus && mask == (GDK_CONTROL_MASK | GDK_SHIFT_MASK)));
 }
 
 static gboolean key_press(GtkWindow *window, GdkEventKey *key, WebKitWebView *view) {
@@ -294,6 +351,12 @@ static gboolean key_press(GtkWindow *window, GdkEventKey *key, WebKitWebView *vi
         open_window(root, FALSE);
     else if (value == close_window.key && mask == close_window.modifiers)
         gtk_window_close(window);
+    else if (canvas && zoom_in_matches(value, mask))
+        adjust_zoom(1);
+    else if (canvas && value == zoom_out.key && mask == zoom_out.modifiers)
+        adjust_zoom(-1);
+    else if (canvas && value == reset_zoom.key && mask == reset_zoom.modifiers)
+        adjust_zoom(0);
     else
         return FALSE;
     return TRUE;
@@ -302,6 +365,7 @@ static gboolean key_press(GtkWindow *window, GdkEventKey *key, WebKitWebView *vi
 static void loaded(WebKitWebView *view, WebKitLoadEvent event, GtkWidget *window) {
     // Popups that redirect to a browser or download never need a window.
     if (event == WEBKIT_LOAD_COMMITTED) {
+        webkit_web_view_set_zoom_level(view, canvas_page(webkit_web_view_get_uri(view)) ? zoom / 100.0 : 1.0);
         if (local_path(webkit_web_view_get_uri(view), ""))
             g_object_set_data(G_OBJECT(view), "github", NULL);
         gtk_window_set_title(GTK_WINDOW(window), g_object_get_data(G_OBJECT(view), "github")
@@ -342,6 +406,7 @@ static GtkWidget *create_view(WebKitWebView *parent, WebKitNavigationAction *act
     watch_keymap(WEBKIT_WEB_VIEW(view));
     g_signal_connect(window, "key-press-event", G_CALLBACK(key_press), view);
     g_signal_connect(view, "decide-policy", G_CALLBACK(decide), NULL);
+    g_signal_connect(view, "scroll-event", G_CALLBACK(scroll), NULL);
     g_signal_connect(view, "create", G_CALLBACK(create_view), NULL);
     g_signal_connect(view, "load-changed", G_CALLBACK(loaded), window);
     g_signal_connect(view, "load-failed", G_CALLBACK(failed), window);
@@ -369,6 +434,12 @@ static void activate(GtkApplication *application, gpointer data) {
     g_autofree char *profile = g_build_filename(g_get_user_data_dir(), "saturn", port, NULL);
     if (g_mkdir_with_parents(profile, 0700) != 0 || chmod(profile, 0700) != 0)
         return;
+    zoom_path = g_build_filename(profile, "zoom", NULL);
+    g_autofree char *text = NULL;
+    guint64 saved;
+    if (g_file_get_contents(zoom_path, &text, NULL, NULL) &&
+        g_ascii_string_to_unsigned(text, 10, 50, 300, &saved, NULL) && saved % 10 == 0)
+        zoom = (int)saved;
     g_autofree char *jar = g_build_filename(profile, "cookies.sqlite", NULL);
     WebKitWebContext *context = webkit_web_context_get_default();
     webkit_web_context_set_sandbox_enabled(context, TRUE);
@@ -401,6 +472,7 @@ int main(int argc, char **argv) {
     // A remote GApplication forwards activation without invoking activate here.
     if (!status && !primary)
         acknowledge();
+    g_free(zoom_path);
     g_object_unref(app);
     return ready ? status : 1;
 }

@@ -57,8 +57,14 @@ if [[ -z "$BUNDLE" ]]; then
   (cd "$ROOT/saturn" && cargo build ${PROFILE_FLAG[@]+"${PROFILE_FLAG[@]}"} --bin saturn --no-default-features)
   (cd "$ROOT" && cargo build ${PROFILE_FLAG[@]+"${PROFILE_FLAG[@]}"} -p saturn-app-server --no-default-features)
   rm -rf "$TARGET/dx/saturn-app-client/$PROFILE/web/public"
-  (cd "$ROOT/crates/saturn-app-client" &&
-    dx build ${PROFILE_FLAG[@]+"${PROFILE_FLAG[@]}"} --platform web --no-default-features --features web,ui-production)
+  (cd "$ROOT/crates/saturn-app-client"
+    if [[ "$PROFILE" == debug ]]; then
+      # Keep panic names and debug assertions, not hundreds of MB of DWARF.
+      export CARGO_PROFILE_WASM_DEV_DEBUG=0
+      export CARGO_PROFILE_WASM_DEV_OPT_LEVEL="${CARGO_PROFILE_WASM_DEV_OPT_LEVEL:-1}"
+      PROFILE_FLAG=(--debug-symbols false --keep-names)
+    fi
+    dx build "${PROFILE_FLAG[@]}" --platform web --no-default-features --features web,ui-production)
   BUNDLE="$TARGET/native-bundle"
   rm -rf "$BUNDLE"
   mkdir -p "$BUNDLE/bin" "$BUNDLE/web"

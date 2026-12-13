@@ -9,16 +9,7 @@ use dioxus::prelude::*;
 use std::rc::Rc;
 use wasm_bindgen::JsCast;
 
-pub(crate) fn platform() -> (bool, bool) {
-    #[cfg(target_arch = "wasm32")]
-    if let Some(ua) = web_sys::window().and_then(|w| w.navigator().user_agent().ok()) {
-        let desktop = ua
-            .split_ascii_whitespace()
-            .any(|part| part == "SaturnDesktop/1");
-        return (desktop, desktop && ua.contains("Macintosh"));
-    }
-    (false, false)
-}
+pub(crate) use saturn_app_client::desktop_platform as platform;
 
 fn load(desktop: bool) -> Keymap {
     Keymap::restore(

@@ -37,9 +37,9 @@ Publish independent widgets with `publish_scene`. Use `placement:"inline"` (the 
 - Create: `{"title":"Gramercy","path":"gramercy.js","placement":"right","height":520,"resources":["osm"]}`. Use a private workspace file or pass `source` directly. Height is a hint in pixels (180–1200, default 360).
 - Discover: `{"list":true}` returns this conversation’s ordered inventory, including IDs and revision numbers. Other viewers’ local overrides are not shared.
 - Stack: `{"title":"Score","path":"echo.js","before":"<map-id>"}` inherits the anchor’s side. Use either `before` or `after`. Inline cards stay at their original transcript positions.
-- Move or revise: `{"scene_id":"<score-id>","placement":"left"}`. Omitted fields are preserved. Use `status` of `minimized`, `removed` or `active` to fold, remove or restore the widget. Each patch advances its revision and requires new permission for external data.
+- Move or revise: `{"scene_id":"<score-id>","placement":"left"}`. Omitted fields are preserved. Use `status` of `minimized`, `removed` or `active` to fold, remove or restore the widget. Each patch advances its revision. Changing code or the resource list requires fresh approval.
 
-Drag a grip to move a widget, drag its bottom edge to resize, or use the menu and arrow keys on the resize handle. Pinning holds placement, size and visibility against agent layout changes, not content updates or removal. Dismissed widgets can be restored from chat. Choose **Follow agent** to clear local overrides. Hidden surfaces may be unloaded; save changes promptly. Split view shows two coordinated views of one scene, not two separate widgets.
+Use the widget header to minimize, restore, pop out or dock. Escape closes a dialog first, then returns from full screen. Drag a grip to move a widget, drag its bottom edge to resize, or use the menu and arrow keys on the resize handle. Pinning holds placement, size and visibility against agent layout changes, not content updates or removal. Dismissed widgets can be restored from chat. Choose **Follow agent** to clear local overrides. Hidden surfaces may be unloaded; save changes promptly. Split view shows two coordinated views of one scene, not two separate widgets.
 
 ## Views, input and sound
 
@@ -47,6 +47,7 @@ Drag a grip to move a widget, drag its bottom edge to resize, or use the menu an
 - Each view has `side`, `width`, `height` (CSS pixels), `dpr`, `canvas` (OffscreenCanvas), and `ctx` (2D, already scaled). Resizing resets the drawing context and calls `scene.resize = view => …`. Draw once at startup too. For GPU 3D, feature-test `new OffscreenCanvas(w,h).getContext('webgl2')` and composite the separate canvas with `ctx.drawImage`; provide a 2D fallback.
 - `scene.frame = (seconds, dt) => …` runs once for all views per animation frame. `dt` is in seconds, initially zero, capped at 0.1. Avoid blocking loops. The host stops unresponsive workers.
 - `scene.input = event => …` receives `side` and `type`. Canvas events: `pointerdown`, `pointermove`, `pointerup`, `pointercancel` with `x,y,id,button,buttons,pressure`; focused `keydown`, `keyup` with `key,code,repeat`; `blur` to clear held keys. Tab, Escape and system shortcuts stay with the browser. Controls send `control` with `id,value`.
+- `scene.gestures(true, side = scene.placement)` opts a canvas into `wheel` (`deltaY` in CSS px, `ctrlKey` for Ctrl+wheel or trackpad pinch), `dblclick`, and two-touch `pinch` (incremental `scale`, midpoint movement `dx,dy`). All include `x,y` at the cursor or current midpoint. Pointer events continue; clear any single-pointer drag on pinch. Inline wheel requires canvas focus (click or Tab; Escape releases), except Ctrl+wheel. Pass `false` to disable. Panel scrolling is unaffected. The native desktop reserves Ctrl+wheel for page zoom before events reach the scene.
 - After interaction, `scene.tone(hz, seconds = .12)` plays a sine tone. `scene.play(samples, rate = 44100)` plays mono audio (numbers from −1 to 1, 8–96 kHz, up to 480,000 samples or 10 seconds, whichever is shorter). Up to 12 concurrent voices.
 
 ## Layout
@@ -79,7 +80,7 @@ Nodes take `tag`, plain `text`, `children`, `style`, optional `id` for events, `
 
 ## Public resources
 
-Declare exact public HTTPS URLs (no secrets, credentials, fragments or custom ports) or the literal `"osm"` in the `resources` array when publishing. Requests require viewer approval. Saturn fetches by **zero-based index** for that scene revision; no ambient browser credentials, author-supplied headers, request bodies or arbitrary destinations. Treat responses as untrusted data. Never encode user information in resource choices, coordinates or request timing.
+Declare exact public HTTPS URLs (no secrets, credentials, fragments or custom ports) or the literal `"osm"` in the `resources` array when publishing. Requests require viewer approval. Approval follows a widget between views for the current session. Use **Disable external data** to revoke it. Saturn fetches by **zero-based index** for that scene revision; no ambient browser credentials, author-supplied headers, request bodies or arbitrary destinations. Treat responses as untrusted data. Never encode user information in resource choices, coordinates or request timing.
 
 - `await scene.text(index)` → UTF-8 string; use `JSON.parse` for JSON.
 - `await scene.image(index)` → `ImageBitmap` for PNG, JPEG or WebP. Use `ctx.drawImage` and `bitmap.close()` when done.
@@ -87,4 +88,4 @@ Declare exact public HTTPS URLs (no secrets, credentials, fragments or custom po
 
 Allow at most four concurrent reads. Handle rejection (denied, unavailable, over limit or wrong type) without a retry loop. End the scene to cancel outstanding reads.
 
-[Gramercy](examples/scenes/gramercy.js) uses `{"title":"Gramercy","path":"gramercy.js","resources":["osm"]}`. Drag or use arrow keys to pan; zoom with the buttons or `+`/`-`. Choose a coffee stop to preview a question with **Get the vibe**.
+[Gramercy](examples/scenes/gramercy.js) uses `{"title":"Gramercy","path":"gramercy.js","resources":["osm"]}`. Drag or use arrow keys to pan; zoom with the wheel (click first when inline), pinch, double-click, buttons or `+`/`-`. Choose a coffee stop to preview a question with **Get the vibe**.

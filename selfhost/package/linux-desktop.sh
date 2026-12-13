@@ -18,7 +18,17 @@ programs=(/usr/bin/{bwrap,xdg-dbus-proxy} "$lib"/webkit2gtk-4.1/WebKit*Process
     "$lib"/gstreamer1.0/gstreamer-1.0/gst-plugin-scanner "$lib"/gstreamer-1.0/*.so)
 cp -L --parents "${programs[@]}" /usr/share/{mime/mime.cache,glib-2.0/schemas/gschemas.compiled} \
     /usr/share/fonts/truetype/dejavu/*.ttf "$root"
-cp -RL --parents /usr/lib/locale/C.utf8 /usr/share/glvnd/egl_vendor.d/50_mesa.json \
+# Jammy's Gallium drivers share one binary. Self-update rejects hard links.
+dri="$root$lib/dri"
+exports=$(nm -D --defined-only "$dri/swrast_dri.so")
+for driver in iris i915 crocus radeonsi r600 r300 nouveau virtio_gpu vmwgfx kms_swrast; do
+    if ! grep -q " __driDriverGetExtensions_${driver}$" <<<"$exports"; then
+        echo "ERROR: bundled Mesa lacks $driver" >&2
+        exit 1
+    fi
+    ln -sf swrast_dri.so "$dri/${driver}_dri.so"
+done
+cp -RL --parents /usr/share/libdrm/amdgpu.ids /usr/lib/locale/C.utf8 /usr/share/glvnd/egl_vendor.d/50_mesa.json \
     /usr/share/X11/{locale,xkb} /usr/share/icons/Adwaita/{index.theme,16x16/ui} "$root"
 
 # Include glibc with its matching loader only in this private /usr.
@@ -44,7 +54,7 @@ cat > "$root/usr/share/fonts.conf" <<'XML'
 XML
 
 # dpkg records pre-usrmerge paths. Resolve the shipped files to source versions.
-packages=$(dpkg-query -S "${programs[@]}" /usr/share/X11/{locale,xkb} \
+packages=$(dpkg-query -S "${programs[@]}" /usr/share/libdrm/amdgpu.ids /usr/share/X11/{locale,xkb} \
     /usr/share/fonts/truetype/dejavu/*.ttf | cut -d: -f1)
 while read -r file; do
     path=$(realpath "$file")

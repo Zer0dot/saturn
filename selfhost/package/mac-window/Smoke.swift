@@ -33,7 +33,8 @@ func exerciseWindows(_ app: Saturn) {
                                     timestamp: ProcessInfo.processInfo.systemUptime,
                                     windowNumber: window.windowNumber, context: nil,
                                     characters: key, charactersIgnoringModifiers: key,
-                                    isARepeat: false, keyCode: ["t": 17, "w": 13, "n": 45, "k": 40][key]!)!
+                                    isARepeat: false, keyCode: ["t": 17, "w": 13, "n": 45, "k": 40,
+                                                               "+": 24, "=": 24, "-": 27, "0": 29][key]!)!
         NSApp.sendEvent(event)
     }
 
@@ -64,9 +65,20 @@ func exerciseWindows(_ app: Saturn) {
         while opened.isEmpty && Date() < setupDeadline { await Task.yield() }
         precondition(opened.map { $0.absoluteString } == ["\(session.origin)/#mcp-setup"])
         for modifier: NSEvent.ModifierFlags in [.control, .command] {
+            key("0", modifier, in: first)
+            key("=", modifier, in: first)
+            precondition(abs(view.pageZoom - 1.1) < 0.001)
+            key("+", [modifier, .shift], in: first)
+            precondition(abs(view.pageZoom - 1.2) < 0.001)
+            key("-", modifier, in: first)
+            precondition(abs(view.pageZoom - 1.1) < 0.001)
             key("t", modifier, in: first)
             let second = await ready(2, "Shared")
             precondition(first !== second)
+            let peer = second.contentView as! WKWebView
+            precondition(abs(peer.pageZoom - 1.1) < 0.001)
+            key("0", modifier, in: second)
+            precondition(view.pageZoom == 1 && peer.pageZoom == 1)
             key("w", modifier, in: second)
             let restored = await ready(1, "Authorized")
             precondition(first === restored)

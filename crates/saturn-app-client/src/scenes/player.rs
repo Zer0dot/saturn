@@ -135,6 +135,7 @@ pub(super) fn Player(
     place: Place,
     #[props(default)] revision: i64,
     #[props(default)] pinned: bool,
+    handoff: Option<super::window::Consent>,
 ) -> Element {
     let mut scene = use_signal(|| None::<Scene>);
     let mut issue = use_signal(|| None::<String>);
@@ -144,6 +145,12 @@ pub(super) fn Player(
     let mut retry = use_signal(|| 0u32);
     let mut approved = use_signal(|| None::<i64>);
     let deck = try_consume_context::<Deck>();
+    let consent = use_signal(|| {
+        handoff
+            .or_else(|| deck.map(|deck| deck.consent(&owner)))
+            .unwrap_or_default()
+    });
+    let mut collapsed = use_signal(|| false);
     let requested = owner.clone();
     let wake = retry();
     let _refresh = use_resource(use_reactive((&revision, &wake), move |_| {
@@ -153,9 +160,7 @@ pub(super) fn Player(
                 let previous = scene.peek().as_ref().map_or(0, |s| s.revision);
                 match fetch(&key, previous).await {
                     Ok(Some(update)) => {
-                        if previous != update.revision {
-                            approved.set(None);
-                        }
+                        approved.set(consent.peek().refresh(&update));
                         scene.set(Some(update));
                         review.set(None);
                         error.set(None);
@@ -168,6 +173,7 @@ pub(super) fn Player(
                     }
                     Err(msg) => {
                         if msg != "Connection lost" {
+                            consent.peek().revoke();
                             approved.set(None);
                             scene.set(None);
                             review.set(None);
@@ -185,6 +191,7 @@ pub(super) fn Player(
     let current = scene.read().clone().filter(|s| s.revision >= revision);
     let mut intersecting = use_signal(|| false);
     let visible = use_document_visible()
+        && !collapsed()
         && intersecting()
         && !deck.is_some_and(|deck| covered(place, deck.overlay.read().is_some(), (deck.sheet)()));
     let access = current.as_ref().map_or(Access::Offline, |s| {
@@ -201,6 +208,13 @@ pub(super) fn Player(
         }
         match event {
             Input::Ready => {}
+            Input::Escape => {
+                if matches!(place, Place::Wings | Place::Immersive) {
+                    if let Some(deck) = deck {
+                        deck.escape();
+                    }
+                }
+            }
             Input::Error { message } => error.set(Some(message)),
             Input::State { state } => {
                 draft.write().update(state);
@@ -219,6 +233,7 @@ pub(super) fn Player(
             }
         }
     };
+    let loaded = scene;
     let style = place.name();
     let state = use_memo(move || draft.read().state.clone());
     let receipt = use_memo(move || draft.read().receipt.clone());
@@ -231,10 +246,11 @@ pub(super) fn Player(
         section{class:"scene scene-{style}","aria-label":"Interactive scene",
             onvisible:move |event| intersecting.set(event.is_intersecting().unwrap_or(true)),
             Toolbar {
-                place, pinned,
+                place, pinned, collapsed: collapsed(),
                 title: current.as_ref().map_or_else(|| "Scene".into(), |s| s.title.clone()),
                 online: access == Access::Online,
                 on_disable: move |_| {
+                    consent.peek().revoke();
                     approved.set(None);
                     review.set(None);
                     error.set(None);
@@ -246,6 +262,8 @@ pub(super) fn Player(
                         } else if !deck.act(&owner, action) {
                             issue.set(Some("Allow pop-ups to detach".into()));
                         }
+                    } else if matches!(action, Action::Minimize | Action::Restore) {
+                        collapsed.set(matches!(action,Action::Minimize));
                     } else if let Some(w) = web_sys::window() {
                         let _ = w.close();
                     }
@@ -256,7 +274,7 @@ pub(super) fn Player(
                     button{r#type:"button",onclick:move |_|{issue.set(None);retry+=1;},"Retry"}
                 }
             }
-            if let Some(scene)=current {
+            if collapsed() { } else if let Some(scene)=current {
                 if access == Access::Removed {
                     div { class: "scene-notice", role: "status", "Scene removed" }
                 } else if access == Access::Ask {
@@ -264,7 +282,12 @@ pub(super) fn Player(
                         NetworkGate {
                             key: "{request.revision}",
                             resources: request.resources,
-                            on_load: move |_| approved.set(Some(request.revision)),
+                            on_load: move |_| {
+                                if let Some(current) = loaded.peek().as_ref().filter(|s| s.revision == request.revision) {
+                                    consent.peek().approve(current);
+                                    approved.set(Some(current.revision));
+                                }
+                            },
                         }
                     }
                 } else if let Some(message)=error(){
@@ -342,7 +365,7 @@ fn NetworkGate(resources: Vec<String>, on_load: EventHandler<()>) -> Element {
         }
         dialog { id, class: "scene-confirm", aria_label: "Review external data",
             h3 { "Load external data?" }
-            p { "Saturn can read these sources for this version without your credentials. Unique URLs can identify you." }
+            p { "Saturn can read these sources without your credentials for this session, including in pop-outs. Unique URLs can identify you." }
             ul { class: "scene-resources",
                 for resource in resources {
                     if resource == "osm" {
@@ -411,10 +434,7 @@ fn menu_actions(place: Place, pinned: bool) -> Vec<(&'static str, Action)> {
         actions.extend([("Move up", Action::Up), ("Move down", Action::Down)]);
     }
     if matches!(place, Place::Inline | Place::Left | Place::Right) {
-        actions.extend([
-            (if pinned { "Unpin" } else { "Pin" }, Action::Pin),
-            ("Minimize", Action::Minimize),
-        ]);
+        actions.push((if pinned { "Unpin" } else { "Pin" }, Action::Pin));
     }
     if place != Place::Wings {
         actions.push(("Split view", Action::Move(Place::Wings)));
@@ -422,11 +442,24 @@ fn menu_actions(place: Place, pinned: bool) -> Vec<(&'static str, Action)> {
         actions.push(("Single view", Action::Move(Place::Immersive)));
     }
     actions.extend([
-        ("Detach window", Action::Move(Place::Detached)),
         ("Follow agent", Action::Reset),
         ("Dismiss", Action::Dismiss),
     ]);
     actions
+}
+
+#[component]
+fn WindowButton(label: &'static str, path: &'static str, onclick: EventHandler<()>) -> Element {
+    rsx! {
+        button { r#type:"button", title: label, aria_label: label, onclick: move |_| onclick.call(()),
+            svg { view_box: "0 0 20 20", path { d: path } }
+        }
+    }
+}
+
+#[component]
+pub(super) fn DockButton(onclick: EventHandler<()>) -> Element {
+    rsx! { WindowButton { label:"Dock", path:"M8 5H3v12h12v-5M17 3l-9 9M8 6v6h6", onclick } }
 }
 
 #[component]
@@ -435,6 +468,7 @@ fn Toolbar(
     title: String,
     pinned: bool,
     online: bool,
+    #[props(default)] collapsed: bool,
     on_disable: EventHandler<()>,
     on_action: EventHandler<Action>,
 ) -> Element {
@@ -453,9 +487,19 @@ fn Toolbar(
                     }
                 }
             }
-            if matches!(place, Place::Detached | Place::Immersive | Place::Wings) {
-                button { r#type: "button", onclick: move |_| on_action.call(Action::Return), "Return" }
+            if collapsed {
+                WindowButton { label: "Restore", path: "M4 4h12v12H4z", onclick: move |_| on_action.call(Action::Restore) }
             } else {
+                WindowButton { label: "Minimize", path: "M4 14h12", onclick: move |_| on_action.call(Action::Minimize) }
+            }
+            if place == Place::Detached {
+                DockButton { onclick: move |_| on_action.call(Action::Return) }
+            } else {
+                WindowButton { label: "Pop out", path: "M8 5H3v12h12v-5M10 10l7-7M11 3h6v6", onclick: move |_| on_action.call(Action::Move(Place::Detached)) }
+            }
+            if matches!(place, Place::Immersive | Place::Wings) {
+                WindowButton { label: "Exit full screen (Esc)", path: "M3 7h4V3M13 3v4h4M3 13h4v4M13 17v-4h4", onclick: move |_| on_action.call(Action::Return) }
+            } else if place != Place::Detached {
                 button { r#type: "button", title: "Full screen", aria_label: "Full screen",
                     onclick: move |_| on_action.call(Action::Move(Place::Immersive)),
                     svg { view_box: "0 0 20 20", path { d: "M3 8V3H8M12 3H17V8M17 12V17H12M8 17H3V12" } }
@@ -522,6 +566,12 @@ mod tests {
         dom.rebuild_in_place();
         let html = dioxus_ssr::render(&dom);
         assert!(html.contains("Disable external data"));
+        for option in ["Minimize", "Pop out", "Full screen"] {
+            assert!(html.contains(&format!("aria-label=\"{option}\"")));
+        }
+        assert!(!menu_actions(Place::Left, true)
+            .iter()
+            .any(|(_, action)| matches!(action, Action::Minimize | Action::Move(Place::Detached))));
         assert!(html.contains("Move right") && !html.contains("Move left"));
         for option in [
             "Move up",

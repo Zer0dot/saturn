@@ -39,6 +39,30 @@ function size() {
 }
 function listen(side, send) {
   new ResizeObserver(() => send({type:'resize', side, ...size()})).observe(canvas);
+  let gestures = false, pinch;
+  const input = event => send({type:'input', event:{side, ...event}});
+  for (const type of ['touchstart','touchmove','touchend','touchcancel']) {
+    canvas.addEventListener(type, e => {
+      if (!gestures || stopped || e.targetTouches.length !== 2) { pinch = null; return; }
+      const [a,b] = e.targetTouches;
+      const rect = canvas.getBoundingClientRect();
+      const x = (a.clientX+b.clientX)/2 - rect.left, y = (a.clientY+b.clientY)/2 - rect.top;
+      const span = Math.max(1, Math.hypot(a.clientX-b.clientX, a.clientY-b.clientY));
+      const prev = pinch ?? {x,y,span};
+      input({type:'pinch', x,y, scale:span/prev.span, dx:x-prev.x, dy:y-prev.y});
+      pinch = {x,y,span};
+    }, {passive:true});
+  }
+  canvas.addEventListener('wheel', e => {
+    if (!gestures || stopped || e.metaKey || e.altKey || e.shiftKey || !e.deltaY) return;
+    if (side === 'inline' && !e.ctrlKey && document.activeElement !== canvas) return;
+    e.preventDefault();
+    const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? canvas.clientHeight : 1;
+    input({type:'wheel', x:e.offsetX, y:e.offsetY, deltaY:e.deltaY*unit, ctrlKey:e.ctrlKey});
+  }, {passive:false});
+  canvas.addEventListener('dblclick', e => {
+    if (gestures && !stopped) input({type:'dblclick', x:e.offsetX, y:e.offsetY});
+  });
   for (const type of ['pointerdown','pointermove','pointerup','pointercancel']) {
     canvas.addEventListener(type, e => {
       if (type === 'pointerdown') {
@@ -51,14 +75,19 @@ function listen(side, send) {
   }
   for (const type of ['keydown','keyup']) {
     canvas.addEventListener(type, e => {
+      if (gestures && type === 'keydown' && e.key === 'Escape') canvas.blur();
       if (e.ctrlKey || e.metaKey || e.altKey || ['Tab','Escape'].includes(e.key)) return;
       e.preventDefault();
       send({type:'input', event:{type, side, key:e.key, code:e.code, repeat:e.repeat}});
     });
   }
-  canvas.onblur = () => send({type:'input', event:{type:'blur', side}});
+  canvas.onblur = () => { pinch = null; input({type:'blur'}); };
   for (const type of ['pointerdown','pointerup','keydown']) {
     document.addEventListener(type, unlock, {capture:true});
   }
-  return message => render(message, event => send({type:'input', event:{...event, side}}));
+  return message => {
+    if (message.type !== 'gestures') return render(message, input);
+    gestures = message.enabled === true;
+    pinch = null;
+  };
 }

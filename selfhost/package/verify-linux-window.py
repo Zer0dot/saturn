@@ -61,6 +61,7 @@ class Canvas(BaseHTTPRequestHandler):
             }
             const html = document.documentElement;
             const custom = JSON.stringify({
+                ZoomIn: {key: 'i', ctrl: true, alt: false, shift: false},
                 NewWindow: {key: 'j', ctrl: true, alt: false, shift: true},
                 CloseWindow: {key: '+', ctrl: false, alt: true, shift: false}
             });
@@ -73,7 +74,13 @@ class Canvas(BaseHTTPRequestHandler):
                 sync();
                 fetch('/paint/synced');
             });
+            addEventListener('wheel', e => {
+                if (e.ctrlKey) fetch('/paint/leaked-wheel');
+            });
             addEventListener('keydown', e => {
+                if (e.key === '4') {
+                    requestAnimationFrame(() => fetch('/paint/width-' + innerWidth));
+                }
                 if (e.key === '1' || e.key === '2') {
                     if (e.key === '1') localStorage.map = custom;
                     else localStorage.removeItem('map');
@@ -129,6 +136,18 @@ def launched(command, url, expected):
                 ui.kill()
 
 
+def width(window):
+    xdo('windowfocus', window, 'key', '4')
+    return int(painted.get(timeout=10).removeprefix('/paint/width-'))
+
+
+def check_zoom(window, original, percent):
+    deadline = monotonic() + 10
+    while abs(width(window) - original * 100 / percent) > 1:
+        if monotonic() >= deadline:
+            raise AssertionError(f'Expected {percent}% page zoom')
+
+
 def exercise(binary, port):
     command = [binary, '--window']
     root = f'http://localhost:{port}#operator='
@@ -140,11 +159,25 @@ def exercise(binary, port):
     with launched(command, url, '/paint/authorized') as first:
         assert subprocess.check_output(command, input=url, timeout=10) == b'READY\n'
         assert windows() == {first}
+        original = width(first)
+        xdo('key', 'ctrl+equal')
+        check_zoom(first, original, 110)
+        xdo('key', 'ctrl+shift+equal')
+        check_zoom(first, original, 120)
+        xdo('key', 'ctrl+minus')
+        check_zoom(first, original, 110)
+        xdo('key', 'ctrl+0')
+        check_zoom(first, original, 100)
         xdo('windowfocus', first, 'key', 'ctrl+t')
         assert painted.get(timeout=15) == '/paint/shared'
         second, = windows() - {first}
         xdo('windowfocus', first, 'key', '1')
         assert painted.get(timeout=10) == '/paint/synced'
+        xdo('windowfocus', second, 'key', 'ctrl+i')
+        check_zoom(second, original, 110)
+        check_zoom(first, original, 110)
+        xdo('key', 'ctrl+0')
+        check_zoom(first, original, 100)
         for key in ['t', 'w']:
             xdo('windowfocus', second, 'key', 'ctrl+' + key)
             assert painted.get(timeout=10) == '/paint/key-' + key
@@ -191,8 +224,11 @@ def exercise(binary, port):
             xdo('windowfocus', first, 'mousemove', '--window', first, '50', y, 'click', '1')
             close(xdo('search', '--sync', '--onlyvisible', '--name', '^Save File$'), 'Escape')
             assert windows() == {first}
-    with launched(command, url, '/paint/restored'):
-        assert windows()
+        xdo('mousemove', '--window', first, '400', '180', 'keydown', 'ctrl', 'click', '4', 'keyup', 'ctrl')
+        check_zoom(first, original, 110)
+    os.environ['LIBGL_ALWAYS_SOFTWARE'] = '1'
+    with launched(command, url, '/paint/restored') as restored:
+        check_zoom(restored, original, 110)
 
 
 if __name__ == '__main__':

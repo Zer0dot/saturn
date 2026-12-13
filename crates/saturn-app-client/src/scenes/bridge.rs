@@ -128,7 +128,7 @@ pub(super) fn Frames(
                         message: "Could not connect to studio".into(),
                     });
                 }
-            } else if bit == 1 || matches!(event, Input::Error { .. }) {
+            } else if bit == 1 || matches!(event, Input::Error { .. } | Input::Escape) {
                 on_event.call(event);
             }
         });

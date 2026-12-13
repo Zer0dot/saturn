@@ -52,6 +52,31 @@ impl View {
         self.unseen = 0;
     }
 
+    fn open(
+        &mut self,
+        id: String,
+        epoch: HistoryEpoch,
+        session: Session,
+        cached: Option<HistorySnapshot>,
+    ) {
+        if self.session.as_ref() != Some(&session) {
+            self.queue_ledgers.clear();
+            self.following.clear();
+        }
+        *self = Self {
+            generation: self.generation.wrapping_add(1),
+            loading: !id.is_empty() && cached.is_none(),
+            loaded: cached.is_some(),
+            snapshot: cached.unwrap_or_default(),
+            id,
+            epoch: Some(epoch),
+            session: Some(session),
+            following: std::mem::take(&mut self.following),
+            queue_ledgers: std::mem::take(&mut self.queue_ledgers),
+            ..Self::default()
+        };
+    }
+
     fn older_cursor(&self) -> Option<OlderCursor> {
         self.epoch.map(|epoch| OlderCursor {
             session: epoch.session,
@@ -109,10 +134,9 @@ fn use_canonical_inputs(
     view: Signal<View>,
     identity: Memo<(String, String, String)>,
 ) -> Memo<CanonicalInputs> {
-    let rows = use_memo(move || view.read().snapshot.entries.clone());
     use_memo(move || CanonicalInputs {
         identity: identity(),
-        rows: rows(),
+        rows: view.read().snapshot.entries.clone(),
     })
 }
 
@@ -375,16 +399,50 @@ impl History {
 }
 
 pub(super) fn use_history(actions: Actions) -> History {
-    let view = use_signal(View::default);
+    let mut view = use_signal(View::default);
     let mut handoff = use_signal(super::handoff::Handoff::default);
     let streaming = use_context::<Signal<StreamingState>>();
-    let stream = use_context::<Signal<HistoryStreamState>>();
+    let mut stream = use_context::<Signal<HistoryStreamState>>();
     let inbox_stream = use_context::<Signal<InboxStreamState>>();
     let retry = use_signal(|| 0);
     let requests = use_context::<api::HistoryRequests>();
     let files = use_context::<Signal<FilesState>>();
     let batch = use_context::<Signal<SimState>>();
     let selected = use_memo(move || actions.ui.read().selected_node.clone().unwrap_or_default());
+    let request_key = use_memo(move || {
+        let id = selected();
+        let stream = stream.read();
+        (
+            stream.epoch(&id),
+            stream.connected,
+            id,
+            *retry.read(),
+            actions.flow.read().session.clone(),
+        )
+    });
+    let key = request_key();
+    let mut active = use_signal(|| None);
+    if active.peek().as_ref() != Some(&key) {
+        active.set(Some(key.clone()));
+        let (epoch, online, id, _, session) = key;
+        // A hit includes SSE appends and indexed files. Publish it before
+        // projecting the selected conversation, not after a loading render.
+        let cached = if online
+            && !id.is_empty()
+            && !id.starts_with("local-")
+            && actions.session_current(&session)
+        {
+            let mut stream = stream.write();
+            stream.sync_user(session.user.as_deref());
+            stream.cache.get(&id, history_now_ms()).inspect(|_| {
+                stream.take(&id);
+                stream.take_lost_fresh(&id);
+            })
+        } else {
+            None
+        };
+        view.write().open(id, epoch, session, cached);
+    }
     let identity = use_memo(move || {
         let id = view.read().id.clone();
         let name = actions
@@ -422,52 +480,23 @@ pub(super) fn use_history(actions: Actions) -> History {
         canonical,
         live,
     };
-    let request_key = use_memo(move || {
-        let id = actions.ui.read().selected_node.clone().unwrap_or_default();
-        (
-            id.clone(),
-            stream.read().epoch(&id),
-            stream.read().connected,
-            *retry.read(),
-            actions.flow.read().session.clone(),
-        )
-    });
-    let mut initial = history.clone();
+    let initial = history.clone();
     use_resource(move || {
-        let (id, epoch, online, _retry, session) = request_key();
-        let requests = initial.requests.clone();
-        let limit = batch.peek().params.history_batch_size.clamp(10, 50);
-        // State writes are not dependencies of this resource; no fetch-on-render loop.
-        let generation = {
-            let mut view = initial.view.write();
-            if view.session.as_ref() != Some(&session) {
-                view.queue_ledgers.clear();
-                view.session = Some(session.clone());
-            }
-            view.generation = view.generation.wrapping_add(1);
-            view.id = id.clone();
-            view.epoch = Some(epoch);
-            view.snapshot = HistorySnapshot::default();
-            view.inbox.clear();
-            view.removing.clear();
-            view.error = None;
-            view.inbox_error = None;
-            view.older = false;
-            view.unseen = 0;
-            view.loaded = false;
-            view.inbox_loaded = false;
-            view.loading = !id.is_empty();
-            view.generation
-        };
+        let (epoch, online, id, _, session) = active().unwrap();
+        let generation = view.peek().generation;
         let mut initial = initial.clone();
         async move {
-            if id.is_empty() || id.starts_with("local-") || !online {
+            if id.is_empty()
+                || id.starts_with("local-")
+                || !online
+                || !initial.current(&id, epoch, generation)
+            {
                 return;
             }
-            let cached = initial.stream.write().cache.get(&id, history_now_ms());
-            let result = match cached {
-                Some(snapshot) => Ok(snapshot),
-                None => requests
+            if !initial.view.peek().loaded {
+                let limit = batch.peek().params.history_batch_size.clamp(10, 50);
+                let result = initial
+                    .requests
                     .load(api::HistoryRequest {
                         agent_id: id.clone(),
                         epoch,
@@ -476,35 +505,35 @@ pub(super) fn use_history(actions: Actions) -> History {
                         before_seq: None,
                     })
                     .await
-                    .map(|batch| HistorySnapshot::from_page(batch, limit)),
-            };
-            if !actions.session_current(&session) || !initial.current(&id, epoch, generation) {
-                return;
-            }
-            match result {
-                Ok(mut snapshot) => {
-                    let buffered = initial.stream.write().take(&id);
-                    initial.stream.write().take_lost_fresh(&id);
-                    snapshot.merge_live(buffered);
-                    for row in &snapshot.entries {
-                        for file in parse_file_refs(row, &id) {
-                            initial.files.write().insert_unique(file);
-                        }
-                    }
-                    initial
-                        .stream
-                        .write()
-                        .cache
-                        .admit(&id, &snapshot, history_now_ms());
-                    let mut view = initial.view.write();
-                    view.snapshot = snapshot;
-                    view.loaded = true;
-                    view.loading = false;
+                    .map(|batch| HistorySnapshot::from_page(batch, limit));
+                if !actions.session_current(&session) || !initial.current(&id, epoch, generation) {
+                    return;
                 }
-                Err(_) => {
-                    let mut view = initial.view.write();
-                    view.loading = false;
-                    view.error = Some("Could not load conversation history.".into());
+                match result {
+                    Ok(mut snapshot) => {
+                        let buffered = initial.stream.write().take(&id);
+                        initial.stream.write().take_lost_fresh(&id);
+                        snapshot.merge_live(buffered);
+                        for row in &snapshot.entries {
+                            for file in parse_file_refs(row, &id) {
+                                initial.files.write().insert_unique(file);
+                            }
+                        }
+                        initial
+                            .stream
+                            .write()
+                            .cache
+                            .admit(&id, &snapshot, history_now_ms());
+                        let mut view = initial.view.write();
+                        view.snapshot = snapshot;
+                        view.loaded = true;
+                        view.loading = false;
+                    }
+                    Err(_) => {
+                        let mut view = initial.view.write();
+                        view.loading = false;
+                        view.error = Some("Could not load conversation history.".into());
+                    }
                 }
             }
             let inbox = api::fetch_inbox(&id).await;
@@ -788,7 +817,16 @@ pub(super) fn use_display(
             .collect();
         entries_from_canonical(&canonical.read(), asks, preview())
     });
-    use_memo(move || display(&history, visible_stream(), transcript()))
+    // Only the streaming bubble subscribes to each typewriter tick. Presence
+    // and replacement still invalidate the surrounding transcript.
+    use_memo(move || {
+        let text = if preview().0 {
+            visible_stream.peek().clone()
+        } else {
+            None
+        };
+        display(&history, text, transcript())
+    })
 }
 
 fn display(
@@ -925,8 +963,56 @@ fn echo_evidence(view: &View, echo: &Echo, revision: u64) -> Option<Evidence> {
 }
 
 #[cfg(test)]
-mod queue_delete_tests {
+mod view_tests {
     use super::*;
+    #[test]
+    fn warm_switch_publishes_the_retained_page_without_reusing_old_request_state() {
+        let mut view = View::default();
+        let mut stream = HistoryStreamState::default();
+        stream.sync_user(Some("u"));
+        stream.set_connected(true);
+        let session = Session {
+            user: Some("u".into()),
+            revision: 1,
+        };
+        let page = HistorySnapshot::from_page(vec![], 50);
+        stream.cache.admit("a", &page, 0);
+        view.open(
+            "a".into(),
+            stream.epoch("a"),
+            session.clone(),
+            stream.cache.get("a", 1),
+        );
+        let generation = view.generation;
+        view.open(
+            "b".into(),
+            stream.epoch("b"),
+            session.clone(),
+            stream.cache.get("b", 2),
+        );
+        assert!(view.loading && !view.loaded);
+        view.error = Some("failed B".into());
+        view.inbox_loaded = true;
+        view.open(
+            "a".into(),
+            stream.epoch("a"),
+            session.clone(),
+            stream.cache.get("a", 3),
+        );
+        assert!(view.loaded && !view.loading && !view.inbox_loaded);
+        assert_eq!(view.snapshot, page);
+        assert!(view.error.is_none());
+        assert_ne!(view.generation, generation);
+        stream.invalidate("a");
+        view.open(
+            "a".into(),
+            stream.epoch("a"),
+            session,
+            stream.cache.get("a", 4),
+        );
+        assert!(view.loading && !view.loaded);
+    }
+
     #[test]
     fn management_deletes_all_actual_unprocessed_senders_and_unknown_metadata_but_not_claimed() {
         let make = |sender, kind, callback| {

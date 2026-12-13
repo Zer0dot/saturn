@@ -1,5 +1,5 @@
 //! Work map mini canvas: renders a [`MapLayout`] with a per-wait-group camera.
-//! Drag pans, Ctrl/⌘+wheel or pinch zooms, arrows/+/-/0 drive it from the
+//! Drag pans, modified wheel or pinch zooms, arrows/+/-/0 drive it from the
 //! keyboard. Clicking a node only selects; it never relayouts.
 
 use super::{layout, node_dims, Camera, MapLayout, Viewport, PAN_STEP};
@@ -161,6 +161,12 @@ pub fn WorkMap(
     #[props(default)]
     highlight: Option<String>,
 ) -> Element {
+    let (desktop, mac) = use_hook(crate::desktop_platform);
+    let (modifier, zoom_modifier) = match (desktop, mac) {
+        (true, true) => ("Option", "Option"),
+        (true, false) => ("Alt", "Alt"),
+        _ => (modifier_label(), "Control or Command"),
+    };
     let lay = use_layout(&model);
     let canvas_id = format!("{}-work-map", model.instance);
     let highlight = highlight.unwrap_or_else(|| model.selected.clone());
@@ -435,7 +441,7 @@ pub fn WorkMap(
                 class: "work-map",
                 tabindex: "0",
                 role: "group",
-                aria_label: "Wait map. Drag to move, Control or Command plus scroll to zoom, 0 to fit.",
+                aria_label: "Wait map. Drag to move, {zoom_modifier} plus scroll to zoom, 0 to fit.",
                 "data-hint": hint().attr(),
                 "data-grabbing": drag().is_some_and(|d| d.moved).to_string(),
 
@@ -550,7 +556,11 @@ pub fn WorkMap(
                     let rect_of = rect_of.clone();
                     move |e: WheelEvent| {
                         let m = e.modifiers();
-                        if !(m.ctrl() || m.meta()) {
+                        let page_zoom = m.ctrl() || m.meta();
+                        if desktop && page_zoom {
+                            return;
+                        }
+                        if !(page_zoom || (desktop && m.alt())) {
                             show_hint(Hint::Wheel, 0, Some(FLASH_HINT_MS));
                             return;
                         }
@@ -574,6 +584,10 @@ pub fn WorkMap(
                     let mut set_camera = set_camera.clone();
 
                     move |e: KeyboardEvent| {
+                        let m = e.modifiers();
+                        if desktop && (m.ctrl() || m.meta() || m.alt()) {
+                            return;
+                        }
                         let step = match e.key() {
                             Key::ArrowLeft => Some((PAN_STEP, 0.)),
                             Key::ArrowRight => Some((-PAN_STEP, 0.)),
@@ -703,7 +717,7 @@ pub fn WorkMap(
                     }
                 }
                 div { class: "work-map-hint", "aria-hidden": "true",
-                    kbd { {modifier_label()} }
+                    kbd { "{modifier}" }
                     "+ scroll to zoom"
                 }
             }

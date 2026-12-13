@@ -11,6 +11,7 @@ fn Styles() -> Element {
 #[component]
 pub fn Conversation(
     display: ConversationDisplay,
+    #[props(default)] visible_stream: Option<Signal<Option<String>>>,
     #[props(default)] older_asks: Option<OlderAsksDisplay>,
     on_intent: EventHandler<ConversationIntent>,
     #[props(default)] can_fork: bool,
@@ -70,40 +71,46 @@ pub fn Conversation(
     let effect_older = older.clone();
     let effect_scroll = scroll.clone();
     use_effect(use_reactive(
-        (&display, &older_asks),
-        move |(display, older_asks)| {
-            if !matches!(display.history, HistoryState::Ready { .. }) {
+        (
+            &display.id,
+            &display.history,
+            &display.older_cursor,
+            &matches!(display.scroll, ScrollState::Following),
+            &older_asks,
+        ),
+        move |(id, history, older_cursor, following, older_asks)| {
+            if !matches!(history, HistoryState::Ready { .. }) {
+                effect_scroll.suspend();
                 return;
             }
-            let following = matches!(display.scroll, ScrollState::Following);
-            effect_scroll.observe(&display.id, following);
-            if let Some(following) = effect_scroll.apply(&display.id, following) {
+            effect_scroll.observe(&id, on_intent);
+            if let Some(following) = effect_scroll.apply(&id, following) {
                 on_intent.call(ConversationIntent::ReadingPositionChanged {
-                    conversation_id: display.id.clone(),
+                    conversation_id: id.clone(),
                     following,
                 });
             }
             let ready = matches!(
-                display.history,
+                history,
                 HistoryState::Ready {
                     has_older: true,
                     loading_older: false
                 }
             );
             if effect_older.borrow_mut().admit(
-                &display.id,
-                display.older_cursor.as_ref(),
+                &id,
+                older_cursor.as_ref(),
                 ready,
-                effect_scroll.near_start(&display.id),
+                effect_scroll.near_start(&id),
             ) {
                 on_intent.call(ConversationIntent::LoadOlder);
             }
             if let Some(page) = older_asks.as_ref() {
                 if effect_asks.borrow_mut().admit(
-                    &display.id,
+                    &id,
                     Some(&page.cursor),
                     page.ready(),
-                    effect_scroll.near_start(&display.id),
+                    effect_scroll.near_start(&id),
                 ) {
                     on_intent.call(ConversationIntent::LoadOlderAsks);
                 }
@@ -113,7 +120,6 @@ pub fn Conversation(
     let scroll_asks = older_asks.clone();
     let scroll_id = display.id.clone();
     let jump_id = display.id.clone();
-    let following = matches!(display.scroll, ScrollState::Following);
     let user_scroll = scroll.clone();
     let auto_older_ready = matches!(
         display.history,
@@ -167,9 +173,7 @@ pub fn Conversation(
                         }
                     }
                     if let Some(at_bottom) = user_scroll.scrolled(&scroll_id) {
-                        if at_bottom != following {
-                            on_intent.call(ConversationIntent::ReadingPositionChanged { conversation_id: scroll_id.clone(), following: at_bottom });
-                        }
+                        on_intent.call(ConversationIntent::ReadingPositionChanged { conversation_id: scroll_id.clone(), following: at_bottom });
                     }
                 },
                 div { class: "cv-transcript-content",
@@ -201,7 +205,7 @@ pub fn Conversation(
                     p { class: "cv-empty", "Start a conversation" }
                 }
                 for (index, entry) in display.entries.iter().enumerate() {
-                    div { key: "{entry.id()}", class: if matches!(entry, TranscriptEntry::Human(_) | TranscriptEntry::LocalHuman { .. } | TranscriptEntry::Assistant { .. }) { "cv-entry cv-message-entry" } else if matches!(entry, TranscriptEntry::Ask(_)) { "cv-entry cv-ask-entry" } else if matches!(entry, TranscriptEntry::Scene { .. }) { "cv-entry chat-scene-entry" } else if matches!(entry, TranscriptEntry::IntegrationEmbeds { .. }) { "cv-entry chat-integration-entry" } else { "cv-entry" }, "data-entry-id": entry.id(),
+                    div { key: "{display.id}:{entry.id()}", class: if matches!(entry, TranscriptEntry::Human(_) | TranscriptEntry::LocalHuman { .. } | TranscriptEntry::Assistant { .. }) { "cv-entry cv-message-entry" } else if matches!(entry, TranscriptEntry::Ask(_)) { "cv-entry cv-ask-entry" } else if matches!(entry, TranscriptEntry::Scene { .. }) { "cv-entry chat-scene-entry" } else if matches!(entry, TranscriptEntry::IntegrationEmbeds { .. }) { "cv-entry chat-integration-entry" } else { "cv-entry" }, "data-entry-id": entry.id(),
                         if index == request_tail {
                             WorkingStatus { working: display.working, compacting: display.compacting }
                         }
@@ -226,7 +230,7 @@ pub fn Conversation(
                                 }
                             },
                             TranscriptEntry::Assistant { id, text, streaming, attachments } => rsx! {
-                                AssistantMessageView { text: text.clone(), agent_name: display.agent_name.clone(), streaming: *streaming, latest: latest_assistant.as_ref() == Some(id),
+                                AssistantMessageView { text: text.clone(), visible_stream: if *streaming { visible_stream } else { None }, agent_name: display.agent_name.clone(), streaming: *streaming, latest: latest_assistant.as_ref() == Some(id),
                                     copy_request: MessageCopyRequest { conversation_id: display.id.clone(), message_id: id.clone(), text: text.clone() },
                                     copy_feedback: copy_feedback.clone(), on_copy,
                                     attachments: attachments.clone(), on_intent, fork: can_fork,
@@ -379,11 +383,11 @@ fn HumanMessageView(
                 if editable {
                     div { class: if mode == EditMode::Queued { "cv-queued-edit" } else { "cv-message-actions" },
                     if mode == EditMode::RewindRerun {
-                        MessageDate { date: recorded_date.clone() }
+                        {message_date(recorded_date)}
                     }
                     if mode == EditMode::RewindRerun && !message.text.is_empty() {
                         if let (Some(request), Some(on_copy)) = (copy_request.clone(), on_copy) {
-                            MessageCopyButton { request, feedback: copy_feedback.clone(), on_copy }
+                            {message_copy_button(request, copy_feedback, on_copy)}
                         }
                     }
                     button { r#type: "button", class: "cv-edit-button", id: format!("{id}-edit-button"), aria_label: "Edit", title: "Edit",
@@ -403,17 +407,17 @@ fn HumanMessageView(
                             }
                         }
                     }
-                    if fork { ForkButton { id: message.id.clone(), on_intent } }
+                    if fork { {fork_button(message.id.clone(), on_intent)} }
                     }
                 } else if mode == EditMode::RewindRerun {
                     div { class: "cv-message-actions",
-                        MessageDate { date: recorded_date.clone() }
+                        {message_date(recorded_date)}
                         if !message.text.is_empty() {
                             if let (Some(request), Some(on_copy)) = (copy_request.clone(), on_copy) {
-                                MessageCopyButton { request, feedback: copy_feedback, on_copy }
+                                {message_copy_button(request, copy_feedback, on_copy)}
                             }
                         }
-                        if fork { ForkButton { id: message.id.clone(), on_intent } }
+                        if fork { {fork_button(message.id.clone(), on_intent)} }
                     }
                 }
             }
@@ -423,6 +427,7 @@ fn HumanMessageView(
 
 #[component]
 fn AssistantMessageView(
+    visible_stream: Option<Signal<Option<String>>>,
     text: String,
     agent_name: String,
     streaming: bool,
@@ -435,6 +440,7 @@ fn AssistantMessageView(
     fork: bool,
     #[props(default)] recorded_date: Option<RecordedMessageDate>,
 ) -> Element {
+    let text = visible_stream.and_then(|stream| stream()).unwrap_or(text);
     rsx! {
         article { class: if latest { "cv-assistant cv-latest-assistant" } else { "cv-assistant" }, aria_label: agent_name,
             MessageBody { text: text.clone(), attachments, on_intent }
@@ -445,21 +451,20 @@ fn AssistantMessageView(
             }
             else {
                 div { class: "cv-message-actions",
-                    MessageDate { date: recorded_date }
+                    {message_date(recorded_date)}
                     if !text.is_empty() {
                         if let Some(on_copy) = on_copy {
-                            MessageCopyButton { request: copy_request.clone(), feedback: copy_feedback, on_copy }
+                            {message_copy_button(copy_request.clone(), copy_feedback, on_copy)}
                         }
                     }
-                    if fork { ForkButton { id: copy_request.message_id, on_intent } }
+                    if fork { {fork_button(copy_request.message_id, on_intent)} }
                 }
             }
         }
     }
 }
 
-#[component]
-fn MessageDate(date: Option<RecordedMessageDate>) -> Element {
+fn message_date(date: Option<RecordedMessageDate>) -> Element {
     rsx! {
         if let Some(date) = date {
             time { class: "cv-message-date", datetime: date.datetime.clone(), title: date.datetime,
@@ -469,8 +474,7 @@ fn MessageDate(date: Option<RecordedMessageDate>) -> Element {
     }
 }
 
-#[component]
-fn ForkButton(id: String, on_intent: EventHandler<ConversationIntent>) -> Element {
+fn fork_button(id: String, on_intent: EventHandler<ConversationIntent>) -> Element {
     rsx! {
         button { r#type: "button", class: "cv-fork-button", aria_label: "Fork from here", title: "Fork from here",
             onclick: move |_| on_intent.call(ConversationIntent::ForkFrom(id.clone())),
@@ -485,8 +489,7 @@ fn ForkButton(id: String, on_intent: EventHandler<ConversationIntent>) -> Elemen
     }
 }
 
-#[component]
-fn MessageCopyButton(
+fn message_copy_button(
     request: MessageCopyRequest,
     feedback: Option<MessageCopyFeedback>,
     on_copy: EventHandler<MessageCopyRequest>,

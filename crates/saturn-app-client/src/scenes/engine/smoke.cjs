@@ -7,6 +7,14 @@ const srcdoc = require('node:fs').readFileSync(0, 'utf8');
 async function pairedScene(browser) {
   const page = await browser.newPage();
   const requests = [];
+  await page.addInitScript(() => {
+    window.ticks = 0;
+    const send = Worker.prototype.postMessage;
+    Worker.prototype.postMessage = function(data, ...rest) {
+      if (data.type === 'tick') ticks++;
+      return send.call(this, data, ...rest);
+    };
+  });
   await page.route('https://scene.invalid/**', route => {
     requests.push(route.request().url());
     return route.abort();
@@ -30,8 +38,13 @@ async function pairedScene(browser) {
         style:{background:'url(https://scene.invalid/style)'}}, right.side);
       scene.input = e => {
         if (e.side === 'right' && e.id === 'approve') {
-          scene.controls([{type:'button', id:'fail', label:'Started'}], left.side);
-          scene.propose('Start', 'Started');
+          let frames = 0;
+          scene.frame = () => {
+            if (++frames < 3) return;
+            scene.frame = null;
+            scene.controls([{type:'button', id:'fail', label:'Started'}], left.side);
+            scene.propose('Start', 'Started');
+          };
         }
         if (e.id === 'fail') throw Error('Broken\\nscene');
       };
@@ -52,14 +65,26 @@ async function pairedScene(browser) {
   await page.waitForFunction(() => messages.length);
   assert.deepEqual(await page.evaluate(() => messages[0]),
     {type:'state', state:{value:42, document:'undefined', alpha:255}});
+  assert.equal(await page.frameLocator('[name=left]').locator('canvas').evaluate(el =>
+    el.dispatchEvent(new WheelEvent('wheel', {ctrlKey:true,deltaY:100,cancelable:true}))), true);
+  const staticTicks = () => page.frame({name:'left'}).evaluate(async () => {
+    const start = ticks;
+    for (let i = 0; i < 8; i++) await new Promise(requestAnimationFrame);
+    return ticks - start;
+  });
+  assert.ok(await staticTicks() <= 1, 'static worker only receives a watchdog heartbeat');
   await page.frameLocator('[name=right]').getByRole('button', {name:'<Start>', pressed:false}).click();
   await page.frameLocator('[name=left]').getByText('Started').waitFor();
   await page.waitForFunction(() => messages.length === 2);
   assert.deepEqual(await page.evaluate(() => messages[1]),
     {type:'proposal', label:'Start', result:'Started'});
-  await page.frameLocator('[name=left]').getByText('Started').click();
+  assert.ok(await staticTicks() <= 1, 'removing the frame callback returns to idle');
+  await page.frameLocator('[name=right]').getByRole('button').press('Escape');
   await page.waitForFunction(() => messages.length === 3);
-  const error = await page.evaluate(() => messages[2]);
+  assert.deepEqual(await page.evaluate(() => messages[2]), {type:'escape'});
+  await page.frameLocator('[name=left]').getByText('Started').click();
+  await page.waitForFunction(() => messages.length === 4);
+  const error = await page.evaluate(() => messages[3]);
   assert.equal(error.type, 'error');
   assert.match(error.message, /Broken scene/);
   assert.deepEqual(requests, []);
@@ -67,7 +92,7 @@ async function pairedScene(browser) {
 
 (async () => {
   const browser = await chromium.launch({executablePath:process.env.CHROMIUM});
-  try { await pairedScene(browser); await resourceScene(browser); }
+  try { await pairedScene(browser); await resourceScene(browser); await mapScene(browser); }
   finally { await browser.close(); }
 })();
 
@@ -112,4 +137,72 @@ async function resourceScene(browser) {
   ]);
   assert.deepEqual(await page.evaluate(() => results),
     [{type:'state',state:[['right'],'café',9,9,'denied',255]}]);
+}
+
+async function mapScene(browser) {
+  const page = await browser.newPage({hasTouch:true});
+  const source = require('node:fs').readFileSync('../../docs/examples/scenes/gramercy.js', 'utf8');
+  await page.route('https://scene.invalid/', route => route.fulfill({contentType:'text/html',
+    body:'<!doctype html><iframe style="border:0" sandbox="allow-scripts" width="600" height="480"></iframe>'}));
+  await page.goto('https://scene.invalid/');
+  await page.evaluate(({source,srcdoc}) => {
+    window.saved = null;
+    window.tiles = [];
+    onmessage = event => {
+      const msg = JSON.parse(event.data);
+      if (msg.type === 'ready') event.source.postMessage(JSON.stringify({type:'init',source,placement:'inline'}), '*');
+      else if (msg.type === 'state') window.saved = msg.state;
+      else if (event.ports.length) {
+        tiles.push(msg);
+        event.ports[0].postMessage(null);
+      } else throw Error(msg.message);
+    };
+    document.querySelector('iframe').srcdoc = srcdoc;
+  }, {source,srcdoc});
+  const frame = page.frameLocator('iframe');
+  const canvas = frame.locator('canvas');
+  await frame.getByRole('button', {name:'Zoom in'}).waitFor();
+  const wheel = () => canvas.evaluate(el => el.dispatchEvent(new WheelEvent('wheel', {deltaY:100,cancelable:true})));
+  assert.equal(await wheel(), true);
+  const {x,y,width,height} = await canvas.boundingBox();
+  const px = x + width/2 + 80, py = y + Math.floor(height/2);
+  await page.mouse.click(px,py);
+  await page.waitForFunction(() => saved?.zoom === 16);
+  const initial = await page.evaluate(() => saved);
+  await page.mouse.wheel(0,-80);
+  await page.waitForFunction(() => saved?.zoom === 16.5);
+  const anchor = state => state.x + 80/(256*2**state.zoom);
+  assert.ok(Math.abs(anchor(initial)-anchor(await page.evaluate(() => saved))) < 1e-10);
+  await page.mouse.dblclick(px,py);
+  await page.waitForFunction(() => saved?.zoom === 17.5);
+  await page.keyboard.press('Escape');
+  assert.equal(await wheel(), true);
+  await frame.getByRole('button', {name:'Zoom out'}).click();
+  await page.waitForFunction(() => saved?.zoom === 16.5);
+  await frame.getByRole('button', {name:'Zoom in'}).click();
+  await page.waitForFunction(() => saved?.zoom === 17.5);
+  await frame.getByRole('button', {name:'Recenter'}).click();
+  await page.waitForFunction(() => saved?.zoom === 16);
+  const cdp = await page.context().newCDPSession(page);
+  const touch = (type,span) => cdp.send('Input.dispatchTouchEvent', {type,
+    touchPoints:span ? [px-span,px+span].map((x,id) => ({x,y:py,id})) : []});
+  await touch('touchStart',40);
+  await touch('touchMove',80);
+  await touch('touchEnd');
+  await page.waitForFunction(() => saved?.zoom === 17 && tiles.some(t=>t.z===17));
+  assert.ok(Math.abs(anchor(initial)-anchor(await page.evaluate(() => saved))) < 1e-10);
+  assert.ok(await page.evaluate(() => tiles.every(t => Number.isInteger(t.z))));
+  const beforeDrag = await page.evaluate(() => saved.x);
+  await page.mouse.move(px,py);
+  await page.mouse.down();
+  await page.mouse.move(px+40,py);
+  await page.waitForFunction(x => saved.x < x, beforeDrag);
+  await page.mouse.up();
+  assert.ok(Math.abs(beforeDrag-40/(256*2**17)-await page.evaluate(() => saved.x)) < 1e-10);
+  await page.keyboard.press('-');
+  await page.waitForFunction(() => saved.zoom === 16);
+  await page.keyboard.press('Escape');
+  assert.equal(await canvas.evaluate(el => el.dispatchEvent(new WheelEvent('wheel',
+    {ctrlKey:true,deltaY:-70,cancelable:true}))), false);
+  await page.waitForFunction(() => saved.zoom === 17);
 }

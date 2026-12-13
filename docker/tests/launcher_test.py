@@ -133,11 +133,14 @@ class Launchers(unittest.TestCase):
             builds, index, call = self.build_bundle(temp)
             self.assertEqual(len(builds), 3)
             self.assertFalse(any('--release' in b.split() for b in builds), builds)
+            self.assertIn("--debug-symbols false --keep-names", builds[-1])
+            self.assertTrue(all("--debug-symbols" not in b for b in builds[:-1]))
             self.assertEqual(index, 'debug')
             self.assertNotIn('--release', call)
         with tempfile.TemporaryDirectory() as temp:
             builds, index, call = self.build_bundle(temp, '--release')
             self.assertTrue(all('--release' in b.split() for b in builds), builds)
+            self.assertNotIn("--debug-symbols", builds[-1])
             self.assertEqual(index, 'release')
             self.assertNotIn('--release', call)
 

@@ -258,7 +258,11 @@ fn App() -> Element {
                 return;
             };
             match action {
-                Action::NewWindow | Action::CloseWindow => (),
+                Action::NewWindow
+                | Action::CloseWindow
+                | Action::ZoomIn
+                | Action::ZoomOut
+                | Action::ResetZoom => (),
                 Action::ToggleDevPanel => {
                     let current = ui.read().dev_panel_open;
                     ui.write().dev_panel_open = !current;

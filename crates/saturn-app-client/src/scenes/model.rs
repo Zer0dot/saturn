@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(super) struct SceneKey {
     pub user_id: String,
     pub agent_id: String,
@@ -113,6 +113,7 @@ impl Place {
 #[serde(tag = "type", rename_all = "lowercase")]
 pub(super) enum Event {
     Ready,
+    Escape,
     State { state: Value },
     Proposal { label: String, result: String },
     Error { message: String },

@@ -16,6 +16,9 @@ pub enum Action {
     EscapeOrSettings,
     NewWindow,
     CloseWindow,
+    ZoomIn,
+    ZoomOut,
+    ResetZoom,
 }
 
 impl Action {
@@ -29,6 +32,14 @@ impl Action {
         Action::EscapeOrSettings,
     ];
 
+    const DESKTOP: [(Action, &'static str); 5] = [
+        (Action::NewWindow, "t"),
+        (Action::CloseWindow, "w"),
+        (Action::ZoomIn, "+"),
+        (Action::ZoomOut, "-"),
+        (Action::ResetZoom, "0"),
+    ];
+
     pub fn label(&self) -> &'static str {
         match self {
             Action::ToggleDevPanel => "Toggle dev panel",
@@ -40,6 +51,9 @@ impl Action {
             Action::EscapeOrSettings => "Open settings / dismiss",
             Action::NewWindow => "New Window",
             Action::CloseWindow => "Close Window",
+            Action::ZoomIn => "Zoom In",
+            Action::ZoomOut => "Zoom Out",
+            Action::ResetZoom => "Reset Zoom",
         }
     }
 }
@@ -107,35 +121,43 @@ impl Keymap {
     pub fn actions(&self) -> impl Iterator<Item = Action> {
         let desktop = self.bindings.contains_key(&Action::NewWindow);
         Action::ALL.into_iter().chain(
-            [Action::NewWindow, Action::CloseWindow]
+            Action::DESKTOP
                 .into_iter()
+                .map(|(action, _)| action)
                 .filter(move |_| desktop),
         )
     }
 
     pub fn restore(mut stored: HashMap<Action, KeyBinding>, desktop: bool) -> Self {
-        let new = stored.remove(&Action::NewWindow);
-        let close = stored.remove(&Action::CloseWindow);
+        let saved = Action::DESKTOP.map(|(action, _)| (action, stored.remove(&action)));
         let mut map = Self::defaults();
         map.merge(stored);
         if desktop {
-            // Older keymaps may already use Ctrl+T/W. Preserve custom bindings
-            // and give each missing action the first available alternative.
-            for (action, saved, letter) in [
-                (Action::NewWindow, new, "t"),
-                (Action::CloseWindow, close, "w"),
-            ] {
-                let chord = saved
-                    .into_iter()
-                    .chain([
-                        KeyBinding::new(letter, true, false, false),
-                        KeyBinding::new(letter, true, true, false),
-                    ])
-                    .chain(
-                        ('a'..='z').map(|key| KeyBinding::new(key.to_string(), true, true, true)),
-                    )
-                    .find(|binding| map.lookup(binding).is_none())
-                    .expect("more chords than actions");
+            // Reserve existing shortcuts before assigning newly introduced defaults.
+            for (action, chord) in saved {
+                if let Some(chord) = chord {
+                    let _ = map.rebind(action, chord);
+                }
+            }
+            for (action, key) in Action::DESKTOP {
+                if map.bindings.contains_key(&action) {
+                    continue;
+                }
+                // Shift changes punctuation and digits on common keyboard layouts.
+                let alternate = match action {
+                    Action::ZoomIn => "i",
+                    Action::ZoomOut => "o",
+                    Action::ResetZoom => "r",
+                    _ => key,
+                };
+                let chord = [
+                    KeyBinding::new(key, true, false, false),
+                    KeyBinding::new(alternate, true, true, false),
+                ]
+                .into_iter()
+                .chain(('a'..='z').map(|key| KeyBinding::new(key.to_string(), true, true, true)))
+                .find(|binding| map.conflict(action, binding).is_none())
+                .expect("more chords than actions");
                 map.bindings.insert(action, chord);
             }
         }
@@ -185,8 +207,29 @@ impl Keymap {
     pub fn lookup(&self, kb: &KeyBinding) -> Option<Action> {
         self.bindings
             .iter()
-            .find(|(_, binding)| *binding == kb)
+            .find(|(action, binding)| Self::matches(**action, binding, kb))
             .map(|(action, _)| *action)
+    }
+
+    // Native Zoom In also takes unshifted '=' and Shift+'+' with its default chord.
+    fn matches(action: Action, chord: &KeyBinding, kb: &KeyBinding) -> bool {
+        chord == kb
+            || (action == Action::ZoomIn
+                && chord.key == "+"
+                && chord.ctrl
+                && !chord.alt
+                && !chord.shift
+                && kb.ctrl
+                && !kb.alt
+                && (kb.key == "+" || (kb.key == "=" && !kb.shift)))
+    }
+
+    fn conflict(&self, action: Action, kb: &KeyBinding) -> Option<Action> {
+        self.bindings.iter().find_map(|(&other, binding)| {
+            (other != action
+                && (Self::matches(other, binding, kb) || Self::matches(action, kb, binding)))
+            .then_some(other)
+        })
     }
 
     pub fn binding(&self, action: Action) -> KeyBinding {
@@ -198,10 +241,8 @@ impl Keymap {
 
     /// Rebind `action` to `kb`; errors with the conflicting action if taken.
     pub fn rebind(&mut self, action: Action, kb: KeyBinding) -> Result<(), Action> {
-        if let Some(other) = self.lookup(&kb) {
-            if other != action {
-                return Err(other);
-            }
+        if let Some(other) = self.conflict(action, &kb) {
+            return Err(other);
         }
         self.bindings.insert(action, kb);
         Ok(())
@@ -311,6 +352,33 @@ mod tests {
         map.reset();
         assert_eq!(map.lookup(&close), Some(Action::CloseWindow));
         assert_eq!(map.lookup(&changed), None);
+    }
+
+    #[test]
+    fn desktop_zoom_aliases_follow_rebind_and_preserve_legacy_shortcuts() {
+        let mut map = Keymap::restore(HashMap::new(), true);
+        let plus = KeyBinding::new("+", true, false, false);
+        let shifted = KeyBinding::new("+", true, true, false);
+        let equal = KeyBinding::new("=", true, false, false);
+        for key in [&plus, &shifted, &equal] {
+            assert_eq!(map.lookup(key), Some(Action::ZoomIn));
+            assert_eq!(
+                map.rebind(Action::CreateAgent, key.clone()),
+                Err(Action::ZoomIn)
+            );
+        }
+        map.rebind(Action::ZoomIn, KeyBinding::new("i", true, false, false))
+            .unwrap();
+        map.rebind(Action::CreateAgent, equal.clone()).unwrap();
+        assert_eq!(map.rebind(Action::ZoomIn, plus), Err(Action::CreateAgent));
+        assert_eq!(map.lookup(&shifted), None);
+        assert_eq!(Keymap::restore(map.bindings.clone(), true), map);
+        map.bindings.remove(&Action::ZoomIn);
+        let upgraded = Keymap::restore(map.bindings, true);
+        assert_eq!(upgraded.lookup(&equal), Some(Action::CreateAgent));
+        for action in upgraded.actions() {
+            assert_eq!(upgraded.lookup(&upgraded.binding(action)), Some(action));
+        }
     }
 
     #[test]

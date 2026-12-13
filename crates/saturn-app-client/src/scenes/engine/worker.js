@@ -7,7 +7,7 @@ function boot(run) {
     view.canvas.height = Math.max(1, Math.round(height * dpr));
     view.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   };
-  let scene, previous = 0, serial = 0;
+  let scene, frame, idle = false, previous = 0, serial = 0;
   const pending = new Map();
   async function resource(kind, index, z, x, y) {
     if (pending.size >= 4) throw Error('Too many concurrent reads');
@@ -27,11 +27,20 @@ function boot(run) {
       }
       scene = {
         views, placement, state, theme,
+        get frame() { return frame; },
+        set frame(next) {
+          frame = next;
+          if (idle && frame != null) {
+            idle = false;
+            emit({type:'wake'});
+          }
+        },
         text: index => resource('text', index),
         image: index => resource('image', index),
         tile: (index,z,x,y) => resource('tile', index,z,x,y),
         save(state) { scene.state = state; emit({type:'state', state}); },
         propose(label, result) { emit({type:'proposal', label, result}); },
+        gestures(enabled, side = placement) { emit({type:'gestures', enabled, side}); },
         controls(items, side = placement) { emit({type:'controls', items, side}); },
         ui(tree, side = placement) { emit({type:'ui', tree, side}); },
         style(colors) {
@@ -54,7 +63,8 @@ function boot(run) {
     } else if (data.type === 'tick') {
       scene.frame?.(data.time, previous ? Math.min(.1, data.time - previous) : 0);
       previous = data.time;
-      emit({type:'done'});
+      idle = scene.frame == null;
+      emit({type:'done', idle});
     } else if (data.type === 'resize') {
       const view = scene.views.find(v => v.side === data.side);
       if (view.width !== data.width || view.height !== data.height || view.dpr !== data.dpr) {

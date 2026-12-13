@@ -16,7 +16,25 @@
           name = "saturn-window";
           src = ./package/linux-window.c;
           dontUnpack = true;
-          nativeBuildInputs = [ pkgs.pkg-config pkgs.wrapGAppsHook3 ];
+          nativeBuildInputs = [
+            pkgs.pkg-config
+            (pkgs.wrapGAppsHook3.override { makeWrapper = pkgs.makeWrapper; })
+          ];
+          # Host Mesa can require a newer libc, leaving only the discrete GPU.
+          preFixup = ''
+            gappsWrapperArgs+=(--run '
+              if [[ ! -v __EGL_VENDOR_LIBRARY_DIRS && ! -v __EGL_VENDOR_LIBRARY_FILENAMES &&
+                    ! -v __NV_PRIME_RENDER_OFFLOAD && ! -v DRI_PRIME ]]; then
+                for gpu in /sys/class/drm/renderD*/device; do
+                  [[ -r $gpu/boot_vga && $(< "$gpu/boot_vga") = 1 ]] || continue
+                  case $(readlink "$gpu/driver") in
+                    */i915|*/xe|*/amdgpu|*/radeon|*/nouveau)
+                      export __EGL_VENDOR_LIBRARY_DIRS=${pkgs.mesa}/share/glvnd/egl_vendor.d:/run/opengl-driver/share/glvnd/egl_vendor.d ;;
+                  esac
+                done
+              fi
+            ')
+          '';
           buildInputs = [ pkgs.webkitgtk_4_1 ];
           buildPhase = ''
             $CC -O2 -Wall -x c "$src" -o saturn-window $(pkg-config --cflags --libs webkit2gtk-4.1)

@@ -57,6 +57,7 @@ pub struct AgentDraft {
     pub loading: bool,
     pub skills: Vec<AttachedItem>,
     pub skills_ready: bool,
+    pub selection_read: Option<(u64, u64)>,
     pub integrations: Vec<AttachedItem>,
     pub state: EditorState,
     pub notice: Option<String>,
@@ -76,11 +77,23 @@ impl AgentDraft {
             loading: true,
             skills: Vec::new(),
             skills_ready: false,
+            selection_read: None,
             integrations: Vec::new(),
             state: EditorState::Ready,
             notice: None,
             picker: None,
         }
+    }
+
+    pub fn warm_for_selection(&self, stream_session: u64, now_ms: u64) -> bool {
+        self.hydrated
+            && self.skills_ready
+            && self.notice.is_none()
+            && !self.dirty()
+            && self.selection_read.is_some_and(|(session, started)| {
+                session == stream_session
+                    && now_ms.checked_sub(started).is_some_and(|age| age < 15_000)
+            })
     }
 
     pub fn slash_skills(&self) -> Vec<saturn_app_client::surfaces::conversation::SlashCommand> {
@@ -747,6 +760,7 @@ mod tests {
             loading: false,
             skills: Vec::new(),
             skills_ready: false,
+            selection_read: None,
             integrations: Vec::new(),
             state: EditorState::Ready,
             notice: Some("Membership canonical refresh failed".into()),
@@ -782,11 +796,25 @@ mod tests {
             loading: false,
             skills: Vec::new(),
             skills_ready: false,
+            selection_read: None,
             integrations: Vec::new(),
             state: EditorState::Ready,
             notice: None,
             picker: None,
         }
+    }
+
+    #[test]
+    fn rapid_reselection_reuses_only_complete_loadouts_on_the_same_connection() {
+        let mut agent = canonical_agent("high", "high");
+        agent.selection_read = Some((5, 100));
+        assert!(!agent.warm_for_selection(5, 120));
+        agent.skills_ready = true;
+        assert!(agent.warm_for_selection(5, 120));
+        assert!(!agent.warm_for_selection(6, 120));
+        assert!(!agent.warm_for_selection(5, 15_100));
+        agent.notice = Some("could not load".into());
+        assert!(!agent.warm_for_selection(5, 120));
     }
 
     #[test]

@@ -949,7 +949,7 @@ pub(super) fn use_asks(actions: Actions) -> Asks {
             ..AskState::default()
         });
     }
-    let selected = actions.ui.peek().selected_node.clone();
+    let selected = actions.ui.read().selected_node.clone();
     if state.peek().selected != selected {
         let mut state = state.write();
         state.selected = selected;
@@ -961,7 +961,7 @@ pub(super) fn use_asks(actions: Actions) -> Asks {
     let history = use_context::<Signal<HistoryStreamState>>();
     let toasts = use_context::<Signal<ToastState>>();
     let key = use_memo(move || {
-        let target = actions.ui.read().selected_node.clone().unwrap_or_default();
+        let target = state.read().selected.clone().unwrap_or_default();
         let epoch = history.read().epoch(&target);
         let online = history.read().connected;
         (

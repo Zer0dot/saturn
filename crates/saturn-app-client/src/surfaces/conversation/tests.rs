@@ -1967,3 +1967,37 @@ fn queued_messages_render_in_send_order() {
             < html.find("data-queue-id=\"second\"").unwrap()
     );
 }
+
+#[test]
+fn typewriter_updates_only_the_live_assistant_in_a_stable_transcript() {
+    thread_local! {
+        static LIVE: std::cell::Cell<Option<Signal<Option<String>>>> = const { std::cell::Cell::new(None) };
+    }
+    let mut dom = VirtualDom::new(|| {
+        let stream = use_signal(|| Some("First token".to_owned()));
+        LIVE.with(|slot| slot.set(Some(stream)));
+        let mut display = conversation();
+        for (text, streaming) in [("Saved reply", false), ("First token", true)] {
+            display.entries.push(TranscriptEntry::Assistant {
+                id: text.to_owned(),
+                text: text.to_owned(),
+                streaming,
+                attachments: vec![],
+            });
+        }
+        rsx! { Conversation { display, visible_stream: Some(stream), on_intent: |_| {} } }
+    });
+    dom.rebuild_in_place();
+    assert!(dioxus_ssr::render(&dom).contains("First token"));
+    dom.in_runtime(|| {
+        LIVE.with(|slot| {
+            slot.get()
+                .unwrap()
+                .set(Some("First token and next".to_owned()))
+        })
+    });
+    dom.render_immediate(&mut dioxus::core::NoOpMutations);
+    let html = dioxus_ssr::render(&dom);
+    assert!(html.contains("Saved reply"));
+    assert_eq!(html.matches("First token and next").count(), 1);
+}

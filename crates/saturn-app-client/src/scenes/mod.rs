@@ -12,11 +12,12 @@ use gloo_timers::future::TimeoutFuture;
 use layout::Action;
 use layout::*;
 use model::*;
-use player::Player;
+use player::{DockButton, Player};
 use rails::Widget;
 pub use rails::WorkspaceRails;
-use window::Popup;
+use std::collections::HashMap;
 pub use window::{detached, SceneWindow};
+use window::{Consent, Popup};
 const STYLE: Asset = asset!("/assets/scenes.css");
 const PLAYER_STYLE: Asset = asset!("/assets/scene-player.css");
 
@@ -24,16 +25,45 @@ const PLAYER_STYLE: Asset = asset!("/assets/scene-player.css");
 pub struct Deck {
     room: Signal<Option<Room>>,
     items: Signal<Vec<Item>>,
+    recent: Signal<Recent>,
+    poll_delay: Signal<u32>,
     preferences: Signal<Preferences>,
     tiles: Memo<Vec<Tile>>,
     drawer: Signal<Option<Place>>,
     sheet: Signal<Option<Place>>,
     overlay: Signal<Option<(String, Place)>>,
+    consents: Signal<HashMap<SceneKey, Consent>>,
     windows: Signal<Vec<(SceneKey, Popup)>>,
     warning: Signal<bool>,
     reveal: Signal<Option<String>>,
 }
 impl Deck {
+    fn consent(mut self, owner: &SceneKey) -> Consent {
+        self.consents
+            .write()
+            .entry(owner.clone())
+            .or_default()
+            .clone()
+    }
+
+    fn escape(mut self) -> bool {
+        if self.overlay.peek().is_none() {
+            return false;
+        }
+        if web_sys::window()
+            .and_then(|w| w.document())
+            .is_some_and(|d| {
+                ["dialog[open]", ":popover-open"]
+                    .iter()
+                    .any(|s| d.query_selector(s).ok().flatten().is_some())
+            })
+        {
+            return false;
+        }
+        self.overlay.set(None);
+        true
+    }
+
     fn act(mut self, owner: &SceneKey, action: Action) -> bool {
         let Some(room) = self.room.peek().clone().filter(|r| r.owns(owner)) else {
             return false;
@@ -45,7 +75,7 @@ impl Deck {
                     popup.focus();
                     return true;
                 }
-                let Some(popup) = Popup::open(owner) else {
+                let Some(popup) = Popup::open(owner, self.consent(owner)) else {
                     return false;
                 };
                 self.windows.write().push((owner.clone(), popup));
@@ -127,16 +157,30 @@ pub fn use_deck(viewer: Option<String>, selected: Option<String>) -> Deck {
         room,
         preferences,
         items,
+        recent: Signal::new(Recent::default()),
+        poll_delay: Signal::new(0),
         tiles,
         drawer: Signal::new(None),
         sheet: Signal::new(None),
         overlay: Signal::new(None),
+        consents: Signal::new(HashMap::new()),
         windows: Signal::new(vec![]),
         warning: Signal::new(false),
         reveal: Signal::new(None),
     });
+    let mut session = use_signal(|| viewer.clone());
+    if *session.peek() != viewer {
+        deck.recent.set(Recent::default());
+        deck.consents.write().clear();
+        session.set(viewer.clone());
+    }
     if *room.peek() != next {
-        deck.items.set(vec![]);
+        let (items, delay) = next
+            .as_ref()
+            .map(|r| deck.recent.peek().revisit(r, js_sys::Date::now()))
+            .unwrap_or_default();
+        deck.poll_delay.set(delay);
+        deck.items.set(items);
         deck.overlay.set(None);
         deck.drawer.set(None);
         deck.sheet.set(None);
@@ -176,10 +220,15 @@ async fn list(room: &Room) -> Option<Vec<Item>> {
 
 #[component]
 pub fn Studio(mut deck: Deck) -> Element {
+    window::use_escape(deck);
     let _catalog = use_resource(move || {
         let selected = (deck.room)();
         async move {
             let Some(current) = selected else { return };
+            let delay = *deck.poll_delay.peek();
+            if delay != 0 {
+                TimeoutFuture::new(delay).await;
+            }
             loop {
                 if let Some(items) = list(&current).await {
                     if deck.room.peek().as_ref() != Some(&current) {
@@ -199,6 +248,9 @@ pub fn Studio(mut deck: Deck) -> Element {
                         {
                             deck.overlay.set(None);
                         }
+                        deck.consents
+                            .write()
+                            .retain(|k, _| !current.owns(k) || exists(&k.scene_id));
                         deck.windows.write().retain(|(k, p)| {
                             if current.owns(k) && !exists(&k.scene_id) {
                                 p.dock();
@@ -207,13 +259,16 @@ pub fn Studio(mut deck: Deck) -> Element {
                                 true
                             }
                         });
-                        deck.items.set(items);
+                        deck.items.set(items.clone());
                     }
+                    deck.recent
+                        .write()
+                        .remember(&current, items, js_sys::Date::now());
                 }
                 let hidden = web_sys::window()
                     .and_then(|w| w.document())
                     .is_some_and(|d| d.hidden());
-                TimeoutFuture::new(if hidden { 10000 } else { 2000 }).await;
+                TimeoutFuture::new(if hidden { 10000 } else { POLL_MS }).await;
             }
         }
     });
@@ -285,7 +340,7 @@ pub fn SceneCard(agent_id: String, scene_id: String, title: String, revision: i6
         span{class:"scene-light"}
         strong{title:"{tile.title}","{tile.title}"}
         button{r#type:"button",onclick:move |_|{if deck.expanded(&target.owner){deck.act(&target.owner,Action::Return);}else{deck.foreground(&target);}},"{label}"}
-        if popup.is_some(){button{r#type:"button",onclick:move |_|{deck.act(&tile.owner,Action::Return);},"Dock"}}
+        if popup.is_some(){DockButton{onclick:move |_|{deck.act(&tile.owner,Action::Return);}}}
     }}
 }
 

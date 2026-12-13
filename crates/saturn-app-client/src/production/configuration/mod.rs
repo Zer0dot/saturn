@@ -95,10 +95,30 @@ pub(super) fn use_configuration_with_controls(
         }
     });
     let selected_agent = agent_selection(context.ui, state);
+    let history = use_context::<Signal<crate::models::HistoryStreamState>>();
     use_effect(move || {
         let (selected, user, _) = selected_agent();
-        if let Some((id, _)) = selected.zip(user) {
-            context.load_agent(id, true);
+        let Some((id, _)) = selected.zip(user) else {
+            return;
+        };
+        let now = crate::models::history_now_ms();
+        let session = history.peek().session_epoch;
+        // Never suppress an explicit refresh or an SSE invalidation below.
+        if history.peek().connected
+            && !state.peek().loadout
+            && state
+                .peek()
+                .agents
+                .get(&id)
+                .is_some_and(|draft| draft.warm_for_selection(session, now))
+        {
+            return;
+        }
+        if context.try_load_agent(id.clone(), true) {
+            let mut state = state;
+            if let Some(draft) = state.write().agents.get_mut(&id) {
+                draft.selection_read = Some((session, now));
+            };
         }
     });
     use_effect(move || {

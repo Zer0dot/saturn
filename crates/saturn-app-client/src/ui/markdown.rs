@@ -403,12 +403,15 @@ fn extract_lang(kind: &CodeBlockKind) -> Option<String> {
     }
 }
 
-const PARSE_CACHE_CAP: usize = 32;
+// Keep two default history pages hot, bounding source bytes per generation.
+const PARSE_CACHE_CAP: usize = 128;
+const PARSE_CACHE_BYTES: usize = 256 * 1024;
 
 // Two generations: hot rotates to cold when full, so one-shot streaming
 // prefixes age out without evicting the stable bubbles they render beside.
 #[derive(Default)]
 struct ParseCache {
+    hot_bytes: usize,
     hot: HashMap<String, Rc<Vec<MdNode>>>,
     cold: HashMap<String, Rc<Vec<MdNode>>>,
 }
@@ -429,9 +432,14 @@ fn parse_markdown_cached(input: &str) -> Rc<Vec<MdNode>> {
             .get(input)
             .map(Rc::clone)
             .unwrap_or_else(|| Rc::new(parse_markdown(input)));
-        if cache.hot.len() >= PARSE_CACHE_CAP {
+        if input.len() > PARSE_CACHE_BYTES {
+            return parsed;
+        }
+        if cache.hot.len() >= PARSE_CACHE_CAP || cache.hot_bytes + input.len() > PARSE_CACHE_BYTES {
+            cache.hot_bytes = 0;
             cache.cold = std::mem::take(&mut cache.hot);
         }
+        cache.hot_bytes += input.len();
         cache.hot.insert(input.to_string(), Rc::clone(&parsed));
         parsed
     })
@@ -1115,6 +1123,20 @@ mod parse_cache_tests {
         let a = parse_markdown_cached("# hi\n\nsame **doc**");
         let b = parse_markdown_cached("# hi\n\nsame **doc**");
         assert!(Rc::ptr_eq(&a, &b));
+    }
+
+    #[test]
+    fn full_history_pages_reuse_parsed_messages_but_skip_oversize_inputs() {
+        let first = parse_markdown_cached("first row");
+        for i in 1..100 {
+            parse_markdown_cached(&format!("message {i}"));
+        }
+        let large = "x".repeat(PARSE_CACHE_BYTES + 1);
+        assert!(!Rc::ptr_eq(
+            &parse_markdown_cached(&large),
+            &parse_markdown_cached(&large)
+        ));
+        assert!(Rc::ptr_eq(&first, &parse_markdown_cached("first row")));
     }
 
     #[test]

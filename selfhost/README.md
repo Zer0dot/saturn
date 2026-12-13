@@ -14,12 +14,16 @@ Run `saturn` or `saturn up` to open the packaged desktop client. Relaunch to
 focus an existing window or reopen one after closing the last. The runtime
 keeps running until `saturn down`. **Ctrl+T** opens a new window and
 **Ctrl+W** closes the current one. On macOS, **⌘T** and **⌘W** work too.
-Change either binding in **Settings → Keyboard Shortcuts**. Changes and resets
+Use **Ctrl +**, **Ctrl −** or **Ctrl 0** (also ⌘ on macOS) to zoom in, out or
+reset. Ctrl+scroll zooms the whole app; use Alt+scroll (Option on macOS)
+to zoom the Work map. Page zoom persists across windows and launches.
+Change keyboard bindings in **Settings → Keyboard Shortcuts**. Changes and resets
 apply to all open Saturn windows immediately, not your browser.
 
 - The Linux installer adds a Saturn entry for desktop menus (including drun).
   The AppImage and tarball include WebKitGTK; its sandbox needs unprivileged
-  user namespaces. No system WebKit install is required.
+  user namespaces. No system WebKit install is required. For graphics issues,
+  close the desktop windows and launch with `LIBGL_ALWAYS_SOFTWARE=1 saturn`.
 - On macOS, run `open "$(brew --prefix saturn)/libexec/libexec/Saturn.app"`
   and keep Saturn in the Dock. Leave the app inside the Homebrew package.
 - `saturn --browser` uses your system browser. The launcher also uses it on
