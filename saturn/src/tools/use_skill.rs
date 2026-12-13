@@ -202,7 +202,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             "mode": "persistent",
             "skill": name,
             "procedure": format!("{}{}", rendered, tools_note),
-            "note": "Execute the procedure above inline in your current turn."
+            "note": format!("Execute the procedure above inline in your current turn. {}", invoke::BLOCK_GUIDANCE)
         }));
     }
 
@@ -315,12 +315,20 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                         elapsed_ms,
                         "use_skill: skill returned"
                     );
-                    ToolResult::Success(json!({
-                        "status": "completed",
-                        "mode": mode,
-                        "skill": name,
-                        "result": payload,
-                    }))
+                    // Only the callback marker identifies a runtime envelope.
+                    let mut response = match db::skill_step_blocked(ctx.pool, &callback.id).await {
+                        Ok(false) => json!({"status": "completed", "result": payload}),
+                        Ok(true) => match serde_json::from_str::<Value>(
+                            payload.as_deref().unwrap_or_default(),
+                        ) {
+                            Ok(value) if value.is_object() => value,
+                            _ => return ToolResult::Error("Invalid skill recovery result".into()),
+                        },
+                        Err(e) => return ToolResult::Error(format!("Reading skill outcome: {e}")),
+                    };
+                    response["mode"] = json!(mode);
+                    response["skill"] = json!(name);
+                    ToolResult::Success(response)
                 }
                 skills::sync_wait::SkillBlockOutcome::Failed => {
                     info!(

@@ -79,6 +79,13 @@ pub async fn settle_fork_ask(
         return Ok(());
     }
 
+    let recovery;
+    let answer = if db::skill_step_blocked(ctx.pool, callback_id).await? {
+        recovery = crate::skills::invoke::blocked_step_result(answer).to_string();
+        Some(recovery.as_str())
+    } else {
+        answer
+    };
     let Some(answer) = answer else {
         warn!(agent_id = %agent.id, "Fork turn produced no answer; failing its ask");
         return reap_unanswered(ctx, &agent.id).await;

@@ -89,6 +89,23 @@ pub fn render_body(body: &str, inputs: &Value) -> String {
     out
 }
 
+pub(crate) const BLOCK_GUIDANCE: &str = "If Auto Mode denies a step, do not bypass or replay it. \
+    Continue safe independent work. Preserve useful results in the requested format. \
+    Report any remaining gap and safe next step without exposing commands, arguments, \
+    approval IDs or sensitive details. A denied step is not an empty finding.";
+
+pub(crate) fn blocked_step_result(answer: Option<&str>) -> Value {
+    serde_json::json!({
+        "status": if answer.is_some() { "completed" } else { "blocked" },
+        "blocker": {
+            "kind": "auto_mode",
+            "scope": "step",
+            "guidance": "Check which work remains. Keep useful results, continue safe independent steps and report unresolved gaps. Do not bypass or replay the denied call."
+        },
+        "result": answer,
+    })
+}
+
 /// Compose the system-row seed for a skill-execution fork: guidance preamble
 /// wrapping the rendered skill body. `allowed_tools` is advisory only (the
 /// real gate is `is_ephemeral_disabled`); `files_note` notes supporting files.
@@ -112,7 +129,7 @@ pub fn build_fork_seed(
     };
     format!(
         "[SKILL EXECUTION: {name}]\n\
-         {ephemeral}{tools}{files}\n\n\
+         {ephemeral}\n{BLOCK_GUIDANCE}{tools}{files}\n\n\
          --- PROCEDURE ---\n{body}",
         name = skill_name,
         ephemeral = crate::fork_guidance::SKILL_SEED_EPHEMERAL_LINE,

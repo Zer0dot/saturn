@@ -849,6 +849,29 @@ pub async fn get_pending_obligations(
     .map(|rows| rows.into_iter().map(row_to_callback).collect())
 }
 
+pub(crate) async fn note_skill_block(pool: &SqlitePool, fork: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE callbacks SET skill_step_blocked = 1
+                 WHERE id = (SELECT spawn_callback_id FROM agents WHERE id = ?)
+                 AND to_agent = ? AND skill_name IS NOT NULL AND status = 'pending'",
+    )
+    .bind(fork)
+    .bind(fork)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn skill_step_blocked(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM callbacks WHERE id = ?
+                        AND skill_name IS NOT NULL AND skill_step_blocked = 1)",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+}
+
 /// Get a callback by ID.
 pub async fn get_callback<'e, E>(pool: E, id: &str) -> Result<Option<Callback>, sqlx::Error>
 where

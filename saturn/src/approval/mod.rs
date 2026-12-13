@@ -2506,6 +2506,12 @@ async fn record(
     judgment: &cascade::Judgment,
     started: i64,
 ) {
+    // Keep the denial across delegated turns, independent of audit-log pruning.
+    if ctx.parent_id.is_some() && matches!(judgment.decision, Decision::Block { .. }) {
+        if let Err(error) = crate::db::note_skill_block(ctx.pool, ctx.agent_id).await {
+            tracing::warn!(%error, "skill step denial not recorded");
+        }
+    }
     let events = Some(ctx.events);
     record_decision(
         ctx.pool,

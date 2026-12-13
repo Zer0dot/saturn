@@ -410,16 +410,16 @@ async fn communication_reply_migration_marker_failure_rolls_back_table() {
 }
 
 #[tokio::test]
-async fn scene_migration_marker_failure_rolls_back_schema() {
-    for version in [42, 43] {
+async fn schema_migration_marker_failure_rolls_back_schema() {
+    for version in [42, 43, 44] {
         let dir = tempfile::tempdir().unwrap();
         let cfg = DatabaseConfig {
-            path: dir.path().join("scenes.db").to_string_lossy().into_owned(),
+            path: dir.path().join("schema.db").to_string_lossy().into_owned(),
             ..Default::default()
         };
         let pool = create_pool(&cfg).await.unwrap();
         run_migrations_through(&pool, version - 1).await.unwrap();
-        sqlx::query(&format!("CREATE TRIGGER fail_scene_marker BEFORE INSERT ON schema_migrations WHEN NEW.id={version} BEGIN SELECT RAISE(ABORT,'fixture'); END"))
+        sqlx::query(&format!("CREATE TRIGGER fail_marker BEFORE INSERT ON schema_migrations WHEN NEW.id={version} BEGIN SELECT RAISE(ABORT,'fixture'); END"))
         .execute(&pool).await.unwrap();
         let before = schema(&pool).await;
         assert!(run_migrations(&pool).await.is_err());
@@ -427,7 +427,7 @@ async fn scene_migration_marker_failure_rolls_back_schema() {
         let pool = create_pool(&cfg).await.unwrap();
         assert_eq!(max_applied(&pool).await, version - 1);
         assert_eq!(schema(&pool).await, before);
-        sqlx::query("DROP TRIGGER fail_scene_marker")
+        sqlx::query("DROP TRIGGER fail_marker")
             .execute(&pool)
             .await
             .unwrap();
